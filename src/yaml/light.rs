@@ -11811,6 +11811,29 @@ fn key_collection<W: AsRef<[u64]>>(own_key: YamlCursor<'_, W>) -> Option<YamlCur
     content.filter(|key| !key.is_alias())
 }
 
+/// The key a mapping field is written as when it is a collection: the collection and its
+/// properties. That is [`key_collection`], or, for an alias key whose anchor is not in the result
+/// (#8492), the collection it names, without that anchor (#8697): its text is empty, which would be
+/// written as `""`.
+fn written_key_collection<W: AsRef<[u64]>>(
+    own_key: YamlCursor<'_, W>,
+) -> Option<(YamlCursor<'_, W>, String)> {
+    if let Some(collection) = key_collection(own_key) {
+        return Some((collection, key_collection_properties(own_key, collection)));
+    }
+    own_key.alias()?;
+    let target = own_key
+        .index
+        .get_alias_target(own_key.bp_pos)
+        .filter(|&target| target < alias_floor::get())?;
+    let target = YamlCursor::new(own_key.index, own_key.text, target);
+    let collection = key_collection(target)?;
+    let tag = target
+        .explicit_tag_at(None)
+        .or_else(|| collection.explicit_tag_at(None));
+    Some((collection, tag.map_or_else(String::new, String::from)))
+}
+
 /// A collection key's properties as written (`&a !!seq`). They sit on the key's
 /// own node, or on the collection inside it.
 fn key_collection_properties<W: AsRef<[u64]>>(
@@ -11860,9 +11883,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // in yq. Its text is empty, which would be written as `""`, and an alias to its anchor would
     // then read back as that. A block mapping's collection key is `write_yaml_block_field_key`'s.
     if flow {
-        let own_key = field.key_cursor();
-        if let Some(collection) = key_collection(own_key) {
-            let properties = key_collection_properties(own_key, collection);
+        if let Some((collection, properties)) = written_key_collection(field.key_cursor()) {
             let empty = collection.first_child().is_none();
             if !empty {
                 out.write_str("? ")?;
@@ -11959,9 +11980,7 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // #6496: a key that is a collection (`? - p`, `? {a: 1}`) is written as the key node it is, after
     // `? ` and with its lines one step in, as yq writes it. The text of such a key is empty, which
     // `write_yaml_field_key` would write as `""`.
-    let own_key = field.key_cursor();
-    if let Some(key_cursor) = key_collection(own_key) {
-        let properties = key_collection_properties(own_key, key_cursor);
+    if let Some((key_cursor, properties)) = written_key_collection(field.key_cursor()) {
         // An empty `[]` or `{}` is a simple key, which yq writes without the `? `.
         if key_cursor.first_child().is_none() {
             if !properties.is_empty() {
