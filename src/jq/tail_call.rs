@@ -37,8 +37,8 @@ use std::rc::Rc;
 
 use super::error::EvalError;
 use super::eval::{
-    bind_def_call, bind_def_call_body, def_call_depth_refusal, pipe_needs_path_context,
-    single_valued_pure, yields_at_most_one_value, Flow, PureWalk, MAX_LOOP_ROUNDS,
+    bind_def_call, bind_def_call_body, def_call_depth_refusal, loop_rounds,
+    pipe_needs_path_context, single_valued_pure, yields_at_most_one_value, Flow, PureWalk,
 };
 use super::expr::{BoundBody, Builtin, Expr, FuncDefData, ObjectKey, PipeStages, StringPart};
 use super::resolve::ModuleRun;
@@ -1314,14 +1314,14 @@ pub(crate) const MAX_LOOP_OUTPUTS: usize = 1 << 20;
 /// that is not recursive at all, whose one round emits a long range, is not.
 pub(crate) const OUTPUT_BUDGET_AFTER_ROUNDS: usize = 64;
 
-/// What a round that binds a body of its own is charged against [`MAX_LOOP_ROUNDS`], in
+/// What a round that binds a body of its own is charged against [`MAX_LOOP_ROUNDS`](super::eval::MAX_LOOP_ROUNDS), in
 /// rounds that bind none (#5379).
 pub(crate) const BOUND_ROUND_WEIGHT: usize = 16;
 
 /// What a tail loop may still spend (#5379).
 ///
 /// jq loops forever on `def f: f; f`, in constant memory. This stops it, with the
-/// refusal the nested form reached, after [`MAX_LOOP_ROUNDS`] rounds: the same
+/// refusal the nested form reached, after [`MAX_LOOP_ROUNDS`](super::eval::MAX_LOOP_ROUNDS) rounds: the same
 /// bound `until` and `while` keep for a loop that steps in place (#5292), counted
 /// from the start of each loop, and it cannot tell a loop that ends from one that
 /// does not. The outputs it emits ahead of its calls are bounded separately.
@@ -1336,7 +1336,7 @@ impl TailRounds {
     /// The budget of a loop that started at a call to `def`, which it is named for.
     pub(crate) fn new(def: &Rc<FuncDefData>) -> Self {
         Self {
-            rounds: MAX_LOOP_ROUNDS,
+            rounds: loop_rounds(),
             taken: 0,
             emitted: 0,
             def: Rc::clone(def),
@@ -1382,7 +1382,7 @@ pub(crate) fn outputs_refusal(name: &str, arity: usize) -> EvalError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jq::eval::{bind_def_call_body, install_def_calls};
+    use crate::jq::eval::{bind_def_call_body, install_def_calls, MAX_LOOP_ROUNDS};
     use crate::jq::parse;
 
     /// The definition of `def f: <body>; f`, as the evaluators hold it.

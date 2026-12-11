@@ -78,9 +78,48 @@ pub(super) fn configure() {
     configure_run(true);
 }
 
+/// The round cap of every loop (`path_mode::set_loop_rounds`, #8698), which a **debug build only**
+/// reads: a CLI test of a loop cap runs its boundary at 2^17 rounds, where the shipped 2^24 takes
+/// minutes unoptimised. Compiled out of a release build, as `SUCCINCTLY_DEBUG_JQ_WINDOW_BYTES` is
+/// (#7376). It bounds the shipped evaluators' loops as well as the machine's, so it is read whether
+/// the machine is on or not.
+#[cfg(debug_assertions)]
+const LOOP_ROUNDS_ENV: &str = "SUCCINCTLY_DEBUG_LOOP_ROUNDS";
+
+/// Set the round cap from [`LOOP_ROUNDS_ENV`], when it is set. A value that is not a number of
+/// rounds the library takes ends the run at exit 2, not ignored: a test of the small cap that ran
+/// at the shipped one would take minutes, and its rows that expect a refusal past the small cap
+/// would answer instead.
+#[cfg(debug_assertions)]
+fn install_loop_rounds() {
+    let Some(value) = std::env::var_os(LOOP_ROUNDS_ENV) else {
+        return;
+    };
+    let rounds = value
+        .to_str()
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<usize>().ok());
+    let refusal = match rounds.map(path_mode::set_loop_rounds) {
+        Some(Ok(())) => return,
+        Some(Err(range)) => format!(
+            "is not a number of rounds from {} to {}",
+            range.start(),
+            range.end()
+        ),
+        None => String::from("is not a number of rounds"),
+    };
+    eprintln!(
+        "succinctly: {LOOP_ROUNDS_ENV}={} {refusal} (a debug-build test knob, #8698)",
+        value.to_string_lossy()
+    );
+    std::process::exit(2);
+}
+
 /// The bounds and the logs of a run whose machine is `on`, for `succinctly jq` and `succinctly yq`
 /// alike.
 fn configure_run(on: bool) {
+    #[cfg(debug_assertions)]
+    install_loop_rounds();
     if on {
         install_memory_bound();
         install_collected_entries();

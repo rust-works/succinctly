@@ -63,9 +63,9 @@ use super::c_builtin_identity::{array_index, binop_keeps, format_keeps_input, ke
 use super::error::{dump_truncated_with, Control, EvalError};
 use super::eval::{
     apply_compare_op, arith_combine, arith_negate, compare_values, definition_zero_for,
-    is_tree_descending_f, iterations_refusal, named_depth_refusal, native_stack_exhausted,
-    owned_to_string, range_max_exceeded_error, recurse_max_items, recurse_node_cost,
-    recurse_value_size, shared_arg_depth_refusal, signed_number_repr,
+    is_tree_descending_f, iterations_refusal, loop_rounds, named_depth_refusal,
+    native_stack_exhausted, owned_to_string, range_max_exceeded_error, recurse_max_items,
+    recurse_node_cost, recurse_value_size, shared_arg_depth_refusal, signed_number_repr,
     with_native_stack_floor_lifted, EvalTag, JqSemantics, LoopCounters, QueryResult, YqSemantics,
     MAX_EMPTY_REPEAT_ROUNDS, MAX_EVAL_FRAMES, MAX_LOOP_ROUNDS, MAX_RANGE, MAX_RANGE_TOTAL,
     MAX_REPEAT_ROUNDS, REPEAT_WIDTH_BUDGET,
@@ -2402,6 +2402,16 @@ pub fn set_call_machine_memory_lazily(source: fn() -> Option<CallMachineProbe>) 
 #[doc(hidden)]
 pub fn set_call_machine_collected_entries(entries: usize) {
     vm::set_collected_entries(entries);
+}
+
+/// Set the round cap of every loop in the process (#8698): `while`/`until`, the shipped tail loops
+/// and the call machine's round and segment caps, which are 2^24 rounds unless this sets a number
+/// from 2^17 up. For the CLI tests of those caps, which run their boundaries in seconds at 2^17
+/// where 2^24 takes minutes in an unoptimised build; a debug build of `succinctly jq` sets it from
+/// `SUCCINCTLY_DEBUG_LOOP_ROUNDS`. A number outside the range is refused, with the range.
+#[doc(hidden)]
+pub fn set_loop_rounds(rounds: usize) -> Result<(), core::ops::RangeInclusive<usize>> {
+    super::eval::set_loop_rounds(rounds)
 }
 
 /// A memory probe of the call machine ([`set_call_machine_memory_lazily`]): what reads the bytes
@@ -6742,7 +6752,7 @@ impl<'e> Interp<'e> {
         sink: &mut Sink<'_>,
     ) -> R {
         let mut callee = callee;
-        let mut rounds = MAX_LOOP_ROUNDS;
+        let mut rounds = loop_rounds();
         // Rounds taken and outputs emitted ahead of the calls, for the output bound.
         let (mut taken, mut outputs) = (0usize, 0usize);
         // The def the loop started at, which a refusal is named for.

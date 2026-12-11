@@ -94111,6 +94111,64 @@ impl<'b> FoldBudget<'b> {
 /// (`until(false; [.[0]+1, .[1]+"x"])`) is not bounded in practice, as in jq.
 pub(crate) const MAX_LOOP_ROUNDS: usize = 1 << 24;
 
+/// The smallest round cap [`set_loop_rounds`] takes: 2^17 = 131,072. It stays above the bounds a
+/// loop meets beside its rounds, [`WHILE_UNTIL_MAX_STEPS`] (a `while`/`until`'s forks),
+/// [`MAX_EVAL_FRAMES`] (the depth the shipped route nests to, which the call machine's segment cap
+/// must not undercut) and [`MAX_REPEAT_ROUNDS`], so a loop meets them in the same order at either
+/// cap.
+pub(crate) const MIN_LOOP_ROUNDS: usize = 1 << 17;
+
+/// The round cap every evaluator starts a loop's count from ([`loop_rounds`]):
+/// [`MAX_LOOP_ROUNDS`] unless a test set a smaller one ([`set_loop_rounds`], #8698).
+static LOOP_ROUNDS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(MAX_LOOP_ROUNDS);
+
+/// The rounds one loop may run: [`MAX_LOOP_ROUNDS`], or what [`set_loop_rounds`] set. The
+/// `while`/`until` counters, the shipped tail loops (the value evaluator's and path mode's) and the
+/// call machine's round and segment caps all read it, so a test that lowers it compares them at one
+/// cap.
+#[inline]
+pub(crate) fn loop_rounds() -> usize {
+    LOOP_ROUNDS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set the round cap of every loop in the process to `rounds`, from [`MIN_LOOP_ROUNDS`] to
+/// [`MAX_LOOP_ROUNDS`] (#8698): the CLI tests of the cap run its boundary at 2^17 rounds, where the
+/// shipped 2^24 costs minutes in an unoptimised build. A value outside that range is refused, and
+/// the range is the error.
+pub(crate) fn set_loop_rounds(rounds: usize) -> Result<(), core::ops::RangeInclusive<usize>> {
+    let range = MIN_LOOP_ROUNDS..=MAX_LOOP_ROUNDS;
+    if !range.contains(&rounds) {
+        return Err(range);
+    }
+    LOOP_ROUNDS.store(rounds, core::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(test)]
+mod loop_rounds_tests {
+    use super::*;
+
+    /// The range [`set_loop_rounds`] takes, and the order of the bounds [`MIN_LOOP_ROUNDS`] stays
+    /// above. Only the shipped cap is stored, since the cap is the whole process's and the other unit
+    /// tests run beside this one.
+    #[test]
+    fn set_loop_rounds_takes_its_range_only_8698() {
+        assert!(MIN_LOOP_ROUNDS > WHILE_UNTIL_MAX_STEPS);
+        assert!(MIN_LOOP_ROUNDS > MAX_EVAL_FRAMES as usize);
+        assert!(MIN_LOOP_ROUNDS > MAX_REPEAT_ROUNDS);
+        for refused in [0, MIN_LOOP_ROUNDS - 1, MAX_LOOP_ROUNDS + 1, usize::MAX] {
+            assert_eq!(
+                set_loop_rounds(refused),
+                Err(MIN_LOOP_ROUNDS..=MAX_LOOP_ROUNDS),
+                "{refused}"
+            );
+        }
+        assert_eq!(set_loop_rounds(MAX_LOOP_ROUNDS), Ok(()));
+        assert_eq!(loop_rounds(), MAX_LOOP_ROUNDS);
+    }
+}
+
 /// The counters one `while`/`until` call charges (#5292).
 ///
 /// [`WHILE_UNTIL_MAX_STEPS`] bounds forks, not length (#534: `until(.>N;
@@ -94130,7 +94188,7 @@ pub(crate) struct LoopCounters {
 impl LoopCounters {
     pub(crate) fn new() -> Self {
         Self {
-            rounds: MAX_LOOP_ROUNDS,
+            rounds: loop_rounds(),
             forks: WHILE_UNTIL_MAX_STEPS,
         }
     }
