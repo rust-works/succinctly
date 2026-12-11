@@ -17372,10 +17372,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #8132: a lone key rename to a string answers each document on its own too, where the list
     // is not empty (checked once read, below).
     let key_rename = eval_all_key_rename_per_document(&program.expr);
-    // `-i` writes the one evaluation's results to the first file (#7042), so it never takes the
-    // per-document rewrite.
+    // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
+    // file the per-document route writes back, so a filter of a per-document shape takes the
+    // rewrite too (#8748); with several files it never does.
+    // The reports before any evaluation: `-i` keeps the file when one is added (#8748).
+    let reports_before_eval_all = sink.report_count();
     if args.eval_all
-        && !args.inplace
+        && (!args.inplace || (input_files.len() == 1 && per_document_by_shape))
         && !args.null_input
         && resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
         // #8054: or a `del()` of its own that selects by node metadata, which the owned value
@@ -18621,7 +18624,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             }
         }
     } else if args.eval_all && !eval_all_per_document {
-        let reports_before_eval_all = sink.report_count();
         // Handle --eval-all: evaluate the filter once over the list of every
         // document of every file, exposing `file_index`/`fileIndex`/`fi`
         // (#715). Input-gathering mirrors --slurp's DOM path (all_docs
