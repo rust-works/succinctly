@@ -306,6 +306,12 @@ pub enum EmptyDocument {
     MarkedAt(usize),
 }
 
+/// `<[u8]>::trim_ascii_start`, which is newer than the lint MSRV.
+fn skip_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let blank = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    &bytes[blank.unwrap_or(bytes.len())..]
+}
+
 /// Maximum nesting depth for recursively-parsed constructs (flow collections
 /// and inline `- - x` sequence-item chains). Bounds parser stack growth on
 /// pathological input like `[`×20000, which otherwise aborts the process with
@@ -630,8 +636,8 @@ struct Parser<'a, const HAS_CR: bool> {
     /// [`Self::set_pending_explicit_key`].
     pending_explicit_key_empty: bool,
 
-    /// The mark of the last empty explicit key written (#8709), one past its `?`.
-    empty_key_mark: usize,
+    /// Where the content of the last block scalar ends, for [`Self::last_token_end`] (#8709).
+    block_scalar_end: Option<usize>,
 
     /// The explicit keys still waiting for a value *behind* the one in
     /// [`Self::pending_explicit_key`], outermost first, as `(owner depth, empty)`
@@ -869,7 +875,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             explicit_key_scalar_start: None,
             explicit_key_node_closed: false,
             pending_explicit_key_empty: false,
-            empty_key_mark: 0,
+            block_scalar_end: None,
             pending_explicit_key_below: Vec::new(),
             nesting_depth: 0,
             flow_depth: 0,
@@ -3022,39 +3028,137 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn write_empty_explicit_key(&mut self, question: usize) {
         self.set_ib();
         self.claim_floated_comment_for_key();
-        self.empty_key_mark = question + 1;
-        self.mark_empty_node(self.empty_key_mark);
+        self.mark_empty_node(question + 1);
         self.write_bp_open();
         self.write_bp_close();
     }
 
-    /// Where yq marks the value of a pending explicit key that got no `:` (#8709): the token that
-    /// follows, at the cursor. A cursor left of the mapping's indentation closes it right there, and
-    /// for an empty key that value takes the key's own mark. At the end of the text a cursor that
-    /// closes nothing is go-yaml's stream-end token, a line past the last.
+    /// Where yq marks the value of a pending explicit key that got no `:` (#8709): go-yaml gives it
+    /// the mark of the token after the key. A sibling key is that token. Anything else closes the
+    /// mapping, which go-yaml marks where it stopped reading the last token, or by a comment at the
+    /// mapping's own column that follows it.
     fn missing_value_mark(&self) -> EmptyDocument {
-        let at = self.pos.min(self.input.len());
+        let len = self.input.len();
+        let at = self.pos.min(len);
         if !self.yq_mode {
             return EmptyDocument::MarkedAt(at);
         }
         let indent = self.indent_stack.last().copied().unwrap_or(0);
-        let column = self.input[..at]
-            .iter()
-            .rev()
-            .take_while(|&&b| !matches!(b, b'\n' | b'\r'))
-            .count();
-        if column < indent {
-            let at = if self.pending_explicit_key_empty {
-                self.empty_key_mark
-            } else {
-                at
-            };
-            EmptyDocument::MarkedAt(at)
-        } else if at == self.input.len() {
-            EmptyDocument::EndsAt(at)
+        let column = at - self.start_of_line(at);
+        let rest = &self.input[at..];
+        let marker = column == 0 && (rest.starts_with(b"---") || rest.starts_with(b"..."));
+        if at < len && column >= indent && !marker {
+            return EmptyDocument::MarkedAt(at);
+        }
+        let (end, reads_on) = self.last_token_end(at);
+        if let Some(line) = self.foot_comment_line(end, at, indent) {
+            EmptyDocument::MarkedAt(line + indent + 1)
+        } else if column < indent {
+            let mut stop = end;
+            while reads_on && stop < at && self.input[stop].is_ascii_whitespace() {
+                stop += 1;
+            }
+            EmptyDocument::MarkedAt(stop)
+        } else if at == len {
+            EmptyDocument::EndsAt(len)
         } else {
             EmptyDocument::MarkedAt(at)
         }
+    }
+
+    fn start_of_line(&self, at: usize) -> usize {
+        self.input[..at]
+            .iter()
+            .rposition(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(0, |newline| newline + 1)
+    }
+
+    /// The end of the last token before `at`, with its same-line comment, and whether go-yaml read
+    /// on from there to the next token or comment: its plain and block scalars do (#8709).
+    fn last_token_end(&self, at: usize) -> (usize, bool) {
+        let before = |mut end: usize| {
+            while end > 0 && self.input[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            end
+        };
+        if let Some(block) = self.block_scalar_end {
+            let end = before(block.min(at));
+            let mut rest = skip_ascii_whitespace(&self.input[end..at]);
+            while rest.first() == Some(&b'#') {
+                let line = rest.iter().position(|&b| matches!(b, b'\n' | b'\r'));
+                rest = skip_ascii_whitespace(&rest[line.unwrap_or(rest.len())..]);
+            }
+            if rest.is_empty() {
+                return (end, true);
+            }
+        }
+        let mut end = before(at);
+        loop {
+            let start = self.start_of_line(end);
+            let line = skip_ascii_whitespace(&self.input[start..end]);
+            if line.first() == Some(&b'#') {
+                end = before(start);
+                continue;
+            }
+            let comment = line
+                .windows(2)
+                .any(|pair| matches!(pair[0], b' ' | b'\t') && pair[1] == b'#');
+            let mut words = line.rsplit(|&b| matches!(b, b' ' | b'\t'));
+            let word = words.next().unwrap_or_default();
+            // A `?` or `-` is an indicator only after other indicators: `a ?` is a plain scalar.
+            let indicators =
+                matches!(word, b"?" | b"-") && words.all(|word| matches!(word, b"" | b"?" | b"-"));
+            let stops = comment
+                || matches!(line.last(), Some(b'"' | b'\'' | b']' | b'}' | b':'))
+                || matches!(word, [b'&' | b'*' | b'!', ..])
+                || indicators;
+            return (end, !stops);
+        }
+    }
+
+    /// The start of the comment line after the token ending at `end`, if that comment sits at the
+    /// mapping's column `indent` or one right of it. At the end of a top-level mapping, a blank line
+    /// after comments that none precedes takes this back (#8709).
+    fn foot_comment_line(&self, end: usize, at: usize, indent: usize) -> Option<usize> {
+        let next_line = |from: usize| {
+            let line_break = self.input[from..at]
+                .iter()
+                .position(|&b| matches!(b, b'\n' | b'\r'))?;
+            let mut next = from + line_break + 1;
+            if self.input[next - 1] == b'\r' && self.input.get(next) == Some(&b'\n') {
+                next += 1;
+            }
+            Some(next)
+        };
+        let first_byte = |mut from: usize| {
+            while from < at && matches!(self.input[from], b' ' | b'\t') {
+                from += 1;
+            }
+            (from < at).then(|| (from, self.input[from]))
+        };
+        let first = next_line(end)?;
+        let mut line = first;
+        let hash = loop {
+            match first_byte(line)? {
+                (_, b'\n' | b'\r') => line = next_line(line)?,
+                (hash, b'#') => break hash,
+                _ => return None,
+            }
+        };
+        if hash - line != indent && hash - line != indent + 1 {
+            return None;
+        }
+        if line == first && indent == 0 && at == self.input.len() {
+            let mut after = next_line(hash);
+            while let Some(start) = after {
+                if matches!(first_byte(start), Some((_, b'\n' | b'\r'))) {
+                    return None;
+                }
+                after = next_line(start);
+            }
+        }
+        Some(line)
     }
 
     /// Write a type bit: 0 = mapping, 1 = sequence.
@@ -9937,6 +10041,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // scalar, as with an auto-detected one: `|2` / `---` is not a scalar that swallows
                 // the marker (#5067). `find_block_scalar_end` never looks at the first line.
                 self.refuse_column0_text_below_marker_header()?;
+                self.block_scalar_end = Some(self.pos);
                 self.set_bp_text_end_position(self.pos);
                 self.write_bp_close();
                 self.skip_unicode_empty_lines();
@@ -9954,6 +10059,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // line, not this scalar — use the no-capture variant
                     // (#710, see `set_bp_text_end_position`'s doc comment).
                     self.refuse_column0_text_below_marker_header()?;
+                    self.block_scalar_end = Some(self.pos);
                     self.set_bp_text_end_position(self.pos);
                     self.write_bp_close();
                     self.skip_unicode_empty_lines();
@@ -9964,6 +10070,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Consume content lines
         let content_end = self.consume_block_scalar_content(content_indent, header.chomping)?;
+        self.block_scalar_end = Some(content_end);
 
         // Close the block scalar node. `self.pos` has been advanced past the
         // block region (potentially past blank lines or a following
