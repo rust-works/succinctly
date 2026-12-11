@@ -42,3 +42,10 @@ fn the_neighbouring_shapes_are_unchanged() {
         assert_eq!(read(doc), (expected.to_string(), 0), "{doc:?}");
     }
 }
+
+#[test]
+fn a_mapping_on_the_marker_line_still_refuses_a_dedented_list() {
+    // yq refuses this document too.
+    let (_, code) = read("--- k:\n  - x: >\n       b: 2\n");
+    assert_ne!(code, 0);
+}
