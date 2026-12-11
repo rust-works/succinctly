@@ -8165,6 +8165,10 @@ A write through `..` reaches an anchored node once too (#4223): `(.. | select(ta
 is `p: 2, q: 3` in yq and was `p: 3, q: 4` here, the shared node incremented twice. The paths a `..`
 resolves below an alias position that is still its anchor's copy are not targets
 (`alias_identity::drop_below_alias`); explicit paths through an alias are, as before (yq's rule 6).
+A `del` follows the same rule, and an explicit step before the `..` or after it still follows an alias (#8480).
+A `del` that selects by `tag` or `type` reads an alias node's own tag, `""`.
+A write that selects by them, and a `del` or write that selects by the node's value or members (`. == 1`, `has("p")`), still reads through the alias position `..` or `.[]` lists, so it can delete or write an alias key that yq leaves.
+A `del` also still goes into an alias for `...`, and where the target holds more than one `..` or a comma or other stage in the same pipe as the `..` (`del((.y, .x) | .. | select(. == 2))`).
 
 Still diverging: a `..` write behind a navigation stage
 (`.y | (.. | select(tag == "!!int")) |= . + 5`) still goes into an alias node inside the navigated

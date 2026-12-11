@@ -2186,7 +2186,15 @@ pub mod alias_identity {
     /// Not [`redirect_paths`]: an explicit path through an alias (`.copy.p`, `.[] .p`) is yq's
     /// rule 6 and accumulates; only the paths a `..` produced are the descent's to drop, so the
     /// caller hands in exactly those.
-    pub(crate) fn below_alias(paths: &[Expr], doc: &OwnedValue) -> Vec<Expr> {
+    ///
+    /// `walked` is the `(before, after)` of the target's explicit steps around its `..` (#8480):
+    /// yq follows an alias on an explicit step (`.copy.k | ..`, `.. | .[0]`), so only an alias
+    /// at depth `before` or below, with a step of the descent's own still after it, hides a path.
+    pub(crate) fn below_alias(
+        paths: &[Expr],
+        doc: &OwnedValue,
+        walked: (usize, usize),
+    ) -> Vec<Expr> {
         with_table(|table| {
             // Alias positions as byte keys, so each path is walked once instead of compared
             // against every alias at every step.
@@ -2201,7 +2209,7 @@ pub mod alias_identity {
                 .collect();
             paths
                 .iter()
-                .filter(|path| is_below_alias(path, doc, &anchors))
+                .filter(|path| is_below_alias(path, doc, &anchors, walked))
                 .cloned()
                 .collect()
         })
@@ -2240,9 +2248,12 @@ pub mod alias_identity {
         path: &Expr,
         doc: &OwnedValue,
         anchors: &std::collections::HashMap<Vec<u8>, &[OwnedValue]>,
+        (before, after): (usize, usize),
     ) -> bool {
         let mut components = Vec::new();
         push_path_components(&mut components, path);
+        // The depth the descent's own part of the path ends at.
+        let walked_to = components.len().saturating_sub(after);
         let mut prefix: Vec<OwnedValue> = Vec::new();
         let mut key: Vec<u8> = Vec::new();
         for (i, component) in components.iter().enumerate() {
@@ -2266,13 +2277,28 @@ pub mod alias_identity {
                 return false;
             }
             prefix.push(step);
-            let is_proper_prefix = i + 1 < components.len();
-            if is_proper_prefix {
-                if let Some(def) = anchors.get(&key) {
-                    if same_node(doc, &prefix, def) {
-                        return true;
-                    }
-                }
+            let depth = i + 1;
+            if depth >= walked_to {
+                break;
+            }
+            let Some(def) = anchors.get(&key) else {
+                continue;
+            };
+            if !same_node(doc, &prefix, def) {
+                continue;
+            }
+            if depth >= before {
+                return true;
+            }
+            // An explicit step goes through this alias. The table names the aliases inside the
+            // anchor's node by the anchor's position, so the rest of the path is read from there.
+            prefix = def.to_vec();
+            key.clear();
+            if !def
+                .iter()
+                .all(|step| push_step_key(&mut key, step).is_some())
+            {
+                return false;
             }
         }
         false
@@ -3251,7 +3277,11 @@ pub mod alias_identity {
         Err(paths)
     }
 
-    pub(crate) fn below_alias(_paths: &[Expr], _doc: &OwnedValue) -> Vec<Expr> {
+    pub(crate) fn below_alias(
+        _paths: &[Expr],
+        _doc: &OwnedValue,
+        _walked: (usize, usize),
+    ) -> Vec<Expr> {
         Vec::new()
     }
 
@@ -91937,10 +91967,11 @@ fn resolve_dynamic_indexes<S: EvalSemantics>(
     // target. Checked only when a write installed an alias table, and then only for a target
     // that holds a recursive descent.
     if S::TAG == EvalTag::Yq && alias_identity::active() && holds_recursive_descent(expr) {
-        let dropped = descent_paths_below_alias::<S>(expr, input, defer_trailing_iterate);
+        let dropped =
+            descent_paths_below_alias::<S>(expr, input, defer_trailing_iterate, Some((0, 0)));
         if !dropped.is_empty() {
             let (Ok(paths) | Err((paths, _))) = &mut resolved;
-            remove_first_occurrences(paths, &dropped);
+            remove_first_occurrences(paths, &dropped, |path| Cow::Borrowed(path));
         }
     }
     resolved
@@ -91959,7 +91990,11 @@ type PathCounts = BTreeMap<Vec<u8>, usize>;
 /// multiset, so a path that is listed twice loses one entry per mention, as the scan did; any
 /// other shape is matched by equality, which stays a scan (the paths a `..` resolves are all of
 /// the first kind).
-fn remove_first_occurrences(paths: &mut Vec<Expr>, gone: &[Expr]) {
+fn remove_first_occurrences<T>(
+    items: &mut Vec<T>,
+    gone: &[Expr],
+    path_of: fn(&T) -> Cow<'_, Expr>,
+) {
     let mut keyed = PathCounts::default();
     let mut unkeyed: Vec<&Expr> = Vec::new();
     for path in gone {
@@ -91969,7 +92004,8 @@ fn remove_first_occurrences(paths: &mut Vec<Expr>, gone: &[Expr]) {
         }
     }
     let keyed_any = !keyed.is_empty();
-    paths.retain(|path| {
+    items.retain(|item| {
+        let path = &*path_of(item);
         if keyed_any {
             if let Some(count) = static_path_key(path).and_then(|key| keyed.get_mut(&key)) {
                 if *count > 0 {
@@ -92039,27 +92075,62 @@ fn holds_recursive_descent(expr: &Expr) -> bool {
     })
 }
 
+/// The `(before, after)` counts of explicit path steps around the one recursive descent of
+/// `target` (#8480), for [`alias_identity::below_alias`]. `None` for any other shape: only
+/// field, index and iterate steps and `select`s can be counted on either side of the descent.
+fn descent_explicit_steps(target: &Expr) -> Option<(usize, usize)> {
+    let mut components = Vec::new();
+    push_path_components(&mut components, target);
+    let (mut before, mut after, mut descents) = (0, 0, 0);
+    for component in &components {
+        let (step, _) = unwrap_path_component(component);
+        if is_descent_stage(step) && holds_recursive_descent(step) {
+            descents += 1;
+            continue;
+        }
+        match step {
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
+                if descents == 0 {
+                    before += 1;
+                } else {
+                    after += 1;
+                }
+            }
+            Expr::Identity | Expr::Builtin(Builtin::Select(_)) => {}
+            _ => return None,
+        }
+    }
+    (descents == 1).then_some((before, after))
+}
+
 /// The paths a recursive descent in `expr` resolves below an alias position (#4223), one entry
 /// per path, so that the caller removes exactly those from the combined list. A comma is taken
 /// member by member: an explicit path beside a `..` (`(.copy.p, ..) |= f`) is not the descent's.
+///
+/// `uncounted` is the answer for a member whose explicit steps cannot be counted
+/// ([`descent_explicit_steps`]): the steps to assume, or `None` to drop none of its paths.
 fn descent_paths_below_alias<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
     defer_trailing_iterate: bool,
+    uncounted: Option<(usize, usize)>,
 ) -> Vec<Expr> {
     if let Expr::Comma(members) = unwrap_paren(expr) {
         return members
             .iter()
             .flat_map(|member| {
-                descent_paths_below_alias::<S>(member, input, defer_trailing_iterate)
+                descent_paths_below_alias::<S>(member, input, defer_trailing_iterate, uncounted)
             })
             .collect();
     }
     if !holds_recursive_descent(expr) {
         return Vec::new();
     }
+    let Some(walked) = descent_explicit_steps(expr).or(uncounted) else {
+        return Vec::new();
+    };
     match resolve_dynamic_indexes_all::<S>(expr, input, defer_trailing_iterate) {
-        Ok(paths) => alias_identity::below_alias(&paths, input),
+        Ok(paths) => alias_identity::below_alias(&paths, input, walked),
         Err(_) => Vec::new(),
     }
 }
@@ -111357,13 +111428,26 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *before* they are flattened, and both of the flag-shaped exceptions it
     // used to ask its sibling for (#1651's document-root short-circuit,
     // #1764's no-`Untracked::Skip` rule) live there now.
-    let resolved = match resolve_del_path_branches::<S>(path_expr, &result) {
+    let mut resolved = match resolve_del_path_branches::<S>(path_expr, &result) {
         Ok(resolved) => resolved,
         // `?` swallows only a genuine error; a halt always escapes — see the
         // matching comment in `eval_assign` (#791).
         Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
         Err(escape) => return escape.into(),
     };
+    // #8480: yq's `..` does not go into an alias node, so what it resolves below one is not
+    // deleted, as it is not written (#4223): `del(.. | select(. == 2))` over `x: &a [1, 2, 3]`
+    // / `y: *a` removes `2` once, not once more through `y`.
+    if S::TAG == EvalTag::Yq && alias_identity::active() && holds_recursive_descent(path_expr) {
+        if let DelPaths::Branches(branches) = &mut resolved {
+            let dropped = descent_paths_below_alias::<S>(path_expr, &result, false, None);
+            if !dropped.is_empty() {
+                remove_first_occurrences(branches, &dropped, |branch| {
+                    Cow::Owned(Expr::pipe(branch.path.to_vec()))
+                });
+            }
+        }
+    }
     // No path at all -- `del(empty)`, or yq's all-identical-literal no-op
     // (#3207): the input comes back unchanged. Said here rather than left to
     // the per-path walk below.
@@ -189540,7 +189624,11 @@ mod tests {
                 dynamic.clone(),
                 b.clone(),
             ];
-            remove_first_occurrences(&mut paths, &[a0.clone(), b.clone(), dynamic.clone()]);
+            remove_first_occurrences(
+                &mut paths,
+                &[a0.clone(), b.clone(), dynamic.clone()],
+                |path| Cow::Borrowed(path),
+            );
             // One `a[0]`, the first `b` (not the optional one) and the first dynamic path went.
             assert_eq!(paths, vec![a0, optional_b, a1, dynamic, b]);
         }
