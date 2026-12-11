@@ -9174,6 +9174,15 @@ Matching either needs a string that can hold bytes that are not UTF-8, or the su
   yq says `Error: open nope.exp: no such file or directory`; this says `failed to read split expression file: nope.exp`, with the cause.
   Both exit 1 and write nothing.
 
+## A quoted `"<<"` key is a string to lookups and `.[]`, and still merges in owned values ([#8740](https://github.com/rust-works/succinctly/issues/8740))
+
+yq follows a merge by the key's tag, so `"<<"`, `'<<'` and `!!str <<` are string keys to a lookup, to `.[]` and to a write, and merge only in its JSON encoder and `explode`.
+`succinctly yq` agrees for lookups, `.[]`, `map(f)`, JSON output of a document node and `explode`.
+A value that is materialized still merges such a key, because an owned value does not record how its key was spelled:
+
+- A write (`.z = 1`), `$x`, a construction (`{"w": .m}`), `sort_keys`, `to_entries`, `with_entries`, `map_values`, `pick`, `omit`, `+`, `*` and `contains` list the merged members where yq lists the `"<<"` entry, so a write prints them in place of the key.
+- `tojson`, `@props` and `explode` merge a quoted key whose value is written in place (`"<<": {a: 1}`), which yq's leave out.
+
 ## `--yaml-fix-merge-anchor-to-spec` reads a `<<` as yq does under the flag ([#7025](https://github.com/rust-works/succinctly/issues/7025)), with these differences
 
 The flag changes three expansions of a `<<` in yq, and `succinctly yq --yaml-fix-merge-anchor-to-spec` matches all three (`tests/yq_cli/i7025_merge_anchor_to_spec.rs`, 300 rows from yq v4.53.3, and about 10,000 more from a random-document fuzz over `.t`, `.t.k`, `.t[]`, `[.t[] | key]`, `.t | tojson` and `explode(.)` with no difference).
