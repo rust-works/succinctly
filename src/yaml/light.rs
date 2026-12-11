@@ -22703,8 +22703,9 @@ plain: hello
                 assert_eq!(first_refused_merge_source(mapping, true, &mut walked), None);
                 mapping = field_8670(mapping, "n");
             }
-            // Each level's mapping, its key's mapping and the `{z: 3}` in it, and `m` once.
-            assert_eq!(merge_walk_count::take(), 3 * depth + 1, "depth {depth}");
+            // Each level's mapping, its key's mapping and the `{z: 3}` in it, the last level's
+            // `{end: 1}`, and `m` once. Walking each level afresh would cost the square of `depth`.
+            assert_eq!(merge_walk_count::take(), 3 * depth + 2, "depth {depth}");
         }
     }
 
