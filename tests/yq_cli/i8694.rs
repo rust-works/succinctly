@@ -52,11 +52,7 @@ fn comment_above_a_value_below_its_dash_8694() -> Result<()> {
         ("- # h\n  x\n", ".[0]", "\"# h\\nx\\n\"\n"),
         ("# above\n-\n  # h\n  x\n", ".[0]", "\"# h\\nx\\n\"\n"),
         ("# above\n-\n  # h\n  [1]\n", ".[0]", "\"# h\\n[1]\\n\"\n"),
-        (
-            "- # d\n  # h\n  [1]\n- 2\n",
-            ".[0]",
-            "\"# d\\n# h\\n[1]\\n\"\n",
-        ),
+        ("- # d\n  # h\n  x\n- 2\n", ".[0]", "\"# d\\n# h\\nx\\n\"\n"),
     ])
 }
 
@@ -65,5 +61,23 @@ fn a_value_on_its_keys_line_takes_no_comment_from_above_8694() -> Result<()> {
     assert_rows(&[
         ("# own\na: x\nb: 2\n", ".b", "\"2\\n\"\n"),
         ("a: x\n  # f\nb: 2\n", ".a", "\"x\\n\"\n"),
+    ])
+}
+
+#[test]
+fn a_line_printed_elsewhere_is_not_repeated_8694() -> Result<()> {
+    assert_rows(&[
+        // `# h` is the item's foot, and stays below it.
+        (
+            "- 0\n-\n  # h\n\n  # i\n  x\n",
+            ".[1]",
+            "\"# i\\nx\\n# h\\n\"\n",
+        ),
+        // The pair of a flow sequence keeps its comment inside.
+        (
+            "[\n  # h\n  k: v]\n",
+            ".[0]",
+            "\"{\\n  # h\\n  k: v}\\n\"\n",
+        ),
     ])
 }

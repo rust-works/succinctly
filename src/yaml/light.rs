@@ -3575,9 +3575,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// `to_yaml` of the node writes them (#8694). The index keeps them where the document's own
     /// writers print them, on what follows the value, so they are read from the text.
     ///
+    /// For a scalar or alias these are its whole head. For a flow collection they are the ones its
+    /// writer does not print itself: not the comment on the dash, nor a line the node or its dash
+    /// holds. A line the node holds as its foot is left out of both.
+    ///
     /// Empty for a document's content (whose head the index has), for a block collection (whose
-    /// first entry holds such lines) and for a null with no text. Lines [`Self::head_comment_raw`]
-    /// returns for this node are left out.
+    /// first entry holds such lines), for the pair of a flow sequence (`[k: v]`, likewise) and for
+    /// a null with no text.
     fn deferred_head_comment_lines(&self) -> Vec<String> {
         let node = self.resolve_bare_seq_item();
         let collection = node.is_container();
@@ -3597,6 +3601,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 .rposition(|&b| b == b'\n')
                 .map_or(0, |newline| newline + 1)
         };
+        if collection && !matches!(text.get(pos), Some(b'[' | b'{')) {
+            return Vec::new();
+        }
         // Blanks and the node's anchor and tag only.
         let properties_only = |bytes: &[u8]| {
             bytes
@@ -3609,11 +3616,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         }
         // A collection's writer prints what its item's bare `-` holds as well (#8498, #4256).
         let wrapper = node.sequence_item_wrapper().filter(|_| collection);
-        let stored = |at: usize| {
-            [Some(node), wrapper].into_iter().flatten().any(|holder| {
-                let ranges = holder.index.get_head_comments(holder.bp_pos);
-                ranges.iter().any(|&(from, _)| from as usize == at)
-            })
+        let holds =
+            |ranges: &[(u32, u32)], at: usize| ranges.iter().any(|&(from, _)| from as usize == at);
+        let printed_elsewhere = |at: usize| {
+            holds(node.index.get_foot_comments(node.bp_pos), at)
+                || collection
+                    && [Some(node), wrapper]
+                        .into_iter()
+                        .flatten()
+                        .any(|holder| holds(holder.index.get_head_comments(holder.bp_pos), at))
         };
         // Built from the value upwards, then reversed.
         let mut lines: Vec<String> = Vec::new();
@@ -3637,7 +3648,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         .iter()
                         .position(|&b| b == b'#')
                         .unwrap_or(0);
-                if !stored(at) {
+                if !printed_elsewhere(at) {
                     push(&mut lines, &mut blank, line);
                 }
             } else if !properties_only(line) {
