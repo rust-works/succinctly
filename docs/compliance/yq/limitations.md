@@ -1052,7 +1052,7 @@ yq measures the columns of a `--- ` marker line as if the marker were not there,
 `--- - x: >` / blank / `  b: 1` is `[{"x":"","b":1}]` in yq, as `- x: >` / blank / `  b: 1` is in both, and `succinctly yq` refuses it with `inconsistent indentation` (the dedent check, `mapping_under_mapping_gap_reaches`, sees `b` at column 2 under a `-` at column 4).
 The YAML spec does not allow a block mapping on a marker line, and yq refuses one with any other value (`--- - x: 1` / `  b: 2` and `--- x: 1` / `b: 2` are `mapping values are not allowed in this context` in both), so only a block scalar value gets that far.
 Reading it as yq does means subtracting the marker prefix in the parser's indent stack, in the block scalar's base indent (`src/yaml/parser.rs` and `src/yaml/light.rs`) and in the gap checks, a change to indentation tracking for input the spec forbids and no real document holds, so the refusal is recorded here rather than fixed (#6996).
-A deeper line under the same header is a different matter: `--- - x: >` / blank / `      b: 2` is `[{"x":"b: 2\n","b":2}]` here, the text read as the scalar's and as an entry, where yq reads `[{"x":"b: 2\n"}]`, and that silent duplication stays open as a bug in #6996.
+A deeper line under the same header is the scalar's text, as in yq: `--- - x: >` / blank / `      b: 2` is `[{"x":"b: 2\n"}]`.
 
 ## Open divergences (bugs, not decisions)
 

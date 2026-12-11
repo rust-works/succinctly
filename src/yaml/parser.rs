@@ -9844,9 +9844,33 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// The width of the `--- ` ahead of the node on `pos`'s line, `0` on any other line.
+    ///
+    /// yq measures the columns of such a line as though the marker were not there (#6996): under
+    /// `--- - x: >` the key stands at column 2, so a line at column 6 is the scalar's text, and
+    /// reading it against the key's real column made it an entry of the mapping as well.
+    fn marker_line_offset(&self, pos: usize) -> usize {
+        let line_start = self.input[..pos]
+            .iter()
+            .rposition(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(0, |at| at + 1);
+        let line = &self.input[line_start..pos];
+        match line.strip_prefix(b"---") {
+            Some(rest) if matches!(rest.first(), Some(b' ' | b'\t')) => {
+                let blanks = rest
+                    .iter()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
+                3 + blanks
+            }
+            _ => 0,
+        }
+    }
+
     /// Parse a block scalar (| or >) including all content lines.
     fn parse_block_scalar(&mut self, base_indent: usize) -> Result<(), YamlError> {
         self.block_header_pos = self.pos;
+        let base_indent = base_indent.saturating_sub(self.marker_line_offset(self.pos));
         // Mark the indicator position
         self.set_ib();
         self.write_bp_open();
