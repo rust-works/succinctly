@@ -94118,6 +94118,11 @@ pub(crate) const MAX_LOOP_ROUNDS: usize = 1 << 24;
 /// cap.
 pub(crate) const MIN_LOOP_ROUNDS: usize = 1 << 17;
 
+const _: () = assert!(MIN_LOOP_ROUNDS > WHILE_UNTIL_MAX_STEPS);
+const _: () = assert!(MIN_LOOP_ROUNDS > MAX_EVAL_FRAMES as usize);
+const _: () = assert!(MIN_LOOP_ROUNDS > MAX_REPEAT_ROUNDS);
+const _: () = assert!(MIN_LOOP_ROUNDS < MAX_LOOP_ROUNDS);
+
 /// The round cap every evaluator starts a loop's count from ([`loop_rounds`]):
 /// [`MAX_LOOP_ROUNDS`] unless a test set a smaller one ([`set_loop_rounds`], #8698).
 static LOOP_ROUNDS: core::sync::atomic::AtomicUsize =
@@ -94149,14 +94154,11 @@ pub(crate) fn set_loop_rounds(rounds: usize) -> Result<(), core::ops::RangeInclu
 mod loop_rounds_tests {
     use super::*;
 
-    /// The range [`set_loop_rounds`] takes, and the order of the bounds [`MIN_LOOP_ROUNDS`] stays
-    /// above. Only the shipped cap is stored, since the cap is the whole process's and the other unit
-    /// tests run beside this one.
+    /// The range [`set_loop_rounds`] takes (the bounds [`MIN_LOOP_ROUNDS`] stays above are checked
+    /// where it is defined). Only the shipped cap is stored, since the cap is the whole process's and
+    /// the other unit tests run beside this one.
     #[test]
     fn set_loop_rounds_takes_its_range_only_8698() {
-        assert!(MIN_LOOP_ROUNDS > WHILE_UNTIL_MAX_STEPS);
-        assert!(MIN_LOOP_ROUNDS > MAX_EVAL_FRAMES as usize);
-        assert!(MIN_LOOP_ROUNDS > MAX_REPEAT_ROUNDS);
         for refused in [0, MIN_LOOP_ROUNDS - 1, MAX_LOOP_ROUNDS + 1, usize::MAX] {
             assert_eq!(
                 set_loop_rounds(refused),
