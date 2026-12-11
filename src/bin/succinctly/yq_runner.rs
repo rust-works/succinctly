@@ -11791,6 +11791,24 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
     }
 }
 
+/// Whether `expr` is a pipe of shape-preserving writes followed by stages that only read
+/// (`.copy.p = 9 | .base`, #8717): the writes go through the document's aliases as a write on
+/// its own does, so a later stage reads what they left. An `eval(..)` in the tail can hold a
+/// write that is not visible here, so it keeps the tail out.
+fn writes_then_reads(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let Some(last_write) = stages.iter().rposition(|stage| holds_write(stage)) else {
+        return false;
+    };
+    let (writes, reads) = stages.split_at(last_write + 1);
+    !reads.is_empty()
+        && !reads
+            .iter()
+            .any(|stage| jq::walk::contains_builtin(stage, |b| matches!(b, Builtin::EvalExpr(..))))
+        && is_alias_sensitive_assign(&pipe_of(writes))
+}
+
 /// `expr` as a write followed by a *static navigation* tail (`.a.b = "y" | .a`), split into the
 /// write prefix, the tail, and the [`TreeStep`] path the tail walks (#2706); `None` for any other
 /// shape.
@@ -12786,6 +12804,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // any other (#1247): report it and yield no documents, exactly as the
     // `GenericResult::Error` arm below does.
     let has_aliases = cursor.index().has_aliases();
+    let whole_write = is_alias_sensitive_assign(expr);
     // #1982 (code review): cursor-aware, not `generic_to_owned::<YqSemantics, _>(&cursor.value())`
     // -- the same "real cursor in scope but discarded" shape as the two sites
     // this PR fixed, so a tag-forced value's own pristine snapshot doesn't
@@ -12794,7 +12813,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // way, since #1351's `alias_identity` live-mirroring already produces a
     // correct value before this snapshot's own comparison runs) -- fixed
     // anyway since it costs nothing and closes the same gap defensively.
-    let alias_sync_ctx = match (is_alias_sensitive_assign(expr) && has_aliases)
+    let alias_sync_ctx = match (has_aliases && (whole_write || writes_then_reads(expr)))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
     {
         Some(pristine) => {
@@ -13366,7 +13385,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    if let Some((pristine, groups, merged)) = &alias_sync_ctx {
+    // Only where each result is the written document: what a later stage read out of it is
+    // already what the writes left (#8717).
+    if let Some((pristine, groups, merged)) = alias_sync_ctx.as_ref().filter(|_| whole_write) {
         if let Ok(docs) = &mut docs {
             for (value, _comments) in docs.iter_mut() {
                 sync_merged_members(value, pristine, merged);
