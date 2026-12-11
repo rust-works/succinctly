@@ -5865,13 +5865,17 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
 }
 
 /// `tree` of a write that turned the scalar root of a later document into a collection, with the
-/// comments around that root (#8753): `# c` / `null` written `.a = 1` is `# c` / `a: 1`. yq holds
+/// comment above that root (#8753): `# c` / `null` written `.a = 1` is `# c` / `a: 1`. yq holds
 /// them on the node and its encoder writes them for a collection and not for a scalar, so the
 /// pristine tree of a later scalar root carries none ([`to_owned_with_comments`]). The first
 /// document's are its header, which that tree keeps.
+///
+/// Only the head, and only for a root that writes a scalar. The index can hold a neighbouring
+/// document's lines as the foot, and as the head of an empty document.
 fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     pristine: &OwnedValue,
+    pristine_tree: &CommentTree,
     result: &OwnedValue,
     mut tree: CommentTree,
 ) -> CommentTree {
@@ -5879,6 +5883,7 @@ fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     // The index builds the stream's table of document starts, so it is asked last.
     if !collection(pristine)
         && collection(result)
+        && pristine_tree.meta().spelling() != Some("")
         && DocumentCursor::document_has_standalone_comments(cursor)
         && DocumentCursor::is_document_content(cursor)
         && DocumentCursor::document_index(cursor).is_some_and(|index| index > 0)
@@ -5886,7 +5891,7 @@ fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
         let meta = tree.meta();
         *tree.meta_mut() = meta.with_head_foot(
             DocumentCursor::head_comment_raw(cursor),
-            DocumentCursor::foot_comment_raw(cursor),
+            meta.foot_comment().to_vec(),
         );
     }
     tree
@@ -13196,8 +13201,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             });
         }
         let comments = match presentation_sync_ctx.as_ref() {
-            Some((pristine, _)) => {
-                let comments = with_later_scalar_root_comments(&cursor, pristine, &v, comments);
+            Some((pristine, tree)) => {
+                let comments =
+                    with_later_scalar_root_comments(&cursor, pristine, tree, &v, comments);
                 without_scalar_root_head_after_bom(&cursor, &v, comments)
             }
             None => comments,

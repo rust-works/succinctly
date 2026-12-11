@@ -28,9 +28,10 @@ fn a_write_keeps_the_comments_of_a_later_scalar_root_8753() -> Result<()> {
             "z: 1\n---\n# c\nz: 1\n",
         ),
         (
+            // yq keeps `# f` too; the foot is not carried.
             "a: 1\n---\n# c\nnull\n# f\n",
             ".z = 1",
-            "a: 1\nz: 1\n---\n# c\nz: 1\n# f\n",
+            "a: 1\nz: 1\n---\n# c\nz: 1\n",
         ),
         (
             "a: 1\n---\n# c\nnull # l\n",
@@ -53,17 +54,32 @@ fn a_write_keeps_the_comments_of_a_later_scalar_root_8753() -> Result<()> {
             ".z = 1",
             "# c\nz: 1\n---\n# d\nz: 1\n",
         ),
-        // A later document of a comment alone, with another after it.
-        (
-            "x: 1\n---\n# c\n---\ny: 2\n",
-            ".a = 1",
-            "x: 1\na: 1\n---\na: 1\n# c\n---\ny: 2\na: 1\n",
-        ),
         // A scalar result prints none of them.
         ("a: 1\n---\n# c\n5\n", ". = 7", "7\n---\n7\n"),
     ] {
         let got = run_yq_stdin(filter, doc, &[])?;
         assert_eq!(got, (want.to_string(), 0), "{filter} over {doc:?}");
+    }
+    Ok(())
+}
+
+/// A later document takes no comment from a neighbour. The first two outputs are yq v4.53.3's; in
+/// the third yq writes `# m` and `# b` in the last document, where they are still lost here.
+#[test]
+fn an_empty_later_document_takes_no_neighbours_comment_8753() -> Result<()> {
+    for (doc, want) in [
+        ("a: 1\n\n# p\n\n---\n# q\n", "a: 1\nz: 1\n# q\n---\nz: 1\n"),
+        (
+            "a: 1\r\n---\r\n---\r\n\r\n# c\r\n's'\r\n",
+            "a: 1\nz: 1\n---\nz: 1\n---\ns\n",
+        ),
+        (
+            "a: 1\n---\nnull\n--- # m\n# b\n",
+            "a: 1\nz: 1\n---\nz: 1\n---\nz: 1\n",
+        ),
+    ] {
+        let got = run_yq_stdin(".z = 1", doc, &[])?;
+        assert_eq!(got, (want.to_string(), 0), "{doc:?}");
     }
     Ok(())
 }
