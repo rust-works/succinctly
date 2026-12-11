@@ -2831,20 +2831,22 @@ pub mod alias_identity {
         });
     }
 
-    /// Split a comma `del`'s paths, already redirected, in two when one of them deletes an anchor's
-    /// position (or a container holding it) while another reaches below that position (#8444).
+    /// Split a comma `del`'s paths, already redirected, in two when some reach inside a node that
+    /// several positions share and others do not (#8444, #8479).
     ///
     /// yq deletes nodes: `del(.x, .y[0])` over `x: &anc [1, 2]` / `y: *anc` removes the key `x`
     /// and the shared node's first item, so `y` is left holding `[2]`. Here `.y[0]` was redirected
     /// to `.x[0]`, which deleting `.x` subsumes, and the mirror then finds no anchor to copy from.
-    /// So the paths below a deleted anchor go first (`Ok`'s first list), the mirror carries the
-    /// shared node's new value to the alias positions, and the rest go after. The first list only
-    /// changes what lies below the deleted anchors, so the second's positions still hold.
+    /// A path that only shortens a sequence is as bad: `del(.x[0], .s[1])` over
+    /// `s: [*anc, 5, *anc]` moves the second alias before the mirror looks for it. So the paths
+    /// inside a shared node go first (`Ok`'s first list), the mirror carries the node's new value
+    /// to the alias positions, and the rest go after. The first list only changes what lies inside
+    /// shared nodes, so the second's positions still hold.
     ///
     /// A mapping a `<<` merge lists is such a node too, whether or not an alias names it
     /// elsewhere: `del(.base, .m.k)` over `base: &b {k: 1}` / `m: {<<: *b}` removes `k` from the
-    /// node `m` still merges. Linear in the paths and the shared nodes (each looked up by its
-    /// prefixes in a hash set of the deleted positions), as the table's own lookups are.
+    /// node `m` still merges. Linear in the paths and the shared nodes (each path's prefixes are
+    /// looked up in a hash set of the shared positions), as the table's own lookups are.
     ///
     /// `Err` gives `paths` back when there is nothing to split.
     pub(crate) fn split_below_deleted_anchors(
@@ -2856,16 +2858,6 @@ pub mod alias_identity {
             // all of it.
             let steps: Vec<(Vec<OwnedValue>, bool)> =
                 paths.iter().map(|path| leading_steps(path, doc)).collect();
-            // The positions the paths delete outright. Hashed, with the shared nodes below, so
-            // the split is linear in anchors and paths rather than their product.
-            let wholly: std::collections::HashSet<Vec<u8>> = steps
-                .iter()
-                .filter(|(_, whole)| *whole)
-                .filter_map(|(s, _)| position_key(s))
-                .collect();
-            if wholly.is_empty() {
-                return None;
-            }
             // The nodes several positions share: each anchor with an alias, and each mapping a
             // `<<` merge lists, which is the parent of its members' homes (a mapping reached only
             // through `<<` has no alias group).
@@ -2875,30 +2867,17 @@ pub mod alias_identity {
                     .chain(member.fallbacks.iter())
                     .filter_map(|home| home.split_last().map(|(_, source)| source))
             });
-            let mut deleted = std::collections::HashSet::new();
-            for def in table
+            let shared: std::collections::HashSet<Vec<u8>> = table
                 .groups
                 .iter()
                 .map(|(def, _)| def.as_slice())
                 .chain(merged_sources)
-            {
-                // Deleted when a path deletes it or a container holding it.
-                let mut key = Vec::new();
-                let mut hit = wholly.contains(&key);
-                for step in def {
-                    if hit || push_step_key(&mut key, step).is_none() {
-                        break;
-                    }
-                    hit = wholly.contains(&key);
-                }
-                if hit {
-                    deleted.extend(position_key(def));
-                }
-            }
-            if deleted.is_empty() {
+                .filter_map(position_key)
+                .collect();
+            if shared.is_empty() {
                 return None;
             }
-            // A path is below a deleted node when the node is a proper prefix of its steps, or
+            // A path is inside a shared node when the node is a proper prefix of its steps, or
             // the steps themselves when the path goes on past them.
             let below: Vec<bool> = steps
                 .iter()
@@ -2909,14 +2888,14 @@ pub mod alias_identity {
                         if k > 0 && push_step_key(&mut key, &s[k - 1]).is_none() {
                             return false;
                         }
-                        if deleted.contains(&key) {
+                        if shared.contains(&key) {
                             return true;
                         }
                     }
                     false
                 })
                 .collect();
-            below.contains(&true).then_some(below)
+            (below.contains(&true) && below.contains(&false)).then_some(below)
         })
         .flatten();
         let Some(below) = split else {
@@ -107502,6 +107481,38 @@ fn splice_into_slice(arr: &mut ArrayVec, range: core::ops::Range<usize>, items: 
     arr.make_vec().splice(range, items);
 }
 
+/// Whether `position` goes through a sequence that is shorter in `post` than in `pre` (#8479): an
+/// item ahead of it may be gone, so the position no longer says which node it was, and copying
+/// into it would overwrite whatever moved there.
+fn passes_a_shortened_sequence(
+    pre: &OwnedValue,
+    post: &OwnedValue,
+    position: &[OwnedValue],
+) -> bool {
+    let (mut before, mut after) = (pre, post);
+    for step in position {
+        let next = match (step, before, after) {
+            (OwnedValue::String(key), OwnedValue::Object(b), OwnedValue::Object(a)) => {
+                b.get(key.as_str()).zip(a.get(key.as_str()))
+            }
+            (OwnedValue::Int(idx), OwnedValue::Array(b), OwnedValue::Array(a)) => {
+                if a.len() < b.len() {
+                    return true;
+                }
+                usize::try_from(*idx)
+                    .ok()
+                    .and_then(|i| b.get(i).zip(a.get(i)))
+            }
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        (before, after) = next;
+    }
+    false
+}
+
 /// Copy every anchor's post-write value into each alias slot that was still
 /// an untouched copy of that anchor before the write (#711, #1351, #2498,
 /// #2499).
@@ -107564,6 +107575,11 @@ fn propagate_anchor_writes(
                 // on what "unchanged" means, or a NaN slot is judged a copy
                 // by one and a divergence by another.
                 if !get_value_at_path(post, alias).is_some_and(|v| v.identical(want)) {
+                    continue;
+                }
+                if passes_a_shortened_sequence(pre, post, def)
+                    || passes_a_shortened_sequence(pre, post, alias)
+                {
                     continue;
                 }
                 // The slot resolved a moment ago (the comparison above), so it is replaced in
@@ -107640,6 +107656,11 @@ fn propagate_merged_members(pre: &OwnedValue, post: &mut OwnedValue, merged: &[M
             continue;
         }
         if !get_value_at_path(post, &member.member).is_some_and(|v| v.identical(&slot_pre)) {
+            continue;
+        }
+        if passes_a_shortened_sequence(pre, post, &member.member)
+            || passes_a_shortened_sequence(pre, post, &member.render_home)
+        {
             continue;
         }
         match get_value_at_path(post, &member.render_home) {
