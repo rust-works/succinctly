@@ -42,8 +42,8 @@ use succinctly::yaml::{
     go_yaml_dom_scalar, go_yaml_double_quoted_scalar, go_yaml_explicit_key_scalar,
     go_yaml_forces_double_quotes, go_yaml_key_is_simple, go_yaml_resolved_tag,
     go_yaml_single_quoted_line_feed, go_yaml_tagged_str_scalar, go_yaml_unicode_separator_scalar,
-    resolve_plain_sourced, stream_json_sequence, stream_yaml_sequence, ResolvedScalar, YamlCursor,
-    YamlIndex, YamlValue,
+    opens_block_scalar, resolve_plain_sourced, stream_json_sequence, stream_yaml_sequence,
+    ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
 };
 
 use super::m2_gate::{
@@ -413,6 +413,9 @@ struct NulCheckedSink<'a, W: Write> {
     /// document (#5416), with which part it is: `buf` is colored after the render, when the
     /// streamers' note of what they were writing is gone.
     regions: Vec<(usize, StreamRegion)>,
+    /// The region of the last write, which says whether a result ending in a line break is
+    /// YAML, a verbatim header or a raw scalar.
+    last_region: StreamRegion,
     nul_detected: &'a Cell<bool>,
     separator: Option<PendingSeparator<'a>>,
     colorizer: Option<Colorizer>,
@@ -421,8 +424,11 @@ struct NulCheckedSink<'a, W: Write> {
 impl<W: Write> NulCheckedSink<'_, W> {
     /// Buffers `s`, noting the region it was written as when that changes.
     fn push(&mut self, s: &str) -> core::fmt::Result {
+        let region = current_region();
+        if !s.is_empty() {
+            self.last_region = region;
+        }
         if self.colorizer.is_some() {
-            let region = current_region();
             let last = self.regions.last().map_or(StreamRegion::Body, |r| r.1);
             if region != last {
                 self.regions.push((self.buf.len(), region));
@@ -466,6 +472,11 @@ impl<W: Write> NulCheckedSink<'_, W> {
             return Err(core::fmt::Error);
         }
         self.settle_separator()?;
+        // #8749: YAML ends in a line break only when its last node is a kept block scalar,
+        // whose last line the NUL would otherwise take: yq's record reads back one short.
+        if self.last_region == StreamRegion::Body && self.buf.ends_with('\n') {
+            self.buf.push('\n');
+        }
         if self.colorizer.is_some() {
             self.write_colored()?;
         } else {
@@ -768,10 +779,13 @@ fn stream_maybe_colored<W: Write, T>(
         }
     } else if terminator == Terminator::Nul {
         let nul_detected = Cell::new(false);
+        // The sink reads the streamers' note of what they are writing (`last_region`).
+        succinctly::text::stream_region::enable();
         let sink_state = NulCheckedSink {
             writer,
             buf: String::new(),
             regions: Vec::new(),
+            last_region: StreamRegion::Body,
             nul_detected: &nul_detected,
             separator: separator.map(|s| PendingSeparator {
                 doc_streamed: s.doc_streamed,
@@ -15179,6 +15193,16 @@ fn write_result<W: Write>(
                 }
             }
         }
+        // #8749: as in `NulCheckedSink`, a kept block scalar at the end keeps its last line.
+        if config.nul_output
+            && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+            && [&trailing, &body]
+                .into_iter()
+                .find(|part| !part.is_empty())
+                .is_some_and(|part| part.ends_with('\n'))
+        {
+            writeln!(writer)?;
+        }
         if !header_only || config.nul_output {
             write_terminator(writer, config)?;
         }
@@ -16646,12 +16670,8 @@ fn with_trailing_comment(rendered: String, comment_suffix: &str) -> String {
     if comment_suffix.is_empty() {
         return rendered;
     }
-    // `!!str |-` under `style = "tagged"` (#4066) has its header behind the tag.
-    if rendered
-        .strip_prefix("!!str ")
-        .unwrap_or(&rendered)
-        .starts_with(['|', '>'])
-    {
+    // The header can be behind a tag (`!foo |-`, `!!str |-` under `style = "tagged"`, #4066).
+    if opens_block_scalar(&rendered) {
         if let Some((header, body)) = rendered.split_once('\n') {
             return format!("{header}{comment_suffix}\n{body}");
         }
