@@ -2661,7 +2661,7 @@ pub mod alias_identity {
                 };
                 match (step, node) {
                     (Expr::Iterate, Some(OwnedValue::Object(map))) => {
-                        for (name, member) in map.iter() {
+                        for (name, member) in &map {
                             push(Expr::Field(name.clone()), Some(member.clone()));
                         }
                     }
