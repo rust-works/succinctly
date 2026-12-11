@@ -118477,24 +118477,6 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return QueryResult::Error(EvalError::path_must_be_array_not(path.type_name()));
         }
     }
-    // #1351: a path descending through an alias position deletes from the
-    // shared node. The extra `to_owned` runs only while a table is installed.
-    // STYLE-0012: a probe, not the materialization -- a failure here just
-    // skips the redirect, and the `to_owned::<S, _>(value)` in `result` below (the
-    // site that decides) re-raises it exactly as before.
-    let delpaths_pre = if alias_identity::active() {
-        to_owned::<S, _>(value).ok() // STYLE-0012: probe only; the site below decides.
-    } else {
-        None
-    };
-    if let Some(doc) = &delpaths_pre {
-        for path in &mut paths {
-            if let OwnedValue::Array(path) = path {
-                alias_identity::redirect_concrete_path(&mut path.make_vec(), doc);
-            }
-        }
-    }
-
     // A NaN component is dropped with the path around it, because it names no
     // element at any depth — `resolve_read_index` refuses it, as jq's `jv_get`
     // does. (Only yq mode reaches this: jq mode returned above, and keeps such
@@ -118638,6 +118620,19 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // STYLE-0012: see the note above `root_deleted`.
         to_owned::<S, _>(value).and_then(|mut v| {
             for &path in &paths {
+                // #1351: a path descending through an alias position deletes from the shared
+                // node. Redirected and mirrored per path, so each is read against the document
+                // the earlier ones left (#8724): after `["y"]` is gone, `["y", 0]` names nothing.
+                let pre = alias_identity::active().then(|| v.clone());
+                let redirected = pre.as_ref().map(|doc| {
+                    let mut redirected = crate::jq::ArrayVec::from(path.to_vec());
+                    alias_identity::redirect_concrete_path(&mut redirected.make_vec(), doc);
+                    redirected
+                });
+                let path: &[OwnedValue] = match &redirected {
+                    Some(redirected) => redirected,
+                    None => path,
+                };
                 v = if path.is_empty() {
                     root_deleted = true;
                     OwnedValue::Null
@@ -118647,6 +118642,9 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 } else {
                     delete_paths_sorted::<S>(v, core::slice::from_ref(&path), 0)?
                 };
+                if let Some(pre) = &pre {
+                    alias_identity::mirror_after_write(pre, &mut v);
+                }
             }
             Ok(v)
         })
@@ -118664,12 +118662,7 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     match result {
         Ok(_) if root_deleted => QueryResult::None,
-        Ok(mut v) => {
-            if let Some(pre) = &delpaths_pre {
-                alias_identity::mirror_after_write(pre, &mut v);
-            }
-            QueryResult::Owned(v)
-        }
+        Ok(v) => QueryResult::Owned(v),
         // #1746 review: a decode failure from `to_owned` must bypass
         // `optional` the same way every other converted call site does
         // (`eval_assign`/`eval_update`/`builtin_path`/`builtin_setpath`/
