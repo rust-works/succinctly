@@ -4711,6 +4711,16 @@ impl CommentTree {
         self.key_meta(key).and_then(|k| k.alias.as_deref())
     }
 
+    /// Forget the anchor object field `key`'s key declares, for a copy of the mapping, which
+    /// must not declare the name a second time (#8711).
+    pub fn clear_key_anchor(&mut self, key: &str) {
+        if let Self::Object(_, _, keys) = self {
+            if let Some(meta) = keys.get_mut(key) {
+                meta.anchor = None;
+            }
+        }
+    }
+
     /// Forget that object field `key`'s key is an alias, so it is written as its own text: the
     /// soundness pass's answer to a key alias with no matching anchor before it (#5469).
     pub fn clear_key_alias(&mut self, key: &str) {

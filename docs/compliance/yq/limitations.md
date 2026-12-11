@@ -9272,6 +9272,10 @@ A write copies it too when it appends one string literal: `.a += "z"`, `.a |= . 
 A comma of paths appends the same way (`(.a, .b) += "z"` and `(.a, .b) |= . + "z"` print `['dog', 'z']` and `["p", "z"]` over `a: ['dog']` and `b: ["p"]`), each sequence taking its own first element's style.
 A null right operand leaves the left node as it is, and yq answers that node itself, so `.a + null`, `.a + .absent` and `.a * null` keep a flow sequence's style and a block one's comments (`['dog']`, `- 1 # c`).
 `tests/yq_cli/i7070_null_operand_and_comma_append.rs` pins 38 rows of those two, captured from yq v4.53.3: nested and flagged `*` over a null, overlapping comma branches, a branch that is no sequence or is absent, and the other writes of a pipe among them.
+A node appended from the document keeps its quoting and comment (`.a += .c`, `.a += [.b, .c]`, `.a = .a + .c`, [#8711](https://github.com/rust-works/succinctly/issues/8711)), and one appended by itself takes the first element's quote style.
+In a pipe of two such writes the appended nodes are still plain, and a flow sequence drops the comment that yq writes inside it.
+A single-quoted or folded style is not copied onto a string with a line break, nor a literal style onto one with a carriage return or a Unicode line break, as writing them here would not read back as the same string: `'x'` with `.a += .c` over `c: "a\nb"` writes a `|-` block where yq writes a single-quoted scalar.
+An anchor on a key of a copied mapping is not copied either, as yq declares it a second time.
 Under `--eval-all` both print every sequence as a block, as that route drops the presentation of any write (#4380).
 These still differ:
 
@@ -9279,7 +9283,7 @@ These still differ:
   The write route replays the presentation of the old document and the appended element has none, except where the write names a path and a string to append.
 - **A pipe that mixes an append with another change of the sequence's length**: `del(.a[0]) | .a += "z" | .a += "q"` and `.a += "z" | .a += ["w"]` print the appended strings plain where yq quotes them, and `.a += "z" | .a = ["p"]` quotes the `p` that yq leaves plain (as before).
   The style is given to the elements past the old end only when every one of them came from a write that appends a string.
-- **A number or a boolean** appended (`.a + 5`, `+= true`) prints bare here and quoted by yq (`['x', '5']`, `['x', 'true']`): yq's copied style turns the scalar into a quoted string.
+- **A number or a boolean** appended (`.a + 5`, `+= true`, `.a += .n`) prints bare here and quoted by yq (`['x', '5']`, `['x', 'true']`): yq's copied style turns the scalar into a quoted string.
 - **A right side that is a variable or an assignment's value** (`.a as $x | [$x + "z"]`, `.c = (.a + "z")`) loses the sequence's presentation, as it did before.
 - **`[] + ["z"]`** prints a block sequence where yq keeps the left sequence's flow style, and `.c = .a + null` writes the copy as a block sequence (`c: ['dog']` in yq), as an assignment's value does.
 
