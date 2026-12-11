@@ -441,6 +441,24 @@ fn a_complex_key_with_nothing_to_refuse_is_written_as_before() -> Result<()> {
             ".a",
             Written("{\"\":1}"),
         ),
+        (SPEC, true, "a: *n5\n", ".a", Written("{\"\":1}")),
+        (DEFAULT, true, "a: *n5\n", ".a", Written("{\"\":1}")),
+        (SPEC, true, "a: [*n5]\n", ".a", Written("[{\"\":1}]")),
+        (DEFAULT, true, "a: [*n5]\n", ".a", Written("[{\"\":1}]")),
+        (
+            SPEC,
+            true,
+            "a: {y: *n5}\n",
+            ".a",
+            Written("{\"y\":{\"\":1}}"),
+        ),
+        (
+            DEFAULT,
+            true,
+            "a: {y: *n5}\n",
+            ".a",
+            Written("{\"y\":{\"\":1}}"),
+        ),
     ] {
         check(args, anchors, document, filter, want)?;
     }
