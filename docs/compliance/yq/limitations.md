@@ -877,8 +877,10 @@ The verbatim spelling of a core tag is that tag (`!<tag:yaml.org,2002:int> "1"` 
 
 Shapes still read where yq differs:
 - A `%TAG !! <prefix>` directive that redefines the secondary handle is not seen, so `!!foo 1` under it is `"1"` here and `1` in yq.
-- A `%TAG` directive that redefines the primary handle `!` is not seen either, and neither is a `%TAG` prefix holding a `%` escape: a tag written with a named handle (`!e!x`) resolves through the document's directive to the verbatim tag, as yq prints it, only when the prefix and suffix have none ([#7234](https://github.com/rust-works/succinctly/issues/7234)).
-  A suffix that holds a `%` escape, `!`, `{` or `}`, and a prefix with a `!` past its first byte or a brace, keep the text they were written with, where go-yaml decodes the escape and percent-encodes the others (`x!y` is `x%21y`).
+- A `%TAG` directive that redefines the primary handle `!` is not seen either.
+  A tag written with a named handle (`!e!x`) resolves through the document's directive, as yq prints it ([#7234](https://github.com/rust-works/succinctly/issues/7234)): the `%` escapes of the prefix and suffix are decoded and what go-yaml encodes is written encoded (`x!y` is `x%21y`, [#8757](https://github.com/rust-works/succinctly/issues/8757)).
+  Where the result is a `!x` or `!!x` tag, yq writes a `,`, `[` or `]` in it bare and cannot read that back; succinctly writes `%2C`, `%5B` and `%5D`.
+  A tag written without a handle is printed with the escapes it was written with (`!!st%72` stays, where yq writes `!!str`), and a core tag spelled with one does not type its value (`!!in%74 5` is a string here).
   `%TAG` / `---` / `---` / `a: !e!x 1` is `found undefined tag handle` in yq and is read here through the directive.
 - An operator that reads the node's tag refuses it in yq and does not here: `.a + 1` on `a: !!foo 1` is `!!foo cannot be added to !!int` there and `"11"` here, `.a * 2` is `cannot multiply !!foo with !!int` and `"11"`, and `.a | keys` names the tag.
   This is the same family as the operators listed under #6291.

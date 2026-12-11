@@ -7667,17 +7667,28 @@ fn merge_source_tag<W: AsRef<[u64]>>(node: YamlCursor<'_, W>) -> String {
 }
 
 /// An explicit tag as yq reports it: a verbatim tag is what it spells, a core one in its `!!` form
-/// (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`, #5836).
+/// (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`, #5836), and its `%XX` escapes
+/// decoded (`!x%21` is `!x!`, #8757). Escapes go-yaml would refuse stay as written.
 pub(crate) fn reported_tag(tag: &str) -> String {
+    let decoded = |text: &str| -> String {
+        let mut uri = Vec::with_capacity(text.len());
+        match super::parser::decode_tag_escapes(text, &mut uri) {
+            Ok(()) => String::from_utf8(uri).unwrap_or_else(|_| text.into()),
+            Err(_) => text.into(),
+        }
+    };
     match tag
         .strip_prefix("!<")
         .and_then(|rest| rest.strip_suffix('>'))
     {
-        Some(spelled) => match spelled.strip_prefix("tag:yaml.org,2002:") {
-            Some(core) => alloc::format!("!!{core}"),
-            None => spelled.into(),
-        },
-        None => tag.into(),
+        Some(spelled) => {
+            let spelled = decoded(spelled);
+            match spelled.strip_prefix("tag:yaml.org,2002:") {
+                Some(core) => alloc::format!("!!{core}"),
+                None => spelled,
+            }
+        }
+        None => decoded(tag),
     }
 }
 
