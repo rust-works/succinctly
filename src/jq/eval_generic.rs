@@ -24336,9 +24336,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         {
             // #8374: as the eager arm walks it. A computed key reaches this arm wherever its
             // variable is bound (`range(..) as $j | path(.[$j])`).
-            if let Some(walked) = cursor.and_then(|root| {
-                path_of_computed_index::<S, V>(path_expr, &value, root)
-            }) {
+            if let Some(walked) =
+                cursor.and_then(|root| path_of_computed_index::<S, V>(path_expr, &value, root))
+            {
                 return drain_result_generic(walked, sink);
             }
             // #2642: demote any marker not proven to be `cursor`'s own node
@@ -51397,9 +51397,9 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // #8374: `path(.[$k])` over a live node is walked like `path(.[k])`, where it
             // materialized the whole document once per run (0.94 s for 40 calls over a 2.2M-item
             // sequence, against 0.29 s for `.[$k]`).
-            if let Some(walked) = cursor.and_then(|root| {
-                path_of_computed_index::<S, V>(path_expr, &value, root)
-            }) {
+            if let Some(walked) =
+                cursor.and_then(|root| path_of_computed_index::<S, V>(path_expr, &value, root))
+            {
                 return walked;
             }
             if let Some(root) = cursor.filter(|_| path_expr_is_cursor_navigable::<S>(path_expr)) {
@@ -81388,10 +81388,22 @@ mod tests {
         use crate::jq::YqSemantics;
         let doc = br#"{"a":[10,20,30],"m":{"1":2}}"#;
         for (filter, want, copies) in [
-            ("[range(3) as $i | path(.a[$i])] | length", OwnedValue::Int(3), 0),
-            ("[1 as $k | path(.a[$k + 1])] | length", OwnedValue::Int(1), 0),
+            (
+                "[range(3) as $i | path(.a[$i])] | length",
+                OwnedValue::Int(3),
+                0,
+            ),
+            (
+                "[1 as $k | path(.a[$k + 1])] | length",
+                OwnedValue::Int(1),
+                0,
+            ),
             ("[1 as $k | path(.m[$k])] | length", OwnedValue::Int(1), 1),
-            ("[(0 - 1) as $k | path(.a[$k])] | length", OwnedValue::Int(1), 1),
+            (
+                "[(0 - 1) as $k | path(.a[$k])] | length",
+                OwnedValue::Int(1),
+                1,
+            ),
             ("[1.5 as $k | path(.a[$k])] | length", OwnedValue::Int(1), 1),
         ] {
             let before = slot_memo::root_built();
