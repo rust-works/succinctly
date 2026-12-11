@@ -100,9 +100,11 @@ pub fn enable() {
     imp::enable();
 }
 
-/// Notes whether the block scalar a writer on this thread is writing is a kept one (`|+`, `>+`),
-/// whose last empty line a record ended by a NUL would lose (#8749). Writers call it for every
-/// block scalar, so the note is that of the last one written; without `std` it is dropped.
+/// Notes whether the block scalar being written on this thread is a kept one (`|+`, `>+`).
+///
+/// A record ended by a NUL would lose a kept scalar's last empty line (#8749). Writers call it
+/// for every block scalar, so the note is that of the last one written; without `std` it is
+/// dropped.
 pub fn note_block_scalar(kept: bool) {
     imp::note_block(kept);
 }
