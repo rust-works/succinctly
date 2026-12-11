@@ -49,3 +49,13 @@ fn a_mapping_on_the_marker_line_still_refuses_a_dedented_list() {
     let (_, code) = read("--- k:\n  - x: >\n       b: 2\n");
     assert_ne!(code, 0);
 }
+
+#[test]
+fn an_explicit_indent_is_counted_from_the_same_column() {
+    for (doc, expected) in [
+        ("--- - x: |2\n\n    b: 2\n", "[{\"x\":\"b: 2\\n\"}]\n"),
+        ("--- - x: |2\n\n      b: 2\n", "[{\"x\":\"  b: 2\\n\"}]\n"),
+    ] {
+        assert_eq!(read(doc), (expected.to_string(), 0), "{doc:?}");
+    }
+}
