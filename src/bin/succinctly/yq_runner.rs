@@ -5913,7 +5913,8 @@ fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
 /// (`b:`) with standalone comment lines below it (#8755): yq keeps them, as the document's foot.
 /// `a: 1` / `b:` / `# h` under `del(.b)` is `a: 1` / `# h`, where a non-empty last value (`b: 2`)
 /// takes its comment with it. The entry is the last along its parents' last entries, and so is the
-/// one the comment ends the file after; an entry that stays keeps the comment as its own.
+/// one the comment ends the file after; an entry that stays keeps the comment as its own. An
+/// anchored or tagged value (`b: &x`, `b: !!null`) takes the comment with it.
 fn with_deleted_trailing_empty_foot(
     pristine: &OwnedValue,
     pristine_tree: &CommentTree,
@@ -5922,7 +5923,13 @@ fn with_deleted_trailing_empty_foot(
 ) -> CommentTree {
     let mut path: Vec<MetaPathStep> = Vec::new();
     let (mut node, mut at) = (pristine, pristine_tree);
+    // An ancestor of the entry with foot lines of its own: they end below the entry's, and yq
+    // drops the entry's (`a:` / `  c:` / `  # h` / `# i`).
+    let mut ancestor_foot = false;
     let foot = loop {
+        ancestor_foot |= !path.is_empty()
+            && matches!(node, OwnedValue::Object(_) | OwnedValue::Array(_))
+            && !at.meta().foot_comment().is_empty();
         match node {
             OwnedValue::Object(fields) => {
                 let Some((key, value)) = fields.iter().last() else {
@@ -5941,6 +5948,8 @@ fn with_deleted_trailing_empty_foot(
             OwnedValue::Null
                 if !path.is_empty()
                     && at.meta().spelling() == Some("")
+                    && at.meta().anchor.is_none()
+                    && at.meta().tag().is_none()
                     && !at.meta().foot_comment().is_empty() =>
             {
                 break at.meta().foot_comment().to_vec();
@@ -5957,6 +5966,9 @@ fn with_deleted_trailing_empty_foot(
         return tree;
     }
     let meta = tree.meta();
+    if ancestor_foot || (path.len() > 1 && !meta.foot_comment().is_empty()) {
+        return tree;
+    }
     // The entry's lines come first, and a block the file leaves after a blank line is the document's
     // own foot, which stays below them and the blank.
     let mut doc_foot = foot;

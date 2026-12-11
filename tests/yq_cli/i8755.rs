@@ -50,3 +50,20 @@ fn an_entry_that_stays_keeps_its_comment_8755() -> anyhow::Result<()> {
     assert_eq!(yq(".b = 1", "a: 1\nb:\n# h\n")?, "a: 1\nb: 1\n# h\n");
     Ok(())
 }
+
+#[test]
+fn an_anchored_or_tagged_empty_value_takes_its_comment_with_it_8755() -> anyhow::Result<()> {
+    assert_eq!(yq("del(.b)", "a: 1\nb: &x\n# h\n")?, "a: 1\n");
+    assert_eq!(yq("del(.b)", "a: 1\nb: !!null\n# h\n")?, "a: 1\n");
+    Ok(())
+}
+
+#[test]
+fn a_nested_entry_below_a_document_foot_drops_its_comment_8755() -> anyhow::Result<()> {
+    assert_eq!(
+        yq("del(.a.c)", "a:\n  b: 1\n  c:\n  # h\n# i\n")?,
+        "a:\n  b: 1\n# i\n"
+    );
+    assert_eq!(yq("del(.a)", "k: 1\na:\n  c:\n  # h\n# i\n")?, "k: 1\n");
+    Ok(())
+}
