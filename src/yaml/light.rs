@@ -3630,7 +3630,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // Built from the value upwards, then reversed.
         let mut lines: Vec<String> = Vec::new();
         let mut blank = false;
-        let mut push = |lines: &mut Vec<String>, blank: &mut bool, comment: &[u8]| {
+        let push = |lines: &mut Vec<String>, blank: &mut bool, comment: &[u8]| {
             if let Ok(comment) = core::str::from_utf8(comment) {
                 if core::mem::take(blank) && !lines.is_empty() {
                     lines.push(String::new());
@@ -3640,7 +3640,20 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         };
         while start > 0 {
             let previous = line_start(start - 1);
-            let line = text[previous..start - 1].trim_ascii();
+            // Without the blanks around it (`<[u8]>::trim_ascii` is past clippy's MSRV).
+            let mut line = &text[previous..start - 1];
+            while let Some((first, rest)) = line.split_first() {
+                if !first.is_ascii_whitespace() {
+                    break;
+                }
+                line = rest;
+            }
+            while let Some((last, rest)) = line.split_last() {
+                if !last.is_ascii_whitespace() {
+                    break;
+                }
+                line = rest;
+            }
             if line.is_empty() {
                 blank = true;
             } else if line[0] == b'#' {
