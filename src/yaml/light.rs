@@ -9305,7 +9305,11 @@ impl<'a> YamlString<'a> {
                 let has_colon = crate::yaml::parser::line_ends_with_colon_before_comment(
                     crate::yaml::parser::split_trailing_properties(between).0,
                 );
-                if has_colon {
+                // #8786: an explicit key (`- ? |2-`) or value (`- : |2-`) sits at the dash's
+                // column + 2 as well, and a header after it is measured from there.
+                let is_explicit_marker = matches!(between.first(), Some(b'?' | b':'))
+                    && matches!(between.get(1), None | Some(b' ' | b'\t'));
+                if has_colon || is_explicit_marker {
                     return dash_indent + 2;
                 }
                 return dash_indent;
