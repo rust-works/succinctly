@@ -795,7 +795,19 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
 
     /// Whether this is a document whose `null` is written by no text at all (#8682).
     pub(super) fn is_null_without_text(&self) -> bool {
-        self.is_document_content() && matches!(self.value(), YamlValue::Null)
+        self.is_document_content()
+            && (matches!(self.value(), YamlValue::Null) || self.is_textless_tagged_scalar())
+    }
+
+    /// A document that is only a tag or an anchor and a tag (`!foo`, `&a !!str`): no scalar text
+    /// follows the properties, so yq reads the comments below as its foot, as for a `null` (#8751).
+    fn is_textless_tagged_scalar(&self) -> bool {
+        !self.is_container()
+            && self.alias().is_none()
+            && self.text_position().is_some_and(|pos| {
+                self.text_end_position().map_or(true, |end| end <= pos)
+                    && self.text.get(pos.saturating_sub(1)..pos).is_some()
+            })
     }
 
     /// Where the blank lines under a comment block ending at `block_end` are counted to, for a
