@@ -12341,9 +12341,9 @@ fn writes_leave_aliases_in_place(
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
 ) -> bool {
     let in_place = |path: &[OwnedValue]| {
-        groups.iter().all(|(anchor, aliases)| {
-            !(path.len() < anchor.len() && anchor.starts_with(path))
-                && !aliases.iter().any(|alias| alias.starts_with(path))
+        !groups.iter().any(|(anchor, aliases)| {
+            (path.len() < anchor.len() && anchor.starts_with(path))
+                || aliases.iter().any(|alias| alias.starts_with(path))
         })
     };
     let hops = groups.iter().map(|(_, aliases)| aliases.len()).sum::<usize>() + 1;
@@ -12416,8 +12416,7 @@ fn only_reads(expr: &Expr) -> bool {
             | Builtin::Sort
             | Builtin::ToString
             | Builtin::ToNumber
-            | Builtin::FromEntries
-            | Builtin::Explode => true,
+            | Builtin::FromEntries => true,
             Builtin::Pick(f)
             | Builtin::Omit(f)
             | Builtin::WithEntries(f)
@@ -13463,7 +13462,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let alias_ctx = alias_ctx.filter(|(_, groups, _)| {
         before_reads
             .as_ref()
-            .is_none_or(|targets| writes_leave_aliases_in_place(targets, groups))
+            .map_or(true, |targets| writes_leave_aliases_in_place(targets, groups))
     });
     // The passes below compare a result with the document path by path, so they run only where the
     // result is the document; the evaluator's own redirect (further down) needs no such thing.
