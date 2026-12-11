@@ -3868,16 +3868,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if let Some((line, _)) = self.yq_empty_document_position() {
             return line;
         }
-        let line = self.line();
         // The empty document the CLI makes up (an input with none, and `-n`, #7052) holds no
         // content to number: yq's empty node is on line 0.
-        if line == 0 || self.index.synthesized_empty() {
+        if self.index.canonicalize_numbers() || self.index.synthesized_empty() {
             return 0;
         }
+        let offset = self.yq_mark_position();
+        let (line, _) = self.index.to_line_column(offset, self.text);
         let (lines, _) = self
             .index
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
-        line.saturating_sub(lines).max(1)
+        (line.saturating_sub(lines) + self.yq_unicode_breaks_before(offset, lines)).max(1)
     }
 
     /// `column` as yq numbers it (#4363): the content of a `--- 42` line starts at column 1, the
@@ -3886,15 +3887,31 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if let Some((_, column)) = self.yq_empty_document_position() {
             return column;
         }
-        let column = self.column();
-        if column == 0 || self.index.synthesized_empty() {
+        if self.index.canonicalize_numbers() || self.index.synthesized_empty() {
             return 0;
         }
-        let column = column + usize::from(self.is_empty_block_sequence_item());
+        let offset = self.yq_mark_position();
+        // go-yaml marks an empty block sequence item's null one column past its `-` (#8663).
+        let past_dash = usize::from(self.is_empty_block_sequence_item());
+        // After a NEL, LS or PS on this line, the column counts from there (#8703).
+        let breaks = self.index.unicode_break_ends(self.text);
+        let before = breaks.partition_point(|&end| end <= offset);
+        if let Some(&start) = breaks[..before].last() {
+            let (_, byte_column) = self.index.to_line_column(offset, self.text);
+            if start + byte_column > offset + 1 {
+                let characters = self.text[start..offset]
+                    .iter()
+                    .filter(|byte| (**byte & 0xC0) != 0x80)
+                    .count();
+                return 1 + characters + past_dash;
+            }
+        }
+        let (line, column) = self.index.to_line_char_column(offset, self.text);
+        let column = column + past_dash;
         let (lines, columns) = self
             .index
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
-        if columns == 0 || self.line() != lines + 1 {
+        if columns == 0 || line != lines + 1 {
             return column;
         }
         column.saturating_sub(columns).max(1)
@@ -3912,6 +3929,44 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             && self.index.property_start(self.bp_pos).is_none()
             && !self.is_container()
             && self.first_child().is_none()
+    }
+
+    /// Where go-yaml marks this node: [`Self::metadata_position`], past any NEL, LS or PS it
+    /// starts with, which go-yaml reads as a break before the node and the index keeps as part of
+    /// it (`<NEL>k: 1`, #8703). A node with only a comment or a `\n` or `\r` after them (an empty
+    /// value written there) stays where it is.
+    fn yq_mark_position(&self) -> usize {
+        let start = self.metadata_position();
+        let mut offset = start;
+        loop {
+            match unicode_break_len(self.text, offset) {
+                0 => break,
+                len => offset += len,
+            }
+            while matches!(self.text.get(offset), Some(b' ' | b'\t')) {
+                offset += 1;
+            }
+        }
+        if matches!(self.text.get(offset), None | Some(b'\n' | b'\r' | b'#')) {
+            start
+        } else {
+            offset
+        }
+    }
+
+    /// How many NEL, LS and PS breaks go-yaml counts before `offset` (#8703): those below the
+    /// `lines` lines of header, which yq slurps by `\n` alone and so never numbers.
+    fn yq_unicode_breaks_before(&self, offset: usize, lines: usize) -> usize {
+        let breaks = self.index.unicode_break_ends(self.text);
+        if breaks.is_empty() {
+            return 0;
+        }
+        let content = self
+            .index
+            .to_offset(lines + 1, 1, self.text)
+            .unwrap_or(self.text.len());
+        let before = breaks.partition_point(|&end| end <= offset);
+        before - breaks[..before].partition_point(|&end| end <= content)
     }
 
     /// yq's `line` and `column` of an empty document's null (#8618), or `None` for any other node.
@@ -3943,14 +3998,19 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             return Some((0, 0));
         }
         let line = if end >= self.text.len() {
-            self.index.to_line_column(self.text.len(), self.text).0 + 1
+            // The line after the last one, which a text that ends in a NEL, LS or PS reaches
+            // by counting that break below (#8703).
+            let ends_in_break =
+                self.index.unicode_break_ends(self.text).last() == Some(&self.text.len());
+            self.index.to_line_column(self.text.len(), self.text).0 + usize::from(!ends_in_break)
         } else {
             self.index.to_line_column(end, self.text).0
         };
         let (lines, _) = self
             .index
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
-        Some((line.saturating_sub(lines).max(1), 1))
+        let breaks = self.yq_unicode_breaks_before(end.min(self.text.len()), lines);
+        Some(((line.saturating_sub(lines) + breaks).max(1), 1))
     }
 
     /// Get the 0-indexed document position in a multi-document stream.
