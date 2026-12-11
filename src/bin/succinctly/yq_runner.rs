@@ -8527,6 +8527,56 @@ fn propagate_assign_copied_presentation(
     }
 }
 
+/// Whether the paths `a` and `b` name the same node of `root`.
+fn same_static_node(a: &Expr, b: &Expr, root: &OwnedValue) -> bool {
+    let a_resolved = resolve_static_steps(a, root, true);
+    let b_resolved = resolve_static_steps(b, root, true);
+    match (
+        static_nav_steps(a_resolved.as_ref().unwrap_or(a)),
+        static_nav_steps(b_resolved.as_ref().unwrap_or(b)),
+    ) {
+        (Some(a), Some(b)) => meta_path_of(&a) == meta_path_of(&b),
+        _ => false,
+    }
+}
+
+/// Take from the copied node `node` what an appended `value` cannot be written with: a quote or
+/// block style that would not read back as the same string, which yq's own copy can produce, and an
+/// anchor on a key, which would be declared twice.
+fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
+    match value {
+        OwnedValue::String(text) => {
+            let breaks = text.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']);
+            let unfit = match node.meta().style {
+                "single" | "folded" => breaks || text.contains('\n'),
+                "literal" => breaks,
+                _ => false,
+            };
+            if unfit {
+                node.meta_mut().style = "";
+            }
+        }
+        OwnedValue::Array(items) => {
+            if let CommentTree::Array(_, nodes) = node {
+                for (node, item) in nodes.iter_mut().zip(items.iter()) {
+                    fit_copy_to_value(node, item);
+                }
+            }
+        }
+        OwnedValue::Object(members) => {
+            for (key, member) in members {
+                node.clear_key_anchor(key);
+                if let CommentTree::Object(_, fields, _) = node {
+                    if let Some(node) = fields.get_mut(key) {
+                        fit_copy_to_value(node, member);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Gives the elements a lone write appends from document nodes those nodes' presentation (#8711):
 /// `.a += .c`, `.a += [.b, .c]` and their `.a = .a + ...` forms. yq appends a clone of each node, so
 /// quoting and comments come with it. A node appended by itself, not as an item of a sequence, takes
@@ -8551,13 +8601,7 @@ fn propagate_appended_copy_presentation(
                 left,
                 right,
                 ..
-            } if static_nav_steps(path).is_some_and(|written| {
-                static_nav_steps(left)
-                    .is_some_and(|read| meta_path_of(&read) == meta_path_of(&written))
-            }) =>
-            {
-                (path.as_ref(), right.as_ref())
-            }
+            } if same_static_node(path, left, pristine_value) => (path.as_ref(), right.as_ref()),
             _ => return,
         },
         _ => return,
@@ -8579,12 +8623,17 @@ fn propagate_appended_copy_presentation(
     let Some(added) = new.get(old.len()..) else {
         return;
     };
+    // The head and foot comments of a mapping's value are its key's, which yq does not clone.
     let node_at = |read: &[TreeStep<'_>]| {
-        owned_value_at(pristine_value, &meta_path_of(read))
-            .zip(comment_tree_at_path(pristine, read))
+        let value = owned_value_at(pristine_value, &meta_path_of(read))?;
+        let mut node = comment_tree_at_path(pristine, read)?.clone();
+        if matches!(read.last(), Some(TreeStep::Key(_))) {
+            *node.meta_mut() = node.meta().with_head_foot(Vec::new(), Vec::new());
+        }
+        Some((value, node))
     };
     // Each appended element's value and node, and whether it was appended by itself.
-    let (sources, alone): (Vec<(&OwnedValue, &CommentTree)>, bool) = match right {
+    let (sources, alone): (Vec<(&OwnedValue, CommentTree)>, bool) = match right {
         Expr::Array(items) => {
             let Some(reads) = static_nav_targets(items, false) else {
                 return;
@@ -8606,7 +8655,7 @@ fn propagate_appended_copy_presentation(
                     items
                         .iter()
                         .enumerate()
-                        .map(|(i, item)| (item, node.at_index(i)))
+                        .map(|(i, item)| (item, node.at_index(i).clone()))
                         .collect(),
                     false,
                 ),
@@ -8635,8 +8684,7 @@ fn propagate_appended_copy_presentation(
         unfold_members(node, held);
     }
     let mut steps = steps;
-    for (slot, (read, source)) in (old.len()..).zip(sources) {
-        let mut copy = source.clone();
+    for (slot, (read, mut copy)) in (old.len()..).zip(sources) {
         strip_anchor_marks(&mut copy);
         if alone {
             match (read, first_style) {
@@ -8659,6 +8707,7 @@ fn propagate_appended_copy_presentation(
         if flow {
             copy.meta_mut().comment = None;
         }
+        fit_copy_to_value(&mut copy, read);
         steps.push(TreeStep::Index(slot));
         if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
             *node = copy;

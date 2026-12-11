@@ -9268,6 +9268,8 @@ A null right operand leaves the left node as it is, and yq answers that node its
 `tests/yq_cli/i7070_null_operand_and_comma_append.rs` pins 38 rows of those two, captured from yq v4.53.3: nested and flagged `*` over a null, overlapping comma branches, a branch that is no sequence or is absent, and the other writes of a pipe among them.
 A node appended from the document keeps its quoting and comment (`.a += .c`, `.a += [.b, .c]`, `.a = .a + .c`, [#8711](https://github.com/rust-works/succinctly/issues/8711)), and one appended by itself takes the first element's quote style.
 In a pipe of two such writes the appended nodes are still plain, and a flow sequence drops the comment that yq writes inside it.
+A single-quoted or folded style is not copied onto a string with a line break, nor a literal style onto one with a carriage return or a Unicode line break, as writing them here would not read back as the same string: `'x'` with `.a += .c` over `c: "a\nb"` writes a `|-` block where yq writes a single-quoted scalar.
+An anchor on a key of a copied mapping is not copied either, as yq declares it a second time.
 Under `--eval-all` both print every sequence as a block, as that route drops the presentation of any write (#4380).
 These still differ:
 
