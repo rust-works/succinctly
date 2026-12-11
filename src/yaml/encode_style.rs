@@ -190,8 +190,8 @@ pub fn go_yaml_forces_double_quotes(s: &str) -> bool {
 /// supplies it), or `None` when go-yaml would not write one (#2707, #3587).
 ///
 /// `indent` is the indent of the content lines and `step` the width of one
-/// indent unit, which is the indentation indicator go-yaml writes when the first
-/// line starts with a space (`|2-`). Ported from libyaml's
+/// indent unit, which is the indentation indicator written when the first line
+/// starts with a space or a tab (`|2-`). Ported from libyaml's
 /// `yaml_emitter_analyze_scalar` (what disqualifies a block) and
 /// `yaml_emitter_write_{literal,folded}_scalar` (how it is written), then
 /// checked against yq v4.53.3 on random strings:
@@ -201,9 +201,16 @@ pub fn go_yaml_forces_double_quotes(s: &str) -> bool {
 /// - a string go-yaml cannot write as a block (empty, a character it will not
 ///   write raw, a space before a break, a trailing space, any break other
 ///   than `\n`) is `None`, and its caller falls back to quoting;
-/// - folded writes an empty line for every `\n` -- except that go-yaml tests the
-///   first character of the *string*, not the one after the break, so a string
-///   starting with a space, tab or break gets none.
+/// - folded writes an empty line for a `\n` between two lines that folding would join:
+///   neither empty nor more-indented.
+///
+/// go-yaml differs in two places, and its output then reads back as another string or not
+/// at all, which is why neither is followed (ADR-0018, #836, #3587, #8745): it writes the
+/// indentation indicator only for a string whose very first character is a space, and it
+/// decides the
+/// folded writer's empty lines without looking at the line after the break (so one lands
+/// before a more-indented line and after the last line of a kept run, and none anywhere
+/// in a string that starts with a space or a tab).
 pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) -> Option<String> {
     if s.is_empty() || step == 0 || step > 9 {
         return None;
@@ -213,18 +220,14 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
     {
         return None;
     }
-    // go-yaml tests the string's first character only, so `"\n a"` gets no indicator
-    // and reads back as `"\na"` (yq cannot read its own output). A literal block looks
-    // past the leading breaks instead, as `stream_yaml_block_scalar` does for a source
-    // block scalar (#836): output that corrupts the value is the one place the reference
-    // is not followed (ADR-0018). Folded keeps go-yaml's rule, which its own quirk below
-    // is tied to.
-    let first_is_space = if folded {
-        s.starts_with(' ')
-    } else {
-        s.chars().find(|&c| !is_yaml_line_break(c)) == Some(' ')
-    };
-    let hint = if first_is_space {
+    // Past the leading breaks, as `stream_yaml_block_scalar` does for a source block
+    // scalar (#836): without the indicator `"\n a"` reads back as `"\na"`, and yq cannot
+    // read a block whose first line starts with a tab (#8745).
+    let first_is_blank = matches!(
+        s.chars().find(|&c| !is_yaml_line_break(c)),
+        Some(' ' | '\t')
+    );
+    let hint = if first_is_blank {
         char::from_digit(step as u32, 10)?.to_string()
     } else {
         String::new()
@@ -243,16 +246,24 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
     // The final break is the entry separator, not content.
     let text: &str = s.strip_suffix(is_yaml_line_break).unwrap_or(s);
     if folded {
-        // go-yaml's quirk, see the doc comment: the test reads the string's start.
-        let extra_break = s
-            .chars()
-            .find(|&c| !is_yaml_line_break(c))
-            .is_some_and(|c| !matches!(c, ' ' | '\t'));
+        // A line that starts with a blank is more-indented, and folding keeps the breaks
+        // around it as they are.
+        let folds = |c: Option<char>| c.is_some_and(|c| !matches!(c, ' ' | '\t'));
         let mut breaks = true;
         let mut leading_spaces = true;
-        for c in text.chars() {
+        for (at, c) in text.char_indices() {
             if is_yaml_line_break(c) {
-                if !breaks && !leading_spaces && c == '\n' && extra_break {
+                // Asked once per run of breaks, at its first one.
+                if !breaks
+                    && !leading_spaces
+                    && c == '\n'
+                    && folds(
+                        text[at..]
+                            .trim_start_matches(is_yaml_line_break)
+                            .chars()
+                            .next(),
+                    )
+                {
                     out.push('\n');
                 }
                 out.push(c);
@@ -267,8 +278,10 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
             }
         }
         // The final break, when the string ended in one, still goes through the
-        // loop above in go-yaml and earns its extra empty line.
-        if s.ends_with('\n') && !breaks && !leading_spaces && extra_break {
+        // loop above in go-yaml and earns its extra empty line. The block is clipped
+        // then, so the line changes nothing.
+        let starts_folding = folds(s.chars().find(|&c| !is_yaml_line_break(c)));
+        if s.ends_with('\n') && !breaks && !leading_spaces && starts_folding {
             out.push('\n');
         }
     } else {
@@ -1698,11 +1711,31 @@ mod tests {
             go_yaml_multiline_scalar("\n a", "  ", 2).as_deref(),
             Some("|2-\n\n   a")
         );
-        // Folded keeps go-yaml's own rule.
+        // So does a folded one (#8745).
         assert_eq!(
             go_yaml_block_scalar("\n a", true, "  ", 2).as_deref(),
-            Some(">-\n\n   a")
+            Some(">2-\n\n   a")
         );
+    }
+
+    /// #8745: a folded block has an empty line only where folding would join two lines,
+    /// so it reads back as the string it was written for.
+    #[test]
+    fn a_folded_block_reads_back_as_its_string_8745() {
+        let written = |s: &str| go_yaml_block_scalar(s, true, "  ", 2);
+        for (s, want) in [
+            ("a\nb\n", ">\n  a\n\n  b\n"),
+            ("a\n  more\n", ">\n  a\n    more"),
+            ("a\n  more\nb", ">-\n  a\n    more\n  b"),
+            ("a\n\n  more", ">-\n  a\n\n    more"),
+            ("a\n\tb", ">-\n  a\n  \tb"),
+            ("a\n\n", ">+\n  a\n"),
+            ("\ta", ">2-\n  \ta"),
+            ("a\nb\n\n", ">+\n  a\n\n  b\n"),
+            (" a\nb\nc", ">2-\n   a\n  b\n\n  c"),
+        ] {
+            assert_eq!(written(s).as_deref(), Some(want), "{s:?}");
+        }
     }
 
     /// #3587: `yaml_emitter_check_simple_key`: a key over 128 bytes or with a break is

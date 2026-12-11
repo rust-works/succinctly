@@ -78,7 +78,8 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "a: &x\n  >+\n  t\n\nb: 1\n",
-        "a: &x >+\n  t\n\n\nb: 1\n",
+        // yq writes one more empty line, which adds a newline to the value (#8745).
+        "a: &x >+\n  t\n\nb: 1\n",
         "{\"a\":\"t\\n\\n\",\"b\":1}\n",
     ),
 ];
