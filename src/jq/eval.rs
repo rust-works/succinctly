@@ -121576,13 +121576,7 @@ impl<'a> YqScalarNode<'a> {
     #[must_use]
     pub fn of_document(text: &'a str, explicit_tag: Option<&str>, plain: bool) -> Self {
         let tag = match explicit_tag.filter(|tag| !crate::yaml::is_non_specific_tag(tag)) {
-            Some(tag) => match tag.strip_prefix("!<").and_then(|t| t.strip_suffix('>')) {
-                Some(spelled) => Cow::Owned(match spelled.strip_prefix("tag:yaml.org,2002:") {
-                    Some(core) => format!("!!{core}"),
-                    None => spelled.to_string(),
-                }),
-                None => Cow::Owned(tag.to_string()),
-            },
+            Some(tag) => Cow::Owned(crate::yaml::reported_tag(tag)),
             None if plain => Cow::Borrowed(crate::yaml::go_yaml_resolved_tag(text)),
             None => Cow::Borrowed("!!str"),
         };

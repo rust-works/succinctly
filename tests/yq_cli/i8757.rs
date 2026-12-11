@@ -8,7 +8,11 @@ use anyhow::Result;
 use crate::{run_yq_stdin, run_yq_stdin_with_stderr};
 
 const ROWS: &[(&str, &str, &str)] = &[
-    ("tag:e.com,2000:app/", "!e!tag%21", "!<tag:e.com,2000:app/tag%21>"),
+    (
+        "tag:e.com,2000:app/",
+        "!e!tag%21",
+        "!<tag:e.com,2000:app/tag%21>",
+    ),
     ("tag:e.com,2000:", "!e!a%20b", "!<tag:e.com,2000:a%20b>"),
     ("tag:e.com,2000:", "!e!a%41%2fb", "!<tag:e.com,2000:aA/b>"),
     ("tag:e.com,2000:", "!e!%c3%a9", "!<tag:e.com,2000:%C3%A9>"),
@@ -42,6 +46,31 @@ fn an_escaped_tag_handle_is_written_resolved_8757() -> Result<()> {
             let (again, code) = run_yq_stdin(".", &out, &[])?;
             assert_eq!((again, code), (out, 0), "{document:?}");
         }
+    }
+    Ok(())
+}
+
+/// `tag` answers the decoded URI, whether the tag was written with a handle or not.
+#[test]
+fn tag_answers_the_decoded_tag_8757() -> Result<()> {
+    for (document, tag) in [
+        (
+            "%TAG !e! tag:e.com,2000:\n---\nk: !e!a%20b%21 v\n",
+            "tag:e.com,2000:a b!",
+        ),
+        ("%TAG !e! !\n---\nk: !e!a%2Cb v\n", "!a,b"),
+        ("%TAG !e! !a[b\n---\nk: !e!str v\n", "!a[bstr"),
+        (
+            "%TAG !e! tag:yaml.org,2002:a,b\n---\nk: !e!str v\n",
+            "!!a,bstr",
+        ),
+        ("k: !<tag:e.com,2000:a%21> v\n", "tag:e.com,2000:a!"),
+        ("k: !a%2Cbstr v\n", "!a,bstr"),
+        ("k: !<tag:yaml.org%2C2002:str> v\n", "!!str"),
+        ("k: !!st%72 v\n", "!!str"),
+    ] {
+        let (out, code) = run_yq_stdin(".k | tag", document, &[])?;
+        assert_eq!((out, code), (format!("{tag}\n"), 0), "{document:?}");
     }
     Ok(())
 }

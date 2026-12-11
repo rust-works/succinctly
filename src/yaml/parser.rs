@@ -12220,7 +12220,7 @@ fn is_verbatim_tag(bytes: &[u8], start: usize) -> bool {
 
 /// Append `text` to `uri` with its `%XX` escapes decoded, as go-yaml's `scan_uri_escapes` reads
 /// them (#8757): the escapes of one character are its UTF-8 octets, back to back.
-fn decode_tag_escapes(text: &str, uri: &mut Vec<u8>) -> Result<(), &'static str> {
+pub(super) fn decode_tag_escapes(text: &str, uri: &mut Vec<u8>) -> Result<(), &'static str> {
     let octet = |at: &[u8]| match at {
         [b'%', high, low, ..] => {
             let digit = |b: u8| (b as char).to_digit(16);

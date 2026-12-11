@@ -879,7 +879,7 @@ Shapes still read where yq differs:
 - A `%TAG` directive that redefines the primary handle `!` is not seen either.
   A tag written with a named handle (`!e!x`) resolves through the document's directive, as yq prints it ([#7234](https://github.com/rust-works/succinctly/issues/7234)): the `%` escapes of the prefix and suffix are decoded and what go-yaml encodes is written encoded (`x!y` is `x%21y`, [#8757](https://github.com/rust-works/succinctly/issues/8757)).
   Where the result is a `!x` or `!!x` tag, yq writes a `,`, `[` or `]` in it bare and cannot read that back; succinctly writes `%2C`, `%5B` and `%5D`.
-  `tag` answers the encoded spelling where yq decodes it (`tag:e.com,2000:a%20b` here, `tag:e.com,2000:a b` there), and a tag written without a handle keeps the escapes it was written with (`!!st%72` is `!!str` in yq).
+  A tag written without a handle is printed with the escapes it was written with (`!!st%72` stays, where yq writes `!!str`), and a core tag spelled with one does not type its value (`!!in%74 5` is a string here).
   `%TAG` / `---` / `---` / `a: !e!x 1` is `found undefined tag handle` in yq and is read here through the directive.
 - An operator that reads the node's tag refuses it in yq and does not here: `.a + 1` on `a: !!foo 1` is `!!foo cannot be added to !!int` there and `"11"` here, `.a * 2` is `cannot multiply !!foo with !!int` and `"11"`, and `.a | keys` names the tag.
   This is the same family as the operators listed under #6291.
