@@ -117,16 +117,12 @@ HEAVY_TESTS=(
   # unoptimised build's, which every `deep-recursion` leg is, and an `opt-level=1` build clears them
   # by so much that a frame could grow there unseen.
   per_issue::i3260_depth_capacity::recursion_depth_capacity_stays_above_its_floor
-  # #7977 step 2: the call machine's loop caps, each a 2^24-round loop run with the switch on and
-  # off (seconds, M5 Max, unoptimised, one at a time).
-  per_issue::i7977_budget::a_loop_that_never_deepens_is_refused_as_the_shipped_evaluators_refuse_it_7977 # 148
+  # #7977 step 2: what the machine answers below the shipped caps, each row millions of rounds or
+  # values run with the switch on and off (seconds, M5 Max, unoptimised, one at a time). Its rows
+  # must stay below the shipped caps, so it keeps them. The loop-cap tests listed here until #8698
+  # (`i7977_budget`'s refusals, 111 s on a 7950X before and 6 s after; `i8060`'s four rows, 6-23 s
+  # before and 1 s after) run at a debug build's 2^17-round cap since, and left the list.
   per_issue::i7977_budget::the_machine_answers_what_the_shipped_evaluators_answer_7977 # 141
-  # #8060: the call machine's round and segment caps, each row a loop of 2^24 rounds or more on
-  # the machine (seconds, M5 Max, unoptimised, one at a time).
-  per_issue::i8060::a_plain_tail_loop_keeps_the_round_cap_8060 # 27
-  per_issue::i8060::a_loop_that_crosses_at_every_round_meets_the_segment_cap_8060 # 25
-  per_issue::i8060::a_stage_past_the_shipped_loops_budget_starts_a_segment_8060 # 21
-  per_issue::i8060::a_loop_that_nests_on_the_shipped_route_answers_on_the_machine_8060 # 11
   # #7977 step 6: #1371's composed recursion on the machine, quadratic through its bare parameters
   # (seconds, M5 Max, unoptimised, one at a time).
   per_issue::i7977_step6::composed_recursion_across_two_defs_answers_by_default_1371_7977 # 40
