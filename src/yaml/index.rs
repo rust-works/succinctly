@@ -20,7 +20,7 @@ use super::advance_positions::{build_cumulative_rank, OpenPositions};
 use super::block_unicode::unicode_break_len;
 use super::end_positions::EndPositions;
 use super::error::YamlError;
-use super::light::YamlCursor;
+use super::light::{YamlCursor, FIRST_DOCUMENT_BP};
 use super::parser::{
     build_semi_index, build_semi_index_json_strict, build_semi_index_yq,
     build_semi_index_yq_no_head, EmptyDocument, NodeComments, SemiIndex,
@@ -218,7 +218,33 @@ impl YamlIndex<Vec<u64>> {
     ///
     /// As [`build`](Self::build).
     pub fn build_yq(yaml: &[u8]) -> Result<Self, YamlError> {
-        Self::from_semi_index(yaml, build_semi_index_yq(yaml)?)
+        let mut index = Self::from_semi_index(yaml, build_semi_index_yq(yaml)?)?;
+        index.foot_a_null_documents_comments(yaml);
+        Ok(index)
+    }
+
+    /// #8682: a first document with no text for its `null` (a lone `&a`, `!!null`, or a `---`
+    /// behind a `%TAG`) keeps the comments yq did not set aside with the header as its *foot*
+    /// comment, as go-yaml reads them, where the parse here records them as its head.
+    fn foot_a_null_documents_comments(&mut self, yaml: &[u8]) {
+        if self
+            .comments
+            .get(&FIRST_DOCUMENT_BP)
+            .map_or(true, |c| c.head.is_empty())
+            || !YamlCursor::new(self, yaml, FIRST_DOCUMENT_BP).is_null_without_text()
+        {
+            return;
+        }
+        let header_end = YamlCursor::new(self, yaml, FIRST_DOCUMENT_BP).header_end();
+        let Some(comments) = self.comments.get_mut(&FIRST_DOCUMENT_BP) else {
+            return;
+        };
+        let ahead = comments
+            .head
+            .partition_point(|&(start, _)| (start as usize) < header_end);
+        let mut foot = comments.head.split_off(ahead);
+        foot.append(&mut comments.foot);
+        comments.foot = foot;
     }
 
     /// [`build_yq`](Self::build_yq) for YAML text whose UTF-8 byte-order mark the caller dropped

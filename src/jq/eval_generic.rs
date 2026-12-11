@@ -4711,6 +4711,16 @@ impl CommentTree {
         self.key_meta(key).and_then(|k| k.alias.as_deref())
     }
 
+    /// Forget the anchor object field `key`'s key declares, for a copy of the mapping, which
+    /// must not declare the name a second time (#8711).
+    pub fn clear_key_anchor(&mut self, key: &str) {
+        if let Self::Object(_, _, keys) = self {
+            if let Some(meta) = keys.get_mut(key) {
+                meta.anchor = None;
+            }
+        }
+    }
+
     /// Forget that object field `key`'s key is an alias, so it is written as its own text: the
     /// soundness pass's answer to a key alias with no matching anchor before it (#5469).
     pub fn clear_key_alias(&mut self, key: &str) {
@@ -5571,10 +5581,11 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 /// string straight from `key_display_string_kind` unless
 /// [`key_spelling_may_retype`] says the ladder could change it, so the
 /// `as_i64`/`as_f64` parse attempts stay off the common key (#2763's
-/// measured cost). Both also keep a key on the string route when its node
+/// measured cost). Both also keep a key's *value* the string when its node
 /// carries an explicit tag, a decode-failure fallback spelling
-/// (#1247/#1642), or is a complex key (which decodes to `""`) -- the three
-/// cases `key_node_spells` refuses a node for.
+/// (#1247/#1642), or is a complex key (which decodes to `""`).
+/// `key_node_spells` refuses a node for the last two and for a tag that
+/// could retype the text (#8727).
 ///
 /// **The canonical-spelling gate (#2785 regression, #2802):** `OwnedValue`
 /// cannot keep a non-canonical spelling's text -- `~`, `01` and `True` all
@@ -24341,6 +24352,13 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::Path(path_expr))
             if !(cursor.is_some() && path_expr_is_cursor_navigable::<S>(path_expr)) =>
         {
+            // #8374: as the eager arm walks it. A computed key reaches this arm wherever its
+            // variable is bound (`range(..) as $j | path(.[$j])`).
+            if let Some(walked) =
+                cursor.and_then(|root| path_of_computed_index::<S, V>(path_expr, &value, root))
+            {
+                return drain_result_generic(walked, sink);
+            }
             // #2642: demote any marker not proven to be `cursor`'s own node
             // before resolving, exactly as the eager arm does.
             let root = RootWitness::of(cursor.as_ref());
@@ -39936,6 +39954,95 @@ fn path_expr_observes_no_identity(expr: &Expr) -> bool {
     }
 }
 
+/// `path(T[K])` in yq mode for a key `K` that reads no input
+/// ([`is_input_free`](super::path_mode::is_input_free)) and yields one non-negative integer, over a
+/// target `T` of one node's navigation that lands on a sequence: walked as the literal index
+/// `path(T[k])` is, without the copy of the whole document the materializing route builds (#8374).
+///
+/// `None` leaves it to that route, whose answer differs from the literal index's elsewhere: over a
+/// mapping a computed integer key names the key `"k"`, and a negative one is reported as written
+/// where the literal one counts from the end. So does any other key value (a string, a float, a
+/// literal spelled otherwise, `null`), a key that fails or yields other than one value (the old
+/// route already walks the keys of a generator in its own order), a target
+/// that fails or lands on anything but a sequence, and jq mode, whose `path` runs on the call
+/// machine. Nothing visible happens before a decline: the key and the navigation have no effect,
+/// so the route that declines to evaluates them again.
+fn path_of_computed_index<S: EvalSemantics, V: DocumentValue>(
+    path_expr: &Expr,
+    value: &V,
+    root: V::Cursor,
+) -> Option<GenericResult<V>> {
+    /// A target that navigates to one node at most: the steps the cursor walk takes one at a time.
+    fn one_node(expr: &Expr) -> bool {
+        match expr {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Paren(inner) => one_node(inner),
+            Expr::Pipe(stages) => stages.iter().all(one_node),
+            _ => false,
+        }
+    }
+    fn parts(expr: &Expr) -> Option<(&Expr, &Expr)> {
+        match expr {
+            Expr::Paren(inner) => parts(inner),
+            Expr::IndexExpr { target, key }
+                if one_node(target) && super::path_mode::is_input_free(key) =>
+            {
+                Some((target, key))
+            }
+            _ => None,
+        }
+    }
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let (target, key) = parts(path_expr)?;
+    let key = match eval_single::<S, V>(key, value.clone(), false, Some(root)) {
+        GenericResult::Owned(key) => key,
+        // A container is no index: decline before copying it.
+        GenericResult::One(v) if v.as_array().is_none() && v.as_object().is_none() => {
+            to_owned::<S, _>(&v).ok()?
+        }
+        _ => return None,
+    };
+    // A literal (`1 as $k`) keeps its spelling, which a path reports: only one spelled as the
+    // integer is that integer.
+    let idx = match key {
+        OwnedValue::Int(idx) => idx,
+        OwnedValue::NumberLiteral(NumberRepr::Int(idx), spelling)
+            if *spelling == *alloc::format!("{idx}") =>
+        {
+            idx
+        }
+        _ => return None,
+    };
+    if idx < 0 {
+        return None;
+    }
+    let mut heads = Vec::new();
+    path_step_generic::<S, V, _>(
+        target,
+        &PathNode::At(root),
+        &PathTrail::root(),
+        S::COLLAPSE_DUPLICATE_KEYS,
+        &mut heads,
+    )
+    .ok()?;
+    let [(trail, node)] = heads.as_slice() else {
+        return None;
+    };
+    let PathNode::At(sequence) = node else {
+        return None;
+    };
+    sequence.value().as_array()?;
+    let mut out = Vec::new();
+    Some(
+        match path_walk_generic::<S, V>(&Expr::Index { idx, key: None }, node, trail, &mut out) {
+            Ok(()) => owned_vec_to_generic_result(out),
+            Err(e) => partial_generic(out, Control::Error(e)),
+        },
+    )
+}
+
 /// Whether `path(expr)` can be resolved by walking cursors instead of
 /// materializing the whole document (#2061).
 ///
@@ -42088,8 +42195,9 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
 ) -> Result<OwnedValue, EvalError> {
     match item {
         GenericItem::OneCursor(c) => to_owned_cursor::<S, _>(&c),
-        // #2763: the *key node* shape -- an untagged scalar key
-        // `key_node_spells` proved spells its display string. A key that
+        // #2763: the *key node* shape -- a scalar key `key_node_spells`
+        // proved spells its display string, untagged or under a tag that
+        // keeps it that string (#8727). A key that
         // cannot be anything but a string (`key_spelling_may_retype`) is
         // taken straight out of the value, because deciding its type is the
         // expensive part: `to_owned` would run `as_i64`/`as_f64` parse
@@ -42109,9 +42217,9 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
         GenericItem::OneCursorValue(c, v) => match v.as_str() {
             Some(s) if !key_spelling_may_retype(&s) => {
                 debug_assert!(
-                    c.explicit_tag().is_none(),
+                    key_node_spells(&c, &v, &s),
                     "the walk emits OneCursorValue only for a key node \
-                     `key_node_spells` proved is untagged"
+                     `key_node_spells` accepted"
                 );
                 Ok(OwnedValue::String(s.into_owned().into()))
             }
@@ -46523,9 +46631,10 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
     )
 }
 
-/// Whether the key node `kc` is an untagged scalar whose raw spelling is
-/// exactly `expected` -- a plain string, or a typed key whose text
-/// [`to_owned_at_depth`]'s ladder will retype downstream (#2785).
+/// Whether the key node `kc` is a scalar whose raw spelling is exactly
+/// `expected` -- a plain string, a typed key whose text [`to_owned_at_depth`]'s
+/// ladder will retype downstream (#2785), or a string tagged `!!str` or with a
+/// local tag, which yq hands on tag and position and all (#8727).
 ///
 /// The `as_str` comparison is not redundant with the sibling hop and is
 /// never skipped: it is what keeps an **undecodable** key (#1247/#1642) on
@@ -46539,9 +46648,14 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
 fn key_node_spells<C: DocumentCursor>(kc: &C, v: &C::Value, expected: &str) -> bool {
     // An explicit tag can change what the node *materializes as* regardless
     // of how the key is spelled (`!!null anything` resolves to null); such a
-    // key keeps the display-string route, unchanged from #2763.
-    if kc.explicit_tag().is_some() {
-        return false;
+    // key keeps the display-string route, unchanged from #2763. `!!str` cannot,
+    // and neither can a local tag (`!foo`) on text that no schema retypes.
+    if let Some(tag) = kc.explicit_tag() {
+        let local = tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<");
+        let stays_a_string = tag == "!!str" || (local && !key_spelling_may_retype(expected));
+        if !stays_a_string {
+            return false;
+        }
     }
     v.as_str().is_some_and(|s| s == expected)
 }
@@ -51309,6 +51423,14 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // whole document and therefore still raises on it -- that
             // boundary is recorded with the rest of the decision in
             // `docs/compliance/jq/limitations.md`.
+            // #8374: `path(.[$k])` over a live node is walked like `path(.[k])`, where it
+            // materialized the whole document once per run (0.91 s for 40 calls over a 2.2M-item
+            // sequence on an Apple M4 Pro, against 0.28 s for `.[$k]`).
+            if let Some(walked) =
+                cursor.and_then(|root| path_of_computed_index::<S, V>(path_expr, &value, root))
+            {
+                return walked;
+            }
             if let Some(root) = cursor.filter(|_| path_expr_is_cursor_navigable::<S>(path_expr)) {
                 let mut out = Vec::new();
                 return match path_walk_generic::<S, V>(
@@ -53635,6 +53757,52 @@ type ResolvedComputedTarget<V> =
 type ResolvedComputedSliceTarget<V> =
     Option<Result<Option<(OwnedValue, OwnedIdentity<V>, Rc<OwnedValue>, bool)>, EvalError>>;
 
+/// The read [`owned_identity_computed_step`] runs for one key `k` of `target[K]`: `target[$k]`
+/// with the key as the value it was, or (#8496) the literal `.[n]` when `target` is `.`, the
+/// value it stands on is an array and `k` is a non-negative integer spelled as `n` is, in yq.
+///
+/// The two are the same read, but only the literal has an answer over an owned array
+/// ([`crate::jq::eval::eval_owned_fast_path`]): the computed one went through the reindex bridge, which
+/// writes the whole array out and indexes it to read one element. Over a slice's `parent`, read
+/// once per member (`.a[1:] | .[] | key as $k | parent | .[$k]`), that is quadratic in the
+/// slice's length. A negative key keeps the computed form: yq raises for one that is still
+/// negative after resolving against the length, and that rule is the evaluator's to apply. So does
+/// a key spelled otherwise (`0x1`, `+1`, `01` read from the document), whose spelling the literal
+/// `.[n]` cannot carry, and any target but `.` (`parent | .x[$k]`, `$p[$k]`), whose value the
+/// evaluator reads again per key.
+fn owned_identity_index_read<S: EvalSemantics>(
+    target: &Expr,
+    target_value: &OwnedValue,
+    k: &OwnedValue,
+) -> Expr {
+    if S::TAG == EvalTag::Yq
+        && matches!(unwrap_paren(target), Expr::Identity)
+        && matches!(target_value, OwnedValue::Array(_))
+    {
+        let idx = match k {
+            OwnedValue::Int(idx) => Some(*idx),
+            OwnedValue::NumberLiteral(NumberRepr::Int(idx), spelling)
+                if is_plain_decimal(spelling.as_bytes()) =>
+            {
+                Some(*idx)
+            }
+            _ => None,
+        };
+        if let Some(idx) = idx.filter(|idx| *idx >= 0) {
+            return Expr::Index { idx, key: None };
+        }
+    }
+    /// Digits with no leading zero, as a non-negative `i64` prints: the spelling of an integer
+    /// `NumberLiteral` that `.[n]` stands for, checked without formatting `n` per key.
+    fn is_plain_decimal(text: &[u8]) -> bool {
+        matches!(text, [b'0'] | [b'1'..=b'9', ..]) && text.iter().all(u8::is_ascii_digit)
+    }
+    Expr::IndexExpr {
+        target: Box::new(target.clone()),
+        key: Box::new(Expr::tracked_value(k.clone())),
+    }
+}
+
 /// `.[K]` / `.[S:T]` / `E[K]` / `E[S:T]` over an owned value, naming the
 /// component each output takes (#2471).
 ///
@@ -53726,10 +53894,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                             Err(e) => return walk_error.stop(Control::Error(e.clone())),
                         };
                         let (values, control) = owned_identity_values::<S>(
-                            &wrap(Expr::IndexExpr {
-                                target: target.clone(),
-                                key: Box::new(Expr::tracked_value(k.clone())),
-                            }),
+                            &wrap(owned_identity_index_read::<S>(target, target_value, &k)),
                             value,
                             optional,
                             &id.root_witness(),
@@ -80397,6 +80562,42 @@ mod tests {
         (out, control)
     }
 
+    /// #8496: `.[$k]` over a slice's `parent`, once per member, reads the element off the owned
+    /// slice as the literal `.[n]` does. It used to go through the reindex bridge, which wrote the
+    /// whole slice out and indexed it again for every member: quadratic in the slice's length.
+    /// The pin can fail: without the computed key's literal form every member reindexes the slice.
+    #[cfg(feature = "std")]
+    #[test]
+    fn computed_index_over_a_slice_parent_builds_no_copy_8496() {
+        use crate::jq::value::reindex_count;
+
+        let n = 200usize;
+        let yaml: String =
+            "a:\n".to_string() + &(0..n).map(|i| format!("  - v{i}\n")).collect::<String>();
+        for (filter, expected) in [
+            (
+                "[.[] | .a[1:] | .[] | key as $k | parent | .[$k]] | length",
+                OwnedValue::Int(n as i64 - 1),
+            ),
+            // The element read is the member itself: the last one is `v199`.
+            (
+                "[.[] | .a[1:] | .[] | key as $k | parent | .[$k]] | .[198]",
+                OwnedValue::String(format!("v{}", n - 1).into()),
+            ),
+            (
+                "[.[] | .a[1:] | .[] | 3 as $k | parent | .[$k]] | unique",
+                OwnedValue::array_from(vec![OwnedValue::String("v4".into())]),
+            ),
+        ] {
+            let before = reindex_count::containers();
+            let (out, control) = drive_yaml_sink(&yaml, filter);
+            assert!(control.is_none(), "{filter}: {control:?}");
+            assert_eq!(out, vec![expected], "{filter}");
+            let bridged = reindex_count::containers() - before;
+            assert!(bridged < 4, "{filter}: {bridged} containers bridged");
+        }
+    }
+
     /// #3846: the skipping fan-out of #3702's table over YAML. A block-sequence item sits
     /// under its `-` node, two levels below its sequence, and a mapping's `value()` resolves
     /// its merge keys by walking every member: so a position that is not a remembered one's
@@ -81284,6 +81485,40 @@ mod tests {
         assert!(control.is_none(), "{control:?}");
         assert_eq!(out, [OwnedValue::Int(6)]);
         assert_eq!(slot_memo::root_built() - before, 2);
+    }
+
+    /// #8374: in yq mode `path(.a[$k])` for a key that reads no input is walked over a sequence
+    /// like `path(.a[k])`, building no owned copy of the document. A key the walk declines (over a
+    /// mapping, or negative) still builds one, as before.
+    #[cfg(feature = "std")]
+    #[test]
+    fn path_of_an_input_free_index_builds_no_copy_8374() {
+        use crate::jq::YqSemantics;
+        let doc = br#"{"a":[10,20,30],"m":{"1":2}}"#;
+        for (filter, want, copies) in [
+            (
+                "[range(3) as $i | path(.a[$i])] | length",
+                OwnedValue::Int(3),
+                0,
+            ),
+            (
+                "[1 as $k | path(.a[$k + 1])] | length",
+                OwnedValue::Int(1),
+                0,
+            ),
+            ("[1 as $k | path(.m[$k])] | length", OwnedValue::Int(1), 1),
+            (
+                "[(0 - 1) as $k | path(.a[$k])] | length",
+                OwnedValue::Int(1),
+                1,
+            ),
+        ] {
+            let before = slot_memo::root_built();
+            let (out, control) = drive_each_sink::<YqSemantics>(doc, filter);
+            assert!(control.is_none(), "{filter}: {control:?}");
+            assert_eq!(out, [want], "{filter}");
+            assert_eq!(slot_memo::root_built() - before, copies, "{filter}");
+        }
     }
 
     /// #5421: the generic route the CLI takes copies the rest of a pipe holding
