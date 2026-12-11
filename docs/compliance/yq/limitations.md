@@ -5657,9 +5657,9 @@ so `--jq-extensions` `path(.[])` over `5` is empty rather than jq's raise. A `nu
 the resolver cannot tell a stored `null` from the `null` placeholder an out-of-range index or
 a missing key reads as, and dropping the branch for the placeholder would be silently wrong
 (`del(.[-1], .[4][])`).
-A `del()` with one target is not that case (#6892): `del(.zz[] | select(.n == 1))` over a document without `zz`, or with `zz: ~`, deletes nothing and leaves the document as it is, as yq does.
+A `del()` with one target is not that case (#6892): `del(.zz[] | select(.n == 1))` over a document without `zz` deletes nothing and leaves the document as it is, as yq does.
 There is no sibling for a placeholder to stand in for, so the resolver yields no branch for a `null` there.
-Over a stored `null` yq also turns it into `[]` (`a: ~` becomes `a: []`), which this does not.
+Over a stored `null` yq also turns it into `[]` (`a: ~` becomes `a: []`), and so does this since #8675.
 With a comma the raise stays (`del(.zz[] | select(.n == 1), .kind)`), except that a missing key's `null` is iterated as an empty context, as in yq, where everything after the iterate is literals or constructors of literals ([#8265](https://github.com/rust-works/succinctly/issues/8265), `tests/yq_cli/i8265.rs`): `del(.a, (.zz[] | 1))` leaves the document, `del(.a, (.zz[] | 1), .b)` deletes `.b` only, and `del(.a, .zz[][])` deletes `.a`.
 That holds where the key is missing behind field steps only (`.zz[]`, `.zz.y[]`, `.n.q[]` over `n: ~`).
 A tail that can raise keeps the raise, as yq raises there too (`.zz[] | {"a": error("x")}`, `.zz[] | "x" | to_number`), and so does any other tail, even one yq answers (`.zz[] | "x\(.)"` and `.zz[] | 1 + 1` keep the document in yq, `.zz[] | select(.n == 1)` stops nothing).
@@ -5813,10 +5813,11 @@ A negative index before the start of a sequence raises `index [-5] out of range`
 A slice straight after such an index deletes the padded slot again, as `del` of that index does (`{"a":[1]} | del(.a[3][1:])` is `{"a":[1,null,null]}` in both), and a path that goes on past the slice pads and deletes nothing, since [#8471](https://github.com/rust-works/succinctly/issues/8471).
 A mapping reached by a numeric index is not padded or deleted through: `del(.a[1][1:])` leaves `a: {1: [1, 2, 3]}` alone as yq does, and leaves the string key `a: {"1": [1, 2, 3]}` alone too, where yq removes the member ([#4749](https://github.com/rust-works/succinctly/issues/4749)).
 A path that goes on past the slice does not pad where it reaches the sequence through a string index (`del(.a."3"[1:][0])`) or through a mapping member (`del(.a[1][3][1:][0])`).
-Since [#8675](https://github.com/rust-works/succinctly/issues/8675) a target whose later stages produce no path pads too (`del(.a[3] | select(false))`, `1 as $i | del(.a[3][$i:][])`), along the fields, indices and `[]` ahead of the first other stage, and an `error("z")` after a computed slice of such a target raises as yq's does.
+Since [#8675](https://github.com/rust-works/succinctly/issues/8675) a single target that finds nothing to delete pads too (`del(.a[3] | select(false))`, `1 as $i | del(.a[3][$i:][])`), along the fields, indices and `[]` ahead of its first other stage.
+An `error("z")` that follows a computed slice of such a target, directly or through indices and `[]`, raises as yq's does.
 Some shapes still differ, all unfixed residuals ([#8728](https://github.com/rust-works/succinctly/issues/8728)).
-An index after a filter that passes (`del(.a | select(true) | .[3] | select(false))`) or after a parenthesised union (`del((.a[3], .a[5]) | select(false))`) does not pad here.
-Neither does a target on a document that holds an alias, or one with an array constructor (`del(.a[3] | [])`), where yq also deletes the slot.
+A list of targets does not pad this way (`del((.a[3] | select(false)), .b)`), nor does an index after a filter that passes (`del(.a | select(true) | .[3] | select(false))`) or after a parenthesised union.
+Neither does a target on a document that holds an alias, one with an index from the end ahead of it (yq raises for `del(.a[3][-1] | select(false))`), or one with a later stage other than navigation, `select` or a literal.
 An `error` over an empty context that no computed slice leads to (`del(.a[] | error("z"))` with `a: []`) raises in yq and not here.
 
 The same three sites keep their *eager* shape in yq mode after

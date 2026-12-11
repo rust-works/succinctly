@@ -8,11 +8,7 @@ use crate::run_yq_stdin;
 fn assert_rows(rows: &[(&str, &str, &str)]) -> Result<()> {
     for &(input, filter, want) in rows {
         let (out, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
-        assert_eq!(
-            (out.trim_end(), code),
-            (want, 0),
-            "{filter} over {input:?}"
-        );
+        assert_eq!((out.trim_end(), code), (want, 0), "{filter} over {input:?}");
     }
     Ok(())
 }
@@ -38,12 +34,14 @@ fn a_target_that_yields_no_path_still_pads_8675() -> Result<()> {
             "del(.a[3][] | select(false))",
             r#"{"a":[1,null,null,[]]}"#,
         ),
-        (
-            "null",
-            "del(.[2] | select(false))",
-            "[null,null,null]",
-        ),
+        ("null", "del(.[2] | select(false))", "[null,null,null]"),
         (r#"{"a":null}"#, "del(.a[] | select(false))", r#"{"a":[]}"#),
+        (
+            r#"{"a":null,"b":1}"#,
+            "del(.a[] | select(.n == 1))",
+            r#"{"a":[],"b":1}"#,
+        ),
+        ("null", "del(.[] | select(.n))", "[]"),
         (
             r#"{"a":[[1]]}"#,
             "del(.a[][2] | select(false))",
@@ -57,24 +55,24 @@ fn a_target_that_yields_no_path_still_pads_8675() -> Result<()> {
     ])
 }
 
+/// A list of targets keeps what it answered before: padding the document ahead of them would
+/// change what the others delete.
 #[test]
-fn the_padding_is_there_for_the_other_targets_8675() -> Result<()> {
+fn a_list_of_targets_is_left_as_before_8675() -> Result<()> {
+    let one = r#"{"a":[1]}"#;
     assert_rows(&[
+        (one, "del((.a[3] | select(false)), .a[])", r#"{"a":[]}"#),
         (
-            r#"{"a":[1]}"#,
-            "del((.a[3] | select(false)), .a[0])",
-            r#"{"a":[null,null,null]}"#,
+            r#"{"a":null}"#,
+            "del((.a[3] | select(false)), .a[])",
+            r#"{"a":[]}"#,
         ),
         (
-            r#"{"a":[1]}"#,
-            "del((.a[3] | select(false)), .a[-1])",
-            r#"{"a":[1,null,null]}"#,
+            one,
+            "del((.a[3] | select(false)), (.a[] | select(. == null)))",
+            one,
         ),
-        (
-            r#"{"a":[1]}"#,
-            "del(.a[3] | select(true))",
-            r#"{"a":[1,null,null]}"#,
-        ),
+        (one, "del(.a[3] | select(true))", r#"{"a":[1,null,null]}"#),
     ])
 }
 

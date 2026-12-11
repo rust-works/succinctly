@@ -43,23 +43,13 @@ fn test_del_through_select_over_a_missing_path_leaves_the_document_6892() -> Res
 #[test]
 fn test_the_comma_write_and_stored_null_forms_stay_recorded_6892() -> Result<()> {
     let svc = "kind: Service\nspec:\n  type: x\n";
-    let rows: &[(&str, &str, &str, i32, &str)] = &[
-        (
-            svc,
-            "del(.zz[] | select(.n == 1), .kind)",
-            "",
-            1,
-            "spec:\n  type: x\n",
-        ),
-        (
-            "a: ~\nb: 1\n",
-            "del(.a[] | select(.n == 1))",
-            "a: ~\nb: 1\n",
-            0,
-            "a: []\nb: 1\n",
-        ),
-        ("~\n", "del(.[] | select(.n))", "~\n", 0, "[]\n"),
-    ];
+    let rows: &[(&str, &str, &str, i32, &str)] = &[(
+        svc,
+        "del(.zz[] | select(.n == 1), .kind)",
+        "",
+        1,
+        "spec:\n  type: x\n",
+    )];
     for (doc, filter, ours, code, yq) in rows {
         let (stdout, stderr, got) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!(
