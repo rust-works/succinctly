@@ -37,5 +37,21 @@ fn a_failure_behind_an_alias_is_still_found_before_the_slice_is_written_8775() -
         let (out, code) = run_yq_stdin(".[1:]", input, &[])?;
         assert_eq!((out.as_str(), code), ("", 1), "{input:?}");
     }
+    // An array of nodes is checked the same way.
+    let (out, code) = run_yq_stdin("[.[1], .[2]]", "- &a \"x\\q\"\n- k: *a\n- j: *a\n", &[])?;
+    assert_eq!((out.as_str(), code), ("", 1));
+    Ok(())
+}
+
+#[test]
+fn an_element_that_is_an_alias_already_checked_is_not_walked_again_8775() -> anyhow::Result<()> {
+    let input = "- &a [1, 2]\n- *a\n- *a\n- x\n";
+    for (filter, expected) in [
+        (".[1:]", "- [1, 2]\n- [1, 2]\n- x\n"),
+        ("[.[1], .[2]]", "- [1, 2]\n- [1, 2]\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
+    }
     Ok(())
 }
