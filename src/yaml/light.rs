@@ -2290,6 +2290,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             sort_keys,
             known_not_flow,
             None,
+            None,
         )
     }
 
@@ -2303,6 +2304,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// not free work to pay for twice per node. `known_value` skips this
     /// function's own initial `self.value()` resolve when `Some`; a `None`
     /// behaves exactly like [`stream_yaml_value`].
+    ///
+    /// `block_digit` is the indentation indicator a block scalar here needs when its first line
+    /// starts with a blank: the column of its content less the column of the node it hangs from.
+    /// A mapping value's is one indent step and a sequence item's two (`- ` is two wide whatever
+    /// `-I` is); a reader that counts from the other column takes the content for something else
+    /// or refuses the block (#8750). `None` where the caller does not know it: the step.
     #[allow(clippy::too_many_arguments)] // STYLE-0004: every param is threaded through this function's own recursion (it's `stream_yaml_value`'s own body, plus `known_value`); a struct would hide the 1:1 relationship each has to a specific rendering decision
     fn stream_yaml_value_at<Out: core::fmt::Write>(
         &self,
@@ -2314,6 +2321,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         sort_keys: bool,
         known_not_flow: bool,
         nested_flow: Option<(&str, usize)>,
+        block_digit: Option<usize>,
     ) -> StreamResult {
         match known_value.unwrap_or_else(|| self.value()) {
             YamlValue::Null => Ok(out.write_str("null")?),
@@ -2397,8 +2405,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // write raw (DEL, U+FEFF, a C1 control, ...), which an astral
                             // character is one of (#4858).
                             let unwritable = has_unwritable_char_in_block(&decoded);
-                            let explicit_indent =
-                                block_scalar_indent_hint(&decoded, indent_spaces).ok();
+                            let explicit_indent = block_scalar_indent_hint(
+                                &decoded,
+                                block_digit.unwrap_or(indent_spaces),
+                            )
+                            .ok();
                             if let Some(explicit_indent) = explicit_indent {
                                 if !decoded.is_empty() && !has_trailing_space && !unwritable {
                                     return Ok(stream_yaml_block_scalar(
@@ -2427,8 +2438,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 //
                 // #3587: block context (a bare scalar root has none), where a JSON string
                 // holding a line break can be a literal block.
-                let block =
-                    (indent_spaces != 0 && !indent.is_empty()).then_some((indent, indent_spaces));
+                // #8750: the step is the indentation indicator of a block here, so it is the
+                // column of the content less that of its owner, as for a source block scalar.
+                let block = (indent_spaces != 0 && !indent.is_empty())
+                    .then_some((indent, block_digit.unwrap_or(indent_spaces)));
                 // #6737: a comment after a plain scalar the source folded across lines is written
                 // after the value (and a comment on its key's line moves there), which a literal
                 // block would take as a line of its own text. A document with trailing comments keeps the
@@ -2758,6 +2771,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                             buf,
                                             &value,
                                             &child_indent,
+                                            indent.chars().count(),
                                             indent_spaces,
                                             unit,
                                             sort_keys,
@@ -2770,6 +2784,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     out,
                                     &value,
                                     &child_indent,
+                                    indent.chars().count(),
                                     indent_spaces,
                                     unit,
                                     sort_keys,
@@ -3075,6 +3090,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     &mut rendered,
                                     &cursor,
                                     &child_indent,
+                                    indent.chars().count(),
                                     indent_spaces,
                                     unit,
                                     sort_keys,
@@ -3089,6 +3105,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     out,
                                     &cursor,
                                     &child_indent,
+                                    indent.chars().count(),
                                     indent_spaces,
                                     unit,
                                     sort_keys,
@@ -11090,6 +11107,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             &mut value,
             &node,
             &child_indent,
+            0,
             indent.width,
             indent.unit,
             false,
@@ -12436,6 +12454,7 @@ fn write_deferred_value<Out: core::fmt::Write, W: AsRef<[u64]>>(
     out: &mut Out,
     value: &YamlCursor<'_, W>,
     child_indent: &str,
+    parent_col: usize,
     indent_spaces: usize,
     unit: char,
     sort_keys: bool,
@@ -12489,6 +12508,7 @@ fn write_deferred_value<Out: core::fmt::Write, W: AsRef<[u64]>>(
             sort_keys,
             false,
             None,
+            Some(child_indent.chars().count().saturating_sub(parent_col)),
         )?;
     }
     Ok(())
@@ -12889,9 +12909,12 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
             }
             let child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
             // The key keeps its literal style, also when it is only too long to be simple.
-            if let Some(scalar) =
-                go_yaml_block_scalar(&decoded, false, &child_indent, indent_spaces)
-                    .or_else(|| go_yaml_explicit_key_scalar(&decoded, &child_indent, indent_spaces))
+            let block_digit = child_indent
+                .chars()
+                .count()
+                .saturating_sub(indent.chars().count());
+            if let Some(scalar) = go_yaml_block_scalar(&decoded, false, &child_indent, block_digit)
+                .or_else(|| go_yaml_explicit_key_scalar(&decoded, &child_indent, indent_spaces))
             {
                 write_explicit_scalar_key(out, field, &scalar, indent)?;
                 return Ok(true);
@@ -13185,7 +13208,17 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
     let nested_flow = item_indent
         .as_ref()
         .map(|(indent, step)| (indent.as_str(), *step));
-    value.stream_yaml_value_at(resolved, out, "", 0, unit, sort_keys, false, nested_flow)
+    value.stream_yaml_value_at(
+        resolved,
+        out,
+        "",
+        0,
+        unit,
+        sort_keys,
+        false,
+        nested_flow,
+        None,
+    )
 }
 
 /// Write a trailing same-line comment after a value, if present (issue
@@ -13228,16 +13261,33 @@ fn write_deferred_value_with_header_comment<Out: core::fmt::Write, W: AsRef<[u64
     out: &mut Out,
     value: &YamlCursor<'_, W>,
     child_indent: &str,
+    parent_col: usize,
     indent_spaces: usize,
     unit: char,
     sort_keys: bool,
 ) -> Result<bool, StreamFailure> {
     let Some(comment) = block_scalar_header_comment(value) else {
-        write_deferred_value(out, value, child_indent, indent_spaces, unit, sort_keys)?;
+        write_deferred_value(
+            out,
+            value,
+            child_indent,
+            parent_col,
+            indent_spaces,
+            unit,
+            sort_keys,
+        )?;
         return Ok(false);
     };
     write_with_header_comment(out, comment, |buf| {
-        write_deferred_value(buf, value, child_indent, indent_spaces, unit, sort_keys)
+        write_deferred_value(
+            buf,
+            value,
+            child_indent,
+            parent_col,
+            indent_spaces,
+            unit,
+            sort_keys,
+        )
     })?;
     Ok(true)
 }
@@ -14430,6 +14480,7 @@ where
                         &mut rendered,
                         &cursor,
                         &child_indent,
+                        own_indent.chars().count(),
                         indent_spaces,
                         unit,
                         sort_keys,
@@ -14444,6 +14495,7 @@ where
                         out,
                         &cursor,
                         &child_indent,
+                        own_indent.chars().count(),
                         indent_spaces,
                         unit,
                         sort_keys,
@@ -14510,19 +14562,23 @@ fn stream_yaml_nonstring_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
 /// indent indicator, since auto-detection always consumes all of a first line's
 /// leading whitespace as structural), omitting the indicator makes a re-parse
 /// misjudge where the structural indent ends - corrupting the content on
-/// round-trip. `indent_spaces` (this level's own step, not `indent`'s accumulated
-/// length) is the indicator's value - verified against the oracle to hold
-/// regardless of nesting depth, since every call site computes a child's `indent`
-/// as exactly `indent_spaces` more characters than its parent's own.
+/// round-trip. A first line that starts with a tab needs one as well: a reader takes the tab
+/// for indentation and refuses the block (#8750).
+///
+/// `digit` is the indicator's value: the content's column less the column of the node it
+/// hangs from (the key of a mapping value, the dash of a sequence item), which is one
+/// indent step for a mapping value and two for an item (`block_digit` of
+/// `stream_yaml_value_at`, #8750).
 #[allow(clippy::result_unit_err)] // private, and `()` is the only way it can fail
-fn block_scalar_indent_hint(decoded: &str, indent_spaces: usize) -> Result<Option<u8>, ()> {
+fn block_scalar_indent_hint(decoded: &str, digit: usize) -> Result<Option<u8>, ()> {
     let first_content_line = decoded.split('\n').find(|line| !line.is_empty());
-    let needs_explicit_indent = first_content_line.is_some_and(|line| line.starts_with(' '));
+    let needs_explicit_indent =
+        first_content_line.is_some_and(|line| line.starts_with([' ', '\t']));
     if needs_explicit_indent {
         // The indicator digit is only valid as a single ASCII digit 1-9 (YAML
-        // 1.2 §8.1.1.1) - an indent step outside that range can't be
+        // 1.2 §8.1.1.1) - a width outside that range can't be
         // represented at all.
-        match u8::try_from(indent_spaces) {
+        match u8::try_from(digit) {
             Ok(n) if (1..=9).contains(&n) => Ok(Some(n)),
             _ => Err(()),
         }

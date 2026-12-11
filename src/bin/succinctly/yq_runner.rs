@@ -15947,7 +15947,15 @@ fn emit_yaml_value_at_depth(
         || comments.meta().tag().is_some()
         || comments.meta().spelling().is_some()
     {
-        if let Some(tagged) = emit_tagged_scalar(value, comments, config, indent, in_flow, depth) {
+        if let Some(tagged) = emit_tagged_scalar(
+            value,
+            comments,
+            config,
+            indent,
+            in_flow,
+            depth,
+            owner_indent,
+        ) {
             return tagged;
         }
     }
@@ -16017,7 +16025,9 @@ fn emit_yaml_value_at_depth(
             // and yq preserves a document literal's exact text.
             literal.to_string()
         }
-        OwnedValue::String(s) => emit_string_scalar(s, comments.style(), in_flow, config, indent),
+        OwnedValue::String(s) => {
+            emit_string_scalar(s, comments.style(), in_flow, config, indent, owner_indent)
+        }
         OwnedValue::Array(arr) => {
             if arr.is_empty() {
                 with_container_tag(value, comments, "[]".to_string())
@@ -16171,7 +16181,13 @@ fn emit_yaml_value_at_depth(
                                 &val_indent,
                                 false,
                                 depth + 1,
-                                if flow_collection { indent } else { &val_indent },
+                                if flow_collection
+                                    || !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
+                                {
+                                    indent
+                                } else {
+                                    &val_indent
+                                },
                             );
                             let item = with_foot_trailing_comma(
                                 item,
@@ -16297,7 +16313,11 @@ fn emit_yaml_value_at_depth(
                             // A YAML key too long for a simple key but with no break keeps
                             // the text it was written with: go-yaml's choice would quote a
                             // key that reads as a number, which it did not (#4950).
-                            go_yaml_explicit_key_scalar(k, &val_indent, config.indent_str.len())
+                            go_yaml_explicit_key_scalar(
+                                k,
+                                &val_indent,
+                                block_digit(config, &val_indent, indent),
+                            )
                         } else if let Some(scalar) = (kc.key_style(k) == "single")
                             .then(|| go_yaml_single_quoted_line_feed(k, &val_indent))
                             .flatten()
@@ -16402,7 +16422,9 @@ fn emit_yaml_value_at_depth(
                                 &val_indent,
                                 false,
                                 depth + 1,
-                                if field_comments.style() == "flow" {
+                                if field_comments.style() == "flow"
+                                    || !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
+                                {
                                     indent
                                 } else {
                                     &val_indent
@@ -16679,6 +16701,7 @@ fn emit_tagged_scalar(
     indent: &str,
     in_flow: bool,
     depth: usize,
+    owner_indent: &str,
 ) -> Option<String> {
     if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
         return None;
@@ -16692,7 +16715,12 @@ fn emit_tagged_scalar(
                 .map(|text| q(&text))
         };
         let text = if let (OwnedValue::String(s), "" | "tagged") = (value, comments.style()) {
-            tagged_string_text(s, config, indent, in_flow)?
+            tagged_string_text(
+                s,
+                indent,
+                block_digit(config, indent, owner_indent),
+                in_flow,
+            )?
         } else if let Some(text) = match comments.style() {
             // A non-string behind a tag that was quoted in the source
             // (`!!int "2"`, `!!bool "true"`) stays quoted, as yq keeps it.
@@ -16704,7 +16732,12 @@ fn emit_tagged_scalar(
         } else if let (Some(spelling), "" | "tagged") = (written, comments.style()) {
             // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
             // taken a plain node's place, or flow context.
-            tagged_string_text(spelling, config, indent, in_flow)?
+            tagged_string_text(
+                spelling,
+                indent,
+                block_digit(config, indent, owner_indent),
+                in_flow,
+            )?
         } else {
             // Without the tag (and without a derived one), or it would print twice.
             let style = if comments.style() == "tagged" {
@@ -16713,8 +16746,15 @@ fn emit_tagged_scalar(
                 comments.style()
             };
             let bare = CommentTree::leaf(comments.meta().with_tag(None).with_style(style));
-            let text =
-                emit_yaml_value_at_depth(value, &bare, config, indent, in_flow, depth, indent);
+            let text = emit_yaml_value_at_depth(
+                value,
+                &bare,
+                config,
+                indent,
+                in_flow,
+                depth,
+                owner_indent,
+            );
             // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
             // `!!int` a negative hex or octal result does (#3027).
             match text
@@ -16745,7 +16785,15 @@ fn emit_tagged_scalar(
     }
     let (tag, text) = match value {
         OwnedValue::SpelledScalar(kind, _) => {
-            return emit_tagged_scalar(&kind.canonical(), comments, config, indent, in_flow, depth);
+            return emit_tagged_scalar(
+                &kind.canonical(),
+                comments,
+                config,
+                indent,
+                in_flow,
+                depth,
+                owner_indent,
+            );
         }
         OwnedValue::Null => ("!!null", "null".to_string()),
         OwnedValue::Bool(b) => ("!!bool", b.to_string()),
@@ -16775,7 +16823,12 @@ fn emit_tagged_scalar(
         OwnedValue::String(s) => {
             return Some(join_tag(
                 "!!str",
-                tagged_string_text(s, config, indent, in_flow)?,
+                tagged_string_text(
+                    s,
+                    indent,
+                    block_digit(config, indent, owner_indent),
+                    in_flow,
+                )?,
             ));
         }
         OwnedValue::Array(_) | OwnedValue::Object(_) => return None,
@@ -16834,21 +16887,31 @@ fn join_tag(tag: &str, text: String) -> String {
     }
 }
 
+/// The indentation indicator a block scalar at `indent` needs when its first line starts with a
+/// blank: its content's column less that of the node it hangs from, `owner_indent` (#8750).
+/// That is one indent step under a mapping key, and two under a `- `, whatever `-I` is. A scalar
+/// with no owner to count from (the root) takes the step.
+fn block_digit(config: &OutputConfig, indent: &str, owner_indent: &str) -> usize {
+    match indent
+        .chars()
+        .count()
+        .saturating_sub(owner_indent.chars().count())
+    {
+        0 => config.indent_str.len(),
+        digit => digit,
+    }
+}
+
 /// A string as it is written behind a tag that already says it is a string: not
 /// quoted for reading back as another type, a block scalar when it has a line break,
 /// and `''` rather than nothing for the empty string inside a flow collection, where
 /// a tag alone would run into the delimiter.
-fn tagged_string_text(
-    s: &str,
-    config: &OutputConfig,
-    indent: &str,
-    in_flow: bool,
-) -> Option<String> {
+fn tagged_string_text(s: &str, indent: &str, digit: usize, in_flow: bool) -> Option<String> {
     let text = if s.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
         if in_flow {
             go_yaml_double_quoted_scalar(s)
         } else {
-            go_yaml_block_scalar(s, false, indent, config.indent_str.len())
+            go_yaml_block_scalar(s, false, indent, digit)
                 .unwrap_or_else(|| go_yaml_double_quoted_scalar(s))
         }
     } else {
@@ -16873,6 +16936,7 @@ fn emit_string_scalar(
     in_flow: bool,
     config: &OutputConfig,
     indent: &str,
+    owner_indent: &str,
 ) -> String {
     if !in_flow {
         let folded = match style {
@@ -16882,7 +16946,9 @@ fn emit_string_scalar(
             _ => None,
         };
         if let Some(folded) = folded {
-            if let Some(block) = go_yaml_block_scalar(s, folded, indent, config.indent_str.len()) {
+            if let Some(block) =
+                go_yaml_block_scalar(s, folded, indent, block_digit(config, indent, owner_indent))
+            {
                 return block;
             }
         }

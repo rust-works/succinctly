@@ -189,9 +189,10 @@ pub fn go_yaml_forces_double_quotes(s: &str) -> bool {
 /// Header line included and without the final line break (the entry separator
 /// supplies it), or `None` when go-yaml would not write one (#2707, #3587).
 ///
-/// `indent` is the indent of the content lines and `step` the width of one
-/// indent unit, which is the indentation indicator written when the first line
-/// starts with a space or a tab (`|2-`). Ported from libyaml's
+/// `indent` is the indent of the content lines and `digit` the indentation indicator written
+/// when the first line starts with a space or a tab (`|2-`): the column of the content less
+/// that of the node it hangs from, which is one indent step under a mapping key and two under a
+/// `- ` (#8750). Ported from libyaml's
 /// `yaml_emitter_analyze_scalar` (what disqualifies a block) and
 /// `yaml_emitter_write_{literal,folded}_scalar` (how it is written), then
 /// checked against yq v4.53.3 on random strings:
@@ -211,8 +212,8 @@ pub fn go_yaml_forces_double_quotes(s: &str) -> bool {
 /// (so one lands before a more-indented line, and none anywhere in a string that starts
 /// with a space or a tab), and after the last line of a kept (`>+`) run it writes one that
 /// the value then gains.
-pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) -> Option<String> {
-    if s.is_empty() || step == 0 || step > 9 {
+pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, digit: usize) -> Option<String> {
+    if s.is_empty() || digit == 0 || digit > 9 {
         return None;
     }
     let last = s.chars().next_back()?;
@@ -228,7 +229,7 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
         Some(' ' | '\t')
     );
     let hint = if first_is_blank {
-        char::from_digit(step as u32, 10)?.to_string()
+        char::from_digit(digit as u32, 10)?.to_string()
     } else {
         String::new()
     };
