@@ -352,6 +352,20 @@ class Watch(unittest.TestCase):
             watch.job_log(7, failing)
         self.assertEqual(len(calls), 1)
 
+    def test_the_open_issue_is_searched_for_by_its_quoted_title(self):
+        calls = []
+
+        def listing(*args):
+            calls.append(args)
+            return json.dumps([{"number": 12, "title": watch.TITLE},
+                               {"number": 40, "title": watch.TITLE},
+                               {"number": 41, "title": watch.TITLE + " again"}])
+
+        self.assertEqual(watch.open_issue_numbers(listing), [40, 12])
+        search = calls[0][calls[0].index("--search") + 1]
+        self.assertEqual(search, f'in:title "{watch.TITLE}"')
+        self.assertNotIn('"', watch.TITLE)
+
     def test_an_issue_is_opened_once_and_then_edited(self):
         self.assertIsNone(watch.decide(3.9, 4.0, []))
         self.assertIsNone(watch.decide(4.0, 4.0, [12]))
