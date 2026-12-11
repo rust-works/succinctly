@@ -2464,6 +2464,15 @@ pub mod alias_identity {
                 // A write home is a path of string and index steps, which every step maps to.
                 let mut redirected: Vec<Expr> =
                     member.write_home.iter().filter_map(step_to_expr).collect();
+                // A number that ends the path stays a number (#8726): `=` writes that key, and
+                // yq's `del` leaves it alone, as it does on any mapping (#2353).
+                let last = &components[i - 1];
+                if i == components.len()
+                    && matches!(unwrap_path_component(last).0, Expr::Index { .. })
+                {
+                    redirected.pop();
+                    redirected.push(last.clone());
+                }
                 redirected.extend(components[i..].iter().cloned());
                 redirect_components(redirected, doc, table, opts, hops + 1, out);
                 return;

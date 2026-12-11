@@ -9,6 +9,8 @@ use crate::run_yq_stdin;
 const KEYED: &str = "x: &a [1, 2]\nm: {0: *a}\n";
 const QUOTED: &str = "x: &a [1, 2]\nm: {\"0\": *a}\n";
 const LIST: &str = "x: &a {p: 1}\ns: [*a]\n";
+const MERGED: &str = "b: &b {0: 1, 1: 2}\nm: {<<: *b}\n";
+const DEEP: &str = "b: &b {0: {q: 1}}\nm: {<<: *b}\n";
 
 /// (document, filter, what both print).
 const ROWS: &[(&str, &str, &str)] = &[
@@ -32,6 +34,32 @@ const ROWS: &[(&str, &str, &str)] = &[
         LIST,
         r#"setpath(["s", "0", "p"]; 9)"#,
         r#"{"x":{"p":9},"s":[{"p":9}]}"#,
+    ),
+    (
+        MERGED,
+        r".m[0] = 5",
+        r#"{"b":{"0":5,"1":2},"m":{"0":5,"1":2}}"#,
+    ),
+    (
+        MERGED,
+        r".m[0] += 5",
+        r#"{"b":{"0":6,"1":2},"m":{"0":6,"1":2}}"#,
+    ),
+    (
+        MERGED,
+        r"del(.m[0])",
+        r#"{"b":{"0":1,"1":2},"m":{"0":1,"1":2}}"#,
+    ),
+    (
+        MERGED,
+        r"del(.m[0], .m[1])",
+        r#"{"b":{"0":1,"1":2},"m":{"0":1,"1":2}}"#,
+    ),
+    (DEEP, r"del(.m[0].q)", r#"{"b":{"0":{}},"m":{"0":{}}}"#),
+    (
+        DEEP,
+        r".m[0].q = 3",
+        r#"{"b":{"0":{"q":3}},"m":{"0":{"q":3}}}"#,
     ),
 ];
 
