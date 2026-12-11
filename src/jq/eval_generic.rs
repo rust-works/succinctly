@@ -7506,7 +7506,10 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
             .sum::<usize>();
         let mut lines = above.join("\n");
         lines.push('\n');
-        text.insert_str(node_start + at, &lines);
+        // #8783: a flow collection's writer prints them above it now, so they are not added twice.
+        if !text[node_start..].starts_with(&lines) {
+            text.insert_str(node_start + at, &lines);
+        }
     }
     // A scalar document's own foot comment, which the container writer prints itself.
     if own_lines || (alias.is_none() && !container) {

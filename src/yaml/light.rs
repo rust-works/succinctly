@@ -1979,9 +1979,21 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
             }
         }
-        if let Some(comment) = dash_comment {
-            out.write_str(&comment)?;
+        if let Some(ref comment) = dash_comment {
+            out.write_str(comment)?;
             out.write_char('\n')?;
+        }
+        // #8783: the lines between a key or dash and a flow collection written below it are the
+        // collection's head, which yq prints above it when it is the result.
+        if !is_document
+            && is_collection_root
+            && dash_comment.is_none()
+            && resolved.style() == "flow"
+        {
+            for line in resolved.deferred_head_comment_lines() {
+                out.write_str(&line)?;
+                out.write_char('\n')?;
+            }
         }
         // #1350: a bare alias *root* (`succinctly yq '.b'` on `b: *x`) used
         // to stream `*x` literally -- unlike every non-root alias, which
