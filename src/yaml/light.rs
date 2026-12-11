@@ -28,7 +28,8 @@ use super::encode_style::{
     flow_plain_needs_single_quotes, go_yaml_block_scalar, go_yaml_explicit_key_scalar,
     go_yaml_key_is_simple, go_yaml_multiline_scalar, go_yaml_single_quoted_line_feed,
     go_yaml_unicode_separator_scalar, has_unwritable_char, has_unwritable_char_in_block,
-    write_go_yaml_double_quoted, write_go_yaml_single_quoted, write_go_yaml_string,
+    opens_block_scalar, write_go_yaml_double_quoted, write_go_yaml_single_quoted,
+    write_go_yaml_string,
 };
 use super::flow_layout::{flow_continuation, render_flow, FlowItem};
 use super::index::YamlIndex;
@@ -2727,14 +2728,41 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // #1485/#1881: same step as the container
                             // branch above.
                             let child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
-                            let header_comment = write_deferred_value_with_header_comment(
-                                out,
-                                &value,
-                                &child_indent,
-                                indent_spaces,
-                                unit,
-                                sort_keys,
-                            )?;
+                            // #8749: the key's comment (`a: # c` above `|-`) goes on a block
+                            // scalar's header too; after the body it would be content.
+                            let mut header_key_comments = None;
+                            if value.line_comment_raw().is_none() {
+                                let mut comments = key_cursor.line_comments_raw();
+                                if let Some(first) = comments.next() {
+                                    if matches!(value.style(), "literal" | "folded") {
+                                        header_key_comments = Some((first, comments));
+                                    }
+                                }
+                            }
+                            let header_comment = match header_key_comments {
+                                Some((first, rest)) => {
+                                    write_with_header_comment(out, first, |buf| {
+                                        write_deferred_value(
+                                            buf,
+                                            &value,
+                                            &child_indent,
+                                            indent_spaces,
+                                            unit,
+                                            sort_keys,
+                                        )
+                                    })?;
+                                    write_extra_line_comments(out, indent, rest)?;
+                                    true
+                                }
+                                None => write_deferred_value_with_header_comment(
+                                    out,
+                                    &value,
+                                    &child_indent,
+                                    indent_spaces,
+                                    unit,
+                                    sort_keys,
+                                )?,
+                            };
                             // The value's own comment takes priority; fall
                             // back to the key's comment(s) when the value
                             // has none - covers an explicit key's trailing
@@ -2765,6 +2793,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 // On the header line already (a block scalar, #5001).
                                 Some(_) if header_comment => {}
                                 Some(comment) => write_line_comment(out, Some(comment))?,
+                                None if header_comment => {}
                                 None => {
                                     let mut key_comments = key_cursor.line_comments_raw();
                                     if let Some(first) = key_comments.next() {
@@ -13140,14 +13169,7 @@ fn write_with_header_comment<Out: core::fmt::Write>(
 ) -> Result<(), StreamFailure> {
     let mut written = String::new();
     write(&mut written)?;
-    let mut rest = written.trim_start_matches(' ');
-    while rest.starts_with(['&', '!']) {
-        match rest.split_once(' ') {
-            Some((_, after)) => rest = after,
-            None => break,
-        }
-    }
-    let at = if rest.starts_with(['|', '>']) {
+    let at = if opens_block_scalar(&written) {
         written.find('\n').unwrap_or(written.len())
     } else {
         written.len()
@@ -14484,6 +14506,10 @@ fn stream_yaml_block_scalar<Out: core::fmt::Write>(
     if let Some(n) = explicit_indent {
         write!(out, "{n}")?;
     }
+    crate::text::stream_region::note_block_scalar(matches!(
+        chomping_indicator(decoded),
+        ChompingIndicator::Keep
+    ));
     out.write_str(match chomping_indicator(decoded) {
         ChompingIndicator::Clip => "",
         ChompingIndicator::Strip => "-",
@@ -14608,10 +14634,11 @@ fn chomping_indicator(decoded: &str) -> ChompingIndicator {
 /// only arise with 2+ physical lines, which always means an embedded run
 /// exists too and takes the full-scan path below instead.
 fn widen_folded_breaks(decoded: &str, explicit_indent_used: bool) -> Cow<'_, str> {
-    // #6446: a value of nothing but breaks (`>+` over blank lines) gets no trailing "+1" from go-yaml either, so it
-    // is written as with an explicit indent: its last break is the separator's.
-    let explicit_indent_used =
-        explicit_indent_used || (!decoded.is_empty() && decoded.bytes().all(|b| b == b'\n'));
+    // A kept (`>+`) run is written as with an explicit indent: its last break is the separator's.
+    // go-yaml writes one empty line more after one that does not start with a break, so its value
+    // gains a newline on every pass (#8749, and #6446 for a value of nothing but breaks).
+    let exact_trailing_run =
+        explicit_indent_used || matches!(chomping_indicator(decoded), ChompingIndicator::Keep);
     let trailing_run_start = decoded.trim_end_matches('\n').len();
     // `decoded[..trailing_run_start]` is everything before the scalar's own
     // trailing run - correct even when there IS no trailing run at all
@@ -14626,7 +14653,7 @@ fn widen_folded_breaks(decoded: &str, explicit_indent_used: bool) -> Cow<'_, str
     if !has_embedded {
         // Nothing to widen - narrowing a borrowed slice by one trailing
         // `\n` (if needed) is still allocation-free.
-        return if explicit_indent_used && decoded.ends_with('\n') {
+        return if exact_trailing_run && decoded.ends_with('\n') {
             Cow::Borrowed(&decoded[..decoded.len() - 1])
         } else {
             Cow::Borrowed(decoded)
@@ -14666,7 +14693,7 @@ fn widen_folded_breaks(decoded: &str, explicit_indent_used: bool) -> Cow<'_, str
         // (its own boundary bytes are `\n`, which never match `b' ' |
         // b'\t'`, so it degrades to `false` automatically either way).
         let prev_more_indented = matches!(bytes[line_start], b' ' | b'\t');
-        if is_trailing_run && (explicit_indent_used || prev_more_indented) {
+        if is_trailing_run && (exact_trailing_run || prev_more_indented) {
             // The run is non-empty by construction (`trailing_run_start !=
             // decoded.len()`, checked above) - safe to omit its last `\n`.
             result.push_str(&decoded[run_start..i - 1]);
@@ -22894,8 +22921,9 @@ plain: hello
             assert_eq!(widen_folded_breaks("\n", false), "");
             assert_eq!(widen_folded_breaks("\n\n", false), "\n");
             assert_eq!(widen_folded_breaks("\n\n", true), "\n");
-            // Anything else keeps its trailing run's "+1" unless an indent was written.
-            assert_eq!(widen_folded_breaks("x\n\n", false), "x\n\n");
+            // A kept run is written exactly (#8749); a clipped one keeps go-yaml's empty line.
+            assert_eq!(widen_folded_breaks("x\n\n", false), "x\n");
+            assert_eq!(widen_folded_breaks("x\n", false), "x\n");
             assert_eq!(widen_folded_breaks("x\n\n", true), "x\n");
             assert_eq!(widen_folded_breaks("", false), "");
         }

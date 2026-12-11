@@ -202,16 +202,15 @@ pub fn go_yaml_forces_double_quotes(s: &str) -> bool {
 ///   write raw, a space before a break, a trailing space, any break other
 ///   than `\n`) is `None`, and its caller falls back to quoting;
 /// - folded writes an empty line for a `\n` between two lines that folding would join:
-///   neither empty nor more-indented. After the last line of a kept (`>+`) run it follows
-///   go-yaml, which writes one for a string that does not start with a blank: the value
-///   gains a newline, but a trailing comment and `-0` take that line's place.
+///   neither empty nor more-indented.
 ///
-/// go-yaml differs in two places, and its output then reads back as another string or not
-/// at all, which is why neither is followed (ADR-0018, #836, #3587, #8745): it writes the
-/// indentation indicator only for a string whose very first character is a space, and it
+/// go-yaml differs in three places, and its output then reads back as another string or not
+/// at all, which is why none is followed (ADR-0018, #836, #3587, #8745, #8749): it writes the
+/// indentation indicator only for a string whose very first character is a space, it
 /// decides the folded writer's empty lines without looking at the line after the break
 /// (so one lands before a more-indented line, and none anywhere in a string that starts
-/// with a space or a tab).
+/// with a space or a tab), and after the last line of a kept (`>+`) run it writes one that
+/// the value then gains.
 pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) -> Option<String> {
     if s.is_empty() || step == 0 || step > 9 {
         return None;
@@ -243,6 +242,7 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
         1 if s.len() > 1 => "",
         _ => "+",
     };
+    crate::text::stream_region::note_block_scalar(chomp == "+");
     let mut out = format!("{}{hint}{chomp}\n", if folded { '>' } else { '|' });
     // The final break is the entry separator, not content.
     let text: &str = s.strip_suffix(is_yaml_line_break).unwrap_or(s);
@@ -266,8 +266,8 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
                         .trim_start_matches(is_yaml_line_break)
                         .chars()
                         .next()
-                        // No line follows in a kept run: go-yaml's own test.
-                        .map_or(starts_folding, folds)
+                        // None follows in a kept run, where a line would be content (#8749).
+                        .is_some_and(folds)
                 {
                     out.push('\n');
                 }
@@ -304,6 +304,21 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
         }
     }
     Some(out)
+}
+
+/// Whether `rendered`, a value as a writer printed it after any leading space, anchor and tag,
+/// opens a block scalar: its first line is then the header, where a same-line comment goes, and
+/// anything appended after its last line is content.
+#[doc(hidden)]
+pub fn opens_block_scalar(rendered: &str) -> bool {
+    let mut rest = rendered.trim_start_matches(' ');
+    while rest.starts_with(['&', '!']) {
+        match rest.split_once(' ') {
+            Some((_, after)) => rest = after,
+            None => break,
+        }
+    }
+    rest.starts_with(['|', '>'])
 }
 
 /// A string holding a line break, as go-yaml's encoder writes it in block context (#3587).
@@ -1723,7 +1738,7 @@ mod tests {
     }
 
     /// #8745: between two lines a folded block has an empty line only where folding would
-    /// join them. A kept run keeps go-yaml's extra line.
+    /// join them, and a kept run has none after its last line (#8749).
     #[test]
     fn a_folded_block_reads_back_as_its_string_8745() {
         let written = |s: &str| go_yaml_block_scalar(s, true, "  ", 2);
@@ -1733,9 +1748,9 @@ mod tests {
             ("a\n  more\nb", ">-\n  a\n    more\n  b"),
             ("a\n\n  more", ">-\n  a\n\n    more"),
             ("a\n\tb", ">-\n  a\n  \tb"),
-            ("a\n\n", ">+\n  a\n\n"),
+            ("a\n\n", ">+\n  a\n"),
             ("\ta", ">2-\n  \ta"),
-            ("a\nb\n\n", ">+\n  a\n\n  b\n\n"),
+            ("a\nb\n\n", ">+\n  a\n\n  b\n"),
             (" a\nb\nc", ">2-\n   a\n  b\n\n  c"),
         ] {
             assert_eq!(written(s).as_deref(), Some(want), "{s:?}");

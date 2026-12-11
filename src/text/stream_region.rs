@@ -55,6 +55,18 @@ mod imp {
     pub(super) fn get() -> StreamRegion {
         REGION.with(Cell::get)
     }
+
+    std::thread_local! {
+        static BLOCK_KEPT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn note_block(kept: bool) {
+        BLOCK_KEPT.with(|k| k.set(kept));
+    }
+
+    pub(super) fn block_kept() -> bool {
+        BLOCK_KEPT.with(Cell::get)
+    }
 }
 
 #[cfg(not(feature = "std"))]
@@ -74,12 +86,32 @@ mod imp {
     pub(super) fn get() -> StreamRegion {
         StreamRegion::Body
     }
+
+    pub(super) fn note_block(_kept: bool) {}
+
+    pub(super) fn block_kept() -> bool {
+        false
+    }
 }
 
 /// Asks the streamers to leave the note: a colorizer calls this before it reads one. Once asked,
 /// every thread's streamers leave it.
 pub fn enable() {
     imp::enable();
+}
+
+/// Notes whether the block scalar being written on this thread is a kept one (`|+`, `>+`).
+///
+/// A record ended by a NUL would lose a kept scalar's last empty line (#8749). Writers call it
+/// for every block scalar, so the note is that of the last one written; without `std` it is
+/// dropped.
+pub fn note_block_scalar(kept: bool) {
+    imp::note_block(kept);
+}
+
+/// Whether the block scalar written last on this thread was a kept one ([`note_block_scalar`]).
+pub fn last_block_scalar_was_kept() -> bool {
+    imp::block_kept()
 }
 
 /// The region the streamer on this thread is writing now.

@@ -1,7 +1,6 @@
 //! A write left a folded scalar reading back as another string: an extra newline before a
 //! more-indented line (#8745). yq v4.53.3 does the same, which is not followed (ADR-0018); where
-//! yq's own output reads back unchanged these are its bytes. A kept (`>+`) run still gains go-yaml's
-//! line (#8749).
+//! yq's own output reads back unchanged these are its bytes.
 
 use crate::run_yq_stdin;
 use anyhow::Result;
@@ -58,8 +57,8 @@ fn a_computed_folded_string_reads_back_8745() -> Result<()> {
     Ok(())
 }
 
-/// The line after a kept run stays: a trailing comment and `-0` take its place, so without it
-/// they would cost the value a newline (#8749).
+/// A trailing comment goes on the block header and a kept run is written once, so neither costs
+/// the value a newline; `-0` keeps the run's last line as well (#8749).
 #[test]
 fn a_kept_run_keeps_its_last_line_for_a_comment_and_nul_8745() -> Result<()> {
     for (doc, filter, args, want) in [
@@ -67,13 +66,13 @@ fn a_kept_run_keeps_its_last_line_for_a_comment_and_nul_8745() -> Result<()> {
             "a: # kc\n  >+\n    y\n\nb: 1\n",
             ".",
             &[][..],
-            "a: >+\n  y\n\n # kc\nb: 1\n",
+            "a: >+ # kc\n  y\n\nb: 1\n",
         ),
         (
             "a: !foo >+ # c\n  y\n\nb: 1\n",
             ".z = 1",
             &[],
-            "a: !foo >+\n  y\n\n # c\nb: 1\nz: 1\n",
+            "a: !foo >+ # c\n  y\n\nb: 1\nz: 1\n",
         ),
         ("a: >+\n  y\n\n", ".", &["-0"], "a: >+\n  y\n\n\0"),
     ] {

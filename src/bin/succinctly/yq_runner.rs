@@ -42,8 +42,8 @@ use succinctly::yaml::{
     go_yaml_dom_scalar, go_yaml_double_quoted_scalar, go_yaml_explicit_key_scalar,
     go_yaml_forces_double_quotes, go_yaml_key_is_simple, go_yaml_resolved_tag,
     go_yaml_single_quoted_line_feed, go_yaml_tagged_str_scalar, go_yaml_unicode_separator_scalar,
-    resolve_plain_sourced, stream_json_sequence, stream_yaml_sequence, ResolvedScalar, YamlCursor,
-    YamlIndex, YamlValue,
+    opens_block_scalar, resolve_plain_sourced, stream_json_sequence, stream_yaml_sequence,
+    ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
 };
 
 use super::m2_gate::{
@@ -413,6 +413,9 @@ struct NulCheckedSink<'a, W: Write> {
     /// document (#5416), with which part it is: `buf` is colored after the render, when the
     /// streamers' note of what they were writing is gone.
     regions: Vec<(usize, StreamRegion)>,
+    /// The region of the last write, which says whether a result ending in a line break is
+    /// YAML, a verbatim header or a raw scalar.
+    last_region: StreamRegion,
     nul_detected: &'a Cell<bool>,
     separator: Option<PendingSeparator<'a>>,
     colorizer: Option<Colorizer>,
@@ -421,8 +424,11 @@ struct NulCheckedSink<'a, W: Write> {
 impl<W: Write> NulCheckedSink<'_, W> {
     /// Buffers `s`, noting the region it was written as when that changes.
     fn push(&mut self, s: &str) -> core::fmt::Result {
+        let region = current_region();
+        if !s.is_empty() {
+            self.last_region = region;
+        }
         if self.colorizer.is_some() {
-            let region = current_region();
             let last = self.regions.last().map_or(StreamRegion::Body, |r| r.1);
             if region != last {
                 self.regions.push((self.buf.len(), region));
@@ -466,6 +472,15 @@ impl<W: Write> NulCheckedSink<'_, W> {
             return Err(core::fmt::Error);
         }
         self.settle_separator()?;
+        // #8749: a kept block scalar ending the record has its last line taken by the NUL, which
+        // yq's record then reads back one short. (A colored render already holds it.)
+        if self.colorizer.is_none()
+            && self.last_region == StreamRegion::Body
+            && self.buf.ends_with('\n')
+            && succinctly::text::stream_region::last_block_scalar_was_kept()
+        {
+            self.buf.push('\n');
+        }
         if self.colorizer.is_some() {
             self.write_colored()?;
         } else {
@@ -768,10 +783,13 @@ fn stream_maybe_colored<W: Write, T>(
         }
     } else if terminator == Terminator::Nul {
         let nul_detected = Cell::new(false);
+        // The sink reads the streamers' note of what they are writing (`last_region`).
+        succinctly::text::stream_region::enable();
         let sink_state = NulCheckedSink {
             writer,
             buf: String::new(),
             regions: Vec::new(),
+            last_region: StreamRegion::Body,
             nul_detected: &nul_detected,
             separator: separator.map(|s| PendingSeparator {
                 doc_streamed: s.doc_streamed,
@@ -15279,7 +15297,7 @@ fn write_result<W: Write>(
         // data to tell the two cases apart.
         let (body, trailing) = if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
             let with_own_comment = if is_flow_safe(value, comments) {
-                format!("{body}{}", trailing_comment_suffix(comments, ""))
+                with_trailing_comment(body, &trailing_comment_suffix(comments, ""))
             } else {
                 append_own_comment_line(body, comments.own(), "")
             };
@@ -15295,7 +15313,7 @@ fn write_result<W: Write>(
             // #7093: a scalar printed as a node keeps its line comment (`x # c`); its foot comment, as
             // for any scalar root, is still not printed.
             (
-                format!("{body}{}", trailing_comment_suffix(comments, "")),
+                with_trailing_comment(body, &trailing_comment_suffix(comments, "")),
                 String::new(),
             )
         } else {
@@ -15342,6 +15360,21 @@ fn write_result<W: Write>(
                     writer.write_all(part.as_bytes())?;
                 }
             }
+        }
+        // #8749: as in `NulCheckedSink`, a kept block scalar at the end keeps its last line.
+        // A raw scalar's own last line break is not one.
+        if config.nul_output
+            && !config.use_color
+            && succinctly::text::stream_region::last_block_scalar_was_kept()
+            && (matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                || (WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                    && opens_block_scalar(&body)))
+            && [&trailing, &body]
+                .into_iter()
+                .find(|part| !part.is_empty())
+                .is_some_and(|part| part.ends_with('\n'))
+        {
+            writeln!(writer)?;
         }
         if !header_only || config.nul_output {
             write_terminator(writer, config)?;
@@ -16810,12 +16843,8 @@ fn with_trailing_comment(rendered: String, comment_suffix: &str) -> String {
     if comment_suffix.is_empty() {
         return rendered;
     }
-    // `!!str |-` under `style = "tagged"` (#4066) has its header behind the tag.
-    if rendered
-        .strip_prefix("!!str ")
-        .unwrap_or(&rendered)
-        .starts_with(['|', '>'])
-    {
+    // The header can be behind a tag (`!foo |-`, `!!str |-` under `style = "tagged"`, #4066).
+    if opens_block_scalar(&rendered) {
         if let Some((header, body)) = rendered.split_once('\n') {
             return format!("{header}{comment_suffix}\n{body}");
         }
