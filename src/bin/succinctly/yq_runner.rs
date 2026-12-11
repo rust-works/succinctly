@@ -17416,27 +17416,34 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         })));
             // #5721: yq evaluates a list of one document as it evaluates that document alone, so
             // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
-            // document, which is how the owned value reads an empty input (an empty stdin, an
-            // empty or comment-only file, a lone `---`, empty JSON): only the plain route spells
-            // it as yq does, as nothing (`[.]` is `-`, `select(true)` a blank line, and a
-            // comment-only file prints its comments), where the owned value can only print
-            // `null`. `-R` and `-s` read their input another way on the plain route, so they
-            // keep the list.
-            let lone_null_document = !args.raw_input
-                && !args.slurp
-                && matches!(all_docs.as_slice(), [(OwnedValue::Null, ..)]);
-            let per_document = per_document_by_list || lone_null_document;
-            let reported = sink.report_count();
-            let _positions = source_positions::enter(&program.expr, &gathered.0);
-            let _names = eval_all_names_scope();
-            let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
-            let query_result: QueryResult<'_, Vec<u64>> =
-                jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
-            let results = query_result_to_owned_values(query_result, &mut sink);
-            if per_document && sink.report_count() == reported && sink.halted().is_none() {
+            // document, which is how the owned value reads an empty input (an empty stdin or
+            // `-n`, an empty or comment-only file, a lone `---`, empty JSON or XML): only the plain
+            // route spells it as yq does, as nothing (`[.]` is `-`, `select(true)` a blank line,
+            // and a comment-only file prints its comments), where the owned value can only print
+            // `null`. The list is not evaluated first, as it is for the shapes above: the filter
+            // would run twice, and a `system` or `debug` in it act twice, for an answer the plain
+            // route gives in any case, an error included.
+            if matches!(all_docs.as_slice(), [(OwnedValue::Null, ..)]) {
                 eval_all_per_document = true;
             } else {
-                eval_all_results = Some(results);
+                let reported = sink.report_count();
+                let _positions = source_positions::enter(&program.expr, &gathered.0);
+                let _names = eval_all_names_scope();
+                let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
+                let query_result: QueryResult<'_, Vec<u64>> =
+                    jq::eval_documents_together::<Vec<u64>, YqSemantics>(
+                        &program.expr,
+                        &all_docs,
+                    );
+                let results = query_result_to_owned_values(query_result, &mut sink);
+                if per_document_by_list
+                    && sink.report_count() == reported
+                    && sink.halted().is_none()
+                {
+                    eval_all_per_document = true;
+                } else {
+                    eval_all_results = Some(results);
+                }
             }
         }
         eval_all_pregathered = Some(gathered);

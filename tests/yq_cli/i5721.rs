@@ -301,14 +301,17 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
     let blank = file("blank.yaml", "\n\n")?;
     let null_with_comment = file("null.yaml", "# c\nnull\n")?;
     let json = file("ws.json", " \n")?;
+    let xml = file("empty.xml", "")?;
 
     for (i, filter) in FILTERS.iter().enumerate() {
-        let (out, code) = run_yq_stdin(filter, "", &["--eval-all"])?;
-        assert_eq!(
-            (out.as_str(), code),
-            (expected("\n", "")[i].as_str(), 0),
-            "stdin {filter}"
-        );
+        for args in [&["--eval-all"][..], &["-n", "--eval-all"][..], &["-n"][..]] {
+            let (out, code) = run_yq_stdin(filter, "", args)?;
+            assert_eq!(
+                (out.as_str(), code),
+                (expected("\n", "")[i].as_str(), 0),
+                "stdin {args:?} {filter}"
+            );
+        }
         for (name, files, extra, own, null_text) in [
             ("empty file", vec![&empty], &[][..], "\n", ""),
             ("two empty files", vec![&empty, &empty2], &[][..], "\n", ""),
@@ -329,6 +332,7 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
                 "\n",
                 "",
             ),
+            ("empty XML", vec![&xml], &["-p=xml", "-o=yaml"][..], "\n", ""),
         ] {
             let paths: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
             let mut args = vec!["--eval-all"];
@@ -347,5 +351,24 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
     // Two results of the one document are not separated by a `---`.
     let (out, _, code) = run_yq_files(".a, filename", &[empty.as_path()], &["--eval-all"])?;
     assert_eq!((out.as_str(), code), ("null\n\n", 0));
+    Ok(())
+}
+
+/// The filter runs once over an empty input under `--eval-all`: the run that prints the empty node
+/// does not evaluate the list first, so a `debug` (a `--jq-extensions` builtin) in it reports once.
+#[test]
+fn eval_all_over_an_empty_input_runs_the_filter_once_5721() -> Result<()> {
+    for args in [
+        &["--jq-extensions", "--eval-all"][..],
+        &["--jq-extensions", "-n", "--eval-all"][..],
+    ] {
+        let (out, err, code) = run_yq_stdin_bytes_with_stderr("[.] | debug", b"", args)?;
+        assert_eq!((out.as_str(), code), ("-\n", 0), "{args:?}");
+        assert_eq!(err.matches("DEBUG").count(), 1, "{args:?}: {err}");
+    }
+    // An error ends the run as before, printing nothing.
+    let (out, err, code) = run_yq_stdin_bytes_with_stderr(".a, error(\"x\")", b"", &["--eval-all"])?;
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains('x'), "{err}");
     Ok(())
 }
