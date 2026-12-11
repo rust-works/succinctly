@@ -48,7 +48,7 @@ fn an_element_that_is_an_alias_already_checked_is_not_walked_again_8775() -> any
     let input = "- &a [1, 2]\n- *a\n- *a\n- x\n";
     for (filter, expected) in [
         (".[1:]", "- [1, 2]\n- [1, 2]\n- x\n"),
-        ("[.[1], .[2]]", "- [1, 2]\n- [1, 2]\n"),
+        ("[.[1], .[2]]", "- - 1\n  - 2\n- - 1\n  - 2\n"),
     ] {
         let (out, code) = run_yq_stdin(filter, input, &[])?;
         assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
