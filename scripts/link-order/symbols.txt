@@ -8,8 +8,8 @@
 # That pass is not a sample of what runs (#7826). The C functions of the vendored Oniguruma are
 # listed like the rest: link.py resolves names in the link's archives as well as its object (#8073).
 # The list goes stale as functions are renamed: regenerate it last before a release
-# (docs/guides/release.md). `generate.py stale` warns in CI's perf-guard job when more than 5% of
-# these names no longer resolve, and fails release branches and release builds (#7894, #7962).
+# (docs/guides/release.md). `generate.py stale` warns in CI's perf-guard job when more than 2.5% of
+# the names this target can resolve no longer do, and fails release branches and release builds (#7894, #7962).
 _start
 std::sys::args::unix::imp::ARGV_INIT_ARRAY::init_wrapper
 succinctly::cli::sigpipe::note_inherited
