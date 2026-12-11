@@ -28,10 +28,10 @@ fn a_write_keeps_the_comments_of_a_later_scalar_root_8753() -> Result<()> {
             "z: 1\n---\n# c\nz: 1\n",
         ),
         (
-            // yq keeps `# f` too; the foot is not carried.
+            // The foot is carried too (#8760).
             "a: 1\n---\n# c\nnull\n# f\n",
             ".z = 1",
-            "a: 1\nz: 1\n---\n# c\nz: 1\n",
+            "a: 1\nz: 1\n---\n# c\nz: 1\n# f\n",
         ),
         (
             "a: 1\n---\n# c\nnull # l\n",
