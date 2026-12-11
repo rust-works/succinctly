@@ -381,16 +381,16 @@ const ROWS: &[(usize, bool, &str, &str, &str, i32)] = &[
 /// hold (`{!!merge <<: *nested, p: 7}` with no `&nested`), which neither tool reads back. succinctly
 /// writes the node in its place and a merge of one resolved, as `-o json` lists it (rule 4(a),
 /// limitations.md). In the default reading a merged source's own `<<` is copied in as data, which no
-/// text reads back as; it is written `!!merge <<: {p: 1, q: 2}`. (document, flag, filter,
-/// succinctly's stdout).
+/// text reads back as; it is resolved too, its members filling in the keys the mapping does not
+/// list (#8502). (document, flag, filter, succinctly's stdout).
 #[rustfmt::skip]
 const UNSOUND_IN_YQ: &[(usize, bool, &str, &str)] = &[
     (0, true, ".a", "{q: 2, n: 5, p: 7}\n"),
-    (0, false, ".a", "{!!merge <<: {p: 1, q: 2}, n: 5, p: 7}\n"),
+    (0, false, ".a", "{q: 2, n: 5, p: 7}\n"),
     (0, true, ".b", "{z: 0, p: 1, q: 9, r: 30}\n"),
     (0, false, ".b", "{z: 0, p: 1, q: 20, r: 30}\n"),
     (0, true, ".c", "{p: 1, q: 2, n: 5, r: 30}\n"),
-    (0, false, ".c", "{q: 20, r: 30, !!merge <<: {p: 1, q: 2}, n: 5}\n"),
+    (0, false, ".c", "{q: 20, r: 30, p: 1, n: 5}\n"),
     (0, true, ".i", "{w: 1, r: 30, p: 1, q: 0}\n"),
     (0, false, ".i", "{w: 1, p: 1, q: 0, r: 30}\n"),
     (1, true, ".e", "{y: 4, x: 1}\n"),
@@ -402,15 +402,15 @@ const UNSOUND_IN_YQ: &[(usize, bool, &str, &str)] = &[
     (2, true, ".t0", "{a: 23, e: 5}\n"),
     (2, false, ".t0", "{a: 23, e: 5}\n"),
     (2, true, ".t1", "{c: 24, c: 82, a: 76, d: 31, b: 61}\n"),
-    (2, false, ".t1", "{c: 50, a: 76, !!merge <<: {a: 2}, d: 31, b: 61}\n"),
+    (2, false, ".t1", "{c: 50, a: 76, d: 31, b: 61}\n"),
     (2, true, ".t2", "{e: 51, b: 46, a: 76, d: 31, c: 93}\n"),
-    (2, false, ".t2", "{e: 51, c: 93, b: 46, a: 2, !!merge <<: {a: 2}, d: 31}\n"),
+    (2, false, ".t2", "{e: 51, c: 93, b: 46, a: 2, d: 31}\n"),
     (2, true, ".t3", "{c: 50, b: 46, a: 76, d: 31, z: 1, e: 5}\n"),
-    (2, false, ".t3", "{c: 50, b: 46, a: 23, !!merge <<: {a: 2}, d: 31, e: 5}\n"),
+    (2, false, ".t3", "{c: 50, b: 46, a: 23, d: 31, e: 5}\n"),
     (2, true, ".t4", "x: 1\na: 23\ne: 5\nnested:\n  c: 50\n  b: 46\n  d: 31\n  a: 0\n"),
-    (2, false, ".t4", "x: 1\na: 23\ne: 5\nnested:\n  c: 50\n  b: 46\n  !!merge <<: {a: 2}\n  d: 31\n  a: 0\n"),
+    (2, false, ".t4", "x: 1\na: 23\ne: 5\nnested:\n  c: 50\n  b: 46\n  d: 31\n  a: 0\n"),
     (2, true, ".t4[]", "23\n5\n1\nc: 50\nb: 46\nd: 31\na: 0\n"),
-    (2, false, ".t4[]", "1\n23\n5\nc: 50\nb: 46\n!!merge <<: {a: 2}\nd: 31\na: 0\n"),
+    (2, false, ".t4[]", "1\n23\n5\nc: 50\nb: 46\nd: 31\na: 0\n"),
     (2, true, ".seq", "- a: 2\n  k: 1\n- {k: 2, a: 23, e: 5}\n"),
     (2, false, ".seq", "- a: 2\n  k: 1\n- {k: 2, a: 23, e: 5}\n"),
     (2, true, ".seq[0]", "a: 2\nk: 1\n"),

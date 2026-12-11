@@ -2470,10 +2470,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // the fields `-o=json` lists, so that the text reads back as that value. A `<<` with
                 // an alias to a node that is not a mapping merges nothing to resolve to, so the
                 // mapping keeps its own fields and the `<<` entry is written as the node (#8444).
+                // #8502: a source's own `<<` is copied into that list as data, and written as the
+                // node it names it merges nothing either, so it is resolved too.
                 if merges_from_outside_result(self, &fields) && merge_aliases_name_mappings(&fields)
                 {
                     if let YamlValue::Mapping(merged) = self.value() {
-                        fields = merged.rendered_for_json();
+                        fields = merged.rendered_for_json().with_source_merges_resolved();
                     }
                 }
                 if fields.is_empty() {
@@ -6444,6 +6446,41 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
         self.rendered_as(MergeView::JsonRendering)
     }
 
+    /// This list with each aliased `<<` entry in it replaced by the members it names (#8502).
+    ///
+    /// Such an entry is a merged source's own `<<`, which the rendering copies in as data. A YAML
+    /// writer cannot keep it: its alias names a node outside the result, and the node written in
+    /// its place (`<<: {x: 1}`) merges nothing when read back. Its members are added under the
+    /// keys the list does not already hold, so every other key reads as before; of a sequence of
+    /// sources the earlier-listed wins. The DOM writer's `splice_unresolved_merges` is the same
+    /// rule over an owned value.
+    fn with_source_merges_resolved(self) -> Self {
+        // `--yaml-fix-merge-anchor-to-spec` resolves a source's `<<` already.
+        if merge_anchor_to_spec() {
+            return self;
+        }
+        let FieldsInner::Merged {
+            ref entries,
+            views_differ,
+            ref first_key,
+            index,
+        } = self.inner
+        else {
+            return self;
+        };
+        match resolve_source_merges(&entries[index..], 0, &mut BTreeMap::new()) {
+            Some(entries) => Self {
+                inner: FieldsInner::Merged {
+                    entries: Rc::new(entries),
+                    views_differ,
+                    first_key: first_key.clone(),
+                    index: 0,
+                },
+            },
+            None => self,
+        }
+    }
+
     fn rendered_as(&self, view: MergeView) -> Self {
         match &self.inner {
             FieldsInner::Direct(_) => self.clone(),
@@ -6954,6 +6991,79 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
         );
     }
     true
+}
+
+/// Whether `field` is a `<<` that [`resolve_source_merges`] can replace by its members: it names
+/// a source by alias, and every alias in it names a mapping.
+fn is_resolvable_merge<W: AsRef<[u64]>>(
+    key_cursor: YamlCursor<'_, W>,
+    value_cursor: YamlCursor<'_, W>,
+) -> bool {
+    is_merge_key_value(&key_cursor.value())
+        && merge_value_aliases_name_mappings(value_cursor)
+        && merge_sources_tagged(value_cursor)
+            .iter()
+            .any(|(_, alias)| *alias)
+}
+
+/// [`YamlFields::with_source_merges_resolved`]'s list, or `None` when `fields` holds no `<<` to
+/// resolve. `resolved` holds each source's own list by position, so a chain of merges that each
+/// name the last twice stays linear (as in [`resolve_merge_keys_memo`]), and `depth` bounds a long
+/// chain of sources against the same ceiling as an alias chain.
+fn resolve_source_merges<'a, W: AsRef<[u64]>>(
+    fields: &[(YamlCursor<'a, W>, YamlCursor<'a, W>)],
+    depth: usize,
+    resolved: &mut IterationSources<'a, W>,
+) -> Option<MergedEntries<'a, W>> {
+    assert_depth(depth, MAX_ALIAS_CHAIN_DEPTH);
+    if !fields
+        .iter()
+        .any(|(key, value)| is_resolvable_merge(*key, *value))
+    {
+        return None;
+    }
+    // The keys the list holds beside the `<<` keep their values. Their position says nothing about
+    // which side of the source's `<<` they were written on: the rendering has folded them.
+    let listed: BTreeSet<String> = fields
+        .iter()
+        .filter(|(key, value)| !is_resolvable_merge(*key, *value))
+        .filter_map(|(key, _)| {
+            let key_value = key.value();
+            let (name, is_fallback) = key_value.key_string_kind();
+            (!is_fallback).then(|| name.into_owned())
+        })
+        .collect();
+    let mut entries = Vec::with_capacity(fields.len());
+    let mut positions = KeyPositions::default();
+    for (key, value) in fields.iter().copied() {
+        if !is_resolvable_merge(key, value) {
+            upsert_field(&mut entries, &mut positions, key, value, &key.value());
+            continue;
+        }
+        for source in merge_sources(value).into_iter().rev() {
+            let members = match resolved.get(&source.bp_pos) {
+                Some(members) => members.clone(),
+                None => {
+                    let raw: MergedEntries<'a, W> = YamlFields::raw(source.first_child())
+                        .map(|field| (field.key_cursor, field.value_cursor))
+                        .collect();
+                    let members =
+                        Rc::new(resolve_source_merges(&raw, depth + 1, resolved).unwrap_or(raw));
+                    resolved.insert(source.bp_pos, members.clone());
+                    members
+                }
+            };
+            for (key, value) in members.iter().copied() {
+                let key_value = key.value();
+                let (name, is_fallback) = key_value.key_string_kind();
+                if !is_fallback && listed.contains(name.as_ref()) {
+                    continue;
+                }
+                upsert_field(&mut entries, &mut positions, key, value, &key_value);
+            }
+        }
+    }
+    Some(entries)
 }
 
 /// Where a merged mapping's entry for a key lives, so a later field with the

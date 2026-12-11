@@ -7322,8 +7322,137 @@ impl Declared<'_> {
 ///
 /// An alias used as a mapping key (`*a : 1`, #5469) is held to the same three rules, its value
 /// being the key's text; one that fails them is written as that text.
-fn enforce_anchor_soundness(value: &OwnedValue, comments: &mut CommentTree, sort_keys: bool) {
-    enforce_anchor_soundness_from(value, comments, sort_keys, None);
+///
+/// Returns the path of each mapping whose `<<` lost a mark, for [`splice_unresolved_merges`].
+fn enforce_anchor_soundness(
+    value: &OwnedValue,
+    comments: &mut CommentTree,
+    sort_keys: bool,
+) -> Vec<Vec<MetaPathStep>> {
+    enforce_anchor_soundness_from(value, comments, sort_keys, None)
+}
+
+/// [`enforce_anchor_soundness_from`] for a result printed as a YAML document, where a `<<` whose
+/// alias is dropped is also written as the members it named (#8502).
+fn enforce_anchor_soundness_printed(
+    value: &mut OwnedValue,
+    comments: &mut CommentTree,
+    sort_keys: bool,
+    origin: Option<&ReplayOrigin>,
+) {
+    let merges = enforce_anchor_soundness_from(value, comments, sort_keys, origin);
+    if merges.is_empty() {
+        return;
+    }
+    splice_unresolved_merges(value, comments, &merges);
+    // The splice moves members, so an alias inside one may now come before its anchor.
+    enforce_anchor_soundness_from(value, comments, sort_keys, origin);
+}
+
+/// Replace the `<<` entry of each mapping in `merges` by the members it names (#8502).
+///
+/// Such an entry is a merged source's own `<<`, copied into the mapping as data. Written as the
+/// node its alias named (`<<: {p: 1}`) it merges nothing when read back, by yq or here, so every
+/// member would be gone from the text. Its members are added under the keys the mapping does not
+/// already hold, so every other key reads as before, and of a sequence of sources the
+/// earlier-listed wins: the same rule as `YamlFields::with_source_merges_resolved` on the streamed
+/// route.
+///
+/// `merges` is ordered deepest first, so a source's own `<<` is resolved before the mapping that
+/// copies it, and no earlier splice moves a later path.
+fn splice_unresolved_merges(
+    value: &mut OwnedValue,
+    comments: &mut CommentTree,
+    merges: &[Vec<MetaPathStep>],
+) {
+    for path in merges {
+        let steps: Vec<TreeStep<'_>> = path
+            .iter()
+            .map(|step| match step {
+                MetaPathStep::Key(key) => TreeStep::Key(key),
+                MetaPathStep::Index(i) => TreeStep::Index(*i),
+            })
+            .collect();
+        let Some(tree) = comment_tree_at_path_mut(comments, &steps) else {
+            continue;
+        };
+        if let Some(OwnedValue::Object(map)) = owned_value_at_mut(value, path) {
+            splice_merge(map, tree);
+        }
+    }
+}
+
+/// [`splice_unresolved_merges`] for one mapping and its presentation. A mapping with repeated keys,
+/// a `<<` that is not a mapping or a sequence of them, and one with a source still written `*name`
+/// are left as they are: that source merges, and by yq's rules replaces keys written before it.
+fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
+    if map.has_shadows() {
+        return;
+    }
+    let Some(merge) = map.get("<<").cloned() else {
+        return;
+    };
+    let CommentTree::Object(meta, ..) = &*tree else {
+        return;
+    };
+    let meta = (**meta).clone();
+    let merge_tree = tree.field("<<");
+    let aliased = |tree: &CommentTree| tree.alias_name().is_some();
+    if aliased(merge_tree)
+        || matches!(&merge, OwnedValue::Array(items)
+            if (0..items.len()).any(|i| aliased(merge_tree.at_index(i))))
+    {
+        return;
+    }
+    let sources: Vec<(&ObjectMap, &CommentTree)> = match &merge {
+        OwnedValue::Object(source) => vec![(source, merge_tree)],
+        OwnedValue::Array(items) => {
+            let sources: Option<Vec<_>> = items
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, item)| match item {
+                    OwnedValue::Object(source) => Some((source, merge_tree.at_index(i))),
+                    _ => None,
+                })
+                .collect();
+            let Some(sources) = sources else {
+                return;
+            };
+            sources
+        }
+        _ => return,
+    };
+    let mut spliced = ObjectMap::with_capacity(map.len());
+    let mut spliced_fields = IndexMap::new();
+    let mut spliced_keys = IndexMap::new();
+    let mut put = |key: &String, value: &OwnedValue, from: &CommentTree| {
+        spliced.insert(key.clone(), value.clone());
+        spliced_fields.insert(key.clone(), from.field(key).clone());
+        spliced_keys.shift_remove(key);
+        if let CommentTree::Object(_, _, from_keys) = from {
+            if let Some(key_meta) = from_keys.get(key) {
+                spliced_keys.insert(key.clone(), key_meta.clone());
+            }
+        }
+    };
+    for (key, value) in map.iter() {
+        if key != "<<" {
+            put(key, value, tree);
+            continue;
+        }
+        for (source, source_tree) in &sources {
+            for (key, value) in *source {
+                // A key the mapping holds beside the `<<` keeps its value.
+                if key == "<<" || !map.contains_key(key) {
+                    put(key, value, source_tree);
+                }
+            }
+        }
+    }
+    let rebuilt = CommentTree::object(meta, spliced_fields, spliced_keys);
+    *map = spliced;
+    *tree = rebuilt;
 }
 
 /// [`enforce_anchor_soundness`], where an alias of the trees in `origin` is held to what it stood
@@ -7333,7 +7462,7 @@ fn enforce_anchor_soundness_from(
     comments: &mut CommentTree,
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
-) {
+) -> Vec<Vec<MetaPathStep>> {
     // Scoped so the scan's immutable borrow of `*comments` (and the anchor
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
@@ -7366,6 +7495,19 @@ fn enforce_anchor_soundness_from(
             node.clear_key_alias(key);
         }
     }
+    // #8502: the mappings whose `<<` (or an item of its sequence) lost its mark, deepest first.
+    let mut merges: Vec<Vec<MetaPathStep>> = unresolvable
+        .iter()
+        .filter_map(|steps| match steps.as_slice() {
+            [mapping @ .., TreeStep::Key("<<")]
+            | [mapping @ .., TreeStep::Key("<<"), TreeStep::Index(_)] => {
+                Some(meta_path_of(mapping))
+            }
+            _ => None,
+        })
+        .collect();
+    merges.sort_by_key(|path| core::cmp::Reverse(path.len()));
+    merges
 }
 
 /// Whether `expr` holds an arithmetic operator or an op-assignment anywhere (#8273): `+`, `-`, `*`
@@ -12980,7 +13122,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 .map(|nv| (nv, CommentTree::empty()))
                 .collect(),
         };
-        for (nv, mut sub) in navigated {
+        for (mut nv, mut sub) in navigated {
             // A standalone comment above or below a mapping value is printed with its *key*, so
             // reading the value on its own (`.a.f`) shows neither, as yq does; a sequence item
             // keeps its own.
@@ -12997,7 +13139,11 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
             defer_held_line_comments(&nv, &mut sub, strip_style);
             if has_aliases {
-                enforce_anchor_soundness(&nv, &mut sub, sort_keys);
+                if need_comments {
+                    enforce_anchor_soundness_printed(&mut nv, &mut sub, sort_keys, None);
+                } else {
+                    enforce_anchor_soundness(&nv, &mut sub, sort_keys);
+                }
             }
             out.push((nv, sub));
         }
@@ -14128,17 +14274,28 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // an alias-free document is the overwhelmingly common case.
     // An `alias = "x"` write (#5483) adds an `Aliases` mark to a document that had none, so it
     // needs the pass too.
+    // #8502: only a document printed as YAML here has its dropped `<<` aliases resolved; a result
+    // another encoder writes, or one navigated into first, is not.
+    let printed = need_comments && places_held_comments;
+    let settle =
+        |value: &mut OwnedValue, comments: &mut CommentTree, origin: Option<&ReplayOrigin>| {
+            if printed {
+                enforce_anchor_soundness_printed(value, comments, sort_keys, origin);
+            } else {
+                enforce_anchor_soundness_from(value, comments, sort_keys, origin);
+            }
+        };
     if has_aliases || writes_alias(expr) {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
-                enforce_anchor_soundness(value, comments, sort_keys);
+                settle(value, comments, None);
             }
         }
     } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
         // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
         // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
         for (value, comments) in docs.iter_mut() {
-            enforce_anchor_soundness_from(value, comments, sort_keys, Some(origin));
+            settle(value, comments, Some(origin));
         }
     }
 
