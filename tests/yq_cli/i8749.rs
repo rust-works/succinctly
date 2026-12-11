@@ -118,3 +118,27 @@ fn a_raw_scalar_under_nul_output_is_unchanged_8749() -> Result<()> {
     assert_eq!(run(".a + \"\"", doc, &["-0"])?, "y\n\n\0");
     Ok(())
 }
+
+#[test]
+fn only_a_kept_scalar_gets_a_line_before_the_nul_8749() -> Result<()> {
+    // A clipped folded scalar ends in its one break as it is, and yq writes it so.
+    assert_eq!(run(".", "a: >\n  x\n", &["-0"])?, "a: >\n  x\n\0");
+    // Colour already holds the kept scalar's last line, so nothing is added to it: with the
+    // escapes stripped, yq's bytes are the plain ones, one empty line before the NUL.
+    let coloured = run(".", "a: |+\n  x\n\n", &["-0", "-C"])?;
+    let mut bare = String::new();
+    let mut chars = coloured.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for e in chars.by_ref() {
+                if e == 'm' {
+                    break;
+                }
+            }
+        } else {
+            bare.push(c);
+        }
+    }
+    assert_eq!(bare, "a: |+\n  x\n\n\0");
+    Ok(())
+}
