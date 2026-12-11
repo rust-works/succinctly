@@ -7022,6 +7022,8 @@ The type is decided where a key is materialized (`key_owned_value` and the walk'
 paid only by a key spelled like a number, bool or null. A complex `? [a, b]` key, an
 explicitly tagged key and a key whose bytes do not decode keep the display-string route,
 unchanged from #2763.
+Since [#8727](https://github.com/rust-works/succinctly/issues/8727) a key tagged `!!str`, or with a local tag over text no schema would retype (`!foo k`), is handed on as its node, so `key | line`, `column` and `tag` and the printed tag are yq's.
+A key with another tag (`!!int k`), a local tag over `1`, `true` or `y`-like text, and a collection key still answer `0` for `line` and `column`.
 
 **The canonical-spelling gate.** `OwnedValue` keeps no text of its own for a null, a
 bool, or a non-canonical integer -- `~`, `True` and `01` all resolve to the same

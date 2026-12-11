@@ -5564,10 +5564,11 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 /// string straight from `key_display_string_kind` unless
 /// [`key_spelling_may_retype`] says the ladder could change it, so the
 /// `as_i64`/`as_f64` parse attempts stay off the common key (#2763's
-/// measured cost). Both also keep a key on the string route when its node
+/// measured cost). Both also keep a key's *value* the string when its node
 /// carries an explicit tag, a decode-failure fallback spelling
-/// (#1247/#1642), or is a complex key (which decodes to `""`) -- the three
-/// cases `key_node_spells` refuses a node for.
+/// (#1247/#1642), or is a complex key (which decodes to `""`).
+/// `key_node_spells` refuses a node for the last two and for a tag that
+/// could retype the text (#8727).
 ///
 /// **The canonical-spelling gate (#2785 regression, #2802):** `OwnedValue`
 /// cannot keep a non-canonical spelling's text -- `~`, `01` and `True` all
@@ -42081,8 +42082,9 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
 ) -> Result<OwnedValue, EvalError> {
     match item {
         GenericItem::OneCursor(c) => to_owned_cursor::<S, _>(&c),
-        // #2763: the *key node* shape -- an untagged scalar key
-        // `key_node_spells` proved spells its display string. A key that
+        // #2763: the *key node* shape -- a scalar key `key_node_spells`
+        // proved spells its display string, untagged or under a tag that
+        // keeps it that string (#8727). A key that
         // cannot be anything but a string (`key_spelling_may_retype`) is
         // taken straight out of the value, because deciding its type is the
         // expensive part: `to_owned` would run `as_i64`/`as_f64` parse
@@ -42102,9 +42104,9 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
         GenericItem::OneCursorValue(c, v) => match v.as_str() {
             Some(s) if !key_spelling_may_retype(&s) => {
                 debug_assert!(
-                    c.explicit_tag().is_none(),
+                    key_node_spells(&c, &v, &s),
                     "the walk emits OneCursorValue only for a key node \
-                     `key_node_spells` proved is untagged"
+                     `key_node_spells` accepted"
                 );
                 Ok(OwnedValue::String(s.into_owned().into()))
             }
@@ -46516,9 +46518,10 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
     )
 }
 
-/// Whether the key node `kc` is an untagged scalar whose raw spelling is
-/// exactly `expected` -- a plain string, or a typed key whose text
-/// [`to_owned_at_depth`]'s ladder will retype downstream (#2785).
+/// Whether the key node `kc` is a scalar whose raw spelling is exactly
+/// `expected` -- a plain string, a typed key whose text [`to_owned_at_depth`]'s
+/// ladder will retype downstream (#2785), or a string tagged `!!str` or with a
+/// local tag, which yq hands on tag and position and all (#8727).
 ///
 /// The `as_str` comparison is not redundant with the sibling hop and is
 /// never skipped: it is what keeps an **undecodable** key (#1247/#1642) on
@@ -46532,9 +46535,14 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
 fn key_node_spells<C: DocumentCursor>(kc: &C, v: &C::Value, expected: &str) -> bool {
     // An explicit tag can change what the node *materializes as* regardless
     // of how the key is spelled (`!!null anything` resolves to null); such a
-    // key keeps the display-string route, unchanged from #2763.
-    if kc.explicit_tag().is_some() {
-        return false;
+    // key keeps the display-string route, unchanged from #2763. `!!str` cannot,
+    // and neither can a local tag (`!foo`) on text that no schema retypes.
+    if let Some(tag) = kc.explicit_tag() {
+        let local = tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<");
+        let stays_a_string = tag == "!!str" || (local && !key_spelling_may_retype(expected));
+        if !stays_a_string {
+            return false;
+        }
     }
     v.as_str().is_some_and(|s| s == expected)
 }
