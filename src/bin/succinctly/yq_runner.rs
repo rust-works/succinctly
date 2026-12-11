@@ -5927,6 +5927,77 @@ fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     tree
 }
 
+/// `tree` of a write that deleted the document's last entry, when that entry was an empty value
+/// (`b:`) with standalone comment lines below it (#8755): yq keeps them, as the document's foot.
+/// `a: 1` / `b:` / `# h` under `del(.b)` is `a: 1` / `# h`, where a non-empty last value (`b: 2`)
+/// takes its comment with it. The entry is the last along its parents' last entries, and so is the
+/// one the comment ends the file after; an entry that stays keeps the comment as its own. An
+/// anchored or tagged value (`b: &x`, `b: !!null`) takes the comment with it.
+fn with_deleted_trailing_empty_foot(
+    pristine: &OwnedValue,
+    pristine_tree: &CommentTree,
+    result: &OwnedValue,
+    mut tree: CommentTree,
+) -> CommentTree {
+    let mut path: Vec<MetaPathStep> = Vec::new();
+    let (mut node, mut at) = (pristine, pristine_tree);
+    // An ancestor of the entry with foot lines of its own: they end below the entry's, and yq
+    // drops the entry's (`a:` / `  c:` / `  # h` / `# i`).
+    let mut ancestor_foot = false;
+    let foot = loop {
+        ancestor_foot |= !path.is_empty()
+            && matches!(node, OwnedValue::Object(_) | OwnedValue::Array(_))
+            && !at.meta().foot_comment().is_empty();
+        match node {
+            OwnedValue::Object(fields) => {
+                let Some((key, value)) = fields.iter().last() else {
+                    return tree;
+                };
+                path.push(MetaPathStep::Key(key.clone()));
+                (node, at) = (value, at.field(key));
+            }
+            OwnedValue::Array(items) => {
+                let Some(value) = items.last() else {
+                    return tree;
+                };
+                path.push(MetaPathStep::Index(items.len() - 1));
+                (node, at) = (value, at.at_index(items.len() - 1));
+            }
+            OwnedValue::Null
+                if !path.is_empty()
+                    && at.meta().spelling() == Some("")
+                    && at.meta().anchor.is_none()
+                    && at.meta().tag().is_none()
+                    && !at.meta().foot_comment().is_empty() =>
+            {
+                break at.meta().foot_comment().to_vec();
+            }
+            _ => return tree,
+        }
+    };
+    let same_kind = matches!(
+        (pristine, result),
+        (OwnedValue::Object(_), OwnedValue::Object(_))
+            | (OwnedValue::Array(_), OwnedValue::Array(_))
+    );
+    if !same_kind || owned_value_at(result, &path).is_some() {
+        return tree;
+    }
+    let meta = tree.meta();
+    if ancestor_foot || (path.len() > 1 && !meta.foot_comment().is_empty()) {
+        return tree;
+    }
+    // The entry's lines come first, and a block the file leaves after a blank line is the document's
+    // own foot, which stays below them and the blank.
+    let mut doc_foot = foot;
+    if !meta.foot_comment().is_empty() {
+        doc_foot.push(String::new());
+        doc_foot.extend(meta.foot_comment().iter().cloned());
+    }
+    *tree.meta_mut() = meta.with_head_foot(meta.head_comment().to_vec(), doc_foot);
+    tree
+}
+
 /// `tree` of a first document's result without the head comment of a scalar root that a byte-order
 /// mark left on the node (#7089). After a mark yq sets no header aside, so the comments ahead of
 /// the content are the node's own head, which its encoder writes for a collection and not for a
@@ -13924,7 +13995,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             Some((pristine, tree)) => {
                 let comments =
                     with_later_scalar_root_comments(&cursor, pristine, tree, &v, comments);
-                without_scalar_root_head_after_bom(&cursor, &v, comments)
+                let comments = without_scalar_root_head_after_bom(&cursor, &v, comments);
+                if write_targets.is_empty() {
+                    comments
+                } else {
+                    with_deleted_trailing_empty_foot(pristine, tree, &v, comments)
+                }
             }
             None => comments,
         };
