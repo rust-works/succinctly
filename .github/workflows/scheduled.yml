@@ -60,25 +60,19 @@ jobs:
         rust: [beta, nightly]
         variant:
           - name: cli-gated
-            buildCli: true
             testCmd: cargo test --features cli --test yq_cli_tests --test yq_golden_tests --test yq_path_consistency_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests
           - name: bench-runner-gated
-            buildCli: true
             testCmd: |
               cargo test --features cli,bench-runner --test orchestrate_cli_tests
               cargo test --features cli,bench-runner --lib cli::
           - name: default
-            buildCli: false
             testCmd: cargo test --verbose
           - name: simd
-            buildCli: false
             testCmd: cargo test --verbose --features simd
           - name: portable-popcount
-            buildCli: false
             testCmd: cargo test --verbose --features portable-popcount
           # Same no_std cargo-test rationale as ci.yml's test-x86 (#2114).
           - name: no-std
-            buildCli: false
             testCmd: cargo test --no-default-features --verbose
     continue-on-error: ${{ matrix.rust == 'nightly' }}   # beta fails the run; nightly is advisory
     env:
@@ -92,10 +86,9 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
 
-      - name: Build CLI (for integration tests)
-        if: matrix.variant.buildCli
-        run: cargo build --features cli --bin succinctly
-
+      # #8700 follow-up: no separate `Build CLI` step — every integration test locates the binary via
+      # `env!("CARGO_BIN_EXE_succinctly")`, so `cargo test` builds it directly without a discarded
+      # `dev`-profile build first.
       - name: Run tests
         run: ${{ matrix.variant.testCmd }}
 

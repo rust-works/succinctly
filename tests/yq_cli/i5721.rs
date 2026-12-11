@@ -253,3 +253,130 @@ fn a_nul_after_a_colored_header_only_result_5721() -> Result<()> {
     }
     Ok(())
 }
+
+/// `--eval-all` over an input with no document in it reads one null document, and prints it as yq
+/// v4.53.3 does: as nothing (`[.]` is `-`, `{"a": .}` is `a:`), with a comment-only file's
+/// comments and a lone `---`, where it printed `null` (`- null`, `a: null`). yq evaluates a list of
+/// one document as it evaluates that document alone, and every row here is also the plain mode's.
+#[test]
+fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
+    const FILTERS: [&str; 8] = [
+        "select(true)",
+        "[.]",
+        "{\"a\": .}",
+        ". as $x | $x",
+        "select(. == null)",
+        "[.] | .[0]",
+        "select(true) | tag",
+        "[.] | length",
+    ];
+    // What yq prints for each filter, given what the document itself prints (`.`).
+    let expected = |own: &str, null_text: &str| {
+        let bare = if null_text.is_empty() {
+            String::new()
+        } else {
+            format!(" {null_text}")
+        };
+        [
+            own.to_string(),
+            format!("-{bare}\n"),
+            format!("a:{bare}\n"),
+            own.to_string(),
+            own.to_string(),
+            own.to_string(),
+            "!!null\n".to_string(),
+            "1\n".to_string(),
+        ]
+    };
+    let dir = TempDir::new()?;
+    let file = |name: &str, text: &str| -> Result<std::path::PathBuf> {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text)?;
+        Ok(path)
+    };
+    let empty = file("empty.yaml", "")?;
+    let empty2 = file("empty2.yaml", "")?;
+    let comment = file("comment.yaml", "# c\n")?;
+    let dash = file("dash.yaml", "---\n")?;
+    let blank = file("blank.yaml", "\n\n")?;
+    let null_with_comment = file("null.yaml", "# c\nnull\n")?;
+    let json = file("ws.json", " \n")?;
+    let xml = file("empty.xml", "")?;
+
+    for (i, filter) in FILTERS.iter().enumerate() {
+        for args in [&["--eval-all"][..], &["-n", "--eval-all"][..], &["-n"][..]] {
+            let (out, code) = run_yq_stdin(filter, "", args)?;
+            assert_eq!(
+                (out.as_str(), code),
+                (expected("\n", "")[i].as_str(), 0),
+                "stdin {args:?} {filter}"
+            );
+        }
+        for (name, files, extra, own, null_text) in [
+            ("empty file", vec![&empty], &[][..], "\n", ""),
+            ("two empty files", vec![&empty, &empty2], &[][..], "\n", ""),
+            ("comment-only file", vec![&comment], &[][..], "# c\n", ""),
+            ("lone ---", vec![&dash], &[][..], "---\n", ""),
+            ("blank lines", vec![&blank], &[][..], "\n\n", ""),
+            (
+                "null under a comment",
+                vec![&null_with_comment],
+                &[][..],
+                "# c\nnull\n",
+                "null",
+            ),
+            (
+                "whitespace-only JSON",
+                vec![&json],
+                &["-p=json", "-o=yaml"][..],
+                "\n",
+                "",
+            ),
+            (
+                "empty XML",
+                vec![&xml],
+                &["-p=xml", "-o=yaml"][..],
+                "\n",
+                "",
+            ),
+        ] {
+            let paths: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
+            let mut args = vec!["--eval-all"];
+            args.extend_from_slice(extra);
+            let (out, _, code) = run_yq_files(filter, &paths, &args)?;
+            let want = &expected(own, null_text)[i];
+            assert_eq!((out.as_str(), code), (want.as_str(), 0), "{name} {filter}");
+            let (plain, _, code) = run_yq_files(filter, &paths, extra)?;
+            assert_eq!(
+                (plain.as_str(), code),
+                (want.as_str(), 0),
+                "{name} {filter} (plain)"
+            );
+        }
+    }
+    // Two results of the one document are not separated by a `---`.
+    let (out, _, code) = run_yq_files(".a, filename", &[empty.as_path()], &["--eval-all"])?;
+    assert_eq!((out.as_str(), code), ("null\n\n", 0));
+    Ok(())
+}
+
+/// The filter runs once over an empty input under `--eval-all`: the run that prints the empty node
+/// does not evaluate the list first, so a `debug` (a `--jq-extensions` builtin) in it reports once,
+/// and the run prints what it prints without `--eval-all`.
+#[test]
+fn eval_all_over_an_empty_input_runs_the_filter_once_5721() -> Result<()> {
+    for args in [&["--jq-extensions"][..], &["--jq-extensions", "-n"][..]] {
+        let (plain, _, _) = run_yq_stdin_bytes_with_stderr("[.] | debug", b"", args)?;
+        let mut eval_all = args.to_vec();
+        eval_all.push("--eval-all");
+        let (out, err, code) = run_yq_stdin_bytes_with_stderr("[.] | debug", b"", &eval_all)?;
+        assert_eq!((out.as_str(), code), (plain.as_str(), 0), "{args:?}");
+        assert_eq!(err.matches("DEBUG").count(), 1, "{args:?}: {err}");
+    }
+    // An error ends the run as before, printing nothing.
+    let (out, err, code) =
+        run_yq_stdin_bytes_with_stderr(".a, error(\"x\")", b"", &["--eval-all"])?;
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains('x'), "{err}");
+    Ok(())
+}

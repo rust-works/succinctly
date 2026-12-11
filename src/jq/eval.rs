@@ -2652,6 +2652,99 @@ pub mod alias_identity {
         false
     }
 
+    /// A `del` path that iterates into aliases, as the comma of the paths it names (#8477): yq
+    /// resolves each position to its node first, so `del(.[] | .[0])` over `x: &a [1, 2]` /
+    /// `y: *a` deletes two items of the shared node, as `del(.x[0], .y[0])` does, and
+    /// `del(.b[][0])` over `b: [*a]` deletes from `a`. `None`, which keeps the path as written,
+    /// for any other shape, where no named path goes through an alias or a merged member, and
+    /// where an iteration lands on `null` or an absent node (the walk vivifies those).
+    pub(crate) fn iterated_del_targets(path: &Expr, doc: &OwnedValue) -> Option<Expr> {
+        let mut components = Vec::new();
+        push_path_components(&mut components, path);
+        let mut iterates = false;
+        for component in &components {
+            match unwrap_path_component(component).0 {
+                Expr::Iterate => iterates = true,
+                Expr::Field(_) | Expr::Index { .. } | Expr::Identity => {}
+                _ => return None,
+            }
+        }
+        let last = components.last()?;
+        if !iterates || matches!(unwrap_path_component(last).0, Expr::Iterate) {
+            return None;
+        }
+        // Each path so far, with the node it stands on.
+        let mut targets = vec![(Vec::new(), Some(doc.clone()))];
+        for component in &components {
+            let (step, optional) = unwrap_path_component(component);
+            let mut next = Vec::new();
+            for (mut taken, node) in targets {
+                let wrap = |step: Expr| {
+                    if optional {
+                        Expr::Optional(Box::new(step))
+                    } else {
+                        step
+                    }
+                };
+                let mut push = |step: Expr, node: Option<OwnedValue>| {
+                    let mut longer = taken.clone();
+                    longer.push(wrap(step));
+                    next.push((longer, node));
+                };
+                match (step, node) {
+                    (Expr::Iterate, Some(OwnedValue::Object(map))) => {
+                        for (name, member) in &map {
+                            push(Expr::Field(name.clone()), Some(member.clone()));
+                        }
+                    }
+                    (Expr::Iterate, Some(OwnedValue::Array(items))) => {
+                        for (idx, item) in (0..).zip(items.iter()) {
+                            push(Expr::Index { idx, key: None }, Some(item.clone()));
+                        }
+                    }
+                    (Expr::Iterate, None | Some(OwnedValue::Null)) => return None,
+                    // Nothing to iterate on a scalar.
+                    (Expr::Iterate, Some(_)) => {}
+                    (_, node) => {
+                        let node = node.and_then(|node| match (step, node) {
+                            (Expr::Field(name), OwnedValue::Object(map)) => {
+                                map.get(name.as_str()).cloned()
+                            }
+                            (Expr::Field(name), OwnedValue::Array(items)) => {
+                                super::yq_field_name_as_index::<super::YqSemantics>(name)
+                                    .and_then(|idx| super::array_slot(items.len(), idx))
+                                    .and_then(|at| items.get(at).cloned())
+                            }
+                            (Expr::Index { idx, .. }, OwnedValue::Array(items)) => {
+                                super::array_slot(items.len(), *idx)
+                                    .and_then(|at| items.get(at).cloned())
+                            }
+                            (Expr::Identity, node) => Some(node),
+                            _ => None,
+                        });
+                        taken.push(component.clone());
+                        next.push((taken, node));
+                    }
+                }
+            }
+            targets = next;
+        }
+        let mut through_alias = false;
+        let targets: Vec<Expr> = targets
+            .into_iter()
+            .map(|(taken, _)| {
+                let written = rebuild(taken);
+                if !through_alias {
+                    let mut redirected = vec![written.clone()];
+                    redirect_paths(&mut redirected, doc, Redirect::SINGLE);
+                    through_alias = redirected.first() != Some(&written);
+                }
+                written
+            })
+            .collect();
+        through_alias.then(|| Expr::Comma(targets))
+    }
+
     /// Redirect one concrete (string/integer) path, the form `setpath`/
     /// `delpaths` take. A slice descriptor or any other component shape
     /// leaves the path untouched. An integer may be spelled in the filter or
@@ -3340,6 +3433,11 @@ pub mod alias_identity {
         _path: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
         _doc: &OwnedValue,
     ) {
+    }
+
+    /// No path goes through an alias without a table.
+    pub(crate) fn iterated_del_targets(_path: &Expr, _doc: &OwnedValue) -> Option<Expr> {
+        None
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
@@ -111562,6 +111660,20 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         vivify_del_null_bracket_targets(path_expr, &mut result);
         bracket_folded_path_expr = fold_literal_bracket_keys(path_expr);
         &bracket_folded_path_expr
+    } else {
+        path_expr
+    };
+
+    // #8477: each position an iteration names is a target of its own.
+    let fanned_path_expr: Expr;
+    let path_expr: &Expr = if S::TAG == EvalTag::Yq && alias_identity::active() {
+        match alias_identity::iterated_del_targets(path_expr, &result) {
+            Some(fanned) => {
+                fanned_path_expr = fanned;
+                &fanned_path_expr
+            }
+            None => path_expr,
+        }
     } else {
         path_expr
     };
