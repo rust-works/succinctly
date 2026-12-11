@@ -3707,6 +3707,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `parse_explicit_key`'s `[`/`{` arms write, which the reader already
     /// reads as `""` (#1188). The `:` is left for the caller.
     fn parse_flow_mapping_key(&mut self) -> Result<(), YamlError> {
+        self.name_key_collection_by_anchor();
         if self.peek() == Some(b'[') {
             self.parse_flow_sequence()?;
         } else {
@@ -6837,6 +6838,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // value`'s doc comment already covers for the value
                 // position, just mirrored here at the key position).
                 self.write_bp_open();
+                self.name_key_collection_by_anchor();
                 self.parse_flow_sequence()?;
                 self.reject_trailing_flow_content(true)?;
                 self.write_bp_close();
@@ -6845,6 +6847,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             Some(b'{') => {
                 // Flow mapping as key -- see the `[` arm above (#902).
                 self.write_bp_open();
+                self.name_key_collection_by_anchor();
                 self.parse_flow_mapping()?;
                 self.reject_trailing_flow_content(true)?;
                 self.write_bp_close();
@@ -7754,9 +7757,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.set_bp_text_end(key_end);
             }
             Some(b'{') => {
+                self.name_key_collection_by_anchor();
                 self.parse_flow_mapping()?;
             }
             Some(b'[') => {
+                self.name_key_collection_by_anchor();
                 self.parse_flow_sequence()?;
             }
             Some(b':') => {
@@ -8665,11 +8670,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             Some(b'[') => {
                 // Flow sequence as key (complex key)
+                self.name_key_collection_by_anchor();
                 self.parse_flow_sequence()?;
                 return Ok(true);
             }
             Some(b'{') => {
                 // Flow mapping as key (complex key)
+                self.name_key_collection_by_anchor();
                 self.parse_flow_mapping()?;
                 return Ok(true);
             }
@@ -9975,6 +9982,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.note_property_start(self.bp_pos - 1, start);
         self.pending_property_bp = Some(self.bp_pos - 1);
         Ok(())
+    }
+
+    /// Call with a key node just opened and the flow collection it wraps about to
+    /// be parsed (#1188). An anchor on the key names that collection, so an alias
+    /// resolves to it and not to the wrapper, which would read as `{}` or as a
+    /// second sequence around it (#8684). The `&name` stays recorded on the
+    /// wrapper, where the writers print it.
+    fn name_key_collection_by_anchor(&mut self) {
+        if let Some(name) = self.bp_to_anchor.get(&(self.bp_pos - 1)) {
+            if let Some(target) = self.anchors.get_mut(name) {
+                *target = self.bp_pos;
+            }
+        }
     }
 
     /// Record an alias used as a mapping key whose BP node is already open, as

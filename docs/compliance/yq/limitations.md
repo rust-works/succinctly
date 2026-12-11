@@ -3930,7 +3930,9 @@ An empty `[]` or `{}` key is written `[]: v`, a simple key.
 A collection key under a compact sequence entry starts its value, and its own first line, at the column its continuation lines stand at (`: - v` under `-I=4`), and on a line of its own when there is no room for a blank (`-I=3`), as yq does ([#6738](https://github.com/rust-works/succinctly/issues/6738)).
 A value's comment on the `:` line of a collection key moves to the end of its text in yq (`: x # c`) and is dropped here.
 A comment on the `?` line above a block collection key (`? # c` / `  - p`) is written at the end of the key's first line in yq (`? - p # c`) and is dropped here.
-A flow mapping that holds a collection key (`{[a]: v}`) still writes `{"": v}` where yq writes `{? [a] : v}`: the flow writer has no explicit-key form for it.
+A flow mapping that holds a collection key is written with the explicit form, `{? [a] : v}`, and an empty collection key without it (`{[]: v}`), as yq does ([#8684](https://github.com/rust-works/succinctly/issues/8684)).
+A comment inside such a flow collection key (`{? [a, # c` / `b] : v}`) is kept by yq and is dropped here.
+On the routes below, an alias to the anchor of a collection key is written out as its value, where yq keeps `*k`.
 The routes that build an owned value still write the key as `""`, since the key is a string by then ([#6547](https://github.com/rust-works/succinctly/issues/6547)): `-P`, `keys`, `to_entries`, `sort_keys(.)`, `. as $x | $x` and a write.
 `[.]` is one of them only for a document with a comment or an alias; otherwise it is an array of nodes (next paragraph) and writes the key node.
 
@@ -4010,8 +4012,8 @@ them instead of keeping one: `[1]` against `["1"]` (a number and a string), `[]`
 two different anchors, and two different sequences. So do two cases that used to collapse into
 one entry and did not need to be: **two equal mappings used as keys in different nodes**
 (`? {p: 1}` merged-in and local), and a mapping nested in a sequence key (`? [{p: 1}]`). A
-mapping used as a key, at any depth, is compared by node only, because its cursor yields no
-fields, so there is nothing reliable to tell two of them apart by. The same holds for the other
+mapping used as a key, at any depth, is compared by node only: its fields are not matched.
+The same holds for the other
 fallback-spelled keys (an undecodable string). That is the refusing side of
 [ADR-0018](../../adrs/adr-0018.md)'s rule 4.
 
