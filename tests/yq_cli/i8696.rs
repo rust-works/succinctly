@@ -85,3 +85,20 @@ fn a_property_before_a_node_that_is_no_mapping_stays_on_that_node_8696() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn the_library_loader_reads_a_block_header_after_a_property_as_without_one_8696() {
+    use succinctly::yaml::YamlIndex;
+
+    // `succinctly yq` refuses these earlier; here the `|` must not be taken for the start of a key.
+    for (with, without) in [
+        ("? x\n: &a |a: 1\n", "? x\n: |a: 1\n"),
+        ("? &a |a: 1\n", "? |a: 1\n"),
+    ] {
+        assert_eq!(
+            YamlIndex::build(with.as_bytes()).is_ok(),
+            YamlIndex::build(without.as_bytes()).is_ok(),
+            "{with:?}"
+        );
+    }
+}
