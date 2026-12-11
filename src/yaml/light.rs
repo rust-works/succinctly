@@ -3766,6 +3766,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if column == 0 || self.index.synthesized_empty() {
             return 0;
         }
+        let column = column + usize::from(self.is_empty_block_sequence_item());
         let (lines, columns) = self
             .index
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
@@ -3773,6 +3774,20 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             return column;
         }
         column.saturating_sub(columns).max(1)
+    }
+
+    /// Whether this node is the null of an empty block sequence item (`- ` with nothing after it,
+    /// #8663), which yq places one column past its `-`: go-yaml marks the empty scalar with the end
+    /// of the `-` token. The parser writes no node for such an item but its wrapper, at the `-`
+    /// itself, so that is where [`Self::column`] puts it. An item with a property (`- !!str`) is
+    /// numbered at the property instead, and one whose value is on a later line has that value as
+    /// its child.
+    fn is_empty_block_sequence_item(&self) -> bool {
+        self.text_position()
+            .is_some_and(|pos| starts_seq_entry(self.text, pos))
+            && self.index.property_start(self.bp_pos).is_none()
+            && !self.is_container()
+            && self.first_child().is_none()
     }
 
     /// yq's `line` and `column` of an empty document's null (#8618), or `None` for any other node.
