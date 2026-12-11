@@ -3795,11 +3795,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         let super::parser::EmptyDocument::EndsAt(end) = end else {
             return Some((0, 0));
         };
-        // `--- # c` is header here whether or not the index is marked slurped: front matter is not
-        // marked (`YamlIndex::mark_slurped_header`), but yq sets its header aside as any other's
-        // unless a byte-order mark came first, which this index cannot tell from a text with none.
-        // The other unmarked texts that read a header are transcoded ones, which never open with a
-        // marker comment.
+        // `--- # c` is header here whether or not the index is marked slurped
+        // (`YamlIndex::mark_slurped_header`): the unmarked texts that read a header are transcoded
+        // ones, which never open with a marker comment.
         // Only the first document can be all header: every later one has a document before it.
         // Asking that first also keeps a stream of many empty documents from rescanning its head.
         if self.index.yq_reads_header()
