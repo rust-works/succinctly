@@ -438,7 +438,7 @@ pub struct YamlCursor<'a, W = Vec<u64>> {
 
 /// The bp position of the first document's content node: the virtual root
 /// sequence opens at 0 and its first child follows immediately (#2795).
-const FIRST_DOCUMENT_BP: usize = 1;
+pub(super) const FIRST_DOCUMENT_BP: usize = 1;
 
 impl<W> Clone for YamlCursor<'_, W> {
     fn clone(&self) -> Self {
@@ -635,8 +635,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// comment lines starting before this offset were printed by
     /// [`write_yq_header`] and must not print again as any node's head.
     #[inline]
-    fn header_end(&self) -> usize {
+    pub(super) fn header_end(&self) -> usize {
         self.index.yq_header(|| yq_header_len(self.text)).0
+    }
+
+    /// Whether this is a document whose `null` is written by no text at all (#8682).
+    pub(super) fn is_null_without_text(&self) -> bool {
+        self.is_document_content() && matches!(self.value(), YamlValue::Null)
     }
 
     /// Where the blank lines under a comment block ending at `block_end` are counted to, for a
@@ -10850,8 +10855,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn foot_comment(&self) -> Vec<String> {
-        YamlCursor::foot_comment(self)
-            .map(ToString::to_string)
+        DocumentCursor::foot_comment_raw(self)
+            .into_iter()
+            .map(|raw| match raw.strip_prefix("# ") {
+                Some(text) => text.to_string(),
+                None => raw,
+            })
             .collect()
     }
 
@@ -10960,6 +10969,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn foot_comment_raw(&self) -> Vec<String> {
+        // #8682: the block moved here from this document's head keeps its blank lines.
+        if self.bp_pos == FIRST_DOCUMENT_BP && self.is_null_without_text() {
+            let ranges = self.index.get_foot_comments(self.bp_pos);
+            return head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom());
+        }
         YamlCursor::foot_comment_raw(self)
             .map(ToString::to_string)
             .collect()
