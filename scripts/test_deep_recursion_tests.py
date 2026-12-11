@@ -254,7 +254,12 @@ class CiWiringTests(unittest.TestCase):
                 self.assertEqual(
                     deep.count("python3 scripts/test_deep_recursion_tests.py"), 1
                 )
-                self.assertIn("buildCli: true", deep)
+                # #8700: macOS dropped the separate `Build CLI` step (`cargo test` builds
+                # `CARGO_BIN_EXE_succinctly` directly); the Linux matrices still carry it.
+                if job == "test-macos-arm-matrix":
+                    self.assertNotIn("buildCli:", deep)
+                else:
+                    self.assertIn("buildCli: true", deep)
 
     def test_only_cli_gated_is_built_optimised_and_both_steps_say_so(self):
         # #7373: `cli-gated` is built at `opt-level=1` on x86_64 and macOS (it had doubled in ten
@@ -273,7 +278,10 @@ class CiWiringTests(unittest.TestCase):
             "          CARGO_INCREMENTAL: ${{ matrix.optLevel && '0' || '1' }}\n"
         )
         optimised_jobs = {"test-x86-matrix": True, "test-arm-matrix": False, "test-macos-arm-matrix": True}
+        # #8700: macOS removed the separate `Build CLI` step, leaving only the `Run` cargo step.
+        cargo_steps = {"test-x86-matrix": 2, "test-arm-matrix": 2, "test-macos-arm-matrix": 1}
         self.assertEqual(set(optimised_jobs), set(MATRIX_JOBS))
+        self.assertEqual(set(cargo_steps), set(MATRIX_JOBS))
         for job, optimised in optimised_jobs.items():
             with self.subTest(job=job):
                 legs = matrix_legs(job)
@@ -312,7 +320,7 @@ class CiWiringTests(unittest.TestCase):
                     if step not in lint
                     and ("matrix.testCmd" in step or re.search(r"\bcargo\b", step))
                 ]
-                self.assertEqual(len(cargo), 2, [step.split("\n", 1)[0] for step in cargo])
+                self.assertEqual(len(cargo), cargo_steps[job], [step.split("\n", 1)[0] for step in cargo])
                 for step in cargo:
                     self.assertEqual(
                         step.count(passed_on), 1 if optimised else 0, step.split("\n", 1)[0]
@@ -322,8 +330,9 @@ class CiWiringTests(unittest.TestCase):
         code = "\n".join(
             line for line in text.split("\n") if not line.lstrip().startswith("#")
         )
-        self.assertEqual(code.count("CARGO_PROFILE_"), 4 * sum(optimised_jobs.values()))
-        self.assertEqual(code.count("CARGO_INCREMENTAL"), 2 * sum(optimised_jobs.values()))
+        optimised_steps = sum(cargo_steps[j] for j, opt in optimised_jobs.items() if opt)
+        self.assertEqual(code.count("CARGO_PROFILE_"), 2 * optimised_steps)
+        self.assertEqual(code.count("CARGO_INCREMENTAL"), optimised_steps)
         # #7388: the one `RUSTFLAGS` is a step's own, on the step of the `clippy` job that
         # type-checks the Windows build (no test runs in that job), so it reaches no test leg and
         # no other step. Only that step's `env` is set aside: the rest of the job is still held to
