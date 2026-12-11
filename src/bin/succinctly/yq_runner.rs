@@ -5928,7 +5928,7 @@ fn with_deleted_trailing_empty_foot(
                 let Some((key, value)) = fields.iter().last() else {
                     return tree;
                 };
-                path.push(MetaPathStep::Key(key.to_string()));
+                path.push(MetaPathStep::Key(key.clone()));
                 (node, at) = (value, at.field(key));
             }
             OwnedValue::Array(items) => {
