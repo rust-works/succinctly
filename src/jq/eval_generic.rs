@@ -46539,7 +46539,8 @@ fn key_node_spells<C: DocumentCursor>(kc: &C, v: &C::Value, expected: &str) -> b
     // and neither can a local tag (`!foo`) on text that no schema retypes.
     if let Some(tag) = kc.explicit_tag() {
         let local = tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<");
-        if tag != "!!str" && !(local && !key_spelling_may_retype(expected)) {
+        let stays_a_string = tag == "!!str" || (local && !key_spelling_may_retype(expected));
+        if !stays_a_string {
             return false;
         }
     }
