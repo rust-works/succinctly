@@ -17928,6 +17928,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // #5283: see the YAML arm above.
                     let branch_results =
                         stream_branch_results(&stream_branches, $cursor, streams_nodes);
+                    // #8669: a result sees the nodes an earlier one of this document wrote.
+                    let _run = succinctly::yaml::JsonResultRun::enter();
                     for result in branch_results {
                         let stats = stream_maybe_colored(
                             $writer,

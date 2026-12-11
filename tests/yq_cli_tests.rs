@@ -9964,13 +9964,14 @@ fn test_yaml_merge_key_nested_traversal_resolves_1318() -> Result<()> {
     assert_eq!(exit_code, 0);
     assert_eq!(output.trim(), "false");
 
-    // Unchanged: the merged view's own literal "<<" entry, and -o json's
-    // rendering of it, are untouched by this fix.
+    // The merged view's own literal "<<" entry, and -o json's rendering of it.
     let (output, exit_code) = run_yq_stdin(".z", input, &["-o", "json", "-I0"])?;
     assert_eq!(exit_code, 0);
-    // The inner mapping is `mid` as yq renders it (`.mid` is `{"x":1,"q":0,"y":5}`: `y` is replaced
-    // by an own key written after the `<<`, so it is listed last, #6851).
-    assert_eq!(output.trim(), r#"{"<<":{"x":1,"q":0,"y":5},"q":9,"y":99}"#);
+    // The inner mapping is `*mid`, which `.z` does not hold, so it is written as it is (#8669).
+    assert_eq!(
+        output.trim(),
+        r#"{"<<":{"<<":{"x":1,"y":2,"q":0},"y":5},"q":9,"y":99}"#
+    );
 
     Ok(())
 }
