@@ -12499,7 +12499,9 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
         }
     }
-    let split = if need_comments {
+    // Also for output with no comments on a document with aliases: the write runs on its own, so
+    // it goes through the aliases and the navigation reads what it left (#8717).
+    let split = if need_comments || cursor.index().has_aliases() {
         split_trailing_static_nav(expr)
     } else {
         None
