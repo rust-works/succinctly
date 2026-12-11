@@ -7487,7 +7487,7 @@ fn enforce_anchor_soundness_from(
     };
     for steps in &unresolvable {
         if let Some(node) = comment_tree_at_path_mut(comments, steps) {
-            node.meta_mut().drop_alias();
+            node.meta_mut().drop_alias(steps.is_empty());
         }
     }
     for (steps, key) in &unresolvable_keys {

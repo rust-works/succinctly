@@ -3637,9 +3637,9 @@ struct HeadFootComment {
     /// of the document's text (#5416).
     head_is_header: bool,
     /// On an `*alias` node whose target is a flow collection: the target's line comment (#8521).
-    /// The alias is written as `*name` and says none of this, but an alias the output cannot
-    /// resolve is dropped for the value it stood for, which prints as the target is spelled.
-    /// Same box, same reason as `tag`.
+    /// The alias is written as `*name` and does not use it, but an alias the output cannot resolve
+    /// is dropped for the value it stood for, which is written as the target is. Same box, same
+    /// reason as `tag`.
     alias_flow: Option<Option<String>>,
 }
 
@@ -3722,10 +3722,13 @@ impl NodeMeta {
     }
 
     /// Drop the `*alias` mark of this node, leaving the value it stood for to be written (#8521).
-    /// The value reads as its target does, so a flow collection is written in flow style with the
-    /// target's line comment, as a cursor read of the alias writes it. A mark that is no alias, or
-    /// whose target was no flow collection, is only cleared.
-    pub fn drop_alias(&mut self) {
+    ///
+    /// A flow collection is written in flow style, as a cursor read of the alias writes it. Its
+    /// line comment is the target's only when `root` (the alias is the whole result, where a
+    /// cursor read prints it) and the alias has none of its own: the comment of an alias nested in
+    /// a result is not printed by the cursor read either, and one the program wrote stands. A mark
+    /// that is no alias, or whose target was no flow collection, is only cleared.
+    pub fn drop_alias(&mut self, root: bool) {
         let alias = matches!(self.anchor, Some(AnchorMark::Aliases(_)));
         self.anchor = None;
         if !alias {
@@ -3737,7 +3740,7 @@ impl NodeMeta {
             .and_then(|hf| hf.alias_flow.take());
         if let Some(comment) = flow {
             self.style = "flow";
-            if comment.is_some() {
+            if root && self.comment.is_none() {
                 self.comment = comment;
             }
             if self
