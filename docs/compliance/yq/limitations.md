@@ -154,6 +154,9 @@ consequences are recorded divergences/limitations rather than matches:
 Wherever the redirect declines, the values differ and the identical-value clause drops the
 mark and prints the computed value, rather than emitting `*x` and discarding the write.
 
+A filter whose later stages only read the document gets the redirect too: `.a.p = 2 | [.b]` over `a: &x {p: 1}` / `b: *x` is `[{"p":2}]`, as in yq ([#8774](https://github.com/rust-works/succinctly/issues/8774)).
+A write inside a construction or a comma branch does not: `[.a.p = 2 | .b]` is `[{"p":1}]` here and `[{"p":2}]` in yq.
+
 The redirect runs wherever a write goes through `evaluate_yaml_cursor` — stdout,
 `--split-exp`, `--front-matter`, and since
 [#1349](https://github.com/rust-works/succinctly/issues/1349) `--inplace` too (`yq -i
