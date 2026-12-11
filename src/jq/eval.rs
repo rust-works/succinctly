@@ -47091,10 +47091,9 @@ enum FilteredCreation {
 /// The document after yq has walked the navigation of `path_expr` -- `NAV | select(..)`, with a
 /// pure-navigation `NAV` of fields, indexes and iterations and only `select`s after it -- creating the
 /// steps that were missing (#4593): [`FilteredCreation::Unchanged`] where it created nothing (the caller's
-/// `pristine` is the answer), [`FilteredCreation::Created`] where it did. `None` keeps the caller's route: any other shape, an alias
-/// table in play (the write redirects through aliases first, [`alias_identity::redirect_paths`]), an
-/// iteration over a missing, `null` or scalar step (yq turns a missing step into `[]`, which the creation
-/// walk does not reproduce), or a failed walk.
+/// `pristine` is the answer), [`FilteredCreation::Created`] where it did. `None` keeps the caller's route: any other shape,
+/// an iteration over a scalar step, or a failed walk. A step created through an alias is created in
+/// the anchor's node, as every write's is ([`alias_identity::redirect_paths`], #8720).
 fn yq_filtered_target_creation<S: EvalSemantics>(
     path_expr: &Expr,
     pristine: &OwnedValue,
@@ -47116,9 +47115,6 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
             Expr::Pipe(stages) => stages.iter().for_each(|stage| flatten(stage, out)),
             other => out.push(other),
         }
-    }
-    if alias_identity::active() {
-        return None;
     }
     let mut stages = Vec::new();
     flatten(path_expr, &mut stages);
@@ -47203,16 +47199,23 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
         [only] => (*only).clone(),
         many => Expr::pipe(many.iter().map(|stage| (*stage).clone()).collect()),
     };
+    // #8720: through an alias the steps are created in the anchor's node, which every position
+    // sharing it then shows. Without an alias table both calls leave things as they are.
+    let mut targets = vec![prefix];
+    alias_identity::redirect_paths(&mut targets, pristine, alias_identity::Redirect::THROUGH);
     let mut doc = pristine.clone();
-    update_path::<S>(
-        &mut doc,
-        &prefix,
-        &Expr::Identity,
-        false,
-        ScalarNoop::On,
-        None,
-    )
-    .ok()?;
+    for target in &targets {
+        update_path::<S>(
+            &mut doc,
+            target,
+            &Expr::Identity,
+            false,
+            ScalarNoop::On,
+            None,
+        )
+        .ok()?;
+    }
+    alias_identity::mirror_after_write(pristine, &mut doc);
     Some(FilteredCreation::Created(doc))
 }
 
