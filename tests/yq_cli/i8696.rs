@@ -75,7 +75,11 @@ fn a_property_before_a_node_that_is_no_mapping_stays_on_that_node_8696() -> Resu
         assert_eq!((out.trim_end(), code), (want, 0), "{input:?}");
     }
     // Still refused: a property before a `?` or a `-` on the indicator's line.
-    for input in ["? x\n: &k ? a: b\n", "? &k ? a: b\n: v\n", "? x\n: &k - a: b\n"] {
+    for input in [
+        "? x\n: &k ? a: b\n",
+        "? &k ? a: b\n: v\n",
+        "? x\n: &k - a: b\n",
+    ] {
         let (_, _, code) = run_yq_stdin_with_stderr(".", input, JSON)?;
         assert_eq!(code, 1, "{input:?}");
     }
