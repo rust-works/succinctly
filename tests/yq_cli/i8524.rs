@@ -61,3 +61,28 @@ fn a_boolean_operator_writes_a_new_node() {
     // `//` hands on the node it picked.
     assert_yq(doc, ".a = (.a // false)", doc);
 }
+
+#[test]
+fn a_computed_write_of_an_equal_value_replaces_the_text() {
+    let doc = "c: !!bool maybe\nb: false\n";
+    for filter in [
+        ".b as $x | .c = $x",
+        ".c = has(\"z\")",
+        ".c = (.b // false)",
+        ".c = .b | select(true)",
+    ] {
+        assert_yq(doc, filter, "c: !!bool false\nb: false\n");
+    }
+}
+
+#[test]
+fn text_that_needs_quoting_is_quoted() {
+    let doc = "c: !!null \"[x\"\nd: !!null ~\n";
+    assert_yq(doc, ".c style=\"\"", "c: !!null '[x'\nd: !!null ~\n");
+    assert_yq(doc, ".d = .c", "c: !!null \"[x\"\nd: !!null '[x'\n");
+    assert_yq(
+        "c: !!null a,b\nd: [1]\n",
+        ".d[0] = .c",
+        "c: !!null a,b\nd: [!!null 'a,b']\n",
+    );
+}

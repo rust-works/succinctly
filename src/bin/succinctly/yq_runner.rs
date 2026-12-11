@@ -8940,6 +8940,62 @@ fn propagate_assign_spellings(expr: &Expr, value: &OwnedValue, tree: &mut Commen
     }
 }
 
+/// Forget the text of a mis-tagged `!!bool` or `!!null` scalar (#8524) wherever `expr` may have
+/// replaced the node with an equal value, which the reconcile cannot tell from leaving it alone:
+/// `.c = $x` writes `false` over a `c: !!bool maybe` that was false already. Only the writes
+/// listed here are known to leave the other nodes be; after anything else no text is kept.
+fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+            drop_replaced_tagged_text(inner, tree);
+        }
+        Expr::Pipe(parts) | Expr::Comma(parts) => {
+            for part in parts {
+                drop_replaced_tagged_text(part, tree);
+            }
+        }
+        Expr::As { body, .. } => drop_replaced_tagged_text(body, tree),
+        Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
+        Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
+        Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
+            Some(steps) => {
+                if let Some(node) = comment_tree_at_path_mut(tree, &steps) {
+                    drop_tagged_text(node);
+                }
+            }
+            None => drop_tagged_text(tree),
+        },
+        Expr::MetaAssign { .. } | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => {}
+        read if static_nav_steps(read).is_some() => {}
+        _ => drop_tagged_text(tree),
+    }
+}
+
+/// [`drop_replaced_tagged_text`] for `tree` and everything under it. A spelling that does name a
+/// value of its tag's type (`!!bool True`) is left to the rules every spelling follows.
+fn drop_tagged_text(tree: &mut CommentTree) {
+    let mistagged = {
+        let meta = tree.meta();
+        meta.spelling().is_some_and(|spelling| {
+            let resolved = resolve_plain_sourced(spelling, false);
+            match meta.tag() {
+                Some("!!bool") => !matches!(resolved, ResolvedScalar::Bool(_)),
+                Some("!!null") => !matches!(resolved, ResolvedScalar::Null),
+                _ => false,
+            }
+        })
+    };
+    if mistagged {
+        let meta = tree.meta().with_spelling(None);
+        *tree.meta_mut() = meta;
+    }
+    match tree {
+        CommentTree::Array(_, items) => items.iter_mut().for_each(drop_tagged_text),
+        CommentTree::Object(_, fields, _) => fields.values_mut().for_each(drop_tagged_text),
+        _ => {}
+    }
+}
+
 /// Whether `expr` is nothing but plain `=` assignments run at the document root: assignments
 /// piped into one another, optionally parenthesised or ended by an identity.
 fn is_plain_assign_chain(expr: &Expr) -> bool {
@@ -13601,6 +13657,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     if presentation_sync_ctx.is_some() {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
+                drop_replaced_tagged_text(pass_expr, comments);
                 propagate_assign_spellings(pass_expr, value, comments);
             }
         }
@@ -15841,12 +15898,9 @@ fn emit_tagged_scalar(
         } {
             text
         } else if let (Some(spelling), "" | "tagged") = (written, comments.style()) {
-            // Flow context has no way to write a tag over nothing but the empty string.
-            if spelling.is_empty() && in_flow {
-                "''".to_string()
-            } else {
-                spelling.to_string()
-            }
+            // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
+            // taken a plain node's place, or flow context.
+            tagged_string_text(spelling, config, indent, in_flow)?
         } else {
             // Without the tag (and without a derived one), or it would print twice.
             let style = if comments.style() == "tagged" {
