@@ -170,7 +170,7 @@ that only navigates (`.`, `.a.b`, `.[0]`, `.[]`, `..`) or writes a literal (`.b.
 the old way, so the bridge's refusals (nesting depth, colliding keys, stray commas), a later
 file failing `--validate`, and an erroring document that leaves stdout empty are all unchanged;
 only a run that succeeds is printed by the plain route. JSON-sourced input stays on the old route.
-Under `-i` the reroute covers a run over one file with a filter that only navigates or writes a literal ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files yq writes every result into the first one, and that run stays on the old route.
+Under `-i` the reroute covers a run over one file with a filter that only navigates, writes a literal or deletes by node metadata ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files yq writes every result into the first one, and that run stays on the old route.
 The gate claims no worse than the owned-value route, not a byte-for-byte match: real `ea`
 doubles every result of `.[0]` over a stream of arrays and separates the results of `.[]`
 across files its own way, neither of which either route reproduces. The plain route also
