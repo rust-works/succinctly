@@ -17416,11 +17416,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         })));
             // #5721: yq evaluates a list of one document as it evaluates that document alone, so
             // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
-            // document, which is how the owned value reads an empty input (no file, an empty or
-            // comment-only file, a lone `---`, empty JSON): only the plain route spells it as yq
-            // does, as nothing (`[.]` is `-`, `select(true)` a blank line, and a comment-only
-            // file prints its comments), where the owned value can only print `null`. `-R` and
-            // `-s` read their input another way on the plain route, so they keep the list.
+            // document, which is how the owned value reads an empty input (an empty stdin, an
+            // empty or comment-only file, a lone `---`, empty JSON): only the plain route spells
+            // it as yq does, as nothing (`[.]` is `-`, `select(true)` a blank line, and a
+            // comment-only file prints its comments), where the owned value can only print
+            // `null`. `-R` and `-s` read their input another way on the plain route, so they
+            // keep the list.
             let lone_null_document = !args.raw_input
                 && !args.slurp
                 && matches!(all_docs.as_slice(), [(OwnedValue::Null, ..)]);

@@ -8196,7 +8196,9 @@ does, and differs where one does not: `. as $x | [$x]` prints `- null` where yq 
 `-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.
-`--eval-all` over an empty input still differs: `select(true)` prints `null` for a blank line, and `.a, filename` writes a `---` between its results.
+`--eval-all` over an empty input prints it as yq does too ([#5721](https://github.com/rust-works/succinctly/issues/5721)): `[.]` is `-`, `{"a": .}` is `a:`, `select(true)` is a blank line or the comment-only file's comments, and `.a, filename` writes no `---` between its results.
+yq evaluates a list of one document as that document alone, so a list that holds one null document takes the route a run without `--eval-all` takes.
+A list of several documents still prints an empty one among them as `null` (`yq ea '[.]'` over `a: 1` / `---` is `- a: 1` / `-`, and `succinctly yq` prints `- null` for the second), because the route that evaluates the list has no spelling for an empty node.
 Not covered: without `--eval-all`, `-` cannot be known to be empty before it is read, so an
 empty stdin mixed with empty files reads nothing at all; and `-i` over several files edits the file each
 document came from, where yq writes the result into the first file. A file holding only comments, `---` or a line
@@ -8211,8 +8213,7 @@ A whitespace-only JSON file among others reads no document, as an empty one does
 A form feed, a vertical tab, a no-break space, a byte-order mark or a comment is not whitespace there, and is refused as before.
 A NUL byte ends a JSON input: what precedes it is read and what follows is not, so a lone NUL is the empty document and `1<NUL>2` is `1` ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
 An explicit `-p=json` makes `-o auto` YAML, as in yq, where `-o auto` over a `.json` file without `-p` is JSON.
-Not matched: `--eval-all` over such an input prints `null` where yq prints a blank line, and `- null` where yq prints `-` for `[.]`.
-The owned-value route it takes for a JSON input has no spelling for an empty node, as over an empty YAML input with a filter beyond a bare navigation (`ea '[.]'`).
+`--eval-all` over such an input prints a blank line for `.` and `-` for `[.]` too, as over an empty YAML input ([#5721](https://github.com/rust-works/succinctly/issues/5721), above).
 
 ### `--eval-all` reads no document from a later comment-only file ([#8127](https://github.com/rust-works/succinctly/issues/8127))
 

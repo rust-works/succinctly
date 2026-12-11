@@ -304,15 +304,31 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
 
     for (i, filter) in FILTERS.iter().enumerate() {
         let (out, code) = run_yq_stdin(filter, "", &["--eval-all"])?;
-        assert_eq!((out.as_str(), code), (expected("\n", "")[i].as_str(), 0), "stdin {filter}");
+        assert_eq!(
+            (out.as_str(), code),
+            (expected("\n", "")[i].as_str(), 0),
+            "stdin {filter}"
+        );
         for (name, files, extra, own, null_text) in [
             ("empty file", vec![&empty], &[][..], "\n", ""),
             ("two empty files", vec![&empty, &empty2], &[][..], "\n", ""),
             ("comment-only file", vec![&comment], &[][..], "# c\n", ""),
             ("lone ---", vec![&dash], &[][..], "---\n", ""),
             ("blank lines", vec![&blank], &[][..], "\n\n", ""),
-            ("null under a comment", vec![&null_with_comment], &[][..], "# c\nnull\n", "null"),
-            ("whitespace-only JSON", vec![&json], &["-p=json", "-o=yaml"][..], "\n", ""),
+            (
+                "null under a comment",
+                vec![&null_with_comment],
+                &[][..],
+                "# c\nnull\n",
+                "null",
+            ),
+            (
+                "whitespace-only JSON",
+                vec![&json],
+                &["-p=json", "-o=yaml"][..],
+                "\n",
+                "",
+            ),
         ] {
             let paths: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
             let mut args = vec!["--eval-all"];
@@ -321,8 +337,15 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
             let want = &expected(own, null_text)[i];
             assert_eq!((out.as_str(), code), (want.as_str(), 0), "{name} {filter}");
             let (plain, _, code) = run_yq_files(filter, &paths, extra)?;
-            assert_eq!((plain.as_str(), code), (want.as_str(), 0), "{name} {filter} (plain)");
+            assert_eq!(
+                (plain.as_str(), code),
+                (want.as_str(), 0),
+                "{name} {filter} (plain)"
+            );
         }
     }
+    // Two results of the one document are not separated by a `---`.
+    let (out, _, code) = run_yq_files(".a, filename", &[empty.as_path()], &["--eval-all"])?;
+    assert_eq!((out.as_str(), code), ("null\n\n", 0));
     Ok(())
 }
