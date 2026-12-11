@@ -7430,7 +7430,7 @@ fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
             continue;
         }
         for (source, source_tree) in &sources {
-            for (key, value) in source.iter() {
+            for (key, value) in *source {
                 // A key the mapping holds beside the `<<` keeps its value.
                 if key == "<<" || !map.contains_key(key) {
                     put(key, value, source_tree);
