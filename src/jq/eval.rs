@@ -2858,6 +2858,13 @@ pub mod alias_identity {
             // all of it.
             let steps: Vec<(Vec<OwnedValue>, bool)> =
                 paths.iter().map(|path| leading_steps(path, doc)).collect();
+            // The positions the paths delete outright. Hashed, with the shared nodes below, so
+            // the split is linear in anchors and paths rather than their product.
+            let wholly: std::collections::HashSet<Vec<u8>> = steps
+                .iter()
+                .filter(|(_, whole)| *whole)
+                .filter_map(|(s, _)| position_key(s))
+                .collect();
             // The nodes several positions share: each anchor with an alias, and each mapping a
             // `<<` merge lists, which is the parent of its members' homes (a mapping reached only
             // through `<<` has no alias group).
@@ -2867,34 +2874,54 @@ pub mod alias_identity {
                     .chain(member.fallbacks.iter())
                     .filter_map(|home| home.split_last().map(|(_, source)| source))
             });
-            let shared: std::collections::HashSet<Vec<u8>> = table
+            let shared: Vec<&[OwnedValue]> = table
                 .groups
                 .iter()
                 .map(|(def, _)| def.as_slice())
                 .chain(merged_sources)
-                .filter_map(position_key)
                 .collect();
-            if shared.is_empty() {
-                return None;
-            }
-            // A path is inside a shared node when the node is a proper prefix of its steps, or
-            // the steps themselves when the path goes on past them.
-            let below: Vec<bool> = steps
+            // A path is inside a node when the node is a proper prefix of its steps, or the steps
+            // themselves when the path goes on past them.
+            let inside = |nodes: &std::collections::HashSet<Vec<u8>>| -> Vec<bool> {
+                steps
+                    .iter()
+                    .map(|(s, whole)| {
+                        let mut key = Vec::new();
+                        let prefixes = if *whole { s.len() } else { s.len() + 1 };
+                        for k in 0..prefixes {
+                            if k > 0 && push_step_key(&mut key, &s[k - 1]).is_none() {
+                                return false;
+                            }
+                            if nodes.contains(&key) {
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .collect()
+            };
+            // The shared nodes a path deletes, itself or a container holding it: what is
+            // inside one goes first, however many other shared nodes hold it.
+            let deleted: std::collections::HashSet<Vec<u8>> = shared
                 .iter()
-                .map(|(s, whole)| {
+                .filter(|def| {
                     let mut key = Vec::new();
-                    let prefixes = if *whole { s.len() } else { s.len() + 1 };
-                    for k in 0..prefixes {
-                        if k > 0 && push_step_key(&mut key, &s[k - 1]).is_none() {
-                            return false;
+                    let mut hit = wholly.contains(&key);
+                    for step in def.iter() {
+                        if hit || push_step_key(&mut key, step).is_none() {
+                            break;
                         }
-                        if shared.contains(&key) {
-                            return true;
-                        }
+                        hit = wholly.contains(&key);
                     }
-                    false
+                    hit
                 })
+                .filter_map(|def| position_key(def))
                 .collect();
+            let below = inside(&deleted);
+            if below.contains(&true) {
+                return Some(below);
+            }
+            let below = inside(&shared.iter().filter_map(|def| position_key(def)).collect());
             (below.contains(&true) && below.contains(&false)).then_some(below)
         })
         .flatten();
@@ -107481,14 +107508,10 @@ fn splice_into_slice(arr: &mut ArrayVec, range: core::ops::Range<usize>, items: 
     arr.make_vec().splice(range, items);
 }
 
-/// Whether `position` goes through a sequence that is shorter in `post` than in `pre` (#8479): an
-/// item ahead of it may be gone, so the position no longer says which node it was, and copying
-/// into it would overwrite whatever moved there.
-fn passes_a_shortened_sequence(
-    pre: &OwnedValue,
-    post: &OwnedValue,
-    position: &[OwnedValue],
-) -> bool {
+/// Whether `position`, in a sequence a write shortened, now holds an item that stood later in it
+/// (#8479): an item ahead of it is gone and this one moved down, so the position no longer says
+/// which node it was, and copying into it would overwrite whatever moved there.
+fn holds_a_moved_item(pre: &OwnedValue, post: &OwnedValue, position: &[OwnedValue]) -> bool {
     let (mut before, mut after) = (pre, post);
     for step in position {
         let next = match (step, before, after) {
@@ -107496,12 +107519,16 @@ fn passes_a_shortened_sequence(
                 b.get(key.as_str()).zip(a.get(key.as_str()))
             }
             (OwnedValue::Int(idx), OwnedValue::Array(b), OwnedValue::Array(a)) => {
-                if a.len() < b.len() {
+                let Ok(i) = usize::try_from(*idx) else {
+                    return false;
+                };
+                let removed = b.len().saturating_sub(a.len());
+                if a.get(i).is_some_and(|now| {
+                    (1..=removed).any(|n| b.get(i + n).is_some_and(|v| v.identical(now)))
+                }) {
                     return true;
                 }
-                usize::try_from(*idx)
-                    .ok()
-                    .and_then(|i| b.get(i).zip(a.get(i)))
+                b.get(i).zip(a.get(i))
             }
             _ => None,
         };
@@ -107577,9 +107604,7 @@ fn propagate_anchor_writes(
                 if !get_value_at_path(post, alias).is_some_and(|v| v.identical(want)) {
                     continue;
                 }
-                if passes_a_shortened_sequence(pre, post, def)
-                    || passes_a_shortened_sequence(pre, post, alias)
-                {
+                if holds_a_moved_item(pre, post, def) || holds_a_moved_item(pre, post, alias) {
                     continue;
                 }
                 // The slot resolved a moment ago (the comparison above), so it is replaced in
@@ -107658,8 +107683,8 @@ fn propagate_merged_members(pre: &OwnedValue, post: &mut OwnedValue, merged: &[M
         if !get_value_at_path(post, &member.member).is_some_and(|v| v.identical(&slot_pre)) {
             continue;
         }
-        if passes_a_shortened_sequence(pre, post, &member.member)
-            || passes_a_shortened_sequence(pre, post, &member.render_home)
+        if holds_a_moved_item(pre, post, &member.member)
+            || holds_a_moved_item(pre, post, &member.render_home)
         {
             continue;
         }

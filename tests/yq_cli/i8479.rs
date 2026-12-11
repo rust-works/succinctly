@@ -30,3 +30,22 @@ fn a_removal_ahead_of_an_anchor_writes_nothing_else() {
         "s: [&a 1, 2, *a, *a]\n",
     );
 }
+
+#[test]
+fn an_alias_that_did_not_move_still_follows() {
+    assert_yq(
+        "s: &s [&a [1, 2], *a, 5]\nt: *s\n",
+        "del(.s[0][0], .s[2])",
+        "s: &s [&a [2], *a]\nt: *s\n",
+    );
+    assert_yq(
+        "x: &a [1, 2]\ns: &s [*a, 5]\nt: *s\n",
+        "del(.x[0], .s[1])",
+        "x: &a [2]\ns: &s [*a]\nt: *s\n",
+    );
+    assert_yq(
+        "s: [&a {p: 1, q: 2}, 5]\nt: *a\n",
+        ".s |= (del(.[1]) | .[0].p = 9)",
+        "s: [&a {p: 9, q: 2}]\nt: *a\n",
+    );
+}
