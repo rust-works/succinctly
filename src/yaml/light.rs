@@ -14476,6 +14476,10 @@ fn stream_yaml_block_scalar<Out: core::fmt::Write>(
     if let Some(n) = explicit_indent {
         write!(out, "{n}")?;
     }
+    crate::text::stream_region::note_block_scalar(matches!(
+        chomping_indicator(decoded),
+        ChompingIndicator::Keep
+    ));
     out.write_str(match chomping_indicator(decoded) {
         ChompingIndicator::Clip => "",
         ChompingIndicator::Strip => "-",

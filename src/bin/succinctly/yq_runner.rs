@@ -472,9 +472,13 @@ impl<W: Write> NulCheckedSink<'_, W> {
             return Err(core::fmt::Error);
         }
         self.settle_separator()?;
-        // #8749: YAML ends in a line break only when its last node is a kept block scalar,
-        // whose last line the NUL would otherwise take: yq's record reads back one short.
-        if self.last_region == StreamRegion::Body && self.buf.ends_with('\n') {
+        // #8749: a kept block scalar ending the record has its last line taken by the NUL, which
+        // yq's record then reads back one short. (A colored render already holds it.)
+        if self.colorizer.is_none()
+            && self.last_region == StreamRegion::Body
+            && self.buf.ends_with('\n')
+            && succinctly::text::stream_region::last_block_scalar_was_kept()
+        {
             self.buf.push('\n');
         }
         if self.colorizer.is_some() {
@@ -15196,6 +15200,8 @@ fn write_result<W: Write>(
         // #8749: as in `NulCheckedSink`, a kept block scalar at the end keeps its last line.
         // A raw scalar's own last line break is not one.
         if config.nul_output
+            && !config.use_color
+            && succinctly::text::stream_region::last_block_scalar_was_kept()
             && (matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
                 || (WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
                     && opens_block_scalar(&body)))

@@ -242,6 +242,7 @@ pub fn go_yaml_block_scalar(s: &str, folded: bool, indent: &str, step: usize) ->
         1 if s.len() > 1 => "",
         _ => "+",
     };
+    crate::text::stream_region::note_block_scalar(chomp == "+");
     let mut out = format!("{}{hint}{chomp}\n", if folded { '>' } else { '|' });
     // The final break is the entry separator, not content.
     let text: &str = s.strip_suffix(is_yaml_line_break).unwrap_or(s);
