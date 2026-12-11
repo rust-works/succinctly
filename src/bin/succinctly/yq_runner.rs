@@ -17726,12 +17726,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // answers with defaults and the per-document route resolves on each document's cursor.
     let by_shape = resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
         && (per_document_by_shape || key_rename || is_lone_write(&program.expr));
-    // `-i` writes the one evaluation's results to the first file (#7042), so it never takes the
-    // per-document rewrite. Every other run is read here, whatever its filter, because a list
-    // that holds one null document takes the plain route too (#5721, below); a run that does not
-    // hands its sources and its results on to the `--eval-all` branch, which evaluates them the
-    // same way.
-    if args.eval_all && !args.inplace && !args.null_input {
+    // `-i` writes the one evaluation's results to the first file (#7042). With one file that is the
+    // file the per-document route writes back, so a filter of a per-document shape takes the
+    // rewrite too (#8748); with several files, or another filter, it never does. Every run without
+    // `-i` is read here, whatever its filter, because a list that holds one null document takes
+    // the plain route too (#5721, below); a run that does not hands its sources and its results on
+    // to the `--eval-all` branch, which evaluates them the same way.
+    let one_file_rewrite = input_files.len() == 1 && by_shape && per_document_by_shape;
+    // The reports before any evaluation: `-i` keeps the file when one is added (#8748).
+    let reports_before_eval_all = sink.report_count();
+    if args.eval_all && (!args.inplace || one_file_rewrite) && !args.null_input {
         let gathered = gather_input_sources(
             &input_files,
             args.input_format,
@@ -18988,7 +18992,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             }
         }
     } else if args.eval_all && !eval_all_per_document {
-        let reports_before_eval_all = sink.report_count();
         // Handle --eval-all: evaluate the filter once over the list of every
         // document of every file, exposing `file_index`/`fileIndex`/`fi`
         // (#715). Input-gathering mirrors --slurp's DOM path (all_docs

@@ -168,6 +168,7 @@ that only navigates (`.`, `.a.b`, `.[0]`, `.[]`, `..`) or writes a literal (`.b.
 the old way, so the bridge's refusals (nesting depth, colliding keys, stray commas), a later
 file failing `--validate`, and an erroring document that leaves stdout empty are all unchanged;
 only a run that succeeds is printed by the plain route. JSON-sourced input stays on the old route.
+Under `-i` the reroute covers a run over one file with a filter that only navigates, writes a literal or deletes by node metadata ([#8748](https://github.com/rust-works/succinctly/issues/8748)); over several files yq writes every result into the first one, and that run stays on the old route.
 The gate claims no worse than the owned-value route, not a byte-for-byte match: real `ea`
 doubles every result of `.[0]` over a stream of arrays and separates the results of `.[]`
 across files its own way, neither of which either route reproduces. The plain route also
@@ -3367,7 +3368,7 @@ So does one whose target holds a slice (`del(.[0:2][] | select(...))`): yq's sli
 Inside a `def`, a collect, a leading `.` or an outer pipe, a write (not a `del()`) the cursor finds selects nothing runs as written on the owned value, as on main, so that a navigation through a missing key still creates it as yq does (`(.x[] | select(style == "")) = "Z"` gives `x: []`).
 A condition the owned value answers true by default then selects every node: `[(.[] | select(style == "")) = "Z"]` and `. | (.[] | select(line == 0)) = "Z"` over `a: "x"` / `b: 'y'` write `Z` to both, where yq writes nothing ([#8103](https://github.com/rust-works/succinctly/issues/8103)).
 A runtime error inside a `def` a metadata condition calls (`def f: (. - 1) > 0; del(.[] | select(style == "double" or f))`, `--jq-extensions`) is reported and then followed by `Invalid path expression: the selection could not be resolved on the document`, as the same condition written inline is; yq reports the error alone.
-One nested in `with(.x; ...)`, `.x |= ...`, a binding (`.[] as $x | ...`) or a later stage (`.z = 1 | ...`), or any other under `--eval-all` (and every one under `--eval-all -i`), still runs on the owned value, which answers `line`, `column`, `style`, `anchor`, `alias` and the comment readers with their defaults and `kind`, `tag` and `type` from the value: `with(.x; del(.[] | select(style == "")))` deletes every key of `x: {a: "q", b: 1, c: 2}`, where yq keeps `a: "q"`.
+One nested in `with(.x; ...)`, `.x |= ...`, a binding (`.[] as $x | ...`) or a later stage (`.z = 1 | ...`), or any other under `--eval-all` (and every one under `--eval-all -i` over several files), still runs on the owned value, which answers `line`, `column`, `style`, `anchor`, `alias` and the comment readers with their defaults and `kind`, `tag` and `type` from the value: `with(.x; del(.[] | select(style == "")))` deletes every key of `x: {a: "q", b: 1, c: 2}`, where yq keeps `a: "q"`.
 That is still open ([#8103](https://github.com/rust-works/succinctly/issues/8103)).
 `key` straight after `key` answers nothing in yq (a key node has no key), so `del(.b | key | key)` deletes nothing, while `del(.b | key | line | key)` deletes `.b`.
 A key rename through a reader's answer (`(.a | line | key) = 9`) renames `.a`'s key in yq and writes nothing in `succinctly yq`, as before (the safe direction).
@@ -9245,8 +9246,9 @@ The name is the first value the expression produces, read as its scalar text, wi
   yq prints `yq (https://github.com/mikefarah/yq/) version v4.53.3`.
 - **`ea -f` is refused.**
   yq accepts `ea --front-matter=process|extract` (its result for several files keeps the body of the last one only), and `succinctly yq` stops with `--eval-all and --front-matter are incompatible` ([#7042](https://github.com/rust-works/succinctly/issues/7042)).
-- **`ea -i` writes the results of the one evaluation to the first file, as yq does (#7042), through the `--eval-all` route that keeps no comment, flow style or anchor ([#4380](https://github.com/rust-works/succinctly/issues/4380)).**
-  `ea -i '.a = 5' f.yaml` on `a: 1 # c` / `b: [1, 2]` writes `a: 5` and `b:` with a block list, where yq keeps the comment and the flow list; the other files are left as they are, in both.
+- **`ea -i` writes the results of the one evaluation to the first file, as yq does (#7042); over several files, and for a filter that reads the document list, through the `--eval-all` route that keeps no comment, flow style or anchor ([#4380](https://github.com/rust-works/succinctly/issues/4380)).**
+  `ea -i '.a = 5' f.yaml g.yaml` where `f.yaml` is `a: 1 # c` / `b: [1, 2]` writes `a: 5` and `b:` with a block list there, where yq keeps the comment and the flow list; the other files are left as they are, in both.
+  Over `f.yaml` alone both keep them ([#8748](https://github.com/rust-works/succinctly/issues/8748)).
 
 ## A key written as a literal block scalar (`? |-`) is written back as yq does; a folded one is not ([#7032](https://github.com/rust-works/succinctly/issues/7032))
 
@@ -9323,7 +9325,7 @@ These still differ:
   yq counts every node it prints but a `!!null` one and a `!!bool` one whose text is `false`, so `False`, `FALSE`, `!!bool no`, `false` or `~` under a custom tag, and an alias node are matches to it.
   `tests/yq_cli/i8181.rs` pins the rows captured from yq v4.53.3.
   A program that does more than navigate keeps the value's truthiness, because it can keep a node yq drops (`select(. == false)` keeps `False` here and not in yq), and the rule would then write that file; so `-e '.a, false'` over `a: False` reports no match where yq exits 0.
-  Under `-i` the value's truthiness also decides over several files without `ea`, with an output other than YAML, through `ea`, and for an alias, where this would write other text than yq (`false` for `-o json` over `!foo false`, the target for an alias); those runs leave the files yq writes.
+  Under `-i` the value's truthiness also decides over several files, with or without `ea`, with an output other than YAML, and for an alias, where this would write other text than yq (`false` for `-o json` over `!foo false`, the target for an alias); those runs leave the files yq writes.
   `ea -e .` over a document whose root has a custom tag over `~` reports no match where yq exits 0.
 - **The slice of a `!!null` node is no match only where the node rule applies** ([#8219](https://github.com/rust-works/succinctly/issues/8219)).
   yq's slice keeps its target's tag, so the slice of a null or a missing value is a `!!null` node, printed `!!null []` (`[]` under `-o json`), and `-e` counts it as no match.
