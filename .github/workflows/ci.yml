@@ -253,7 +253,6 @@ jobs:
           # against the build a plain `cargo test` makes: a recursive frame that grows past a depth
           # test's margin fails there. `scripts/test_deep_recursion_tests.py` pins all of this.
           - name: cli-gated
-            buildCli: true
             optLevel: 1
             testCmd: |
               skip=$(scripts/deep-recursion-tests.sh skip-args)
@@ -293,7 +292,6 @@ jobs:
           # committed docs/compare/ runs -- ran nowhere. A unit test does not
           # relink `target/debug/succinctly`, so #1705 does not apply.
           - name: bench-runner-and-sse2-dispatch
-            buildCli: true
             testCmd: |
               cargo test --features cli,bench-runner --test orchestrate_cli_tests
               cargo test --features cli,bench-runner --lib cli::
@@ -308,26 +306,21 @@ jobs:
               # took this leg from ~6 min to ~31 min, the critical path of `Test (x86_64)`.
               SUCCINCTLY_SIMD=sse2 cargo test --features cli --test jq_golden_tests --test cli_golden_tests --test cli_characterization_tests --test json_validate_tests --test locate_cli_tests
           - name: default
-            buildCli: false
             testCmd: cargo test --verbose
           - name: simd
-            buildCli: false
             testCmd: cargo test --verbose --features simd
           - name: portable-popcount
-            buildCli: false
             testCmd: cargo test --verbose --features portable-popcount
           # scalar-yaml switches x86_64 off the `x86` module entirely, so it is
           # a distinct dispatch set that no other leg here builds (#185). Its
           # ARM counterpart, plus broadword-yaml, run on the test-arm-matrix
           # job — broadword-yaml is a no-op on x86_64.
           - name: scalar-yaml
-            buildCli: false
             testCmd: cargo test --verbose --features simd,scalar-yaml
           # #2114: `cargo check` doesn't build test targets at all, so it never
           # caught #2083 (a std-only symbol reachable from test code with no
           # matching cfg gate) -- `cargo test` both builds and runs them.
           - name: no-std
-            buildCli: false
             testCmd: cargo test --no-default-features --verbose
           # #3698, #5494: the slowest jq_cli_tests (20 of them), split out of `cli-gated` (see its comment).
           # #5705: `yq_cli_tests` runs here too, whole, as its own `cargo test` after `run`: `run` lists
@@ -339,7 +332,6 @@ jobs:
           # side job, so weakening a guard fails the required `Test (...)` check; it also pins
           # that each of the three matrices here has both halves of the split.
           - name: deep-recursion
-            buildCli: true
             testCmd: |
               python3 scripts/test_deep_recursion_tests.py
               python3 scripts/test_cli_gated_tests.py
@@ -404,19 +396,13 @@ jobs:
           fi
           echo "BMI2 + AVX2 present: SIMD tests will assert, not skip."
 
-      # #7373: `matrix.optLevel` is set on the `cli-gated` leg only; 0 is the `dev` default. Both steps
-      # carry it: with the build step unoptimised the run step would build the binary a second time.
+      # #7373: `matrix.optLevel` is set on the `cli-gated` leg only; 0 is the `dev` default.
       # #7375: the optimised leg is also built with line tables for debug info and no incremental
       # state, neither of which a CI run reads back (a backtrace keeps its file and line). The other
       # legs get the `dev` defaults spelled out (`debug = 2`, incremental on), so they build as before.
-      - name: Build CLI (for integration tests)
-        if: needs.gate.outputs.code == 'true' && matrix.buildCli
-        env:
-          CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.optLevel || 0 }}
-          CARGO_PROFILE_DEV_DEBUG: ${{ matrix.optLevel && 'line-tables-only' || 2 }}
-          CARGO_INCREMENTAL: ${{ matrix.optLevel && '0' || '1' }}
-        run: cargo build --features cli --bin succinctly
-
+      # #8700 follow-up: no separate `Build CLI` step — every integration test locates the binary via
+      # `env!("CARGO_BIN_EXE_succinctly")`, and `cargo test` unified `[dev-dependencies]` features
+      # and recompiled `succinctly`, `serde`, `serde_json` and `regex` from scratch anyway.
       - name: Run tests
         if: needs.gate.outputs.code == 'true'
         env:
@@ -460,21 +446,17 @@ jobs:
           # #7373: NOT built at `opt-level=1`, unlike the x86_64 and macOS legs (see the comment on the
           # x86_64 entry): this is the required leg that runs every one of these tests unoptimised.
           - name: cli-gated
-            buildCli: true
             testCmd: |
               skip=$(scripts/deep-recursion-tests.sh skip-args)
               cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test corpus_stats_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
           # The CLI's `bench-runner` unit tests run here too (#5409; see the x86_64 leg).
           - name: bench-runner-gated
-            buildCli: true
             testCmd: |
               cargo test --features cli,bench-runner --test orchestrate_cli_tests
               cargo test --features cli,bench-runner --lib cli::
           - name: default
-            buildCli: false
             testCmd: cargo test --verbose
           - name: simd
-            buildCli: false
             testCmd: cargo test --verbose --features simd
           # SUCCINCTLY_SVE2=1 switches JSON semi-index building to the SVE2
           # kernels (src/json/simd/mod.rs use_sve2()); DSV and broadword SVE2
@@ -483,10 +465,8 @@ jobs:
           # routine CI coverage (#194). Neoverse-N2 provides sve2, so
           # use_sve2() is true here.
           - name: simd-sve2-dispatch
-            buildCli: false
             testCmd: SUCCINCTLY_SVE2=1 cargo test --verbose --features simd
           - name: portable-popcount
-            buildCli: false
             testCmd: cargo test --verbose --features portable-popcount
           # The YAML backend selectors are mutually exclusive by cfg, so a
           # build compiles at most one of neon/broadword/x86 and the compiler
@@ -497,10 +477,8 @@ jobs:
           # gone stale. This leg exists to make the unselected backend fail
           # loudly rather than rot quietly.
           - name: broadword-yaml
-            buildCli: false
             testCmd: cargo test --verbose --features simd,broadword-yaml
           - name: scalar-yaml
-            buildCli: false
             testCmd: cargo test --verbose --features simd,scalar-yaml
           # Same no_std cargo-test rationale as test-x86 (#2114) -- this leg
           # needs its own copy rather than relying on that one, because it's
@@ -512,7 +490,6 @@ jobs:
           # #2083-class std-only-symbol bug inside any of them was invisible
           # to every CI leg until this one (#2123).
           - name: no-std
-            buildCli: false
             testCmd: cargo test --no-default-features --verbose
           # No clippy job runs on aarch64, so every target_arch="aarch64"-gated
           # kernel — yaml/simd/neon.rs, yaml/simd/broadword.rs, the NEON
@@ -552,7 +529,6 @@ jobs:
           # #3698, #5494, #5705: the slowest jq_cli_tests (20 of them) and all of `yq_cli_tests`, split out
           # of `cli-gated`; same list and guards as the x86_64 leg's (see the comments on its entries).
           - name: deep-recursion
-            buildCli: true
             testCmd: |
               python3 scripts/test_deep_recursion_tests.py
               python3 scripts/test_cli_gated_tests.py
@@ -592,10 +568,7 @@ jobs:
           fi
           echo "NEON (always on aarch64) + SVE2-BITPERM present: SIMD tests will assert, not skip."
 
-      - name: Build CLI (for integration tests)
-        if: needs.gate.outputs.code == 'true' && matrix.buildCli
-        run: cargo build --features cli --bin succinctly
-
+      # #8700 follow-up: no separate `Build CLI` step (see `test-x86-matrix` above).
       - name: Run
         if: needs.gate.outputs.code == 'true'
         run: ${{ matrix.testCmd }}
