@@ -93,6 +93,7 @@ Each result is judged on its own, as `enforce_anchor_soundness` judges each resu
 The branches of a comma are results of their own too: `.x, .y` and `.[]` over `x: &a {p: 1}` / `y: {q: *a}` print `&a {p: 1}` then `q: {p: 1}`, where yq (and succinctly before #8492) print `q: *a` for the second.
 A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so a `*a` whose `&a` is in another result is not sound either.
 `.a`, which holds both nodes, keeps `*b` as yq does.
+The elements `map` hands on are one result, judged by the nodes among them ([#8765](https://github.com/rust-works/succinctly/issues/8765)): `.a | map(.)` over `b: &b 1` / `a: [{x: *b}]` prints `{x: 1}` where yq prints `{x: *b}`, and so does an anchor on an element `map` leaves out, or on a part of one it does not hand on.
 
 The identical-value clause is also the backstop for alias *node identity*
 ([#1351](https://github.com/rust-works/succinctly/issues/1351)). Real yq treats `&x`/`*x` as

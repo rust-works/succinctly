@@ -42,14 +42,16 @@ use super::scalar::{
 use super::{starts_inline_seq_entry, starts_seq_entry};
 use crate::text::stream_region::{RegionGuard, StreamRegion};
 
-/// Where the result being streamed as YAML starts (#8492): the bp position of its root node, or 0
-/// while no result has set one. An alias whose anchor lies before it names a node the result does
-/// not contain, so `*name` there could not be read back (`unknown anchor`); the writer writes the
-/// node instead, and a node written from before the floor carries none of its own anchors (they
-/// could re-declare a name the result uses: `&n [old]` inside the copy would capture a later
-/// `*n` meant for the result's `&n [new]`). A thread's own value, since results are streamed on
-/// several threads at once in tests. Without `std` there is no thread-local, and every alias is
-/// written as `*name`.
+/// Which nodes the result being streamed as YAML holds (#8492). A result that is one node holds
+/// what starts at or after its root (its floor); a result that is a list of nodes (`map`, yq's
+/// slice alone) holds those nodes, each from when it is written (#8765). An alias whose anchor is
+/// on a node the result does not hold could not be read back (`unknown anchor`); the writer writes
+/// the node instead, and a node written from outside the result (for a list, from outside the
+/// element being written) carries none of its own anchors (they could re-declare a name
+/// the result uses: `&n [old]` inside the copy would capture a later `*n` meant for the result's
+/// `&n [new]`). While no result is set, every node is held. A thread's own value, since results are
+/// streamed on several threads at once in tests. Without `std` there is no thread-local, and every
+/// alias is written as `*name`.
 ///
 /// It also records the nodes outside the result that this result has written with an anchor
 /// (`&name {...}`): a later alias to one is written as `*name` again, so a chain of nodes that each
@@ -70,10 +72,9 @@ mod alias_floor {
     pub(super) struct Floor {
         /// The result root's bp position (0: none set).
         root: usize,
-        /// Where the result ends when it is a run of a sequence's elements rather than one node
-        /// (yq's slice alone, #8444): the close of the run's last element. `None` for one node,
-        /// which ends at its own close.
-        end: Option<usize>,
+        /// The nodes of a result that is a list of them, rather than one node. `None` for one
+        /// node, which `root` stands for.
+        list: Option<List>,
         /// The anchor names on nodes inside the result, read once, when first needed.
         inside: Option<HashSet<String>>,
         /// The name given to each node from outside the result, by its bp position.
@@ -84,12 +85,94 @@ mod alias_floor {
         next_suffix: HashMap<String, usize>,
     }
 
+    /// A result that is a list of nodes.
+    struct List {
+        /// Each node's `open..=close`, in the order the nodes are written.
+        elements: std::vec::Vec<(usize, usize)>,
+        /// How many of `elements` have been started.
+        started: usize,
+        /// For a list out of document order, or with a node inside another. `None` for a list in
+        /// document order, whose started nodes `elements` can be searched for.
+        unordered: Option<Unordered>,
+    }
+
+    struct Unordered {
+        /// The nodes written so far.
+        written: super::ExplodedNodes,
+        /// Nodes an alias may never name: their anchor's name is on another node of the list too,
+        /// which could be written between the anchor and the alias.
+        ambiguous: std::collections::BTreeSet<usize>,
+    }
+
+    impl List {
+        /// Whether the node at `bp_pos` is on a node written so far that an alias may name.
+        fn named_by_alias(&self, bp_pos: usize) -> bool {
+            match &self.unordered {
+                Some(u) => u.written.contains(bp_pos) && !u.ambiguous.contains(&bp_pos),
+                None => {
+                    let started = &self.elements[..self.started];
+                    let after = started.partition_point(|&(open, _)| open <= bp_pos);
+                    after > 0 && bp_pos <= started[after - 1].1
+                }
+            }
+        }
+
+        /// Whether the node at `bp_pos` is on the element being written.
+        fn in_current(&self, bp_pos: usize) -> bool {
+            self.elements[..self.started]
+                .last()
+                .is_some_and(|&(open, close)| (open..=close).contains(&bp_pos))
+        }
+    }
+
     std::thread_local! {
         static FLOOR: RefCell<Floor> = RefCell::new(Floor::default());
     }
 
-    pub(super) fn get() -> usize {
-        FLOOR.with(|f| f.borrow().root)
+    /// Whether a result is set at all: with none, no node is [`outside`] it.
+    pub(super) fn active() -> bool {
+        FLOOR.with(|f| {
+            let f = f.borrow();
+            f.root != 0 || f.list.is_some()
+        })
+    }
+
+    /// Whether an alias to the node at `bp_pos` has no anchor to name in the output so far.
+    pub(super) fn outside(bp_pos: usize) -> bool {
+        FLOOR.with(|f| {
+            let f = f.borrow();
+            match &f.list {
+                Some(list) => !list.named_by_alias(bp_pos),
+                None => bp_pos < f.root,
+            }
+        })
+    }
+
+    /// Whether the node at `bp_pos` is written as itself, not as a copy in place of an alias, so
+    /// it keeps its own anchor. In a list that is a node of the element being written: a copy from
+    /// anywhere else could re-declare a name between another anchor and its alias.
+    pub(super) fn part(bp_pos: usize) -> bool {
+        FLOOR.with(|f| {
+            let f = f.borrow();
+            match &f.list {
+                Some(list) => list.in_current(bp_pos),
+                None => bp_pos >= f.root,
+            }
+        })
+    }
+
+    /// Records that the list's next node is being written.
+    pub(super) fn writing() {
+        FLOOR.with(|f| {
+            if let Some(list) = f.borrow_mut().list.as_mut() {
+                list.started += 1;
+                if let Some(u) = list.unordered.as_mut() {
+                    if let Some(&(open, close)) = list.elements.get(list.started - 1) {
+                        u.written.add(open, close);
+                    }
+                }
+            }
+        });
     }
 
     /// Starts a result at `floor`, returning the state it replaces.
@@ -102,21 +185,25 @@ mod alias_floor {
         })
     }
 
-    /// [`enter`] for a result that is a run of one sequence's elements (#8444): it starts at the
-    /// first element's bp position and ends at `end`, the close of the last.
-    pub(super) fn enter_run(floor: usize, end: usize) -> Floor {
+    /// [`enter`] for a result that is a list of nodes, none written yet: `elements` as
+    /// [`List`] holds them, and `ambiguous` for a list out of document order.
+    pub(super) fn enter_list(
+        elements: std::vec::Vec<(usize, usize)>,
+        ambiguous: Option<std::collections::BTreeSet<usize>>,
+    ) -> Floor {
         FLOOR.with(|f| {
             f.replace(Floor {
-                root: floor,
-                end: Some(end),
+                list: Some(List {
+                    elements,
+                    started: 0,
+                    unordered: ambiguous.map(|ambiguous| Unordered {
+                        written: super::ExplodedNodes::default(),
+                        ambiguous,
+                    }),
+                }),
                 ..Floor::default()
             })
         })
-    }
-
-    /// The end [`enter_run`] set, if any.
-    pub(super) fn end() -> Option<usize> {
-        FLOOR.with(|f| f.borrow().end)
     }
 
     pub(super) fn leave(previous: Floor) {
@@ -129,20 +216,26 @@ mod alias_floor {
     }
 
     /// Gives the node at `target`, whose anchor is `name`, a name no node inside the result has
-    /// (`inside` lists those, and is read once per result) and no other outside node was given:
+    /// (`inside` lists those from the `open..=close` spans of a list result, or else from the
+    /// result's root, and is read once per result) and no other outside node was given:
     /// `name` itself when it is free, else `name__k` for the first free `k`. The name is taken
     /// before the node is written, so a node copied inside it cannot take it as well.
     pub(super) fn give_name<'n>(
         name: &str,
         target: usize,
-        inside: impl FnOnce() -> std::vec::Vec<&'n str>,
+        inside: impl FnOnce(Result<std::vec::Vec<(usize, usize)>, usize>) -> std::vec::Vec<&'n str>,
     ) -> Option<Rc<str>> {
         FLOOR.with(|f| {
             let mut f = f.borrow_mut();
             let f = &mut *f;
-            let inside = f
-                .inside
-                .get_or_insert_with(|| inside().into_iter().map(String::from).collect());
+            let (list, root) = (&f.list, f.root);
+            let inside = f.inside.get_or_insert_with(|| {
+                let spans = match list {
+                    Some(list) => Ok(list.elements.clone()),
+                    None => Err(root),
+                };
+                inside(spans).into_iter().map(String::from).collect()
+            });
             let free = |n: &str| !inside.contains(n) && !f.taken.contains(n);
             let given: Rc<str> = if free(name) {
                 Rc::from(name)
@@ -168,20 +261,29 @@ mod alias_floor {
     #[derive(Default)]
     pub(super) struct Floor;
 
-    pub(super) fn get() -> usize {
-        0
+    pub(super) fn active() -> bool {
+        false
     }
+
+    pub(super) fn outside(_bp_pos: usize) -> bool {
+        false
+    }
+
+    pub(super) fn part(_bp_pos: usize) -> bool {
+        true
+    }
+
+    pub(super) fn writing() {}
 
     pub(super) fn enter(_floor: usize) -> Floor {
         Floor
     }
 
-    pub(super) fn enter_run(_floor: usize, _end: usize) -> Floor {
+    pub(super) fn enter_list(
+        _elements: alloc::vec::Vec<(usize, usize)>,
+        _ambiguous: Option<alloc::collections::BTreeSet<usize>>,
+    ) -> Floor {
         Floor
-    }
-
-    pub(super) fn end() -> Option<usize> {
-        None
     }
 
     pub(super) fn leave(_previous: Floor) {}
@@ -193,13 +295,14 @@ mod alias_floor {
     pub(super) fn give_name<'n>(
         _name: &str,
         _target: usize,
-        _inside: impl FnOnce() -> alloc::vec::Vec<&'n str>,
+        _inside: impl FnOnce(Result<alloc::vec::Vec<(usize, usize)>, usize>) -> alloc::vec::Vec<&'n str>,
     ) -> Option<alloc::rc::Rc<str>> {
         None
     }
 }
 
-/// The nodes yq's JSON encoder has exploded, as the bp ranges they cover (#8669).
+/// The nodes yq's JSON encoder has exploded, as the bp ranges they cover (#8669). [`alias_floor`]
+/// keeps the written nodes of a list out of document order in one too (#8765).
 ///
 /// yq explodes each result in place as it writes it: an alias becomes a copy of the node it names
 /// *as that node stands*. A node it has not reached still holds its `<<` entries, which the copy
@@ -394,18 +497,53 @@ impl AliasFloorGuard {
         }
     }
 
-    /// [`Self::enter`] for a result that is the run of one sequence's elements from `first` to
-    /// `last` (yq's slice alone, #8444): an alias whose anchor lies before `first` is outside it.
-    fn enter_run<W: AsRef<[u64]>>(first: &YamlCursor<'_, W>, last: &YamlCursor<'_, W>) -> Self {
+    /// [`Self::enter`] for a result that is a list of nodes (`map`'s, yq's slice alone, #8444,
+    /// #8765), each of which the writer then reports with [`alias_floor::writing`]: an alias stays
+    /// `*name` only when its anchor is on a node already reported. A list that holds no alias
+    /// sets nothing, so every anchor of its nodes is written as usual.
+    ///
+    /// A list in document order with no node inside another (a subsequence of the document)
+    /// cannot rebind a name between an anchor and its alias. Any other list can, so there an
+    /// anchor whose name two of the list's nodes carry is never named.
+    fn enter_list<W: AsRef<[u64]>>(nodes: &[YamlCursor<'_, W>]) -> Self {
+        let none = Self { previous: None };
+        let Some(index) = nodes.first().map(|node| node.index) else {
+            return none;
+        };
+        // Cheaply first: no alias from the first listed node on means none in the list. One
+        // before its `open`, so that a listed node that is itself an alias counts.
+        let before = nodes.iter().map(|node| node.bp_pos).min().unwrap_or(0);
+        let before = before.saturating_sub(1);
+        if !index.has_aliases() || !index.has_alias_between(before, usize::MAX) {
+            return none;
+        }
+        let mut elements = alloc::vec::Vec::with_capacity(nodes.len());
+        let (mut in_order, mut past, mut end) = (true, 0, 0);
+        for node in nodes {
+            let close = index.bp().find_close(node.bp_pos).unwrap_or(node.bp_pos);
+            in_order &= node.bp_pos >= past;
+            past = close + 1;
+            end = end.max(close);
+            elements.push((node.bp_pos, close));
+        }
+        if !index.has_alias_between(before, end + 1) {
+            return none;
+        }
+        let ambiguous = (!in_order).then(|| {
+            let mut ambiguous = alloc::collections::BTreeSet::new();
+            let mut seen = alloc::collections::BTreeMap::new();
+            for &(open, close) in &elements {
+                for (bp_pos, name) in index.anchors_between(open, close) {
+                    match seen.insert(name, bp_pos) {
+                        Some(other) if other != bp_pos => ambiguous.extend([other, bp_pos]),
+                        _ => {}
+                    }
+                }
+            }
+            ambiguous
+        });
         Self {
-            previous: first.index.has_aliases().then(|| {
-                let end = first
-                    .index
-                    .bp()
-                    .find_close(last.bp_pos)
-                    .unwrap_or(last.bp_pos);
-                alias_floor::enter_run(first.bp_pos, end)
-            }),
+            previous: Some(alias_floor::enter_list(elements, ambiguous)),
         }
     }
 }
@@ -2945,8 +3083,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // not hold, so the node is written in its place, in flow style, which fits any
                 // position an alias does (`- *x`, `k: *x`, the value of a `<<` merge key). yq
                 // writes `*name`, which neither tool can read back (rule 4(a)).
-                let floor = alias_floor::get();
-                if let Some(target) = target.filter(|t| t.bp_pos < floor) {
+                if let Some(target) = target.filter(|t| alias_floor::outside(t.bp_pos)) {
                     if let Some(name) = alias_floor::named(target.bp_pos) {
                         out.write_char('*')?;
                         return Ok(out.write_str(&name)?);
@@ -3424,9 +3561,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     #[inline]
     pub fn anchor(&self) -> Option<&str> {
         let anchor = self.index.get_anchor_name(self.bp_pos)?;
-        // #8492: a node streamed from before the result's root is a copy written in place of an
+        // #8492: a node streamed from outside the result is a copy written in place of an
         // alias, and carries no anchor of its own ([`alias_floor`]).
-        (self.bp_pos >= alias_floor::get()).then_some(anchor)
+        alias_floor::part(self.bp_pos).then_some(anchor)
     }
 
     /// Get the explicit YAML tag written on this node in the source
@@ -7369,22 +7506,21 @@ pub(crate) fn is_plain_merge_scalar(s: &YamlString<'_>) -> bool {
     matches!(s, YamlString::Unquoted { .. }) && s.raw_bytes() == b"<<"
 }
 
-/// Whether a `<<` field of `mapping` merges an aliased node that lies before the result being
+/// Whether a `<<` field of `mapping` merges an aliased node outside the result being
 /// streamed (#8492, [`alias_floor`]): the alias itself, or one in a `<<` sequence. Nothing is read
 /// when no result has set a floor (the document has no alias) or the text holds no `<<`.
 fn merges_from_outside_result<W: AsRef<[u64]>>(
     mapping: &YamlCursor<'_, W>,
     fields: &YamlFields<'_, W>,
 ) -> bool {
-    let floor = alias_floor::get();
-    if floor == 0 || !mapping.index.may_have_merge_keys(mapping.text) {
+    if !alias_floor::active() || !mapping.index.may_have_merge_keys(mapping.text) {
         return false;
     }
     let outside = |cursor: YamlCursor<'_, W>| {
         cursor
             .index
             .get_alias_target(cursor.bp_pos)
-            .is_some_and(|target| target < floor)
+            .is_some_and(alias_floor::outside)
     };
     fields.clone().any(|field| {
         if !is_merge_key_value(&field.key()) {
@@ -11119,8 +11255,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         indent: IndentSpec,
         sort_keys: bool,
     ) -> StreamResult {
+        let _alias_floor = AliasFloorGuard::enter_list(cursors);
         stream_yaml_sequence_with(
-            resolved_sequence_cursors(cursors),
+            resolved_sequence_cursors(cursors).inspect(|_| alias_floor::writing()),
             out,
             0,
             indent.width,
@@ -11128,21 +11265,6 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             sort_keys,
             true,
         )
-    }
-
-    /// The run is the result whose aliases the alias floor judges (#8444, #8492): one whose
-    /// anchor lies before the first element is written as the node it names.
-    fn stream_slice_yaml<Out: core::fmt::Write>(
-        cursors: &[Self],
-        out: &mut Out,
-        indent: IndentSpec,
-        sort_keys: bool,
-    ) -> StreamResult {
-        let _alias_floor = cursors
-            .first()
-            .zip(cursors.last())
-            .map(|(first, last)| AliasFloorGuard::enter_run(first, last));
-        Self::stream_sequence_yaml(cursors, out, indent, sort_keys)
     }
 
     #[inline]
@@ -12209,13 +12331,14 @@ fn name_copy<W: AsRef<[u64]>>(
     if !index.has_alias_between(target, close) {
         return None;
     }
-    // A slice's run of elements (#8444) ends at its last element's close.
-    let (floor, run_end) = (alias_floor::get(), alias_floor::end());
-    alias_floor::give_name(anchor_name, target, || {
-        let end = run_end
-            .or_else(|| index.bp().find_close(floor))
-            .unwrap_or(floor);
-        index.anchor_names_between(floor, end).collect()
+    alias_floor::give_name(anchor_name, target, |spans| {
+        let spans = spans.unwrap_or_else(|root| {
+            alloc::vec![(root, index.bp().find_close(root).unwrap_or(root))]
+        });
+        spans
+            .into_iter()
+            .flat_map(|(open, close)| index.anchor_names_between(open, close))
+            .collect()
     })
 }
 
@@ -12234,7 +12357,7 @@ fn written_key_collection<W: AsRef<[u64]>>(
     let target = own_key
         .index
         .get_alias_target(own_key.bp_pos)
-        .filter(|&target| target < alias_floor::get() && alias_floor::named(target).is_none())?;
+        .filter(|&target| alias_floor::outside(target) && alias_floor::named(target).is_none())?;
     let cursor = YamlCursor::new(own_key.index, own_key.text, target);
     let collection = key_collection(cursor)?;
     let mut properties = String::new();
@@ -12329,7 +12452,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
         match key_cursor
             .index
             .get_alias_target(key_cursor.bp_pos)
-            .filter(|&target| target < alias_floor::get())
+            .filter(|&target| alias_floor::outside(target))
         {
             Some(target) => match alias_floor::named(target) {
                 // A collection already written for this result stays an alias, to the name it was

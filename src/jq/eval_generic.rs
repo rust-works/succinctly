@@ -5918,10 +5918,9 @@ enum LazySource<V: DocumentValue> {
         /// pinned size (`test_lazyseq_size_is_pinned_1973`) does not grow.
         may_repeat: bool,
         /// Whether the cursors are a run of one sequence's elements, in order, with none between
-        /// them left out: yq's slice alone (`.a[1:]`, #8444). Its YAML writer may then keep an
-        /// alias whose anchor lies in the run and expand one whose anchor does not
-        /// (`DocumentCursor::stream_slice_yaml`). `false` for every other producer, including a
-        /// slice of a `LazySeq`, whose cursors need not be adjacent in the document.
+        /// them left out: yq's slice alone (`.a[1:]`, #8444), which the streamers write straight
+        /// from the nodes. `false` for every other producer, including a slice of a `LazySeq`,
+        /// whose cursors need not be adjacent in the document.
         slice: bool,
     },
     /// The jq-mode `,` array's answer when some element is a computed value
@@ -11816,7 +11815,7 @@ impl<V: DocumentValue> GenericResult<V> {
         // #8444: yq's slice alone is a run of one sequence's elements, written from their nodes,
         // as `stream_json` writes it above.
         if let Some(cursors) = self.streamable_slice() {
-            if let Err(e) = V::Cursor::stream_slice_yaml(cursors, out, indent, sort_keys) {
+            if let Err(e) = V::Cursor::stream_sequence_yaml(cursors, out, indent, sort_keys) {
                 absorb_stream_failure(e, &mut stats)?;
                 return Ok(stats);
             }
@@ -37449,7 +37448,7 @@ fn fused_slice_cursors<S: EvalSemantics, V: DocumentValue>(
 ///
 /// The sequence is marked as a run of one sequence's elements, so its YAML writer keeps an alias
 /// whose anchor the run holds and writes the node in place of one whose anchor it does not
-/// ([`DocumentCursor::stream_slice_yaml`]). `None` declines to the ordinary route, with nothing
+/// ([`DocumentCursor::stream_sequence_yaml`]). `None` declines to the ordinary route, with nothing
 /// visible done: any `slice` that is not a pure fusable slice, and anything the fused slice read
 /// declines (an alias target, which yq reads as empty; a target that is not a readable sequence;
 /// an empty sequence; a malformed one).
