@@ -21,8 +21,16 @@ fn comment_above_a_value_below_its_key_8694() -> Result<()> {
     assert_rows(&[
         ("a:\n  # h\n  x\nb: 2\n", ".a", "\"# h\\nx\\n\"\n"),
         ("a:\n  # h\n  [1]\nb: 2\n", ".a", "\"# h\\n[1]\\n\"\n"),
-        ("a:\n  # h1\n  # h2\n\n  x\n", ".a", "\"# h1\\n# h2\\nx\\n\"\n"),
-        ("a:\n  # h\n\n  # i\n  x\n", ".a", "\"# h\\n\\n# i\\nx\\n\"\n"),
+        (
+            "a:\n  # h1\n  # h2\n\n  x\n",
+            ".a",
+            "\"# h1\\n# h2\\nx\\n\"\n",
+        ),
+        (
+            "a:\n  # h\n\n  # i\n  x\n",
+            ".a",
+            "\"# h\\n\\n# i\\nx\\n\"\n",
+        ),
         ("a: # l\n  # h\n  x\n", ".a", "\"# h\\nx\\n\"\n"),
         ("a: &q\n  # h\n  x\n", ".a", "\"# h\\n&q x\\n\"\n"),
         ("a:\n  &q\n  # h\n  x\n", ".a", "\"# h\\n&q x\\n\"\n"),
