@@ -128,6 +128,11 @@ fn a_closed_mapping_marks_its_value_where_the_last_token_was_read_8709() -> Resu
         ("a:\n  ? q\n# t\n", "[[3,1]]"),
         ("a:\n  ? q ?\nz: 1\n", "[[3,1],[3,4]]"),
         ("a:\n  ? - -\nz: 1\n", "[[2,8],[3,4]]"),
+        (
+            "b: |\n  t\n# c\na:\n  ? \"q\"\nz: 1\n",
+            "[[1,4],[5,8],[6,4]]",
+        ),
+        ("a:\n  ? |+\n    t\n\n\n# c\nz: 1\n", "[[6,1],[7,4]]"),
         // A same-line comment is read with the token before it.
         ("a:\n  ? q # c\nz: 1\n", "[[2,10],[3,4]]"),
         ("a:\n  ? \"q\" # c\n", "[[2,12]]"),

@@ -636,7 +636,8 @@ struct Parser<'a, const HAS_CR: bool> {
     /// [`Self::set_pending_explicit_key`].
     pending_explicit_key_empty: bool,
 
-    /// Where the content of the last block scalar ends, for [`Self::last_token_end`] (#8709).
+    /// Where the content of the last block scalar ends, its trailing blanks trimmed, for
+    /// [`Self::last_token_end`] (#8709).
     block_scalar_end: Option<usize>,
 
     /// The explicit keys still waiting for a value *behind* the one in
@@ -3073,32 +3074,27 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             .map_or(0, |newline| newline + 1)
     }
 
+    /// `at`, moved back over the blanks and line breaks before it.
+    fn trim_blank_end(&self, mut at: usize) -> usize {
+        while at > 0 && self.input[at - 1].is_ascii_whitespace() {
+            at -= 1;
+        }
+        at
+    }
+
     /// The end of the last token before `at`, with its same-line comment, and whether go-yaml read
     /// on from there to the next token or comment: its plain and block scalars do (#8709).
     fn last_token_end(&self, at: usize) -> (usize, bool) {
-        let before = |mut end: usize| {
-            while end > 0 && self.input[end - 1].is_ascii_whitespace() {
-                end -= 1;
-            }
-            end
-        };
-        if let Some(block) = self.block_scalar_end {
-            let end = before(block.min(at));
-            let mut rest = skip_ascii_whitespace(&self.input[end..at]);
-            while rest.first() == Some(&b'#') {
-                let line = rest.iter().position(|&b| matches!(b, b'\n' | b'\r'));
-                rest = skip_ascii_whitespace(&rest[line.unwrap_or(rest.len())..]);
-            }
-            if rest.is_empty() {
-                return (end, true);
-            }
-        }
-        let mut end = before(at);
+        let mut end = self.trim_blank_end(at);
         loop {
+            // Walking back no further than the last block scalar: a `#` line inside it is its text.
+            if let Some(block) = self.block_scalar_end.filter(|&block| end <= block) {
+                return (block, true);
+            }
             let start = self.start_of_line(end);
             let line = skip_ascii_whitespace(&self.input[start..end]);
             if line.first() == Some(&b'#') {
-                end = before(start);
+                end = self.trim_blank_end(start);
                 continue;
             }
             let comment = line
@@ -10041,7 +10037,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // scalar, as with an auto-detected one: `|2` / `---` is not a scalar that swallows
                 // the marker (#5067). `find_block_scalar_end` never looks at the first line.
                 self.refuse_column0_text_below_marker_header()?;
-                self.block_scalar_end = Some(self.pos);
+                self.block_scalar_end = Some(self.trim_blank_end(self.pos));
                 self.set_bp_text_end_position(self.pos);
                 self.write_bp_close();
                 self.skip_unicode_empty_lines();
@@ -10059,7 +10055,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // line, not this scalar — use the no-capture variant
                     // (#710, see `set_bp_text_end_position`'s doc comment).
                     self.refuse_column0_text_below_marker_header()?;
-                    self.block_scalar_end = Some(self.pos);
+                    self.block_scalar_end = Some(self.trim_blank_end(self.pos));
                     self.set_bp_text_end_position(self.pos);
                     self.write_bp_close();
                     self.skip_unicode_empty_lines();
@@ -10070,7 +10066,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Consume content lines
         let content_end = self.consume_block_scalar_content(content_indent, header.chomping)?;
-        self.block_scalar_end = Some(content_end);
+        self.block_scalar_end = Some(self.trim_blank_end(content_end));
 
         // Close the block scalar node. `self.pos` has been advanced past the
         // block region (potentially past blank lines or a following
