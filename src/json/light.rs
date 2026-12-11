@@ -1159,6 +1159,22 @@ impl<'a, W: AsRef<[u64]>> JsonCursor<'a, W> {
         })
     }
 
+    /// Check if this cursor's structural tag in the semi-index is a JSON object (`{`) or `null`
+    /// (#8650), without decoding any child or container contents.
+    ///
+    /// Rejects non-object/non-null scalars (including decNumber's `nan` spelling, which shares the
+    /// leading `'n'` byte with `null`, and malformed `nullx` tokens) so a caller assuming `.k` is
+    /// total on this element stays faithful to jq 1.7.1.
+    #[inline]
+    pub fn is_object_or_null_tag(&self) -> bool {
+        self.text_position()
+            .is_some_and(|text_pos| match self.text.get(text_pos) {
+                Some(b'{') => true,
+                Some(b'n') => keyword_span(self.text, text_pos, b"null").is_some(),
+                _ => false,
+            })
+    }
+
     /// Get the JSON value at this cursor position.
     ///
     /// This calls `text_position()` to determine the value type.
@@ -2553,6 +2569,28 @@ impl<'a, W: AsRef<[u64]>> JsonElements<'a, W> {
 
         // Only call value() (which uses text_position/ib_select) on the target
         Some(cursor.value())
+    }
+
+    /// Whether every remaining element in this array has a structural tag of JSON object (`{`) or
+    /// `null` (#8650), walked via BP sibling hops without decoding any element's contents.
+    pub fn all_elements_object_or_null(&self) -> bool {
+        let Some(mut cursor) = self.current() else {
+            return true;
+        };
+        let saved_hint = cursor.index.seq_hint.get();
+        let mut all_ok = true;
+        loop {
+            if !cursor.is_object_or_null_tag() {
+                all_ok = false;
+                break;
+            }
+            match cursor.next_sibling() {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        cursor.index.seq_hint.set(saved_hint);
+        all_ok
     }
 }
 
@@ -5237,6 +5275,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
         true
     }
 
+    #[inline]
+    fn is_object_or_null_tag(&self) -> bool {
+        JsonCursor::is_object_or_null_tag(self)
+    }
+
     fn certified_well_formed(&self, depth: usize) -> bool {
         // The scan counts against the printer's ceiling (384), the walk against its own (256):
         // the walk's `depth` is the scan's `depth` plus the difference (#3909).
@@ -6246,6 +6289,10 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentElements for JsonElements<'a, W> {
 
     fn is_empty(&self) -> bool {
         JsonElements::is_empty(self)
+    }
+
+    fn all_elements_object_or_null(&self) -> bool {
+        JsonElements::all_elements_object_or_null(self)
     }
 
     fn head_id(&self) -> Option<(usize, usize)> {

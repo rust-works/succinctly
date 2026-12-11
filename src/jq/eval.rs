@@ -54957,17 +54957,66 @@ fn pattern_is_plain(pattern: &Pattern) -> bool {
     }
 }
 
-/// Whether `e` can neither raise nor have an effect on any input, so that nothing observable depends on
-/// running it ([`resolve_foreach`]'s #4800 read of a `foreach` whose EXTRACT emits nothing): literals, `.`,
-/// `not`, `tostring`, `empty`, `select` of a boolean literal, and the structure around them (pipe, comma, `//`,
-/// `if`, `try`/`?`, a nested `foreach` of such parts). A destructuring pattern can raise on a value that
-/// is not the container it names, so a pattern bind (the `foreach` source's or its own) is read only
-/// `caught`, inside a `try`/`?` that swallows the raise; a `$name` pattern never raises, and a pattern
-/// with a computed key is never read (its key is an expression of its own).
+/// Whether `e` can neither raise nor have an effect on any input in jq mode, so that nothing
+/// observable depends on running it ([`resolve_foreach`]'s #4800 read of a `foreach` whose EXTRACT
+/// emits nothing): literals, `.`, `not`, `tostring`, `type`, `empty`, `select` of an inert
+/// condition, comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`/`or`, and the structure around
+/// them (pipe, comma, `//`, `if`, `try`/`?`, a nested `foreach` of such parts). A destructuring
+/// pattern can raise on a value that is not the container it names, so a pattern bind (the
+/// `foreach` source's or its own) is read only `caught`, inside a `try`/`?` that swallows the
+/// raise; a `$name` pattern never raises, and a pattern with a computed key is never read (its key
+/// is an expression of its own).
 ///
-/// Also the test `eval_generic`'s lazy `map` chain applies before it fuses a `map(g)` onto the stages already on
-/// it (#7565): fusing runs the stages element by element, which is unobservable only when one side is inert.
+/// Also the test `eval_generic`'s lazy `map` chain applies before it fuses a `map(g)` onto the
+/// stages already on it (#7565): fusing runs the stages element by element, which is unobservable
+/// only when one side is inert.
 pub(crate) fn expr_is_inert(e: &Expr, caught: bool) -> bool {
+    expr_is_inert_with_dot(e, caught, EvalTag::Jq, false)
+}
+
+/// Mode-aware [`expr_is_inert`] (#8650): in yq mode, ordering comparisons (`<`, `<=`, `>`, `>=`)
+/// can raise on mixed types or containers (`yq_ordering_refusal`, #5631), so only `==`/`!=` are
+/// total there; jq mode's ordering is total across all JSON values.
+pub(crate) fn expr_is_inert_in(e: &Expr, caught: bool, mode: EvalTag) -> bool {
+    expr_is_inert_with_dot(e, caught, mode, false)
+}
+
+/// Whether `e` can neither raise nor have an effect in jq mode when `.` is guaranteed to be a JSON
+/// object or `null` (#8650): single-hop `.k` on `.` is total on objects and `null`, so common
+/// container-field filters such as `select(.k == v)` or `.k` are inert once the semi-index proves
+/// every array element is an object or `null`.
+pub(crate) fn expr_is_inert_on_obj_or_null(e: &Expr, caught: bool) -> bool {
+    expr_is_inert_with_dot(e, caught, EvalTag::Jq, true)
+}
+
+/// Whether every output of `e` remains a JSON object or `null` whenever its input `.` is one
+/// (#8650), so a later pipe or `map` stage may continue assuming `.` is an object or `null`.
+pub(crate) fn expr_preserves_obj_or_null(e: &Expr) -> bool {
+    match e {
+        Expr::Identity
+        | Expr::Literal(Literal::Null)
+        | Expr::Builtin(Builtin::Empty | Builtin::Select(_)) => true,
+        Expr::Paren(inner)
+        | Expr::Optional(inner)
+        | Expr::Try {
+            expr: inner,
+            catch: None,
+        } => expr_preserves_obj_or_null(inner),
+        Expr::Pipe(stages) => stages.iter().all(expr_preserves_obj_or_null),
+        Expr::Comma(items) => items.iter().all(expr_preserves_obj_or_null),
+        Expr::Alternative(left, right) => {
+            expr_preserves_obj_or_null(left) && expr_preserves_obj_or_null(right)
+        }
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => expr_preserves_obj_or_null(then_branch) && expr_preserves_obj_or_null(else_branch),
+        _ => false,
+    }
+}
+
+fn expr_is_inert_with_dot(e: &Expr, caught: bool, mode: EvalTag, dot_obj_or_null: bool) -> bool {
     fn patterns_are_inert(patterns: &[Pattern], caught: bool) -> bool {
         patterns.iter().all(|pattern| {
             matches!(pattern, Pattern::Var(_)) || caught && pattern_is_plain(pattern)
@@ -54975,29 +55024,51 @@ pub(crate) fn expr_is_inert(e: &Expr, caught: bool) -> bool {
     }
     match e {
         Expr::Identity | Expr::Literal(_) | Expr::Var(_) | Expr::TrackedVar(_) | Expr::Not => true,
-        Expr::Builtin(Builtin::ToString | Builtin::Empty) => true,
+        Expr::Field(_) => dot_obj_or_null,
+        Expr::Builtin(Builtin::ToString | Builtin::Empty | Builtin::Type) => true,
         Expr::Builtin(Builtin::Select(cond)) => {
-            matches!(unwrap_paren(cond), Expr::Literal(Literal::Bool(_)))
+            expr_is_inert_with_dot(cond, caught, mode, dot_obj_or_null)
         }
-        Expr::Paren(inner) => expr_is_inert(inner, caught),
+        Expr::Compare { op, left, right } => {
+            (mode == EvalTag::Jq || matches!(op, CompareOp::Eq | CompareOp::Ne))
+                && expr_is_inert_with_dot(left, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(right, caught, mode, dot_obj_or_null)
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            expr_is_inert_with_dot(left, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(right, caught, mode, dot_obj_or_null)
+        }
+        Expr::Paren(inner) => expr_is_inert_with_dot(inner, caught, mode, dot_obj_or_null),
         Expr::Optional(inner)
         | Expr::Try {
             expr: inner,
             catch: None,
-        } => expr_is_inert(inner, true),
-        Expr::Pipe(stages) => stages.iter().all(|stage| expr_is_inert(stage, caught)),
-        Expr::Comma(items) => items.iter().all(|item| expr_is_inert(item, caught)),
+        } => expr_is_inert_with_dot(inner, true, mode, dot_obj_or_null),
+        Expr::Pipe(stages) => {
+            let mut cur_obj_or_null = dot_obj_or_null;
+            for stage in stages {
+                if !expr_is_inert_with_dot(stage, caught, mode, cur_obj_or_null) {
+                    return false;
+                }
+                cur_obj_or_null = cur_obj_or_null && expr_preserves_obj_or_null(stage);
+            }
+            true
+        }
+        Expr::Comma(items) => items
+            .iter()
+            .all(|item| expr_is_inert_with_dot(item, caught, mode, dot_obj_or_null)),
         Expr::Alternative(left, right) => {
-            expr_is_inert(left, caught) && expr_is_inert(right, caught)
+            expr_is_inert_with_dot(left, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(right, caught, mode, dot_obj_or_null)
         }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            expr_is_inert(cond, caught)
-                && expr_is_inert(then_branch, caught)
-                && expr_is_inert(else_branch, caught)
+            expr_is_inert_with_dot(cond, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(then_branch, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(else_branch, caught, mode, dot_obj_or_null)
         }
         Expr::AsPattern {
             expr,
@@ -55008,7 +55079,7 @@ pub(crate) fn expr_is_inert(e: &Expr, caught: bool) -> bool {
                 unwrap_paren(expr),
                 Expr::Identity | Expr::Var(_) | Expr::TrackedVar(_)
             ) && patterns_are_inert(patterns, caught)
-                && expr_is_inert(body, caught)
+                && expr_is_inert_with_dot(body, caught, mode, dot_obj_or_null)
         }
         Expr::Foreach {
             input,
@@ -55018,12 +55089,12 @@ pub(crate) fn expr_is_inert(e: &Expr, caught: bool) -> bool {
             extract,
         } => {
             patterns_are_inert(patterns, caught)
-                && expr_is_inert(input, caught)
-                && expr_is_inert(init, caught)
-                && expr_is_inert(update, caught)
-                && extract
-                    .as_deref()
-                    .map_or(true, |extract| expr_is_inert(extract, caught))
+                && expr_is_inert_with_dot(input, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(init, caught, mode, dot_obj_or_null)
+                && expr_is_inert_with_dot(update, caught, mode, false)
+                && extract.as_deref().map_or(true, |extract| {
+                    expr_is_inert_with_dot(extract, caught, mode, false)
+                })
         }
         _ => false,
     }
