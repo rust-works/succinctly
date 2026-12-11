@@ -12346,7 +12346,11 @@ fn writes_leave_aliases_in_place(
                 || aliases.iter().any(|alias| alias.starts_with(path))
         })
     };
-    let hops = groups.iter().map(|(_, aliases)| aliases.len()).sum::<usize>() + 1;
+    let hops = groups
+        .iter()
+        .map(|(_, aliases)| aliases.len())
+        .sum::<usize>()
+        + 1;
     targets.iter().all(|target| {
         let mut path = target.clone();
         for _ in 0..hops {
@@ -13460,9 +13464,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => None,
     };
     let alias_ctx = alias_ctx.filter(|(_, groups, _)| {
-        before_reads
-            .as_ref()
-            .map_or(true, |targets| writes_leave_aliases_in_place(targets, groups))
+        before_reads.as_ref().map_or(true, |targets| {
+            writes_leave_aliases_in_place(targets, groups)
+        })
     });
     // The passes below compare a result with the document path by path, so they run only where the
     // result is the document; the evaluator's own redirect (further down) needs no such thing.

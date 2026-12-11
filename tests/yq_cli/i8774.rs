@@ -28,11 +28,7 @@ fn a_read_after_a_write_through_an_anchor_sees_it_8774() -> anyhow::Result<()> {
         (".a.p = 2 | with_entries(.) | [.b]", SHARED, r#"[{"p":2}]"#),
     ] {
         let (out, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
-        assert_eq!(
-            (out.trim_end(), code),
-            (expected, 0),
-            "{filter} {input:?}"
-        );
+        assert_eq!((out.trim_end(), code), (expected, 0), "{filter} {input:?}");
     }
     Ok(())
 }
