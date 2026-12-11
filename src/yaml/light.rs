@@ -3588,8 +3588,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     fn deferred_head_comment_lines(&self) -> Vec<String> {
         let node = self.resolve_bare_seq_item();
         let collection = node.is_container();
-        if !node.index.has_comments()
-            || (collection && node.style() != "flow")
+        // Not `has_comments`: the index records no comment for some of these (`{a:` / `# h` / `[]}`).
+        if (collection && node.style() != "flow")
             || node.is_document_content()
             || matches!(node.value(), YamlValue::Null)
         {
