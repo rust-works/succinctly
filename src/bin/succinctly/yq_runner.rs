@@ -16280,17 +16280,11 @@ fn emit_yaml_value_at_depth(
                         // where the default puts it: at that column less two, whatever column the
                         // key is at (measured against yq at `-I 2`, 3, 4 and 6 over ten nestings
                         // of mappings and sequences).
-                        let val_indent = compact_child_indent(indent, &config.indent_str);
-                        // `--tab` is succinctly's own flag (yq has none), so there is nothing to
-                        // compare a compact tab layout with: it stays as it was.
-                        let compact_here = config.compact_seq_indent
-                            && !config.indent_str.starts_with('\t')
-                            && matches!(v, OwnedValue::Array(a) if !a.is_empty());
-                        let val_indent = if compact_here {
-                            val_indent[..val_indent.len().saturating_sub(2)].to_string()
-                        } else {
-                            val_indent
-                        };
+                        let base_indent = compact_child_indent(indent, &config.indent_str);
+                        // The key scalar of an explicit key is built from the uncompacted
+                        // column, as yq builds it (#8785): `-c` shortens only a sequence under a
+                        // simple key.
+                        let val_indent = base_indent.clone();
                         // #3587: a key go-yaml cannot write as a simple key (a line break, over
                         // 128 bytes) is `? key` and the `:` on a line of its own at the
                         // mapping's column. A key with no style, anchor or tag of its own (JSON
@@ -16340,6 +16334,17 @@ fn emit_yaml_value_at_depth(
                         }
                         .map(|scalar| format!("? {scalar}\n{indent}"));
                         let is_explicit_key = explicit_key.is_some();
+                        // `--tab` is succinctly's own flag (yq has none), so there is nothing to
+                        // compare a compact tab layout with: it stays as it was.
+                        let compact_here = config.compact_seq_indent
+                            && !is_explicit_key
+                            && !config.indent_str.starts_with('\t')
+                            && matches!(v, OwnedValue::Array(a) if !a.is_empty());
+                        let val_indent = if compact_here {
+                            base_indent[..base_indent.len().saturating_sub(2)].to_string()
+                        } else {
+                            base_indent
+                        };
                         let key = explicit_key.unwrap_or_else(|| {
                             with_key_anchor(
                                 kc,
@@ -16399,13 +16404,18 @@ fn emit_yaml_value_at_depth(
                                 && anchor.is_empty()
                                 && tag.is_empty()
                                 && key_comment_suffix.is_empty()
-                                && room >= 2
+                                && (room >= 2 || config.indent_str.starts_with('\t'))
                             {
                                 // `? key` / `: a: 1`: the value's first entry shares the
                                 // `:` line (#3587). With an anchor, tag or comment it starts on
                                 // the next line, as yq's does.
                                 let first = val.strip_prefix(val_indent.as_str()).unwrap_or(&val);
-                                let pad = " ".repeat(room - 1);
+                                // `--tab` keeps its step, as the streaming route's does.
+                                let pad = " ".repeat(if config.indent_str.starts_with('\t') {
+                                    config.indent_str.len().saturating_sub(1)
+                                } else {
+                                    room - 1
+                                });
                                 format!("{indent}{key}:{pad}{first}")
                             } else {
                                 format!("{indent}{key}:{anchor}{tag}{key_comment_suffix}\n{val}")
