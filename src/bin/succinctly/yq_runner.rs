@@ -5939,10 +5939,47 @@ enum ChainStage<'e> {
     Add(Vec<PathStep>, OwnedValue, &'e Expr),
     /// `del(PATH)`.
     Del(Vec<PathStep>),
+    /// A `del` of several items of one sequence (`del(.a[0], .a[1])`), or of all of them
+    /// (`del(.a[])`, `None`), named by the sequence's path (#8612).
+    DelItems(Vec<PathStep>, Option<Vec<i64>>),
+}
+
+/// The sequence a `del` removes several items of, and which: each branch of a comma an index into
+/// the one sequence (`del(.a[0], .a[1])`), or every item (`del(.a[])`, `None`).
+fn items_removed(path: &Expr) -> Option<(Vec<PathStep>, Option<Vec<i64>>)> {
+    fn branches<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => branches(inner, out),
+            Expr::Comma(items) => items.iter().for_each(|item| branches(item, out)),
+            other => out.push(other),
+        }
+    }
+    let mut paths = Vec::new();
+    branches(path, &mut paths);
+    let several = paths.len() > 1;
+    let mut parent: Option<Vec<PathStep>> = None;
+    let mut slots = Vec::new();
+    for path in paths {
+        let mut steps = Vec::new();
+        if !static_path_steps_each(path, true, &mut steps) {
+            return None;
+        }
+        let last = steps.pop()?;
+        if steps.contains(&PathStep::Each) || parent.as_ref().is_some_and(|p| *p != steps) {
+            return None;
+        }
+        parent = Some(steps);
+        match last {
+            PathStep::Index(i) => slots.push(i),
+            PathStep::Each if !several => return Some((parent?, None)),
+            _ => return None,
+        }
+    }
+    Some((parent?, Some(slots)))
 }
 
 /// The stages of `expr` when a later one writes at or below a path an earlier one wrote
-/// (`.a = 5 | .a = [9]`, #7231), which [`reconcile_presentation`] cannot see from the document and
+/// (`.a = 5 | .a = [9]`, #7231), or when it both copies a node and `del`s one (#8612), which [`reconcile_presentation`] cannot see from the document and
 /// the final value alone: yq writes each stage onto the node the stage before left, and a node an
 /// earlier write turned into a scalar, a collection of another kind or an empty one takes the style
 /// of what the later write brings (`CandidateNode.UpdateFrom`). `None` for any other expression,
@@ -5955,7 +5992,9 @@ fn chained_write_stages<'e>(
     // Two writes at least, or one whose literal has several values (`.a = (1, [2])`), which yq
     // writes one after the other; otherwise nothing can overlap.
     let several_values = || jq::walk::any_subexpr(expr, &mut |e| matches!(e, Expr::Comma(_)));
-    if !targets.iter().any(|t| t.stage > 0) && !several_values() {
+    // No targets at all is a write `collect_write_targets` cannot read (`del(.a[]) | .a[0] = 9`,
+    // #8612), which the stages below may.
+    if !targets.is_empty() && !targets.iter().any(|t| t.stage > 0) && !several_values() {
         return None;
     }
     let mut flat = Vec::new();
@@ -6010,11 +6049,16 @@ fn chained_write_stages<'e>(
             }
             Expr::Builtin(Builtin::Del(path)) => {
                 // #8461: as `collect_write_targets` reads it.
-                let removed = match del_slice_run_prefix(path) {
-                    Some(prefix) => as_slots(prefix),
-                    None => static_path(path)?,
-                };
-                stages.push(ChainStage::Del(removed));
+                match del_slice_run_prefix(path)
+                    .map(as_slots)
+                    .or_else(|| static_path(path))
+                {
+                    Some(removed) => stages.push(ChainStage::Del(removed)),
+                    None => {
+                        let (parent, slots) = items_removed(path)?;
+                        stages.push(ChainStage::DelItems(as_slots(parent), slots));
+                    }
+                }
             }
             _ => return None,
         }
@@ -6027,9 +6071,10 @@ fn chained_write_stages<'e>(
         .flat_map(|(i, stage)| {
             let (written, read): (Option<&[PathStep]>, Option<&[PathStep]>) = match stage {
                 ChainStage::Identity => (None, None),
-                ChainStage::Set(path, ..) | ChainStage::Add(path, ..) | ChainStage::Del(path) => {
-                    (Some(path), None)
-                }
+                ChainStage::Set(path, ..)
+                | ChainStage::Add(path, ..)
+                | ChainStage::Del(path)
+                | ChainStage::DelItems(path, _) => (Some(path), None),
                 ChainStage::Copy(path, source, _) => (Some(path), Some(source)),
             };
             written.into_iter().chain(read).map(move |p| (i, p))
@@ -6041,13 +6086,19 @@ fn chained_write_stages<'e>(
             ChainStage::Set(path, ..)
             | ChainStage::Add(path, ..)
             | ChainStage::Copy(path, ..)
-            | ChainStage::Del(path) => path,
+            | ChainStage::Del(path)
+            | ChainStage::DelItems(path, _) => path,
         };
         touched
             .iter()
             .any(|(earlier, p)| *earlier < later && related(written, p))
     });
-    overlapping.then_some(stages)
+    // The whole-query reconcile copies nothing through a pipe with a `del` in it (#8612).
+    let copies_and_dels = stages.iter().any(|s| matches!(s, ChainStage::Copy(..)))
+        && stages
+            .iter()
+            .any(|s| matches!(s, ChainStage::Del(_) | ChainStage::DelItems(..)));
+    (overlapping || copies_and_dels).then_some(stages)
 }
 
 /// [`reconcile_presentation`] one stage of `stages` at a time, each on the document the stage
@@ -6095,12 +6146,49 @@ fn reconcile_presentation_by_stage(
                 };
                 (vec![target], None)
             }
+            ChainStage::DelItems(parent, slots) => {
+                let OwnedValue::Array(items) = read_owned_at(&value, parent)? else {
+                    return None;
+                };
+                let len = items.len();
+                let mentions: Vec<usize> = match slots {
+                    Some(slots) => slots
+                        .iter()
+                        .filter_map(|i| resolved_index(*i, len).filter(|at| *at < len))
+                        .collect(),
+                    None => (0..len).collect(),
+                };
+                let at = |slot: usize| {
+                    let mut path = parent.clone();
+                    path.push(PathStep::Index(slot as i64));
+                    path
+                };
+                let mut removed = effective_removals(&mentions);
+                removed.sort_unstable();
+                for slot in removed.into_iter().rev() {
+                    del_owned_at(&mut next, &at(slot))?;
+                }
+                let targets = mentions
+                    .iter()
+                    .map(|&slot| WriteTarget {
+                        path: at(slot),
+                        kind: WriteKind::Del,
+                        fresh: false,
+                        copies: false,
+                        stage: 0,
+                        appends: false,
+                        literal_keys: None,
+                        spelled_keys: Vec::new(),
+                    })
+                    .collect();
+                (targets, None)
+            }
         };
         let path = match stage {
             ChainStage::Set(path, ..) | ChainStage::Add(path, ..) | ChainStage::Copy(path, ..) => {
                 Some(path.as_slice())
             }
-            ChainStage::Identity | ChainStage::Del(_) => None,
+            ChainStage::Identity | ChainStage::Del(_) | ChainStage::DelItems(..) => None,
         };
         // A copy is judged against the target as the stage found it, the one node of the tree the
         // copy pass reads from it.
