@@ -8950,7 +8950,7 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
             drop_replaced_tagged_text(inner, tree);
         }
         Expr::Pipe(stages) => {
-            for stage in stages.iter() {
+            for stage in stages {
                 drop_replaced_tagged_text(stage, tree);
             }
         }
