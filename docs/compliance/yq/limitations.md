@@ -93,7 +93,7 @@ Its members are added under the keys the mapping does not already list: a key `-
 A comment on the resolved `<<` goes with it, as for a merge a write resolves.
 This applies to a result that is streamed and to a result printed with its presentation (`-P`, `--arg`, a construction, `del(.base)`).
 Where such a `<<` lists several sources and the output holds the anchor of one, it is left as `<<: [*b1, {s: 4}]`, whose source written in place merges nothing.
-A result printed without one still writes the entry as `<<: {p: 1, q: 2}`, which both tools read as merging nothing: a write after a navigation or a pipe (`.a[0] | .z = 9`, `.a[0] | del(.z)`, `.a[0] | sort_keys(.)`) is one, and cannot be told from a `<<` the filter built.
+A result printed without its presentation still writes such an entry as `<<: {p: 1, q: 2}`, which both tools read as merging nothing: a write after a navigation or a pipe (`.a[0] | .z = 9`, `.a[0] | del(.z)`, `.a[0] | sort_keys(.)`) is one, and cannot be told from a `<<` the filter built.
 Each result is judged on its own, as `enforce_anchor_soundness` judges each result: `.a | .[]` over `a: [&b {x: 1}, {<<: *b, z: 3}]` prints the second result with its merge resolved, where yq prints `!!merge <<: *b` after the first result's `&b {x: 1}`.
 The branches of a comma are results of their own too: `.x, .y` and `.[]` over `x: &a {p: 1}` / `y: {q: *a}` print `&a {p: 1}` then `q: {p: 1}`, where yq (and succinctly before #8492) print `q: *a` for the second.
 A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so a `*a` whose `&a` is in another result is not sound either.
