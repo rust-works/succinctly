@@ -42,15 +42,41 @@ fn an_alias_to_an_anchor_in_the_result_stays_an_alias_8765() -> anyhow::Result<(
             "- &n {v: 1}\n- {x: *n}\n",
             "- &n {v: 1}\n- {x: *n}\n",
         ),
-        (
-            "map(.)",
-            "- {y: &n 1, x: *n}\n",
-            "- {y: &n 1, x: *n}\n",
-        ),
+        ("map(.)", "- {y: &n 1, x: *n}\n", "- {y: &n 1, x: *n}\n"),
         (
             "map(select(true))",
             "- &n 1\n- 2\n- *n\n",
             "- &n 1\n- 2\n- *n\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter} {input:?}");
+    }
+    Ok(())
+}
+
+/// Iterating an alias element hands on the anchored node's own children, which come out of
+/// document order.
+#[test]
+fn a_list_out_of_document_order_keeps_only_aliases_it_can_bind_8765() -> anyhow::Result<()> {
+    for (filter, input, expected) in [
+        // The anchors' names differ, so an alias whose anchor was already written stays one.
+        (
+            "map(.[]?)",
+            "- &o {p: &m 1, q: *m}
+- *o
+",
+            "- &m 1
+- *m
+- &m 1
+- *m
+",
+        ),
+        // Two anchors share a name: `*n` here could bind to the other one, so it is expanded.
+        (
+            ".a | map(.[]?)",
+            "h: &o {p: &n 1}\na:\n  - {p: &n 2}\n  - *o\n  - {q: *n}\n",
+            "- &n 2\n- &n 1\n- 1\n",
         ),
     ] {
         let (out, code) = run_yq_stdin(filter, input, &[])?;
