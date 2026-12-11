@@ -6889,9 +6889,9 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
         })
     });
     assert!(sort_chain, "sort_by(f) | .[0] | . + 1 is one leaf");
-    // A `sort_by` tail is joined only when no `first` or `.[0]` in it would pull one element past
-    // a `map` that can raise or have an effect (#8582): the leaf's sorted array reaches the
-    // shipped evaluator, whose `map` is lazy. `group_by`'s stages read groups built eagerly.
+    // Since #8570 made the shipped evaluator drain non-inert `map` stages atomically before
+    // `first`/`.[0]`, `sort_by` tails and `map` chains can join whole (#8650) while still raising
+    // every later element's error as jq 1.7.1 does.
     let sort_joined = |filter: &str| {
         with_prelude(|prelude| {
             let it = Interp::new(prelude);
@@ -6904,20 +6904,16 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
         })
     };
     for (filter, joined, want) in [
-        (
-            r#"[2,1,"x"] | sort_by(.) | map(. + 1) | first"#,
-            false,
-            None,
-        ),
-        (r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[0]"#, false, None),
+        (r#"[2,1,"x"] | sort_by(.) | map(. + 1) | first"#, true, None),
+        (r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[0]"#, true, None),
         (
             r#"[2,1,"x"] | sort_by(.) | map(. + 1) | map(.) | first"#,
-            false,
+            true,
             None,
         ),
         (
             r#"[2,1,"x"] | sort_by(.) | (map(. + 1) | first)"#,
-            false,
+            true,
             None,
         ),
         (
@@ -6925,7 +6921,6 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
             true,
             Some("1"),
         ),
-        // A slice reads every element first, so what follows it may stop early.
         (
             r#"[2,1,"x"] | sort_by(.) | map(. + 1) | .[:1] | first"#,
             true,
@@ -6955,9 +6950,9 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
         }
         assert_eq!(sort_joined(filter), joined, "{filter}");
     }
-    // A fused `map` chain stops before a `first` or `.[0]` that would pull one element of a
-    // sequence whose `map` stages can raise or have an effect (#8582): how many stages the lazy
-    // chain's leaf holds.
+    // Fused `map` chains join across `first`/`.[0]` now that `LazySeq` drains non-inert stages
+    // atomically (#8570, #8650), and `map(select(.k == v)) | first` over a potential document node
+    // also takes the lazy chain so the semi-index object-or-null check can stop early.
     let chained = |filter: &str| {
         with_prelude(|prelude| {
             let it = Interp::new(prelude);
@@ -6974,13 +6969,16 @@ fn map_then_length_first_or_last_is_a_fold_8582() {
     for (filter, want) in [
         ("map(.) | .[0]", Some(2)),
         ("map(.) | map(.) | first", Some(3)),
-        ("map(. + 1) | map(. * 2) | .[0]", Some(2)),
-        ("map(.) | map(. + 1) | first", Some(2)),
-        ("map(. + 1) | map(.) | .[0]", Some(2)),
+        ("map(select(.k == 1)) | first", Some(2)),
+        ("map(select(.k == 1)) | .[0]", Some(2)),
+        ("map(.k) | first", Some(2)),
+        ("map(. + 1) | map(. * 2) | .[0]", Some(3)),
+        ("map(.) | map(. + 1) | first", Some(3)),
+        ("map(. + 1) | map(.) | .[0]", Some(3)),
         ("map(. + 1) | .[:2] | .[0]", Some(3)),
         ("map(. + 1) | map(. * 2) | length", Some(3)),
         ("[.[]] | .[0]", Some(2)),
-        ("[.[]] | map(. + 1) | first", Some(2)),
+        ("[.[]] | map(. + 1) | first", Some(3)),
         ("[.[]] | map(.) | first", Some(3)),
     ] {
         assert_eq!(chained(filter), want, "{filter}");

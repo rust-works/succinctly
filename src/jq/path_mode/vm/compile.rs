@@ -25,7 +25,7 @@
 //! The compiler is also the router's decliner: a program it returns `Err` for runs on the
 //! shipped routes, so what the machine runs has one definition.
 
-use super::super::super::eval::expr_is_inert;
+use super::super::super::eval::expr_is_inert_on_obj_or_null;
 use super::super::super::expr::{AssignOp, ObjectEntry};
 use super::super::*;
 use super::rules::Rules;
@@ -2055,12 +2055,6 @@ fn native_path(b: &Builtin, collected: bool) -> bool {
 /// under a `[...]`, or in a `reduce`'s source or update, inside the leaf. There every output is
 /// taken, so running the subtree to its end on `Interp::eval` is the work jq does, where
 /// buffering the outputs of `first(range(1e9))` would not be.
-/// Where `stages`, run after `head` as one sequence by the shipped evaluator, would let a `first`
-/// or `.[0]` pull one element after a `map` stage (`head` included) that can raise or have an
-/// effect ([`expr_is_inert`], #7565's rule), skipping the later elements' `f` where jq builds the
-/// whole array first (#8582): that stage's index. A stage that reads the whole sequence
-/// (`length`, `.[k]`, a slice) clears the state, and a stage holding such a `map` inside it
-/// counts as one. A chain ([`Compiler::chain_len`]) ends before it.
 /// The [`MapFold`] a single stripped stage represents, when it is a foldable `map(f)` consumer
 /// (#8377, #8571).
 fn fold_of_stage(stage: &Expr) -> Option<MapFold> {
@@ -2096,27 +2090,6 @@ fn peel_map_fold(stage: &Expr) -> Option<(MapFold, Vec<&Expr>)> {
     let mut tail = Vec::new();
     let fold = go(stage, &mut tail)?;
     Some((fold, tail))
-}
-
-fn observable_pull(head: &Expr, stages: &[Expr]) -> Option<usize> {
-    let observable_map =
-        |n: &Expr| matches!(n, Expr::Builtin(Builtin::Map(g)) if !expr_is_inert(g, false));
-    let mut observable = observable_map(strip(head));
-    for (at, stage) in stages.iter().enumerate() {
-        match strip(stage) {
-            Expr::Builtin(Builtin::Map(g)) => observable |= !expr_is_inert(g, false),
-            _ if observable && matches!(peel_map_fold(stage), Some((MapFold::First, _))) => {
-                return Some(at);
-            }
-            other => {
-                if any_subexpr(other, &mut |n| observable_map(n)) {
-                    return Some(at);
-                }
-                observable = false;
-            }
-        }
-    }
-    None
 }
 
 fn is_leaf(e: &Expr, rule: Rule) -> bool {
@@ -4626,11 +4599,11 @@ impl<'e> Compiler<'_, 'e> {
     /// fused `reverse` chain has a [`SortLeaf`] over an owned array; and `[...]` / `map(f)` join
     /// the longest prefix whose lowered stages ([`lower_for_owned`]) are one leaf, so over an
     /// owned value `Interp::eval` runs the chain directly without the re-index bridge. Each stage
-    /// answers at most once, so running the chain to its end first changes nothing. A `map` chain
-    /// ends before a `first` or `.[0]` that would pull one element of a sequence whose `map`
-    /// stages can raise or have an effect: jq builds the array first, so it runs every element
-    /// (#8582; [`Self::map_fold`] runs `map(f) | first` as jq does). A `sort_by` tail that would
-    /// do so is not joined at all ([`observable_pull`]). The stages are compiled
+    /// answers at most once, so running the chain to its end first changes nothing. Since #8570
+    /// made the shipped evaluator drain non-inert `map` stages atomically before `first`/`.[0]`,
+    /// `sort_by` tails and `map` chains no longer need a separate pull-truncation guard (#8650;
+    /// [`Self::map_fold`] still runs ahead of `chain_len` for non-inert single-stage `map(f) |
+    /// first` so it keeps the machine's fold). The stages are compiled
     /// as one leaf, so the deaths [`LastUse`] put inside them are emitted after it
     /// ([`Self::kills_within`], #8580).
     fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
@@ -4645,12 +4618,7 @@ impl<'e> Compiler<'_, 'e> {
             Expr::Builtin(b @ (Builtin::SortBy(_) | Builtin::GroupBy(_)))
                 if self.native_builtin(b) =>
             {
-                // A `sort_by` leaf hands its sorted array to the shipped evaluator, whose `map`
-                // is lazy: the same rule as a `map` chain's below (#8582). `group_by`'s stages
-                // read groups it built eagerly.
-                if rest.iter().all(|stage| self.chain_stage(stage))
-                    && !(matches!(b, Builtin::SortBy(_)) && observable_pull(head, rest).is_some())
-                {
+                if rest.iter().all(|stage| self.chain_stage(stage)) {
                     rest.len()
                 } else {
                     0
@@ -4664,11 +4632,8 @@ impl<'e> Compiler<'_, 'e> {
             }
             _ if self.lazy_chain_head(head) => {
                 let rule = self.rule();
-                // A stage that holds a `map` of its own is not read here; one that would pull
-                // one element past a `map` that can raise or have an effect ends the chain
-                // ([`observable_pull`], #8582).
-                let joins = rest
-                    .iter()
+                // A stage that holds a `map` of its own is not read here (#8582).
+                rest.iter()
                     .take_while(|stage| {
                         self.chain_stage(stage)
                             && is_leaf(&lower_for_owned(stage), rule)
@@ -4677,8 +4642,7 @@ impl<'e> Compiler<'_, 'e> {
                                     matches!(n, Expr::Builtin(Builtin::Map(_)))
                                 }))
                     })
-                    .count();
-                observable_pull(head, rest).map_or(joins, |at| joins.min(at))
+                    .count()
             }
             _ => 0,
         }
@@ -4769,9 +4733,13 @@ impl<'e> Compiler<'_, 'e> {
             return None;
         };
         let (fold, tail) = peel_map_fold(rest.first()?)?;
-        // An `f` that can neither raise nor have an effect: skipping the elements after the
-        // first is unobservable, and the lazy chain ([`Self::chain_len`], #8408) reads one.
-        if fold == MapFold::First && expr_is_inert(f, false) && self.chain_len(head, rest) > 0 {
+        // An `f` that is inert (or inert on object-or-null elements, #8650): over a potential
+        // document node the lazy chain ([`Self::chain_len`], #8408) checks the semi-index tags
+        // and stops early when unobservable, or drains atomically in O(1) memory otherwise.
+        if fold == MapFold::First
+            && expr_is_inert_on_obj_or_null(f, false)
+            && self.chain_len(head, rest) > 0
+        {
             return None;
         }
         Some((f, fold, tail))

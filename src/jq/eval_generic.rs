@@ -5986,6 +5986,19 @@ impl<V: DocumentValue> LazySource<V> {
             slice: false,
         }
     }
+    /// Whether every remaining element in this source has a semi-index structural tag of JSON
+    /// object or `null`, checked without decoding element contents (#8650). Conservative `false`
+    /// for sources without per-element structural tags.
+    fn all_remaining_object_or_null(&self) -> bool {
+        match self {
+            Self::Elements(elements, _) => elements.all_elements_object_or_null(),
+            Self::Cursors { cursors, next, .. } => cursors[*next..]
+                .iter()
+                .all(DocumentCursor::is_object_or_null_tag),
+            _ => false,
+        }
+    }
+
     /// Pull one element forward, storing "the rest" back into `self`. Once a
     /// variant's underlying cons-list is empty (or `next == len`), every
     /// subsequent call returns `Ok(None)` forever -- except `Keys`, which can
@@ -6221,15 +6234,40 @@ impl<V: DocumentValue> LazySeq<V> {
                 .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
     }
 
-    /// Whether stopping early on this chain would be observable (#8570, #8649): jq and yq both
-    /// build the whole array before a consumer reads it, so pulling fewer than all elements is
-    /// unobservable only when every `map` stage on the chain passes
-    /// [`expr_is_inert`](super::eval::expr_is_inert) (the same test #7565 and #8582 use).
-    fn skip_is_observable(&self) -> bool {
-        self.instructions
+    /// Whether stopping early on this chain would be observable (#8570, #8649, #8650): jq and yq
+    /// both build the whole array before a consumer reads it, so pulling fewer than all elements
+    /// is unobservable when:
+    /// - every `map` stage passes [`expr_is_inert_in`](super::eval::expr_is_inert_in) for `S`, or
+    /// - in jq mode, every stage is inert assuming object-or-null elements (threading preservation
+    ///   across chained stages) and every remaining source element passes the semi-index
+    ///   object-or-null tag check ([`LazySource::all_remaining_object_or_null`]).
+    fn skip_is_observable<S: EvalSemantics>(&self) -> bool {
+        let Some(instructions) = self.instructions.as_deref() else {
+            return false;
+        };
+        if instructions
             .iter()
-            .flat_map(|rc| rc.iter())
-            .any(|instr| !super::eval::expr_is_inert(&instr.f, false))
+            .all(|instr| super::eval::expr_is_inert_in(&instr.f, false, S::TAG))
+        {
+            return false;
+        }
+        if S::TAG == EvalTag::Jq {
+            let mut cur_obj_or_null = true;
+            let inert_on_obj = instructions.iter().all(|instr| {
+                let ok = if cur_obj_or_null {
+                    super::eval::expr_is_inert_on_obj_or_null(&instr.f, false)
+                } else {
+                    super::eval::expr_is_inert(&instr.f, false)
+                };
+                cur_obj_or_null =
+                    cur_obj_or_null && super::eval::expr_preserves_obj_or_null(&instr.f);
+                ok
+            });
+            if inert_on_obj && self.source.all_remaining_object_or_null() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Builder-style wrapper around [`Self::push_map_in_place`], for the
@@ -8053,15 +8091,13 @@ fn projects_small(body: &Expr) -> bool {
 }
 
 /// Whether the filter of a `path |= filter` is one [`update_on_cursor`] answers as the
-/// whole-document route does, and gains on (#6199).
+/// whole-document route does, and gains on (#6199, #8650).
 ///
-/// **Answers.** Historically, the generic evaluator ran `map(f)` lazily and a truncating
-/// consumer of it (`first`, an index, a slice, `limit`) did not run elements it did not need,
-/// where the whole-document route raised a later element's error (the #725 divergence of plain
-/// filters, since retired for non-inert stages by #8570 and #8649). This guard conservatively
-/// keeps `map` as the whole filter, which the update reads to the end, and restricts
-/// first-of-generator filters to navigation, which cannot raise on the way (#8650 tracks
-/// relaxing now-redundant guards).
+/// **Answers.** Since #8570 and #8649 retired #725's skip for non-inert `map` stages, a pipe of
+/// `map(projects_small)` followed by `first`, `last`, or `.[n]` answers identically to the
+/// whole-document route (draining on non-inert elements and raising any later error). First-of-
+/// generator filters (`first(g)`, `last(g)`, `limit(n; g)`) stay restricted to navigation so
+/// arbitrary generators and `?//` alternatives remain on the whole-document route.
 ///
 /// **Gain.** A filter that keeps most of the target (`.`, `sort_by`, `reverse`, `map(select(..))`,
 /// `map(.age += 1)`) builds it again anyway and costs the check of the target on top: `sort_by`
@@ -8069,14 +8105,21 @@ fn projects_small(body: &Expr) -> bool {
 fn update_filter_is_native(filter: &Expr) -> bool {
     match filter {
         Expr::Paren(inner) => update_filter_is_native(inner),
-        // A reduced target, then what reads it to the end.
+        // A reduced target, then what reduces it further or reads it to the end.
         Expr::Pipe(stages) => {
             let mut stages = stages.iter();
             stages.next().is_some_and(update_filter_is_native)
                 && stages.all(|stage| {
                     matches!(
                         stage,
-                        Expr::Builtin(Builtin::Length | Builtin::Add | Builtin::Min | Builtin::Max)
+                        Expr::Builtin(
+                            Builtin::Length
+                                | Builtin::Add
+                                | Builtin::Min
+                                | Builtin::Max
+                                | Builtin::First
+                                | Builtin::Last
+                        ) | Expr::Index { .. }
                     )
                 })
         }
@@ -20170,7 +20213,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // answer leaves, as jq's and yq's eager `map` does. Inert and stage-free
         // chains keep the O(1) pull-one fast path.
         Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } => {
-            let outcome = if seq.skip_is_observable() {
+            let outcome = if seq.skip_is_observable::<S>() {
                 seq.try_fold(None, |first, item| item.map(|elem| first.or(Some(elem))))
             } else {
                 seq.next().transpose()
@@ -20460,7 +20503,7 @@ fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
     // eager `map` atomicity of jq and yq. Inert chains keep the sink's
     // `Budget::AtMost(n)` validation window so inert truncating reads stay O(1)
     // and keep the semi-index malformed-JSON skip (ADR-0018's #2103 amendment).
-    let window = if seq.skip_is_observable() {
+    let window = if seq.skip_is_observable::<S>() {
         usize::MAX
     } else {
         match sink.budget() {
@@ -39624,25 +39667,13 @@ fn group_iterate_chain(stage: &Expr) -> Option<&PipeStages> {
 }
 
 /// Whether the rest of a pipe after a `.[]` over groups may run on each group's cursors rather
-/// than on the group decoded, which answers it alike unless:
-/// - a stage reads path context, whose answer a cursor sequence and the decoded array do not
-///   give alike;
-/// - a `map(f)` stage is read by `first` or `.[0]` through nothing but further `map`s. Before
-///   #8570 and #8649 retired #725's skip for non-inert stages, a lazy `map` over a cursor
-///   sequence pulled one element and skipped a later element's error, whereas over the decoded
-///   group it ran every element first and raised as jq does. This guard is now conservative and
-///   kept unchanged for now (#8650 tracks removing it).
+/// than on the group decoded, which answers it alike unless a stage reads path context (whose
+/// answer a cursor sequence and the decoded array do not give alike).
+///
+/// Since #8570 and #8649 retired #725's skip for non-inert `map` stages, `map(f) | first`/`.[0]`
+/// over a group's cursor sequence drains non-inert stages atomically, so no `map`-followed-by-
+/// `first` guard is needed here (#8650).
 fn groups_take_rest(rest: &[Expr]) -> bool {
-    let mut mapped = false;
-    for stage in rest {
-        match unwrap_paren(stage) {
-            Expr::Builtin(Builtin::Map(_)) => mapped = true,
-            Expr::Builtin(Builtin::First) | Expr::Index { idx: 0, key: None } if mapped => {
-                return false;
-            }
-            _ => mapped = false,
-        }
-    }
     !rest.iter().any(needs_path_context)
 }
 
@@ -63358,19 +63389,23 @@ mod tests {
             result.error()
         );
 
-        // An observable stage returning a cursor (`select(. > 0)`) still hands
-        // back `OneCursor` after draining in O(1) memory, and an empty result
-        // hands back `Null`.
+        // Both inert (`select(. > 0)`, widened in #8650) and non-inert
+        // (`select(. + 1 > 0)`) stages returning a cursor hand back `OneCursor`
+        // (draining in O(1) memory when non-inert), and an empty result hands
+        // back `Null`.
         let json = br"[1,2,3]";
         let index = JsonIndex::build(json);
         let value = index.root(json).value();
-        let expr = crate::jq::parse("map(select(. > 0)) | .[0]").unwrap();
-        let result = eval(&expr, value.clone());
-        assert!(matches!(result, GenericResult::OneCursor(_)));
-        assert_eq!(
-            result.into_owned::<JqSemantics>().unwrap().unwrap(),
-            OwnedValue::Int(1)
-        );
+        for filter in ["map(select(. > 0)) | .[0]", "map(select(. + 1 > 0)) | .[0]"] {
+            let expr = crate::jq::parse(filter).unwrap();
+            let result = eval(&expr, value.clone());
+            assert!(matches!(result, GenericResult::OneCursor(_)), "{filter}");
+            assert_eq!(
+                result.into_owned::<JqSemantics>().unwrap().unwrap(),
+                OwnedValue::Int(1),
+                "{filter}"
+            );
+        }
         let expr = crate::jq::parse("map(select(. > 5)) | first").unwrap();
         assert_eq!(
             eval(&expr, value)
@@ -63387,15 +63422,52 @@ mod tests {
         let index = JsonIndex::build(json);
         let value = index.root(json).value();
 
-        // Inert stages: `skip_is_observable` stays false.
-        for filter in ["map(.)", "map(tostring)"] {
+        // Inert stages: `skip_is_observable` stays false (including #8650's widened total ops).
+        for filter in [
+            "map(.)",
+            "map(tostring)",
+            "map(type)",
+            "map(. == 1)",
+            "map(. != 1)",
+            "map(. < 2)",
+            "map(. <= 2)",
+            "map(. > 0)",
+            "map(. >= 0)",
+            "map(. and true)",
+            "map(. or false)",
+            "map(select(. > 0 and . < 3))",
+        ] {
             let expr = crate::jq::parse(filter).unwrap();
             assert!(
                 matches!(
                     eval(&expr, value.clone()),
-                    GenericResult::LazySeq(seq) if !seq.skip_is_observable()
+                    GenericResult::LazySeq(seq) if !seq.skip_is_observable::<JqSemantics>()
                 ),
                 "{filter}"
+            );
+        }
+
+        // In yq mode, ordering comparisons (`<`, `<=`, `>`, `>=`) can raise on mixed types
+        // (#5631, #8649), so `skip_is_observable::<YqSemantics>` stays true for them while `==`,
+        // `!=`, `type`, `and`, `or` stay inert.
+        for filter in ["map(. < 2)", "map(. <= 2)", "map(. > 0)", "map(. >= 0)"] {
+            let expr = crate::jq::parse(filter).unwrap();
+            assert!(
+                matches!(
+                    eval(&expr, value.clone()),
+                    GenericResult::LazySeq(seq) if seq.skip_is_observable::<YqSemantics>()
+                ),
+                "yq ordering must stay observable: {filter}"
+            );
+        }
+        for filter in ["map(type)", "map(. == 1)", "map(. != 1)", "map(. and true)"] {
+            let expr = crate::jq::parse(filter).unwrap();
+            assert!(
+                matches!(
+                    eval(&expr, value.clone()),
+                    GenericResult::LazySeq(seq) if !seq.skip_is_observable::<YqSemantics>()
+                ),
+                "yq total op should stay inert: {filter}"
             );
         }
 
@@ -63410,11 +63482,99 @@ mod tests {
             assert!(
                 matches!(
                     eval(&expr, value.clone()),
-                    GenericResult::LazySeq(seq) if seq.skip_is_observable()
+                    GenericResult::LazySeq(seq) if seq.skip_is_observable::<JqSemantics>()
                 ),
                 "{filter}"
             );
         }
+    }
+
+    #[test]
+    fn test_semi_index_object_or_null_early_stop_guard_8650() {
+        // All-object and object-or-null arrays allow early-stop on single-hop container-field
+        // filters in jq mode, while mixed-type arrays, multi-hop `.a.b`, and non-JSON/YAML
+        // sources stay observable.
+        for (doc, filter, want_observable) in [
+            (r#"[{"k":1},{"k":2}]"#, "map(select(.k == 1))", false),
+            (r#"[{"k":1},null,{}]"#, "map(select(.k == 1))", false),
+            ("[]", "map(select(.k == 1))", false),
+            (
+                r#"[{"a":1,"b":true},null]"#,
+                "map(select(.a == 1 and .b == true))",
+                false,
+            ),
+            (
+                r#"[{"a":1,"b":2},null]"#,
+                "map(select(.a == 1) | .b)",
+                false,
+            ),
+            (r#"[{"a":1},null]"#, "map(.a) | map(type)", false),
+            (
+                r#"[{"a":1},null]"#,
+                "map(try (. as {a: $x} | select(.a == 1)))",
+                false,
+            ),
+            (
+                r#"[{"a":1},null]"#,
+                "map(if .a == 1 then . else null end | .a)",
+                false,
+            ),
+            (r#"[{"a":1},null]"#, "map((. // null) | .a)", false),
+            (r#"[{"a":1},null]"#, "map((., null) | .a)", false),
+            (
+                r#"[{"a":1},null]"#,
+                "map((try (select(.a == 1) | .)) | .a)",
+                false,
+            ),
+            // Cursors source (`sort_by`) also uses per-cursor structural tags.
+            (
+                r#"[{"k":2},{"k":1},null]"#,
+                "sort_by(.k) | map(select(.k == 1))",
+                false,
+            ),
+            (r#"[{"k":1},2]"#, "sort_by(.) | map(select(.k == 1))", true),
+            // Mixed types and `nan` / malformed `nullx` stay observable.
+            (r#"[{"k":1},2]"#, "map(select(.k == 1))", true),
+            (r#"[{"k":1},"x"]"#, "map(select(.k == 1))", true),
+            (r#"[{"k":1},[]]"#, "map(select(.k == 1))", true),
+            (r#"[{"k":1},true]"#, "map(select(.k == 1))", true),
+            (r#"[{"k":1},nan]"#, "map(select(.k == 1))", true),
+            (r#"[{"k":1},nullx]"#, "map(select(.k == 1))", true),
+            // Multi-hop `.a.b` and chained `map(.a) | map(.b)` stay observable even on objects.
+            (r#"[{"a":{"b":1}},{"a":2}]"#, "map(select(.a.b == 1))", true),
+            (r#"[{"a":{"b":1}},{"a":2}]"#, "map(.a) | map(.b)", true),
+            // Object input (`LazySource::Values`) stays conservative/observable.
+            (r#"{"x":{"k":1},"y":{"k":2}}"#, "map(.k)", true),
+            // Stage-free `LazySeq` (`sort_by`) has no map stages, so skip is never observable.
+            ("[3,1,2]", "sort_by(.)", false),
+        ] {
+            let index = JsonIndex::build(doc.as_bytes());
+            let value = index.root(doc.as_bytes()).value();
+            let expr = crate::jq::parse(filter).unwrap();
+            let res = eval(&expr, value);
+            match res {
+                GenericResult::LazySeq(seq) => assert_eq!(
+                    seq.skip_is_observable::<JqSemantics>(),
+                    want_observable,
+                    "{filter} on {doc}"
+                ),
+                other => panic!("expected LazySeq for `{filter}` on `{doc}`, got {other:?}"),
+            }
+        }
+
+        // YAML cursors/elements keep the conservative `false` trait defaults.
+        let yaml = b"- k: 1\n- k: 2\n";
+        let yidx = crate::yaml::YamlIndex::build(yaml).unwrap();
+        let yroot = yidx.root(yaml);
+        assert!(!yroot.is_object_or_null_tag());
+        let yval = yroot.value();
+        let expr = crate::jq::parse("map(select(.k == 1))").unwrap();
+        let yres = eval(&expr, yval);
+        assert!(matches!(
+            yres,
+            GenericResult::LazySeq(seq) if seq.skip_is_observable::<JqSemantics>()
+                && seq.skip_is_observable::<YqSemantics>()
+        ));
     }
 
     #[test]
@@ -73132,6 +73292,8 @@ mod tests {
             ".users |= (map(.age) | length)",
             ".users |= (map(.age) | min)",
             ".users |= (map(.age) | max)",
+            ".users |= (map(.age) | first)",
+            ".users |= (map(.age) | .[0])",
             ".users |= map((.age))",
             ".users |= map(.age | length)",
             ".users |= map(.age * 2 + 1)",
@@ -73148,10 +73310,7 @@ mod tests {
             ".users |= map(select(.age > 3))",
             ".users |= map(.age += 1)",
             ".users |= map(.)",
-            // A lazy `map` under a consumer that stops early raises nothing in the generic
-            // evaluator and the element's error in the copy.
-            ".users |= (map(.age) | first)",
-            ".users |= (map(.age) | .[0])",
+            // First-of-generator filters remain restricted to plain navigation.
             ".users |= first(map(.age) | .[])",
             ".users |= first(.[] | select(.age > 3))",
             ".users |= first(1 as $x ?// $y | $x)",
@@ -75747,23 +75906,21 @@ mod tests {
         }
     }
 
-    /// #7282 review: a `map(f)` read by `first` or `.[0]` keeps the decoded route, where `map`
-    /// runs every element and the second group element's error raises, as in jq 1.7.1; before
-    /// #8570 retired #725's skip in jq mode, a lazy `map` over the group's cursors would have
-    /// pulled one element and skipped it. Other reads of a `map` still take the cursor route, and
-    /// so do parenthesised spellings.
+    /// #7282 / #8650: `map(f)` read by `first` or `.[0]` over `group_by`'s cursor sequences now
+    /// takes the cursor route directly (since #8570 made `LazySeq` drain non-inert stages
+    /// atomically) and still raises the second group element's error as in jq 1.7.1.
     #[test]
     fn test_iterate_over_groups_keeps_map_first_atomic_7282() {
         let doc = r#"[{"a":1,"b":1},{"a":1,"b":"x"},{"a":2,"b":3}]"#;
         let raised = r#"string ("x") and number (1) cannot be added"#;
         let rows: &[(&str, Result<&str, &str>, usize)] = &[
-            ("[group_by(.a)[] | map(.b + 1) | first]", Err(raised), 0),
+            ("[group_by(.a)[] | map(.b + 1) | first]", Err(raised), 1),
             (
                 "[group_by(.a) | .[] | map(.b) | map(. + 1) | .[0]]",
                 Err(raised),
-                0,
+                1,
             ),
-            ("[group_by(.a)[] | map(.b) | first]", Ok("[1,3]"), 0),
+            ("[group_by(.a)[] | map(.b) | first]", Ok("[1,3]"), 1),
             (
                 "[group_by(.a)[] | map(.b) | .[1:] | first]",
                 Ok(r#"["x",null]"#),

@@ -341,6 +341,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// Whether this cursor's semi-index structural tag is an object or `null`, checked without
+    /// decoding the element's contents (#8650). Conservative default `false`.
+    fn is_object_or_null_tag(&self) -> bool {
+        false
+    }
+
     /// jq's message when its parser, reading the text a top-level value at a time, refuses the
     /// top-level value this cursor is a node of, or one before it, for nesting past its limit
     /// (`Exceeds depth limit for parsing at line 1, column 257`), or `None` (#8330). The library's
@@ -5879,6 +5885,12 @@ pub trait DocumentElements: Sized + Copy + Clone {
 
     /// Check if there are no elements.
     fn is_empty(&self) -> bool;
+
+    /// Whether every remaining element has a semi-index structural tag of object or `null`,
+    /// checked without decoding element contents (#8650). Conservative default `false`.
+    fn all_elements_object_or_null(&self) -> bool {
+        false
+    }
 
     /// A cheap identity of this list: the node id of the element it stands at
     /// and the document's token, read without resolving the element or
