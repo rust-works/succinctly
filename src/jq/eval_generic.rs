@@ -46516,9 +46516,10 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
     )
 }
 
-/// Whether the key node `kc` is an untagged scalar whose raw spelling is
-/// exactly `expected` -- a plain string, or a typed key whose text
-/// [`to_owned_at_depth`]'s ladder will retype downstream (#2785).
+/// Whether the key node `kc` is a scalar whose raw spelling is exactly
+/// `expected` -- a plain string, a typed key whose text [`to_owned_at_depth`]'s
+/// ladder will retype downstream (#2785), or a string tagged `!!str` or with a
+/// local tag, which yq hands on tag and position and all (#8727).
 ///
 /// The `as_str` comparison is not redundant with the sibling hop and is
 /// never skipped: it is what keeps an **undecodable** key (#1247/#1642) on
@@ -46532,9 +46533,13 @@ fn string_key_node_survives<S: EvalSemantics, C: DocumentCursor>(
 fn key_node_spells<C: DocumentCursor>(kc: &C, v: &C::Value, expected: &str) -> bool {
     // An explicit tag can change what the node *materializes as* regardless
     // of how the key is spelled (`!!null anything` resolves to null); such a
-    // key keeps the display-string route, unchanged from #2763.
-    if kc.explicit_tag().is_some() {
-        return false;
+    // key keeps the display-string route, unchanged from #2763. `!!str` cannot,
+    // and neither can a local tag (`!foo`) on text that no schema retypes.
+    if let Some(tag) = kc.explicit_tag() {
+        let local = tag.starts_with('!') && !tag.starts_with("!!") && !tag.starts_with("!<");
+        if tag != "!!str" && !(local && !key_spelling_may_retype(expected)) {
+            return false;
+        }
     }
     v.as_str().is_some_and(|s| s == expected)
 }
