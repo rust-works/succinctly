@@ -1877,7 +1877,7 @@ pub mod alias_identity {
         assert_value_tree_depth, get_value_at_path, propagate_anchor_writes,
         propagate_merged_members, push_path_components, remove_existing_at_path,
         replace_existing_at_path, unwrap_path_component, vec_with_capacity, Expr, MergeFlags,
-        MergedMember, ObjectMap, OwnedValue,
+        MergedMember, NumberRepr, ObjectMap, OwnedValue,
     };
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -2620,9 +2620,11 @@ pub mod alias_identity {
         false
     }
 
-    /// Redirect one concrete (`String`/`Int`) path, the form `setpath`/
+    /// Redirect one concrete (string/integer) path, the form `setpath`/
     /// `delpaths` take. A slice descriptor or any other component shape
-    /// leaves the path untouched.
+    /// leaves the path untouched. An integer may be spelled in the filter or
+    /// read from the document (`setpath(["b", 0]; 9)`, #8724), and every step
+    /// the redirect does not replace keeps the value it came with.
     pub(crate) fn redirect_concrete_path(
         path: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
         doc: &OwnedValue,
@@ -2630,17 +2632,33 @@ pub mod alias_identity {
         if !active() {
             return;
         }
-        let Some(components) = path.iter().map(step_to_expr).collect::<Option<Vec<Expr>>>() else {
+        let Some(components) = path
+            .iter()
+            .map(|step| match step {
+                OwnedValue::NumberLiteral(NumberRepr::Int(idx), _) => {
+                    step_to_expr(&OwnedValue::Int(*idx))
+                }
+                _ => step_to_expr(step),
+            })
+            .collect::<Option<Vec<Expr>>>()
+        else {
             return;
         };
-        let mut paths = vec![rebuild(components)];
+        let mut paths = vec![rebuild(components.clone())];
         redirect_paths(&mut paths, doc, Redirect::SINGLE);
         let Some(redirected) = paths.pop() else {
             return; // patchcov: coverage tolerate-line reason="unreachable: redirect_paths with Redirect::SINGLE always contributes exactly one output per input, so a 1-element paths always pops Some (#1351)"
         };
         let mut flat = Vec::new();
         push_path_components(&mut flat, &redirected);
-        let Some(concrete) = flat
+        // A redirect replaces a leading run of steps and keeps the rest.
+        let kept = components
+            .iter()
+            .rev()
+            .zip(flat.iter().rev())
+            .take_while(|(was, is)| was == is)
+            .count();
+        let Some(mut concrete) = flat[..flat.len() - kept]
             .iter()
             .map(|c| match unwrap_path_component(c).0 {
                 Expr::Field(name) => Some(OwnedValue::String(name.clone().into())),
@@ -2651,6 +2669,7 @@ pub mod alias_identity {
         else {
             return; // patchcov: coverage tolerate-line reason="unreachable: the map above never yields None, since it only ever matches Field/Index (#1351)"
         };
+        concrete.extend(path.iter().skip(components.len() - kept).cloned());
         path.clear();
         path.extend(concrete);
     }
