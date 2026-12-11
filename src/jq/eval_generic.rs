@@ -53750,6 +53750,52 @@ type ResolvedComputedTarget<V> =
 type ResolvedComputedSliceTarget<V> =
     Option<Result<Option<(OwnedValue, OwnedIdentity<V>, Rc<OwnedValue>, bool)>, EvalError>>;
 
+/// The read [`owned_identity_computed_step`] runs for one key `k` of `target[K]`: `target[$k]`
+/// with the key as the value it was, or (#8496) the literal `.[n]` when `target` is `.`, the
+/// value it stands on is an array and `k` is a non-negative integer spelled as `n` is, in yq.
+///
+/// The two are the same read, but only the literal has an answer over an owned array
+/// ([`crate::jq::eval::eval_owned_fast_path`]): the computed one went through the reindex bridge, which
+/// writes the whole array out and indexes it to read one element. Over a slice's `parent`, read
+/// once per member (`.a[1:] | .[] | key as $k | parent | .[$k]`), that is quadratic in the
+/// slice's length. A negative key keeps the computed form: yq raises for one that is still
+/// negative after resolving against the length, and that rule is the evaluator's to apply. So does
+/// a key spelled otherwise (`0x1`, `+1`, `01` read from the document), whose spelling the literal
+/// `.[n]` cannot carry, and any target but `.` (`parent | .x[$k]`, `$p[$k]`), whose value the
+/// evaluator reads again per key.
+fn owned_identity_index_read<S: EvalSemantics>(
+    target: &Expr,
+    target_value: &OwnedValue,
+    k: &OwnedValue,
+) -> Expr {
+    if S::TAG == EvalTag::Yq
+        && matches!(unwrap_paren(target), Expr::Identity)
+        && matches!(target_value, OwnedValue::Array(_))
+    {
+        let idx = match k {
+            OwnedValue::Int(idx) => Some(*idx),
+            OwnedValue::NumberLiteral(NumberRepr::Int(idx), spelling)
+                if is_plain_decimal(spelling.as_bytes()) =>
+            {
+                Some(*idx)
+            }
+            _ => None,
+        };
+        if let Some(idx) = idx.filter(|idx| *idx >= 0) {
+            return Expr::Index { idx, key: None };
+        }
+    }
+    /// Digits with no leading zero, as a non-negative `i64` prints: the spelling of an integer
+    /// `NumberLiteral` that `.[n]` stands for, checked without formatting `n` per key.
+    fn is_plain_decimal(text: &[u8]) -> bool {
+        matches!(text, [b'0'] | [b'1'..=b'9', ..]) && text.iter().all(u8::is_ascii_digit)
+    }
+    Expr::IndexExpr {
+        target: Box::new(target.clone()),
+        key: Box::new(Expr::tracked_value(k.clone())),
+    }
+}
+
 /// `.[K]` / `.[S:T]` / `E[K]` / `E[S:T]` over an owned value, naming the
 /// component each output takes (#2471).
 ///
@@ -53841,10 +53887,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                             Err(e) => return walk_error.stop(Control::Error(e.clone())),
                         };
                         let (values, control) = owned_identity_values::<S>(
-                            &wrap(Expr::IndexExpr {
-                                target: target.clone(),
-                                key: Box::new(Expr::tracked_value(k.clone())),
-                            }),
+                            &wrap(owned_identity_index_read::<S>(target, target_value, &k)),
                             value,
                             optional,
                             &id.root_witness(),
@@ -80510,6 +80553,42 @@ mod tests {
             &mut on_value,
         );
         (out, control)
+    }
+
+    /// #8496: `.[$k]` over a slice's `parent`, once per member, reads the element off the owned
+    /// slice as the literal `.[n]` does. It used to go through the reindex bridge, which wrote the
+    /// whole slice out and indexed it again for every member: quadratic in the slice's length.
+    /// The pin can fail: without the computed key's literal form every member reindexes the slice.
+    #[cfg(feature = "std")]
+    #[test]
+    fn computed_index_over_a_slice_parent_builds_no_copy_8496() {
+        use crate::jq::value::reindex_count;
+
+        let n = 200usize;
+        let yaml: String =
+            "a:\n".to_string() + &(0..n).map(|i| format!("  - v{i}\n")).collect::<String>();
+        for (filter, expected) in [
+            (
+                "[.[] | .a[1:] | .[] | key as $k | parent | .[$k]] | length",
+                OwnedValue::Int(n as i64 - 1),
+            ),
+            // The element read is the member itself: the last one is `v199`.
+            (
+                "[.[] | .a[1:] | .[] | key as $k | parent | .[$k]] | .[198]",
+                OwnedValue::String(format!("v{}", n - 1).into()),
+            ),
+            (
+                "[.[] | .a[1:] | .[] | 3 as $k | parent | .[$k]] | unique",
+                OwnedValue::array_from(vec![OwnedValue::String("v4".into())]),
+            ),
+        ] {
+            let before = reindex_count::containers();
+            let (out, control) = drive_yaml_sink(&yaml, filter);
+            assert!(control.is_none(), "{filter}: {control:?}");
+            assert_eq!(out, vec![expected], "{filter}");
+            let bridged = reindex_count::containers() - before;
+            assert!(bridged < 4, "{filter}: {bridged} containers bridged");
+        }
     }
 
     /// #3846: the skipping fan-out of #3702's table over YAML. A block-sequence item sits
