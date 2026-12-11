@@ -12288,19 +12288,85 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
     }
 }
 
-/// Whether `expr` is a pipe of writes to the document followed by stages that only read it
-/// (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`] refuses
-/// because its result is not the document (#8774). The writes still have to see which positions
-/// share a node, or an alias is read back with the value from before them.
-fn writes_then_only_reads(expr: &Expr) -> bool {
+/// The paths written by an `expr` that is a pipe of writes to the document followed by stages that
+/// only read it (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`]
+/// refuses because its result is not the document (#8774). The writes still have to see which
+/// positions share a node, or an alias is read back with the value from before them.
+///
+/// `None` for any other shape, and unless every write is an assignment, or the deletion of a key,
+/// at a path of fixed keys and indexes: the passes that run after a write on the whole document do
+/// not run here, so only what the evaluator's redirect gets right on its own is taken.
+fn writes_before_reads(expr: &Expr) -> Option<Vec<Vec<OwnedValue>>> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
-    stages
-        .iter()
-        .rposition(|stage| !only_reads(stage))
-        .is_some_and(|last| {
-            last + 1 < stages.len() && is_alias_sensitive_assign(&pipe_of(&stages[..=last]))
+    let last = stages.iter().rposition(|stage| !only_reads(stage))?;
+    if last + 1 == stages.len() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for stage in &stages[..=last] {
+        let (path, deletes) = match strip_parens(stage) {
+            Expr::Identity => continue,
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. } => (path, false),
+            Expr::Builtin(Builtin::Del(path)) => (path, true),
+            _ => return None,
+        };
+        let steps = static_nav_steps(path)?;
+        // Deleting an element moves the ones after it, away from where the aliases were found.
+        if deletes && !matches!(steps.last(), Some(TreeStep::Key(_))) {
+            return None;
+        }
+        targets.push(
+            steps
+                .iter()
+                .map(|step| match step {
+                    TreeStep::Key(name) => OwnedValue::String((*name).to_string().into()),
+                    TreeStep::Index(slot) => OwnedValue::Int(*slot as i64),
+                })
+                .collect(),
+        );
+    }
+    Some(targets)
+}
+
+/// Whether no write in `targets` moves or replaces what `groups` records, so that copying each
+/// anchor's new value to its aliases by position is right: none writes where an alias stands or
+/// above one, and none replaces a node that holds an anchor below it (yq's aliases keep the old
+/// node there). A target through an alias is checked where the redirect moves it, too.
+fn writes_leave_aliases_in_place(
+    targets: &[Vec<OwnedValue>],
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> bool {
+    let in_place = |path: &[OwnedValue]| {
+        groups.iter().all(|(anchor, aliases)| {
+            !(path.len() < anchor.len() && anchor.starts_with(path))
+                && !aliases.iter().any(|alias| alias.starts_with(path))
         })
+    };
+    let hops = groups.iter().map(|(_, aliases)| aliases.len()).sum::<usize>() + 1;
+    targets.iter().all(|target| {
+        let mut path = target.clone();
+        for _ in 0..hops {
+            if !in_place(&path) {
+                return false;
+            }
+            let through = (1..path.len()).find_map(|cut| {
+                let (anchor, _) = groups
+                    .iter()
+                    .find(|(_, aliases)| aliases.iter().any(|a| a[..] == path[..cut]))?;
+                Some(anchor.iter().chain(&path[cut..]).cloned().collect())
+            });
+            match through {
+                Some(moved) => path = moved,
+                None => return true,
+            }
+        }
+        // A cycle of aliases.
+        false
+    })
 }
 
 /// Whether `expr` writes nothing: reads, constructions and operators over them. An allow-list, so
@@ -13376,7 +13442,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // correct value before this snapshot's own comparison runs) -- fixed
     // anyway since it costs nothing and closes the same gap defensively.
     let alias_sensitive = is_alias_sensitive_assign(expr);
-    let alias_ctx = match (has_aliases && (alias_sensitive || writes_then_only_reads(expr)))
+    let before_reads = (has_aliases && !alias_sensitive)
+        .then(|| writes_before_reads(expr))
+        .flatten();
+    let alias_ctx = match (has_aliases && (alias_sensitive || before_reads.is_some()))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
     {
         Some(pristine) => {
@@ -13391,6 +13460,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
         None => None,
     };
+    let alias_ctx = alias_ctx.filter(|(_, groups, _)| {
+        before_reads
+            .as_ref()
+            .is_none_or(|targets| writes_leave_aliases_in_place(targets, groups))
+    });
     // The passes below compare a result with the document path by path, so they run only where the
     // result is the document; the evaluator's own redirect (further down) needs no such thing.
     let alias_sync_ctx = alias_ctx.as_ref().filter(|_| alias_sensitive);

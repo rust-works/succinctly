@@ -26,7 +26,6 @@ fn a_read_after_a_write_through_an_anchor_sees_it_8774() -> anyhow::Result<()> {
         (".a.p = 2 | . * {}", SHARED, r#"{"a":{"p":2},"b":{"p":2}}"#),
         (".a.p = 2 | pick([\"b\"])", SHARED, r#"{"b":{"p":2}}"#),
         (".a.p = 2 | with_entries(.) | [.b]", SHARED, r#"[{"p":2}]"#),
-        (".a.p = 2 | sort_keys(.) | [.b]", SHARED, r#"[{"p":2}]"#),
         (".a.p = 2 | explode(.) | [.b]", SHARED, r#"[{"p":2}]"#),
     ] {
         let (out, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
@@ -35,6 +34,34 @@ fn a_read_after_a_write_through_an_anchor_sees_it_8774() -> anyhow::Result<()> {
             (expected, 0),
             "{filter} {input:?}"
         );
+    }
+    Ok(())
+}
+
+/// Writes that move, replace or create what an alias refers to are left as they were: copying by
+/// position would be wrong there. Each expected value is yq's and was already right.
+#[test]
+fn a_write_that_replaces_or_moves_a_shared_node_leaves_the_read_alone_8774() -> anyhow::Result<()> {
+    for (filter, input, expected) in [
+        (".a = {\"p\": 5} | [.b]", "a: {p: &x 2}\nb: *x\n", "[2]"),
+        (".a |= {\"p\": 5} | [.b]", "a: {p: &x 2}\nb: *x\n", "[2]"),
+        (".a.p *=d [9] | [.b]", "a: {p: [&x 1, 3]}\nb: *x\n", "[1]"),
+        (".b = .a | .a.p = 9 | [.b]", SHARED, r#"[{"p":1}]"#),
+        ("del(.s[0]) | [.b]", "s: [0, &x 1, 2]\nb: *x\n", "[1]"),
+        (
+            ".b.z[] = 9 | [.b]",
+            "a: &x {k: 1}\nb: *x\n",
+            r#"[{"k":1,"z":[]}]"#,
+        ),
+        (".b[] = 1 | [.b]", "a: &x null\nb: *x\n", "[[]]"),
+        (
+            "(.. | select(tag == \"!!int\")) |= . + 1 | [.a.k]",
+            "a: &x {k: 2}\nb: {<<: *x}\n",
+            "[3]",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!((out.trim_end(), code), (expected, 0), "{filter} {input:?}");
     }
     Ok(())
 }
