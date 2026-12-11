@@ -7293,6 +7293,7 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
             text.push('\n');
         }
     }
+    let node_start = text.len();
     match alias {
         // The reference keeps the alias node's own line comment (#8487).
         Some(name) => {
@@ -7310,6 +7311,19 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
         None => cursor
             .stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
             .ok()?,
+    }
+    // #8694: and the lines between a value and the key or dash above it, which stand after the
+    // comment on that dash where the writer above printed one (a flow collection's, #4256).
+    let above = cursor.head_comment_above_deferred_value();
+    if !above.is_empty() {
+        let at = text[node_start..]
+            .split_inclusive('\n')
+            .take_while(|line| line.starts_with('#'))
+            .map(str::len)
+            .sum::<usize>();
+        let mut lines = above.join("\n");
+        lines.push('\n');
+        text.insert_str(node_start + at, &lines);
     }
     // A scalar document's own foot comment, which the container writer prints itself.
     if own_lines || (alias.is_none() && !container) {

@@ -949,6 +949,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         None
     }
 
+    /// The comment lines above a value written below its key or dash (`a:` / `  # h` / `  x`), `#`
+    /// and all, an empty entry for a blank line between two of them: yq's head comment of that node
+    /// (#8694), beyond what [`Self::head_comment_raw`] returns. Empty for formats with no comments.
+    fn head_comment_above_deferred_value(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether the document holds a comment anywhere -- a line, head or foot comment, or a
     /// header line yq reads as one -- so a writer that would look for comments node by node can
     /// skip the walk on a document without any (#6922). `false` for formats with no comments.
