@@ -709,6 +709,20 @@ jobs:
   # against 176 / 185 s, no clear gain, so the unoptimised legs keep the defaults.
   # `yq_cli_tests` stays in `deep-recursion`: at `opt-level=1` it costs about 205 s here (compile
   # 53 s, tests 150 s), which would make this leg about 1,020 s against `deep-recursion`'s 950 s.
+  #
+  # #8700: the matrix is now THREE legs (`cli-gated`, `simd`, `deep-recursion`), and none runs a
+  # separate `Build CLI (for integration tests)` step:
+  # - `Build CLI` (`cargo build --features cli --bin succinctly`) was thrown away in every leg:
+  #   `cargo test --features cli` unifies `[dev-dependencies]` features (`serde` with `std`) and
+  #   recompiled `succinctly`, `serde`, `serde_json` and `regex` from scratch anyway, and every
+  #   integration test resolves the binary via `env!("CARGO_BIN_EXE_succinctly")` (which makes
+  #   `cargo test` build it directly).
+  # - `orchestrate-default` was dropped: its `cargo test --verbose` repeated `simd` (on aarch64,
+  #   `feature = "simd"` only switches `src/bits/popcount.rs` and `src/trees/bp.rs`, neither of
+  #   which has macOS cfgs), and both commands still run on Linux ARM64 and x86_64. Coverage given
+  #   up: macOS no longer executes `orchestrate_cli_tests` (`bench_runner/utils.rs`'s `sysctl`/
+  #   `sw_vers` path, still linted by clippy in `simd`) or the library tests without `simd`
+  #   (`cli-gated` and `deep-recursion` still build and test the CLI without `simd`).
   test-macos-arm:
     name: Test (macOS ARM64)
     needs: [gate, test-macos-arm-matrix]
@@ -751,36 +765,19 @@ jobs:
         include:
           # #7373: built at `opt-level=1`, as the x86_64 leg's (see the comment on its entry).
           - name: cli-gated
-            buildCli: true
             optLevel: 1
             testCmd: |
               skip=$(scripts/deep-recursion-tests.sh skip-args)
               cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test corpus_stats_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
-          # `tests/orchestrate_cli_tests.rs` is `#![cfg(feature = "bench-runner")]`
-          # and must stay isolated from the cli-gated leg above (#1705): its
-          # `cargo run`-spawned CLI subprocesses would otherwise re-link the
-          # shared `target/debug/succinctly` binary with a narrower feature
-          # set, dropping the `bench` subcommand out from under this test
-          # target if it ran in the same invocation. The default-features
-          # run chained after it doesn't spawn the CLI binary, so it shares
-          # the leg (#3064) -- keep every other invocation out of this leg
-          # unless it too never touches `target/debug/succinctly`.
-          - name: orchestrate-default
-            buildCli: true
-            testCmd: |
-              cargo test --features cli,bench-runner --test orchestrate_cli_tests
-              cargo test --verbose
-          # `simd` is independent of the CLI binary, so it needs no build step. It was one of
-          # three feature-set legs held in a `simd-variants` leg until #3649 (#3655). The other
+          # One of three feature-set legs held in `simd-variants` until #3649 (#3655); the other
           # two, `portable-popcount` and `no-std`, have no macOS-only signal (#3655) and run on
-          # the Linux ARM64 and x86_64 matrices only: see the comment above `test-macos-arm`.
+          # the Linux ARM64 and x86_64 matrices only (see the comment above `test-macos-arm`).
           #
           # #8324: also the leg that lints and documents the macOS cfgs (`lint: true`), which every
           # clippy and rustdoc job otherwise compiles out because they run on Linux. It is the
           # shortest leg and off the critical path (`deep-recursion` is the longest), so the
           # run's wall-clock does not move; it adds macOS-minutes to this leg only.
           - name: simd
-            buildCli: false
             lint: true
             testCmd: cargo test --verbose --features simd
           # #3698, #5494, #5705: the slowest jq_cli_tests (20 of them) and all of `yq_cli_tests`, split out
@@ -788,7 +785,6 @@ jobs:
           # #8061: also the binary's own unit tests (`src/large_alloc.rs`, the macOS allocator; Linux
           # compiles it out), which no `--test` target runs; this leg already builds the CLI.
           - name: deep-recursion
-            buildCli: true
             testCmd: |
               python3 scripts/test_deep_recursion_tests.py
               python3 scripts/test_cli_gated_tests.py
@@ -811,19 +807,13 @@ jobs:
         with:
           components: ${{ matrix.lint && 'clippy' || '' }}
 
-      # #7373: `matrix.optLevel` is set on the `cli-gated` leg only; 0 is the `dev` default. Both steps
-      # carry it: with the build step unoptimised the run step would build the binary a second time.
+      # #7373: `matrix.optLevel` is set on the `cli-gated` leg only; 0 is the `dev` default.
       # #7375: the optimised leg is also built with line tables for debug info and no incremental
       # state, neither of which a CI run reads back (a backtrace keeps its file and line). The other
       # legs get the `dev` defaults spelled out (`debug = 2`, incremental on), so they build as before.
-      - name: Build CLI (for integration tests)
-        if: needs.gate.outputs.code == 'true' && matrix.buildCli
-        env:
-          CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.optLevel || 0 }}
-          CARGO_PROFILE_DEV_DEBUG: ${{ matrix.optLevel && 'line-tables-only' || 2 }}
-          CARGO_INCREMENTAL: ${{ matrix.optLevel && '0' || '1' }}
-        run: cargo build --features cli --bin succinctly
-
+      # #8700: no separate `Build CLI` step here — every integration test locates the binary via
+      # `env!("CARGO_BIN_EXE_succinctly")`, so `cargo test --features cli` builds it directly under
+      # the `test` profile without a discarded `dev`-profile build first.
       - name: Run
         if: needs.gate.outputs.code == 'true'
         env:
