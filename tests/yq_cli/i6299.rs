@@ -3,8 +3,8 @@
 //! to the tag and not to a mapping. A primary-handle custom tag (`!tag 1`) resolves as the untagged text
 //! does, and the core tags (`!!int`, `!!str`, `!!null`, `!!bool`, `!!float`) force their own kind. Every row
 //! is a live yq v4.53.3 capture (`-o=json -I0`).
-//! Left out, because yq refuses or differs and this does not (`docs/compliance/yq/limitations.md`): `a: !x!y 1` and a
-//! bare `!!`, a `%TAG !!` redefinition, and an operator on the scalar (`.a + 1`).
+//! Left out, because yq differs and this does not (`docs/compliance/yq/limitations.md`): a `%TAG !!` redefinition and
+//! an operator on the scalar (`.a + 1`). An undeclared handle and a bare `!!` are refused as in yq (`i8680.rs`).
 
 use anyhow::Result;
 

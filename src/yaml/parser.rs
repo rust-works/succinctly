@@ -10151,12 +10151,31 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.pos = end;
         let written = core::str::from_utf8(&self.input[start..end])
             .map_err(|_| YamlError::InvalidUtf8 { offset: start })?;
+        if self.yq_mode {
+            self.check_yq_tag_handle(written, start)?;
+        }
         // #7234: a tag written with a named handle the document's `%TAG` declared is the tag the
         // prefix makes, which go-yaml resolves before yq sees it and so prints verbatim.
         if let Some((_, prefix, suffix)) = self.declared_handle_of(written) {
             return Ok(yq_tag_spelling(&alloc::format!("!<{prefix}{suffix}>")));
         }
         Ok(yq_tag_spelling(written))
+    }
+
+    /// The two things go-yaml refuses about a tag's handle (#8680): `!!` or `!name!` with no suffix
+    /// after it, and a named handle that no `%TAG` of this document declared.
+    fn check_yq_tag_handle(&self, tag: &str, offset: usize) -> Result<(), YamlError> {
+        let Some(len) = tag_handle_len(tag.as_bytes()) else {
+            return Ok(());
+        };
+        let reason = if tag.len() == len {
+            "did not find expected tag URI"
+        } else if len > 2 && !self.tag_prefixes.iter().any(|(h, _)| h == &tag[..len]) {
+            "found undefined tag handle"
+        } else {
+            return Ok(());
+        };
+        Err(YamlError::InvalidTag { offset, reason })
     }
 
     /// `tag` split into a named handle this document declared, its prefix and the suffix after it.
@@ -10167,13 +10186,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.tag_prefixes.is_empty() {
             return None;
         }
-        let rest = tag.strip_prefix('!')?;
-        let word = rest.bytes().take_while(|&b| is_word(b)).count();
-        if word == 0 || rest.as_bytes().get(word) != Some(&b'!') {
-            return None;
-        }
-        let handle = &tag[..word + 2];
-        let suffix = &rest[word + 1..];
+        let len = tag_handle_len(tag.as_bytes()).filter(|&len| len > 2)?;
+        let (handle, suffix) = tag.split_at(len);
         // An empty suffix is no tag (yq refuses it), a `%` escape is decoded by go-yaml, and it
         // writes a `!`, `{` or `}` of the resolved URI percent-encoded (`x!y` is `x%21y`), none of
         // which this reproduces: those tags keep their text.
@@ -10181,10 +10195,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return None;
         }
         let (_, prefix) = self.tag_prefixes.iter().find(|(h, _)| h == handle)?;
-        // A `!` after the first byte (`!!` as a prefix) or a brace is encoded the same way.
-        if prefix
-            .get(1..)
-            .is_some_and(|rest| rest.contains(['!', '{', '}']))
+        // A `!` after the first byte (`!!` as a prefix) or a brace is encoded the same way, and a
+        // `%` escape in the prefix is decoded as one in the suffix is.
+        if prefix.contains('%')
+            || prefix
+                .get(1..)
+                .is_some_and(|rest| rest.contains(['!', '{', '}']))
             || prefix.starts_with(['{', '}'])
         {
             return None;
@@ -11908,6 +11924,14 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+/// The length of the `!!` or `!name!` handle `tag` is written with. `None` for a tag on the primary
+/// handle `!` and for a verbatim one.
+fn tag_handle_len(tag: &[u8]) -> Option<usize> {
+    let rest = tag.strip_prefix(b"!")?;
+    let word = rest.iter().take_while(|&&b| is_word(b)).count();
+    (rest.get(word) == Some(&b'!')).then_some(word + 2)
+}
+
 /// The named handle and prefix a `%TAG` directive line declares (#7234), `line` starting at its `%`.
 /// `None` for any other directive, for the primary and secondary handles (`!`, `!!`) and for a line
 /// that is not well formed, which yq's check refuses where it matters.
@@ -11946,7 +11970,7 @@ fn tag_directive_handle(line: &[u8]) -> Option<(String, String)> {
         .take_while(|&&b| !matches!(b, b' ' | b'\t' | b'#'))
         .count();
     let prefix = core::str::from_utf8(&after[..prefix_len]).ok()?;
-    (!prefix.is_empty() && !prefix.contains('%')).then(|| (handle.to_string(), prefix.to_string()))
+    (!prefix.is_empty()).then(|| (handle.to_string(), prefix.to_string()))
 }
 
 /// What [`Parser::check_yq_directive`] remembers across one run of directive lines (#6412, #6419): go-yaml refuses a
@@ -13172,11 +13196,15 @@ mod tests {
             some(b"%TAG \t!a-b_1!   p://x/y # c"),
             Some(("!a-b_1!".to_string(), "p://x/y".to_string()))
         );
+        // Declared all the same, though a prefix with an escape resolves nothing.
+        assert_eq!(
+            some(b"%TAG !e! a%20b"),
+            Some(("!e!".to_string(), "a%20b".to_string()))
+        );
         for not in [
             &b"%TAG ! tag:e.com,2000:"[..],
             b"%TAG !! tag:e.com,2000:",
             b"%TAG !e! ",
-            b"%TAG !e! a%20b",
             b"%TAG !e!tag:x",
             b"%TAG",
             b"%TAGX !e! x",
@@ -13187,28 +13215,45 @@ mod tests {
         }
     }
 
-    /// #7234: a tag written with a declared handle is the verbatim tag its prefix makes, per
-    /// document; a handle no directive declared, an empty suffix, a `%` escape, `!` or a brace in
-    /// the suffix and the primary and secondary handles keep their text.
+    /// #7234: a tag written with a declared handle is the verbatim tag its prefix makes; a `%`
+    /// escape, `!` or a brace in the suffix, a `%` escape in the prefix and the primary and
+    /// secondary handles keep their text.
     #[test]
     fn declared_handles_resolve_per_document_7234() {
-        let doc =
-            b"%TAG !e! tag:e.com,2000:\n---\na: !e!x 1\nb: !e!a%20b 2\nc: !!str 3\nd: !f!x 4\n\
-            f: !e!p!q 6\ng: !e! 7\n---\ne: !e!x 5\n";
+        let doc = b"%TAG !e! tag:e.com,2000:\n%TAG !f! a%20b:\n---\na: !e!x 1\nb: !e!a%20b 2\n\
+            c: !!str 3\nd: !f!x 4\ne: !e!p!q 5\n";
         let index = build_semi_index_yq(doc).unwrap();
         let tags: Vec<&str> = index.tags.values().map(String::as_str).collect();
         assert_eq!(
             tags,
-            [
-                "!<tag:e.com,2000:x>",
-                "!e!a%20b",
-                "!!str",
-                "!f!x",
-                "!e!p!q",
-                "!e!",
-                "!e!x"
-            ]
+            ["!<tag:e.com,2000:x>", "!e!a%20b", "!!str", "!f!x", "!e!p!q"]
         );
+    }
+
+    /// #8680: go-yaml refuses a handle with no suffix and a named handle the document's own
+    /// directives did not declare; the loader outside yq mode accepts both, as before.
+    #[test]
+    fn yq_mode_refuses_an_undeclared_or_bare_tag_handle_8680() {
+        for (doc, reason) in [
+            (&b"a: !f!x 1\n"[..], "found undefined tag handle"),
+            (
+                b"%TAG !e! t:\n---\na: 1\n---\n!e!x v\n",
+                "found undefined tag handle",
+            ),
+            (b"a: !! 1\n", "did not find expected tag URI"),
+            (
+                b"%TAG !e! t:\n---\na: !e! 1\n",
+                "did not find expected tag URI",
+            ),
+        ] {
+            let shown = String::from_utf8_lossy(doc);
+            let err = build_semi_index_yq(doc).unwrap_err();
+            assert!(
+                matches!(err, YamlError::InvalidTag { reason: r, .. } if r == reason),
+                "{shown:?}: {err:?}"
+            );
+            assert!(build_semi_index(doc).is_ok(), "{shown:?}");
+        }
     }
 
     #[test]
