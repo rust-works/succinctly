@@ -578,7 +578,22 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if !self.index.has_standalone_comments() {
             return Ok(false);
         }
-        write_foot_comment_lines(out, indent, self.text, self.index.get_foot_comments(bp))
+        let ranges = self.index.get_foot_comments(bp);
+        // #8682: the block moved from a textless null document's head keeps its blank lines.
+        if bp == FIRST_DOCUMENT_BP
+            && !ranges.is_empty()
+            && YamlCursor::new(self.index, self.text, bp).is_null_without_text()
+        {
+            for line in head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom()) {
+                out.write_char('\n')?;
+                if !line.is_empty() {
+                    out.write_str(indent)?;
+                    out.write_str(&line)?;
+                }
+            }
+            return Ok(true);
+        }
+        write_foot_comment_lines(out, indent, self.text, ranges)
     }
 
     /// [`Self::write_head_comments_at`] for a sequence item, reading both
@@ -10866,8 +10881,8 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn head_comment_raw(&self) -> Vec<String> {
-        // Not a plain `YamlCursor::head_comment_raw(self).collect()` (unlike
-        // `foot_comment_raw` just below): that inherent iterator only ever
+        // Not a plain `YamlCursor::head_comment_raw(self).collect()`: that
+        // inherent iterator only ever
         // yields the stored `#` lines themselves, with no way to tell the
         // DOM route's `NodeMeta` seed (`to_owned_with_comments_at_depth`)
         // about an interior blank line the block also had -- see

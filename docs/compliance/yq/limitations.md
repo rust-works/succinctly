@@ -8712,6 +8712,12 @@ The `head_comment` operator still answers `""` for such a value, and `.a` of a f
 Where the collection's first entry holds the line (`{a:` / `  # h` / `  [1]}`), `.a | to_yaml` prints it inside the brackets, where yq prints it above them.
 After `- # d` / `  # h`, a flow collection prints `# h` before `# d`, where yq prints `# d` first.
 
+### Comments below a null document that has no text ([#8682](https://github.com/rust-works/succinctly/issues/8682))
+
+Under a lone `&a`, a `!!null`, or a `---` behind a `%TAG`, the comments below the first document are its foot comment, as in yq.
+Some inputs still hold them as its head comment or print them elsewhere, tracked in [#8751](https://github.com/rust-works/succinctly/issues/8751): a `!!str` or custom tag in place of `!!null`, a byte-order mark, `--header-preprocess=false`, and a comment above a later document's `---`.
+One difference is kept: where the first comment sits directly under that `---`, yq drops every block after the next blank line, and this keeps them.
+
 ### A multi-line plain scalar in a document with a trailing comment keeps the double-quoted spelling ([#6737](https://github.com/rust-works/succinctly/issues/6737))
 
 A plain scalar the source folds across blank lines holds a line feed, which yq writes as a literal block (`k: |-` then the lines).
