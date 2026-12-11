@@ -101,7 +101,12 @@ impl Source {
     fn loaded(&self) -> Option<&Loaded> {
         self.loaded
             .get_or_init(|| {
-                let index = super::build_yq_source(&self.bytes, self.after_bom).ok()?;
+                let mut index = super::build_yq_source(&self.bytes, self.after_bom).ok()?;
+                // #8154: yq slurps the header of the first file of the run only, so every later
+                // one numbers its lines from the top of the file (#8618).
+                if self.file > 0 {
+                    index.mark_read_without_header();
+                }
                 let mut documents = Vec::new();
                 let YamlValue::Sequence(mut rest) = index.root(&self.bytes).value() else {
                     return None;
@@ -129,7 +134,9 @@ impl Source {
         let node = loaded.resolve(root, document, path)?;
         // The key of a member is the sibling before its value, in both indexed formats.
         let node = if at_key { node.prev_sibling()? } else { node };
-        Some((node.line(), node.column()))
+        // yq's numbering, which the streaming route answers too (#8618): the inherent `line` is the
+        // editor's, counting the header yq slurps off the first file.
+        Some((DocumentCursor::line(&node), DocumentCursor::column(&node)))
     }
 }
 

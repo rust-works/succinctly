@@ -3712,6 +3712,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// is counted from the first content line, in every document of the stream. The inherent
     /// [`Self::line`] stays the editor line, which `yq-locate`, `at_offset` and the library API use.
     fn yq_line(&self) -> usize {
+        if let Some((line, _)) = self.yq_empty_document_position() {
+            return line;
+        }
         let line = self.line();
         // The empty document the CLI makes up (an input with none, and `-n`, #7052) holds no
         // content to number: yq's empty node is on line 0.
@@ -3727,6 +3730,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// `column` as yq numbers it (#4363): the content of a `--- 42` line starts at column 1, the
     /// `---` and the blanks after it being part of the slurped header.
     fn yq_column(&self) -> usize {
+        if let Some((_, column)) = self.yq_empty_document_position() {
+            return column;
+        }
         let column = self.column();
         if column == 0 || self.index.synthesized_empty() {
             return 0;
@@ -3738,6 +3744,47 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             return column;
         }
         column.saturating_sub(columns).max(1)
+    }
+
+    /// yq's `line` and `column` of an empty document's null (#8618), or `None` for any other node.
+    ///
+    /// go-yaml marks an empty document's scalar at the start of the token after it: the next
+    /// `---`, a `...`, a directive, or the end of the stream, which it puts at the start of the
+    /// line after the last one (`a: 1` / `---` has its second document at `[3,1]`). The null is
+    /// written at the end of the text, so [`Self::line`] does not say where. A document that no
+    /// token marks is at `[0,0]`: the one made up for a stream that holds none, and one whose text
+    /// up to its end is all header yq slurps (`---` / `# c`), which leaves go-yaml no document.
+    fn yq_empty_document_position(&self) -> Option<(usize, usize)> {
+        let end = self.index.empty_document_end(self.bp_pos)?;
+        // `--- !!null` is a node of its own, numbered at its property.
+        if self.index.property_start(self.bp_pos).is_some() {
+            return None;
+        }
+        let super::parser::EmptyDocument::EndsAt(end) = end else {
+            return Some((0, 0));
+        };
+        // `--- # c` is header here whether or not the index is marked slurped: front matter is not
+        // marked (`YamlIndex::mark_slurped_header`), but yq sets its header aside as any other's
+        // unless a byte-order mark came first, which this index cannot tell from a text with none.
+        // The other unmarked texts that read a header are transcoded ones, which never open with a
+        // marker comment.
+        // Only the first document can be all header: every later one has a document before it.
+        // Asking that first also keeps a stream of many empty documents from rescanning its head.
+        if self.index.yq_reads_header()
+            && self.index.bp().first_child(0) == Some(self.bp_pos)
+            && yq_header_holds_all(&self.text[..end], true)
+        {
+            return Some((0, 0));
+        }
+        let line = if end >= self.text.len() {
+            self.index.to_line_column(self.text.len(), self.text).0 + 1
+        } else {
+            self.index.to_line_column(end, self.text).0
+        };
+        let (lines, _) = self
+            .index
+            .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
+        Some((line.saturating_sub(lines).max(1), 1))
     }
 
     /// Get the 0-indexed document position in a multi-document stream.
@@ -12723,6 +12770,18 @@ fn opens_content_after_lone_cr(rest: &[u8]) -> bool {
 /// as it does in the header yq prints ([`yq_header_len`], #6401), and so is every bare `---` of a
 /// leading run (#6349). As there, only a `%YAML..` directive is slurped: `%TAG` is content.
 fn yq_position_preamble(text: &[u8], slurped: bool) -> (usize, usize) {
+    yq_preamble_scan(text, slurped).unwrap_or_else(|lines| (lines, 0))
+}
+
+/// Whether every line of `text` is one yq's header slurp sets aside (see
+/// [`yq_position_preamble`]), so that it leaves go-yaml no document (#8618).
+fn yq_header_holds_all(text: &[u8], slurped: bool) -> bool {
+    yq_preamble_scan(text, slurped).is_err()
+}
+
+/// [`yq_position_preamble`]'s scan: `Ok((lines, columns))` when `text` has a content line, and
+/// `Err(lines)` when it has none, `lines` then being the answer for such a text.
+fn yq_preamble_scan(text: &[u8], slurped: bool) -> Result<(usize, usize), usize> {
     let mut pos = 0;
     let mut lines = 0;
     // The lines above the first `--- # c` line, which stay the answer for a text with no content
@@ -12731,7 +12790,7 @@ fn yq_position_preamble(text: &[u8], slurped: bool) -> (usize, usize) {
     while pos < text.len() {
         let rest = &text[pos..];
         if (pos == 0 || text[pos - 1] == b'\n') && opens_content_after_lone_cr(rest) {
-            return (lines, 0);
+            return Ok((lines, 0));
         }
         let line_end = rest
             .iter()
@@ -12775,7 +12834,7 @@ fn yq_position_preamble(text: &[u8], slurped: bool) -> (usize, usize) {
             } else {
                 0
             };
-            return (lines, columns);
+            return Ok((lines, columns));
         }
         if commented_marker {
             commented_at.get_or_insert(lines);
@@ -12788,7 +12847,7 @@ fn yq_position_preamble(text: &[u8], slurped: bool) -> (usize, usize) {
             };
         lines += 1;
     }
-    (commented_at.unwrap_or(0), 0)
+    Err(commented_at.unwrap_or(0))
 }
 
 /// The byte length of the leading *header* real yq's default
