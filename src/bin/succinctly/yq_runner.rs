@@ -8949,9 +8949,14 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
             drop_replaced_tagged_text(inner, tree);
         }
-        Expr::Pipe(parts) | Expr::Comma(parts) => {
-            for part in parts {
-                drop_replaced_tagged_text(part, tree);
+        Expr::Pipe(stages) => {
+            for stage in stages.iter() {
+                drop_replaced_tagged_text(stage, tree);
+            }
+        }
+        Expr::Comma(branches) => {
+            for branch in branches {
+                drop_replaced_tagged_text(branch, tree);
             }
         }
         Expr::As { body, .. } => drop_replaced_tagged_text(body, tree),
