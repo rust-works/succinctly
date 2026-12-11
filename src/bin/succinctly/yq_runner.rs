@@ -12375,6 +12375,8 @@ fn writes_leave_aliases_in_place(
 
 /// Whether `expr` writes nothing: reads, constructions and operators over them. An allow-list, so
 /// what it does not name (a function call, a builtin that is a write underneath) counts as a write.
+/// `..` is not named: it walks into the copy an alias holds where yq's stops at the alias, so with
+/// the written value shown there a node it matches would be listed twice.
 fn only_reads(expr: &Expr) -> bool {
     match expr {
         Expr::Identity
@@ -12382,7 +12384,6 @@ fn only_reads(expr: &Expr) -> bool {
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
-        | Expr::RecursiveDescent
         | Expr::Literal(_)
         | Expr::Var(_)
         | Expr::Not

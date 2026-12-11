@@ -17,6 +17,8 @@ fn a_read_after_a_write_through_an_anchor_sees_it_8774() -> anyhow::Result<()> {
         (".a.p = 2 | .a.p = 3 | [.b]", SHARED, r#"[{"p":3}]"#),
         (".a.p += 1 | .b.p + 10", SHARED, "12"),
         (".a.p = 2 | map(.p)", SHARED, "[2,2]"),
+        // `..` is left as it was: it would match the written node twice.
+        (".a.p = 2 | .. | select(. == 2)", SHARED, "2"),
         (".a.p = 2 | .b as $v | [$v]", SHARED, r#"[{"p":2}]"#),
         ("del(.a.p) | [.b]", SHARED, "[{}]"),
         (".b.p = 7 | [.a]", SHARED, r#"[{"p":7}]"#),
