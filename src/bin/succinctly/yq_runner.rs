@@ -8894,6 +8894,16 @@ fn propagate_assign_copied_presentation(
         let Some(&(_, read)) = sources.last() else {
             continue;
         };
+        let item_head = sources
+            .last()
+            .filter(|_| {
+                matches!(
+                    reads.last().and_then(|steps| steps.last()),
+                    Some(TreeStep::Index(_))
+                )
+            })
+            .map(|(node, _)| node.meta().head_comment().to_vec())
+            .filter(|head| !head.is_empty());
         // Only the targets that still hold what was read take a copy, so a stage that copies
         // nothing clones nothing.
         // A node copied onto itself (`.d = .d`) is left as it was, the anchors below it included,
@@ -8919,11 +8929,39 @@ fn propagate_assign_copied_presentation(
                     };
                     copied = Some((copied_node(meta, source, read, old), *read));
                 }
-                if let Some((copy, _)) = copied {
+                if let Some((copy, read)) = copied {
                     *target = copy;
+                    // The lines above a sequence item's mapping are the item's own head, which a
+                    // copy written as a mapping's value keeps above its first key (#8711); the
+                    // head of a mapping's value is its key's, which is not copied.
+                    if item_head.is_some() && matches!(path_steps.last(), Some(TreeStep::Key(_))) {
+                        hold_head_on_first_key(target, item_head.clone().unwrap_or_default(), read);
+                    }
                 }
             } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
         }
+    }
+}
+
+/// Writes `head`, the head comment of a sequence item that reads as the mapping `read`, above the
+/// first key of its copy `node` (`# one` / `- k: 1` copied by `.c = .a[0]` is `c:` / `  # one` /
+/// `  k: 1`). Nothing for a first key that has a head of its own.
+fn hold_head_on_first_key(node: &mut CommentTree, head: Vec<String>, read: &OwnedValue) {
+    let OwnedValue::Object(members) = read else {
+        return;
+    };
+    let Some(first) = members.keys().next() else {
+        return;
+    };
+    let CommentTree::Object(_, fields, _) = node else {
+        return;
+    };
+    let Some(field) = fields.get_mut(first.as_str()) else {
+        return;
+    };
+    if field.meta().head_comment().is_empty() {
+        let meta = field.meta();
+        *field.meta_mut() = meta.with_head_foot(head, meta.foot_comment().to_vec());
     }
 }
 
