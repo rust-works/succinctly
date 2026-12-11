@@ -16389,16 +16389,23 @@ fn emit_yaml_value_at_depth(
                             // comment text (#763).
                             let tag = block_container_tag(v, field_comments)
                                 .map_or_else(String::new, |tag| format!(" {tag}"));
+                            // #8785: the first entry sits where the rest do, at `val_indent`, so
+                            // the `:` is padded out to that column; `val_indent` is the key's
+                            // column rounded up to a multiple of the step, which can leave less
+                            // than the one space `: ` needs (`-I 3` below a sequence item), and
+                            // the entry then starts on the next line, as yq's does.
+                            let room = val_indent.len().saturating_sub(indent.len());
                             if is_explicit_key
                                 && anchor.is_empty()
                                 && tag.is_empty()
                                 && key_comment_suffix.is_empty()
+                                && room >= 2
                             {
                                 // `? key` / `: a: 1`: the value's first entry shares the
-                                // `:` line (#3587), at the column one indent step in. With an
-                                // anchor, tag or comment it starts on the next line, as yq's does.
+                                // `:` line (#3587). With an anchor, tag or comment it starts on
+                                // the next line, as yq's does.
                                 let first = val.strip_prefix(val_indent.as_str()).unwrap_or(&val);
-                                let pad = " ".repeat(config.indent_str.len().saturating_sub(1));
+                                let pad = " ".repeat(room - 1);
                                 format!("{indent}{key}:{pad}{first}")
                             } else {
                                 format!("{indent}{key}:{anchor}{tag}{key_comment_suffix}\n{val}")
