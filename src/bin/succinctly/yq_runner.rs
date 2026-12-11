@@ -17372,16 +17372,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #8132: a lone key rename to a string answers each document on its own too, where the list
     // is not empty (checked once read, below).
     let key_rename = eval_all_key_rename_per_document(&program.expr);
+    // #8054: or a `del()` of its own that selects by node metadata, which the owned value
+    // answers with defaults and the per-document route resolves on each document's cursor.
+    let by_shape = resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
+        && (per_document_by_shape || key_rename || is_lone_write(&program.expr));
     // `-i` writes the one evaluation's results to the first file (#7042), so it never takes the
-    // per-document rewrite.
-    if args.eval_all
-        && !args.inplace
-        && !args.null_input
-        && resolve_run_input_format(args.input_format, &input_files) == InputFormat::Yaml
-        // #8054: or a `del()` of its own that selects by node metadata, which the owned value
-        // answers with defaults and the per-document route resolves on each document's cursor.
-        && (per_document_by_shape || key_rename || is_lone_write(&program.expr))
-    {
+    // per-document rewrite. Every other run is read here, whatever its filter, because a list
+    // that holds one null document takes the plain route too (#5721, below); a run that does not
+    // hands its sources and its results on to the `--eval-all` branch, which evaluates them the
+    // same way.
+    if args.eval_all && !args.inplace && !args.null_input {
         let gathered = gather_input_sources(
             &input_files,
             args.input_format,
@@ -17405,14 +17405,26 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #8132: a key rename keeps the list route over a source with an alias: renaming a key
             // inside an anchored node leaves the alias's copy with the old key on the document
             // route, where yq's alias follows the anchor.
-            let per_document = per_document_by_shape
-                || (key_rename && !all_docs.is_empty() && !source_has(b'*'))
-                || (!all_docs.is_empty()
-                    && !source_has(b'&')
-                    && !source_has(b'*')
-                    && all_docs
-                        .iter()
-                        .all(|(doc, ..)| jq::yq_unread_rhs_write(&program.expr, doc).is_some()));
+            let per_document_by_list = by_shape
+                && (per_document_by_shape
+                    || (key_rename && !all_docs.is_empty() && !source_has(b'*'))
+                    || (!all_docs.is_empty()
+                        && !source_has(b'&')
+                        && !source_has(b'*')
+                        && all_docs.iter().all(|(doc, ..)| {
+                            jq::yq_unread_rhs_write(&program.expr, doc).is_some()
+                        })));
+            // #5721: yq evaluates a list of one document as it evaluates that document alone, so
+            // the plain route's answer is `ea`'s whatever the filter. It is taken for a null
+            // document, which is how the owned value reads an empty input (no file, an empty or
+            // comment-only file, a lone `---`, empty JSON): only the plain route spells it as yq
+            // does, as nothing (`[.]` is `-`, `select(true)` a blank line, and a comment-only
+            // file prints its comments), where the owned value can only print `null`. `-R` and
+            // `-s` read their input another way on the plain route, so they keep the list.
+            let lone_null_document = !args.raw_input
+                && !args.slurp
+                && matches!(all_docs.as_slice(), [(OwnedValue::Null, ..)]);
+            let per_document = per_document_by_list || lone_null_document;
             let reported = sink.report_count();
             let _positions = source_positions::enter(&program.expr, &gathered.0);
             let _names = eval_all_names_scope();
