@@ -51399,8 +51399,8 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // boundary is recorded with the rest of the decision in
             // `docs/compliance/jq/limitations.md`.
             // #8374: `path(.[$k])` over a live node is walked like `path(.[k])`, where it
-            // materialized the whole document once per run (0.94 s for 40 calls over a 2.2M-item
-            // sequence, against 0.29 s for `.[$k]`).
+            // materialized the whole document once per run (0.91 s for 40 calls over a 2.2M-item
+            // sequence on an Apple M4 Pro, against 0.28 s for `.[$k]`).
             if let Some(walked) =
                 cursor.and_then(|root| path_of_computed_index::<S, V>(path_expr, &value, root))
             {

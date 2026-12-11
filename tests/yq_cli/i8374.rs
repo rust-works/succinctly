@@ -1,6 +1,6 @@
 //! `path(.[$k])` over a sequence, for a key that reads no input, is walked like the literal index
-//! `path(.[k])` (#8374): it no longer copies the whole document, which cost 0.94 s for 40 calls over
-//! a 2.2M-item sequence where `.[$k]` cost 0.29 s. What it answers stays as it was, including where
+//! `path(.[k])` (#8374): it no longer copies the whole document, which cost 0.91 s for 40 calls over
+//! a 2.2M-item sequence where `.[$k]` cost 0.28 s (Apple M4 Pro). What it answers stays as it was, including where
 //! the computed key answers otherwise than the literal one (a mapping's `"k"` key, a negative key
 //! reported as written). `path(f)` is a jq builtin, so these run under `--jq-extensions`.
 
