@@ -9572,10 +9572,15 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // `eval(..)` runs its program detached from the document, so even the cursor answers
     // `eval("style")` with `""`: a target whose selection holds one refuses.
     let mut inexact = false;
+    // yq's `tag` and `type` of an alias node are `""`, where the owned value answers them from
+    // the anchor's value, so a selection by them on a document with aliases is resolved on the
+    // cursor, whatever tag it is compared with (#8480).
+    let aliases = jq::yq_owned_document::current().aliases_or_merge_keys;
     let filters = navigation.iter().any(|stage| {
         if answers_without_selecting(stage, &is_reader) {
             return false;
         }
+        let mut reads_alias_tag = false;
         let beyond_values = jq::walk::any_subexpr(stage, &mut |e| match e {
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
                 effectful |=
@@ -9595,6 +9600,10 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                         cond,
                         jq::yq_owned_document::current(),
                     );
+                reads_alias_tag |= aliases
+                    && jq::walk::any_subexpr(cond, &mut |e| {
+                        matches!(e, Expr::Builtin(Builtin::Tag | Builtin::Type))
+                    });
                 detached
                     || jq::walk::any_subexpr(cond, &mut |e| {
                         matches!(e, Expr::FuncCall { .. } | Expr::DefCall { .. })
@@ -9602,7 +9611,10 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             }
             _ => false,
         });
-        beyond_values || selects_by_node_metadata(stage) || (explicit_tags && selects_by_tag(stage))
+        beyond_values
+            || reads_alias_tag
+            || selects_by_node_metadata(stage)
+            || (explicit_tags && selects_by_tag(stage))
     });
     if effectful {
         return None;
