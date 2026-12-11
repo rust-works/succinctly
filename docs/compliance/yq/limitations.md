@@ -6529,11 +6529,11 @@ ruled out), even though real yq supports every one of them:
   and no style of its own is also written as a block scalar, and an existing one survives a
   DOM write (`a: |\n  x` + `.b = 1` keeps `a: |`), all ported from libyaml's emitter and
   checked against yq v4.53.3 on ~5,000 random strings (tagged strings on another ~2,000).
-  Two go-yaml folded-writer quirks are reproduced by the write route rather than fixed, so a folded value does
-  not always read back identically in yq either: a kept (`>+`) trailing run gains one empty
-  line, and a more-indented line (`x\n y`) gets an empty line before it.
-  The streaming route (`.`) reproduces the first and not the second: it writes the more-indented line without the empty line, because yq's output reads back as a different value (an extra newline, and it is not idempotent), which ADR-0018 does not follow (#836).
-  So `a: >` / `  x` / `    y` differs between `.` and a write here, and from yq on `.`.
+  go-yaml's folded writer is not followed between two lines where its output reads back as another string ([#836](https://github.com/rust-works/succinctly/issues/836), [#8745](https://github.com/rust-works/succinctly/issues/8745)).
+  yq writes an extra empty line before a more-indented line (`x\n y`), which adds a newline to the value on each pass, and in a string that starts with a space or a tab it writes no empty line, so two later lines are joined.
+  `succinctly yq` writes one only where folding would join two lines, on `.` and on a write alike.
+  The extra empty line yq writes after a kept (`>+`) run is reproduced, so the value of such a scalar still gains a newline on each pass ([#8749](https://github.com/rust-works/succinctly/issues/8749)).
+  A write or an encoder also gives the indentation indicator to a block, literal or folded, whose first line starts with a tab or follows leading breaks with a space, where yq's output cannot be read or loses the space; `.` does not yet add it for a tab ([#8750](https://github.com/rust-works/succinctly/issues/8750)).
   A scalar that starts with blank lines is written as yq writes it on both routes (#6446), and a `>+` of nothing but blank lines gains no trailing empty line.
   The divergences that
   remain for `tagged`: `1_000` is a string here where yq types it `!!int`;
