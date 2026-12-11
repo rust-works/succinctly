@@ -2157,31 +2157,55 @@ fn substitute_json_utf8(
 struct JsonValueSplit {
     /// `(start, end)` of each top-level value, in order.
     pieces: Vec<(usize, usize)>,
-    /// The offset of the first byte that does not start a value (or whose value never ends);
+    /// The offset of the first byte that does not start a value (or whose value never ends), of a
+    /// second separator before one value, or of a separator with no value behind it (#8712);
     /// `None` when the whole input was consumed.
     stopped_at: Option<usize>,
+}
+
+impl JsonValueSplit {
+    /// Whether a `,` or `:` stands in front of the first value, which yq skips and the
+    /// single-value parse does not (#8712).
+    fn leads_with_separator(&self, bytes: &[u8]) -> bool {
+        self.pieces
+            .first()
+            .is_some_and(|&(start, _)| bytes[..start].iter().any(|b| matches!(b, b',' | b':')))
+    }
 }
 
 /// Cuts a `-p json` input into its top-level values (#2839).
 ///
 /// Real yq reads JSON with a decoder it calls until the input is drained, so `1 2`,
 /// `{"a":1}{"a":2}`, `[1][2]` and even `true: 1` / `1,2` are two values each, and the filter runs on
-/// each. A separator is whatever sits between two values; only whitespace, `,` and `:` are skipped
-/// here, anything else stops the cut. Containers and strings are cut by bracket and string depth, a
+/// each. A separator is whatever sits between two values; only whitespace and at most one `,` or `:`
+/// before each value are skipped here (a second one, or one with no value behind it, is an error in
+/// yq, #8712), anything else stops the cut. Containers and strings are cut by bracket and string depth, a
 /// bare token must be a JSON literal, and each piece is meant to be re-read by the strict JSON
 /// parser, which rejects a malformed one.
 fn split_json_values(bytes: &[u8]) -> JsonValueSplit {
-    let is_sep = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b':');
     let stop = |pieces, at| JsonValueSplit {
         pieces,
         stopped_at: Some(at),
     };
     let mut pieces = Vec::new();
     let mut i = 0usize;
+    // Where the `,` or `:` waiting for its value is.
+    let mut separator = None;
     while i < bytes.len() {
-        if is_sep(bytes[i]) {
-            i += 1;
-            continue;
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b',' | b':' => {
+                if separator.is_some() {
+                    return stop(pieces, i);
+                }
+                separator = Some(i);
+                i += 1;
+                continue;
+            }
+            _ => separator = None,
         }
         let start = i;
         match bytes[i] {
@@ -2243,7 +2267,7 @@ fn split_json_values(bytes: &[u8]) -> JsonValueSplit {
     }
     JsonValueSplit {
         pieces,
-        stopped_at: None,
+        stopped_at: separator,
     }
 }
 
@@ -2307,19 +2331,20 @@ fn salvage_json_value_prefix(
     if good == 0 {
         return None;
     }
-    let message = match split.stopped_at {
-        // The single-value parse's own complaint names what is wrong better than an offset.
-        Some(_) if good == pieces.len() && plain_error.is_some() => {
-            plain_error.unwrap_or_default().to_owned()
-        }
-        Some(at) if good == pieces.len() => format!("unexpected content at byte offset {at}"),
-        _ => {
-            let (start, end) = pieces[good];
+    let message = match pieces.get(good) {
+        Some(&(start, end)) => {
             let reason = YamlIndex::build_json_sourced(&bytes[start..end])
                 .err()
                 .map_or_else(String::new, |e| format!(": {e}"));
             format!("invalid value at byte offset {start}{reason}")
         }
+        // Every value is good, so the trouble is behind them. The single-value parse's own
+        // complaint names it better than an offset.
+        None => match (plain_error, split.stopped_at) {
+            (Some(error), _) => error.to_owned(),
+            (None, Some(at)) => format!("unexpected content at byte offset {at}"),
+            (None, None) => return None,
+        },
     };
     Some((index, prefix, message))
 }
@@ -2341,13 +2366,14 @@ fn build_json_sourced_streaming(
         })
     };
     let try_stream = |split: &JsonValueSplit| {
-        (split.stopped_at.is_none() && split.pieces.len() > 1)
-            .then(|| join_json_values(bytes, &split.pieces))
-            .and_then(|stream| {
-                YamlIndex::build_json_sourced(&stream)
-                    .ok()
-                    .map(|index| (index, Some(stream)))
-            })
+        (split.stopped_at.is_none()
+            && (split.pieces.len() > 1 || split.leads_with_separator(bytes)))
+        .then(|| join_json_values(bytes, &split.pieces))
+        .and_then(|stream| {
+            YamlIndex::build_json_sourced(&stream)
+                .ok()
+                .map(|index| (index, Some(stream)))
+        })
     };
     // An input opening with a scalar (`"a": 1`, `true: 1`, `1 2`) may parse as a YAML mapping or
     // fail, so it is cut into values first; one opening with `{`/`[` is only cut after its
@@ -3204,10 +3230,14 @@ fn parse_json_values(
     parse_value: impl Fn(&[u8]) -> Result<Vec<OwnedValue>>,
 ) -> Result<Vec<OwnedValue>> {
     let split = split_json_values(bytes);
-    if let (Some(at), false) = (split.stopped_at, split.pieces.is_empty()) {
-        anyhow::bail!("YAML parse error: unexpected content at byte offset {at}");
+    // With no value in front of it, only a stray separator is an error here (`,,1`, #8712): the
+    // single-value parse would read past it.
+    if let Some(at) = split.stopped_at {
+        if !split.pieces.is_empty() || matches!(bytes[at], b',' | b':') {
+            anyhow::bail!("YAML parse error: unexpected content at byte offset {at}");
+        }
     }
-    if split.pieces.len() < 2 {
+    if split.pieces.len() < 2 && !split.leads_with_separator(bytes) {
         return parse_value(bytes);
     }
     let mut values = Vec::with_capacity(split.pieces.len());
@@ -11791,24 +11821,6 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
     }
 }
 
-/// Whether `expr` is a pipe of shape-preserving writes followed by stages that only read
-/// (`.copy.p = 9 | .base`, #8717): the writes go through the document's aliases as a write on
-/// its own does, so a later stage reads what they left. An `eval(..)` in the tail can hold a
-/// write that is not visible here, so it keeps the tail out.
-fn writes_then_reads(expr: &Expr) -> bool {
-    let mut stages = Vec::new();
-    flatten_plain_pipe(expr, &mut stages);
-    let Some(last_write) = stages.iter().rposition(|stage| holds_write(stage)) else {
-        return false;
-    };
-    let (writes, reads) = stages.split_at(last_write + 1);
-    !reads.is_empty()
-        && !reads
-            .iter()
-            .any(|stage| jq::walk::contains_builtin(stage, |b| matches!(b, Builtin::EvalExpr(..))))
-        && is_alias_sensitive_assign(&pipe_of(writes))
-}
-
 /// `expr` as a write followed by a *static navigation* tail (`.a.b = "y" | .a`), split into the
 /// write prefix, the tail, and the [`TreeStep`] path the tail walks (#2706); `None` for any other
 /// shape.
@@ -12366,7 +12378,9 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
         }
     }
-    let split = if need_comments {
+    // Also for output with no comments on a document with aliases: the write runs on its own, so
+    // it goes through the aliases and the navigation reads what it left (#8717).
+    let split = if need_comments || cursor.index().has_aliases() {
         split_trailing_static_nav(expr)
     } else {
         None
@@ -12804,7 +12818,6 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // any other (#1247): report it and yield no documents, exactly as the
     // `GenericResult::Error` arm below does.
     let has_aliases = cursor.index().has_aliases();
-    let whole_write = is_alias_sensitive_assign(expr);
     // #1982 (code review): cursor-aware, not `generic_to_owned::<YqSemantics, _>(&cursor.value())`
     // -- the same "real cursor in scope but discarded" shape as the two sites
     // this PR fixed, so a tag-forced value's own pristine snapshot doesn't
@@ -12813,7 +12826,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // way, since #1351's `alias_identity` live-mirroring already produces a
     // correct value before this snapshot's own comparison runs) -- fixed
     // anyway since it costs nothing and closes the same gap defensively.
-    let alias_sync_ctx = match (has_aliases && (whole_write || writes_then_reads(expr)))
+    let alias_sync_ctx = match (is_alias_sensitive_assign(expr) && has_aliases)
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
     {
         Some(pristine) => {
@@ -13385,9 +13398,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    // Only where each result is the written document: what a later stage read out of it is
-    // already what the writes left (#8717).
-    if let Some((pristine, groups, merged)) = alias_sync_ctx.as_ref().filter(|_| whole_write) {
+    if let Some((pristine, groups, merged)) = &alias_sync_ctx {
         if let Ok(docs) = &mut docs {
             for (value, _comments) in docs.iter_mut() {
                 sync_merged_members(value, pristine, merged);
