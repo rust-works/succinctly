@@ -129,17 +129,6 @@ mod alias_floor {
         })
     }
 
-    /// The `open..=close` spans of a result that is a list, else its root.
-    pub(super) fn spans() -> Result<std::vec::Vec<(usize, usize)>, usize> {
-        FLOOR.with(|f| {
-            let f = f.borrow();
-            match &f.list {
-                Some(list) => Ok(list.all.spans()),
-                None => Err(f.root),
-            }
-        })
-    }
-
     /// Records that the list's node `open..=close` is being written.
     pub(super) fn writing(open: usize, close: usize) {
         FLOOR.with(|f| {
@@ -186,20 +175,26 @@ mod alias_floor {
     }
 
     /// Gives the node at `target`, whose anchor is `name`, a name no node inside the result has
-    /// (`inside` lists those, and is read once per result) and no other outside node was given:
+    /// (`inside` lists those from the `open..=close` spans of a list result, or else from the
+    /// result's root, and is read once per result) and no other outside node was given:
     /// `name` itself when it is free, else `name__k` for the first free `k`. The name is taken
     /// before the node is written, so a node copied inside it cannot take it as well.
     pub(super) fn give_name<'n>(
         name: &str,
         target: usize,
-        inside: impl FnOnce() -> std::vec::Vec<&'n str>,
+        inside: impl FnOnce(Result<std::vec::Vec<(usize, usize)>, usize>) -> std::vec::Vec<&'n str>,
     ) -> Option<Rc<str>> {
         FLOOR.with(|f| {
             let mut f = f.borrow_mut();
             let f = &mut *f;
-            let inside = f
-                .inside
-                .get_or_insert_with(|| inside().into_iter().map(String::from).collect());
+            let (list, root) = (&f.list, f.root);
+            let inside = f.inside.get_or_insert_with(|| {
+                let spans = match list {
+                    Some(list) => Ok(list.all.spans()),
+                    None => Err(root),
+                };
+                inside(spans).into_iter().map(String::from).collect()
+            });
             let free = |n: &str| !inside.contains(n) && !f.taken.contains(n);
             let given: Rc<str> = if free(name) {
                 Rc::from(name)
@@ -239,10 +234,6 @@ mod alias_floor {
 
     pub(super) fn writing(_open: usize, _close: usize) {}
 
-    pub(super) fn spans() -> Result<alloc::vec::Vec<(usize, usize)>, usize> {
-        Err(0)
-    }
-
     pub(super) fn enter(_floor: usize) -> Floor {
         Floor
     }
@@ -263,7 +254,7 @@ mod alias_floor {
     pub(super) fn give_name<'n>(
         _name: &str,
         _target: usize,
-        _inside: impl FnOnce() -> alloc::vec::Vec<&'n str>,
+        _inside: impl FnOnce(Result<alloc::vec::Vec<(usize, usize)>, usize>) -> alloc::vec::Vec<&'n str>,
     ) -> Option<alloc::rc::Rc<str>> {
         None
     }
@@ -12279,8 +12270,8 @@ fn name_copy<W: AsRef<[u64]>>(
     if !index.has_alias_between(target, close) {
         return None;
     }
-    alias_floor::give_name(anchor_name, target, || {
-        let spans = alias_floor::spans().unwrap_or_else(|root| {
+    alias_floor::give_name(anchor_name, target, |spans| {
+        let spans = spans.unwrap_or_else(|root| {
             alloc::vec![(root, index.bp().find_close(root).unwrap_or(root))]
         });
         spans

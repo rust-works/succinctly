@@ -66,11 +66,12 @@ fn a_list_out_of_document_order_keeps_only_aliases_it_can_bind_8765() -> anyhow:
             "- &o {p: &m 1, q: *m}\n- *o\n",
             "- &m 1\n- *m\n- &m 1\n- *m\n",
         ),
-        // Two anchors share a name: `*n` here could bind to the other one, so it is expanded.
+        // Two anchors share a name. This `*n` names the `2`, but written after the `1` that
+        // yq's `*n` binds to, so it is expanded.
         (
             ".a | map(.[]?)",
             "h: &o {p: &n 1}\na:\n  - {p: &n 2}\n  - *o\n  - {q: *n}\n",
-            "- &n 2\n- &n 1\n- 1\n",
+            "- &n 2\n- &n 1\n- 2\n",
         ),
     ] {
         let (out, code) = run_yq_stdin(filter, input, &[])?;
