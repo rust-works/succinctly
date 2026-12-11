@@ -12288,6 +12288,83 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
     }
 }
 
+/// Whether `expr` is a pipe of writes to the document followed by stages that only read it
+/// (`.a.p = 2 | [.b]`, `.[0].p = 2 | .[1:]`), a shape [`is_alias_sensitive_assign`] refuses
+/// because its result is not the document (#8774). The writes still have to see which positions
+/// share a node, or an alias is read back with the value from before them.
+fn writes_then_only_reads(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    stages
+        .iter()
+        .rposition(|stage| !only_reads(stage))
+        .is_some_and(|last| {
+            last + 1 < stages.len() && is_alias_sensitive_assign(&pipe_of(&stages[..=last]))
+        })
+}
+
+/// Whether `expr` writes nothing: reads, constructions and operators over them. An allow-list, so
+/// what it does not name (a function call, a builtin that is a write underneath) counts as a write.
+fn only_reads(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Slice { .. }
+        | Expr::Iterate
+        | Expr::RecursiveDescent
+        | Expr::Literal(_)
+        | Expr::Var(_)
+        | Expr::Not
+        | Expr::Format(_) => true,
+        Expr::Optional(inner)
+        | Expr::Paren(inner)
+        | Expr::Array(inner)
+        | Expr::Negate(inner)
+        | Expr::FirstExpr(inner)
+        | Expr::LastExpr(inner) => only_reads(inner),
+        Expr::Pipe(stages) => stages.iter().all(only_reads),
+        Expr::Comma(items) => items.iter().all(only_reads),
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|e| matches!(e.key, ObjectKey::Literal(_)) && only_reads(&e.value)),
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            only_reads(left) && only_reads(right)
+        }
+        Expr::And(left, right) | Expr::Or(left, right) | Expr::Alternative(left, right) => {
+            only_reads(left) && only_reads(right)
+        }
+        Expr::As { expr, body, .. } => only_reads(expr) && only_reads(body),
+        Expr::Builtin(builtin) => match builtin {
+            Builtin::Length
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::ToEntries
+            | Builtin::Tag
+            | Builtin::Add
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::Reverse
+            | Builtin::Flatten
+            | Builtin::Unique
+            | Builtin::Sort
+            | Builtin::ToString
+            | Builtin::ToNumber => true,
+            Builtin::Select(f)
+            | Builtin::Map(f)
+            | Builtin::SortBy(f)
+            | Builtin::UniqueBy(f)
+            | Builtin::GroupBy(f)
+            | Builtin::Has(f)
+            | Builtin::Join(f)
+            | Builtin::Split(f)
+            | Builtin::Contains(f) => only_reads(f),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// `expr` as a write followed by a *static navigation* tail (`.a.b = "y" | .a`), split into the
 /// write prefix, the tail, and the [`TreeStep`] path the tail walks (#2706); `None` for any other
 /// shape.
@@ -13293,7 +13370,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // way, since #1351's `alias_identity` live-mirroring already produces a
     // correct value before this snapshot's own comparison runs) -- fixed
     // anyway since it costs nothing and closes the same gap defensively.
-    let alias_sync_ctx = match (is_alias_sensitive_assign(expr) && has_aliases)
+    let alias_sensitive = is_alias_sensitive_assign(expr);
+    let alias_ctx = match (has_aliases && (alias_sensitive || writes_then_only_reads(expr)))
         .then(|| generic_to_owned_cursor::<YqSemantics, _>(&cursor))
     {
         Some(pristine) => {
@@ -13308,6 +13386,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
         None => None,
     };
+    // The passes below compare a result with the document path by path, so they run only where the
+    // result is the document; the evaluator's own redirect (further down) needs no such thing.
+    let alias_sync_ctx = alias_ctx.as_ref().filter(|_| alias_sensitive);
 
     // Snapshot the pristine presentation tree *before* evaluation too
     // (#739, ADR-0017): same shape-preserving-write gate as `alias_sync_ctx`
@@ -13440,7 +13521,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // an alias (`.b.p = 9` on `b: *x`) lands on the anchor's node and every
     // alias slot follows -- see `jq::alias_identity`. Same gate as the sync
     // context above: nothing is installed for a read or an alias-free document.
-    let mut alias_identity_guard = alias_sync_ctx.as_ref().map(|(pristine, groups, merged)| {
+    let mut alias_identity_guard = alias_ctx.as_ref().map(|(pristine, groups, merged)| {
         alias_identity::enter(
             alias_identity::AliasTable::from_groups(groups.clone())
                 .with_merged(merged.clone())
@@ -13868,7 +13949,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    if let Some((pristine, groups, merged)) = &alias_sync_ctx {
+    if let Some((pristine, groups, merged)) = alias_sync_ctx {
         if let Ok(docs) = &mut docs {
             for (value, _comments) in docs.iter_mut() {
                 sync_merged_members(value, pristine, merged);
