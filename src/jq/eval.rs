@@ -1877,7 +1877,7 @@ pub mod alias_identity {
         assert_value_tree_depth, get_value_at_path, propagate_anchor_writes,
         propagate_merged_members, push_path_components, remove_existing_at_path,
         replace_existing_at_path, unwrap_path_component, vec_with_capacity, Expr, MergeFlags,
-        MergedMember, ObjectMap, OwnedValue,
+        MergedMember, NumberRepr, ObjectMap, OwnedValue,
     };
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -2620,9 +2620,11 @@ pub mod alias_identity {
         false
     }
 
-    /// Redirect one concrete (`String`/`Int`) path, the form `setpath`/
+    /// Redirect one concrete (string/integer) path, the form `setpath`/
     /// `delpaths` take. A slice descriptor or any other component shape
-    /// leaves the path untouched.
+    /// leaves the path untouched. An integer may be spelled in the filter or
+    /// read from the document (`setpath(["b", 0]; 9)`, #8724), and every step
+    /// the redirect does not replace keeps the value it came with.
     pub(crate) fn redirect_concrete_path(
         path: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
         doc: &OwnedValue,
@@ -2630,17 +2632,33 @@ pub mod alias_identity {
         if !active() {
             return;
         }
-        let Some(components) = path.iter().map(step_to_expr).collect::<Option<Vec<Expr>>>() else {
+        let Some(components) = path
+            .iter()
+            .map(|step| match step {
+                OwnedValue::NumberLiteral(NumberRepr::Int(idx), _) => {
+                    step_to_expr(&OwnedValue::Int(*idx))
+                }
+                _ => step_to_expr(step),
+            })
+            .collect::<Option<Vec<Expr>>>()
+        else {
             return;
         };
-        let mut paths = vec![rebuild(components)];
+        let mut paths = vec![rebuild(components.clone())];
         redirect_paths(&mut paths, doc, Redirect::SINGLE);
         let Some(redirected) = paths.pop() else {
             return; // patchcov: coverage tolerate-line reason="unreachable: redirect_paths with Redirect::SINGLE always contributes exactly one output per input, so a 1-element paths always pops Some (#1351)"
         };
         let mut flat = Vec::new();
         push_path_components(&mut flat, &redirected);
-        let Some(concrete) = flat
+        // A redirect replaces a leading run of steps and keeps the rest.
+        let kept = components
+            .iter()
+            .rev()
+            .zip(flat.iter().rev())
+            .take_while(|(was, is)| was == is)
+            .count();
+        let Some(mut concrete) = flat[..flat.len() - kept]
             .iter()
             .map(|c| match unwrap_path_component(c).0 {
                 Expr::Field(name) => Some(OwnedValue::String(name.clone().into())),
@@ -2651,6 +2669,7 @@ pub mod alias_identity {
         else {
             return; // patchcov: coverage tolerate-line reason="unreachable: the map above never yields None, since it only ever matches Field/Index (#1351)"
         };
+        concrete.extend(path.iter().skip(components.len() - kept).cloned());
         path.clear();
         path.extend(concrete);
     }
@@ -118461,24 +118480,6 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return QueryResult::Error(EvalError::path_must_be_array_not(path.type_name()));
         }
     }
-    // #1351: a path descending through an alias position deletes from the
-    // shared node. The extra `to_owned` runs only while a table is installed.
-    // STYLE-0012: a probe, not the materialization -- a failure here just
-    // skips the redirect, and the `to_owned::<S, _>(value)` in `result` below (the
-    // site that decides) re-raises it exactly as before.
-    let delpaths_pre = if alias_identity::active() {
-        to_owned::<S, _>(value).ok() // STYLE-0012: probe only; the site below decides.
-    } else {
-        None
-    };
-    if let Some(doc) = &delpaths_pre {
-        for path in &mut paths {
-            if let OwnedValue::Array(path) = path {
-                alias_identity::redirect_concrete_path(&mut path.make_vec(), doc);
-            }
-        }
-    }
-
     // A NaN component is dropped with the path around it, because it names no
     // element at any depth — `resolve_read_index` refuses it, as jq's `jv_get`
     // does. (Only yq mode reaches this: jq mode returned above, and keeps such
@@ -118622,6 +118623,19 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // STYLE-0012: see the note above `root_deleted`.
         to_owned::<S, _>(value).and_then(|mut v| {
             for &path in &paths {
+                // #1351: a path descending through an alias position deletes from the shared
+                // node. Redirected and mirrored per path, so each is read against the document
+                // the earlier ones left (#8724): after `["y"]` is gone, `["y", 0]` names nothing.
+                let pre = alias_identity::active().then(|| v.clone());
+                let redirected = pre.as_ref().map(|doc| {
+                    let mut redirected = crate::jq::ArrayVec::from(path.to_vec());
+                    alias_identity::redirect_concrete_path(&mut redirected.make_vec(), doc);
+                    redirected
+                });
+                let path: &[OwnedValue] = match &redirected {
+                    Some(redirected) => redirected,
+                    None => path,
+                };
                 v = if path.is_empty() {
                     root_deleted = true;
                     OwnedValue::Null
@@ -118631,6 +118645,9 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 } else {
                     delete_paths_sorted::<S>(v, core::slice::from_ref(&path), 0)?
                 };
+                if let Some(pre) = &pre {
+                    alias_identity::mirror_after_write(pre, &mut v);
+                }
             }
             Ok(v)
         })
@@ -118648,12 +118665,7 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     match result {
         Ok(_) if root_deleted => QueryResult::None,
-        Ok(mut v) => {
-            if let Some(pre) = &delpaths_pre {
-                alias_identity::mirror_after_write(pre, &mut v);
-            }
-            QueryResult::Owned(v)
-        }
+        Ok(v) => QueryResult::Owned(v),
         // #1746 review: a decode failure from `to_owned` must bypass
         // `optional` the same way every other converted call site does
         // (`eval_assign`/`eval_update`/`builtin_path`/`builtin_setpath`/
