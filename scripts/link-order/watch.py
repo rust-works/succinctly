@@ -4,7 +4,7 @@
     python3 scripts/link-order/watch.py [--issue] [--threshold PERCENT]
 
 ci.yml's perf-guard job prints `link-order list: N listed, M found, K no longer resolve (S%, limit
-5%)` on every run (`generate.py stale`), and fails on a share over the limit only on release branches:
+2.5%)` on every run (`generate.py stale`), and fails on a share over the limit only on release branches:
 a pull request that merely meets a stale list is warned, not failed, since the list goes stale from
 every merge that renames a hot function and the fix (`generate.py linux` on x86_64 Linux, then
 `generate.py macos` on Apple silicon) is no ordinary PR's to make, and two PRs that both regenerate it
@@ -12,8 +12,8 @@ conflict.
 
 So this reads that line from the x86_64 perf-guard job of the newest completed `push` run of ci.yml
 on `main`, prints it (and to `$GITHUB_STEP_SUMMARY`), and with `--issue`, once the share passes
-THRESHOLD (default 4, a point below the limit: about 15 of the 1536 names the November 2026
-regeneration listed), opens one tracking issue or rewrites the body of the open one.
+THRESHOLD (default 1.5, a point below the limit: about 15 of the 1460 names the November 2026
+regeneration listed that this target can resolve), opens one tracking issue or rewrites the body of the open one.
 Editing the body, not commenting, keeps a daily job from adding a comment a day.
 scheduled.yml runs it.
 """
@@ -27,7 +27,7 @@ from ci_leg_times import REPO, api, gh  # noqa: E402
 
 TITLE = "perf(build): regenerate the link-order list (scripts/link-order/symbols.txt)"
 JOB = "Perf Regression Guard (x86_64)"
-THRESHOLD = 4.0
+THRESHOLD = 1.5
 ESCAPES = "--allow-escape-sequences"
 LINE = re.compile(r"link-order list: (\d+) listed, (\d+) found, (\d+) no longer resolve "
                   r"\(([\d.]+)%, limit ([\d.]+)%\)")

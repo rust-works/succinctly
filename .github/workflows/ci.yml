@@ -1170,8 +1170,9 @@ jobs:
       # them is missing: rerun `scripts/link-order/generate.py linux` and commit the list. The
       # wrapper's trace and log come first: how many names it ordered, or why it linked plain.
       #
-      # #7894: `stale` reads that log and fails when more than 5% of the listed names no longer
-      # resolve (`STALE_PERCENT` in generate.py says why 5). The startup check alone let the list
+      # #7894: `stale` reads that log and fails when more than 2.5% of the listed names this target
+      # can resolve no longer do (`STALE_PERCENT` in generate.py says why 2.5; #8117 left the floor
+      # out). The startup check alone let the list
       # drift for 222 merges: the functions that went missing were on the paths of ordinary rows,
       # not of the two startup runs it traces, and each kept a page of text resident per run.
       # #7958: it fails only a release branch's PR (`release/*`). Every other run (a PR, a merge
@@ -1179,7 +1180,7 @@ jobs:
       # the list goes stale from the sum of unrelated merges, and regenerating it is no ordinary PR's
       # job (two that do conflict). On a main push a failure would also skip the binary upload and
       # the perf guard below. scheduled.yml's `link-order` job reads the share daily from main's
-      # runs and files the regeneration as an issue past 4%; release.yml fails on a stale list.
+      # runs and files the regeneration as an issue past 1.5%; release.yml fails on a stale list.
       - name: Link order covers the startup path
         if: matrix.name == 'x86_64'
         env:

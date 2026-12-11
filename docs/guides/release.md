@@ -76,8 +76,9 @@ python3 scripts/link-order/generate.py macos target/release/succinctly linux.txt
       (`N listed, M found, K symbols ordered`): the names not found should be the other platform's only.
 - [ ] `python3 scripts/link-order/generate.py stale target/release` passes.
       CI's perf-guard job runs the same check on every PR, and fails a release branch's PR (`release/*`) once more
-      than 5% of the listed names no longer resolve; any other PR gets a warning, and release.yml fails on it.
-      scheduled.yml's `link-order` job opens a "regenerate the link-order list" issue once main passes 4%.
+      than 2.5% of the listed names this target can resolve no longer do (the macOS pass's names and the C
+      library's are left out, #8117); any other PR gets a warning, and release.yml fails on it.
+      scheduled.yml's `link-order` job opens a "regenerate the link-order list" issue once main passes 1.5%.
 - [ ] Only then re-run the jq comparison whose figures the release quotes
       ([reproducing-the-jq-comparison.md](reproducing-the-jq-comparison.md)), and the memory figures of
       [docs/benchmarks/jq.md](../benchmarks/jq.md#memory) with the shipped feature list passed as `--subject`.
