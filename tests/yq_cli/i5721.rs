@@ -332,7 +332,13 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
                 "\n",
                 "",
             ),
-            ("empty XML", vec![&xml], &["-p=xml", "-o=yaml"][..], "\n", ""),
+            (
+                "empty XML",
+                vec![&xml],
+                &["-p=xml", "-o=yaml"][..],
+                "\n",
+                "",
+            ),
         ] {
             let paths: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
             let mut args = vec!["--eval-all"];
@@ -355,19 +361,21 @@ fn eval_all_over_an_empty_input_prints_the_empty_node_5721() -> Result<()> {
 }
 
 /// The filter runs once over an empty input under `--eval-all`: the run that prints the empty node
-/// does not evaluate the list first, so a `debug` (a `--jq-extensions` builtin) in it reports once.
+/// does not evaluate the list first, so a `debug` (a `--jq-extensions` builtin) in it reports once,
+/// and the run prints what it prints without `--eval-all`.
 #[test]
 fn eval_all_over_an_empty_input_runs_the_filter_once_5721() -> Result<()> {
-    for args in [
-        &["--jq-extensions", "--eval-all"][..],
-        &["--jq-extensions", "-n", "--eval-all"][..],
-    ] {
-        let (out, err, code) = run_yq_stdin_bytes_with_stderr("[.] | debug", b"", args)?;
-        assert_eq!((out.as_str(), code), ("-\n", 0), "{args:?}");
+    for args in [&["--jq-extensions"][..], &["--jq-extensions", "-n"][..]] {
+        let (plain, _, _) = run_yq_stdin_bytes_with_stderr("[.] | debug", b"", args)?;
+        let mut eval_all = args.to_vec();
+        eval_all.push("--eval-all");
+        let (out, err, code) = run_yq_stdin_bytes_with_stderr("[.] | debug", b"", &eval_all)?;
+        assert_eq!((out.as_str(), code), (plain.as_str(), 0), "{args:?}");
         assert_eq!(err.matches("DEBUG").count(), 1, "{args:?}: {err}");
     }
     // An error ends the run as before, printing nothing.
-    let (out, err, code) = run_yq_stdin_bytes_with_stderr(".a, error(\"x\")", b"", &["--eval-all"])?;
+    let (out, err, code) =
+        run_yq_stdin_bytes_with_stderr(".a, error(\"x\")", b"", &["--eval-all"])?;
     assert_eq!((out.as_str(), code), ("", 1), "{err}");
     assert!(err.contains('x'), "{err}");
     Ok(())

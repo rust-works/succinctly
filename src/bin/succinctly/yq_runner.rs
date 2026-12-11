@@ -17431,10 +17431,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
                 let query_result: QueryResult<'_, Vec<u64>> =
-                    jq::eval_documents_together::<Vec<u64>, YqSemantics>(
-                        &program.expr,
-                        &all_docs,
-                    );
+                    jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
                 let results = query_result_to_owned_values(query_result, &mut sink);
                 if per_document_by_list
                     && sink.report_count() == reported
