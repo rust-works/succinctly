@@ -5813,9 +5813,11 @@ A negative index before the start of a sequence raises `index [-5] out of range`
 A slice straight after such an index deletes the padded slot again, as `del` of that index does (`{"a":[1]} | del(.a[3][1:])` is `{"a":[1,null,null]}` in both), and a path that goes on past the slice pads and deletes nothing, since [#8471](https://github.com/rust-works/succinctly/issues/8471).
 A mapping reached by a numeric index is not padded or deleted through: `del(.a[1][1:])` leaves `a: {1: [1, 2, 3]}` alone as yq does, and leaves the string key `a: {"1": [1, 2, 3]}` alone too, where yq removes the member ([#4749](https://github.com/rust-works/succinctly/issues/4749)).
 A path that goes on past the slice does not pad where it reaches the sequence through a string index (`del(.a."3"[1:][0])`) or through a mapping member (`del(.a[1][3][1:][0])`).
-Two more shapes still differ, both unfixed residuals.
-A stage after the slice that produces no path (`del(.a[3][1:] | select(false))`, `1 as $i | del(.a[3][$i:][])`) leaves the sequence unpadded here, where yq pads it to the index + 1 ([#8675](https://github.com/rust-works/succinctly/issues/8675)).
-A stage after a computed slice of such a target that raises on no input (`1 as $i | del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
+Since [#8675](https://github.com/rust-works/succinctly/issues/8675) a target whose later stages produce no path pads too (`del(.a[3] | select(false))`, `1 as $i | del(.a[3][$i:][])`), along the fields, indices and `[]` ahead of the first other stage, and an `error("z")` after a computed slice of such a target raises as yq's does.
+Some shapes still differ, all unfixed residuals ([#8728](https://github.com/rust-works/succinctly/issues/8728)).
+An index after a filter that passes (`del(.a | select(true) | .[3] | select(false))`) or after a parenthesised union (`del((.a[3], .a[5]) | select(false))`) does not pad here.
+Neither does a target on a document that holds an alias, or one with an array constructor (`del(.a[3] | [])`), where yq also deletes the slot.
+An `error` over an empty context that no computed slice leads to (`del(.a[] | error("z"))` with `a: []`) raises in yq and not here.
 
 The same three sites keep their *eager* shape in yq mode after
 [#2546](https://github.com/rust-works/succinctly/issues/2546) made jq mode's bound pull

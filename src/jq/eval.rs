@@ -89509,6 +89509,31 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
         // #8444: the slice path itself, and no stage after it is evaluated. yq's slice finds no
         // node there, so every later stage runs on nothing and deletes nothing; the walk to the
         // target still pads (`del(.[1].a[$i:][0])` over `[{a: [1, 2]}]` is `[{a: [1, 2]}, null]`).
+        // #8675: but an `error(...)` the walk comes to through navigation alone still raises.
+        let raise = flat[stage_index + 1..]
+            .iter()
+            .map(unwrap_paren)
+            .find(|stage| {
+                !matches!(
+                    stage,
+                    Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. }
+                )
+            })
+            .filter(|stage| {
+                matches!(stage, Expr::Error(Some(message)) if matches!(**message, Expr::Literal(_)))
+            });
+        if let Some(raise) = raise {
+            let flow = eval_each_owned::<S>(
+                raise,
+                &OwnedValue::Null,
+                false,
+                Reentry::Proven,
+                &mut |_| Demand::Continue,
+            );
+            if let Flow::Escaped(control) = flow {
+                return ResolveFlow::Escaped(EvalEscape::from(control));
+            }
+        }
         let optional = matches!(flat[stage_index], Expr::Optional(_));
         if let Some(mut slice) = yq_absent_delete_slice::<S>(&branch.path, &branch.value, optional)
         {
@@ -111284,6 +111309,111 @@ fn vivify_del_null_bracket_targets(path_expr: &Expr, result: &mut OwnedValue) {
     walk(path_expr, result, &mut changed);
 }
 
+/// #8675: yq's walk to a `del()` target pads the sequences it indexes past the end of, whatever
+/// the target's later stages answer: `del(.a[3] | select(false))` over `a: [1]` leaves
+/// `a: [1, null, null, null]`. The path walk can only pad through a path it yields, so a target
+/// with a stage that is not plain navigation is walked here first, along the fields, indices and
+/// `[]` ahead of that stage. `None` when no target pads anything.
+fn yq_del_walk_padded(
+    path_expr: &Expr,
+    root: &OwnedValue,
+) -> Result<Option<OwnedValue>, EvalError> {
+    fn members<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Comma(items) => items.iter().for_each(|item| members(item, out)),
+            Expr::Paren(inner) | Expr::Optional(inner) => members(inner, out),
+            other => out.push(other),
+        }
+    }
+    fn walks(component: &Expr) -> bool {
+        matches!(
+            component,
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+        )
+    }
+    let mut targets = Vec::new();
+    members(path_expr, &mut targets);
+    let mut padded: Option<OwnedValue> = None;
+    for target in targets {
+        let mut steps = Vec::new();
+        flatten_delete_path(target, false, &mut steps);
+        // A target of navigation and slices alone pads as it is deleted. One with an array
+        // constructor is left alone: yq deletes the slot there, which is not modelled here.
+        if steps
+            .iter()
+            .all(|s| walks(&s.component) || s.component.is_slice())
+            || steps.iter().any(|s| matches!(s.component, Expr::Array(_)))
+        {
+            continue;
+        }
+        let ahead = steps.iter().take_while(|s| walks(&s.component)).count();
+        let steps = &steps[..ahead];
+        if yq_del_walk_would_pad(padded.as_ref().unwrap_or(root), steps) {
+            yq_del_walk_pad(padded.get_or_insert_with(|| root.clone()), steps)?;
+        }
+    }
+    Ok(padded)
+}
+
+/// Whether [`yq_del_walk_pad`] would change `value`, asked first so that a walk which pads
+/// nothing copies nothing.
+fn yq_del_walk_would_pad(value: &OwnedValue, steps: &[DeleteStep]) -> bool {
+    let Some((step, rest)) = steps.split_first() else {
+        return false;
+    };
+    match (&step.component, value) {
+        (Expr::Field(name), OwnedValue::Object(map)) => map
+            .get(name)
+            .is_some_and(|next| yq_del_walk_would_pad(next, rest)),
+        (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
+            match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
+                Some(slot) => yq_del_walk_would_pad(&arr[slot], rest),
+                None => *idx >= 0,
+            }
+        }
+        (Expr::Index { idx, .. }, OwnedValue::Null) => *idx >= 0,
+        (Expr::Iterate, OwnedValue::Null) => true,
+        (Expr::Iterate, OwnedValue::Array(arr)) => {
+            arr.iter().any(|next| yq_del_walk_would_pad(next, rest))
+        }
+        (Expr::Iterate, OwnedValue::Object(map)) => {
+            map.values().any(|next| yq_del_walk_would_pad(next, rest))
+        }
+        _ => false,
+    }
+}
+
+/// yq's walk along `steps`, as far as it changes the document: an index extends a sequence, or a
+/// `null`, with `null` up to its slot, and `[]` turns a `null` into an empty sequence. A missing
+/// key is not added, and a field of a `null` leaves it.
+fn yq_del_walk_pad(value: &mut OwnedValue, steps: &[DeleteStep]) -> Result<(), EvalError> {
+    if !yq_del_walk_would_pad(value, steps) {
+        return Ok(());
+    }
+    let Some((step, rest)) = steps.split_first() else {
+        return Ok(());
+    };
+    if matches!(value, OwnedValue::Null) {
+        *value = OwnedValue::array();
+    }
+    match (&step.component, value) {
+        (Expr::Field(name), OwnedValue::Object(map)) => match map.get_mut(name) {
+            Some(next) => yq_del_walk_pad(next, rest),
+            None => Ok(()),
+        },
+        (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
+            yq_del_walk_pad(write_index(arr, *idx, true)?, rest)
+        }
+        (Expr::Iterate, OwnedValue::Array(arr)) => arr
+            .iter_mut()
+            .try_for_each(|next| yq_del_walk_pad(next, rest)),
+        (Expr::Iterate, OwnedValue::Object(map)) => map
+            .iter_mut()
+            .try_for_each(|(_, next)| yq_del_walk_pad(next, rest)),
+        _ => Ok(()),
+    }
+}
+
 /// Builtin: del(path) - delete a single path
 fn builtin_del<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     path_expr: &Expr,
@@ -111428,7 +111558,19 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *before* they are flattened, and both of the flag-shaped exceptions it
     // used to ask its sibling for (#1651's document-root short-circuit,
     // #1764's no-`Untracked::Skip` rule) live there now.
-    let mut resolved = match resolve_del_path_branches::<S>(path_expr, &result) {
+    // #8675: the targets resolve against the document as it was, and are deleted from the one
+    // yq's walk to them has padded. Not with an alias table, whose shared nodes this walk
+    // does not follow.
+    let unpadded = if S::TAG == EvalTag::Yq && !alias_identity::active() {
+        match yq_del_walk_padded(path_expr, &result) {
+            Ok(padded) => padded.map(|padded| core::mem::replace(&mut result, padded)),
+            Err(e) => return suppress_or_raise(e, optional),
+        }
+    } else {
+        None
+    };
+    let walked = unpadded.as_ref().unwrap_or(&result);
+    let mut resolved = match resolve_del_path_branches::<S>(path_expr, walked) {
         Ok(resolved) => resolved,
         // `?` swallows only a genuine error; a halt always escapes — see the
         // matching comment in `eval_assign` (#791).
