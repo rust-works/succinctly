@@ -58984,10 +58984,10 @@ fn test_bound_variable_carries_node_identity_2072() -> Result<()> {
         // Real yq prints `*anc` -- an alias whose anchor is nowhere in the
         // output, which yq itself cannot read back. succinctly never emits
         // that (the anchor-soundness rule, ADR-0017): the alias resolves to
-        // its node's value. `.c` alone prints it as `[1, 2]`; through the
-        // binding the anchor node's flow style is not carried across the
-        // alias, a residue #2072 leaves for a follow-up.
-        (".c as $x | $x", "- 1\n- 2"),
+        // its node's value. `.c` alone prints it as `[1, 2]`, and so does the
+        // binding, which carries the anchor node's flow style across the alias
+        // (#8521).
+        (".c as $x | $x", "[1, 2]"),
         (".a as $x | $x", "1"),
     ] {
         let (output, code) = run_yq_stdin(filter, BOUND_VAR_ANCHOR_DOC_2072, &[])?;

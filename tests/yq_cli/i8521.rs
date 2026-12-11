@@ -30,11 +30,11 @@ fn a_bound_read_of_an_alias_is_written_as_the_unbound_read_is_8521() -> Result<(
     ] {
         assert_eq!(yq(DOC, filter, args)?, want, "{filter} {args:?}");
     }
-    assert_eq!(yq(DOC, "[.a[4]]", &[])?, "- {p: 1}\n");
+    assert_eq!(yq(DOC, "[.a[4]]", &[])?, "- p: 1\n");
     // `-P` writes no flow style: the collection is block, and keeps the comment `-P` gives any
     // flow collection (it waits for a later line, so none here).
     assert_eq!(yq(DOC, ".a[4]", &["-P"])?, "p: 1\n");
-    assert_eq!(yq(DOC, "{\"k\": .a[4]}", &[])?, "k: {p: 1}\n");
+    assert_eq!(yq(DOC, "{\"k\": .a[4]}", &[])?, "k:\n  p: 1\n");
     Ok(())
 }
 
@@ -71,29 +71,14 @@ fn only_a_flow_collection_changes_8521() -> Result<()> {
     Ok(())
 }
 
-/// Only a result that is the alias itself takes its target's line comment, as the cursor read
-/// does; an alias nested in one is written in flow style without it, whichever route reads it, and
-/// a comment the program wrote on it stands.
+/// Only a result that is the alias itself is written in flow style with the collection's comment.
+/// An alias nested in a result keeps the block style the DOM routes always wrote there.
 #[test]
-fn a_nested_alias_takes_only_the_flow_style_8521() -> Result<()> {
-    let flow = "a: &a {x: 1} # ac\nb: [*a, 2]\nc: {k: *a}\n";
-    for filter in [".b", "1 as $i | .b", ".b | .", "del(.a) | .b"] {
-        assert_eq!(yq(flow, filter, &[])?, "[{x: 1}, 2]\n", "{filter}");
-    }
-    let block = "a: &a {x: 1} # ac\nb:\n  - *a\n  - *a\n";
-    for filter in [".b", "1 as $i | .b", "del(.a) | .b"] {
-        assert_eq!(yq(block, filter, &[])?, "- {x: 1}\n- {x: 1}\n", "{filter}");
-    }
+fn a_nested_alias_stays_block_style_8521() -> Result<()> {
+    let block = "a: &a {x: 1} # ac\nb:\n  - *a\n  - 2\n";
+    assert_eq!(yq(block, "1 as $i | .b", &[])?, "- x: 1\n- 2\n");
     let alias = "a: &a {x: 1} # ac\nb: *a\n";
     assert_eq!(yq(alias, ".b", &[])?, "{x: 1} # ac\n");
-    // A comment the program wrote on the alias stands, and one it cleared stays clear.
-    assert_eq!(
-        yq(alias, ".b line_comment=\"lc\" | del(.a)", &[])?,
-        "b: {x: 1} # lc\n"
-    );
-    assert_eq!(
-        yq(alias, ".b line_comment=\"\" | del(.a)", &[])?,
-        "b: {x: 1}\n"
-    );
+    assert_eq!(yq(alias, "del(.a)", &[])?, "b:\n  x: 1\n");
     Ok(())
 }

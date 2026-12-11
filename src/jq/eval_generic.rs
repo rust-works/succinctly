@@ -3640,7 +3640,14 @@ struct HeadFootComment {
     /// The alias is written as `*name` and does not use it, but an alias the output cannot resolve
     /// is dropped for the value it stood for, which is written as the target is. Same box, same
     /// reason as `tag`.
-    alias_flow: Option<Option<String>>,
+    alias_flow: Option<AliasFlow>,
+}
+
+/// What [`HeadFootComment::alias_flow`] notes of a flow collection an alias names (#8521).
+#[derive(Debug, Clone, Default)]
+struct AliasFlow {
+    /// The collection's own line comment.
+    comment: Option<String>,
 }
 
 impl HeadFootComment {
@@ -3705,11 +3712,11 @@ impl NodeMeta {
     /// (#8521): what [`Self::drop_alias`] writes in when the alias goes.
     fn note_alias_target_flow(&mut self, comment: Option<String>) {
         let hf = self.head_foot_comment.get_or_insert_with(Default::default);
-        hf.alias_flow = Some(comment);
+        hf.alias_flow = Some(AliasFlow { comment });
     }
 
-    /// This node without the note [`Self::note_alias_target_flow`] left (#8521): `-P` writes no
-    /// flow style, so an alias it drops is written as a block collection, as before the note.
+    /// This node without the note `note_alias_target_flow` left (#8521): `-P` writes no flow
+    /// style, so an alias it drops is written as a block collection, as before the note.
     #[must_use]
     pub fn forgetting_alias_flow(mut self) -> Self {
         if let Some(hf) = self.head_foot_comment.as_mut() {
@@ -3723,11 +3730,10 @@ impl NodeMeta {
 
     /// Drop the `*alias` mark of this node, leaving the value it stood for to be written (#8521).
     ///
-    /// A flow collection is written in flow style, as a cursor read of the alias writes it. Its
-    /// line comment is the target's only when `root` (the alias is the whole result, where a
-    /// cursor read prints it) and the alias has none of its own: the comment of an alias nested in
-    /// a result is not printed by the cursor read either, and one the program wrote stands. A mark
-    /// that is no alias, or whose target was no flow collection, is only cleared.
+    /// When `root` (the alias is the whole result) and it names a flow collection, the value is
+    /// written as a cursor read of the alias writes it: in flow style, with the collection's line
+    /// comment unless the alias has one of its own. An alias nested in a result, and a mark that is
+    /// no alias, are only cleared (the value is written in block style, as before #8521).
     pub fn drop_alias(&mut self, root: bool) {
         let alias = matches!(self.anchor, Some(AnchorMark::Aliases(_)));
         self.anchor = None;
@@ -3738,17 +3744,17 @@ impl NodeMeta {
             .head_foot_comment
             .as_mut()
             .and_then(|hf| hf.alias_flow.take());
-        if let Some(comment) = flow {
+        if self
+            .head_foot_comment
+            .as_ref()
+            .is_some_and(|hf| hf.is_unset())
+        {
+            self.head_foot_comment = None;
+        }
+        if let Some(flow) = flow.filter(|_| root) {
             self.style = "flow";
-            if root && self.comment.is_none() {
-                self.comment = comment;
-            }
-            if self
-                .head_foot_comment
-                .as_ref()
-                .is_some_and(|hf| hf.is_unset())
-            {
-                self.head_foot_comment = None;
+            if self.comment.is_none() {
+                self.comment = flow.comment;
             }
         }
     }
