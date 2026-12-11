@@ -88,7 +88,11 @@ A node that holds aliases of its own is written with its anchor, and a later ali
 When a node inside the result, or another node written this way, already has that anchor name, the node takes that name with the first free suffix, `x3__1`, which both tools read back: over a chain `x0: &x0 [0]` to `x3: &x3 [*x2, *x2]` and `res: [*x3, &x0 v0, ..., &x3 v3]`, `.res` prints `&x3__1 [&x2__1 [&x1__1 [[0], [0]], *x1__1], *x2__1]` first.
 A key alias is written as the key it names (`key: 1` for `*k : 1`, `.c` over `b: &a xy` / `c: {z: 1, *a : 2}` prints `xy: 2`).
 In yq's default reading a merged source's own `<<` is copied in as data: `.a` over `base: &base {p: 1, q: 2}` / `nested: &nested {<<: *base, n: 5}` / `a: {<<: *nested, p: 7}` lists `"<<": {"p": 1, "q": 2}` under `-o=json`, in yq and in succinctly.
-No YAML text reads back as that, since both tools read a `<<` key as a merge, so succinctly writes `!!merge <<: {p: 1, q: 2}`, a merge written in place that both tools read as merging nothing, and the rest of the value reads back.
+No YAML text reads back as that, since both tools read a `<<` key as a merge, so in YAML output succinctly resolves that merge too and writes every member (`p`, `q`, `n`) ([#8502](https://github.com/rust-works/succinctly/issues/8502)).
+It resolves it as the rest of the mapping is resolved: of a sequence of sources the earlier-listed wins, a member replaces an own key written before the `<<`, and an own key written after it stays.
+A comment on the resolved `<<` goes with it, as for a merge a write resolves.
+This applies to a result that is streamed and to a result printed with its presentation (`-P`, `--arg`, a construction, `del(.base)`).
+A result printed without one still writes the entry as `<<: {p: 1, q: 2}`, which both tools read as merging nothing: a write after a navigation or a pipe (`.a[0] | .z = 9`, `.a[0] | del(.z)`, `.a[0] | sort_keys(.)`) is one, and cannot be told from a `<<` the filter built.
 Each result is judged on its own, as `enforce_anchor_soundness` judges each result: `.a | .[]` over `a: [&b {x: 1}, {<<: *b, z: 3}]` prints the second result with its merge resolved, where yq prints `!!merge <<: *b` after the first result's `&b {x: 1}`.
 The branches of a comma are results of their own too: `.x, .y` and `.[]` over `x: &a {p: 1}` / `y: {q: *a}` print `&a {p: 1}` then `q: {p: 1}`, where yq (and succinctly before #8492) print `q: *a` for the second.
 A result can be split off (`--split-exp`, `split_doc`) or piped on by itself, so a `*a` whose `&a` is in another result is not sound either.
