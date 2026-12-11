@@ -8527,6 +8527,146 @@ fn propagate_assign_copied_presentation(
     }
 }
 
+/// Gives the elements a lone write appends from document nodes those nodes' presentation (#8711):
+/// `.a += .c`, `.a += [.b, .c]` and their `.a = .a + ...` forms. yq appends a clone of each node, so
+/// quoting and comments come with it. A node appended by itself, not as an item of a sequence, takes
+/// the quote style of the target's first item (#7070); a number or boolean keeps its own, where yq
+/// would quote it into a string.
+fn propagate_appended_copy_presentation(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    let (path_expr, right) = match strip_parens(expr) {
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            value: right,
+        } => (path.as_ref(), right.as_ref()),
+        Expr::Assign { path, value: sum } => match strip_parens(sum) {
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } if static_nav_steps(path).is_some_and(|written| {
+                static_nav_steps(left)
+                    .is_some_and(|read| meta_path_of(&read) == meta_path_of(&written))
+            }) =>
+            {
+                (path.as_ref(), right.as_ref())
+            }
+            _ => return,
+        },
+        _ => return,
+    };
+    let resolved_path = resolve_static_steps(path_expr, pristine_value, true);
+    let resolved_right = resolve_static_steps(right, pristine_value, true);
+    let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
+    let right = strip_parens(resolved_right.as_ref().unwrap_or(right));
+    let Some(steps) = static_nav_steps(path_expr) else {
+        return;
+    };
+    let at = meta_path_of(&steps);
+    let (Some(OwnedValue::Array(old)), Some(OwnedValue::Array(new))) = (
+        owned_value_at(pristine_value, &at),
+        owned_value_at(value, &at),
+    ) else {
+        return;
+    };
+    let Some(added) = new.get(old.len()..) else {
+        return;
+    };
+    let node_at = |read: &[TreeStep<'_>]| {
+        owned_value_at(pristine_value, &meta_path_of(read))
+            .zip(comment_tree_at_path(pristine, read))
+    };
+    // Each appended element's value and node, and whether it was appended by itself.
+    let (sources, alone): (Vec<(&OwnedValue, &CommentTree)>, bool) = match right {
+        Expr::Array(items) => {
+            let Some(reads) = static_nav_targets(items, false) else {
+                return;
+            };
+            let Some(sources) = reads.iter().map(|read| node_at(read)).collect() else {
+                return;
+            };
+            (sources, false)
+        }
+        _ => {
+            // Of a comma, yq appends what its last result leaves.
+            let Some((read, node)) = static_nav_targets(right, false)
+                .and_then(|reads| reads.last().and_then(|read| node_at(read)))
+            else {
+                return;
+            };
+            match read {
+                OwnedValue::Array(items) => (
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| (item, node.at_index(i)))
+                        .collect(),
+                    false,
+                ),
+                _ => (vec![(read, node)], true),
+            }
+        }
+    };
+    if sources.len() != added.len() || sources.iter().zip(added).any(|((v, _), a)| *v != a) {
+        return;
+    }
+    let target = comment_tree_at_path(pristine, &steps);
+    // A comment inside a flow collection cannot be written on its element's line.
+    let flow = !old.is_empty() && target.is_some_and(|target| target.style() == "flow");
+    // No node for the target is a sequence with nothing to say: its first item is plain.
+    let first_style =
+        (!old.is_empty()).then(|| target.map_or("", |target| target.at_index(0).meta().style));
+    // A sequence with no presentation of its own has no item nodes, nor may its parents.
+    for depth in 0..=steps.len() {
+        let prefix = &steps[..depth];
+        let (Some(node), Some(held)) = (
+            comment_tree_at_path_or_create_mut(tree, prefix),
+            owned_value_at(value, &meta_path_of(prefix)),
+        ) else {
+            return;
+        };
+        unfold_members(node, held);
+    }
+    let mut steps = steps;
+    for (slot, (read, source)) in (old.len()..).zip(sources) {
+        let mut copy = source.clone();
+        strip_anchor_marks(&mut copy);
+        if alone {
+            match (read, first_style) {
+                (OwnedValue::String(_), Some(style)) => {
+                    // yq writes the restyled string with no `!!str` of its own.
+                    if copy.meta().tag() == Some("!!str") {
+                        let meta = copy.take_meta();
+                        *copy.meta_mut() = meta.with_tag(None);
+                    }
+                    copy.meta_mut().style = style;
+                }
+                // yq writes a mapping appended by itself in block style, its comment elsewhere.
+                (OwnedValue::Object(_), _) => {
+                    copy.meta_mut().style = "";
+                    copy.meta_mut().comment = None;
+                }
+                _ => {}
+            }
+        }
+        if flow {
+            copy.meta_mut().comment = None;
+        }
+        steps.push(TreeStep::Index(slot));
+        if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
+            *node = copy;
+        }
+        steps.pop();
+    }
+}
+
 /// The reads a plain assignment's right side copies into its targets, in the order yq writes
 /// them: the one static read, or, in a lone assignment, a comma of them (`.c = (.a, .b)`, #8071)
 /// that reads no node a target writes, so every read is the node as the document had it.
@@ -13549,6 +13689,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 pristine,
                 comments,
             );
+            propagate_appended_copy_presentation(expr, value, pristine_value, pristine, comments);
         }
     }
 
