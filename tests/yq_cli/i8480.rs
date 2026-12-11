@@ -1,7 +1,7 @@
 //! #8480: yq's `..` visits an alias node and does not go into it, so a `del` of what `..` finds
 //! deletes the anchor's own items once, not once more through each alias. An explicit step does
-//! follow an alias, before the `..` (`.c.k | ..`) or after it (`.. | .[0]`). A selection by `tag`
-//! or `type` reads the alias node itself, whose tag is `""`.
+//! follow an alias, before the `..` (`.c.k | ..`) or after it (`.. | .[0]`). A `del` that selects by
+//! `tag` or `type` reads the alias node itself, whose tag is `""`.
 //! Every row is a live yq v4.53.3 capture (`-o=json -I=0`).
 
 use anyhow::Result;
@@ -13,6 +13,9 @@ const NESTED: &str = "x: &o {p: &i [1, 2], q: 3}\ny: *o\nz: *i\n";
 const MAP: &str = "b: &b {k: [1, 2]}\nc: *b\n";
 const DEEP: &str = "x: &a [[1, 2], 3]\ny: *a\n";
 const TAGS: &str = "x: &a [1, 2]\ny: *a\nz: [3]\n";
+const INNER: &str = "i: &i [1, 2]\no: &o {k: {q: *i}}\ny: *o\n";
+const NAMES: &str = "x: &z 1\ny: *z\na: {k: {m: {}}}\n";
+const ALIASED: &str = "x: &z 1\ny: *z\na: {k: 1}\n";
 
 /// (document, filter, what both print).
 const ROWS: &[(&str, &str, &str)] = &[
@@ -133,6 +136,36 @@ const ROWS: &[(&str, &str, &str)] = &[
         r#"{"x":[1,2],"y":5,"z":[3]}"#,
     ),
     (SEQ, r#"(.. | .[0]?) |= . + 10 | .x"#, r#"[21,2,3]"#),
+    (
+        INNER,
+        r#"(.y.k | .. | select(. == 1)) = 9"#,
+        r#"{"i":[1,2],"o":{"k":{"q":[1,2]}},"y":{"k":{"q":[1,2]}}}"#,
+    ),
+    (
+        INNER,
+        r#"del(.y.k | .. | select(. == 1))"#,
+        r#"{"i":[1,2],"o":{"k":{"q":[1,2]}},"y":{"k":{"q":[1,2]}}}"#,
+    ),
+    (
+        INNER,
+        r#"del(.o.k | .. | select(. == 1))"#,
+        r#"{"i":[1,2],"o":{"k":{"q":[1,2]}},"y":{"k":{"q":[1,2]}}}"#,
+    ),
+    (
+        NAMES,
+        r#"(.. | select(tag == "!!map") | .[] | key) |= upcase"#,
+        r#"{"X":1,"Y":1,"A":{"K":{"M":{}}}}"#,
+    ),
+    (
+        ALIASED,
+        r#"del(.[("" + "a")] | select(tag == "!!map"))"#,
+        r#"{"x":1,"y":1}"#,
+    ),
+    (
+        ALIASED,
+        r#"(.[("" + "a")] | select(tag == "!!map")).k = 2"#,
+        r#"{"x":1,"y":1,"a":{"k":2}}"#,
+    ),
 ];
 
 #[test]

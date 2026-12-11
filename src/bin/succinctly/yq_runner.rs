@@ -9573,14 +9573,15 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // `eval("style")` with `""`: a target whose selection holds one refuses.
     let mut inexact = false;
     // yq's `tag` and `type` of an alias node are `""`, where the owned value answers them from
-    // the anchor's value, so a selection by them on a document with aliases is resolved on the
-    // cursor, whatever tag it is compared with (#8480).
-    let aliases = jq::yq_owned_document::current().aliases_or_merge_keys;
+    // the anchor's value, so a `del()` that selects by them on a document with aliases is
+    // resolved on the cursor, whatever tag it is compared with (#8480). Not a write: the cursor
+    // route names its targets up front, which a write that moves its own targets cannot take.
+    let aliases = deleting && cursor.index().has_aliases();
+    let mut alias_tag = false;
     let filters = navigation.iter().any(|stage| {
         if answers_without_selecting(stage, &is_reader) {
             return false;
         }
-        let mut reads_alias_tag = false;
         let beyond_values = jq::walk::any_subexpr(stage, &mut |e| match e {
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
                 effectful |=
@@ -9600,7 +9601,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                         cond,
                         jq::yq_owned_document::current(),
                     );
-                reads_alias_tag |= aliases
+                alias_tag |= aliases
                     && jq::walk::any_subexpr(cond, &mut |e| {
                         matches!(e, Expr::Builtin(Builtin::Tag | Builtin::Type))
                     });
@@ -9611,10 +9612,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             }
             _ => false,
         });
-        beyond_values
-            || reads_alias_tag
-            || selects_by_node_metadata(stage)
-            || (explicit_tags && selects_by_tag(stage))
+        beyond_values || selects_by_node_metadata(stage) || (explicit_tags && selects_by_tag(stage))
     });
     if effectful {
         return None;
@@ -9640,14 +9638,19 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         && descends
         && jq::yq_owned_document::current().aliases_or_merge_keys
         && navigation.iter().all(|stage| is_pure_navigation(stage));
-    if !(filters || tail_needs_cursor) || fresh_start {
+    // Where only the alias-node tag asks for the cursor, a target it cannot resolve runs as
+    // written, as it did before, instead of refusing.
+    let only_alias_tag = !(filters || tail_needs_cursor);
+    if (only_alias_tag && !alias_tag) || fresh_start {
         return None;
     }
     let navigation_expr = Expr::pipe(navigation.iter().map(|stage| (*stage).clone()).collect());
     let refusal = |why: &str| {
-        Some(Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
-            format!("Invalid path expression: {why}").into(),
-        ))))))
+        (!only_alias_tag).then(|| {
+            Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
+                format!("Invalid path expression: {why}").into(),
+            )))))
+        })
     };
     if inexact {
         return refusal(

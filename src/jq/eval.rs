@@ -2278,12 +2278,27 @@ pub mod alias_identity {
             }
             prefix.push(step);
             let depth = i + 1;
-            if depth >= before && depth < walked_to {
-                if let Some(def) = anchors.get(&key) {
-                    if same_node(doc, &prefix, def) {
-                        return true;
-                    }
-                }
+            if depth >= walked_to {
+                break;
+            }
+            let Some(def) = anchors.get(&key) else {
+                continue;
+            };
+            if !same_node(doc, &prefix, def) {
+                continue;
+            }
+            if depth >= before {
+                return true;
+            }
+            // An explicit step goes through this alias. The table names the aliases inside the
+            // anchor's node by the anchor's position, so the rest of the path is read from there.
+            prefix = def.to_vec();
+            key.clear();
+            if !def
+                .iter()
+                .all(|step| push_step_key(&mut key, step).is_some())
+            {
+                return false;
             }
         }
         false
