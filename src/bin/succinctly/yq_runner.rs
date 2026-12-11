@@ -4403,6 +4403,18 @@ fn is_closed_literal(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` ends in a comparison or a boolean operator, whose result yq builds as a new
+/// node: `.a = (.b == 1)` writes `true` over an `a: True` it equals, as a literal does (#8524).
+/// `//` is not one, it hands on the node it picked.
+fn builds_bool(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => builds_bool(inner),
+        Expr::Pipe(stages) => stages.last().is_some_and(builds_bool),
+        Expr::Compare { .. } | Expr::And(..) | Expr::Or(..) | Expr::Not => true,
+        _ => false,
+    }
+}
+
 /// Whether the filter was parsed with `--jq-extensions`, whose `{name: v}` spells a key as a bare
 /// identifier the AST keeps as a literal key (#8137): [`KeyShape::of`] then knows nothing.
 static JQ_EXTENSION_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4929,7 +4941,7 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
             // looks only at whether the position is a write target. An `=` whose right side is
             // not closed is a `copies` write: the node it copies brings its presentation.
             Expr::Assign { path, value } => {
-                let closed = is_closed_literal(value);
+                let closed = is_closed_literal(value) || builds_bool(value);
                 // `.a = .a + "z"`: the right side reads the same path and adds a string literal.
                 let appends = matches!(
                     strip_parens(value),
@@ -4951,7 +4963,7 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                 push_appending(
                     path,
                     WriteKind::Set,
-                    (is_closed_literal(filter), false),
+                    (is_closed_literal(filter) || builds_bool(filter), false),
                     appends,
                     out,
                 ) && attach_literal_keys(&mut out[before..], filter, KeyWrite::Replace)
@@ -9250,15 +9262,19 @@ fn propagate_assign_spellings(expr: &Expr, value: &OwnedValue, tree: &mut Commen
         };
         // The target is a copy of the source node, so it takes the source's spelling or, when the
         // source has none, none at all: `.c = .a | .c = .b` leaves `c` as `b` was written.
-        let Some(spelling) = comment_tree_at_path_mut(tree, &value_steps)
-            .map(|node| node.meta().spelling().map(str::to_string))
+        let Some(source) =
+            comment_tree_at_path_mut(tree, &value_steps).map(|node| node.meta().clone())
         else {
             continue;
         };
         let Some(written) = owned_value_at(value, &meta_path_of(&path_steps)) else {
             continue;
         };
-        let spelling = spelling.filter(|spelling| spelling_names_value(spelling, written));
+        let spelling = source
+            .spelling()
+            .filter(|spelling| spelling_names_value(spelling, written))
+            .or_else(|| tagged_spelling(&source, written))
+            .map(str::to_string);
         // The value is there (checked above), so a tree that stops short of it (a key the
         // write created under a new mapping) is grown to reach it.
         if let Some(node @ CommentTree::Leaf(_)) =
@@ -9267,6 +9283,67 @@ fn propagate_assign_spellings(expr: &Expr, value: &OwnedValue, tree: &mut Commen
             let meta = node.meta().with_spelling(spelling);
             *node.meta_mut() = meta;
         }
+    }
+}
+
+/// Forget the text of a mis-tagged `!!bool` or `!!null` scalar (#8524) wherever `expr` may have
+/// replaced the node with an equal value, which the reconcile cannot tell from leaving it alone:
+/// `.c = $x` writes `false` over a `c: !!bool maybe` that was false already. Only the writes
+/// listed here are known to leave the other nodes be; after anything else no text is kept.
+fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
+            drop_replaced_tagged_text(inner, tree);
+        }
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                drop_replaced_tagged_text(stage, tree);
+            }
+        }
+        Expr::Comma(branches) => {
+            for branch in branches {
+                drop_replaced_tagged_text(branch, tree);
+            }
+        }
+        Expr::As { body, .. } => drop_replaced_tagged_text(body, tree),
+        Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
+        Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
+        Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
+            Some(steps) => {
+                if let Some(node) = comment_tree_at_path_mut(tree, &steps) {
+                    drop_tagged_text(node);
+                }
+            }
+            None => drop_tagged_text(tree),
+        },
+        Expr::MetaAssign { .. } | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => {}
+        read if static_nav_steps(read).is_some() => {}
+        _ => drop_tagged_text(tree),
+    }
+}
+
+/// [`drop_replaced_tagged_text`] for `tree` and everything under it. A spelling that does name a
+/// value of its tag's type (`!!bool True`) is left to the rules every spelling follows.
+fn drop_tagged_text(tree: &mut CommentTree) {
+    let mistagged = {
+        let meta = tree.meta();
+        meta.spelling().is_some_and(|spelling| {
+            let resolved = resolve_plain_sourced(spelling, false);
+            match meta.tag() {
+                Some("!!bool") => !matches!(resolved, ResolvedScalar::Bool(_)),
+                Some("!!null") => !matches!(resolved, ResolvedScalar::Null),
+                _ => false,
+            }
+        })
+    };
+    if mistagged {
+        let meta = tree.meta().with_spelling(None);
+        *tree.meta_mut() = meta;
+    }
+    match tree {
+        CommentTree::Array(_, items) => items.iter_mut().for_each(drop_tagged_text),
+        CommentTree::Object(_, fields, _) => fields.values_mut().for_each(drop_tagged_text),
+        _ => {}
     }
 }
 
@@ -11752,6 +11829,7 @@ fn apply_meta_assign_writes(
                         .meta()
                         .spelling()
                         .filter(|spelling| spelling_names_value(spelling, node_value))
+                        .or_else(|| tagged_spelling(node.meta(), node_value))
                         .map(str::to_string);
                     if let Some(plain) = spelled.or_else(|| plain_scalar_text(node_value)) {
                         *node_value = OwnedValue::String(plain.into());
@@ -11850,6 +11928,7 @@ fn apply_tag(tag: &str, value: &mut OwnedValue, node: &mut CommentTree) {
             let spelled = current
                 .spelling()
                 .filter(|spelling| spelling_names_value(spelling, scalar))
+                .or_else(|| tagged_spelling(&current, scalar))
                 .map(str::to_string);
             let text = match scalar {
                 OwnedValue::String(s) => Some(s.to_string()),
@@ -13933,6 +14012,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     if presentation_sync_ctx.is_some() {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
+                drop_replaced_tagged_text(pass_expr, comments);
                 propagate_assign_spellings(pass_expr, value, comments);
             }
         }
@@ -16155,7 +16235,13 @@ fn emit_tagged_scalar(
         return None;
     }
     if let Some(tag) = comments.meta().tag() {
-        let quoted = |q: fn(&str) -> String| plain_scalar_text(value).map(|text| q(&text));
+        let written = tagged_spelling(comments.meta(), value);
+        let quoted = |q: fn(&str) -> String| {
+            written
+                .map(str::to_string)
+                .or_else(|| plain_scalar_text(value))
+                .map(|text| q(&text))
+        };
         let text = if let (OwnedValue::String(s), "" | "tagged") = (value, comments.style()) {
             tagged_string_text(s, config, indent, in_flow)?
         } else if let Some(text) = match comments.style() {
@@ -16166,6 +16252,10 @@ fn emit_tagged_scalar(
             _ => None,
         } {
             text
+        } else if let (Some(spelling), "" | "tagged") = (written, comments.style()) {
+            // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
+            // taken a plain node's place, or flow context.
+            tagged_string_text(spelling, config, indent, in_flow)?
         } else {
             // Without the tag (and without a derived one), or it would print twice.
             let style = if comments.style() == "tagged" {
@@ -16267,6 +16357,23 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
         ) => a == *b || (a.is_nan() && b.is_nan()),
         _ => false,
     }
+}
+
+/// The text a `!!bool` or `!!null` node was written with, while the node still holds that type
+/// (#8524). Under these tags any text is a value (`!!bool maybe` is false, `!!null zzz` is
+/// null), and yq writes it back as it was for a node it did not write, where the value alone
+/// would print `false` and `null`. A spelling that names the other boolean is a stale one.
+fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str> {
+    let spelling = meta.spelling()?;
+    let holds = match (meta.tag()?, value) {
+        ("!!null", OwnedValue::Null) => true,
+        ("!!bool", OwnedValue::Bool(b)) => !matches!(
+            resolve_plain_sourced(spelling, false),
+            ResolvedScalar::Bool(other) if other != *b
+        ),
+        _ => false,
+    };
+    holds.then_some(spelling)
 }
 
 /// `tag` then `text`, or the tag alone when there is no text.

@@ -5379,7 +5379,8 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
 /// the user never addressed.
 ///
 /// Only a plain scalar has one worth keeping (a quoted one is a string, which already
-/// travels verbatim), and only a value that resolved to null, a bool or a number.
+/// travels verbatim), and only a value that resolved to null, a bool or a number. The one
+/// quoted scalar kept is a `!!bool` or `!!null` one, whose value does not hold its text (#8524).
 fn source_spelling<C: DocumentCursor>(
     cursor: &C,
     raw: &C::Value,
@@ -5397,7 +5398,13 @@ fn source_spelling<C: DocumentCursor>(
     ) {
         return None;
     }
-    let source = cursor.plain_scalar_source(raw)?;
+    let source = match cursor.plain_scalar_source(raw) {
+        Some(source) => source,
+        None if matches!(cursor.explicit_tag(), Some("!!bool" | "!!null")) => {
+            raw.as_str().filter(|text| !text.contains('\n'))?
+        }
+        None => return None,
+    };
     let canonical = match value {
         OwnedValue::Null => source == "null",
         OwnedValue::Bool(b) => source == if *b { "true" } else { "false" },
