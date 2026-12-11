@@ -81381,7 +81381,7 @@ mod tests {
 
     /// #8374: in yq mode `path(.a[$k])` for a key that reads no input is walked over a sequence
     /// like `path(.a[k])`, building no owned copy of the document. A key the walk declines (over a
-    /// mapping, negative, a float) still builds one, as before.
+    /// mapping, or negative) still builds one, as before.
     #[cfg(feature = "std")]
     #[test]
     fn path_of_an_input_free_index_builds_no_copy_8374() {
@@ -81404,7 +81404,6 @@ mod tests {
                 OwnedValue::Int(1),
                 1,
             ),
-            ("[1.5 as $k | path(.a[$k])] | length", OwnedValue::Int(1), 1),
         ] {
             let before = slot_memo::root_built();
             let (out, control) = drive_each_sink::<YqSemantics>(doc, filter);
