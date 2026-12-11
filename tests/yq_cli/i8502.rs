@@ -154,3 +154,17 @@ fn the_spec_reading_of_merges_is_unchanged_8502() -> Result<()> {
     assert_eq!(out, "- p: 1\n  q: 2\n  r: 3\n  z: 3\n");
     Ok(())
 }
+
+/// A source key's own quoting and comments come with its member, whichever route writes it.
+#[test]
+fn a_member_keeps_its_keys_presentation_8502() -> Result<()> {
+    let input = "base: &base\n  # about p\n  \"p\": 1 # one\n  'q': 2\nmid: &mid\n  <<: *base\n  r: 3\na:\n  <<: *mid\n  z: 3\n";
+    let want = "# about p\n\"p\": 1 # one\n'q': 2\nr: 3\nz: 3\n";
+    assert_eq!(yq(input, ".a", &[])?, want);
+    assert_eq!(yq(input, ".a | .", &[])?, want);
+    assert_eq!(
+        yq(input, "del(.base)", &[])?,
+        "mid: &mid\n  # about p\n  \"p\": 1 # one\n  'q': 2\n  r: 3\na:\n  # about p\n  \"p\": 1 # one\n  'q': 2\n  r: 3\n  z: 3\n"
+    );
+    Ok(())
+}
