@@ -3668,16 +3668,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             }
         };
         for piece in pieces.rev() {
-            // Without the blanks around it (`<[u8]>::trim_ascii` is past clippy's MSRV).
-            let mut line = piece;
+            // Without the indent and a CRLF's `\r`; yq keeps the blanks after the comment.
+            let mut line = piece.strip_suffix(b"\r").unwrap_or(piece);
             while let Some((first, rest)) = line.split_first() {
                 if !first.is_ascii_whitespace() {
-                    break;
-                }
-                line = rest;
-            }
-            while let Some((last, rest)) = line.split_last() {
-                if !last.is_ascii_whitespace() {
                     break;
                 }
                 line = rest;

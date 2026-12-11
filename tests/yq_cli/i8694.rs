@@ -32,6 +32,9 @@ fn comment_above_a_value_below_its_key_8694() -> Result<()> {
             "\"# h\\n\\n# i\\nx\\n\"\n",
         ),
         ("a: # l\n  # h\n  x\n", ".a", "\"# h\\nx\\n\"\n"),
+        // The blanks after a comment stay, and a CRLF's `\r` does not.
+        ("a:\n  # h  \n  x\n", ".a", "\"# h  \\nx\\n\"\n"),
+        ("a:\r\n  # h\r\n  x\r\n", ".a", "\"# h\\nx\\n\"\n"),
         ("a: &q\n  # h\n  x\n", ".a", "\"# h\\n&q x\\n\"\n"),
         ("a:\n  &q\n  # h\n  x\n", ".a", "\"# h\\n&q x\\n\"\n"),
         (
