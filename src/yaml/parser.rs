@@ -10352,11 +10352,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.check_yq_tag_handle(written, start)?;
         }
         // #7234: a tag written with a named handle the document's `%TAG` declared is the tag the
-        // prefix makes, which go-yaml resolves before yq sees it and so prints verbatim.
-        if let Some((_, prefix, suffix)) = self.declared_handle_of(written) {
-            return Ok(yq_tag_spelling(&alloc::format!("!<{prefix}{suffix}>")));
+        // prefix makes, which go-yaml resolves before yq sees it. The writers drop the directive,
+        // so such a tag must not keep its handle (#8757): yq mode refuses one it cannot resolve.
+        match self.resolve_declared_handle(written) {
+            Some(Ok(resolved)) => Ok(spell_resolved_tag(&resolved)),
+            Some(Err(reason)) if self.yq_mode => Err(YamlError::InvalidTag {
+                offset: start,
+                reason,
+            }),
+            _ => Ok(yq_tag_spelling(written)),
         }
-        Ok(yq_tag_spelling(written))
     }
 
     /// The two things go-yaml refuses about a tag's handle (#8680): `!!` or `!name!` with no suffix
@@ -10375,34 +10380,26 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         Err(YamlError::InvalidTag { offset, reason })
     }
 
-    /// `tag` split into a named handle this document declared, its prefix and the suffix after it.
-    /// `None` for every other tag: a verbatim one, `!`, `!!` and a handle no directive declared
-    /// (the primary and secondary handles keep their own meaning), and a suffix with a `%` escape,
-    /// which go-yaml decodes and this does not.
-    fn declared_handle_of<'t>(&self, tag: &'t str) -> Option<(&'t str, &str, &'t str)> {
+    /// The URI a tag written with a named handle this document declared stands for: the prefix and
+    /// the suffix, each with its `%XX` escapes decoded. `None` for every other tag: a verbatim one,
+    /// `!`, `!!` and a handle no directive declared (the primary and secondary handles keep their
+    /// own meaning), and an empty suffix. An escape go-yaml refuses is the error.
+    fn resolve_declared_handle(&self, tag: &str) -> Option<Result<Vec<u8>, &'static str>> {
         if self.tag_prefixes.is_empty() {
             return None;
         }
         let len = tag_handle_len(tag.as_bytes()).filter(|&len| len > 2)?;
         let (handle, suffix) = tag.split_at(len);
-        // An empty suffix is no tag (yq refuses it), a `%` escape is decoded by go-yaml, and it
-        // writes a `!`, `{` or `}` of the resolved URI percent-encoded (`x!y` is `x%21y`), none of
-        // which this reproduces: those tags keep their text.
-        if suffix.is_empty() || suffix.contains(['%', '!', '{', '}']) {
+        if suffix.is_empty() {
             return None;
         }
         let (_, prefix) = self.tag_prefixes.iter().find(|(h, _)| h == handle)?;
-        // A `!` after the first byte (`!!` as a prefix) or a brace is encoded the same way, and a
-        // `%` escape in the prefix is decoded as one in the suffix is.
-        if prefix.contains('%')
-            || prefix
-                .get(1..)
-                .is_some_and(|rest| rest.contains(['!', '{', '}']))
-            || prefix.starts_with(['{', '}'])
-        {
-            return None;
-        }
-        Some((handle, prefix, suffix))
+        let mut uri = Vec::with_capacity(prefix.len() + suffix.len());
+        Some(
+            decode_tag_escapes(prefix, &mut uri)
+                .and_then(|()| decode_tag_escapes(suffix, &mut uri))
+                .map(|()| uri),
+        )
     }
 
     /// Consume any combination of a leading `&anchor` and/or `!tag` before a
@@ -12221,6 +12218,80 @@ fn is_verbatim_tag(bytes: &[u8], start: usize) -> bool {
     bytes.get(start + 1) == Some(&b'<')
 }
 
+/// Append `text` to `uri` with its `%XX` escapes decoded, as go-yaml's `scan_uri_escapes` reads
+/// them (#8757): the escapes of one character are its UTF-8 octets, back to back.
+fn decode_tag_escapes(text: &str, uri: &mut Vec<u8>) -> Result<(), &'static str> {
+    let octet = |at: &[u8]| match at {
+        [b'%', high, low, ..] => {
+            let digit = |b: u8| (b as char).to_digit(16);
+            Some((digit(*high)? * 16 + digit(*low)?) as u8)
+        }
+        _ => None,
+    };
+    let mut rest = text.as_bytes();
+    while let Some(&byte) = rest.first() {
+        if byte != b'%' {
+            uri.push(byte);
+            rest = &rest[1..];
+            continue;
+        }
+        let leading = octet(rest).ok_or("did not find URI escaped octet")?;
+        let width = match leading {
+            0x00..=0x7f => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => return Err("found an incorrect leading UTF-8 octet"),
+        };
+        uri.push(leading);
+        rest = &rest[3..];
+        for _ in 1..width {
+            let trailing = octet(rest).ok_or("did not find URI escaped octet")?;
+            if trailing & 0xc0 != 0x80 {
+                return Err("found an incorrect trailing UTF-8 octet");
+            }
+            uri.push(trailing);
+            rest = &rest[3..];
+        }
+    }
+    Ok(())
+}
+
+/// The spelling yq writes for the tag URI `uri`, with no directive left to lean on (#8757): `!!x`
+/// for a core or `!!` one, `!x` for a local one and `!<uri>` for the rest, percent-encoding what
+/// go-yaml's emitter encodes. yq leaves `,`, `[` and `]` bare in the two shorthand forms, where
+/// neither it nor this can read them back, so those are encoded too.
+fn spell_resolved_tag(uri: &[u8]) -> String {
+    let after = |prefix: &str| {
+        uri.strip_prefix(prefix.as_bytes())
+            .filter(|rest| !rest.is_empty())
+    };
+    let (open, rest, close) =
+        if let Some(core) = after("tag:yaml.org,2002:").or_else(|| after("!!")) {
+            ("!!", core, "")
+        } else if let Some(local) = after("!") {
+            ("!", local, "")
+        } else {
+            ("!<", uri, ">")
+        };
+    let mut spelled = String::from(open);
+    for &byte in rest {
+        if byte.is_ascii_alphanumeric()
+            || b"-_;/?:@&=+$.~*'()".contains(&byte)
+            || (!close.is_empty() && b",[]".contains(&byte))
+        {
+            spelled.push(byte as char);
+        } else {
+            spelled.push('%');
+            for nibble in [byte >> 4, byte & 0xf] {
+                spelled.push(b"0123456789ABCDEF"[usize::from(nibble)] as char);
+            }
+        }
+    }
+    spelled.push_str(close);
+    spelled
+}
+
 /// A tag as yq spells it (#7139): a verbatim tag of the core schema is its `!!` form
 /// (`!<tag:yaml.org,2002:str>` is `!!str`) and one of the local namespace its `!` form (`!<!foo>`
 /// is `!foo`); every other verbatim tag (`!<!>`, `!<foo>`, `!<tag:example.com,2000:t>`) and every
@@ -13412,9 +13483,9 @@ mod tests {
         }
     }
 
-    /// #7234: a tag written with a declared handle is the verbatim tag its prefix makes; a `%`
-    /// escape, `!` or a brace in the suffix, a `%` escape in the prefix and the primary and
-    /// secondary handles keep their text.
+    /// #7234, #8757: a tag written with a declared handle is the tag its prefix makes, with the
+    /// escapes of both decoded and what go-yaml encodes written encoded; the primary and secondary
+    /// handles keep their text.
     #[test]
     fn declared_handles_resolve_per_document_7234() {
         let doc = b"%TAG !e! tag:e.com,2000:\n%TAG !f! a%20b:\n---\na: !e!x 1\nb: !e!a%20b 2\n\
@@ -13423,8 +13494,55 @@ mod tests {
         let tags: Vec<&str> = index.tags.values().map(String::as_str).collect();
         assert_eq!(
             tags,
-            ["!<tag:e.com,2000:x>", "!e!a%20b", "!!str", "!f!x", "!e!p!q"]
+            [
+                "!<tag:e.com,2000:x>",
+                "!<tag:e.com,2000:a%20b>",
+                "!!str",
+                "!<a%20b:x>",
+                "!<tag:e.com,2000:p%21q>"
+            ]
         );
+    }
+
+    /// #8757: an escape go-yaml refuses in a resolved tag is refused in yq mode, where keeping the
+    /// handle would write a tag whose directive is gone; the loader keeps its text.
+    #[test]
+    fn yq_mode_refuses_a_bad_escape_under_a_declared_handle_8757() {
+        for (suffix, reason) in [
+            ("a%zz", "did not find URI escaped octet"),
+            ("a%4", "did not find URI escaped octet"),
+            ("a%C3b", "did not find URI escaped octet"),
+            ("a%FF", "found an incorrect leading UTF-8 octet"),
+            ("a%80", "found an incorrect leading UTF-8 octet"),
+            ("a%C3%41", "found an incorrect trailing UTF-8 octet"),
+        ] {
+            let doc = alloc::format!("%TAG !e! t:\n---\na: !e!{suffix} 1\n");
+            let err = build_semi_index_yq(doc.as_bytes()).unwrap_err();
+            assert!(
+                matches!(err, YamlError::InvalidTag { reason: r, .. } if r == reason),
+                "{suffix}: {err:?}"
+            );
+            let index = build_semi_index(doc.as_bytes()).unwrap();
+            let tags: Vec<&str> = index.tags.values().map(String::as_str).collect();
+            assert_eq!(tags, [alloc::format!("!e!{suffix}")]);
+        }
+    }
+
+    /// #8757: each resolved URI is spelled by what it starts with.
+    #[test]
+    fn a_resolved_tag_uri_is_spelled_without_a_directive_8757() {
+        for (uri, spelled) in [
+            (&b"tag:yaml.org,2002:str"[..], "!!str"),
+            (b"!!str", "!!str"),
+            (b"!local", "!local"),
+            (b"!!", "!%21"),
+            (b"!a!b,c[d]", "!a%21b%2Cc%5Bd%5D"),
+            (b"x:a,[]{}!#%", "!<x:a,[]%7B%7D%21%23%25>"),
+            (b"-_;/?:@&=+$.~*'()", "!<-_;/?:@&=+$.~*'()>"),
+            (b"x:\xc3\xa9 \n\x00", "!<x:%C3%A9%20%0A%00>"),
+        ] {
+            assert_eq!(spell_resolved_tag(uri), spelled, "{uri:?}");
+        }
     }
 
     /// #8680: go-yaml refuses a handle with no suffix and a named handle the document's own
