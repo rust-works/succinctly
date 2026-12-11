@@ -213,6 +213,19 @@ converted (`i6920`, `i7024`, `i7024_many_files`, `i7024_pipe`, `i7024_raw`, `i70
 `i7449`, `i7480`, `i7522`, `i7554`, `i7750` and `i7753` among them still run the shipped window in
 a debug build, so `cargo test` runs each route's shipped constants end to end.
 
+Every loop is refused after 2^24 rounds (`MAX_LOOP_ROUNDS`: `while`/`until`, the shipped tail
+loops and the call machine's round and segment caps), so a CLI test of that boundary runs 2^24
+rounds, minutes in an unoptimised build, on the machine and again on the shipped evaluators. A
+**debug build** reads a smaller cap from `SUCCINCTLY_DEBUG_LOOP_ROUNDS` (131072 to 16777216;
+`path_mode::set_loop_rounds`, #8698), which moves all of those caps together, and the shipped
+evaluators' child takes the same cap (`run_jq_shipped_at_rounds`). Like the window knob it is
+compiled out of a release build and refused at exit 2 when unusable. A test of a loop cap should
+derive its bounds from `TEST_LOOP_ROUNDS` (2^17 in a debug build, 2^24 in a release one) and run
+the binary through `at_test_loop_rounds`, as `tests/jq_cli/i8060.rs` and the first test of
+`i7977_budget.rs` do. A row that must stay below a shipped cap keeps the shipped one: the cap is
+the whole process's, so a loop of four million rounds that answers at 2^24 is refused at 2^17. The
+range cap (`MAX_RANGE_TOTAL`, also 2^24) does not follow it.
+
 The windowed routes' differential fuzz, `scripts/jq-windowed-file-fuzz.py`, needs an oracle that reads the
 input whole however the gates change, so `SUCCINCTLY_DEBUG_JQ_WHOLE_FILE=1` (any non-empty value but `0`) has
 a run decline every windowed gate (a regular file, a `/dev/fd/N` descriptor, standard input as a file or a pipe,

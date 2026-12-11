@@ -7,21 +7,34 @@
 //! the machine declined cannot pass. jq spins or runs out of memory on every row (an ADR-0018 rule
 //! 4(c) divergence recorded in `docs/compliance/jq/limitations.md`). The machine has no bound on a
 //! loop's outputs (#8064, `i8064.rs`).
+//!
+//! The rows refused at the round cap run at [`TEST_LOOP_ROUNDS`] on both sides (#8698): 2^17
+//! rounds in a debug build, where the shipped 2^24 took minutes, and 2^24 in a release build. The
+//! rows that must stay below a shipped cap, and those that pin the memory and byte bounds, keep
+//! the shipped caps.
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::Result;
 
-use crate::{run_jq_shipped, spawn_with_signal_retry, succinctly_bin};
+use crate::{
+    at_test_loop_rounds, run_jq_shipped, run_jq_shipped_at_rounds, spawn_with_signal_retry,
+    succinctly_bin, TEST_LOOP_ROUNDS,
+};
 
 const LOG: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_LOG";
 const MEMORY: &str = "SUCCINCTLY_DEBUG_CALL_MACHINE_MEMORY_LIMIT";
 
 /// `(stdout, stderr, exit, decisions)` of `succinctly jq -nc <filter>`, under the shell prefix
-/// `limit` (`ulimit ...`) when there is one. `decisions` holds the decision log's `taken` and
-/// `declined` lines.
-fn run(filter: &str, limit: Option<&str>, dir: &Path) -> Result<(String, String, i32, String)> {
+/// `limit` (`ulimit ...`) when there is one, and at [`TEST_LOOP_ROUNDS`] when `small_cap`.
+/// `decisions` holds the decision log's `taken` and `declined` lines.
+fn run(
+    filter: &str,
+    limit: Option<&str>,
+    small_cap: bool,
+    dir: &Path,
+) -> Result<(String, String, i32, String)> {
     let log = dir.join("decisions.log");
     let (output, exit) = spawn_with_signal_retry(
         || {
@@ -42,6 +55,9 @@ fn run(filter: &str, limit: Option<&str>, dir: &Path) -> Result<(String, String,
                 }
             };
             command.env(LOG, &log);
+            if small_cap {
+                at_test_loop_rounds(&mut command);
+            }
             // These rows pin the round cap and the control-state budget, so the memory limit
             // (#8064, `i8064.rs`), which a collector can meet first on one platform and not on
             // another, is lifted out of their way. Under an address-space cap it is the computed
@@ -78,10 +94,10 @@ fn run(filter: &str, limit: Option<&str>, dir: &Path) -> Result<(String, String,
 }
 
 /// `filter` is taken by the machine and refused with exactly `error` at exit 5, as the shipped
-/// evaluators refuse it (`run_jq_shipped`).
+/// evaluators refuse it (`run_jq_shipped`), both at [`TEST_LOOP_ROUNDS`].
 fn assert_refused_as_shipped(filter: &str, error: &str, dir: &Path) -> Result<()> {
     let want = format!("jq: error (at <unknown>): {error}\n");
-    let (stdout, stderr, exit, decisions) = run(filter, None, dir)?;
+    let (stdout, stderr, exit, decisions) = run(filter, None, true, dir)?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         ("", want.as_str(), 5),
@@ -91,7 +107,8 @@ fn assert_refused_as_shipped(filter: &str, error: &str, dir: &Path) -> Result<()
         !decisions.is_empty() && decisions.lines().all(|l| l == "taken"),
         "{filter}: {decisions:?}"
     );
-    let (stdout, stderr, exit) = run_jq_shipped(&["-nc", filter], None)?;
+    let (stdout, stderr, exit) =
+        run_jq_shipped_at_rounds(&["-nc", filter], None, Some(TEST_LOOP_ROUNDS))?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), exit),
         ("", want.as_str(), 5),
@@ -164,7 +181,12 @@ fn a_loop_that_never_deepens_is_refused_as_the_shipped_evaluators_refuse_it_7977
         assert_refused_as_shipped(filter, error, dir.path())?;
     }
     // A consumer that stops is not charged for what it never asks for.
-    let (stdout, stderr, exit, _) = run("first(def f: ., (. + 1 | f); 0 | f)", None, dir.path())?;
+    let (stdout, stderr, exit, _) = run(
+        "first(def f: ., (. + 1 | f); 0 | f)",
+        None,
+        true,
+        dir.path(),
+    )?;
     assert_eq!((stdout.as_str(), exit), ("0\n", 0), "{stderr}");
     Ok(())
 }
@@ -173,6 +195,8 @@ fn a_loop_that_never_deepens_is_refused_as_the_shipped_evaluators_refuse_it_7977
 /// the memory the process holds and its loops: what `[...]` holds here is within the memory limit
 /// (`[range(1e7), range(1e7)]`, which jq 1.7.1 answers in 1.18 GB), a `repeat` a consumer can stop
 /// is not bounded, and recursion through a closure that does not compose is not a closure chain.
+/// These rows run at the shipped caps: the `until` and `while` rows' four million rounds are past
+/// [`TEST_LOOP_ROUNDS`] in a debug build.
 #[test]
 fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -192,7 +216,7 @@ fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
             "4000000\n",
         ),
     ] {
-        let (stdout, stderr, exit, decisions) = run(filter, None, dir.path())?;
+        let (stdout, stderr, exit, decisions) = run(filter, None, false, dir.path())?;
         assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
         assert!(
             !decisions.is_empty() && decisions.lines().all(|l| l == "taken"),
@@ -224,7 +248,7 @@ fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
             "18000\n",
         ),
     ] {
-        let (stdout, stderr, exit, _) = run(filter, None, dir.path())?;
+        let (stdout, stderr, exit, _) = run(filter, None, false, dir.path())?;
         assert_eq!((stdout.as_str(), exit), (want, 0), "{filter}: {stderr}");
     }
     Ok(())
@@ -237,7 +261,7 @@ fn the_machine_answers_what_the_shipped_evaluators_answer_7977() -> Result<()> {
 fn a_recursion_past_the_byte_budget_is_refused_7977() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for filter in ["def f: [f]; f", "def f(n): f(n + 1) + 1; f(0)"] {
-        let (stdout, stderr, exit, decisions) = run(filter, None, dir.path())?;
+        let (stdout, stderr, exit, decisions) = run(filter, None, false, dir.path())?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), exit),
             (
@@ -288,7 +312,7 @@ fn the_machine_refuses_under_a_capped_address_space_and_at_the_thread_limit_7977
             "[def f: {a: ([range(100)] | tostring)}, (. + 1 | f); 0 | f] | length",
             "reduce (def f: ., (. + 1 | f); 0 | f) as $x (null; [$x, [range(100)], .]) | length",
         ] {
-            let (stdout, stderr, exit, decisions) = run(filter, Some(&limit), dir.path())?;
+            let (stdout, stderr, exit, decisions) = run(filter, Some(&limit), false, dir.path())?;
             assert_eq!(
                 (stdout.as_str(), exit),
                 ("", 5),

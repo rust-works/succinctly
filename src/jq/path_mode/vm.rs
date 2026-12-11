@@ -2803,8 +2803,13 @@ fn run_limits() -> Limits {
     } else {
         super::super::eval::native_stack_reach().map_or(BUDGET, |reach| reach.min(BUDGET))
     };
+    // The round and segment caps are one (`MAX_LOOP_SEGMENTS`), lowered together by a test
+    // (`set_loop_rounds`, #8698).
+    let rounds = loop_rounds() as u32;
     Limits {
         bytes,
+        rounds,
+        segments: rounds,
         collected: COLLECTED.load(Ordering::Relaxed),
         memory,
         lazy: pending.then_some(make_probe as fn() -> Option<MemoryProbe>),

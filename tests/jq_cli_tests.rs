@@ -681,7 +681,41 @@ fn run_jq_full(args: &[&str], input: Option<&str>) -> Result<(String, String, i3
 /// (at <stdin>:N): ...` over input) and makes the exit status 5. It has no input queue (`input`,
 /// `inputs`).
 fn run_jq_shipped(args: &[&str], input: Option<&str>) -> Result<(String, String, i32)> {
-    let (_dir, mut child, answer) = shipped_child(args, input)?;
+    run_jq_shipped_at_rounds(args, input, None)
+}
+
+/// The round cap a test of a loop cap runs at (#8698): 2^17 in a debug build, which reads it from
+/// [`LOOP_ROUNDS_ENV`] ([`at_test_loop_rounds`]), and the shipped 2^24 in a release build, which
+/// compiles that variable out. The CLI and this binary are built with the same profile, so a
+/// test's expected answers hold in both.
+const TEST_LOOP_ROUNDS: usize = if cfg!(debug_assertions) {
+    1 << 17
+} else {
+    1 << 24
+};
+
+/// The variable a debug `succinctly jq` reads every loop's round cap from (#8698).
+const LOOP_ROUNDS_ENV: &str = "SUCCINCTLY_DEBUG_LOOP_ROUNDS";
+
+/// `command` with [`TEST_LOOP_ROUNDS`] as its round cap (a debug build; a release build runs at
+/// the shipped cap, which is [`TEST_LOOP_ROUNDS`] there).
+fn at_test_loop_rounds(command: &mut Command) -> &mut Command {
+    if cfg!(debug_assertions) {
+        command.env(LOOP_ROUNDS_ENV, TEST_LOOP_ROUNDS.to_string());
+    }
+    command
+}
+
+/// [`run_jq_shipped`] with every loop's round cap set to `rounds` in the child
+/// (`path_mode::set_loop_rounds`, #8698), as `SUCCINCTLY_DEBUG_LOOP_ROUNDS` sets it in a debug
+/// `succinctly jq`, so a test compares the shipped evaluators with the machine at one small cap;
+/// `None` keeps the shipped 2^24.
+fn run_jq_shipped_at_rounds(
+    args: &[&str],
+    input: Option<&str>,
+    rounds: Option<usize>,
+) -> Result<(String, String, i32)> {
+    let (_dir, mut child, answer) = shipped_child(args, input, rounds)?;
     let output = child.output()?;
     shipped_answer(output.status, &output.stdout, &output.stderr, &answer)
 }
@@ -695,7 +729,7 @@ fn run_jq_shipped_within(
     input: Option<&str>,
     limit: std::time::Duration,
 ) -> Result<(String, String, i32)> {
-    let (dir, mut child, answer) = shipped_child(args, input)?;
+    let (dir, mut child, answer) = shipped_child(args, input, None)?;
     // To files, not pipes: nothing reads a pipe while this waits, and a child that fills one would
     // stall until the deadline.
     let stdout_path = dir.path().join("stdout");
@@ -743,10 +777,12 @@ fn run_jq_shipped_within(
 const SHIPPED_PAST_ITS_DEADLINE: i32 = -4;
 
 /// [`run_jq_shipped`]'s child, not yet started: the directory holding its request (dropped, it is
-/// removed), the command, and the file the child writes its answer to.
+/// removed), the command, and the file the child writes its answer to. `rounds` is the round cap
+/// the child sets ([`run_jq_shipped_at_rounds`]).
 fn shipped_child(
     args: &[&str],
     input: Option<&str>,
+    rounds: Option<usize>,
 ) -> Result<(tempfile::TempDir, Command, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
     let answer = dir.path().join("answer.json");
@@ -759,6 +795,7 @@ fn shipped_child(
             "args": args,
             "input": input,
             "answer": answer.to_string_lossy(),
+            "rounds": rounds,
         })
         .to_string(),
     )?;
@@ -862,6 +899,10 @@ fn shipped_evaluator_child() -> Result<()> {
     );
     let input = request["input"].as_str().map(String::from);
     let program = program.clone();
+    if let Some(rounds) = request["rounds"].as_u64() {
+        succinctly::jq::path_mode::set_loop_rounds(usize::try_from(rounds)?)
+            .map_err(|range| anyhow::anyhow!("{rounds} rounds is outside {range:?}"))?;
+    }
     succinctly::jq::set_call_machine(false);
     // The machine is off, so it decides and compiles nothing: an event would mean the run reached
     // it after all, and the pin would no longer pin the shipped evaluators.
