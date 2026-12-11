@@ -15129,7 +15129,7 @@ fn write_result<W: Write>(
         // data to tell the two cases apart.
         let (body, trailing) = if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
             let with_own_comment = if is_flow_safe(value, comments) {
-                format!("{body}{}", trailing_comment_suffix(comments, ""))
+                with_trailing_comment(body, &trailing_comment_suffix(comments, ""))
             } else {
                 append_own_comment_line(body, comments.own(), "")
             };
@@ -15145,7 +15145,7 @@ fn write_result<W: Write>(
             // #7093: a scalar printed as a node keeps its line comment (`x # c`); its foot comment, as
             // for any scalar root, is still not printed.
             (
-                format!("{body}{}", trailing_comment_suffix(comments, "")),
+                with_trailing_comment(body, &trailing_comment_suffix(comments, "")),
                 String::new(),
             )
         } else {
@@ -15194,8 +15194,11 @@ fn write_result<W: Write>(
             }
         }
         // #8749: as in `NulCheckedSink`, a kept block scalar at the end keeps its last line.
+        // A raw scalar's own last line break is not one.
         if config.nul_output
-            && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+            && (matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+                || (WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+                    && opens_block_scalar(&body)))
             && [&trailing, &body]
                 .into_iter()
                 .find(|part| !part.is_empty())
