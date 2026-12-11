@@ -1839,22 +1839,16 @@ pub fn validate_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> Resul
     result
 }
 
-/// [`validate_cursor`] for a value about to be streamed rather than materialized (#8513).
+/// [`validate_cursor`] for values about to be streamed rather than materialized (#8513): each of
+/// `cursors` in turn, to the first failure.
 ///
 /// The streaming writers have no depth limit, so on a thread with a registered stack
 /// ([`with_stack_budget`](super::with_stack_budget)) the walk goes past [`MAX_NESTING_DEPTH`]
 /// while it has used little of that stack, leaving the rest for the writers; without one it stops
 /// there, as [`validate_cursor`] does. A refusal past the ceiling still names the ceiling.
-pub fn validate_streamed_cursor<S: EvalSemantics, C: DocumentCursor>(
-    cursor: &C,
-) -> Result<(), EvalError> {
-    validate_streamed_cursors::<S, C>(core::iter::once(cursor))
-}
-
-/// [`validate_streamed_cursor`] over each of `cursors` in turn, to the first failure.
 ///
-/// An alias's target is walked once for all of them, not at each alias that names it, unless a
-/// later one is deeper (#8775): over `aN: &aN [*a(N-1), *a(N-1)]` the walk doubled with each line.
+/// An alias's target is not walked again for another alias, in this cursor or a later one, unless
+/// that alias is deeper (#8775): over `aN: &aN [*a(N-1), *a(N-1)]` the walk doubled with each line.
 pub fn validate_streamed_cursors<'c, S: EvalSemantics, C: DocumentCursor + 'c>(
     cursors: impl IntoIterator<Item = &'c C>,
 ) -> Result<(), EvalError> {
