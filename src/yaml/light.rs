@@ -4517,6 +4517,7 @@ fn transcode_double_quoted_to_json(
                     b'\\' => output.push_str("\\\\"),
                     b'/' => output.push('/'),
                     b' ' => output.push(' '),
+                    b'\'' if !json_sourced => output.push('\''), // go-yaml (#8759)
                     // YAML escapes that need JSON \uXXXX encoding
                     b'0' => output.push_str("\\u0000"),
                     b'a' => output.push_str("\\u0007"), // bell
@@ -5456,6 +5457,10 @@ fn stream_transcode_double_quoted_to_json<Out: core::fmt::Write>(
                         .map_err(|_| YamlStringError::InvalidUtf8)?,
                     b' ' => out
                         .write_char(' ')
+                        .map_err(|_| YamlStringError::InvalidUtf8)?,
+                    // go-yaml (#8759)
+                    b'\'' if !json_sourced => out
+                        .write_char('\'')
                         .map_err(|_| YamlStringError::InvalidUtf8)?,
                     b'0' => out
                         .write_str("\\u0000")
@@ -9077,6 +9082,9 @@ fn decode_double_quoted(bytes: &[u8], json_sourced: bool) -> Result<String, Yaml
                     b'e' => result.push('\x1B'), // escape
                     b' ' => result.push(' '),
                     b'"' => result.push('"'),
+                    // Not a YAML 1.2 escape, but go-yaml (yq's reader) takes it (#8759); a
+                    // JSON string has no such escape in yq either.
+                    b'\'' if !json_sourced => result.push('\''),
                     b'/' => result.push('/'),
                     b'\\' => result.push('\\'),
                     b'N' => result.push('\u{0085}'), // next line
@@ -17186,6 +17194,35 @@ mod tests {
                 json_sourced: false,
             };
             assert_eq!(s.as_str(), Err(YamlStringError::InvalidEscape), "{text}");
+        }
+    }
+
+    /// go-yaml reads `\'` in a double-quoted scalar, which YAML 1.2 does not define; a JSON
+    /// string keeps refusing it, as yq's JSON reader does. All three decoders agree.
+    #[test]
+    fn test_decode_double_quoted_single_quote_escape_8759() {
+        for (json_sourced, accepted) in [(false, true), (true, false)] {
+            let text: &[u8] = br#""x\'y\'""#;
+            let s = YamlString::DoubleQuoted {
+                text,
+                start: 0,
+                json_sourced,
+            };
+            let body = &text[1..text.len() - 1];
+            let mut transcoded = String::new();
+            let mut streamed = String::new();
+            let a = transcode_double_quoted_to_json(&mut transcoded, body, json_sourced);
+            let b = stream_transcode_double_quoted_to_json(&mut streamed, body, json_sourced);
+            if accepted {
+                assert_eq!(s.as_str().unwrap(), "x'y'");
+                assert_eq!((a, b), (Ok(()), Ok(())));
+                assert_eq!(transcoded, r#""x'y'""#);
+                assert_eq!(streamed, transcoded);
+            } else {
+                assert_eq!(s.as_str(), Err(YamlStringError::InvalidEscape));
+                assert_eq!(a, Err(YamlStringError::InvalidEscape));
+                assert_eq!(b, Err(YamlStringError::InvalidEscape));
+            }
         }
     }
 
