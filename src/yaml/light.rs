@@ -438,7 +438,7 @@ pub struct YamlCursor<'a, W = Vec<u64>> {
 
 /// The bp position of the first document's content node: the virtual root
 /// sequence opens at 0 and its first child follows immediately (#2795).
-const FIRST_DOCUMENT_BP: usize = 1;
+pub(super) const FIRST_DOCUMENT_BP: usize = 1;
 
 impl<W> Clone for YamlCursor<'_, W> {
     fn clone(&self) -> Self {
@@ -578,7 +578,22 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if !self.index.has_standalone_comments() {
             return Ok(false);
         }
-        write_foot_comment_lines(out, indent, self.text, self.index.get_foot_comments(bp))
+        let ranges = self.index.get_foot_comments(bp);
+        // #8682: the block moved from a textless null document's head keeps its blank lines.
+        if bp == FIRST_DOCUMENT_BP
+            && !ranges.is_empty()
+            && YamlCursor::new(self.index, self.text, bp).is_null_without_text()
+        {
+            for line in head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom()) {
+                out.write_char('\n')?;
+                if !line.is_empty() {
+                    out.write_str(indent)?;
+                    out.write_str(&line)?;
+                }
+            }
+            return Ok(true);
+        }
+        write_foot_comment_lines(out, indent, self.text, ranges)
     }
 
     /// [`Self::write_head_comments_at`] for a sequence item, reading both
@@ -635,8 +650,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// comment lines starting before this offset were printed by
     /// [`write_yq_header`] and must not print again as any node's head.
     #[inline]
-    fn header_end(&self) -> usize {
+    pub(super) fn header_end(&self) -> usize {
         self.index.yq_header(|| yq_header_len(self.text)).0
+    }
+
+    /// Whether this is a document whose `null` is written by no text at all (#8682).
+    pub(super) fn is_null_without_text(&self) -> bool {
+        self.is_document_content() && matches!(self.value(), YamlValue::Null)
     }
 
     /// Where the blank lines under a comment block ending at `block_end` are counted to, for a
@@ -3886,7 +3906,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.canonicalize_numbers() || self.index.synthesized_empty() {
             return 0;
         }
-        let offset = self.yq_mark_position();
+        self.yq_line_at(self.yq_mark_position())
+    }
+
+    /// `line` as yq numbers the byte offset `offset`.
+    fn yq_line_at(&self, offset: usize) -> usize {
         let (line, _) = self.index.to_line_column(offset, self.text);
         let (lines, _) = self
             .index
@@ -3903,9 +3927,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.canonicalize_numbers() || self.index.synthesized_empty() {
             return 0;
         }
-        let offset = self.yq_mark_position();
         // go-yaml marks an empty block sequence item's null one column past its `-` (#8663).
         let past_dash = usize::from(self.is_empty_block_sequence_item());
+        self.yq_column_at(self.yq_mark_position()) + past_dash
+    }
+
+    /// `column` as yq numbers the byte offset `offset`.
+    fn yq_column_at(&self, offset: usize) -> usize {
         // After a NEL, LS or PS on this line, the column counts from there (#8703).
         let breaks = self.index.unicode_break_ends(self.text);
         let before = breaks.partition_point(|&end| end <= offset);
@@ -3916,11 +3944,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     .iter()
                     .filter(|byte| (**byte & 0xC0) != 0x80)
                     .count();
-                return 1 + characters + past_dash;
+                return 1 + characters;
             }
         }
         let (line, column) = self.index.to_line_char_column(offset, self.text);
-        let column = column + past_dash;
         let (lines, columns) = self
             .index
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
@@ -3996,8 +4023,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.property_start(self.bp_pos).is_some() {
             return None;
         }
-        let super::parser::EmptyDocument::EndsAt(end) = end else {
-            return Some((0, 0));
+        let end = match end {
+            super::parser::EmptyDocument::EndsAt(end) => end,
+            super::parser::EmptyDocument::MarkedAt(at) => return Some(self.yq_offset_position(at)),
+            super::parser::EmptyDocument::MadeUp => return Some((0, 0)),
         };
         // `--- # c` is header here whether or not the index is marked slurped
         // (`YamlIndex::mark_slurped_header`): the unmarked texts that read a header are transcoded
@@ -4024,6 +4053,16 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
         let breaks = self.yq_unicode_breaks_before(end.min(self.text.len()), lines);
         Some(((line.saturating_sub(lines) + breaks).max(1), 1))
+    }
+
+    /// yq's `line` and `column` of the byte offset `at`, which go-yaml marks a node with no text
+    /// at (#8709). The end of the text is on the last line, or after a final line break on the next.
+    fn yq_offset_position(&self, at: usize) -> (usize, usize) {
+        // A final `\n` or `\r` opens a line the index does not hold.
+        if at >= self.text.len() && matches!(self.text.last(), Some(b'\n' | b'\r')) {
+            return (self.yq_line_at(self.text.len()) + 1, 1);
+        }
+        (self.yq_line_at(at), self.yq_column_at(at))
     }
 
     /// Get the 0-indexed document position in a multi-document stream.
@@ -10850,15 +10889,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn foot_comment(&self) -> Vec<String> {
-        YamlCursor::foot_comment(self)
-            .map(ToString::to_string)
+        DocumentCursor::foot_comment_raw(self)
+            .into_iter()
+            .map(|raw| match raw.strip_prefix("# ") {
+                Some(text) => text.to_string(),
+                None => raw,
+            })
             .collect()
     }
 
     #[inline]
     fn head_comment_raw(&self) -> Vec<String> {
-        // Not a plain `YamlCursor::head_comment_raw(self).collect()` (unlike
-        // `foot_comment_raw` just below): that inherent iterator only ever
+        // Not a plain `YamlCursor::head_comment_raw(self).collect()`: that
+        // inherent iterator only ever
         // yields the stored `#` lines themselves, with no way to tell the
         // DOM route's `NodeMeta` seed (`to_owned_with_comments_at_depth`)
         // about an interior blank line the block also had -- see
@@ -10960,6 +11003,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn foot_comment_raw(&self) -> Vec<String> {
+        // #8682: the block moved here from this document's head keeps its blank lines.
+        if self.bp_pos == FIRST_DOCUMENT_BP && self.is_null_without_text() {
+            let ranges = self.index.get_foot_comments(self.bp_pos);
+            return head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom());
+        }
         YamlCursor::foot_comment_raw(self)
             .map(ToString::to_string)
             .collect()

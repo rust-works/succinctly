@@ -14275,6 +14275,8 @@ The last row is [#6265](https://github.com/rust-works/succinctly/issues/6265), t
 `path()` of a literal slice whose bounds alone keep it to 4096 elements or fewer (`[:10]`, `[10:20]`, `[-10:]`) walks with cursors and validates what `.b[:1]` validates: the array's own structure and the elements of the range, so a fault outside them no longer raises.
 A wider range, or one that depends on the array's length (`[1:]`, `[:-1]`), still materializes the document and still raises on all of these, because moving it is slower ([#6265](https://github.com/rust-works/succinctly/issues/6265)'s table).
 So the same filter with a different width can answer or raise on a malformed document; a well-formed one answers the same on both routes.
+[#8374](https://github.com/rust-works/succinctly/issues/8374) is the same trade for a computed index in `succinctly yq --jq-extensions`: `path(.a[$k])` with a key that reads no input and is one non-negative integer, over a sequence, walks as `path(.a[1])` does, so a fault outside the path no longer raises.
+Over a mapping, for a negative key or for any other key value it still materializes the document and still raises, since the computed key answers otherwise than the literal index there (`tests/yq_cli/i8374.rs`).
 
 `key` and `parent` are the exception within the exception: neither is a jq builtin at all
 (`jq: error: key/0 is not defined`, exit 3), so for those two there is no jq oracle and no

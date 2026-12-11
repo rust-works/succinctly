@@ -146,10 +146,8 @@ consequences are recorded divergences/limitations rather than matches:
   A declaration deleted by the same `del` is no such obstacle ([#8444](https://github.com/rust-works/succinctly/issues/8444)): the targets below it are deleted from the shared node first, so over `x: &anc [1, 2]` / `y: *anc`, `del(.x, .y[0])` leaves `y` holding `[2]` and `del(.x, .y[2].q[1:])` leaves it padded to `[1, 2, null]`, as in yq (`-o=json`); the first left `[1, 2]` here before.
   yq's YAML output there is a dangling `y: *anc`, which this tool prints as the value instead.
   A mapping a `<<` merge lists counts as such a declaration whether or not an alias names it: over `base: &b {k: 1, arr: [1, 2]}` and an `m` that merges `<<: *b` beside `z: 3`, `del(.base, .m.k)` prints `{"m":{"arr":[1,2],"z":3}}`, as yq does.
-  Five neighbouring shapes still differ, as on main, all unfixed residuals.
-  A `del` that reaches one shared node through an iteration deletes from it once, where yq deletes once per position: `del(.[] | .[0])` over `x: &anc [1, 2]` / `y: *anc` is `{"x":[],"y":[]}` in yq and `{"x":[2],"y":[2]}` here ([#8477](https://github.com/rust-works/succinctly/issues/8477)).
+  Three neighbouring shapes still differ, as on main, all unfixed residuals.
   A `del` that shifts an alias along its sequence and also writes through the anchor leaves the moved alias holding the old value: `del(.x[0], .s[1])` over `x: &a [1, 2]` / `s: [*a, 5, *a, 6]` is `{"x":[2],"s":[[2],[2],6]}` in yq and `{"x":[2],"s":[[2],[1,2],6]}` here ([#8479](https://github.com/rust-works/succinctly/issues/8479)).
-  `del(.. | select(. == 2))` over `x: &anc [1, 2, 3]` / `y: *anc` deletes through `y`, which yq's `..` reaches as an alias node and does not descend: `{"x":[1,3],"y":[1,3]}` in yq, `{"x":[1],"y":[1]}` here ([#8480](https://github.com/rust-works/succinctly/issues/8480)).
   Deleting an anchored sequence item moves its `&a` onto the item that takes its index in YAML output: `del(.s[0], .s[2][0])` over `s: [&a [1, 2], 5, *a, 6]` prints `s: [&a 5, [2], 6]` ([#8481](https://github.com/rust-works/succinctly/issues/8481)).
   After the later of two `<<` sources loses a key both hold, yq lists the merged keys with that key after the later source's (`del(.b.k)` over `a: &a {k: 1, arr: [1, 2]}`, `b: &b {k: 2, j: 5}` and `m` merging `<<: [*a, *b]` beside `z: 3` gives `m` as `{"j":5,"k":1,"arr":[1,2],"z":3}`), where this keeps the original order ([#8482](https://github.com/rust-works/succinctly/issues/8482)).
 
@@ -5660,9 +5658,9 @@ so `--jq-extensions` `path(.[])` over `5` is empty rather than jq's raise. A `nu
 the resolver cannot tell a stored `null` from the `null` placeholder an out-of-range index or
 a missing key reads as, and dropping the branch for the placeholder would be silently wrong
 (`del(.[-1], .[4][])`).
-A `del()` with one target is not that case (#6892): `del(.zz[] | select(.n == 1))` over a document without `zz`, or with `zz: ~`, deletes nothing and leaves the document as it is, as yq does.
+A `del()` with one target is not that case (#6892): `del(.zz[] | select(.n == 1))` over a document without `zz` deletes nothing and leaves the document as it is, as yq does.
 There is no sibling for a placeholder to stand in for, so the resolver yields no branch for a `null` there.
-Over a stored `null` yq also turns it into `[]` (`a: ~` becomes `a: []`), which this does not.
+Over a stored `null` yq also turns it into `[]` (`a: ~` becomes `a: []`), and so does this since #8675.
 With a comma the raise stays (`del(.zz[] | select(.n == 1), .kind)`), except that a missing key's `null` is iterated as an empty context, as in yq, where everything after the iterate is literals or constructors of literals ([#8265](https://github.com/rust-works/succinctly/issues/8265), `tests/yq_cli/i8265.rs`): `del(.a, (.zz[] | 1))` leaves the document, `del(.a, (.zz[] | 1), .b)` deletes `.b` only, and `del(.a, .zz[][])` deletes `.a`.
 That holds where the key is missing behind field steps only (`.zz[]`, `.zz.y[]`, `.n.q[]` over `n: ~`).
 A tail that can raise keeps the raise, as yq raises there too (`.zz[] | {"a": error("x")}`, `.zz[] | "x" | to_number`), and so does any other tail, even one yq answers (`.zz[] | "x\(.)"` and `.zz[] | 1 + 1` keep the document in yq, `.zz[] | select(.n == 1)` stops nothing).
@@ -5817,9 +5815,12 @@ A negative index before the start of a sequence raises `index [-5] out of range`
 A slice straight after such an index deletes the padded slot again, as `del` of that index does (`{"a":[1]} | del(.a[3][1:])` is `{"a":[1,null,null]}` in both), and a path that goes on past the slice pads and deletes nothing, since [#8471](https://github.com/rust-works/succinctly/issues/8471).
 A mapping reached by a numeric index is not padded or deleted through: `del(.a[1][1:])` leaves `a: {1: [1, 2, 3]}` alone as yq does, and leaves the string key `a: {"1": [1, 2, 3]}` alone too, where yq removes the member ([#4749](https://github.com/rust-works/succinctly/issues/4749)).
 A path that goes on past the slice does not pad where it reaches the sequence through a string index (`del(.a."3"[1:][0])`) or through a mapping member (`del(.a[1][3][1:][0])`).
-Two more shapes still differ, both unfixed residuals.
-A stage after the slice that produces no path (`del(.a[3][1:] | select(false))`, `1 as $i | del(.a[3][$i:][])`) leaves the sequence unpadded here, where yq pads it to the index + 1 ([#8675](https://github.com/rust-works/succinctly/issues/8675)).
-A stage after a computed slice of such a target that raises on no input (`1 as $i | del(.[1].a[$i:] | error("z"))`) raises `z` in yq, whose `error` runs on an empty context, and here pads without raising.
+Since [#8675](https://github.com/rust-works/succinctly/issues/8675) a single target that finds nothing to delete pads too (`del(.a[3] | select(false))`, `1 as $i | del(.a[3][$i:][])`), along the fields, indices and `[]` ahead of its first other stage.
+An `error("z")` that follows a computed slice of such a target, directly or through indices and `[]`, raises as yq's does.
+Some shapes still differ, all unfixed residuals ([#8728](https://github.com/rust-works/succinctly/issues/8728)).
+A list of targets does not pad this way (`del((.a[3] | select(false)), .b)`), nor does an index after a filter that passes (`del(.a | select(true) | .[3] | select(false))`) or after a parenthesised union.
+Neither does a target on a document that holds an alias, one with an index from the end ahead of it (yq raises for `del(.a[3][-1] | select(false))`), or one with a later stage other than navigation, `select` or a literal.
+An `error` over an empty context that no computed slice leads to (`del(.a[] | error("z"))` with `a: []`) raises in yq and not here.
 
 The same three sites keep their *eager* shape in yq mode after
 [#2546](https://github.com/rust-works/succinctly/issues/2546) made jq mode's bound pull
@@ -6528,11 +6529,11 @@ ruled out), even though real yq supports every one of them:
   and no style of its own is also written as a block scalar, and an existing one survives a
   DOM write (`a: |\n  x` + `.b = 1` keeps `a: |`), all ported from libyaml's emitter and
   checked against yq v4.53.3 on ~5,000 random strings (tagged strings on another ~2,000).
-  Two go-yaml folded-writer quirks are reproduced by the write route rather than fixed, so a folded value does
-  not always read back identically in yq either: a kept (`>+`) trailing run gains one empty
-  line, and a more-indented line (`x\n y`) gets an empty line before it.
-  The streaming route (`.`) reproduces the first and not the second: it writes the more-indented line without the empty line, because yq's output reads back as a different value (an extra newline, and it is not idempotent), which ADR-0018 does not follow (#836).
-  So `a: >` / `  x` / `    y` differs between `.` and a write here, and from yq on `.`.
+  go-yaml's folded writer is not followed between two lines where its output reads back as another string ([#836](https://github.com/rust-works/succinctly/issues/836), [#8745](https://github.com/rust-works/succinctly/issues/8745)).
+  yq writes an extra empty line before a more-indented line (`x\n y`), which adds a newline to the value on each pass, and in a string that starts with a space or a tab it writes no empty line, so two later lines are joined.
+  `succinctly yq` writes one only where folding would join two lines, on `.` and on a write alike.
+  The extra empty line yq writes after a kept (`>+`) run is reproduced, so the value of such a scalar still gains a newline on each pass ([#8749](https://github.com/rust-works/succinctly/issues/8749)).
+  A write or an encoder also gives the indentation indicator to a block, literal or folded, whose first line starts with a tab or follows leading breaks with a space, where yq's output cannot be read or loses the space; `.` does not yet add it for a tab ([#8750](https://github.com/rust-works/succinctly/issues/8750)).
   A scalar that starts with blank lines is written as yq writes it on both routes (#6446), and a `>+` of nothing but blank lines gains no trailing empty line.
   The divergences that
   remain for `tagged`: `1_000` is a string here where yq types it `!!int`;
@@ -8198,7 +8199,9 @@ does, and differs where one does not: `. as $x | [$x]` prints `- null` where yq 
 `-n -o=xml .` prints nothing in yq and `<!--` / `-->` / `null` here.
 A result that is a document with no content (`# c`, an empty input) is written once, with no blank line after it, by `select`, `(.)` and `..` as by `.`.
 Under `-0` the NUL replaces the line break the header ends in (`# c<NUL>`, and a lone NUL over an empty input), as in yq; with `--colors` a comment's span keeps its break, as yq's does.
-`--eval-all` over an empty input still differs: `select(true)` prints `null` for a blank line, and `.a, filename` writes a `---` between its results.
+`--eval-all` over an empty input prints it as yq does too ([#5721](https://github.com/rust-works/succinctly/issues/5721)): `[.]` is `-`, `{"a": .}` is `a:`, `select(true)` is a blank line or the comment-only file's comments, and `.a, filename` writes no `---` between its results.
+yq evaluates a list of one document as that document alone, so a list that holds one null document takes the route a run without `--eval-all` takes.
+A list of several documents still prints an empty one among them as `null` (`yq ea '[.]'` over `a: 1` / `---` is `- a: 1` / `-`, and `succinctly yq` prints `- null` for the second), because the route that evaluates the list has no spelling for an empty node.
 Not covered: without `--eval-all`, `-` cannot be known to be empty before it is read, so an
 empty stdin mixed with empty files reads nothing at all; and `-i` over several files edits the file each
 document came from, where yq writes the result into the first file. A file holding only comments, `---` or a line
@@ -8213,8 +8216,7 @@ A whitespace-only JSON file among others reads no document, as an empty one does
 A form feed, a vertical tab, a no-break space, a byte-order mark or a comment is not whitespace there, and is refused as before.
 A NUL byte ends a JSON input: what precedes it is read and what follows is not, so a lone NUL is the empty document and `1<NUL>2` is `1` ([#5721](https://github.com/rust-works/succinctly/issues/5721)).
 An explicit `-p=json` makes `-o auto` YAML, as in yq, where `-o auto` over a `.json` file without `-p` is JSON.
-Not matched: `--eval-all` over such an input prints `null` where yq prints a blank line, and `- null` where yq prints `-` for `[.]`.
-The owned-value route it takes for a JSON input has no spelling for an empty node, as over an empty YAML input with a filter beyond a bare navigation (`ea '[.]'`).
+`--eval-all` over such an input prints a blank line for `.` and `-` for `[.]` too, as over an empty YAML input ([#5721](https://github.com/rust-works/succinctly/issues/5721), above).
 
 ### `--eval-all` reads no document from a later comment-only file ([#8127](https://github.com/rust-works/succinctly/issues/8127))
 
@@ -8255,9 +8257,13 @@ Still different:
 ### A write that changes the kind of a document root keeps its comments ([#4997](https://github.com/rust-works/succinctly/issues/4997))
 
 `# c` / `null` (or `~`, or a file of comments alone) written `.a = 1` is `# c` / `a: 1`, and a scalar or
-container root rewritten to the other kind keeps the document's head comment and its foot, as in yq. Not
-matched: the head comment of a *non-first* document (`x: 1` / `---` / `# c` / `5` written `. = [1]` loses `# c`, which
-yq keeps), and a root with an explicit tag (`# c` / `!!null` written `.a = 1` prints a blank line after the comment).
+container root rewritten to the other kind keeps the document's head comment and its foot, as in yq. A scalar
+root of a *non-first* document keeps them the same way (`x: 1` / `---` / `# c` / `5` written `. = [1]` keeps
+`# c`, [#8753](https://github.com/rust-works/succinctly/issues/8753)). Not
+matched: the comment *below* a later scalar root, and the comment of a later document with no value
+(`x: 1` / `---` / `# c` / `---` / `y: 2` written `.a = 1`, where yq writes `# c` below the new mapping), are
+still lost, and a root with an explicit tag (`# c` / `!!null` written `.a = 1` prints a blank line after the
+comment).
 
 ### A `del` that renumbers an array, then another write into it: some shapes still keep the wrong comments ([#2512](https://github.com/rust-works/succinctly/issues/2512))
 
@@ -8315,6 +8321,9 @@ A `--- # c` line is header too where yq preprocesses one, with the line it takes
 An empty document is where go-yaml marks it, at the start of the token after it: the next `---`, a `...`, a directive, or the line after the last one (`a: 1` / `---` has its second document at `[3,1]`, [#8618](https://github.com/rust-works/succinctly/issues/8618)).
 A document that no token marks is `[0,0]`: the one yq makes up for a stream that holds none, and one whose text up to its end is header that yq sets aside (`---` / `# c`, and `--- # c` / `&b [1]`, whose second line the comment takes with it).
 The null of an empty block sequence item (`- ` with nothing after it) is one column past its `-`, where go-yaml ends the `-` token (`- ` / `- 1` has it at `[1,2]`, [#8663](https://github.com/rust-works/succinctly/issues/8663)).
+The empty key or value of an explicit `? ` entry is marked the same way, one past the `?` or `:` that leaves it empty (`? ` / `: 1` has the key at `[1,2]`, [#8709](https://github.com/rust-works/succinctly/issues/8709)).
+A key with no `:` has its value at a sibling key that follows it, or else where go-yaml stopped reading the last token: right after a quoted scalar, a flow collection or a same-line comment, and at the next line's content after a plain or block scalar (under `a:`, `? "q"` has it right after the quote and `? q` at the start of the next line).
+A comment at the mapping's own column before its end moves it onto the comment's line.
 `--eval-all` sets aside the header of its first file only, so a later file counts every line, as an input after a byte-order mark does.
 A front matter is numbered the same way: its header is set aside, and after a byte-order mark or under `--header-preprocess=false` every line counts ([#8665](https://github.com/rust-works/succinctly/issues/8665)).
 Still different ([#8703](https://github.com/rust-works/succinctly/issues/8703)): a U+0085 break, and U+2028 and U+2029, count as a line break to yq and not here.
@@ -8708,6 +8717,12 @@ yq holds comment lines such as `a:` / `  # h` / `  x` as the value's head commen
 The `head_comment` operator still answers `""` for such a value, and `.a` of a flow collection prints without the line.
 Where the collection's first entry holds the line (`{a:` / `  # h` / `  [1]}`), `.a | to_yaml` prints it inside the brackets, where yq prints it above them.
 After `- # d` / `  # h`, a flow collection prints `# h` before `# d`, where yq prints `# d` first.
+
+### Comments below a null document that has no text ([#8682](https://github.com/rust-works/succinctly/issues/8682))
+
+Under a lone `&a`, a `!!null`, or a `---` behind a `%TAG`, the comments below the first document are its foot comment, as in yq.
+Some inputs still hold them as its head comment or print them elsewhere, tracked in [#8751](https://github.com/rust-works/succinctly/issues/8751): a `!!str` or custom tag in place of `!!null`, a byte-order mark, `--header-preprocess=false`, and a comment above a later document's `---`.
+One difference is kept: where the first comment sits directly under that `---`, yq drops every block after the next blank line, and this keeps them.
 
 ### A multi-line plain scalar in a document with a trailing comment keeps the double-quoted spelling ([#6737](https://github.com/rust-works/succinctly/issues/6737))
 
@@ -9268,6 +9283,10 @@ A write copies it too when it appends one string literal: `.a += "z"`, `.a |= . 
 A comma of paths appends the same way (`(.a, .b) += "z"` and `(.a, .b) |= . + "z"` print `['dog', 'z']` and `["p", "z"]` over `a: ['dog']` and `b: ["p"]`), each sequence taking its own first element's style.
 A null right operand leaves the left node as it is, and yq answers that node itself, so `.a + null`, `.a + .absent` and `.a * null` keep a flow sequence's style and a block one's comments (`['dog']`, `- 1 # c`).
 `tests/yq_cli/i7070_null_operand_and_comma_append.rs` pins 38 rows of those two, captured from yq v4.53.3: nested and flagged `*` over a null, overlapping comma branches, a branch that is no sequence or is absent, and the other writes of a pipe among them.
+A node appended from the document keeps its quoting and comment (`.a += .c`, `.a += [.b, .c]`, `.a = .a + .c`, [#8711](https://github.com/rust-works/succinctly/issues/8711)), and one appended by itself takes the first element's quote style.
+In a pipe of two such writes the appended nodes are still plain, and a flow sequence drops the comment that yq writes inside it.
+A single-quoted or folded style is not copied onto a string with a line break, nor a literal style onto one with a carriage return or a Unicode line break, as writing them here would not read back as the same string: `'x'` with `.a += .c` over `c: "a\nb"` writes a `|-` block where yq writes a single-quoted scalar.
+An anchor on a key of a copied mapping is not copied either, as yq declares it a second time.
 Under `--eval-all` both print every sequence as a block, as that route drops the presentation of any write (#4380).
 These still differ:
 
@@ -9275,7 +9294,7 @@ These still differ:
   The write route replays the presentation of the old document and the appended element has none, except where the write names a path and a string to append.
 - **A pipe that mixes an append with another change of the sequence's length**: `del(.a[0]) | .a += "z" | .a += "q"` and `.a += "z" | .a += ["w"]` print the appended strings plain where yq quotes them, and `.a += "z" | .a = ["p"]` quotes the `p` that yq leaves plain (as before).
   The style is given to the elements past the old end only when every one of them came from a write that appends a string.
-- **A number or a boolean** appended (`.a + 5`, `+= true`) prints bare here and quoted by yq (`['x', '5']`, `['x', 'true']`): yq's copied style turns the scalar into a quoted string.
+- **A number or a boolean** appended (`.a + 5`, `+= true`, `.a += .n`) prints bare here and quoted by yq (`['x', '5']`, `['x', 'true']`): yq's copied style turns the scalar into a quoted string.
 - **A right side that is a variable or an assignment's value** (`.a as $x | [$x + "z"]`, `.c = (.a + "z")`) loses the sequence's presentation, as it did before.
 - **`[] + ["z"]`** prints a block sequence where yq keeps the left sequence's flow style, and `.c = .a + null` writes the copy as a block sequence (`c: ['dog']` in yq), as an assignment's value does.
 
