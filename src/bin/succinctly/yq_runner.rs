@@ -8270,6 +8270,130 @@ fn resolve_computed_assign_value(
             stages[0] = resolved;
             Some(Expr::pipe(stages))
         }
+        Expr::As { .. } => unbound_assign_chain(expr, root, tree),
+        _ => None,
+    }
+}
+
+/// An assignment chain under `as` bindings, as the bare chain the presentation passes read
+/// (#8516): `.k as $i | .c = .a[$i]` copies `.a[1]`'s style and comment as `.c = .a[1]` does.
+/// `None` unless the bindings give exactly one value between them, so that the body runs once,
+/// and the body is a plain assignment chain.
+///
+/// Only the first assignment's right side is resolved, as for a chain with no binding: a
+/// variable stands for the node it was bound from (`.q as $v | .c = $v`), and a computed read
+/// is asked under the bindings. Every other right side has to be a literal or a read of a node
+/// the document has.
+fn unbound_assign_chain(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
+    let mut bindings: Vec<(&Expr, &str)> = Vec::new();
+    let mut body = expr;
+    loop {
+        match body {
+            Expr::As {
+                expr,
+                var,
+                body: inner,
+            } => {
+                bindings.push((expr, var));
+                body = inner;
+            }
+            Expr::Paren(inner) => body = inner,
+            _ => break,
+        }
+    }
+    if !is_plain_assign_chain(body) {
+        return None;
+    }
+    let once = under_bindings(&bindings, Expr::Literal(Literal::Null));
+    if evaluate_input_quiet(root, &once)?.len() != 1 {
+        return None;
+    }
+    let resolved = collect_assign_chain(body)
+        .and_then(|stages| stages.first().map(|(_, value)| *value))
+        .filter(|value| static_nav_steps(value).is_none())
+        .and_then(|value| bound_read(value, &bindings, root, tree))
+        .and_then(|read| with_first_assigned(body, &read));
+    let chain = resolved.unwrap_or_else(|| body.clone());
+    // The alias pass drops a target's alias for a right side it cannot read (a variable left in
+    // a later assignment, a read of nothing), so such a chain keeps its bindings, which copies
+    // and drops nothing.
+    let readable = |value: &Expr| match static_nav_steps(value) {
+        Some(steps) => owned_value_at(root, &meta_path_of(&steps)).is_some(),
+        None => matches!(value, Expr::Literal(_)),
+    };
+    collect_assign_chain(&chain)?
+        .iter()
+        .all(|(_, value)| readable(value))
+        .then_some(())?;
+    Some(chain)
+}
+
+/// `inner` inside `bindings`, outermost first.
+fn under_bindings(bindings: &[(&Expr, &str)], inner: Expr) -> Expr {
+    bindings
+        .iter()
+        .rev()
+        .fold(inner, |body, (bound, var)| Expr::As {
+            expr: Box::new((*bound).clone()),
+            var: (*var).to_string(),
+            body: Box::new(body),
+        })
+}
+
+/// The static read `value` names under `bindings`, for [`unbound_assign_chain`].
+fn bound_read<'e>(
+    mut value: &'e Expr,
+    bindings: &[(&'e Expr, &str)],
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<Expr> {
+    let mut visible = bindings.len();
+    loop {
+        match value {
+            Expr::Paren(inner) => value = inner,
+            // The binding a variable names is read under the bindings outside it.
+            Expr::Var(name) => {
+                visible = bindings[..visible]
+                    .iter()
+                    .rposition(|(_, var)| var == name)?;
+                value = bindings[visible].0;
+            }
+            _ => break,
+        }
+    }
+    if static_nav_steps(value).is_some() {
+        return Some(value.clone());
+    }
+    if !may_name_a_node(value) {
+        return None;
+    }
+    static_read_of(
+        &under_bindings(&bindings[..visible], value.clone()),
+        root,
+        tree,
+    )
+}
+
+/// The plain assignment chain `expr` with the first assignment's right side replaced by `read`.
+fn with_first_assigned(expr: &Expr, read: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Assign { path, .. } => Some(Expr::Assign {
+            path: path.clone(),
+            value: Box::new(read.clone()),
+        }),
+        Expr::Paren(inner) => with_first_assigned(inner, read).map(Expr::paren),
+        Expr::Optional(inner) => {
+            with_first_assigned(inner, read).map(|inner| Expr::Optional(Box::new(inner)))
+        }
+        Expr::Pipe(stages) => {
+            let mut stages = stages.to_vec();
+            let (at, replaced) = stages
+                .iter()
+                .enumerate()
+                .find_map(|(at, stage)| Some((at, with_first_assigned(stage, read)?)))?;
+            stages[at] = replaced;
+            Some(Expr::pipe(stages))
+        }
         _ => None,
     }
 }
