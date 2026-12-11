@@ -184,19 +184,34 @@ def write(path, text):
         f.write(text)
 
 
+def floor_list(d):
+    """A list file with 49 names no x86_64 Linux link defines (37 of the macOS pass's, 2 of the C
+    library's and 10 more of either kind: every name FRESH reports as unresolved) and one that resolves."""
+    path = os.path.join(d, "symbols.txt")
+    names = (["# comment"] + ["f::neon_%d" % i for i in range(37)] + ["fma", "floor"]
+             + ["core::arch::aarch64::g%d" % i for i in range(10)] + ["plain::resolves"])
+    write(path, "\n".join(names) + "\n")
+    return path
+
+
 class Stale(unittest.TestCase):
     """`generate.py stale`: a list too many of whose names no longer resolve fails the build (#7894)."""
 
     FRESH = "1454 listed, 1405 found, 1458 symbols ordered (rustc links with lld)\n"
     DRIFTED = "1455 listed, 1339 found, 1446 symbols ordered (rustc links with lld)\n"
 
-    def run_stale(self, path, limit=generate.STALE_PERCENT):
+    def run_stale(self, path, limit=generate.STALE_PERCENT, listfile=None, system="Linux", machine="x86_64"):
         import contextlib
         import io
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            ok = generate.stale(path, limit)
+            ok = generate.stale(path, limit, listfile=listfile or self.floor_list, machine=machine, system=system)
         return ok, out.getvalue()
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.floor_list = floor_list(self._dir.name)
 
     def test_share_is_read_from_the_wrappers_log_line(self):
         listed, found, share = generate.stale_share(self.FRESH)
@@ -213,19 +228,58 @@ class Stale(unittest.TestCase):
         self.assertIsNotNone(generate.stale_share("7 listed, 6 found, 11 symbols ordered (ld64)"))
 
     def test_the_list_as_generated_passes_and_the_list_of_7894_fails(self):
-        # 3.4% unresolved on the day the list was generated, 8.0% after 222 merges (#7894).
+        # 3.4% unresolved on the day the list was generated, 8.0% after 222 merges (#7894): the
+        # 49 names no x86_64 Linux link defines are the floor, and are not counted (#8117).
         with tempfile.TemporaryDirectory() as d:
             log = os.path.join(d, "succinctly-01.link-order.log")
             write(log, self.FRESH)
             ok, out = self.run_stale(log)
             self.assertTrue(ok, out)
-            self.assertIn("1454 listed, 1405 found, 49 no longer resolve (3.4%", out)
+            self.assertIn("1405 listed, 1405 found, 0 no longer resolve (0.0%", out)
+            self.assertIn("link-order floor: 49 listed names", out)
             write(log, self.DRIFTED)
             ok, out = self.run_stale(log)
             self.assertFalse(ok, out)
-            self.assertIn("116 no longer resolve (8.0%", out)
+            self.assertIn("1406 listed, 1339 found, 67 no longer resolve (4.8%", out)
             self.assertIn("generate.py linux", out)
             self.assertTrue(self.run_stale(log, 10)[0])
+
+    def test_the_floor_is_the_names_the_target_cannot_define(self):
+        names = ["f::neon_1", "a::aarch64::b", "std::apple_thing", "fma", "floor", "plain::name", "floors"]
+        floor = generate.floor_names
+        self.assertEqual(floor(names, "x86_64", "Linux"),
+                         ["f::neon_1", "a::aarch64::b", "std::apple_thing", "fma", "floor"])
+        self.assertEqual(floor(names, "AMD64", "Linux"), floor(names, "x86_64", "Linux"))
+        # aarch64 Linux defines its own NEON and aarch64 functions; only the Apple-named ones are absent
+        self.assertEqual(floor(names, "aarch64", "Linux"), ["std::apple_thing", "fma", "floor"])
+        self.assertEqual(floor(names, "arm64", "Darwin"), [])
+
+    def test_no_floor_is_taken_off_another_system_and_a_floor_name_that_resolved_is_not_negative(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "succinctly-01.link-order.log")
+            write(log, self.FRESH)
+            ok, out = self.run_stale(log, system="Darwin")
+            self.assertFalse(ok, out)
+            self.assertIn("1454 listed, 1405 found, 49 no longer resolve (3.4%", out)
+            self.assertNotIn("link-order floor", out)
+            # every name found, though 49 of them were thought unresolvable: never a negative count
+            write(log, "1454 listed, 1454 found, 1458 symbols ordered (rustc links with lld)\n")
+            ok, out = self.run_stale(log)
+            self.assertTrue(ok, out)
+            self.assertIn("1405 listed, 1405 found, 0 no longer resolve (0.0%", out)
+
+    def test_a_missing_list_leaves_the_count_as_the_log_has_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "succinctly-01.link-order.log")
+            write(log, self.FRESH)
+            ok, out = self.run_stale(log, listfile=os.path.join(d, "absent.txt"))
+            self.assertIn("1454 listed, 1405 found, 49 no longer resolve (3.4%", out)
+
+    def test_the_repository_list_has_the_floor_the_comment_names(self):
+        # generate.py's STALE_PERCENT comment: 37 names of the macOS pass and 2 of the C library
+        names = link.read_list(link.LIST)
+        self.assertGreaterEqual(len(generate.floor_names(names, "x86_64", "Linux")), 39)
+        self.assertLess(len(generate.floor_names(names, "x86_64", "Linux")) / len(names), 0.05)
 
     def test_a_plain_link_or_no_log_fails_instead_of_passing_unchecked(self):
         with tempfile.TemporaryDirectory() as d:
@@ -266,8 +320,9 @@ class StaleWarn(unittest.TestCase):
         import contextlib
         import io
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            ok = generate.stale(log, generate.STALE_PERCENT, warn)
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out):
+            ok = generate.stale(log, generate.STALE_PERCENT, warn, listfile=floor_list(d),
+                                machine="x86_64", system="Linux")
         return ok, out.getvalue()
 
     def test_warn_passes_a_stale_list_with_an_annotation(self):
@@ -276,7 +331,7 @@ class StaleWarn(unittest.TestCase):
             write(log, Stale.DRIFTED)
             ok, out = self.run_stale(log, warn=True)
             self.assertTrue(ok, out)
-            self.assertIn("::warning title=link-order list is stale (8.0% > 5%)::", out)
+            self.assertIn("::warning title=link-order list is stale (4.8% > 2.5%)::", out)
             ok, out = self.run_stale(log)
             self.assertFalse(ok, out)
             self.assertNotIn("::warning", out)
@@ -308,10 +363,10 @@ class StaleWarn(unittest.TestCase):
 
 class Watch(unittest.TestCase):
     LOG = ("2026-11-26T06:40:00.1Z link-order list: 1536 listed, 1468 found, 68 no longer resolve "
-           "(4.4%, limit 5%)\n")
+           "(4.4%, limit 2.5%)\n")
 
     def test_the_line_stale_prints_is_parsed(self):
-        self.assertEqual(watch.parse(self.LOG), (1536, 1468, 68, 4.4, 5.0))
+        self.assertEqual(watch.parse(self.LOG), (1536, 1468, 68, 4.4, 2.5))
         self.assertIsNone(watch.parse("1455 listed, 1338 found, 1442 symbols ordered (rustc links with lld)"))
 
     def test_the_parser_reads_the_line_stale_writes(self):
@@ -322,8 +377,8 @@ class Watch(unittest.TestCase):
             write(log, "1536 listed, 1468 found, 1572 symbols ordered (rustc links with lld)\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                generate.stale(log, generate.STALE_PERCENT)
-        self.assertEqual(watch.parse(out.getvalue()), (1536, 1468, 68, 4.4, 5.0))
+                generate.stale(log, generate.STALE_PERCENT, listfile=os.devnull, system="Darwin")
+        self.assertEqual(watch.parse(out.getvalue()), (1536, 1468, 68, 4.4, 2.5))
 
     def test_a_job_log_is_asked_for_again_with_the_flag_only_when_gh_says_to(self):
         calls = []

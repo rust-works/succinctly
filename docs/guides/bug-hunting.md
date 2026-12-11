@@ -1217,7 +1217,7 @@ their tests.
   Ryzen 9 7950X, in file-backed pages of the binary, gradually over the merges and not in any one PR, and the
   documented #7412 bound stopped being true (#7894). Rebuilding with only the list regenerated recovered nearly all
   of it. Check how many listed names still resolve (the link log prints it) before a release, and regenerate the
-  list after a large batch of merges. Since #7927, CI fails when more than 5% of them no longer resolve.
+  list after a large batch of merges. Since #7927, CI fails a release branch when more than 2.5% of the names the target can resolve no longer do (#8117).
 
 ## Coordinating several agents
 

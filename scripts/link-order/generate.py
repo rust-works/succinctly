@@ -34,9 +34,10 @@ Two checks (ci.yml's perf-guard job, x86_64) catch that:
 functions the list misses, or when BINARY was not linked in its order.
 
 `stale TARGET_DIR_OR_LOG [PERCENT]` reads the wrapper's `*.link-order.log` of a release build (the
-newest one under `target/release`) and fails when more than PERCENT of the listed names no longer
-resolve (default 5, see STALE_PERCENT). `check` alone missed #7894: over 222 merges the share
-went from 3.4% to 8.0% and every small run held 1.3 MB more of the binary resident on Linux, while
+newest one under `target/release`) and fails when more than PERCENT of the listed names the target can
+resolve no longer do (default 2.5, see STALE_PERCENT; the names it never can, the macOS pass's and the
+C library's, are left out of both counts and printed as `link-order floor:`, #8117). `check` alone missed #7894: over 222 merges the share
+(floor included) went from 3.4% to 8.0% and every small run held 1.3 MB more of the binary resident on Linux, while
 the two startup runs `check` traces stayed inside its 64 KB. `stale TARGET_DIR_OR_LOG [PERCENT]
 --warn` prints a warning annotation and passes instead: ci.yml gives it to every pull request but a
 release branch's, so a PR that only meets a stale list is not failed for it, and `watch.py`
@@ -47,6 +48,7 @@ import collections
 import concurrent.futures as cf
 import glob
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -58,7 +60,7 @@ PERF = os.path.join(ROOT, "comparison", "jq", "queries", "perf.tsv")
 MARK = "# -- end of startup block --"
 STARTUP = [(["-n", "1"], None), (["."], "/dev/null")]
 sys.path.insert(0, HERE)
-from link import CRT_STARTUP, demangle, norm  # noqa: E402
+from link import CRT_STARTUP, LIST, demangle, norm, read_list  # noqa: E402
 
 
 def rows(inputs, size="1mb"):
@@ -283,13 +285,19 @@ def check(binary, listfile, limit):
     return ok
 
 
-# The share of listed names that may stop resolving before `stale` fails, in percent. A fresh list is
-# not at 0: on x86_64 Linux the names the macOS pass added never resolve, nor do the few names of
-# functions that only another feature list has. #7894's history is the other end: 3.4% the day the
-# list was last generated, 4.9% fourteen merges later with the first measurable rise in peak RSS (about
-# 0.3 MB a small run on a Ryzen 9 7950X), 6.0% at 0.6 MB, 8.0% at 1.3 MB. So 5% is where the cost
-# starts to show, and leaves room for about thirty renamed or removed functions after a regeneration.
-STALE_PERCENT = 5.0
+# The share of the resolvable listed names that may stop resolving before `stale` fails, in percent.
+# A fresh list is not at 0 of the names it lists: on x86_64 Linux the names the macOS pass added never
+# resolve, nor do the few libc names (`LIBC_NAMES`) the link never defines. `stale` leaves that floor
+# out of both sides of the share (#8117): the list of November 2026 had 39 of 1499, 2.6% before one
+# function was renamed. #7894's history, with that floor taken out of its readings (about 2.7%): 0.7%
+# the day the list was last generated, 2.2% fourteen merges later with the first measurable rise in
+# peak RSS (about 0.3 MB a small run on a Ryzen 9 7950X), 3.3% at 0.6 MB, 5.3% at 1.3 MB. So 2.5% is
+# where the cost starts to show, and leaves room for about thirty renamed or removed functions after
+# a regeneration.
+STALE_PERCENT = 2.5
+# Names the list holds that the C library supplies, so no object of the link defines them (the
+# release build calls them through libm): never resolved, on any target.
+LIBC_NAMES = frozenset({"fma", "floor"})
 LOG_COUNTS = re.compile(r"(\d+) listed, (\d+) found, (\d+) symbols ordered")
 
 
@@ -303,6 +311,21 @@ def stale_share(log_text):
     return listed, found, 100.0 * (listed - found) / listed
 
 
+def floor_names(names, machine=None, system=None):
+    """The names of `names` that this target can never resolve, which a fresh list holds from day one.
+    The C library's (`LIBC_NAMES`) never resolve. On Linux x86_64 the platform-named ones the macOS
+    pass adds (`PLATFORM`: NEON, aarch64, Apple) do not either; on Linux aarch64 only the Apple-named
+    ones, since its own NEON and aarch64 functions exist there. Another system has no floor to
+    state: `stale` reads a Linux log."""
+    machine = machine or platform.machine().lower()
+    system = system or platform.system()
+    if system != "Linux":
+        return []
+    on_x86 = machine.lower() in ("x86_64", "amd64")
+    pattern = PLATFORM if on_x86 else re.compile(r"apple|darwin|macos", re.I)
+    return [n for n in names if n in LIBC_NAMES or pattern.search(n)]
+
+
 def newest_log(path):
     """`path` if it is a file, else the newest link-order log of the `succinctly` binary under the
     target profile directory `path` (cargo up to 1.99 links in `deps/`, 1.100 in `build/`)."""
@@ -313,8 +336,9 @@ def newest_log(path):
     return max(logs, key=os.path.getmtime) if logs else None
 
 
-def stale(path, limit, warn=False):
-    """Fail when more than `limit` percent of the listed names did not resolve in the newest link.
+def stale(path, limit, warn=False, listfile=LIST, machine=None, system=None):
+    """Fail when more than `limit` percent of the listed names this target can resolve did not
+    resolve in the newest link: `floor_names` of `listfile` are left out of both counts (#8117).
     With `warn`, say so in a warning annotation and pass: the list is stale whichever change meets it
     (pull requests)."""
     log = newest_log(path)
@@ -327,8 +351,21 @@ def stale(path, limit, warn=False):
     if counts is None:
         print(f"{log}: {text}\nthe link was not ordered, so the list could not be checked")
         return False
-    listed, found, share = counts
-    print(f"link-order list: {listed} listed, {found} found, {listed - found} no longer resolve "
+    listed, found, _ = counts
+    try:
+        floor = len(floor_names(read_list(listfile), machine, system))
+    except OSError:
+        floor = 0
+    # A floor name that did resolve is counted in `found`: take the floor out of what is unresolved,
+    # and never below none.
+    gone = max(0, listed - found - floor)
+    listed = max(listed - floor, 1)
+    found = listed - gone
+    share = 100.0 * gone / listed
+    if floor:
+        print(f"link-order floor: {floor} listed names this target cannot resolve (the macOS pass's "
+              f"and the C library's) are left out of the count below")
+    print(f"link-order list: {listed} listed, {found} found, {gone} no longer resolve "
           f"({share:.1f}%, limit {limit:g}%)")
     if share > limit:
         print("scripts/link-order/symbols.txt is stale: functions it names were renamed, split or removed, "

@@ -259,7 +259,7 @@ jobs:
 
   # #7894 follow-up: ci.yml's perf-guard job only warns on a stale link-order list (it fails
   # release branches), so this reads the share from main's newest push run and opens, or rewrites
-  # the body of, one "regenerate the link-order list" issue once it passes 4% (the limit is 5%).
+  # the body of, one "regenerate the link-order list" issue once it passes 1.5% (the limit is 2.5%).
   # No build: it reads the job log the perf guard already wrote.
   link-order:
     name: Link-order list share
