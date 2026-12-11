@@ -3800,6 +3800,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if collection && !matches!(text.get(pos), Some(b'[' | b'{')) {
             return Vec::new();
         }
+        // A value with no text of its own, only an anchor or a tag (`a:` / `  # h` / `  !!str`),
+        // has no head comment in yq.
+        if !collection
+            && node.alias().is_none()
+            && node.text_end_position().map_or(true, |end| end <= pos)
+        {
+            return Vec::new();
+        }
         // A key is followed by its `:`.
         let end = match node.alias() {
             Some(name) => Some(pos + 1 + name.len()),

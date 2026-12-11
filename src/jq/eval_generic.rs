@@ -7518,6 +7518,33 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     Some(text)
 }
 
+/// `head_comment` of a node in yq mode: the lines it holds, and the ones between it and the key or
+/// dash above it (`a:` / `  # h` / `  x` reads `h`, #8716), which the index keeps on what follows
+/// the value. A scalar's or an alias's are its whole head; a flow collection's come after its own.
+fn head_comment_with_deferred<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> String {
+    let mut lines = cursor.head_comment();
+    if S::TAG == EvalTag::Yq {
+        let above = cursor.head_comment_above_deferred_value();
+        // A dash's own comment is on both lists: the index holds it as the item's head and the
+        // text read finds it above the value. What the node holds comes first, and a blank line
+        // between the lines read is kept only when nothing of the node's own is there to join.
+        let own = lines.clone();
+        let new = |line: &&String| {
+            let text = line.strip_prefix("# ").unwrap_or(line);
+            !text.is_empty() && !own.iter().any(|held| held == text)
+        };
+        if above.iter().any(|line| new(&line)) {
+            lines.extend(
+                above
+                    .iter()
+                    .filter(|line| own.is_empty() || new(line))
+                    .map(|line| line.strip_prefix("# ").unwrap_or(line).to_string()),
+            );
+        }
+    }
+    lines.join("\n")
+}
+
 /// Apply a format to an owned value and wrap it as a `GenericResult`.
 fn format_result<S: EvalSemantics, V: DocumentValue>(
     format_type: &FormatType,
@@ -49972,7 +49999,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // comment the same way `.a | key | line_comment` does.
         Builtin::HeadComment => GenericResult::Owned(OwnedValue::String(
             cursor
-                .map(|c| c.head_comment().join("\n"))
+                .map(|c| head_comment_with_deferred::<S, V::Cursor>(&c))
                 .unwrap_or_default()
                 .into(),
         )),
