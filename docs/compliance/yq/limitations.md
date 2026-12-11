@@ -160,6 +160,12 @@ consequences are recorded divergences/limitations rather than matches:
 Wherever the redirect declines, the values differ and the identical-value clause drops the
 mark and prints the computed value, rather than emitting `*x` and discarding the write.
 
+A filter whose later stages only read the document gets the redirect too: `.a.p = 2 | [.b]` over `a: &x {p: 1}` / `b: *x` is `[{"p":2}]`, as in yq ([#8774](https://github.com/rust-works/succinctly/issues/8774)).
+That takes writes which are assignments, or deletions of a key, at fixed paths, touching no alias's place and replacing no node with an anchor below it.
+Any other write before a read still reaches the node it was written through only: `.a.p = 2 | sort_keys(.) | [.b]` is `[{"p":1}]` here and `[{"p":2}]` in yq.
+A `..` after a write is left as before, since it walks into an alias's copy where yq's stops at the alias.
+A write inside a construction or a comma branch is another such case: `[.a.p = 2 | .b]` is `[{"p":1}]` here.
+
 The redirect runs wherever a write goes through `evaluate_yaml_cursor` — stdout,
 `--split-exp`, `--front-matter`, and since
 [#1349](https://github.com/rust-works/succinctly/issues/1349) `--inplace` too (`yq -i

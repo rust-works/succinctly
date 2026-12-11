@@ -10312,14 +10312,14 @@ fn test_yaml_assign_then_empty_produces_no_output() -> Result<()> {
 }
 
 #[test]
-fn test_yaml_assign_then_map_through_anchor_still_excluded() -> Result<()> {
-    // Regression guard: `map` is not on the pass-through allow-list (it can
-    // reshape the document), so a pipe mixing it with an assignment must
-    // stay excluded from alias-sync, exactly as before #764.
+fn test_yaml_assign_then_map_through_anchor_sees_the_write() -> Result<()> {
+    // `map` reshapes the document, so no pass compares its result with the
+    // pristine one (#764), but the write itself still reaches the alias, as
+    // in yq (#8774; this pinned `[99,1]` before).
     let input = "a: &x 1\nb: *x\n";
     let (output, exit_code) = run_yq_stdin(".a = 99 | map(.)", input, &["-o=json", "-I=0"])?;
     assert_eq!(exit_code, 0);
-    assert_eq!(output.trim(), r"[99,1]");
+    assert_eq!(output.trim(), r"[99,99]");
     Ok(())
 }
 
