@@ -5864,6 +5864,39 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
     hash_at_depth(value, 0)
 }
 
+/// `tree` of a write that turned the scalar root of a later document into a collection, with the
+/// comment above that root (#8753): `# c` / `null` written `.a = 1` is `# c` / `a: 1`. yq holds
+/// them on the node and its encoder writes them for a collection and not for a scalar, so the
+/// pristine tree of a later scalar root carries none ([`to_owned_with_comments`]). The first
+/// document's are its header, which that tree keeps.
+///
+/// Only the head, and only for a root that writes a scalar. The index can hold a neighbouring
+/// document's lines as the foot, and as the head of an empty document.
+fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
+    cursor: &YamlCursor<'_, W>,
+    pristine: &OwnedValue,
+    pristine_tree: &CommentTree,
+    result: &OwnedValue,
+    mut tree: CommentTree,
+) -> CommentTree {
+    let collection = |v: &OwnedValue| matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
+    // The index builds the stream's table of document starts, so it is asked last.
+    if !collection(pristine)
+        && collection(result)
+        && pristine_tree.meta().spelling() != Some("")
+        && DocumentCursor::document_has_standalone_comments(cursor)
+        && DocumentCursor::is_document_content(cursor)
+        && DocumentCursor::document_index(cursor).is_some_and(|index| index > 0)
+    {
+        let meta = tree.meta();
+        *tree.meta_mut() = meta.with_head_foot(
+            DocumentCursor::head_comment_raw(cursor),
+            meta.foot_comment().to_vec(),
+        );
+    }
+    tree
+}
+
 /// `tree` of a first document's result without the head comment of a scalar root that a byte-order
 /// mark left on the node (#7089). After a mark yq sets no header aside, so the comments ahead of
 /// the content are the node's own head, which its encoder writes for a collection and not for a
@@ -13480,10 +13513,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 has_aliases || succinctly::yaml::may_hold_merge_keys(cursor)
             });
         }
-        let comments = if presentation_sync_ctx.is_some() {
-            without_scalar_root_head_after_bom(&cursor, &v, comments)
-        } else {
-            comments
+        let comments = match presentation_sync_ctx.as_ref() {
+            Some((pristine, tree)) => {
+                let comments =
+                    with_later_scalar_root_comments(&cursor, pristine, tree, &v, comments);
+                without_scalar_root_head_after_bom(&cursor, &v, comments)
+            }
+            None => comments,
         };
         (v, comments)
     };
