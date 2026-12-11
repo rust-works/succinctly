@@ -8258,9 +8258,13 @@ Still different:
 ### A write that changes the kind of a document root keeps its comments ([#4997](https://github.com/rust-works/succinctly/issues/4997))
 
 `# c` / `null` (or `~`, or a file of comments alone) written `.a = 1` is `# c` / `a: 1`, and a scalar or
-container root rewritten to the other kind keeps the document's head comment and its foot, as in yq. Not
-matched: the head comment of a *non-first* document (`x: 1` / `---` / `# c` / `5` written `. = [1]` loses `# c`, which
-yq keeps), and a root with an explicit tag (`# c` / `!!null` written `.a = 1` prints a blank line after the comment).
+container root rewritten to the other kind keeps the document's head comment and its foot, as in yq. A scalar
+root of a *non-first* document keeps them the same way (`x: 1` / `---` / `# c` / `5` written `. = [1]` keeps
+`# c`, [#8753](https://github.com/rust-works/succinctly/issues/8753)). Not
+matched: the comment *below* a later scalar root, and the comment of a later document with no value
+(`x: 1` / `---` / `# c` / `---` / `y: 2` written `.a = 1`, where yq writes `# c` below the new mapping), are
+still lost, and a root with an explicit tag (`# c` / `!!null` written `.a = 1` prints a blank line after the
+comment).
 
 ### A `del` that renumbers an array, then another write into it: some shapes still keep the wrong comments ([#2512](https://github.com/rust-works/succinctly/issues/2512))
 

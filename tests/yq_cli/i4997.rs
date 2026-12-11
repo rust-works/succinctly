@@ -71,12 +71,11 @@ fn test_a_computed_result_does_not_take_the_roots_comments_4997() -> Result<()> 
     Ok(())
 }
 
-/// The shapes that still differ from yq, pinned so a fix shows up here: the head comment of a
-/// non-first document is lost (yq keeps `# d`).
+/// The head comment of a non-first document is kept too (#8753).
 #[test]
-fn test_known_divergence_non_first_document_head_4997() -> Result<()> {
+fn test_non_first_document_head_4997() -> Result<()> {
     let (stdout, code) = run_yq_stdin(".a = 1", "# c\nnull\n---\n# d\nnull\n", &[])?;
-    assert_eq!((stdout.as_str(), code), ("# c\na: 1\n---\na: 1\n", 0));
+    assert_eq!((stdout.as_str(), code), ("# c\na: 1\n---\n# d\na: 1\n", 0));
     Ok(())
 }
 
