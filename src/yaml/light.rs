@@ -3809,8 +3809,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
 
     /// Where go-yaml marks this node: [`Self::metadata_position`], past any NEL, LS or PS it
     /// starts with, which go-yaml reads as a break before the node and the index keeps as part of
-    /// it (`<NEL>k: 1`, #8703). A node with nothing but line breaks after them (an empty value
-    /// written there) stays where it is.
+    /// it (`<NEL>k: 1`, #8703). A node with only a comment or a `\n` or `\r` after them (an empty
+    /// value written there) stays where it is.
     fn yq_mark_position(&self) -> usize {
         let start = self.metadata_position();
         let mut offset = start;
@@ -3823,7 +3823,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 offset += 1;
             }
         }
-        if matches!(self.text.get(offset), None | Some(b'\n' | b'\r')) {
+        if matches!(self.text.get(offset), None | Some(b'\n' | b'\r' | b'#')) {
             start
         } else {
             offset
@@ -3874,7 +3874,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             return Some((0, 0));
         }
         let line = if end >= self.text.len() {
-            self.index.to_line_column(self.text.len(), self.text).0 + 1
+            // The line after the last one, which a text that ends in a NEL, LS or PS reaches
+            // by counting that break below (#8703).
+            let ends_in_break =
+                self.index.unicode_break_ends(self.text).last() == Some(&self.text.len());
+            self.index.to_line_column(self.text.len(), self.text).0 + usize::from(!ends_in_break)
         } else {
             self.index.to_line_column(end, self.text).0
         };
