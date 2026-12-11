@@ -17,6 +17,7 @@ use crate::trees::{BalancedParens, WithCsPoppy};
 use crate::util::broadword::select_in_word;
 
 use super::advance_positions::{build_cumulative_rank, OpenPositions};
+use super::block_unicode::unicode_break_len;
 use super::end_positions::EndPositions;
 use super::error::YamlError;
 use super::light::YamlCursor;
@@ -173,6 +174,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// count when it numbers `line`/`column`, measured once on first use (#4363; see
     /// `light.rs`'s `yq_position_preamble`).
     yq_preamble: OnceCell<(usize, usize)>,
+    /// Where each U+0085, U+2028 and U+2029 of the text ends, in order, measured once on first use
+    /// (#8703); see [`Self::unicode_break_ends`].
+    unicode_break_ends: OnceCell<Vec<usize>>,
 }
 
 /// Build cumulative popcount index for IB.
@@ -314,6 +318,7 @@ impl YamlIndex<Vec<u64>> {
             may_have_long_key: OnceCell::new(),
             document_starts: OnceCell::new(),
             yq_preamble: OnceCell::new(),
+            unicode_break_ends: OnceCell::new(),
         };
         index.validate_alias_acyclicity()?;
         Ok(index)
@@ -400,6 +405,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             may_have_long_key: OnceCell::new(),
             document_starts: OnceCell::new(),
             yq_preamble: OnceCell::new(),
+            unicode_break_ends: OnceCell::new(),
         }
     }
 
@@ -1258,6 +1264,24 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     pub(crate) fn yq_preamble(&self, measure: impl FnOnce() -> (usize, usize)) -> (usize, usize) {
         *self.yq_preamble.get_or_init(measure)
+    }
+
+    /// The offset just past each U+0085, U+2028 and U+2029 in `text`, ascending: the line breaks
+    /// go-yaml counts that [`Self::to_line_column`] does not (#8703). Only yq's `line` and
+    /// `column` read them; the editor line stays `\n`, `\r\n` and `\r`. An ASCII text, the
+    /// common case, has none. `text` must be the text the index was built from.
+    pub(crate) fn unicode_break_ends(&self, text: &[u8]) -> &[usize] {
+        self.unicode_break_ends.get_or_init(|| {
+            if *self.text_is_ascii.get_or_init(|| text.is_ascii()) {
+                return Vec::new();
+            }
+            (0..text.len())
+                .filter_map(|pos| {
+                    let len = unicode_break_len(text, pos);
+                    (len > 0).then_some(pos + len)
+                })
+                .collect()
+        })
     }
 
     /// Convert (line, column) to a byte offset using the line index.
