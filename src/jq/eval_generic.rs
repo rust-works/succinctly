@@ -39944,7 +39944,8 @@ fn path_expr_observes_no_identity(expr: &Expr) -> bool {
 /// `None` leaves it to that route, whose answer differs from the literal index's elsewhere: over a
 /// mapping a computed integer key names the key `"k"`, and a negative one is reported as written
 /// where the literal one counts from the end. So does any other key value (a string, a float, a
-/// literal spelled otherwise, `null`), a key that fails or yields other than one value, a target
+/// literal spelled otherwise, `null`), a key that fails or yields other than one value (the old
+/// route already walks the keys of a generator in its own order), a target
 /// that fails or lands on anything but a sequence, and jq mode, whose `path` runs on the call
 /// machine. Nothing visible happens before a decline: the key and the navigation have no effect,
 /// so the route that declines to evaluates them again.
@@ -39979,7 +39980,10 @@ fn path_of_computed_index<S: EvalSemantics, V: DocumentValue>(
     let (target, key) = parts(path_expr)?;
     let key = match eval_single::<S, V>(key, value.clone(), false, Some(root)) {
         GenericResult::Owned(key) => key,
-        GenericResult::One(v) => to_owned::<S, _>(&v).ok()?,
+        // A container is no index: decline before copying it.
+        GenericResult::One(v) if v.as_array().is_none() && v.as_object().is_none() => {
+            to_owned::<S, _>(&v).ok()?
+        }
         _ => return None,
     };
     // A literal (`1 as $k`) keeps its spelling, which a path reports: only one spelled as the
