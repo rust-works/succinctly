@@ -5686,8 +5686,9 @@ fn array_sources(
         .collect();
     if !removed.is_empty() {
         removed = effective_removals(&removed);
+        // `removed` is ascending, and `del(.a[])` fills it with every slot.
         let survivors: Vec<usize> = (0..p_items.len())
-            .filter(|i| !removed.contains(i))
+            .filter(|i| removed.binary_search(i).is_err())
             .collect();
         // Only trust the remap when the array that actually came out is the
         // shape it predicts. A pipe that deleted *and* appended, or a `del`
@@ -6151,6 +6152,16 @@ fn reconcile_presentation_by_stage(
                     return None;
                 };
                 let len = items.len();
+                // yq counts a negative index after padding the sequence out to an index past
+                // its end (`del(.a[4], .a[-2])`), which this does not model.
+                if slots.as_ref().is_some_and(|slots| {
+                    slots.iter().any(|i| *i < 0)
+                        && slots
+                            .iter()
+                            .any(|i| !resolved_index(*i, len).is_some_and(|at| at < len))
+                }) {
+                    return None;
+                }
                 let mentions: Vec<usize> = match slots {
                     Some(slots) => slots
                         .iter()
@@ -6188,7 +6199,10 @@ fn reconcile_presentation_by_stage(
             ChainStage::Set(path, ..) | ChainStage::Add(path, ..) | ChainStage::Copy(path, ..) => {
                 Some(path.as_slice())
             }
-            ChainStage::Identity | ChainStage::Del(_) | ChainStage::DelItems(..) => None,
+            // The sequence alone, so that its per-item targets are not looked through for every
+            // key beside it.
+            ChainStage::DelItems(parent, _) => Some(parent.as_slice()),
+            ChainStage::Identity | ChainStage::Del(_) => None,
         };
         // A copy is judged against the target as the stage found it, the one node of the tree the
         // copy pass reads from it.
@@ -8425,8 +8439,12 @@ fn propagate_assign_copied_presentation(
         };
         // Only the targets that still hold what was read take a copy, so a stage that copies
         // nothing clones nothing.
+        // A node copied onto itself (`.d = .d`) is left as it was, the anchors below it included,
+        // which a copy of it would not carry (#8612).
+        let onto_itself = |steps: &[TreeStep<'_>]| matches!(&reads[..], [only] if meta_path_of(only) == meta_path_of(steps));
         let targets: Vec<_> = targets
             .into_iter()
+            .filter(|steps| !onto_itself(steps))
             .filter(|steps| owned_value_at(value, &meta_path_of(steps)) == Some(read))
             .collect();
         for path_steps in targets {

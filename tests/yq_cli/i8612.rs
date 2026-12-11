@@ -80,3 +80,33 @@ fn an_emptied_flow_sequence_takes_new_items_in_block_style_8612() -> Result<()> 
         ],
     )
 }
+
+/// A node copied onto itself is left as it was: replaying the pipe must not strip the anchors
+/// below it.
+#[test]
+fn a_self_copy_keeps_the_anchors_below_it_8612() -> Result<()> {
+    check(
+        "d:\n  e: &deep f\nc: 1\n",
+        &[
+            (".d = .d", "d:\n  e: &deep f\nc: 1\n"),
+            (".d = .d | del(.c)", "d:\n  e: &deep f\n"),
+            ("del(.c) | .d = .d", "d:\n  e: &deep f\n"),
+        ],
+    )?;
+    check(
+        "a:\n  - &it x\n  - &it2 y\nc: 1\n",
+        &[(".a = .a | del(.c)", "a:\n  - &it x\n  - &it2 y\n")],
+    )
+}
+
+/// An index past the end beside a negative one is left to the whole-query reconcile.
+#[test]
+fn an_out_of_range_index_beside_a_negative_one_keeps_the_comments_8612() -> Result<()> {
+    check(
+        "- x # c0\n- x # c1\n- x # c2\n- x # c3\n",
+        &[(
+            "del(.[4], .[-2]) | .[0] = .[0]",
+            "- x # c0\n- x # c1\n- x # c2\n",
+        )],
+    )
+}
