@@ -5664,7 +5664,8 @@ That holds where the key is missing behind field steps only (`.zz[]`, `.zz.y[]`,
 A tail that can raise keeps the raise, as yq raises there too (`.zz[] | {"a": error("x")}`, `.zz[] | "x" | to_number`), and so does any other tail, even one yq answers (`.zz[] | "x\(.)"` and `.zz[] | 1 + 1` keep the document in yq, `.zz[] | select(.n == 1)` stops nothing).
 The raise stays over a stored `null` (`del(.a, (.n[] | 1))` over `n: ~`, which yq answers with `n: []`), and where another target of the list has an index or slice (`.l[0]`), or an iterate while the document holds a `null` anywhere, since yq may change the document as it walks those.
 A field write through the same path (`(.zz[] | select(.n == 1)).x = 5`, and `|=`, `+=`, `-=`) adds the `zz: []` yq adds instead of raising (#6902).
-The write raises where a comma names a second target (`(.zz[] | select(.n == 1), .kind).x = 5`), where an iteration follows the select (`(.zz[] | select(.n == 1)).x[] = 5`, where yq creates `x: []` under each node the select passed), in a document with an anchor or alias, and under `sort_keys(f)`, which never creates what it walks (yq leaves the document as it is).
+The write raises where a comma names a second target (`(.zz[] | select(.n == 1), .kind).x = 5`), where an iteration follows the select (`(.zz[] | select(.n == 1)).x[] = 5`, where yq creates `x: []` under each node the select passed), and under `sort_keys(f)`, which never creates what it walks (yq leaves the document as it is).
+A document with an alias creates the steps too, in the anchor's node where the path goes through an alias (#8720).
 
 ### A slice keeps an explicit `!!str`/`!!int` tag, but not `!!binary` or an alias ([#4328](https://github.com/rust-works/succinctly/issues/4328))
 

@@ -161,13 +161,6 @@ fn test_the_comma_and_iterate_after_select_forms_stay_recorded_6902() -> Result<
             "(.zz[] | select(.n == 1)).x[] = 5",
             "kind: Service\nspec:\n  type: x\nzz: []\n",
         ),
-        // A document with an anchor: the creation walk steps aside for the alias table, and the
-        // raise stands rather than the write being dropped.
-        (
-            "base: &b\n  q: 1\nref: *b\n",
-            "(.zz[] | select(.n == 1)).x = 5",
-            "base: &b\n  q: 1\nref: *b\nzz: []\n",
-        ),
         // `sort_keys(f)` never creates what it walks, where yq leaves the document as it is.
         (
             svc,
