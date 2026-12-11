@@ -2831,22 +2831,22 @@ pub mod alias_identity {
         });
     }
 
-    /// Split a comma `del`'s paths, already redirected, in two when some reach inside a node that
-    /// several positions share and others do not (#8444, #8479).
+    /// Split a comma `del`'s paths, already redirected, in two when some move what other positions
+    /// share and others do not (#8444, #8479).
     ///
     /// yq deletes nodes: `del(.x, .y[0])` over `x: &anc [1, 2]` / `y: *anc` removes the key `x`
     /// and the shared node's first item, so `y` is left holding `[2]`. Here `.y[0]` was redirected
     /// to `.x[0]`, which deleting `.x` subsumes, and the mirror then finds no anchor to copy from.
     /// A path that only shortens a sequence is as bad: `del(.x[0], .s[1])` over
-    /// `s: [*anc, 5, *anc]` moves the second alias before the mirror looks for it. So the paths
-    /// inside a shared node go first (`Ok`'s first list), the mirror carries the node's new value
-    /// to the alias positions, and the rest go after. The first list only changes what lies inside
-    /// shared nodes, so the second's positions still hold.
+    /// `s: [*anc, 5, *anc]` moves the second alias before the mirror looks for it. So what lies
+    /// inside a deleted node goes first (`Ok`'s first list), or failing that the paths that move
+    /// nothing the table names ([`leaves_positions_in_place`]); the mirror carries each shared
+    /// node's new value to the alias positions, and the rest go after.
     ///
     /// A mapping a `<<` merge lists is such a node too, whether or not an alias names it
     /// elsewhere: `del(.base, .m.k)` over `base: &b {k: 1}` / `m: {<<: *b}` removes `k` from the
-    /// node `m` still merges. Linear in the paths and the shared nodes (each path's prefixes are
-    /// looked up in a hash set of the shared positions), as the table's own lookups are.
+    /// node `m` still merges. Linear in the paths and the named positions (each path's prefixes are
+    /// looked up in hash sets of them), as the table's own lookups are.
     ///
     /// `Err` gives `paths` back when there is nothing to split.
     pub(crate) fn split_below_deleted_anchors(
@@ -2921,8 +2921,9 @@ pub mod alias_identity {
             if below.contains(&true) {
                 return Some(below);
             }
-            let below = inside(&shared.iter().filter_map(|def| position_key(def)).collect());
-            (below.contains(&true) && below.contains(&false)).then_some(below)
+            // Otherwise the paths that leave every shared position where it is go first.
+            let stays = leaves_positions_in_place(table, &steps);
+            (stays.contains(&true) && stays.contains(&false)).then_some(stays)
         })
         .flatten();
         let Some(below) = split else {
@@ -2934,6 +2935,50 @@ pub mod alias_identity {
             first.into_iter().map(|(path, _)| path).collect(),
             rest.into_iter().map(|(path, _)| path).collect(),
         ))
+    }
+
+    /// For each of a `del`'s paths (as [`leading_steps`] gives them), whether it neither removes a
+    /// position the table names (an anchor, an alias, a merged member, or a container holding
+    /// one) nor takes an item out of a sequence that holds one (#8479). A path that is not all
+    /// field and index steps counts as one that may.
+    fn leaves_positions_in_place(
+        table: &AliasTable,
+        steps: &[(Vec<OwnedValue>, bool)],
+    ) -> Vec<bool> {
+        let positions = table
+            .groups
+            .iter()
+            .flat_map(|(def, aliases)| core::iter::once(def).chain(aliases))
+            .chain(table.merged.iter().map(|member| &member.member));
+        // Every container of a named position and the position itself, and which of them are
+        // sequences on the way to one.
+        let mut holds = std::collections::HashSet::new();
+        let mut sequences = std::collections::HashSet::new();
+        for position in positions {
+            let mut key = Vec::new();
+            holds.insert(key.clone());
+            for step in position {
+                if matches!(step, OwnedValue::Int(_)) {
+                    sequences.insert(key.clone());
+                }
+                if push_step_key(&mut key, step).is_none() {
+                    break;
+                }
+                holds.insert(key.clone());
+            }
+        }
+        steps
+            .iter()
+            .map(|(s, whole)| {
+                let Some((last, parents)) = s.split_last() else {
+                    return false;
+                };
+                *whole
+                    && position_key(s).is_some_and(|key| !holds.contains(&key))
+                    && !(matches!(last, OwnedValue::Int(_))
+                        && position_key(parents).is_some_and(|key| sequences.contains(&key)))
+            })
+            .collect()
     }
 
     /// `path`'s leading field and index steps as [`concrete_steps`] spells them, and whether they

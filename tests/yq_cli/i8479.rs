@@ -49,3 +49,16 @@ fn an_alias_that_did_not_move_still_follows() {
         "s: [&a {p: 9, q: 2}]\nt: *a\n",
     );
 }
+
+#[test]
+fn two_equal_aliases_side_by_side_both_follow() {
+    let doc = "x: &a [1, 2]\ns: &s [*a, *a]\nt: *s\n";
+    for filter in [
+        "del(.x[0], .s[1])",
+        "del(.s[0][0], .s[1])",
+        "del(.s[0], .s[1][0])",
+        "del(.x[0], .s[0])",
+    ] {
+        assert_yq(doc, filter, "x: &a [2]\ns: &s [*a]\nt: *s\n");
+    }
+}
