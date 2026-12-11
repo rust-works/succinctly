@@ -2620,6 +2620,59 @@ pub mod alias_identity {
         false
     }
 
+    /// A `del` path that iterates over positions sharing a node and ends at an index, as the
+    /// comma of the paths it resolves to (#8477): yq deletes at the shared node once per
+    /// position, so `del(.[] | .[0])` over `x: &a [1, 2]` / `y: *a` deletes two items, as
+    /// `del(.x[0], .y[0])` does. `None` for any other shape, and where no two positions meet:
+    /// a key deleted twice is deleted once, so only an index counts.
+    pub(crate) fn shared_index_fan_out(path: &Expr, doc: &OwnedValue) -> Option<Expr> {
+        let mut components = Vec::new();
+        push_path_components(&mut components, path);
+        let mut iterates = false;
+        for component in &components {
+            match unwrap_path_component(component).0 {
+                Expr::Iterate => iterates = true,
+                Expr::Field(_) | Expr::Index { .. } | Expr::Identity => {}
+                _ => return None,
+            }
+        }
+        let indexes = components
+            .last()
+            .is_some_and(|last| match unwrap_path_component(last).0 {
+                Expr::Index { .. } => true,
+                Expr::Field(name) => {
+                    super::yq_field_name_as_index::<super::YqSemantics>(name).is_some()
+                }
+                _ => false,
+            });
+        if !iterates || !indexes {
+            return None;
+        }
+        let mut paths = vec![rebuild(components)];
+        let fan_out = Redirect {
+            fan_out_iterate: true,
+            ..Redirect::SINGLE
+        };
+        redirect_paths(&mut paths, doc, fan_out);
+        let mut seen = std::collections::HashSet::new();
+        let shared = paths.iter().any(|path| {
+            let mut steps = Vec::new();
+            push_path_components(&mut steps, path);
+            let position: Option<Vec<OwnedValue>> = steps
+                .iter()
+                .map(|step| match unwrap_path_component(step).0 {
+                    Expr::Field(name) => Some(OwnedValue::String(name.clone().into())),
+                    Expr::Index { idx, .. } => Some(OwnedValue::Int(*idx)),
+                    _ => None,
+                })
+                .collect();
+            position
+                .and_then(|position| position_key(&position))
+                .is_some_and(|key| !seen.insert(key))
+        });
+        shared.then(|| Expr::Comma(paths))
+    }
+
     /// Redirect one concrete (`String`/`Int`) path, the form `setpath`/
     /// `delpaths` take. A slice descriptor or any other component shape
     /// leaves the path untouched.
@@ -3289,6 +3342,11 @@ pub mod alias_identity {
         _path: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
         _doc: &OwnedValue,
     ) {
+    }
+
+    /// No position is shared without a table.
+    pub(crate) fn shared_index_fan_out(_path: &Expr, _doc: &OwnedValue) -> Option<Expr> {
+        None
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
@@ -111376,6 +111434,20 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         vivify_del_null_bracket_targets(path_expr, &mut result);
         bracket_folded_path_expr = fold_literal_bracket_keys(path_expr);
         &bracket_folded_path_expr
+    } else {
+        path_expr
+    };
+
+    // #8477: positions that share a node are each a target of their own.
+    let fanned_path_expr: Expr;
+    let path_expr: &Expr = if S::TAG == EvalTag::Yq && alias_identity::active() {
+        match alias_identity::shared_index_fan_out(path_expr, &result) {
+            Some(fanned) => {
+                fanned_path_expr = fanned;
+                &fanned_path_expr
+            }
+            None => path_expr,
+        }
     } else {
         path_expr
     };
