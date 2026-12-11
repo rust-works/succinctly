@@ -6553,7 +6553,8 @@ ruled out), even though real yq supports every one of them:
   yq also writes an extra empty line after a kept (`>+`) run, so the value gains a newline on each pass; `succinctly yq` does not ([#8749](https://github.com/rust-works/succinctly/issues/8749)).
   Under `-0` yq's record loses the last line break of a kept block scalar that ends it; `succinctly yq` writes the line break before the NUL.
   A clipped literal (`|`) block scalar ending a `-0` record loses its one line break in both.
-  A write or an encoder also gives the indentation indicator to a block, literal or folded, whose first line starts with a tab or follows leading breaks with a space, where yq's output cannot be read or loses the space; `.` does not yet add it for a tab ([#8750](https://github.com/rust-works/succinctly/issues/8750)).
+  A write, an encoder and `.` give the indentation indicator to a block, literal or folded, whose first line starts with a tab or follows leading breaks with a space, where yq's output cannot be read or loses the space.
+  The digit counts from the node the block hangs from: the step under a mapping key, and two under a `- ` whatever `-I` is, where yq writes `-I`'s width and its own reader refuses or misreads the block at `-I` 3 to 9 ([#8750](https://github.com/rust-works/succinctly/issues/8750)).
   A scalar that starts with blank lines is written as yq writes it on both routes (#6446), and a `>+` of nothing but blank lines gains no trailing empty line.
   The divergences that
   remain for `tagged`: `1_000` is a string here where yq types it `!!int`;

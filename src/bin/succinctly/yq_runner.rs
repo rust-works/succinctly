@@ -16738,8 +16738,15 @@ fn emit_tagged_scalar(
                 comments.style()
             };
             let bare = CommentTree::leaf(comments.meta().with_tag(None).with_style(style));
-            let text =
-                emit_yaml_value_at_depth(value, &bare, config, indent, in_flow, depth, indent);
+            let text = emit_yaml_value_at_depth(
+                value,
+                &bare,
+                config,
+                indent,
+                in_flow,
+                depth,
+                owner_indent,
+            );
             // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
             // `!!int` a negative hex or octal result does (#3027).
             match text
