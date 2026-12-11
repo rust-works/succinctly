@@ -84,3 +84,18 @@ fn a_line_printed_elsewhere_is_not_repeated_8694() -> Result<()> {
         ),
     ])
 }
+
+#[test]
+fn a_key_or_a_line_of_a_string_takes_nothing_from_above_8694() -> Result<()> {
+    assert_rows(&[
+        ("x: 1\n# head\n\na: 2\n", ".a | key", "\"a\\n\"\n"),
+        (
+            "x: 1\n# foot\n\n# head\na: 2\n",
+            ".a | key",
+            "\"# head\\na\\n\"\n",
+        ),
+        ("[\"a\n# b\",\n x]\n", ".[1]", "\"x\\n\"\n"),
+        ("[\"a\n# b\",\n [1]]\n", ".[1]", "\"[1]\\n\"\n"),
+        ("[\"a,\n# b,\",\n x]\n", ".[1]", "\"x\\n\"\n"),
+    ])
+}

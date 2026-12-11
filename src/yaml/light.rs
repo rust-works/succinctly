@@ -3579,13 +3579,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// writer does not print itself: not the comment on the dash, nor a line the node, its dash or
     /// its first entry holds. A line the node holds as its foot is left out of both.
     ///
-    /// Empty for a document's content (whose head the index has), for a block collection (whose
-    /// first entry holds such lines), for the pair of a flow sequence (`[k: v]`, likewise) and for
-    /// a null with no text.
+    /// Empty for a key, for a document's content (whose head the index has), for a block
+    /// collection (whose first entry holds such lines), for the pair of a flow sequence (`[k: v]`,
+    /// likewise) and for a null with no text.
+    ///
+    /// Only the text between the node before this one and this one is read, so no line of a
+    /// scalar is taken for a comment and encoding every node of a document stays linear.
     fn deferred_head_comment_lines(&self) -> Vec<String> {
         let node = self.resolve_bare_seq_item();
         let collection = node.is_container();
-        if (collection && node.style() != "flow")
+        if !node.index.has_comments()
+            || (collection && node.style() != "flow")
             || node.is_document_content()
             || matches!(node.value(), YamlValue::Null)
         {
@@ -3595,30 +3599,55 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         let Some(pos) = node.text_position().filter(|&pos| pos <= text.len()) else {
             return Vec::new();
         };
-        let line_start = |at: usize| {
-            text[..at]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |newline| newline + 1)
-        };
         if collection && !matches!(text.get(pos), Some(b'[' | b'{')) {
             return Vec::new();
         }
+        // A key is followed by its `:`.
+        let end = match node.alias() {
+            Some(name) => Some(pos + 1 + name.len()),
+            None => node.text_end_position().filter(|&end| end > pos),
+        };
+        let is_key = end
+            .and_then(|end| text.get(end..))
+            .is_some_and(|rest| rest.iter().find(|&&b| !matches!(b, b' ' | b'\t')) == Some(&b':'));
+        if is_key {
+            return Vec::new();
+        }
+        // Where the node before this one in the document ends, or starts if it has no end.
+        let bp = node.index.bp();
+        let mut before = node.bp_pos;
+        while before > 0 {
+            before -= 1;
+            if bp.is_open(before) {
+                break;
+            }
+        }
+        let before = YamlCursor::new(node.index, text, before);
+        let from = before
+            .text_position()
+            .unwrap_or(0)
+            .max(before.text_end_position().unwrap_or(0));
+        let Some(gap) = text.get(from..pos) else {
+            return Vec::new();
+        };
         // Blanks and the node's anchor and tag only.
         let properties_only = |bytes: &[u8]| {
             bytes
                 .split(u8::is_ascii_whitespace)
                 .all(|word| matches!(word.first(), None | Some(b'&' | b'!')))
         };
-        let mut start = line_start(pos);
-        if !properties_only(&text[start..pos]) {
+        // The first piece ends the line of the node before, the last leads this node's line.
+        let mut pieces = gap.split(|&b| b == b'\n');
+        pieces.next();
+        if !pieces.next_back().is_some_and(properties_only) {
             return Vec::new();
         }
         // A collection's writer prints what its item's bare `-` holds as well (#8498, #4256),
         // and a flow collection's what its first entry holds, inside it.
         let wrapper = node.sequence_item_wrapper().filter(|_| collection);
-        let holds =
-            |ranges: &[(u32, u32)], at: usize| ranges.iter().any(|&(from, _)| from as usize == at);
+        let holds = |ranges: &[(u32, u32)], at: usize| {
+            ranges.iter().any(|&(start, _)| start as usize == at)
+        };
         let printed_elsewhere = |at: usize| {
             holds(node.index.get_foot_comments(node.bp_pos), at)
                 || collection
@@ -3638,10 +3667,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 lines.push(comment.to_string());
             }
         };
-        while start > 0 {
-            let previous = line_start(start - 1);
+        for piece in pieces.rev() {
             // Without the blanks around it (`<[u8]>::trim_ascii` is past clippy's MSRV).
-            let mut line = &text[previous..start - 1];
+            let mut line = piece;
             while let Some((first, rest)) = line.split_first() {
                 if !first.is_ascii_whitespace() {
                     break;
@@ -3657,18 +3685,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             if line.is_empty() {
                 blank = true;
             } else if line[0] == b'#' {
-                let at = previous
-                    + text[previous..start]
-                        .iter()
-                        .position(|&b| b == b'#')
-                        .unwrap_or(0);
-                if !printed_elsewhere(at) {
+                // `line` is a subslice of `text`.
+                if !printed_elsewhere(line.as_ptr() as usize - text.as_ptr() as usize) {
                     push(&mut lines, &mut blank, line);
                 }
             } else if !properties_only(line) {
                 break;
             }
-            start = previous;
         }
         if let Some((_, _, comment)) = node.dash_comment_of_scalar_item().filter(|_| !collection) {
             push(&mut lines, &mut blank, comment.as_bytes());

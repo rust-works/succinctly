@@ -8692,6 +8692,13 @@ These differ:
   `!!binary aGVsbG8=` has the tag `!!str`, not `!!binary`.
   The node keeps no style, anchor or spelling of its own: `[1, 2]` has no `style` (yq: `flow`), an alias reads as its value, and a comment-only value is `null` where yq prints the comment.
 
+### Comments above a value written below its key or dash ([#8694](https://github.com/rust-works/succinctly/issues/8694))
+
+yq holds comment lines such as `a:` / `  # h` / `  x` as the value's head comment, and `to_yaml` and `@yaml` of the value write them in `succinctly yq` too.
+The `head_comment` operator still answers `""` for such a value, and `.a` of a flow collection prints without the line.
+Where the collection's first entry holds the line (`{a:` / `  # h` / `  [1]}`), `.a | to_yaml` prints it inside the brackets, where yq prints it above them.
+After `- # d` / `  # h`, a flow collection prints `# h` before `# d`, where yq prints `# d` first.
+
 ### A multi-line plain scalar in a document with a trailing comment keeps the double-quoted spelling ([#6737](https://github.com/rust-works/succinctly/issues/6737))
 
 A plain scalar the source folds across blank lines holds a line feed, which yq writes as a literal block (`k: |-` then the lines).
