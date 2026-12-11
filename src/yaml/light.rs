@@ -3873,7 +3873,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.canonicalize_numbers() || self.index.synthesized_empty() {
             return 0;
         }
-        let offset = self.yq_mark_position();
+        self.yq_line_at(self.yq_mark_position())
+    }
+
+    /// `line` as yq numbers the byte offset `offset`.
+    fn yq_line_at(&self, offset: usize) -> usize {
         let (line, _) = self.index.to_line_column(offset, self.text);
         let (lines, _) = self
             .index
@@ -3890,9 +3894,13 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.canonicalize_numbers() || self.index.synthesized_empty() {
             return 0;
         }
-        let offset = self.yq_mark_position();
         // go-yaml marks an empty block sequence item's null one column past its `-` (#8663).
         let past_dash = usize::from(self.is_empty_block_sequence_item());
+        self.yq_column_at(self.yq_mark_position()) + past_dash
+    }
+
+    /// `column` as yq numbers the byte offset `offset`.
+    fn yq_column_at(&self, offset: usize) -> usize {
         // After a NEL, LS or PS on this line, the column counts from there (#8703).
         let breaks = self.index.unicode_break_ends(self.text);
         let before = breaks.partition_point(|&end| end <= offset);
@@ -3903,11 +3911,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     .iter()
                     .filter(|byte| (**byte & 0xC0) != 0x80)
                     .count();
-                return 1 + characters + past_dash;
+                return 1 + characters;
             }
         }
         let (line, column) = self.index.to_line_char_column(offset, self.text);
-        let column = column + past_dash;
         let (lines, columns) = self
             .index
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
@@ -3985,7 +3992,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         }
         let end = match end {
             super::parser::EmptyDocument::EndsAt(end) => end,
-            super::parser::EmptyDocument::MarkedAt(at) => return Some(self.yq_mark_position(at)),
+            super::parser::EmptyDocument::MarkedAt(at) => return Some(self.yq_offset_position(at)),
             super::parser::EmptyDocument::MadeUp => return Some((0, 0)),
         };
         // `--- # c` is header here whether or not the index is marked slurped
@@ -4017,26 +4024,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
 
     /// yq's `line` and `column` of the byte offset `at`, which go-yaml marks a node with no text
     /// at (#8709). The end of the text is on the last line, or after a final line break on the next.
-    fn yq_mark_position(&self, at: usize) -> (usize, usize) {
-        // A final line break opens a line the index does not hold.
-        let (line, column) =
-            if at >= self.text.len() && matches!(self.text.last(), Some(b'\n' | b'\r')) {
-                (
-                    self.index.to_line_column(self.text.len(), self.text).0 + 1,
-                    1,
-                )
-            } else {
-                self.index.to_line_char_column(at, self.text)
-            };
-        let (lines, columns) = self
-            .index
-            .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
-        let column = if columns > 0 && line == lines + 1 {
-            column.saturating_sub(columns).max(1)
-        } else {
-            column
-        };
-        (line.saturating_sub(lines).max(1), column)
+    fn yq_offset_position(&self, at: usize) -> (usize, usize) {
+        // A final `\n` or `\r` opens a line the index does not hold.
+        if at >= self.text.len() && matches!(self.text.last(), Some(b'\n' | b'\r')) {
+            return (self.yq_line_at(self.text.len()) + 1, 1);
+        }
+        (self.yq_line_at(at), self.yq_column_at(at))
     }
 
     /// Get the 0-indexed document position in a multi-document stream.
