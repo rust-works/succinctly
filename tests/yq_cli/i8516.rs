@@ -17,6 +17,8 @@ const ROWS: &[(&str, &str)] = &[
     (".x as $v | .c = $v", "c: [1] # xc\n"),
     (".q as $v | $v as $w | .c = $w", "c: \"s\" # qc\n"),
     (".nope as $v | .c = .q", "c: \"s\" # qc\n"),
+    (".b as $v | .c = 5 | .b = $v", "c: 5\n"),
+    (".nope as $v | .b = $v | .c = 5", "c: 5\n"),
     (
         ".k as $i | .c = .q | .d = .x",
         "c: \"s\" # qc\nd: [1] # xc\n",

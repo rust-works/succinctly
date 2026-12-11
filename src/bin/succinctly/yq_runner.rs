@@ -8282,7 +8282,8 @@ fn resolve_computed_assign_value(
 ///
 /// Only the first assignment's right side is resolved, as for a chain with no binding: a
 /// variable stands for the node it was bound from (`.q as $v | .c = $v`), and a computed read
-/// is asked under the bindings.
+/// is asked under the bindings. Every other right side has to be a literal or a read of a node
+/// the document has.
 fn unbound_assign_chain(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
     let mut bindings: Vec<(&Expr, &str)> = Vec::new();
     let mut body = expr;
@@ -8312,7 +8313,19 @@ fn unbound_assign_chain(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> O
         .filter(|value| static_nav_steps(value).is_none())
         .and_then(|value| bound_read(value, &bindings, root, tree))
         .and_then(|read| with_first_assigned(body, &read));
-    Some(resolved.unwrap_or_else(|| body.clone()))
+    let chain = resolved.unwrap_or_else(|| body.clone());
+    // The alias pass drops a target's alias for a right side it cannot read (a variable left in
+    // a later assignment, a read of nothing), so such a chain keeps its bindings, which copies
+    // and drops nothing.
+    let readable = |value: &Expr| match static_nav_steps(value) {
+        Some(steps) => owned_value_at(root, &meta_path_of(&steps)).is_some(),
+        None => matches!(value, Expr::Literal(_)),
+    };
+    collect_assign_chain(&chain)?
+        .iter()
+        .all(|(_, value)| readable(value))
+        .then_some(())?;
+    Some(chain)
 }
 
 /// `inner` inside `bindings`, outermost first.
