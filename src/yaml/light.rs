@@ -90,6 +90,9 @@ mod alias_floor {
         all: super::ExplodedNodes,
         /// The nodes an alias may name: those written so far.
         written: super::ExplodedNodes,
+        /// Nodes an alias may never name: their anchor's name is on another node of the list too,
+        /// which could be written between the anchor and the alias.
+        ambiguous: std::collections::BTreeSet<usize>,
     }
 
     std::thread_local! {
@@ -109,7 +112,7 @@ mod alias_floor {
         FLOOR.with(|f| {
             let f = f.borrow();
             match &f.list {
-                Some(list) => !list.written.contains(bp_pos),
+                Some(list) => !list.written.contains(bp_pos) || list.ambiguous.contains(&bp_pos),
                 None => bp_pos < f.root,
             }
         })
@@ -157,12 +160,16 @@ mod alias_floor {
     }
 
     /// [`enter`] for a result that is the list of nodes `all` covers, none written yet.
-    pub(super) fn enter_list(all: super::ExplodedNodes) -> Floor {
+    pub(super) fn enter_list(
+        all: super::ExplodedNodes,
+        ambiguous: alloc::collections::BTreeSet<usize>,
+    ) -> Floor {
         FLOOR.with(|f| {
             f.replace(Floor {
                 list: Some(List {
                     all,
                     written: super::ExplodedNodes::default(),
+                    ambiguous,
                 }),
                 ..Floor::default()
             })
@@ -240,7 +247,10 @@ mod alias_floor {
         Floor
     }
 
-    pub(super) fn enter_list(_all: super::ExplodedNodes) -> Floor {
+    pub(super) fn enter_list(
+        _all: super::ExplodedNodes,
+        _ambiguous: alloc::collections::BTreeSet<usize>,
+    ) -> Floor {
         Floor
     }
 
@@ -461,16 +471,14 @@ impl AliasFloorGuard {
 
     /// [`Self::enter`] for a result that is a list of nodes (`map`'s, yq's slice alone, #8444,
     /// #8765), each of which the writer then reports with [`Self::writing`]: an alias stays
-    /// `*name` only when its anchor is on a node already reported. The second value is whether
-    /// to report them at all.
+    /// `*name` only when its anchor is on a node already reported.
     ///
     /// A list in document order with no node inside another (a subsequence of the document)
-    /// cannot rebind a name between an anchor and its alias. Any other list can, so it is only
-    /// trusted when no two of its nodes' anchors share a name; otherwise nothing is reported and
-    /// each of its aliases is written as the node it names.
-    fn enter_list<W: AsRef<[u64]>>(nodes: &[YamlCursor<'_, W>]) -> (Self, bool) {
+    /// cannot rebind a name between an anchor and its alias. Any other list can, so there an
+    /// anchor whose name two of the list's nodes carry is never named.
+    fn enter_list<W: AsRef<[u64]>>(nodes: &[YamlCursor<'_, W>]) -> Self {
         let Some(first) = nodes.first().filter(|first| first.index.has_aliases()) else {
-            return (Self { previous: None }, false);
+            return Self { previous: None };
         };
         let mut all = ExplodedNodes::default();
         let (mut in_order, mut past) = (true, 0);
@@ -484,17 +492,20 @@ impl AliasFloorGuard {
             past = close + 1;
             all.add(node.bp_pos, close);
         }
-        let report = in_order || {
-            let mut names = alloc::collections::BTreeSet::new();
-            all.spans()
-                .into_iter()
-                .flat_map(|(open, close)| first.index.anchor_names_between(open, close))
-                .all(|name| names.insert(name))
-        };
-        let guard = Self {
-            previous: Some(alias_floor::enter_list(all)),
-        };
-        (guard, report)
+        let mut ambiguous = alloc::collections::BTreeSet::new();
+        if !in_order {
+            let mut seen = alloc::collections::BTreeMap::new();
+            for (open, close) in all.spans() {
+                for (bp_pos, name) in first.index.anchors_between(open, close) {
+                    if let Some(other) = seen.insert(name, bp_pos) {
+                        ambiguous.extend([other, bp_pos]);
+                    }
+                }
+            }
+        }
+        Self {
+            previous: Some(alias_floor::enter_list(all, ambiguous)),
+        }
     }
 
     fn writing<W: AsRef<[u64]>>(node: &YamlCursor<'_, W>) {
@@ -11192,13 +11203,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         indent: IndentSpec,
         sort_keys: bool,
     ) -> StreamResult {
-        let (_alias_floor, report) = AliasFloorGuard::enter_list(cursors);
+        let _alias_floor = AliasFloorGuard::enter_list(cursors);
         stream_yaml_sequence_with(
-            resolved_sequence_cursors(cursors).inspect(move |node| {
-                if report {
-                    AliasFloorGuard::writing(node);
-                }
-            }),
+            resolved_sequence_cursors(cursors).inspect(AliasFloorGuard::writing),
             out,
             0,
             indent.width,

@@ -859,6 +859,17 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         open < close && self.aliases.range(open + 1..close).next().is_some()
     }
 
+    /// [`Self::anchor_names_between`] with each anchored node's BP position.
+    pub(crate) fn anchors_between(
+        &self,
+        open: usize,
+        close: usize,
+    ) -> impl Iterator<Item = (usize, &str)> + '_ {
+        self.bp_to_anchor
+            .range(open..=close)
+            .map(|(&bp_pos, name)| (bp_pos, name.as_str()))
+    }
+
     /// The anchor names on nodes whose BP positions lie in `open..=close`.
     pub(crate) fn anchor_names_between(
         &self,
