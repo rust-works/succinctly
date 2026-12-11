@@ -14275,12 +14275,10 @@ fn chomping_indicator(decoded: &str) -> ChompingIndicator {
 /// only arise with 2+ physical lines, which always means an embedded run
 /// exists too and takes the full-scan path below instead.
 fn widen_folded_breaks(decoded: &str, explicit_indent_used: bool) -> Cow<'_, str> {
-    // The trailing run's last break is the separator's when an indent digit was written, and
-    // when the block is kept (`>+`): every line of a kept run is content, so go-yaml's "+1"
-    // there adds a newline to the value (#8745; a value of nothing but breaks, #6446). A
-    // clipped run can carry it.
-    let drop_last =
-        explicit_indent_used || matches!(chomping_indicator(decoded), ChompingIndicator::Keep);
+    // #6446: a value of nothing but breaks (`>+` over blank lines) gets no trailing "+1" from go-yaml either, so it
+    // is written as with an explicit indent: its last break is the separator's.
+    let explicit_indent_used =
+        explicit_indent_used || (!decoded.is_empty() && decoded.bytes().all(|b| b == b'\n'));
     let trailing_run_start = decoded.trim_end_matches('\n').len();
     // `decoded[..trailing_run_start]` is everything before the scalar's own
     // trailing run - correct even when there IS no trailing run at all
@@ -14295,7 +14293,7 @@ fn widen_folded_breaks(decoded: &str, explicit_indent_used: bool) -> Cow<'_, str
     if !has_embedded {
         // Nothing to widen - narrowing a borrowed slice by one trailing
         // `\n` (if needed) is still allocation-free.
-        return if drop_last && decoded.ends_with('\n') {
+        return if explicit_indent_used && decoded.ends_with('\n') {
             Cow::Borrowed(&decoded[..decoded.len() - 1])
         } else {
             Cow::Borrowed(decoded)
@@ -14335,7 +14333,7 @@ fn widen_folded_breaks(decoded: &str, explicit_indent_used: bool) -> Cow<'_, str
         // (its own boundary bytes are `\n`, which never match `b' ' |
         // b'\t'`, so it degrades to `false` automatically either way).
         let prev_more_indented = matches!(bytes[line_start], b' ' | b'\t');
-        if is_trailing_run && (drop_last || prev_more_indented) {
+        if is_trailing_run && (explicit_indent_used || prev_more_indented) {
             // The run is non-empty by construction (`trailing_run_start !=
             // decoded.len()`, checked above) - safe to omit its last `\n`.
             result.push_str(&decoded[run_start..i - 1]);
@@ -22535,7 +22533,7 @@ plain: hello
             assert_eq!(widen_folded_breaks("\n\n", false), "\n");
             assert_eq!(widen_folded_breaks("\n\n", true), "\n");
             // Anything else keeps its trailing run's "+1" unless an indent was written.
-            assert_eq!(widen_folded_breaks("x\n\n", false), "x\n");
+            assert_eq!(widen_folded_breaks("x\n\n", false), "x\n\n");
             assert_eq!(widen_folded_breaks("x\n\n", true), "x\n");
             assert_eq!(widen_folded_breaks("", false), "");
         }

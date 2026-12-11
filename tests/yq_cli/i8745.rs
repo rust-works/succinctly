@@ -1,6 +1,7 @@
 //! A write left a folded scalar reading back as another string: an extra newline before a
-//! more-indented line and after a kept (`>+`) run (#8745). yq v4.53.3 does the same, which is not
-//! followed (ADR-0018); where yq's own output reads back unchanged these are its bytes.
+//! more-indented line (#8745). yq v4.53.3 does the same, which is not followed (ADR-0018); where
+//! yq's own output reads back unchanged these are its bytes. A kept (`>+`) run still gains go-yaml's
+//! line (#8749).
 
 use crate::run_yq_stdin;
 use anyhow::Result;
@@ -22,8 +23,6 @@ fn a_write_keeps_the_value_of_a_folded_scalar_8745() -> Result<()> {
         "a: >\n  x\n    more\n",
         "a: >-\n  x\n    more\n  y\n",
         "a: >\n  x\n\n    more\n\n  y\n",
-        "a: >+\n  x\n\n",
-        "a: >+\n  x\n  y\n\n\n",
         "a: >2-\n    x\n  y\n  z\n",
         "a: >\n\n  x\n    more\n",
         "a: >\n  x\n  \tmore\n  y\n",
@@ -45,7 +44,6 @@ fn a_computed_folded_string_reads_back_8745() -> Result<()> {
     for value in [
         "\"x\\n  more\"",
         "\"x\\n  more\\n\"",
-        "\"x\\n\\n\"",
         "\" x\\ny\\nz\"",
         "\"\\n x\"",
         "\"\\tx\\ny\\nz\"",
@@ -60,17 +58,27 @@ fn a_computed_folded_string_reads_back_8745() -> Result<()> {
     Ok(())
 }
 
+/// The line after a kept run stays: a trailing comment and `-0` take its place, so without it
+/// they would cost the value a newline (#8749).
 #[test]
-fn the_streaming_route_keeps_a_kept_run_8745() -> Result<()> {
-    for doc in [
-        "a: >+\n  x\n\n",
-        "a: >+\n  x\n  y\n\n\n",
-        "a: >+\n  x\n\nb: 1\n",
-        "a: >+\n  x\n\n  y\n\n",
+fn a_kept_run_keeps_its_last_line_for_a_comment_and_nul_8745() -> Result<()> {
+    for (doc, filter, args, want) in [
+        (
+            "a: # kc\n  >+\n    y\n\nb: 1\n",
+            ".",
+            &[][..],
+            "a: >+\n  y\n\n # kc\nb: 1\n",
+        ),
+        (
+            "a: !foo >+ # c\n  y\n\nb: 1\n",
+            ".z = 1",
+            &[],
+            "a: !foo >+\n  y\n\n # c\nb: 1\nz: 1\n",
+        ),
+        ("a: >+\n  y\n\n", ".", &["-0"], "a: >+\n  y\n\n\0"),
     ] {
-        let (value, _) = run_yq_stdin(".a", doc, JSON)?;
-        let (written, back) = read_back(doc, ".")?;
-        assert_eq!(back, value, "{doc:?} wrote {written:?}");
+        let got = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(got, (want.to_string(), 0), "{filter} {args:?} over {doc:?}");
     }
     Ok(())
 }

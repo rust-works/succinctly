@@ -12701,8 +12701,7 @@ fn test_block_scalar_folded_keep_style_preserved() -> Result<()> {
     // Chomping suffix (`+`) is chosen from the decoded value's own trailing
     // newline count, not copied from the source's chomping indicator - see
     // `chomping_indicator` in src/yaml/light.rs.
-    // yq writes one more empty line, which adds a newline to the value (#8745).
-    assert_eq!(output, "a: >+\n  line1 line2\n\nb: next\n");
+    assert_eq!(output, "a: >+\n  line1 line2\n\n\nb: next\n");
     Ok(())
 }
 
@@ -48861,10 +48860,9 @@ b: 2
 ",
             r".z = 1",
             &[],
-            // yq writes one more empty line here and one below `x`, and each adds a
-            // newline to the value (#8745).
             r"a: >+
   x y
+
 
 b: 2
 z: 1
