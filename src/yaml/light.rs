@@ -510,9 +510,11 @@ impl AliasFloorGuard {
         let Some(index) = nodes.first().map(|node| node.index) else {
             return none;
         };
-        // Cheaply first: no alias from the first listed node on means none in the list.
-        let start = nodes.iter().map(|node| node.bp_pos).min().unwrap_or(0);
-        if !index.has_aliases() || !index.has_alias_between(start, usize::MAX) {
+        // Cheaply first: no alias from the first listed node on means none in the list. One
+        // before its `open`, so that a listed node that is itself an alias counts.
+        let before = nodes.iter().map(|node| node.bp_pos).min().unwrap_or(0);
+        let before = before.saturating_sub(1);
+        if !index.has_aliases() || !index.has_alias_between(before, usize::MAX) {
             return none;
         }
         let mut elements = alloc::vec::Vec::with_capacity(nodes.len());
@@ -524,8 +526,7 @@ impl AliasFloorGuard {
             end = end.max(close);
             elements.push((node.bp_pos, close));
         }
-        // `start - 1` so that a listed node that is itself an alias counts.
-        if !index.has_alias_between(start.saturating_sub(1), end + 1) {
+        if !index.has_alias_between(before, end + 1) {
             return none;
         }
         let ambiguous = (!in_order).then(|| {
