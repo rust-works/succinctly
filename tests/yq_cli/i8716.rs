@@ -50,3 +50,15 @@ fn a_value_beside_its_key_has_no_head_comment_8716() -> anyhow::Result<()> {
     assert_eq!(head(".b | head_comment", "a:\n  # h\n  x\nb: y\n")?, "\n");
     Ok(())
 }
+
+#[test]
+fn a_value_that_is_only_a_tag_or_an_anchor_has_no_head_comment_8716() -> anyhow::Result<()> {
+    assert_eq!(head(".a | head_comment", "a:\n  # h\n  !!str\n")?, "\n");
+    assert_eq!(head(".a | head_comment", "a:\n  # h\n  &x\nb: 1\n")?, "\n");
+    assert_eq!(head(".[0] | head_comment", "-\n  # h\n  !!null\n")?, "\n");
+    assert_eq!(
+        head(".a | head_comment", "a:\n  # h\n  !!str \"\"\n")?,
+        "h\n"
+    );
+    Ok(())
+}
