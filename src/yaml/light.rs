@@ -46,7 +46,8 @@ use crate::text::stream_region::{RegionGuard, StreamRegion};
 /// what starts at or after its root (its floor); a result that is a list of nodes (`map`, yq's
 /// slice alone) holds those nodes, each from when it is written (#8765). An alias whose anchor is
 /// on a node the result does not hold could not be read back (`unknown anchor`); the writer writes
-/// the node instead, and a node written from outside the result carries none of its own anchors (they could re-declare a name
+/// the node instead, and a node written from outside the result (for a list, from outside the
+/// element being written) carries none of its own anchors (they could re-declare a name
 /// the result uses: `&n [old]` inside the copy would capture a later `*n` meant for the result's
 /// `&n [new]`). While no result is set, every node is held. A thread's own value, since results are
 /// streamed on several threads at once in tests. Without `std` there is no thread-local, and every
@@ -86,13 +87,42 @@ mod alias_floor {
 
     /// A result that is a list of nodes.
     struct List {
-        /// Every node of the list.
-        all: super::ExplodedNodes,
-        /// The nodes an alias may name: those written so far.
+        /// Each node's `open..=close`, in the order the nodes are written.
+        elements: std::vec::Vec<(usize, usize)>,
+        /// How many of `elements` have been started.
+        started: usize,
+        /// For a list out of document order, or with a node inside another. `None` for a list in
+        /// document order, whose started nodes `elements` can be searched for.
+        unordered: Option<Unordered>,
+    }
+
+    struct Unordered {
+        /// The nodes written so far.
         written: super::ExplodedNodes,
         /// Nodes an alias may never name: their anchor's name is on another node of the list too,
         /// which could be written between the anchor and the alias.
         ambiguous: std::collections::BTreeSet<usize>,
+    }
+
+    impl List {
+        /// Whether the node at `bp_pos` is on a node written so far that an alias may name.
+        fn named_by_alias(&self, bp_pos: usize) -> bool {
+            match &self.unordered {
+                Some(u) => u.written.contains(bp_pos) && !u.ambiguous.contains(&bp_pos),
+                None => {
+                    let started = &self.elements[..self.started];
+                    let after = started.partition_point(|&(open, _)| open <= bp_pos);
+                    after > 0 && bp_pos <= started[after - 1].1
+                }
+            }
+        }
+
+        /// Whether the node at `bp_pos` is on the element being written.
+        fn in_current(&self, bp_pos: usize) -> bool {
+            self.elements[..self.started]
+                .last()
+                .is_some_and(|&(open, close)| (open..=close).contains(&bp_pos))
+        }
     }
 
     std::thread_local! {
@@ -112,28 +142,35 @@ mod alias_floor {
         FLOOR.with(|f| {
             let f = f.borrow();
             match &f.list {
-                Some(list) => !list.written.contains(bp_pos) || list.ambiguous.contains(&bp_pos),
+                Some(list) => !list.named_by_alias(bp_pos),
                 None => bp_pos < f.root,
             }
         })
     }
 
-    /// Whether the node at `bp_pos` is part of the result, so it keeps its own anchor.
+    /// Whether the node at `bp_pos` is written as itself, not as a copy in place of an alias, so
+    /// it keeps its own anchor. In a list that is a node of the element being written: a copy from
+    /// anywhere else could re-declare a name between another anchor and its alias.
     pub(super) fn part(bp_pos: usize) -> bool {
         FLOOR.with(|f| {
             let f = f.borrow();
             match &f.list {
-                Some(list) => list.all.contains(bp_pos),
+                Some(list) => list.in_current(bp_pos),
                 None => bp_pos >= f.root,
             }
         })
     }
 
-    /// Records that the list's node `open..=close` is being written.
-    pub(super) fn writing(open: usize, close: usize) {
+    /// Records that the list's next node is being written.
+    pub(super) fn writing() {
         FLOOR.with(|f| {
             if let Some(list) = f.borrow_mut().list.as_mut() {
-                list.written.add(open, close);
+                list.started += 1;
+                if let Some(u) = list.unordered.as_mut() {
+                    if let Some(&(open, close)) = list.elements.get(list.started - 1) {
+                        u.written.add(open, close);
+                    }
+                }
             }
         });
     }
@@ -148,17 +185,21 @@ mod alias_floor {
         })
     }
 
-    /// [`enter`] for a result that is the list of nodes `all` covers, none written yet.
+    /// [`enter`] for a result that is a list of nodes, none written yet: `elements` as
+    /// [`List`] holds them, and `ambiguous` for a list out of document order.
     pub(super) fn enter_list(
-        all: super::ExplodedNodes,
-        ambiguous: alloc::collections::BTreeSet<usize>,
+        elements: std::vec::Vec<(usize, usize)>,
+        ambiguous: Option<std::collections::BTreeSet<usize>>,
     ) -> Floor {
         FLOOR.with(|f| {
             f.replace(Floor {
                 list: Some(List {
-                    all,
-                    written: super::ExplodedNodes::default(),
-                    ambiguous,
+                    elements,
+                    started: 0,
+                    unordered: ambiguous.map(|ambiguous| Unordered {
+                        written: super::ExplodedNodes::default(),
+                        ambiguous,
+                    }),
                 }),
                 ..Floor::default()
             })
@@ -190,7 +231,7 @@ mod alias_floor {
             let (list, root) = (&f.list, f.root);
             let inside = f.inside.get_or_insert_with(|| {
                 let spans = match list {
-                    Some(list) => Ok(list.all.spans()),
+                    Some(list) => Ok(list.elements.clone()),
                     None => Err(root),
                 };
                 inside(spans).into_iter().map(String::from).collect()
@@ -232,15 +273,15 @@ mod alias_floor {
         true
     }
 
-    pub(super) fn writing(_open: usize, _close: usize) {}
+    pub(super) fn writing() {}
 
     pub(super) fn enter(_floor: usize) -> Floor {
         Floor
     }
 
     pub(super) fn enter_list(
-        _all: super::ExplodedNodes,
-        _ambiguous: alloc::collections::BTreeSet<usize>,
+        _elements: alloc::vec::Vec<(usize, usize)>,
+        _ambiguous: Option<alloc::collections::BTreeSet<usize>>,
     ) -> Floor {
         Floor
     }
@@ -261,7 +302,7 @@ mod alias_floor {
 }
 
 /// The nodes yq's JSON encoder has exploded, as the bp ranges they cover (#8669). [`alias_floor`]
-/// keeps the nodes of a list result in one too (#8765).
+/// keeps the written nodes of a list out of document order in one too (#8765).
 ///
 /// yq explodes each result in place as it writes it: an alias becomes a copy of the node it names
 /// *as that node stands*. A node it has not reached still holds its `<<` entries, which the copy
@@ -270,10 +311,6 @@ mod alias_floor {
 struct ExplodedNodes(alloc::collections::BTreeMap<usize, usize>);
 
 impl ExplodedNodes {
-    fn spans(&self) -> alloc::vec::Vec<(usize, usize)> {
-        self.0.iter().map(|(&open, &close)| (open, close)).collect()
-    }
-
     fn contains(&self, bp_pos: usize) -> bool {
         self.0
             .range(..=bp_pos)
@@ -461,51 +498,52 @@ impl AliasFloorGuard {
     }
 
     /// [`Self::enter`] for a result that is a list of nodes (`map`'s, yq's slice alone, #8444,
-    /// #8765), each of which the writer then reports with [`Self::writing`]: an alias stays
-    /// `*name` only when its anchor is on a node already reported.
+    /// #8765), each of which the writer then reports with [`alias_floor::writing`]: an alias stays
+    /// `*name` only when its anchor is on a node already reported. A list that holds no alias
+    /// sets nothing, so every anchor of its nodes is written as usual.
     ///
     /// A list in document order with no node inside another (a subsequence of the document)
     /// cannot rebind a name between an anchor and its alias. Any other list can, so there an
     /// anchor whose name two of the list's nodes carry is never named.
     fn enter_list<W: AsRef<[u64]>>(nodes: &[YamlCursor<'_, W>]) -> Self {
-        let Some(first) = nodes.first().filter(|first| first.index.has_aliases()) else {
-            return Self { previous: None };
+        let none = Self { previous: None };
+        let Some(index) = nodes.first().map(|node| node.index) else {
+            return none;
         };
-        let mut all = ExplodedNodes::default();
-        let (mut in_order, mut past) = (true, 0);
+        // Cheaply first: no alias from the first listed node on means none in the list.
+        let start = nodes.iter().map(|node| node.bp_pos).min().unwrap_or(0);
+        if !index.has_aliases() || !index.has_alias_between(start, usize::MAX) {
+            return none;
+        }
+        let mut elements = alloc::vec::Vec::with_capacity(nodes.len());
+        let (mut in_order, mut past, mut end) = (true, 0, 0);
         for node in nodes {
-            let close = node
-                .index
-                .bp()
-                .find_close(node.bp_pos)
-                .unwrap_or(node.bp_pos);
+            let close = index.bp().find_close(node.bp_pos).unwrap_or(node.bp_pos);
             in_order &= node.bp_pos >= past;
             past = close + 1;
-            all.add(node.bp_pos, close);
+            end = end.max(close);
+            elements.push((node.bp_pos, close));
         }
-        let mut ambiguous = alloc::collections::BTreeSet::new();
-        if !in_order {
+        // `start - 1` so that a listed node that is itself an alias counts.
+        if !index.has_alias_between(start.saturating_sub(1), end + 1) {
+            return none;
+        }
+        let ambiguous = (!in_order).then(|| {
+            let mut ambiguous = alloc::collections::BTreeSet::new();
             let mut seen = alloc::collections::BTreeMap::new();
-            for (open, close) in all.spans() {
-                for (bp_pos, name) in first.index.anchors_between(open, close) {
-                    if let Some(other) = seen.insert(name, bp_pos) {
-                        ambiguous.extend([other, bp_pos]);
+            for &(open, close) in &elements {
+                for (bp_pos, name) in index.anchors_between(open, close) {
+                    match seen.insert(name, bp_pos) {
+                        Some(other) if other != bp_pos => ambiguous.extend([other, bp_pos]),
+                        _ => {}
                     }
                 }
             }
-        }
+            ambiguous
+        });
         Self {
-            previous: Some(alias_floor::enter_list(all, ambiguous)),
+            previous: Some(alias_floor::enter_list(elements, ambiguous)),
         }
-    }
-
-    fn writing<W: AsRef<[u64]>>(node: &YamlCursor<'_, W>) {
-        let close = node
-            .index
-            .bp()
-            .find_close(node.bp_pos)
-            .unwrap_or(node.bp_pos);
-        alias_floor::writing(node.bp_pos, close);
     }
 }
 
@@ -11196,7 +11234,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     ) -> StreamResult {
         let _alias_floor = AliasFloorGuard::enter_list(cursors);
         stream_yaml_sequence_with(
-            resolved_sequence_cursors(cursors).inspect(AliasFloorGuard::writing),
+            resolved_sequence_cursors(cursors).inspect(|_| alias_floor::writing()),
             out,
             0,
             indent.width,

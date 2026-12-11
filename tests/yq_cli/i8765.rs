@@ -79,3 +79,19 @@ fn a_list_out_of_document_order_keeps_only_aliases_it_can_bind_8765() -> anyhow:
     }
     Ok(())
 }
+
+/// A copy written in place of an alias carries no anchor of its own, even one of a node that is
+/// also in the list: it would take over a later alias of that name.
+#[test]
+fn a_copy_carries_no_anchor_of_a_listed_node_8765() -> anyhow::Result<()> {
+    for (third, written) in [
+        ("- p: [*t, *x]", "- [{p: {v: 1}}, *x]"),
+        ("- p: {<<: *t, q: *x}", "- {p: {v: 1}, q: *x}"),
+    ] {
+        let input = format!("l:\n  - &t\n    p: &x {{v: 1}}\n  - p: &x {{v: 2}}\n  {third}\n");
+        let (out, code) = run_yq_stdin(".l | map(.p)", &input, &[])?;
+        let expected = format!("- &x {{v: 1}}\n- &x {{v: 2}}\n{written}\n");
+        assert_eq!((out.as_str(), code), (expected.as_str(), 0), "{third}");
+    }
+    Ok(())
+}
