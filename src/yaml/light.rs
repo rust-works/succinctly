@@ -3983,8 +3983,10 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if self.index.property_start(self.bp_pos).is_some() {
             return None;
         }
-        let super::parser::EmptyDocument::EndsAt(end) = end else {
-            return Some((0, 0));
+        let end = match end {
+            super::parser::EmptyDocument::EndsAt(end) => end,
+            super::parser::EmptyDocument::MarkedAt(at) => return Some(self.yq_mark_position(at)),
+            super::parser::EmptyDocument::MadeUp => return Some((0, 0)),
         };
         // `--- # c` is header here whether or not the index is marked slurped
         // (`YamlIndex::mark_slurped_header`): the unmarked texts that read a header are transcoded
@@ -4011,6 +4013,30 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
         let breaks = self.yq_unicode_breaks_before(end.min(self.text.len()), lines);
         Some(((line.saturating_sub(lines) + breaks).max(1), 1))
+    }
+
+    /// yq's `line` and `column` of the byte offset `at`, which go-yaml marks a node with no text
+    /// at (#8709). The end of the text is on the last line, or after a final line break on the next.
+    fn yq_mark_position(&self, at: usize) -> (usize, usize) {
+        // A final line break opens a line the index does not hold.
+        let (line, column) =
+            if at >= self.text.len() && matches!(self.text.last(), Some(b'\n' | b'\r')) {
+                (
+                    self.index.to_line_column(self.text.len(), self.text).0 + 1,
+                    1,
+                )
+            } else {
+                self.index.to_line_char_column(at, self.text)
+            };
+        let (lines, columns) = self
+            .index
+            .yq_preamble(|| yq_position_preamble(self.text, self.index.slurped_header()));
+        let column = if columns > 0 && line == lines + 1 {
+            column.saturating_sub(columns).max(1)
+        } else {
+            column
+        };
+        (line.saturating_sub(lines).max(1), column)
     }
 
     /// Get the 0-indexed document position in a multi-document stream.

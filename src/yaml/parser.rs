@@ -291,7 +291,8 @@ pub struct SemiIndex {
     pub unicode_block_scalars: Vec<usize>,
 }
 
-/// Where yq's `line` and `column` place the null of an empty document (#8618).
+/// Where yq's `line` and `column` place a null that stands for no text: an empty document (#8618),
+/// or the empty key or value of an explicit `? ` entry (#8709).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyDocument {
     /// The byte offset of the token that ends it: the next `---`, a `...`, a directive, or the end
@@ -299,6 +300,10 @@ pub enum EmptyDocument {
     EndsAt(usize),
     /// The document made up for a stream that holds none, which no token marks: `[0,0]`.
     MadeUp,
+    /// The byte offset go-yaml marks an explicit entry's empty key or value at (#8709): one past
+    /// the `?` or `:`, or the token that follows a key with no `:` at all. At the end of a text with
+    /// no final line break it stays on the last line, where [`Self::EndsAt`] is a line past it.
+    MarkedAt(usize),
 }
 
 /// Maximum nesting depth for recursively-parsed constructs (flow collections
@@ -625,6 +630,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// [`Self::set_pending_explicit_key`].
     pending_explicit_key_empty: bool,
 
+    /// The mark of the last empty explicit key written (#8709), one past its `?`.
+    empty_key_mark: usize,
+
     /// The explicit keys still waiting for a value *behind* the one in
     /// [`Self::pending_explicit_key`], outermost first, as `(owner depth, empty)`
     /// pairs, the next one to be handed back last. A key whose own content is an explicit key (`? ? a\n  : b\n: c`, #6322;
@@ -861,6 +869,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             explicit_key_scalar_start: None,
             explicit_key_node_closed: false,
             pending_explicit_key_empty: false,
+            empty_key_mark: 0,
             pending_explicit_key_below: Vec::new(),
             nesting_depth: 0,
             flow_depth: 0,
@@ -2988,11 +2997,63 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// sequence just closed), not a missing one.
     fn close_pending_explicit_key(&mut self) {
         if self.pending_explicit_key_owns_current_frame() {
+            self.record_empty_node(self.missing_value_mark());
             // Add a null value node (empty open/close pair)
             // Use input.len() as the text position to indicate "no text" / null value
             self.write_bp_open_at(self.input.len());
             self.write_bp_close();
             self.clear_pending_explicit_key();
+        }
+    }
+
+    /// Records where yq places the empty node about to be opened (#8709). Only `succinctly yq`
+    /// numbers it, so the spec-mode parse keeps no entry.
+    fn mark_empty_node(&mut self, at: usize) {
+        self.record_empty_node(EmptyDocument::MarkedAt(at));
+    }
+
+    fn record_empty_node(&mut self, position: EmptyDocument) {
+        if self.yq_mode {
+            self.empty_documents.insert(self.bp_pos, position);
+        }
+    }
+
+    /// Writes the null of an empty explicit key, whose `?` is at `question` (#8709).
+    fn write_empty_explicit_key(&mut self, question: usize) {
+        self.set_ib();
+        self.claim_floated_comment_for_key();
+        self.empty_key_mark = question + 1;
+        self.mark_empty_node(self.empty_key_mark);
+        self.write_bp_open();
+        self.write_bp_close();
+    }
+
+    /// Where yq marks the value of a pending explicit key that got no `:` (#8709): the token that
+    /// follows, at the cursor. A cursor left of the mapping's indentation closes it right there, and
+    /// for an empty key that value takes the key's own mark. At the end of the text a cursor that
+    /// closes nothing is go-yaml's stream-end token, a line past the last.
+    fn missing_value_mark(&self) -> EmptyDocument {
+        let at = self.pos.min(self.input.len());
+        if !self.yq_mode {
+            return EmptyDocument::MarkedAt(at);
+        }
+        let indent = self.indent_stack.last().copied().unwrap_or(0);
+        let column = self.input[..at]
+            .iter()
+            .rev()
+            .take_while(|&&b| !matches!(b, b'\n' | b'\r'))
+            .count();
+        if column < indent {
+            let at = if self.pending_explicit_key_empty {
+                self.empty_key_mark
+            } else {
+                at
+            };
+            EmptyDocument::MarkedAt(at)
+        } else if at == self.input.len() {
+            EmptyDocument::EndsAt(at)
+        } else {
+            EmptyDocument::MarkedAt(at)
         }
     }
 
@@ -6572,6 +6633,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let owner_depth = self.indent_stack.len();
 
         // Skip `?`
+        let question = self.pos;
         self.advance();
 
         // Skip whitespace/comments after `?`
@@ -6615,10 +6677,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // EOF - empty key (null) with implicit null value
                 // Emit empty key node using the position after `?`
                 self.pos = key_pos;
-                self.set_ib();
-                self.claim_floated_comment_for_key();
-                self.write_bp_open();
-                self.write_bp_close();
+                self.write_empty_explicit_key(question);
                 self.set_pending_explicit_key(owner_depth, true);
                 return Ok(());
             }
@@ -6658,10 +6717,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // `: value` at same indent - empty key (null), value follows
                     // Emit empty key node using the position after `?`
                     self.pos = key_pos;
-                    self.set_ib();
-                    self.claim_floated_comment_for_key();
-                    self.write_bp_open();
-                    self.write_bp_close();
+                    self.write_empty_explicit_key(question);
                     // Restore position for main loop to process `: value`
                     self.pos = saved_pos;
                     self.set_pending_explicit_key(owner_depth, true);
@@ -6670,10 +6726,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // Other content at same/lower indent - empty key (null) with implicit null value
                 // Emit empty key node using the position after `?`
                 self.pos = key_pos;
-                self.set_ib();
-                self.claim_floated_comment_for_key();
-                self.write_bp_open();
-                self.write_bp_close();
+                self.write_empty_explicit_key(question);
                 // Restore position for main loop to process next content
                 self.pos = saved_pos;
                 self.set_pending_explicit_key(owner_depth, true);
@@ -7156,6 +7209,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.clear_pending_explicit_key();
 
         // Skip `:`
+        let colon = self.pos;
         self.advance();
 
         // Skip whitespace after `:`
@@ -7201,6 +7255,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // was `{a: b}`) or has no value at all and the entry is dropped (`? a` / `:` was `{}`).
             if self.following_value_is_null_unless_sequence_at(indent) {
                 self.set_ib();
+                self.mark_empty_node(colon + 1);
                 self.write_bp_open();
                 self.write_bp_close();
             }
