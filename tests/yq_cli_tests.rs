@@ -23377,15 +23377,12 @@ fn test_absent_item_comments_accumulate_forward_1079_float() -> Result<()> {
 }
 
 /// The next item's own deferred scalar (case C above) keeps its comment in
-/// the item wrapper's slot, so the head getter answers only the floated
-/// one -- real yq joins both (`c1\nc2`). #2795 prints heads, and the two
-/// separately-attached comments (`c1` floated onto the wrapper, `c2` the
-/// item's own) render adjacently, making the rendering identical to yq's
-/// joined answer (`-\n# c1\n# c2\n- x`) even though the attribution itself
-/// is still split -- pinned rather than fixed.
+/// the item wrapper's slot, apart from the floated one. The head getter joins
+/// both, as real yq does (`c1\nc2`, #8716), and the rendering is yq's
+/// (`-\n# c1\n# c2\n- x`) though the attribution itself is still split.
 #[test]
 fn test_absent_item_comment_before_deferred_scalar_item_1079_float() -> Result<()> {
-    assert_yq_getter("- # c1\n- # c2\n  x\n", ".[1] | head_comment", "c1\n")?;
+    assert_yq_getter("- # c1\n- # c2\n  x\n", ".[1] | head_comment", "c1\nc2\n")?;
     let (out, code) = run_yq_stdin(".", "- # c1\n- # c2\n  x\n", &[])?;
     assert_eq!(code, 0);
     assert_eq!(out, "-\n# c1\n# c2\n- x\n");
