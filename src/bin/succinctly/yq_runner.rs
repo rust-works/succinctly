@@ -5900,8 +5900,9 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
 /// pristine tree of a later scalar root carries none ([`to_owned_with_comments`]). The first
 /// document's are its header, which that tree keeps.
 ///
-/// Only the head, and only for a root that writes a scalar. The index can hold a neighbouring
-/// document's lines as the foot, and as the head of an empty document.
+/// The head, and the foot (#8760) as far as the document's own `---` markers bound it; only for a
+/// root that writes a scalar. The index can hold a neighbouring document's lines as the foot, and as
+/// the head of an empty document, which is left out.
 fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     pristine: &OwnedValue,
@@ -5913,16 +5914,25 @@ fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     // The index builds the stream's table of document starts, so it is asked last.
     if !collection(pristine)
         && collection(result)
-        && pristine_tree.meta().spelling() != Some("")
         && DocumentCursor::document_has_standalone_comments(cursor)
         && DocumentCursor::is_document_content(cursor)
         && DocumentCursor::document_index(cursor).is_some_and(|index| index > 0)
     {
         let meta = tree.meta();
-        *tree.meta_mut() = meta.with_head_foot(
-            DocumentCursor::head_comment_raw(cursor),
-            meta.foot_comment().to_vec(),
-        );
+        // An empty document's comments are the foot (#8760): the head the index gives it is the
+        // neighbour's.
+        let head = if pristine_tree.meta().spelling() == Some("") {
+            meta.head_comment().to_vec()
+        } else {
+            DocumentCursor::head_comment_raw(cursor)
+        };
+        let foot = cursor.foot_comment_lines_within_document();
+        let foot = if foot.is_empty() {
+            meta.foot_comment().to_vec()
+        } else {
+            foot
+        };
+        *tree.meta_mut() = meta.with_head_foot(head, foot);
     }
     tree
 }

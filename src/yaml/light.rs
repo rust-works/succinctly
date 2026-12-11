@@ -3919,6 +3919,71 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         Self::decode_comment_lines(self.text, self.index.get_foot_comments(self.bp_pos))
     }
 
+    /// The foot lines of a later document's content (#8760), with the blank lines between them, and
+    /// without any the index took from a neighbouring document: the lines after a `---` or `...`
+    /// line are the next document's, and a foot whose first line is on a marker's own line
+    /// (`--- # m`) is not read at all, as yq's reading of it is not understood.
+    #[must_use]
+    pub fn foot_comment_lines_within_document(&self) -> Vec<String> {
+        let ranges = self.index.get_foot_comments(self.bp_pos);
+        let Some(&(first, _)) = ranges.first() else {
+            return Vec::new();
+        };
+        let marker = |at: usize| {
+            let line = &self.text[at..];
+            line.starts_with(b"---") || line.starts_with(b"...")
+        };
+        let line_start = |at: usize| {
+            self.text[..at]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1)
+        };
+        if marker(line_start(first as usize)) {
+            return Vec::new();
+        }
+        // After the content, a marker line before the first foot line ends this document: the
+        // lines are the next one's (`null` / `--- # m` / `# b`).
+        if let Some(end) = self.text_end_position().filter(|&end| {
+            end < first as usize && self.text_position().is_some_and(|pos| pos < end)
+        }) {
+            if self.text[end..first as usize]
+                .split(|&b| b == b'\n')
+                .skip(1)
+                .any(|line| line.starts_with(b"---") || line.starts_with(b"..."))
+            {
+                return Vec::new();
+            }
+        }
+        let end = ranges
+            .iter()
+            .position(|&(start, _)| {
+                self.text[first as usize..start as usize]
+                    .split(|&b| b == b'\n')
+                    .skip(1)
+                    .any(|line| line.starts_with(b"---") || line.starts_with(b"..."))
+            })
+            .unwrap_or(ranges.len());
+        // What comes after the last line must end the document too: content there makes the
+        // comment the head of that content (`---` / `---` / `# c` / `'s'`).
+        let &(_, last_end) = &ranges[end - 1];
+        let mut rest = &self.text[(last_end as usize).min(self.text.len())..];
+        while let Some(line) = rest.split(|&b| b == b'\n').nth(1) {
+            if line.iter().all(u8::is_ascii_whitespace) || line.starts_with(b"#") {
+                rest = &rest[rest
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(rest.len(), |i| i + 1)..];
+                continue;
+            }
+            if !(line.starts_with(b"---") || line.starts_with(b"...")) {
+                return Vec::new();
+            }
+            break;
+        }
+        head_comment_lines_with_blanks(self.text, &ranges[..end], self.index.after_bom())
+    }
+
     /// Shared decode for [`Self::head_comment_raw`]/[`Self::foot_comment_raw`].
     #[inline]
     fn decode_comment_lines<'t>(
