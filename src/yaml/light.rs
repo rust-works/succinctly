@@ -2911,34 +2911,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 // writes `*name`, which neither tool can read back (rule 4(a)).
                 let floor = alias_floor::get();
                 if let Some(target) = target.filter(|t| t.bp_pos < floor) {
-                    // A node holding aliases of its own is written once with an anchor and named
-                    // by later aliases in the result: a chain of nodes naming the last twice
-                    // would otherwise be written 2^depth times (#7224). The anchor is a name the
-                    // result does not use (`give_name`): its own, or that name with a suffix.
                     if let Some(name) = alias_floor::named(target.bp_pos) {
                         out.write_char('*')?;
                         return Ok(out.write_str(&name)?);
                     }
-                    let index = target.index;
-                    let holds_aliases = index
-                        .bp()
-                        .find_close(target.bp_pos)
-                        .is_some_and(|close| index.has_alias_between(target.bp_pos, close));
-                    if holds_aliases {
-                        // A slice's run of elements (#8444) ends at its last element's close.
-                        let run_end = alias_floor::end();
-                        if let Some(name) =
-                            alias_floor::give_name(anchor_name, target.bp_pos, || {
-                                let end = run_end
-                                    .or_else(|| index.bp().find_close(floor))
-                                    .unwrap_or(floor);
-                                index.anchor_names_between(floor, end).collect()
-                            })
-                        {
-                            out.write_char('&')?;
-                            out.write_str(&name)?;
-                            out.write_char(' ')?;
-                        }
+                    if let Some(name) = name_copy(target.index, anchor_name, target.bp_pos) {
+                        out.write_char('&')?;
+                        out.write_str(&name)?;
+                        out.write_char(' ')?;
                     }
                     return target.stream_yaml_value(out, "", 0, unit, sort_keys, false);
                 }
@@ -11809,6 +11789,66 @@ fn key_collection<W: AsRef<[u64]>>(own_key: YamlCursor<'_, W>) -> Option<YamlCur
     content.filter(|key| !key.is_alias())
 }
 
+/// The name to anchor a copy of the node at `target` with, a node before the result's root that is
+/// written in place of an alias. A node holding aliases of its own is written once with an anchor
+/// and named by later aliases in the result: a chain of nodes naming the last twice would otherwise
+/// be written 2^depth times (#7224). The anchor is a name the result does not use (`give_name`):
+/// `anchor_name`, or that name with a suffix. `None` for a node that holds no alias. Call just
+/// before writing the node, and only when [`alias_floor::named`] has no name for it yet.
+fn name_copy<W: AsRef<[u64]>>(
+    index: &YamlIndex<W>,
+    anchor_name: &str,
+    target: usize,
+) -> Option<alloc::rc::Rc<str>> {
+    let close = index.bp().find_close(target)?;
+    if !index.has_alias_between(target, close) {
+        return None;
+    }
+    // A slice's run of elements (#8444) ends at its last element's close.
+    let (floor, run_end) = (alias_floor::get(), alias_floor::end());
+    alias_floor::give_name(anchor_name, target, || {
+        let end = run_end
+            .or_else(|| index.bp().find_close(floor))
+            .unwrap_or(floor);
+        index.anchor_names_between(floor, end).collect()
+    })
+}
+
+/// The key a mapping field is written as when it is a collection: the collection and its
+/// properties. That is [`key_collection`], or, for an alias key whose anchor is not in the result
+/// (#8492), the collection it names, without that anchor (#8697): its text is empty, which would be
+/// written as `""`. A copy that [`name_copy`] names carries that anchor, and a later key naming the
+/// same node is none of these: the alias writer writes it as `*name`.
+fn written_key_collection<W: AsRef<[u64]>>(
+    own_key: YamlCursor<'_, W>,
+) -> Option<(YamlCursor<'_, W>, String)> {
+    if let Some(collection) = key_collection(own_key) {
+        return Some((collection, key_collection_properties(own_key, collection)));
+    }
+    let anchor_name = own_key.alias()?;
+    let target = own_key
+        .index
+        .get_alias_target(own_key.bp_pos)
+        .filter(|&target| target < alias_floor::get() && alias_floor::named(target).is_none())?;
+    let cursor = YamlCursor::new(own_key.index, own_key.text, target);
+    let collection = key_collection(cursor)?;
+    let mut properties = String::new();
+    if let Some(name) = name_copy(own_key.index, anchor_name, target) {
+        properties.push('&');
+        properties.push_str(&name);
+    }
+    if let Some(tag) = cursor
+        .explicit_tag_at(None)
+        .or_else(|| collection.explicit_tag_at(None))
+    {
+        if !properties.is_empty() {
+            properties.push(' ');
+        }
+        properties.push_str(tag);
+    }
+    Some((collection, properties))
+}
+
 /// A collection key's properties as written (`&a !!seq`). They sit on the key's
 /// own node, or on the collection inside it.
 fn key_collection_properties<W: AsRef<[u64]>>(
@@ -11858,9 +11898,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // in yq. Its text is empty, which would be written as `""`, and an alias to its anchor would
     // then read back as that. A block mapping's collection key is `write_yaml_block_field_key`'s.
     if flow {
-        let own_key = field.key_cursor();
-        if let Some(collection) = key_collection(own_key) {
-            let properties = key_collection_properties(own_key, collection);
+        if let Some((collection, properties)) = written_key_collection(field.key_cursor()) {
             let empty = collection.first_child().is_none();
             if !empty {
                 out.write_str("? ")?;
@@ -11888,7 +11926,19 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
             .get_alias_target(key_cursor.bp_pos)
             .filter(|&target| target < alias_floor::get())
         {
-            Some(target) => key_cursor = YamlCursor::new(key_cursor.index, key_cursor.text, target),
+            Some(target) => match alias_floor::named(target) {
+                // A collection already written for this result stays an alias, to the name it was
+                // written under (#7224, #8697).
+                Some(given) => {
+                    out.write_char('*')?;
+                    out.write_str(&given)?;
+                    if !flow {
+                        out.write_char(' ')?;
+                    }
+                    return Ok(());
+                }
+                None => key_cursor = YamlCursor::new(key_cursor.index, key_cursor.text, target),
+            },
             None => {
                 out.write_char('*')?;
                 out.write_str(name)?;
@@ -11957,9 +12007,7 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     // #6496: a key that is a collection (`? - p`, `? {a: 1}`) is written as the key node it is, after
     // `? ` and with its lines one step in, as yq writes it. The text of such a key is empty, which
     // `write_yaml_field_key` would write as `""`.
-    let own_key = field.key_cursor();
-    if let Some(key_cursor) = key_collection(own_key) {
-        let properties = key_collection_properties(own_key, key_cursor);
+    if let Some((key_cursor, properties)) = written_key_collection(field.key_cursor()) {
         // An empty `[]` or `{}` is a simple key, which yq writes without the `? `.
         if key_cursor.first_child().is_none() {
             if !properties.is_empty() {
