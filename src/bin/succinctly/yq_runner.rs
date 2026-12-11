@@ -12349,8 +12349,13 @@ fn only_reads(expr: &Expr) -> bool {
             | Builtin::Unique
             | Builtin::Sort
             | Builtin::ToString
-            | Builtin::ToNumber => true,
-            Builtin::Select(f)
+            | Builtin::ToNumber
+            | Builtin::FromEntries
+            | Builtin::Explode => true,
+            Builtin::Pick(f)
+            | Builtin::Omit(f)
+            | Builtin::WithEntries(f)
+            | Builtin::Select(f)
             | Builtin::Map(f)
             | Builtin::SortBy(f)
             | Builtin::UniqueBy(f)
