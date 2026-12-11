@@ -294,6 +294,21 @@ struct JsonWalk {
     exploded: ExplodedNodes,
     /// Whether the node being written was reached through an alias.
     aliased: bool,
+    /// What the `<<` refusal checks of the mappings written so far have walked (#8670).
+    merge: MergeWalk,
+}
+
+/// What the `<<` refusal walks of one result have looked at, so that no node is walked twice
+/// (#8670). A walk that finds a refusal ends the result, so everything recorded here holds none.
+#[derive(Default)]
+struct MergeWalk {
+    /// The merge sources walked ([`first_refused_merge_source`]'s `descend`).
+    sources: alloc::collections::BTreeSet<usize>,
+    /// The mappings with a `<<` whose walk ([`first_refused_merge_source`]) found nothing: the
+    /// ones the writer checks, so the set grows with the merges, not the mappings. Kept apart from
+    /// `sources`: under the default reading a source's own `<<` is an ordinary member, so a source
+    /// is walked otherwise than a mapping written in place.
+    cleared: alloc::collections::BTreeSet<usize>,
 }
 
 impl JsonWalk {
@@ -304,6 +319,7 @@ impl JsonWalk {
             own: (0, usize::MAX),
             exploded: ExplodedNodes::default(),
             aliased: false,
+            merge: MergeWalk::default(),
         };
         // Without an alias nothing asks, so nothing is looked up.
         if root.index.has_aliases() {
@@ -3064,9 +3080,6 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 }
             }
             YamlValue::Mapping(fields) => {
-                // The merge sources this mapping's checks have walked, shared by the mapping's own
-                // check and its complex keys' so a source many keys merge is walked once (#8646).
-                let mut merge_walked = alloc::collections::BTreeSet::new();
                 let raw = walk.aliased && !walk.is_exploded(self.bp_pos);
                 let fields = if raw {
                     // #8669: its `<<` entries are members like any other.
@@ -3078,7 +3091,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         if views_differ || merge_anchor_to_spec())
                         && self.index.merge_rendering_aliases_only()
                     {
-                        reject_merge_alias_to_non_mapping(*self, &mut merge_walked)?;
+                        reject_merge_alias_to_non_mapping(*self, &mut walk.merge)?;
                     }
                     // #4983: a mapping renders through yq's rendering expansion, not the iteration
                     // one.
@@ -3133,7 +3146,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         {
                             reject_merge_in_complex_key(
                                 complex_key_node(field.key_cursor),
-                                &mut merge_walked,
+                                &mut walk.merge,
                             )?;
                         }
                         // Alias/complex key (#222): resolve alias-to-scalar,
@@ -7361,7 +7374,7 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
 #[inline(never)]
 fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
     mapping: YamlCursor<'_, W>,
-    walked: &mut alloc::collections::BTreeSet<usize>,
+    walked: &mut MergeWalk,
 ) -> Result<(), StreamFailure> {
     refuse_merge_source(first_refused_merge_source(
         mapping,
@@ -7377,7 +7390,7 @@ fn reject_merge_alias_to_non_mapping<W: AsRef<[u64]>>(
 #[inline(never)]
 fn reject_merge_in_complex_key<W: AsRef<[u64]>>(
     key: YamlCursor<'_, W>,
-    walked: &mut alloc::collections::BTreeSet<usize>,
+    walked: &mut MergeWalk,
 ) -> Result<(), StreamFailure> {
     refuse_merge_source(refused_in_plain_node(key, merge_anchor_to_spec(), walked))
 }
@@ -7417,7 +7430,7 @@ fn complex_key_node<W: AsRef<[u64]>>(key: YamlCursor<'_, W>) -> YamlCursor<'_, W
 fn refused_in_plain_node<W: AsRef<[u64]>>(
     node: YamlCursor<'_, W>,
     spec: bool,
-    walked: &mut alloc::collections::BTreeSet<usize>,
+    walked: &mut MergeWalk,
 ) -> Option<String> {
     if node.is_alias() {
         return None;
@@ -7444,7 +7457,7 @@ fn refused_in_plain_field<W: AsRef<[u64]>>(
     field: &YamlField<'_, W>,
     key: &YamlValue<'_, W>,
     spec: bool,
-    walked: &mut alloc::collections::BTreeSet<usize>,
+    walked: &mut MergeWalk,
 ) -> Option<String> {
     // Only a complex key holds nodes to walk; a flow one is a wrapper with no container bit, so
     // it is told by its value.
@@ -7460,16 +7473,30 @@ fn refused_in_plain_field<W: AsRef<[u64]>>(
 ///
 /// Under the spec flag a source that is a mapping is walked in turn, depth first and in listed
 /// order, because yq's encoder refuses a `<<` that holds a non-mapping at any depth of the merge
-/// chain (#8631). `walked` holds the mappings already visited, so a source reached twice (or one
-/// that merges itself) is looked at once.
+/// chain (#8631). `walked` lives for the whole result ([`MergeWalk`]): it holds the sources already
+/// visited, so a source reached twice (or one that merges itself) is looked at once, and the
+/// mappings with a `<<` already cleared.
 ///
 /// Under either reading an ordinary field's complex key and value are walked first, where they come
 /// before the `<<` ([`refused_in_plain_node`]), as yq's encoder reaches them in document order.
+///
+/// A mapping with a `<<` whose walk found nothing is not walked again in the same result (#8670):
+/// the writer checks every merged mapping it reaches, and the walk of an outer one has covered the
+/// inner ones already, so a chain of nested merged mappings would otherwise cost the square of its depth. Only
+/// what a walk skipped as visited can hide a refusal from it, and that node's own walk, still
+/// running or ended, either names the refusal, ending the result, or finds none.
 fn first_refused_merge_source<W: AsRef<[u64]>>(
     mapping: YamlCursor<'_, W>,
     spec: bool,
-    walked: &mut alloc::collections::BTreeSet<usize>,
+    walked: &mut MergeWalk,
 ) -> Option<String> {
+    let mapping = mapping.resolve_bare_seq_item();
+    let at = mapping.bp_pos;
+    if walked.cleared.contains(&at) {
+        return None;
+    }
+    #[cfg(test)]
+    merge_walk_count::bump();
     /// The node `source` names, following aliases without `value()` of a mapping, which resolves
     /// its whole field list (#7224).
     fn named<W: AsRef<[u64]>>(mut node: YamlCursor<'_, W>) -> Option<YamlCursor<'_, W>> {
@@ -7492,11 +7519,11 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
     // The refusal inside a source that is a mapping. Under the spec flag, its own `<<` entries
     // and fields. Under the default reading yq writes the source's members as they are, its own
     // `<<` an ordinary member, so only what is inside them is refused (#8646).
-    let descend = |source: YamlCursor<'_, W>,
-                   walked: &mut alloc::collections::BTreeSet<usize>|
-     -> Option<String> {
+    let descend = |source: YamlCursor<'_, W>, walked: &mut MergeWalk| -> Option<String> {
         let node = named(source)?;
-        if !matches!(classify_merge_node(node), MergeNode::Mapping) || !walked.insert(node.bp_pos) {
+        if !matches!(classify_merge_node(node), MergeNode::Mapping)
+            || !walked.sources.insert(node.bp_pos)
+        {
             return None;
         }
         if spec {
@@ -7508,9 +7535,7 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
     // The refused one of a sequence's sources. Under the default reading only an alias counts,
     // and yq folds them last listed first, so the last one that is refused, or that holds a
     // refusal, is named.
-    let among = |mut items: YamlElements<'_, W>,
-                 walked: &mut alloc::collections::BTreeSet<usize>|
-     -> Option<String> {
+    let among = |mut items: YamlElements<'_, W>, walked: &mut MergeWalk| -> Option<String> {
         let mut aliases = Vec::new();
         while let Some((item, rest)) = items.uncons_cursor() {
             let item = item.resolve_bare_seq_item();
@@ -7529,13 +7554,15 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             .rev()
             .find_map(|item| refused(item).or_else(|| descend(item, walked)))
     };
-    for field in YamlFields::raw(mapping.resolve_bare_seq_item().first_child()) {
+    let mut merged = false;
+    for field in YamlFields::raw(mapping.first_child()) {
         let key = field.key();
         let merges = if spec {
             is_spec_merge_key(&field.key_cursor, &key)
         } else {
             is_merge_key_value(&key)
         };
+        merged |= merges;
         if !merges {
             // yq's encoder reaches an ordinary field's key and then its value before a later `<<`
             // of this mapping, so a refusal inside either is the one named (#8638, #8646).
@@ -7561,7 +7588,29 @@ fn first_refused_merge_source<W: AsRef<[u64]>>(
             return tag;
         }
     }
+    // Only a mapping with a `<<` is checked by the writer, so only one is worth recording.
+    if merged {
+        walked.cleared.insert(at);
+    }
     None
+}
+
+/// How many mappings [`first_refused_merge_source`] has walked on this thread (#8670).
+#[cfg(test)]
+mod merge_walk_count {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn bump() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        COUNT.with(|count| count.replace(0))
+    }
 }
 
 /// The tag yq gives a node that is not a mapping: the written one, else what go-yaml resolves.
@@ -22805,5 +22854,98 @@ plain: hello
             }
             assert!(checked > 0 || doc.starts_with('{'), "{doc:?}");
         }
+    }
+
+    /// The mapping `name` holds in `mapping`.
+    fn field_8670<'a>(mapping: YamlCursor<'a, Vec<u64>>, name: &str) -> YamlCursor<'a, Vec<u64>> {
+        for field in YamlFields::raw(mapping.first_child()) {
+            if field.key().key_string() == name {
+                return field.value_cursor();
+            }
+        }
+        panic!("no field {name}")
+    }
+
+    /// A chain of `depth` nested mappings under `a`, each merging `m` and holding one complex key
+    /// that holds a mapping, ending in `last` (gen.py of #8670, one key a level).
+    fn merge_chain_8670(depth: usize, last: &str) -> String {
+        let mut doc = String::from("m: &m {q: 1}\ns: &s 1\na:\n");
+        for level in 1..=depth {
+            let indent = "  ".repeat(level);
+            doc.push_str(&alloc::format!(
+                "{indent}<<: *m\n{indent}? {{x: [1, {{z: 3}}]}}\n{indent}: {level}\n{indent}n:\n"
+            ));
+        }
+        doc.push_str(&"  ".repeat(depth + 1));
+        doc.push_str(last);
+        doc.push('\n');
+        doc
+    }
+
+    /// The writer checks each merged mapping of the chain outermost first, as it reaches them,
+    /// with one `MergeWalk` for the result: what an outer walk cleared is not walked again, so the
+    /// walks cost the chain's size, not the square of its depth (#8670).
+    #[test]
+    fn merge_source_walks_of_a_nested_chain_are_linear_8670() {
+        for (spec, depth) in [(true, 10), (true, 40), (false, 10), (false, 40)] {
+            let yaml = merge_chain_8670(depth, "end: 1");
+            let index = YamlIndex::build(yaml.as_bytes()).unwrap();
+            let doc = index.root(yaml.as_bytes()).first_child().unwrap();
+            let mut walked = MergeWalk::default();
+            merge_walk_count::take();
+            let mut mapping = field_8670(doc, "a");
+            for _ in 0..depth {
+                assert_eq!(first_refused_merge_source(mapping, spec, &mut walked), None);
+                mapping = field_8670(mapping, "n");
+            }
+            // Each level's mapping, its key's mapping and the `{z: 3}` in it, the last level's
+            // `{end: 1}`, and under the spec flag `m` once (the default reading walks a source's
+            // members, not the source). Walking each level afresh would cost the square of `depth`.
+            let sources = usize::from(spec);
+            assert_eq!(
+                merge_walk_count::take(),
+                3 * depth + 1 + sources,
+                "spec {spec} depth {depth}"
+            );
+            // Only the chain's levels merge, so only they are recorded.
+            assert_eq!(walked.cleared.len(), depth, "spec {spec} depth {depth}");
+        }
+    }
+
+    /// A refusal at the bottom of the chain is still named by the outermost walk, and by each inner
+    /// one after a walk that cleared nothing (#8670).
+    #[test]
+    fn a_refusal_deep_in_a_merged_chain_is_still_found_8670() {
+        let yaml = merge_chain_8670(5, "<<: *s");
+        let index = YamlIndex::build(yaml.as_bytes()).unwrap();
+        let doc = index.root(yaml.as_bytes()).first_child().unwrap();
+        let mut walked = MergeWalk::default();
+        let mut mapping = field_8670(doc, "a");
+        for _ in 0..5 {
+            assert_eq!(
+                first_refused_merge_source(mapping, true, &mut walked).as_deref(),
+                Some("!!int")
+            );
+            mapping = field_8670(mapping, "n");
+        }
+    }
+
+    /// Under the default reading a source's own `<<` is an ordinary member where the source is
+    /// merged, but a merge where the source is written in place: walking it as a source does not
+    /// clear it (#8670).
+    #[test]
+    fn a_walked_merge_source_is_not_a_cleared_mapping_8670() {
+        let yaml = "s: &s 1\nm: &m {<<: *s, q: 1}\nx: {<<: *m}\n";
+        let index = YamlIndex::build(yaml.as_bytes()).unwrap();
+        let doc = index.root(yaml.as_bytes()).first_child().unwrap();
+        let mut walked = MergeWalk::default();
+        assert_eq!(
+            first_refused_merge_source(field_8670(doc, "x"), false, &mut walked),
+            None
+        );
+        assert_eq!(
+            first_refused_merge_source(field_8670(doc, "m"), false, &mut walked).as_deref(),
+            Some("!!int")
+        );
     }
 }
