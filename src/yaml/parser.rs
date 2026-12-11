@@ -10002,6 +10002,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Parse a block scalar (| or >) including all content lines.
     fn parse_block_scalar(&mut self, base_indent: usize) -> Result<(), YamlError> {
         self.block_header_pos = self.pos;
+        let base_indent = base_indent.saturating_sub(marker_line_offset(self.input, self.pos));
         // Mark the indicator position
         self.set_ib();
         self.write_bp_open();
@@ -12016,6 +12017,32 @@ pub(crate) fn line_ends_with_colon_before_comment(line: &[u8]) -> bool {
         end -= 1;
     }
     end > 0 && line[end - 1] == b':'
+}
+
+/// The width of the `--- ` ahead of a sequence item on `pos`'s line, `0` on any other line.
+///
+/// yq measures the columns of such a line as though the marker were not there (#6996): under
+/// `--- - x: >` the key stands at column 2, so a line at column 6 is the scalar's text. The
+/// parser and the scalar reader both ask here, so they take the same lines for the text.
+///
+/// Only a `- ` after the marker counts. A mapping there (`--- x: >`) already reads as yq does,
+/// and the buffer `--- k:` / `  - x: >` is parsed from keeps no break before the item.
+pub(crate) fn marker_line_offset(text: &[u8], pos: usize) -> usize {
+    let line_start = text[..pos]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |at| at + 1);
+    let Some(rest) = text[line_start..pos].strip_prefix(b"---") else {
+        return 0;
+    };
+    let blanks = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    match rest.get(blanks..) {
+        Some([b'-', b' ' | b'\t', ..]) if blanks > 0 => 3 + blanks,
+        _ => 0,
+    }
 }
 
 /// Whether every whitespace-separated token of `bytes`, a trailing ` #` comment aside, is a node

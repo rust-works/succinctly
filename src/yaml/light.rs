@@ -8851,6 +8851,9 @@ impl<'a> YamlString<'a> {
             line_start -= 1;
         }
 
+        // A `--- ` ahead of a sequence item is not counted, as the parser does not (#6996).
+        line_start += crate::yaml::parser::marker_line_offset(text, indicator_pos);
+
         // Scan forward to find the key's indent
         // Skip leading spaces
         let mut pos = line_start;
