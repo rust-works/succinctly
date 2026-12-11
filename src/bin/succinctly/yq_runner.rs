@@ -1245,6 +1245,10 @@ thread_local! {
     /// merely holds a line break is named. Set by [`read_input_noting_empty_document`] and by
     /// [`gather_input_sources`], cleared when a run starts, and read by [`file_index_scope_for`].
     static EMPTY_DOCUMENT_RUN: Cell<bool> = const { Cell::new(false) };
+    /// The positions among the inputs of the front matters that came after a byte-order mark,
+    /// as [`gather_input_sources`] found them; cleared when a run starts.
+    static MARKED_FRONT_MATTERS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Whether a document with no content of the file being printed prints no empty line of its own
     /// under `--unwrapScalar=false` (#8201), set when a run starts: a later file of an `--eval-all`
     /// run ([`glue_leading_marker_for`]), whose such document took the header route only to print
@@ -1599,15 +1603,15 @@ fn build_yq_source(
         YamlIndex::build_yq(bytes)
     }?;
     if !had_bom && transcoded_input().is_none() {
-        // yq reads a front matter as a file of its own: its header is slurped as any input's,
-        // except after a byte-order mark or under `--header-preprocess=false`, where yq counts
-        // every line (#8665). Such a front matter is still parsed with the header model, so only
-        // its positions are told.
+        // yq reads a front matter as a file of its own, so its header is slurped as any
+        // input's. Under `--header-preprocess=false`, and in a front matter after a byte-order
+        // mark, yq slurps none and counts every line (#8665). A text that gets here with no
+        // header to slurp is still parsed with the header model, so only its positions are told.
         if HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
             && !FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed)
         {
             index.mark_slurped_header();
-        } else if FRONT_MATTER_RUN.load(std::sync::atomic::Ordering::Relaxed) {
+        } else {
             index.mark_read_without_header();
         }
     }
@@ -2723,6 +2727,20 @@ fn apply_front_matter(
     Ok((yaml, InputFormat::Yaml, tail.map(Option::unwrap_or_default)))
 }
 
+/// Notes that the front matter of the input at `at` followed a byte-order mark.
+fn note_marked_front_matter(front_matter: Option<FrontMatterMode>, raw_bom: bool, at: usize) {
+    if front_matter.is_some() && raw_bom {
+        MARKED_FRONT_MATTERS.with(|files| files.borrow_mut().push(at));
+    }
+}
+
+/// Called before a gathered source is indexed: restores what the split of the input at `at`
+/// found, which the splits of the inputs after it have overwritten.
+fn enter_gathered_front_matter(at: usize) {
+    let marked = MARKED_FRONT_MATTERS.with(|files| files.borrow().contains(&at));
+    FRONT_MATTER_AFTER_BOM.store(marked, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// One gathered input source: its bytes, resolved format, (only under
 /// `--front-matter=process`) the untouched body carried alongside it, whether yq reads it with
 /// no header to set aside, as after a byte-order mark (#6762, see [`empty_input_reads_as`]),
@@ -2773,6 +2791,7 @@ fn gather_input_sources(
         .unwrap_or_else(|| (Vec::new(), resolved_format, false));
         let (input_bytes, format, body) =
             apply_front_matter(raw_bytes, resolved_format, front_matter, "<stdin>", raw_bom)?;
+        note_marked_front_matter(front_matter, raw_bom, 0);
         let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
         if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, None) {
             return Ok((sources, Some(code)));
@@ -2800,6 +2819,7 @@ fn gather_input_sources(
             };
             let (input_bytes, format, body) =
                 apply_front_matter(raw_bytes, resolved_format, front_matter, file_path, raw_bom)?;
+            note_marked_front_matter(front_matter, raw_bom, at);
             let input_bytes = substitute_json_utf8(input_bytes, format, output_format);
             if let Some(code) = yaml_validate_guard(&input_bytes, format, validate, Some(file_path))
             {
@@ -16421,23 +16441,16 @@ fn unescape_lua_option(text: &str) -> String {
 /// one of its decoder's preferences.
 static HEADER_PREPROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the run has `--front-matter`, whose text [`build_yq_source`] can be given without a
-/// byte-order mark flag and still be one yq reads with no header (#8665).
-static FRONT_MATTER_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the front matter [`apply_front_matter`] last split came after a byte-order mark, which
-/// the split drops. The routes that read every file before indexing any take the last file's
-/// answer; yq splits the first file only.
+/// Whether the front matter being indexed came after a byte-order mark, which the split drops:
+/// set by [`apply_front_matter`], and again by [`enter_gathered_front_matter`] for a route that
+/// splits every file before it indexes any.
 static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
-    FRONT_MATTER_RUN.store(
-        args.front_matter.is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
     FRONT_MATTER_AFTER_BOM.store(false, std::sync::atomic::Ordering::Relaxed);
+    MARKED_FRONT_MATTERS.with(|files| files.borrow_mut().clear());
     // #7025: yq's `--string-interpolation` is a process-wide setting of its lexer.
     succinctly::jq::set_yq_string_interpolation(args.string_interpolation);
     // #7025: yq's `--yaml-fix-merge-anchor-to-spec` is a process-wide setting of its traversal.
@@ -18748,6 +18761,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
             let mut global_doc_index: usize = 0;
             'files: for (bytes, format, _, after_bom, file_index) in &input_sources {
+                enter_gathered_front_matter(*file_index);
                 // #2839: see the `'m2_files` loop.
                 if json_stream_tail_error_pending() {
                     break;
@@ -18985,7 +18999,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // `Vec` unless their backing bytes/index all outlive that `Vec`.
             let mut parsed_sources: Vec<(Vec<u8>, YamlIndex<Vec<u64>>)> =
                 Vec::with_capacity(input_sources.len());
-            for (bytes, _format, _, after_bom, _) in input_sources {
+            for (bytes, _format, _, after_bom, file_index) in input_sources {
+                enter_gathered_front_matter(file_index);
                 // #2276: no `mark_json_sourced()` call here anymore --
                 // `can_slurp_fast_path` now requires `!any_input_is_json`
                 // (see its own doc comment), so every source reaching this
@@ -19123,7 +19138,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
             // Parse all inputs and collect documents
             let mut global_doc_index: usize = 0;
-            for (bytes, format, _, after_bom, _) in &input_sources {
+            for (bytes, format, _, after_bom, file_index) in &input_sources {
+                enter_gathered_front_matter(*file_index);
                 // #2276: `parse_input_m2_parity`, not plain `parse_input` --
                 // this is `--slurp`'s own DOM fallback, reached exactly
                 // when its M2 fast path declines JSON-sourced input.
@@ -19784,6 +19800,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
         let mut global_doc_index: usize = 0;
         'collect: for (bytes, format, _, after_bom, file_index) in &input_sources {
+            enter_gathered_front_matter(*file_index);
             // #2427: `file_index` is a per-file constant on this path -- each
             // file is evaluated independently, so there is no combined
             // array whose top-level index could stand in for it. Real yq

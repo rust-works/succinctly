@@ -509,8 +509,9 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     }
 
     /// Records that the text was read as yq reads a YAML input whose leading header it
-    /// preprocesses (`--header-preprocess`), which a `line` number depends on (#8615). Not for
-    /// front matter, a text read after a byte-order mark or a transcoded input.
+    /// preprocesses (`--header-preprocess`), which a `line` number depends on (#8615). A front
+    /// matter is such an input too. Not for a text read after a byte-order mark, for a front
+    /// matter that followed one, or for a transcoded input.
     pub fn mark_slurped_header(&mut self) {
         self.slurped_header = true;
     }
@@ -528,7 +529,8 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     }
 
     /// Records that yq reads this text with no header to set aside, as it reads every file after
-    /// the first of an `--eval-all` run (#8154), for `line` and `column` alone (#8618): they count
+    /// the first of an `--eval-all` run (#8154), a front matter after a byte-order mark and any
+    /// input under `--header-preprocess=false` (#8665), for `line` and `column` alone (#8618): they count
     /// every line of the text, as after a byte-order mark ([`Self::build_yq_after_bom`]), where the
     /// parse and the printing stay [`Self::build_yq`]'s. Call once right after building, before any
     /// cursor reads a position.

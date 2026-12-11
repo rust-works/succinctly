@@ -7,6 +7,8 @@ use std::process::Command;
 use anyhow::Result;
 use tempfile::TempDir;
 
+use crate::run_yq_stdin;
+
 const BOM: &str = "\u{feff}";
 
 /// `succinctly yq` over `text` as a file, extracting its front matter.
@@ -51,6 +53,40 @@ fn after_a_byte_order_mark_a_front_matter_counts_every_line_8665() -> Result<()>
         let text = format!("{BOM}{text}");
         let (out, code) = positions(&text, &[])?;
         assert_eq!((out.as_str(), code), (want, 0), "{text:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn each_front_matter_keeps_its_own_byte_order_mark_8665() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (plain, marked) = (dir.path().join("a.md"), dir.path().join("b.md"));
+    std::fs::write(&plain, "---\nz: 0\n---\nbody\n")?;
+    std::fs::write(&marked, format!("{BOM}---\nz: 0\n---\nbody\n"))?;
+    for (files, want) in [([&plain, &marked], "1\n2\n"), ([&marked, &plain], "2\n1\n")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "--front-matter=extract", "-o=json", ".z | line"])
+            .args(files)
+            .output()?;
+        assert_eq!(String::from_utf8(output.stdout)?, want, "{files:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_header_only_input_counts_its_lines_with_no_header_preprocessing_8665() -> Result<()> {
+    for (input, want) in [
+        ("--- # c\n", "[[2,1]]\n"),
+        ("---\n# c\n", "[[3,1]]\n"),
+        ("---\n", "[[2,1]]\n"),
+        ("# c\n", "[[0,0]]\n"),
+    ] {
+        let (out, code) = run_yq_stdin(
+            "[..|[line,column]]",
+            input,
+            &["--header-preprocess=false", "-o=json", "-I=0"],
+        )?;
+        assert_eq!((out.as_str(), code), (want, 0), "{input:?}");
     }
     Ok(())
 }
