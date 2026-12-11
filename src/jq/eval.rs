@@ -1874,6 +1874,9 @@ pub struct MergedMember {
 #[cfg(feature = "std")]
 pub mod alias_identity {
     use super::{
+        array_slot, index_component_value, yq_field_name_as_index, yq_scalar_text, YqSemantics,
+    };
+    use super::{
         assert_value_tree_depth, get_value_at_path, propagate_anchor_writes,
         propagate_merged_members, push_path_components, remove_existing_at_path,
         replace_existing_at_path, unwrap_path_component, vec_with_capacity, Expr, MergeFlags,
@@ -2356,21 +2359,41 @@ pub mod alias_identity {
         while i < components.len() {
             let (component, optional) = unwrap_path_component(&components[i]);
             match component {
-                Expr::Field(name) => prefix.push(OwnedValue::String(name.clone().into())),
-                Expr::Index { idx, .. } => {
-                    // Normalise a negative index against the container it
-                    // indexes *now*, so `.b[-1]` and `.b[1]` name the same
-                    // slot in the table's non-negative coordinates.
-                    let Some(OwnedValue::Array(arr)) = get_value_at_path(doc, &prefix) else {
-                        break;
-                    };
-                    let len = arr.len() as i64;
-                    let norm = if *idx < 0 { *idx + len } else { *idx };
-                    if norm < 0 || norm >= len {
-                        break;
+                // A step is read as the container it lands on reads it (#8726): yq takes a name
+                // that spells an integer as a sequence index (`.s["0"]`, #4404), and a number as
+                // the mapping key of that text (`.m[0]` over `{0: *a}`, #4079).
+                Expr::Field(name) => {
+                    let as_index = yq_field_name_as_index::<YqSemantics>(name).and_then(|idx| {
+                        match get_value_at_path(doc, &prefix) {
+                            Some(OwnedValue::Array(arr)) => Some((idx, arr.len())),
+                            _ => None,
+                        }
+                    });
+                    match as_index {
+                        Some((idx, len)) => match array_slot(len, idx) {
+                            Some(at) => prefix.push(OwnedValue::Int(at as i64)),
+                            None => break,
+                        },
+                        None => prefix.push(OwnedValue::String(name.clone().into())),
                     }
-                    prefix.push(OwnedValue::Int(norm));
                 }
+                Expr::Index { idx, key } => match get_value_at_path(doc, &prefix) {
+                    // A negative index is normalised against the container it indexes *now*,
+                    // so `.b[-1]` and `.b[1]` name the same slot in the table's non-negative
+                    // coordinates.
+                    Some(OwnedValue::Array(arr)) => match array_slot(arr.len(), *idx) {
+                        Some(at) => prefix.push(OwnedValue::Int(at as i64)),
+                        None => break,
+                    },
+                    Some(OwnedValue::Object(_)) => {
+                        let step = index_component_value(*idx, key.as_ref());
+                        let Some(text) = yq_scalar_text::<YqSemantics>(&step) else {
+                            break;
+                        };
+                        prefix.push(OwnedValue::String(text.into_owned().into()));
+                    }
+                    _ => break,
+                },
                 Expr::Iterate => {
                     // Rule 6: several positions sharing one node accumulate
                     // (`.[] .p += 1` over three shared positions is 4 in yq),
