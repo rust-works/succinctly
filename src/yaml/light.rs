@@ -8159,6 +8159,7 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
         path: &mut Vec<OwnedValue>,
         homes: &mut BTreeMap<usize, Vec<OwnedValue>>,
         pending: &mut Vec<Pending>,
+        by_name: &mut BTreeMap<usize, BTreeMap<String, usize>>,
     ) {
         match cursor.value() {
             YamlValue::Mapping(fields) => {
@@ -8192,13 +8193,15 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
                                     .flat_map(|f| merge_sources(f.value_cursor()))
                                     .collect()
                             });
+                            // One listing per source, however many keys and mappings ask (#8769).
                             let holders = sources
                                 .iter()
                                 .filter_map(|source| {
-                                    YamlFields::raw(source.first_child())
-                                        .filter(|f| field_key_is_named(&f.key(), &name))
-                                        .last()
-                                        .map(|f| f.value_cursor().bp_pos)
+                                    by_name
+                                        .entry(source.bp_pos)
+                                        .or_insert_with(|| source_values_by_name(source))
+                                        .get(&*name)
+                                        .copied()
                                 })
                                 .collect();
                             pending.push(Pending {
@@ -8210,7 +8213,7 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
                         }
                     } else {
                         homes.entry(value.bp_pos).or_insert_with(|| path.clone());
-                        walk(value, path, homes, pending);
+                        walk(value, path, homes, pending, by_name);
                     }
                     path.pop();
                 }
@@ -8221,7 +8224,7 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
                 while let Some((element, next)) = rest.uncons_resolved_cursor() {
                     path.push(OwnedValue::Int(idx));
                     homes.entry(element.bp_pos).or_insert_with(|| path.clone());
-                    walk(element, path, homes, pending);
+                    walk(element, path, homes, pending, by_name);
                     path.pop();
                     idx += 1;
                     rest = next;
@@ -8237,7 +8240,14 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
     let mut homes = BTreeMap::new();
     let mut pending = Vec::new();
     homes.insert(cursor.bp_pos, Vec::new());
-    walk(cursor, &mut Vec::new(), &mut homes, &mut pending);
+    let mut by_name = BTreeMap::new();
+    walk(
+        cursor,
+        &mut Vec::new(),
+        &mut homes,
+        &mut pending,
+        &mut by_name,
+    );
     pending
         .into_iter()
         .filter_map(|p| {
@@ -8290,16 +8300,36 @@ impl<W> Copy for YamlField<'_, W> {}
 /// matches its text. A non-scalar key (a sequence or mapping) is spelled `""` -- the
 /// string yq collapses it to when it renders JSON -- so `.[""]` reaches its entry
 /// (#2822); a scalar that is not a string never matches.
+#[inline]
 fn field_key_is_named<W: AsRef<[u64]>>(key: &YamlValue<'_, W>, name: &str) -> bool {
+    field_key_address(key).is_some_and(|k| k == name)
+}
+
+/// The name that addresses a mapping field's key, which [`field_key_is_named`] compares: `None`
+/// for a key no name reaches.
+#[inline]
+fn field_key_address<'k, W: AsRef<[u64]>>(key: &'k YamlValue<'_, W>) -> Option<Cow<'k, str>> {
     match key {
         YamlValue::String(key) => match key.as_str() {
-            Ok(k) => k == name,
+            Ok(k) => Some(k),
             // A JSON key with invalid UTF-8 is addressed by its substituted text (#4536).
-            Err(_) => json_key_with_replacement_chars(key).is_some_and(|k| k == name),
+            Err(_) => json_key_with_replacement_chars(key).map(Cow::Owned),
         },
-        YamlValue::Mapping(_) | YamlValue::Sequence(_) => name.is_empty(),
-        _ => false,
+        YamlValue::Mapping(_) | YamlValue::Sequence(_) => Some(Cow::Borrowed("")),
+        _ => None,
     }
+}
+
+/// For each name that addresses a key of the mapping `source`, the position of the value of the
+/// last key that does: what `field_key_is_named` finds, for every name at once (#8769).
+fn source_values_by_name<W: AsRef<[u64]>>(source: &YamlCursor<'_, W>) -> BTreeMap<String, usize> {
+    let mut names = BTreeMap::new();
+    for field in YamlFields::raw(source.first_child()) {
+        if let Some(name) = field_key_address(&field.key()) {
+            names.insert(name.into_owned(), field.value_cursor().bp_pos);
+        }
+    }
+    names
 }
 
 impl<'a, W: AsRef<[u64]>> YamlField<'a, W> {
