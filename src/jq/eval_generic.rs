@@ -7248,19 +7248,22 @@ pub fn format_yq_encoder_from_tree<C: DocumentCursor>(
     format_yq_commented(encoder, value, &comments, &leading)
 }
 
-/// The text yq's `to_yaml`, `@yaml` and `tostring` make of a *container or alias that is a
-/// document node* (#6901): the node as it was written -- flow collections kept flow, a trailing comment
-/// kept -- rather than the canonical block rendering of its value. It is the YAML writer the CLI
+/// The text yq's `to_yaml`, `@yaml` and `tostring` make of a *document node* (#6901): the node as
+/// it was written -- flow collections kept flow, a trailing comment kept -- rather than the canonical
+/// block rendering of its value. A scalar that is no alias is written this way only by `to_yaml` and
+/// `@yaml` (`scalar_nodes`) with `--unwrapScalar` off, anchor, tag, quoting and block style included
+/// (#8662): unwrapped, and in `tostring`, it is its value. It is the YAML writer the CLI
 /// prints that same node with (`DocumentCursor::stream_yaml_as_document`), so the string cannot
 /// drift from the output.
 ///
-/// `None` when the node has no text to render (a computed value, a plain scalar -- which prints
-/// the same either way -- or a cursor over a format that has no YAML writer), and the caller keeps
+/// `None` when the node has no text to render (a computed value, a scalar that is its value, or a
+/// cursor over a format that has no YAML writer), and the caller keeps
 /// the owned rendering. The text carries no final line break, as that writer leaves none.
 fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     cursor: Option<&C>,
     owned: &OwnedValue,
     indent: usize,
+    scalar_nodes: bool,
 ) -> Option<String> {
     if S::TAG != EvalTag::Yq {
         return None;
@@ -7268,14 +7271,22 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     let cursor = cursor?;
     // An alias node is encoded as the reference it is (`*x`), whatever it points at.
     let alias = cursor.alias();
-    if alias.is_none() && !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+    let container = matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_));
+    if alias.is_none() && !container && (!scalar_nodes || super::eval::yq_unwraps_scalars()) {
         return None;
     }
+    // Past the width the cursor writer models (go-yaml clamps there) a container keeps the owned
+    // text. A scalar or alias has no nesting to indent, and a block scalar is written at 2.
+    if container && indent > 9 {
+        return None;
+    }
+    let indent = if indent > 9 { 2 } else { indent };
     let mut text = String::new();
-    // A node that is not a document's content (a sequence item) carries its own standalone head
-    // and foot comments, which the document writer leaves to the document (a navigated result
-    // prints without them); the node encoded alone prints them.
-    let own_lines = !cursor.is_document_content();
+    // A node that is not a document's content carries its own standalone head and foot comments,
+    // which the node encoded alone prints. The writer prints a container sequence item's itself
+    // (#8498), so an alias's, a scalar's (#8662) and a node's outside a sequence are written here.
+    let own_lines = !cursor.is_document_content()
+        && (alias.is_some() || !container || !cursor.is_sequence_item_with_comments());
     if own_lines {
         for line in cursor.head_comment_raw() {
             text.push_str(&line);
@@ -7292,11 +7303,16 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
                 text.push_str(&comment);
             }
         }
+        // #8662: a scalar is written as the value of a `key:` is.
+        None if !container => {
+            text.push_str(&cursor.yaml_scalar_node_text(IndentSpec::spaces(indent))?);
+        }
         None => cursor
             .stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
             .ok()?,
     }
-    if own_lines {
+    // A scalar document's own foot comment, which the container writer prints itself.
+    if own_lines || (alias.is_none() && !container) {
         for line in cursor.foot_comment_raw() {
             text.push('\n');
             text.push_str(&line);
@@ -22325,8 +22341,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             if S::TAG == EvalTag::Yq =>
         {
             let owned = owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
-            // `to_yaml(N)` takes the indent as yq's encoder reads it; past the width the cursor
-            // writer models (go-yaml clamps there) the owned text stays.
+            // `to_yaml(N)` takes the indent as yq's encoder reads it.
             let indent = match format_type {
                 FormatType::YqYaml(n) => crate::jq::stream::yq_to_yaml_indent_width(*n),
                 _ => 2,
@@ -22335,8 +22350,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // is still `*name` (the unwrapped root is the alias node), which the node writer gives.
             let unwrapped = yq_yaml_unwrapped_text(&owned).is_some()
                 && !cursor.as_ref().is_some_and(DocumentCursor::is_alias);
-            let node_text = if indent <= 9 && !unwrapped {
-                yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, indent)
+            let node_text = if !unwrapped {
+                yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, indent, true)
             } else {
                 None
             };
@@ -51406,7 +51421,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             let owned = owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
             // #6901: yq's `tostring` of a document node is the node as it was written, its trailing
             // comment included; a block node's nested flow collections stay flow.
-            match yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, 2) {
+            match yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, 2, false) {
                 Some(mut text) => {
                     if text.ends_with('\n') {
                         text.pop();

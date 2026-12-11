@@ -33297,11 +33297,14 @@ fn format_sh<S: EvalSemantics>(value: &OwnedValue, _optional: bool) -> Result<St
 /// value, and for a string when the run keeps the scalar wrapped.
 pub(crate) fn yq_yaml_unwrapped_text(value: &OwnedValue) -> Option<&str> {
     match value {
-        OwnedValue::String(text) if yq_encoder_prefs::with(|prefs| prefs.unwrap_scalar) => {
-            Some(text)
-        }
+        OwnedValue::String(text) if yq_unwraps_scalars() => Some(text),
         _ => None,
     }
+}
+
+/// Whether the run's `--unwrapScalar` holds, which yq's encoders read for a scalar root (#8662).
+pub(crate) fn yq_unwraps_scalars() -> bool {
+    yq_encoder_prefs::with(|prefs| prefs.unwrap_scalar)
 }
 
 /// @yaml - Format value as YAML string (yq): the block-style document the

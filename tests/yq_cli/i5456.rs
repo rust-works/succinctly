@@ -20,7 +20,8 @@ fn test_tilde_toyaml_fromyaml_and_ireduce_match_yq_5456() -> Result<()> {
         ("~, 1", "null\n1\n"),
         (".a // ~", "1\n"),
         (r#""a: 1" | fromyaml"#, "{\"a\":1}\n"),
-        (".f | toyaml", "\"str\\n\"\n"),
+        // The node as it was written, quotes included (#8662).
+        (".f | toyaml", "\"\\\"str\\\"\\n\"\n"),
         (".b | .[] as $i ireduce (0; . + 1)", "3\n"),
         (r#".b | .[] as $i ireduce (""; . + $i)"#, "\"xyz\"\n"),
         (".c.e[] as $i ireduce (0; . + $i)", "7\n"),
