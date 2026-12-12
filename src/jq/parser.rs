@@ -8502,20 +8502,15 @@ impl<'a> Parser<'a> {
                     )?;
                     self.zero_arity_or_wrong_arity_call(keyword_start, Some("parents"), desugared)
                 } else if self.mode == ParserMode::Yq && self.matches_keyword("array_to_map") {
-                    // #5458: yq's `array_to_map`: an array becomes a map keyed by index and a map
-                    // keeps its entries, each with its null values skipped; a scalar is `{}`. An
-                    // alias has no tag of its own, so the test is on the node's kind.
+                    // #5458/#8287: yq's `array_to_map`: an array becomes a map keyed by index and
+                    // a map keeps its entries, each with its null values skipped; a scalar is `{}`;
+                    // inside yq's read-only context (`Context.DontAutoCreate`, e.g. `=` RHS), yq's
+                    // `ireduce({}; .[$i | key] = $i)` refuses to create keys on `{}` and answers `{}`.
                     self.consume_keyword("array_to_map");
-                    let desugared = parse_with_mode_and_extensions(
-                        "if kind == \"scalar\" then {} \
-                         else try (to_entries | map(select(.value != null)) | from_entries) catch {} end",
-                        ParserMode::Yq,
-                        true,
-                    )?;
                     self.zero_arity_or_wrong_arity_call(
                         keyword_start,
                         Some("array_to_map"),
-                        desugared,
+                        Expr::Builtin(Builtin::ArrayToMap),
                     )
                 } else if self.mode == ParserMode::Yq
                     && self.matches_keyword("explode")

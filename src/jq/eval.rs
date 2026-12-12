@@ -7088,6 +7088,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
             }
             Some(Expr::pipe(yq_reemit_rest(head, &stages[at + 1..])))
         }
+        // #8287: yq defines `array_to_map` as `(.[] | select(. != null)) as $i ireduce({}; .[$i | key] = $i)`,
+        // so over an empty context its `ireduce` emits its init `{}` (just like `Expr::Reduce`).
+        Expr::Builtin(Builtin::ArrayToMap) if scope.input_empty => Some(Expr::Object(Vec::new())),
         // #8075: yq's `withDateTimeFormat` (`operator_datetime.go`, v4.53.3) reads the layout over
         // the context it is handed, then evaluates the body over that same context, so over an
         // empty one the call answers what its body does there, under the layout's first answer:
@@ -7178,6 +7181,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         Expr::Var(_) => vars,
         Expr::As { expr, body, .. } => stage_can_reemit_in(body, arrays, vars || inner(expr), true),
         Expr::Reduce { input, init, .. } => inner(input) || inner(init),
+        Expr::Builtin(Builtin::ArrayToMap) => true,
         Expr::Builtin(Builtin::WithDtf(layout, body)) => {
             (nested || !super::eval_generic::yq_stage_built_once(expr))
                 && inner(layout)
@@ -26808,6 +26812,7 @@ fn builtin_operand_is_input(builtin: &Builtin) -> bool {
             | Builtin::SortBy(_)
             | Builtin::ToEntries
             | Builtin::FromEntries
+            | Builtin::ArrayToMap
             | Builtin::WithEntries(_)
             | Builtin::ToString
             | Builtin::ToNumber
@@ -27392,6 +27397,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         )),
         Builtin::Shuffle => builtin_shuffle::<W, S>(value, optional),
         Builtin::Pivot => builtin_pivot::<W, S>(value, optional),
+        Builtin::ArrayToMap => builtin_array_to_map::<W, S>(value, optional),
         Builtin::SplitDoc => {
             // split_doc is identity - the output formatting (--- separators)
             // is handled by the yq runner, not here
@@ -49967,7 +49973,8 @@ fn builtin_yields_at_least_one_value(builtin: &Builtin) -> bool {
         | Builtin::Abs
         | Builtin::Trim
         | Builtin::Flatten
-        | Builtin::FromEntries => true,
+        | Builtin::FromEntries
+        | Builtin::ArrayToMap => true,
         // `map(f)` and the sorting family collect over `f`'s outputs into one
         // value, whatever `f` yields.
         Builtin::Map(_)
@@ -50212,6 +50219,7 @@ fn builtin_yields_at_most_one_value(builtin: &Builtin) -> bool {
         | Builtin::PathsFilter(_)
         | Builtin::Pick(_)
         | Builtin::Pivot
+        | Builtin::ArrayToMap
         | Builtin::Pow(_, _)
         | Builtin::Recurse
         | Builtin::RecurseCond(_, _)
@@ -123924,6 +123932,63 @@ fn builtin_shuffle<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ///   → {name: ["Alice", "Bob"], age: [30, 25]}
 ///
 /// Handles missing keys with null padding.
+/// Builtin: array_to_map (yq, #5458, #8287)
+///
+/// yq defines `array_to_map` as `(.[] | select(. != null)) as $i ireduce({}; .[$i | key] = $i)`.
+/// Inside a yq read-only context (`Context.DontAutoCreate`, entered by `=`/`+=`/`-=`/`*=` RHS,
+/// `as` source, `select`, arithmetic/`and`/`or`, `_by` keys, `any_c`/`all_c`, computed indexes,
+/// and `--eval-all` `[...]`), `.[$i | key] = $i` refuses to create missing keys on `{}` and
+/// leaves `{}` untouched. Outside read-only context, an array becomes a map keyed by index and
+/// a map keeps its entries, each with null values dropped; scalars become `{}`.
+fn builtin_array_to_map<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    value: StandardJson<'_, W>,
+    optional: bool,
+) -> QueryResult<'_, W> {
+    if yq_absent_key_read_is_empty::<S>() {
+        return QueryResult::Owned(OwnedValue::object());
+    }
+    match value {
+        StandardJson::Array(elements) => {
+            let cursors = match elements.collect_cursors_checked() {
+                Ok(c) => c,
+                Err(e) => return suppress_or_raise(e, optional),
+            };
+            let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(cursors.len());
+            for (i, cursor) in cursors.into_iter().enumerate() {
+                let val = match to_owned::<S, _>(&cursor.value()) {
+                    Ok(v) => v,
+                    Err(e) => return suppress_or_raise(e, optional),
+                };
+                if !matches!(val, OwnedValue::Null) {
+                    map.insert(i.to_string(), val);
+                }
+            }
+            QueryResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
+        }
+        StandardJson::Object(fields) => {
+            let checked = match effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+                Ok(f) => f,
+                Err(e) => return QueryResult::Error(e),
+            };
+            let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(checked.len());
+            for field in checked {
+                let Some(key) = key_display_string(&field.key) else {
+                    return QueryResult::Error(fields.malformed_member_error());
+                };
+                let val = match to_owned::<S, _>(&field.value) {
+                    Ok(val) => val,
+                    Err(e) => return suppress_or_raise(e, optional),
+                };
+                if !matches!(val, OwnedValue::Null) {
+                    map.insert(key.into_owned(), val);
+                }
+            }
+            QueryResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
+        }
+        _ => QueryResult::Owned(OwnedValue::object()),
+    }
+}
+
 fn builtin_pivot<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'_, W>,
     optional: bool,

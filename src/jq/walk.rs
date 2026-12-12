@@ -183,6 +183,7 @@ pub fn builtin_kids(builtin: &Builtin) -> BuiltinKids<'_> {
         | Builtin::Filename
         | Builtin::Shuffle
         | Builtin::Pivot
+        | Builtin::ArrayToMap
         | Builtin::SplitDoc
         | Builtin::Now
         | Builtin::Input
@@ -511,6 +512,7 @@ pub fn map_builtin_subexprs(builtin: &Builtin, f: &mut dyn FnMut(&Expr) -> Expr)
         | Builtin::Filename
         | Builtin::Shuffle
         | Builtin::Pivot
+        | Builtin::ArrayToMap
         | Builtin::SplitDoc
         | Builtin::Now
         | Builtin::Input
@@ -2177,6 +2179,7 @@ fn stage_escapes_own_input(expr: &Expr) -> bool {
             | Builtin::Omit(_)
             | Builtin::Shuffle
             | Builtin::Pivot
+            | Builtin::ArrayToMap
             | Builtin::SplitDoc
             | Builtin::SortKeys(_)
             | Builtin::SortKeysOneLevel
@@ -2554,6 +2557,7 @@ fn node_reads_ambient(node: &Expr) -> bool {
             | Builtin::Filename
             | Builtin::Shuffle
             | Builtin::Pivot
+            | Builtin::ArrayToMap
             | Builtin::SplitDoc
             | Builtin::SortKeys(_)
             | Builtin::SortKeysOneLevel

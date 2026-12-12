@@ -740,6 +740,7 @@ fn builtin_settles_wide(builtin: &Builtin, budget: &mut u32, cx: &Ctx<'_>) -> bo
         | Builtin::Filename
         | Builtin::Shuffle
         | Builtin::Pivot
+        | Builtin::ArrayToMap
         | Builtin::SplitDoc
         | Builtin::SortKeys(_)
         | Builtin::SortKeysOneLevel

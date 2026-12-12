@@ -51721,6 +51721,8 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         // ADR-0018 rule 2 moved it to the mode, which is the axis the
         // reference tools actually decide on -- real yq preserves a
         // repeated key for a JSON-sourced document too.
+        Builtin::ArrayToMap => builtin_array_to_map_generic::<S, V>(value, optional, cursor),
+
         Builtin::ToEntries => {
             if let Some(elements) = value.as_array() {
                 // A loop, not `.map(...).collect()`: `owned_or_err!` has to
@@ -53332,6 +53334,93 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Builtin: `array_to_map` (yq, #5458, #8287).
+///
+/// Matches yq's `(.[] | select(. != null)) as $i ireduce({}; .[$i | key] = $i)` without
+/// materializing intermediate `{key, value}` entry objects:
+/// - Inside yq's read-only context (`Context.DontAutoCreate`), `.[$i | key] = $i` refuses to
+///   create missing keys on `{}` and leaves `{}` untouched.
+/// - Outside read-only context, an array (or alias to one) becomes a map keyed by index, a map
+///   (or alias to one, with merge keys rendered) keeps its entries, each skipping `null` values,
+///   and any scalar becomes `{}`.
+fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    if yq_absent_key_read_is_empty::<S>() {
+        return GenericResult::Owned(OwnedValue::object());
+    }
+    if let Some(elements) = value.as_array() {
+        if let Err(err) = empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
+            return GenericResult::Error(err);
+        }
+        let cursors = owned_or_suppress!(elements.collect_cursors_checked(), optional);
+        let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(cursors.len());
+        for (i, elem_cursor) in cursors.into_iter().enumerate() {
+            let val = owned_or_suppress!(to_owned_cursor::<S, _>(&elem_cursor), optional);
+            if !matches!(val, OwnedValue::Null) {
+                map.insert(i.to_string(), val);
+            }
+        }
+        GenericResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
+    } else if let Some(fields) = value.as_object_rendered() {
+        if let Some(err) = malformed_object_member(&fields) {
+            return GenericResult::Error(err);
+        }
+        if let Err(err) = empty_fields_tail_gap_ok(&fields, cursor.as_ref()) {
+            return GenericResult::Error(err);
+        }
+        let (effective, mut last_value_cursor) = if !S::COLLAPSE_DUPLICATE_KEYS {
+            (EffectiveFields::walk(&fields, raw_walk_len(&fields)), None)
+        } else {
+            match stream_len(&fields, true) {
+                Some(len) => (EffectiveFields::walk(&fields, len), None),
+                None => match effective_fields_with_raw_last(&fields, true) {
+                    Ok((list, last)) => (EffectiveFields::listed(list), last),
+                    Err(err) => return GenericResult::Error(err),
+                },
+            }
+        };
+        let raw_last = !S::COLLAPSE_DUPLICATE_KEYS && V::Cursor::HAS_DELIMITER_CHECKS;
+        let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(effective.len());
+        for field in effective {
+            let key = match key_owned_value::<_, _, S>(&field.key, &field.key_cursor)
+                .transpose()
+                .unwrap_or_else(|| Err(fields.malformed_member_error()))
+            {
+                Ok(key) => key,
+                Err(e) => return GenericResult::Error(e), // patchcov: coverage tolerate-line reason="unreachable: `malformed_object_member` above already proved every key stringifies (the `None` half), and `to_owned_cursor` on an untagged key `decoded_key_str` decoded cannot fail (the `Err` half)"
+            };
+            if !value_delimiter_ok::<V::Fields>(Some(&field.value), &field.value_cursor) {
+                return GenericResult::Error(fields.malformed_member_error());
+            }
+            let val = owned_or_suppress!(to_owned_cursor::<S, _>(&field.value_cursor), optional);
+            if raw_last {
+                last_value_cursor = Some(field.value_cursor);
+            }
+            if !matches!(val, OwnedValue::Null) {
+                let k = match key {
+                    OwnedValue::String(s) => s.into_string(),
+                    other => match super::eval::yq_object_key_stringify::<S>(&other) {
+                        Some(s) => s,
+                        None => return GenericResult::Owned(OwnedValue::object()),
+                    },
+                };
+                map.insert(k, val);
+            }
+        }
+        if let Some(last) = last_value_cursor {
+            if !trailing_element_gap_ok(&last, b'}') {
+                return GenericResult::Error(fields.malformed_member_error());
+            }
+        }
+        GenericResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
+    } else {
+        decode_failure_or(&value, false, || GenericResult::Owned(OwnedValue::object()))
+    }
+}
+
 // ===========================================================================
 // #2416 step 3: path context through owned containers
 // ===========================================================================
@@ -54110,7 +54199,10 @@ fn owned_identity_rule(stage: &Expr) -> Option<OwnedIdentityRule> {
             // like `load`; `nan`/`infinite`/`null`, `builtins`,
             // `$__loc__`-style metadata and `input_line_number` are
             // literals, like any literal.
-            Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_) => Detaches,
+            Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::WithEntries(_)
+            | Builtin::ArrayToMap => Detaches,
             // #6081: the nodes an evaluated expression reaches stand where they stood in the
             // input, which the identity route does not follow; `eval(".a") | key` prints nothing
             // (it is `"a"` in yq v4.53.3), as the other computed stages do. A write through
