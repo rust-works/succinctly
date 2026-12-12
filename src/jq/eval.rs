@@ -165885,20 +165885,31 @@ mod tests {
             (r#"{"":99,"a":[0,1]}"#, ".[[0,1]]", "99"),
             (r#"{"":99,"a":{"x":1}}"#, ".[.a]", "99"),
             (r#"{"a":[0,1]}"#, ".[[0,1]]", "null"),
-            (r#"{"a":[0,1]}"#, ".[[0,1]] - 1", ""),
             ("null", ".[[0,1]]", "null"),
-            ("null", ".[[0,1]] - 1", ""),
             ("null", ".[[0,1]] = 5", r#"{"":5}"#),
             ("null", r#".[{"x":1}] = 5"#, r#"{"":5}"#),
             (r#"{"":99,"a":[0,1]}"#, "(. + {})[.a]", "99"),
             (r#"{"x":1,"a":[0,1]}"#, "(. + {})[.a]", ""),
-            (r#"{"x":1,"a":[0,1]}"#, "(. | .)[.a] - 1", ""),
-            (r#"{"d":null,"a":[0,1]}"#, "(.d | .)[.a] - 1", ""),
             (
                 r#"{"s":"hi","a":[0,1]}"#,
                 ".s[.a] = 5",
                 r#"{"s":"hi","a":[0,1]}"#,
             ),
+        ] {
+            assert_eq!(
+                yq_outcome(doc.as_bytes(), filter),
+                Ok(expected.to_string()),
+                "{filter} on {doc}"
+            );
+        }
+        // `yq_read_only_context` uses a `thread_local!` under `std` and stubs to `false` under
+        // `no_std`, so the read-only absent-key arithmetic rows are `std`-only.
+        #[cfg(feature = "std")]
+        for (doc, filter, expected) in [
+            (r#"{"a":[0,1]}"#, ".[[0,1]] - 1", ""),
+            ("null", ".[[0,1]] - 1", ""),
+            (r#"{"x":1,"a":[0,1]}"#, "(. | .)[.a] - 1", ""),
+            (r#"{"d":null,"a":[0,1]}"#, "(.d | .)[.a] - 1", ""),
         ] {
             assert_eq!(
                 yq_outcome(doc.as_bytes(), filter),
