@@ -85,12 +85,23 @@ fn leading_and_structural_unicode_breaks_match_yq_8817() -> Result<()> {
             (format!("[1{brk}# c{brk}, 2]\n"), "[1,2]\n"),
             // Quoted values with backslash line continuation across Unicode breaks.
             (format!("k: \"a\\{brk}  b\"\n"), "{\"k\":\"ab\"}\n"),
-            // Directives terminated by Unicode breaks.
-            (format!("%YAML 1.2{brk}---{brk}a: 1\n"), "{\"a\":1}\n"),
+            // Directives terminated by Unicode breaks:
+            // Under default --header-preprocess=true, yq's header slurp consumes leading `%YAML`
+            // lines to ASCII `\n` (just like leading `#` comments), so the whole line becomes a
+            // slurped header leaving a null document; `%TAG` is not slurped.
+            (format!("%YAML 1.2{brk}---{brk}a: 1\n"), "null\n"),
+            (format!("---\n%YAML 1.2{brk}a: 1\n"), "null\n"),
+            (format!("  %YAML 1.2{brk}---{brk}a: 1\n"), "null\n"),
+            (format!("---\n  %YAML 1.2{brk}a: 1\n"), "null\n"),
             (
                 format!("%TAG !e! tag:example.com,2000:{brk}---{brk}!e!foo{brk}a: 1\n"),
                 "{\"a\":1}\n",
             ),
+            // Unicode-break-only lines between leading `---` markers stay in the head document.
+            (format!("---\n{brk}---\na: 1\n"), "{\"a\":1}\n"),
+            (format!("---\n  {brk}---\na: 1\n"), "{\"a\":1}\n"),
+            // Indented `--- ` with ASCII space after `---` is still a head marker.
+            (format!("  --- {brk}a: 1\n"), "{\"a\":1}\n"),
         ];
 
         for (doc, expected) in cases {
@@ -130,16 +141,90 @@ fn comments_and_header_preprocess_with_unicode_breaks_match_yq_8817() -> Result<
             );
         }
 
-        // With --header-preprocess=false, go-yaml sees the leading comment directly and stops at
-        // the Unicode line break.
-        let doc = format!("# c{brk}b: 2\n");
+        // With --header-preprocess=false, go-yaml sees leading comments and `%YAML` directly and
+        // stops at the Unicode line break.
+        for (doc, expected_json, expected_yaml) in [
+            (format!("# c{brk}b: 2\n"), "{\"b\":2}\n", "# c\nb: 2\n"),
+            (
+                format!("# h1\n# c{brk}b: 2\n"),
+                "{\"b\":2}\n",
+                "# h1\n# c\nb: 2\n",
+            ),
+            (format!("  # c{brk}b: 2\n"), "{\"b\":2}\n", "# c\nb: 2\n"),
+            (format!("---\n# c{brk}k: 1\n"), "{\"k\":1}\n", "# c\nk: 1\n"),
+            (
+                format!("%YAML 1.1{brk}---{brk}a: 1\n"),
+                "{\"a\":1}\n",
+                "a: 1\n",
+            ),
+        ] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+                ".",
+                &doc,
+                &["--header-preprocess=false", "-o=json", "-I=0"],
+            )?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (expected_json, 0),
+                "no-header json doc={doc:?} stderr={stderr:?}"
+            );
+            let (stdout, stderr, code) =
+                run_yq_stdin_with_stderr(".", &doc, &["--header-preprocess=false"])?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (expected_yaml, 0),
+                "no-header yaml doc={doc:?} stderr={stderr:?}"
+            );
+        }
+
+        // Under --header-preprocess=false, a comment-only line ending in a Unicode break still
+        // prints verbatim, while `%YAML 1.2` is rejected by go-yaml (only 1.1 is accepted).
+        let comment_only = format!("# c{brk}\n");
         let (stdout, stderr, code) =
-            run_yq_stdin_with_stderr(".", &doc, &["--header-preprocess=false", "-o=json", "-I=0"])?;
+            run_yq_stdin_with_stderr(".", &comment_only, &["--header-preprocess=false"])?;
         assert_eq!(
             (stdout.as_str(), code),
-            ("{\"b\":2}\n", 0),
-            "no-header doc={doc:?} stderr={stderr:?}"
+            (comment_only.as_str(), 0),
+            "no-header comment-only doc={comment_only:?} stderr={stderr:?}"
         );
+
+        let yaml_12 = format!("%YAML 1.2{brk}---{brk}a: 1\n");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+            ".",
+            &yaml_12,
+            &["--header-preprocess=false", "-o=json", "-I=0"],
+        )?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            ("", 1),
+            "no-header %YAML 1.2 must fail: {stderr:?}"
+        );
+
+        // BOM-prefixed comments followed by a Unicode line break and content must not be
+        // collapsed to an empty document by `holds_no_content` / `settle_bom_source`.
+        for (doc, args, expected) in [
+            (format!("\u{feff}# c{brk}k: 1\n"), JSON_ARGS, "{\"k\":1}\n"),
+            (format!("\u{feff}# c{brk}k: 1\n"), &[][..], "# c\nk: 1\n"),
+            (
+                format!("\u{feff}# c{brk}k: 1\n"),
+                &["--header-preprocess=false", "-o=json", "-I=0"][..],
+                "{\"k\":1}\n",
+            ),
+            (
+                format!("\u{feff}---\n# c{brk}k: 1\n"),
+                JSON_ARGS,
+                "{\"k\":1}\n",
+            ),
+            (format!("\u{feff}# c{brk}\n"), JSON_ARGS, "null\n"),
+            (format!("\u{feff}# c{brk}\n"), &[][..], "\n"),
+        ] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", &doc, args)?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (expected, 0),
+                "bom doc={doc:?} args={args:?} stderr={stderr:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -159,6 +244,9 @@ fn invalid_block_and_json_shapes_with_unicode_breaks_are_refused_8817() -> Resul
             format!("k: &a{brk}  &b x\n"),
             // Block scalar header in sequence item followed by dedented key.
             format!("- |{brk}b: 1\n"),
+            // Indented `---<BRK>` is not a header marker to yq's RE2 `\s` slurp and is refused.
+            format!("  ---{brk}  a: 1\n"),
+            format!("  ---{brk}a: 1\n"),
             // Quoted implicit keys spanning a Unicode break (including backslash continuation).
             format!("'a{brk}b': 1\n"),
             format!("\"a{brk}b\": 1\n"),
@@ -220,6 +308,16 @@ fn line_column_and_yaml_writes_across_unicode_breaks_match_yq_8817() -> Result<(
                 format!("a: 1\n--- {brk}"),
                 "[line, column]",
                 "[1,1]\n[3,1]\n",
+            ),
+            (
+                format!("? a{brk}# foot{brk}"),
+                "[.a | line, .a | column]",
+                "[2,2]\n",
+            ),
+            (
+                format!("? a{brk}# foot{brk}{brk}"),
+                "[.a | line, .a | column]",
+                "[4,1]\n",
             ),
         ] {
             let (stdout, code) = run_yq_stdin(expr, &doc, JSON_ARGS)?;

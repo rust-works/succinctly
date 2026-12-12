@@ -3103,16 +3103,34 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     fn start_of_line(&self, at: usize) -> usize {
-        self.input[..at]
-            .iter()
-            .rposition(|&b| matches!(b, b'\n' | b'\r'))
-            .map_or(0, |newline| newline + 1)
+        if !HAS_CR || !self.has_unicode_break {
+            return self.input[..at]
+                .iter()
+                .rposition(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(0, |newline| newline + 1);
+        }
+        let mut p = at;
+        while p > 0 && !self.is_line_start_at(p) {
+            p -= 1;
+        }
+        p
     }
 
     /// `at`, moved back over the blanks and line breaks before it.
     fn trim_blank_end(&self, mut at: usize) -> usize {
-        while at > 0 && self.input[at - 1].is_ascii_whitespace() {
-            at -= 1;
+        while at > 0 {
+            if self.input[at - 1].is_ascii_whitespace() {
+                at -= 1;
+            } else if HAS_CR && self.has_unicode_break {
+                let len = self.prev_break_len_at(at);
+                if len > 0 {
+                    at -= len;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
         at
     }
@@ -3153,14 +3171,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// after comments that none precedes takes this back (#8709).
     fn foot_comment_line(&self, end: usize, at: usize, indent: usize) -> Option<usize> {
         let next_line = |from: usize| {
-            let line_break = self.input[from..at]
-                .iter()
-                .position(|&b| matches!(b, b'\n' | b'\r'))?;
-            let mut next = from + line_break + 1;
-            if self.input[next - 1] == b'\r' && self.input.get(next) == Some(&b'\n') {
-                next += 1;
+            let mut p = from;
+            while p < at && !self.is_break_at(p) {
+                p += 1;
             }
-            Some(next)
+            (p < at).then(|| p + self.break_len_at(p))
         };
         let first_byte = |mut from: usize| {
             while from < at && matches!(self.input[from], b' ' | b'\t') {
@@ -3172,7 +3187,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut line = first;
         let hash = loop {
             match first_byte(line)? {
-                (_, b'\n' | b'\r') => line = next_line(line)?,
+                (pos, _) if self.is_break_at(pos) => line = next_line(line)?,
                 (hash, b'#') => break hash,
                 _ => return None,
             }
@@ -3183,7 +3198,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if line == first && indent == 0 && at == self.input.len() {
             let mut after = next_line(hash);
             while let Some(start) = after {
-                if matches!(first_byte(start), Some((_, b'\n' | b'\r'))) {
+                if matches!(first_byte(start), Some((pos, _)) if self.is_break_at(pos)) {
                     return None;
                 }
                 after = next_line(start);
@@ -4197,8 +4212,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn skip_comment_to_eol(&mut self) {
         if HAS_CR
             && self.yq_header_slurped
-            && self.documents_started <= 1
-            && self.bp_pos == self.document_start_bp_pos
+            && (self.documents_started == 0
+                || (self.documents_started == 1 && self.bp_pos == self.document_start_bp_pos))
             && self.pos < super::yq_header::slurped_header_end(self.input)
         {
             while self.pos < self.input.len() && !is_line_break(self.input[self.pos]) {
@@ -4278,7 +4293,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             } else if let Some(at) = self.yq_indented_head_directive() {
                 // #6408: an indented `%YAML` line after the head's `---` is yq's header too.
                 self.pos = at;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.record_standalone_comment(at, self.pos);
             } else if let Some(at) = self.yq_indented_head_marker() {
                 // #6859: an indented `---` in the head is yq's marker, read from the `---` on; the line
@@ -4303,7 +4318,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // aside up to the first content line (`---` / `%YAML 1.2` / `a: 1`), and prints back
                 // as it was written, as a comment does.
                 let start = self.pos;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.record_standalone_comment(start, self.pos);
             } else if b == b' ' {
                 // Check if rest of line is whitespace or comment
@@ -4640,7 +4655,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // #6408: an indented `%YAML` in the head is yq's header too.
             if let Some(at) = self.yq_indented_head_directive() {
                 self.pos = at;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.skip_line_break();
                 continue;
             }
@@ -4648,7 +4663,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 break;
             }
             skipped = true;
-            if !self.input[self.pos..].starts_with(b"%YAML") {
+            let is_yaml_directive = self.input[self.pos..].starts_with(b"%YAML");
+            if !is_yaml_directive {
                 self.saw_non_header_directive = true;
             }
             if self.yq_mode {
@@ -4663,7 +4679,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.pending_tag_prefixes.push(declared);
                 }
             }
-            self.skip_to_eol();
+            if is_yaml_directive {
+                self.skip_comment_to_eol();
+            } else {
+                self.skip_to_eol();
+            }
             self.skip_line_break();
         }
         Ok(skipped)
@@ -4712,6 +4732,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.input[start..].starts_with(b"%YAML")
             && self.documents_started == 0
             && !self.saw_non_header_directive
+            && self.yq_header_slurped
         {
             return Ok(());
         }
@@ -5068,7 +5089,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // Only use SIMD if we have enough remaining bytes to justify overhead
                         // (and never when the input holds a Unicode line break, #8817).
                         #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
-                        if !self.has_unicode_break && self.input.len() - self.pos >= 32 {
+                        if (!HAS_CR || !self.has_unicode_break) && self.input.len() - self.pos >= 32
+                        {
                             if let Some(skip) = self.skip_unquoted_simd(start) {
                                 self.advance_by(skip);
                                 continue;
@@ -5312,7 +5334,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 _ => {
                     // SIMD/broadword fast-path: skip long runs of regular characters
                     #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
-                    if !self.has_unicode_break && self.input.len() - self.pos >= 32 {
+                    if (!HAS_CR || !self.has_unicode_break) && self.input.len() - self.pos >= 32 {
                         if let Some(skip) = self.skip_unquoted_simd(start) {
                             self.advance_by(skip);
                             continue;
@@ -11109,7 +11131,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             at += 1;
         }
         (at > self.pos
-            && Self::marker_prefix(&self.input[at..], b"---")
+            && self.input[at..].starts_with(b"---")
+            && matches!(
+                self.input.get(at + 3),
+                None | Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+            )
             && self.only_yq_header_lines_before_cursor())
         .then_some(at)
     }
@@ -11127,6 +11153,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while i < end {
             match self.input[i] {
                 b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+                0xC2 | 0xE2 if self.has_unicode_break && self.is_break_at(i) => {
+                    i += self.break_len_at(i);
+                }
                 b'#' => {
                     while i < end && !matches!(self.input[i], b'\n' | b'\r') {
                         i += 1;
@@ -15604,14 +15633,24 @@ mod tests {
                 format!("[{brk}k: 1]\n"),
                 format!("- 1{brk}- 2\n"),
                 format!("k: &a 1{brk}m: *a{brk}n: 2\n"),
-                format!("%YAML 1.2{brk}---{brk}a: 1\n"),
                 format!("%TAG !e! tag:example.com,2000:{brk}---{brk}!e!foo{brk}a: 1\n"),
+                format!("---\n{brk}---\na: 1\n"),
             ] {
                 assert!(
                     YamlIndex::build_yq(doc.as_bytes()).is_ok(),
                     "expected ok for {doc:?}"
                 );
             }
+            assert!(
+                build_semi_index_yq_no_head(format!("%YAML 1.1{brk}---{brk}a: 1\n").as_bytes())
+                    .is_ok(),
+                "no-head %YAML 1.1 with {brk:?}"
+            );
+            assert!(
+                build_semi_index_yq_no_head(format!("%YAML 1.2{brk}---{brk}a: 1\n").as_bytes())
+                    .is_err(),
+                "no-head %YAML 1.2 must be rejected with {brk:?}"
+            );
 
             // Duplicate properties across a Unicode line break are refused just like across `\n`.
             assert!(

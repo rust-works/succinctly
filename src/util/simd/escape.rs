@@ -1192,7 +1192,7 @@ unsafe fn prescan_yaml_neon(bytes: &[u8]) -> YamlPrescan {
     )
 }
 
-/// AVX2: 128 bytes/iter (4x32B), 7 ALU ops/32B, 2-way ILP, 10 persistent YMM regs (zero spills).
+/// AVX2: 128 bytes/iter (4x32B), 7 ALU ops/32B, 2-way ILP, 11 persistent YMM regs (zero spills).
 #[cfg(all(
     target_arch = "x86_64",
     not(feature = "scalar-yaml"),
@@ -1301,7 +1301,7 @@ unsafe fn prescan_yaml_avx2(bytes: &[u8]) -> YamlPrescan {
     )
 }
 
-/// SSE2 baseline (`no_std` x86_64): 32 bytes/iter (2x16B), 11 ALU ops/16B, 8 persistent XMM regs.
+/// SSE2 baseline (`no_std` x86_64): 32 bytes/iter (2x16B), 11 ALU ops/16B, 9 persistent XMM regs.
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
 #[target_feature(enable = "sse2")]
 unsafe fn prescan_yaml_sse2(bytes: &[u8]) -> YamlPrescan {
