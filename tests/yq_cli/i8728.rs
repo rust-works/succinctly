@@ -499,7 +499,8 @@ fn review_regressions_optional_computed_keys_select_parent_and_alias_slices_8728
         );
     }
 
-    // 4. `parent` through an alias deletes the anchor slot, leaving the alias intact.
+    // 4. `parent` through an alias or merge key deletes the anchor slot, leaving the alias/own
+    // mapping intact; own keys of a merged mapping still delete the merged mapping itself.
     assert_yq_json(&[
         (
             "a: &a [1]\nb: *a\n",
@@ -517,9 +518,35 @@ fn review_regressions_optional_computed_keys_select_parent_and_alias_slices_8728
             "del(.b.x.y | parent)",
             r#"{"a":{},"b":{}}"#,
         ),
+        (
+            "a: &a {x: 1}\nb:\n  <<: *a\n  z: 2\n",
+            "del(.b.x | parent)",
+            r#"{"b":{"x":1,"z":2}}"#,
+        ),
+        (
+            "a: &a {x: 1}\nb:\n  <<: *a\n  z: 2\n",
+            "del(.b.z | parent)",
+            r#"{"a":{"x":1}}"#,
+        ),
+        (
+            "a: &a [1]\nb: &b [*a]\nc: *b\n",
+            "del(.c[0][0] | parent)",
+            r#"{"b":[[1]],"c":[[1]]}"#,
+        ),
+        (
+            "a: &a [1]\nb: &b [*a]\nc: *b\n",
+            "del(.c[0] | parent)",
+            r#"{"a":[1],"c":[[1]]}"#,
+        ),
+        (
+            "- &a\n  x: 1\n- *a\n",
+            "del(.[1].x | parent)",
+            r#"[{"x":1}]"#,
+        ),
     ])?;
 
-    // 5. Slice continuations through aliases with `select(...)`, `[]`, or padding reach the anchor.
+    // 5. Slice continuations through aliases/merges with `select(...)`, `[]`, `.[]`, padding, or
+    // root array slices reach the anchor while keeping bare slices parentless.
     assert_yq_json(&[
         (
             "a: &a {x: 1}\ns: [*a]\n",
@@ -546,6 +573,54 @@ fn review_regressions_optional_computed_keys_select_parent_and_alias_slices_8728
             "del(.s[0:1][0][3] | select(false))",
             r#"{"a":[1,null,null,null],"s":[[1,null,null,null]]}"#,
         ),
+        (
+            "a: &a [1, 2]\ns: [*a]\n",
+            "del(.s[0:1][0][])",
+            r#"{"a":[],"s":[[]]}"#,
+        ),
+        (
+            "a: &a [{x: 1}]\ns: [*a]\n",
+            "del(.s[0:1][0][].x)",
+            r#"{"a":[{}],"s":[[{}]]}"#,
+        ),
+        (
+            "a: &a {x: 1, y: 2}\ns: [*a]\n",
+            "del(.s[0:1][0][])",
+            r#"{"a":{},"s":[{}]}"#,
+        ),
+        (
+            "a: &a null\ns: [*a]\n",
+            "del(.s[0:1][0][])",
+            r#"{"a":[],"s":[[]]}"#,
+        ),
+        (
+            "a: &a {x: 1}\ns: [[*a]]\n",
+            "del(.s[0:1][0][])",
+            r#"{"a":{"x":1},"s":[[{"x":1}]]}"#,
+        ),
+        (
+            "a: &a {x: 1}\ns: [[*a]]\n",
+            "del(.s[0:1][0][].x)",
+            r#"{"a":{},"s":[[{}]]}"#,
+        ),
+        (
+            "a: &a {x: 1}\ns: [{<<: *a, z: 2}]\n",
+            "del(.s[0:1][0][])",
+            r#"{"a":{},"s":[{"z":2}]}"#,
+        ),
+        ("- &a\n  x: 1\n- *a\n", "del(.[1:2][0].x)", "[{},{}]"),
+        ("- &a\n  x: 1\n- *a\n", "del(.[0:2][1:2][0].x)", "[{},{}]"),
+        (
+            "- &a\n  x: 1\n- *a\n",
+            "del(.[1:2])",
+            r#"[{"x":1},{"x":1}]"#,
+        ),
+        (
+            "- &a\n  x: 1\n- *a\n",
+            "del(.[1:2][0].x | select(true))",
+            "[{},{}]",
+        ),
+        ("- &a\n  - 1\n  - 2\n- *a\n", "del(.[1:2][0][])", "[[],[]]"),
     ])?;
     assert_yq_err(&[(
         "a: &a [1]\nb: *a\n",

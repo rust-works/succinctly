@@ -111758,7 +111758,12 @@ enum YqDelNode {
         /// child that crosses an alias or merged member upgrades back to its anchor (#8139).
         slice_source: Option<(Vec<YqDelPathStep>, usize)>,
     },
-    Parentless(OwnedValue),
+    Parentless {
+        value: OwnedValue,
+        /// When `alias_identity::active()` and this parentless node came from slicing the root
+        /// sequence (or a slice of a slice of it), records `(base_path, range_start)` (#8139).
+        slice_source: Option<(Vec<YqDelPathStep>, usize)>,
+    },
     Detached {
         value: OwnedValue,
         /// When `alias_identity::active()` and this node was reached by indexing into a sliced
@@ -111769,6 +111774,13 @@ enum YqDelNode {
 }
 
 impl YqDelNode {
+    fn parentless(value: OwnedValue) -> Self {
+        Self::Parentless {
+            value,
+            slice_source: None,
+        }
+    }
+
     fn detached(value: OwnedValue) -> Self {
         Self::Detached {
             value,
@@ -111778,7 +111790,7 @@ impl YqDelNode {
 
     fn value<'a>(&'a self, doc: &'a OwnedValue) -> &'a OwnedValue {
         match self {
-            Self::Parentless(v) | Self::Detached { value: v, .. } => v,
+            Self::Parentless { value: v, .. } | Self::Detached { value: v, .. } => v,
             Self::Live {
                 value_override: Some(v),
                 ..
@@ -111808,7 +111820,10 @@ impl YqDelNode {
                 value_override: Some(new_val),
                 slice_source,
             },
-            Self::Live { .. } | Self::Parentless(_) => Self::Parentless(new_val),
+            Self::Live { .. } | Self::Parentless { .. } => Self::Parentless {
+                value: new_val,
+                slice_source,
+            },
             Self::Detached { .. } => Self::Detached {
                 value: new_val,
                 slice_origin: None,
@@ -112013,7 +112028,7 @@ fn yq_del_slice_provenance(
             path,
             value_override: None,
             ..
-        } if !path.is_empty() => {
+        } => {
             let prefix: Vec<OwnedValue> = path
                 .iter()
                 .map(|step| match step {
@@ -112035,6 +112050,10 @@ fn yq_del_slice_provenance(
             value_override: Some(OwnedValue::Array(arr)),
             slice_source: Some((base, base_start)),
             ..
+        }
+        | YqDelNode::Parentless {
+            value: OwnedValue::Array(arr),
+            slice_source: Some((base, base_start)),
         } => {
             let range = literal_array_slice_range(arr.len(), start, end);
             Some((base.clone(), base_start.saturating_add(range.start)))
@@ -112120,7 +112139,7 @@ fn yq_del_walk_empty_context(
     if yq_del_walk_admitted(&reemitted) {
         return yq_del_walk_expr(
             &reemitted,
-            vec![YqDelNode::Parentless(OwnedValue::Null)],
+            vec![YqDelNode::parentless(OwnedValue::Null)],
             doc,
             optional,
         );
@@ -112133,7 +112152,34 @@ fn yq_del_walk_empty_context(
             other => Err(other),
         };
     }
-    Ok(values.into_iter().map(YqDelNode::Parentless).collect())
+    Ok(values.into_iter().map(YqDelNode::parentless).collect())
+}
+
+/// #8139: if a detached slice child sits right on an alias container (e.g. `.s[0:1][0]` over
+/// `q: &q [1]\ns: [*q]`), upgrades it to `Live` at its anchor so indexing or iterating crosses
+/// into the shared anchor container.
+fn yq_del_upgrade_detached_container(node: YqDelNode, doc: &OwnedValue) -> YqDelNode {
+    match node {
+        YqDelNode::Detached {
+            value,
+            slice_origin: Some(origin),
+        } if alias_identity::active() => {
+            if let Some(anchor) = yq_del_redirect_container_path(doc, &origin) {
+                if yq_del_steps_to_expr(&anchor) != yq_del_steps_to_expr(&origin) {
+                    return YqDelNode::Live {
+                        path: anchor,
+                        value_override: None,
+                        slice_source: None,
+                    };
+                }
+            }
+            YqDelNode::Detached {
+                value,
+                slice_origin: Some(origin),
+            }
+        }
+        other => other,
+    }
 }
 
 fn yq_del_step_index(
@@ -112141,35 +112187,7 @@ fn yq_del_step_index(
     idx: i64,
     doc: &mut OwnedValue,
 ) -> Result<Option<YqDelNode>, EvalEscape> {
-    // #8139: if a detached slice child sits right on an alias container (e.g. `.s[0:1][0]` over
-    // `q: &q [1]\ns: [*q]`), stepping into it crosses the alias into the anchor container.
-    let node = match node {
-        YqDelNode::Detached {
-            value,
-            slice_origin: Some(origin),
-        } if alias_identity::active() => {
-            if let Some(anchor) = yq_del_redirect_container_path(doc, &origin) {
-                if yq_del_steps_to_expr(&anchor) != yq_del_steps_to_expr(&origin) {
-                    YqDelNode::Live {
-                        path: anchor,
-                        value_override: None,
-                        slice_source: None,
-                    }
-                } else {
-                    YqDelNode::Detached {
-                        value,
-                        slice_origin: Some(origin),
-                    }
-                }
-            } else {
-                YqDelNode::Detached {
-                    value,
-                    slice_origin: Some(origin),
-                }
-            }
-        }
-        other => other,
-    };
+    let node = yq_del_upgrade_detached_container(node, doc);
     match node {
         YqDelNode::Live {
             mut path,
@@ -112225,7 +112243,10 @@ fn yq_del_step_index(
                     slice_source,
                     ..
                 } => (v, slice_source, None),
-                YqDelNode::Parentless(v) => (v, None, None),
+                YqDelNode::Parentless {
+                    value: v,
+                    slice_source,
+                } => (v, slice_source, None),
                 YqDelNode::Detached {
                     value: v,
                     slice_origin,
@@ -112479,6 +112500,7 @@ fn yq_del_walk_expr(
         Expr::Iterate => {
             let mut out = Vec::new();
             for node in nodes {
+                let node = yq_del_upgrade_detached_container(node, doc);
                 match node {
                     YqDelNode::Live {
                         path,
@@ -112526,6 +112548,50 @@ fn yq_del_walk_expr(
                             IterKind::Other => {}
                         }
                     }
+                    YqDelNode::Detached {
+                        value,
+                        slice_origin: Some(origin),
+                    } => match value {
+                        OwnedValue::Array(arr) => {
+                            for (i, item) in arr.into_iter().enumerate() {
+                                let mut child_orig = origin.clone();
+                                child_orig.push(YqDelPathStep::Index(i));
+                                if let Some(anchor) = yq_del_upgrade_slice_origin(doc, &child_orig)
+                                {
+                                    out.push(YqDelNode::Live {
+                                        path: anchor,
+                                        value_override: None,
+                                        slice_source: None,
+                                    });
+                                } else {
+                                    out.push(YqDelNode::Detached {
+                                        value: item,
+                                        slice_origin: Some(child_orig),
+                                    });
+                                }
+                            }
+                        }
+                        OwnedValue::Object(map) => {
+                            for (k, item) in map {
+                                let mut child_orig = origin.clone();
+                                child_orig.push(YqDelPathStep::Field(k));
+                                if let Some(anchor) = yq_del_upgrade_slice_origin(doc, &child_orig)
+                                {
+                                    out.push(YqDelNode::Live {
+                                        path: anchor,
+                                        value_override: None,
+                                        slice_source: None,
+                                    });
+                                } else {
+                                    out.push(YqDelNode::Detached {
+                                        value: item,
+                                        slice_origin: Some(child_orig),
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
                     other => match other.value(doc) {
                         OwnedValue::Array(arr) => {
                             out.extend(arr.iter().cloned().map(YqDelNode::detached));
@@ -112759,20 +112825,24 @@ fn yq_del_walk_expr(
             let mut out = Vec::new();
             for node in nodes {
                 if let YqDelNode::Live { mut path, .. } = node {
-                    if path.pop().is_some() {
-                        // A child reached through an alias (`del(.b[0] | parent)`,
-                        // `del(.b[3] | parent)`, `del(.b.x | parent)`) has the *anchor* node as
-                        // its parent in yq, so deleting `parent` removes the anchor slot.
-                        if alias_identity::active() && !path.is_empty() {
-                            if let Some(redirected) = yq_del_redirect_container_path(doc, &path) {
+                    if !path.is_empty() {
+                        // A child reached through an alias or merge key (`del(.b[0] | parent)`,
+                        // `del(.b[3] | parent)`, `del(.b.x | parent)`, `del(.c[0][0] | parent)`)
+                        // has the *anchor* node as its parent in yq. Redirect the full child path
+                        // BEFORE popping so merged members (`["b", "x"]` -> `["a", "x"]`) redirect
+                        // to the merge source while own keys (`["b", "z"]`) stay on `.b`.
+                        if alias_identity::active() {
+                            if let Some(redirected) = yq_del_upgrade_slice_origin(doc, &path) {
                                 path = redirected;
                             }
                         }
-                        out.push(YqDelNode::Live {
-                            path,
-                            value_override: None,
-                            slice_source: None,
-                        });
+                        if path.pop().is_some() {
+                            out.push(YqDelNode::Live {
+                                path,
+                                value_override: None,
+                                slice_source: None,
+                            });
+                        }
                     }
                 }
             }
@@ -112813,7 +112883,7 @@ fn yq_del_walk_expr(
                         other => return Err(other),
                     }
                 }
-                out.extend(values.into_iter().map(YqDelNode::Parentless));
+                out.extend(values.into_iter().map(YqDelNode::parentless));
             }
             Ok(out)
         }
@@ -112950,7 +113020,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
     };
     // Back-to-front deletion (#1865): stop at the last parentless node or root.
     let live_paths: Vec<Vec<YqDelPathStep>> = match targets.iter().rposition(|n| {
-        matches!(n, YqDelNode::Parentless(_))
+        matches!(n, YqDelNode::Parentless { .. })
             || matches!(n, YqDelNode::Live { path, .. } if path.is_empty())
     }) {
         Some(at) if matches!(&targets[at], YqDelNode::Live { path, .. } if path.is_empty()) => {
