@@ -4006,6 +4006,8 @@ pub enum Builtin {
     /// `path` (no-arg, yq) - return the current traversal path
     /// Used as `.a.b | path` to get `["a", "b"]`
     PathNoArg,
+    /// `is_key` (no-arg, yq) - whether the current node is a mapping key node (#8585)
+    IsKey,
     /// `parent` (no-arg, yq) - return the parent node of the current position
     /// Used as `.a.b | parent` to get the value at `.a`
     Parent,

@@ -331,7 +331,8 @@ fn builtin_node(builtin: &Builtin, input: Node) -> Option<Node> {
         | Builtin::FileIndex
         | Builtin::DocumentIndex
         | Builtin::Filename
-        | Builtin::PathNoArg => Some(replacement(input)),
+        | Builtin::PathNoArg
+        | Builtin::IsKey => Some(replacement(input)),
         // The datetime operators build a replacement of the timestamp they read
         // (`operator_datetime.go`, v4.53.3): `tzOp`, `toUnixOp` and `fromUnixOp` through
         // `CreateReplacement`, and `formatDateTime` by giving the snippet it parses the input's

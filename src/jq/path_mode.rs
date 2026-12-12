@@ -3280,6 +3280,7 @@ fn path_context_name(builtin: &Builtin) -> Option<&'static str> {
         B::FileIndex => "file_index",
         B::Filename => "filename",
         B::PathNoArg => "path",
+        B::IsKey => "is_key",
         B::Parent | B::ParentN(_) => "parent",
         _ => return None,
     })
@@ -8054,7 +8055,7 @@ fn unsupported_builtin(builtin: &Builtin) -> Option<&'static str> {
         B::AnyC(..) | B::AllC(..) => "a yq builtin", // patchcov: coverage tolerate-line reason="unreachable in jq mode: only the yq parser builds any_c/all_c"
         // These read the shipped evaluator's path context (`needs_path_context`),
         // which a delegated builtin call does not carry.
-        B::Key | B::FileIndex | B::Filename => "a path-context builtin",
+        B::Key | B::IsKey | B::FileIndex | B::Filename => "a path-context builtin",
         _ => return None,
     })
 }

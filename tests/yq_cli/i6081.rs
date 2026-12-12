@@ -133,21 +133,18 @@ fn test_is_key_defers_to_a_defined_function_and_is_undefined_in_jq_mode_6081() -
     Ok(())
 }
 
-/// Where `is_key` is not the whole stage straight after `key` it is `false` here and `true` in yq
-/// (docs/compliance/yq/limitations.md): the divergence is pinned so that a change to it is seen.
+/// Since #8585 `is_key` is evaluated at runtime from the node's key status rather than only the
+/// stage immediately after `key`, so wrapped, bound and filtered reads match yq v4.53.3 too.
 #[test]
-fn test_is_key_beyond_the_stage_after_key_stays_false_6081() -> Result<()> {
-    for filter in [
-        ".a | key | [is_key]",
-        ".a | key | is_key as $x | $x",
-        ".a | key as $k | $k | is_key",
+fn test_is_key_beyond_the_stage_after_key_matches_yq_6081() -> Result<()> {
+    for (filter, expected) in [
+        (".a | key | [is_key]", "[true]\n"),
+        (".a | key | is_key as $x | $x", "true\n"),
+        (".a | key as $k | $k | is_key", "true\n"),
+        (".a | key | select(is_key)", "\"a\"\n"),
     ] {
         let (stdout, code) = run_yq_stdin(filter, "a: {b: 1}\n", &["-I0", "-o", "json"])?;
-        assert_eq!(code, 0, "{filter}");
-        assert!(
-            stdout.contains("false") && !stdout.contains("true"),
-            "{filter}: {stdout}"
-        );
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
     }
     Ok(())
 }

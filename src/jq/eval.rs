@@ -5298,6 +5298,7 @@ fn path_context_reads(expr: &Expr, in_errors: bool) -> bool {
     let reads = |e: &Expr| path_context_reads(e, in_errors);
     match expr {
         Expr::Builtin(Builtin::PathNoArg) => true,
+        Expr::Builtin(Builtin::IsKey) => true,
         Expr::Builtin(Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(_)) => true,
         Expr::Builtin(Builtin::Key) => true,
@@ -27257,6 +27258,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // When called without context, return empty path (root position)
             QueryResult::Owned(OwnedValue::array()) // patchcov: coverage tolerate-line reason="unreachable: every entry point supplies path context, so `path` never evaluates without one; pre-existing zero-hit line; #2999 changed only how its array payload is constructed"
         }
+        Builtin::IsKey => QueryResult::Owned(OwnedValue::Bool(false)),
         // `parent`/`parent(n)` with no path context at all is the root
         // position: there is no ancestor to return. Same #2460 rule, and the
         // same per-mode gate, as `resolve_ancestor_path`'s own past-the-root
@@ -50208,6 +50210,7 @@ fn builtin_yields_at_most_one_value(builtin: &Builtin) -> bool {
         | Builtin::ParentN(_)
         | Builtin::Path(_)
         | Builtin::PathNoArg
+        | Builtin::IsKey
         | Builtin::Paths
         | Builtin::PathsFilter(_)
         | Builtin::Pick(_)
@@ -53740,7 +53743,7 @@ fn yq_is_filtered_bare_reads(rhs: &Expr) -> bool {
 /// `key`, `path`, `parent` or `parent(n)` with a literal `n`, possibly in parentheses.
 fn yq_is_bare_position_read(expr: &Expr) -> bool {
     match unwrap_paren(expr) {
-        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::IsKey | Builtin::Parent) => true,
         Expr::Builtin(Builtin::ParentN(n)) => matches!(**n, Expr::Literal(_)),
         _ => false,
     }
@@ -92042,6 +92045,7 @@ pub fn yq_target_selects_by_node_metadata(target: &Expr, with_calls: bool) -> bo
                         && !matches!(
                             b,
                             Builtin::PathNoArg
+                                | Builtin::IsKey
                                 | Builtin::DocumentIndex
                                 | Builtin::FileIndex
                                 | Builtin::Filename
@@ -92167,6 +92171,7 @@ fn is_yq_metadata_reader_builtin(builtin: &Builtin) -> bool {
             | Builtin::LineComment
             | Builtin::FootComment
             | Builtin::PathNoArg
+            | Builtin::IsKey
             | Builtin::DocumentIndex
             | Builtin::FileIndex
             | Builtin::Filename

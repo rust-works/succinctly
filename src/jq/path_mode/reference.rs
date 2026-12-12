@@ -2147,7 +2147,7 @@ fn unsupported_builtin(builtin: &Builtin) -> Option<&'static str> {
         B::HaltError | B::HaltErrorCode(_) => "halt_error (its message is not carried)",
         B::LeafPaths => "leaf_paths (a succinctly extension)",
         B::AtOffset(_) | B::AtPosition(..) => "at_offset/at_position (a succinctly extension)",
-        B::PathNoArg | B::Parent | B::ParentN(_) => "a yq path builtin",
+        B::PathNoArg | B::IsKey | B::Parent | B::ParentN(_) => "a yq path builtin",
         B::IsValid(_) | B::Skip(..) | B::AnyC(..) | B::AllC(..) | B::RecurseDown => {
             "a builtin jq 1.7.1 does not define"
         }

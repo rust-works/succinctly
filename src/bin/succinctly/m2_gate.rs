@@ -68,7 +68,11 @@ fn streams(expr: &Expr, yq: bool) -> bool {
         // the walk declines, or takes only the head of, stays on the DOM
         // path exactly as before.
         Expr::Pipe(exprs) => {
-            path_context_pipe_streams_cursors(exprs) || pipe_streams_each_stage(exprs, yq)
+            path_context_pipe_streams_cursors(exprs)
+                || pipe_streams_each_stage(exprs, yq)
+                || (yq
+                    && matches!(exprs.first(), Some(Expr::Builtin(Builtin::First)))
+                    && path_context_pipe_streams_cursors(&exprs[1..]))
         }
 
         // Optional variants
@@ -95,6 +99,10 @@ fn streams(expr: &Expr, yq: bool) -> bool {
         Expr::Builtin(Builtin::FirstStream(inner) | Builtin::LastStream(inner)) => {
             streams(inner, yq)
         }
+        // #8585: yq's bare `first` returns a live document cursor (element 0 of a sequence, or the
+        // first key node of a mapping, or nothing), so streaming it keeps source spelling,
+        // comments, anchors, and internal `<<` merges (`{? {a: &b {z: 9}, m: {<<: *b}}: x}`).
+        Expr::Builtin(Builtin::First) if yq => true,
 
         // Same reasoning as `FirstExpr`/`LastExpr` above, now that #1607
         // gave `Expr::Limit`/`Builtin::NthStream` (the arm real

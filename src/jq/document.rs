@@ -402,6 +402,13 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         self.text_position() == other.text_position()
     }
 
+    /// Whether `self` is a key-wrapper node whose sole child is `node` (YAML flow-collection keys
+    /// such as `{? {q: 1}: x}` and `{? [1]: x}`; #8585).
+    #[inline]
+    fn is_key_wrapper_of(&self, _node: &Self) -> bool {
+        false
+    }
+
     /// A `'static` handle naming this node within its document: O(1) both
     /// ways, stable for the life of the index, and equal for two cursors of
     /// one document exactly when [`same_node`](Self::same_node) holds

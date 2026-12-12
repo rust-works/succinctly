@@ -121,6 +121,7 @@ pub fn builtin_kids(builtin: &Builtin) -> BuiltinKids<'_> {
         | Builtin::ToStream
         | Builtin::Recurse
         | Builtin::PathNoArg
+        | Builtin::IsKey
         | Builtin::Parent
         | Builtin::Paths
         | Builtin::LeafPaths
@@ -449,6 +450,7 @@ pub fn map_builtin_subexprs(builtin: &Builtin, f: &mut dyn FnMut(&Expr) -> Expr)
         | Builtin::ToStream
         | Builtin::Recurse
         | Builtin::PathNoArg
+        | Builtin::IsKey
         | Builtin::Parent
         | Builtin::Paths
         | Builtin::LeafPaths
@@ -1990,6 +1992,7 @@ fn stage_escapes_own_input(expr: &Expr) -> bool {
             Builtin::GetPath(_)
             | Builtin::Path(_)
             | Builtin::PathNoArg
+            | Builtin::IsKey
             | Builtin::Parent
             | Builtin::ParentN(_)
             | Builtin::Paths
@@ -2485,6 +2488,7 @@ fn node_reads_ambient(node: &Expr) -> bool {
             | Builtin::IsValid(_)
             | Builtin::Path(_)
             | Builtin::PathNoArg
+            | Builtin::IsKey
             | Builtin::Parent
             | Builtin::ParentN(_)
             | Builtin::Paths

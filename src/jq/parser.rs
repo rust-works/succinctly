@@ -56,6 +56,7 @@ fn is_node_read(stage: &Expr) -> bool {
         stage,
         Expr::Builtin(
             Builtin::PathNoArg
+                | Builtin::IsKey
                 | Builtin::Key
                 | Builtin::Parent
                 | Builtin::Line
@@ -15141,51 +15142,17 @@ impl<'a> Parser<'a> {
         Ok(Expr::pipe(exprs))
     }
 
-    /// #6081: yq's `is_key`, whether the node is a mapping key node. `key` hands back a plain
-    /// string here, so a node is never one on its own: `false`. [`Self::is_key_after`] answers
-    /// `true` for the stage straight after `key`. Out of line so the recursive primary parser's
-    /// frame stays small (a deeper frame overflowed a 40-deep `def` chain on ARM64 Linux).
+    /// #6081/#8585: yq's `is_key`, whether the node is a mapping key node. Out of line so the
+    /// recursive primary parser's frame stays small (a deeper frame overflowed a 40-deep `def`
+    /// chain on ARM64 Linux).
     #[inline(never)]
     fn parse_yq_is_key(&mut self, keyword_start: usize) -> Result<Expr, ParseError> {
         self.consume_keyword("is_key");
         self.zero_arity_or_wrong_arity_call(
             keyword_start,
             Some("is_key"),
-            Expr::Literal(Literal::Bool(false)),
+            Expr::Builtin(Builtin::IsKey),
         )
-    }
-
-    /// #6081: yq's `is_key` on the stage straight after `key` is `true`: `.a | key | is_key`.
-    /// `key` returns a plain string here, so the answer comes from the spelling of the two stages
-    /// instead of from a mark on the value; any other place `is_key` appears is `false`
-    /// (docs/compliance/yq/limitations.md). `stage` is what was parsed from `start`.
-    #[inline(never)]
-    fn is_key_after(&self, before: &[Expr], start: usize, stage: Expr) -> Expr {
-        fn ends_in_key(expr: &Expr) -> bool {
-            match expr {
-                Expr::Builtin(Builtin::Key) => true,
-                Expr::Paren(inner) => ends_in_key(inner),
-                Expr::Pipe(stages) => stages.last().is_some_and(ends_in_key),
-                _ => false,
-            }
-        }
-        // The stage is the bare name, in parentheses or not, and what feeds it is `key`, possibly
-        // through `.` stages (which hand the same node on).
-        let spelled = self.input[start..self.pos]
-            .trim_matches(|c: char| c.is_whitespace() || c == '(' || c == ')');
-        let prev = before
-            .iter()
-            .rev()
-            .find(|expr| !matches!(expr, Expr::Identity));
-        if self.mode == ParserMode::Yq
-            && matches!(spelled, "is_key" | "iskey")
-            && !self.shadowable_defs.contains(spelled)
-            && prev.is_some_and(ends_in_key)
-        {
-            Expr::Literal(Literal::Bool(true))
-        } else {
-            stage
-        }
     }
 
     /// Parse one pipe stage: `expr, expr, ...`.
@@ -15554,9 +15521,7 @@ impl<'a> Parser<'a> {
         while self.peek() == Some('|') {
             self.next();
             self.skip_ws();
-            let start = self.pos;
             let stage = self.parse_binding()?;
-            let stage = self.is_key_after(&exprs, start, stage);
             push_pipe_stage(&mut exprs, stage, yq);
             self.skip_ws();
         }
