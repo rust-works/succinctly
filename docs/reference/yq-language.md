@@ -716,8 +716,9 @@ in yq mode only. All behaviour below is captured from yq v4.53.3 (#3966):
 
 A `key`/`parent`/`path`/`file_index` read *after* a construct real yq's lexer rejects
 (`if`, `try`, `?`, `label`, `def`, `reduce`, `foreach`, `limit`, `last`, destructuring `as`)
-has no yq answer to match; `succinctly yq --jq-extensions` places such a value by the same
-tree-structural rules `succinctly jq` uses — see [jq Language Reference](jq-language.md#where-a-value-built-by-a-jq-only-construct-stands-spine-2416).
+has no yq answer to match; `succinctly yq --jq-extensions` places such a value by its
+tree-structural rules (see [jq Language Reference](jq-language.md#where-a-value-stands-for-position-extensions-8611-decision-d2-b)
+for `succinctly jq`'s unified D2-b rule).
 
 Two related extensions, both placed by the same model: `parent(n)` accepts a *computed*
 `n` (real yq accepts only a literal -- `parent(0+1)` is `bad expression` in v4.53.3), one hop
