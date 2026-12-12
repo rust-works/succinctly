@@ -156,7 +156,9 @@ fn fresh_regardless(stage: &Expr, cx: Cx<'_>) -> bool {
     match stage {
         Expr::Literal(_) | Expr::StringInterpolation(_) => true,
         Expr::Object(entries) => entries.is_empty(),
-        Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_)) => true,
+        Expr::Builtin(
+            Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_) | Builtin::ArrayToMap,
+        ) => true,
         // `env(NAME)` and `strenv(NAME)` read no node: `envOperator` returns one new node (#7996),
         // and so does `nowOp` (#8007).
         Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now) => true,
@@ -304,9 +306,11 @@ fn result_node(expr: &Expr, input: Node, cx: Cx<'_>) -> Option<Node> {
 
 fn builtin_node(builtin: &Builtin, input: Node) -> Option<Node> {
     match builtin {
-        // `keys` (which yq mode parses as `KeysUnsorted`, document order) and `with_entries` build
-        // a new collection whatever their input.
-        Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_) => Some(FRESH),
+        // `keys` (which yq mode parses as `KeysUnsorted`, document order), `with_entries` and
+        // `array_to_map` (`ireduce({}; ...)`) build a new collection whatever their input.
+        Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_) | Builtin::ArrayToMap => {
+            Some(FRESH)
+        }
         // A node `envOperator` builds from the variable alone (#7996), or `nowOp` from the clock
         // (#8007).
         Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now => Some(FRESH),

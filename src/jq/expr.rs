@@ -4207,6 +4207,11 @@ pub enum Builtin {
     /// For array of arrays: transposes rows/columns
     /// For array of objects: collects values by key
     Pivot,
+    /// `array_to_map` (yq, #5458, #8287) - array/map to map dropping null values;
+    /// returns `{}` inside yq's read-only context (`Context.DontAutoCreate`), where yq's
+    /// `(.[] | select(. != null)) as $i ireduce({}; .[$i | key] = $i)` refuses to create
+    /// missing keys on `{}`.
+    ArrayToMap,
     /// `split_doc` - marks outputs as separate YAML documents (yq)
     /// Each output from this operator should be printed with `---` separator.
     /// Semantically returns the input unchanged, but signals document boundary.

@@ -13056,7 +13056,8 @@ fn only_reads(expr: &Expr) -> bool {
             | Builtin::Sort
             | Builtin::ToString
             | Builtin::ToNumber
-            | Builtin::FromEntries => true,
+            | Builtin::FromEntries
+            | Builtin::ArrayToMap => true,
             Builtin::Pick(f)
             | Builtin::Omit(f)
             | Builtin::WithEntries(f)
