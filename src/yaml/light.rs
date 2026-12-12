@@ -9174,8 +9174,9 @@ impl<'a> YamlString<'a> {
     ///
     /// YAML measures the content against that parent, not against the header's own line, so
     /// `a:` / `  >` / `  text` has content at the header's indent. The parent is read off the
-    /// nearest earlier line that is neither blank nor a comment: its key's column, or for a
-    /// sequence item the dash's -- or, for `- k:`, the key's.
+    /// nearest earlier line that is neither blank nor a comment via
+    /// [`crate::yaml::parser::block_line_owner_indent`]: the key's column, or the innermost
+    /// `-`, `?`, or `:` marker's column (#6490, #8798).
     fn own_line_header_parent_indent(text: &[u8], indicator_pos: usize) -> Option<usize> {
         let mut line_start = indicator_pos;
         while line_start > 0 && !is_line_break(text[line_start - 1]) {
@@ -9208,37 +9209,6 @@ impl<'a> YamlString<'a> {
             if crate::yaml::parser::only_node_properties(rest) {
                 continue;
             }
-            if rest[0] == b'-' && matches!(rest.get(1), None | Some(b' ' | b'\t')) {
-                let after = rest[1..]
-                    .iter()
-                    .position(|b| !matches!(b, b' ' | b'\t'))
-                    .map(|i| (i, &rest[1 + i..]));
-                return Some(match after {
-                    // A key whose value is deferred (`- k:`, `- k: &y`, comment aside): the key's own
-                    // column. Node properties after the colon belong to the value below (#6490),
-                    // and so does a key behind more dashes (`- - k:`).
-                    Some((gap, content))
-                        if crate::yaml::parser::line_ends_with_colon_before_comment(
-                            crate::yaml::parser::split_trailing_properties(content).0,
-                        ) =>
-                    {
-                        let mut column = indent + 1 + gap;
-                        let mut content = content;
-                        while content.first() == Some(&b'-')
-                            && matches!(content.get(1), Some(b' ' | b'\t'))
-                        {
-                            let gap = content[1..]
-                                .iter()
-                                .position(|b| !matches!(b, b' ' | b'\t'))
-                                .unwrap_or(content.len() - 1);
-                            column += 1 + gap;
-                            content = &content[1 + gap..];
-                        }
-                        column
-                    }
-                    _ => indent,
-                });
-            }
             // A `---` that is indented is a document marker in the head of a yq stream (#6859), and the
             // node below it is the document's root, as for a `---` at column 0.
             if indent > 0
@@ -9247,7 +9217,7 @@ impl<'a> YamlString<'a> {
             {
                 return Some(0);
             }
-            return Some(indent);
+            return Some(crate::yaml::parser::block_line_owner_indent(indent, rest));
         }
         // Nothing above the header but blank lines, comments and node properties: it is the
         // document's root node, whose parent is the document itself. Its content needs only to
@@ -9255,10 +9225,10 @@ impl<'a> YamlString<'a> {
         Some(0)
     }
 
-    /// Compute the indentation of the mapping key associated with a block scalar.
-    /// For `key: |`, returns the indent of `key`.
-    /// For `- key: |`, returns indent 2 (after `- `), not 0.
-    /// For `- |` (direct block scalar in sequence), returns 0.
+    /// Compute the column of the block structure owning a same-line block scalar header:
+    /// a mapping key's column (`key: |`, `-  key: |`, `: key: |`), an explicit `?` or `:`
+    /// marker's column (`-  ? |`, `: ? |`, `: |`), or the innermost sequence dash's column
+    /// (`- |`, `-  -  |`, `: - |`) (#7114, #7130, #8786, #8798).
     fn compute_key_indent(text: &[u8], indicator_pos: usize) -> usize {
         // Find start of line
         let mut line_start = indicator_pos;
@@ -9269,63 +9239,15 @@ impl<'a> YamlString<'a> {
         // A `--- ` ahead of a sequence item is not counted, as the parser does not (#6996).
         line_start += crate::yaml::parser::marker_line_offset(text, indicator_pos);
 
-        // Scan forward to find the key's indent
         // Skip leading spaces
         let mut pos = line_start;
-        while pos < text.len() && text[pos] == b' ' {
+        while pos < indicator_pos && text[pos] == b' ' {
             pos += 1;
         }
 
         let line_indent = pos - line_start;
-
-        // Check if we start with `-` (sequence item indicator)
-        if pos < text.len() && text[pos] == b'-' {
-            // Check if followed by space or tab (block sequence indicator)
-            if pos + 1 < text.len()
-                && (text[pos + 1] == b' ' || text[pos + 1] == b'\t' || text[pos + 1] == b'\n')
-            {
-                // #7114: a compact nested sequence (`- - |2`) puts the header's parent at the
-                // innermost dash, whose column is what the content is measured against. Walk the
-                // chain of `- ` prefixes to it; one dash is the same column as before.
-                let mut dash = pos;
-                loop {
-                    let mut next = dash + 1;
-                    while next < indicator_pos && matches!(text[next], b' ' | b'\t') {
-                        next += 1;
-                    }
-                    let is_dash = next < indicator_pos
-                        && text[next] == b'-'
-                        && matches!(text.get(next + 1), Some(b' ' | b'\t' | b'\n'));
-                    if !is_dash {
-                        break;
-                    }
-                    dash = next;
-                }
-                let dash_indent = line_indent + (dash - pos);
-                // Whether a key's colon ends what stands between the `-` and the indicator, node
-                // properties aside (#7130): `- key: |` is the dash's column + 2, `- |` and
-                // `- !<tag:yaml.org,2002:str> |` (a `:` inside a tag is no key's) the dash's column.
-                let between = text.get((dash + 1)..indicator_pos).unwrap_or_default();
-                let between = between
-                    .iter()
-                    .position(|b| !matches!(b, b' ' | b'\t'))
-                    .map_or(&[][..], |at| &between[at..]);
-                let has_colon = crate::yaml::parser::line_ends_with_colon_before_comment(
-                    crate::yaml::parser::split_trailing_properties(between).0,
-                );
-                // #8786: an explicit key (`- ? |2-`) or value (`- : |2-`) sits at the dash's
-                // column + 2 as well, and a header after it is measured from there.
-                let is_explicit_marker = matches!(between.first(), Some(b'?' | b':'))
-                    && matches!(between.get(1), None | Some(b' ' | b'\t'));
-                if has_colon || is_explicit_marker {
-                    return dash_indent + 2;
-                }
-                return dash_indent;
-            }
-        }
-
-        // Otherwise, key indent is the line's leading spaces
-        line_indent
+        let before = text.get(pos..indicator_pos).unwrap_or_default();
+        crate::yaml::parser::block_line_owner_indent(line_indent, before)
     }
 
     /// Check if the block-scalar header at `pos` is the document's own node: on a line that begins
@@ -15212,6 +15134,69 @@ mod tests {
         // The line the position is on decides, not the first line of the text.
         assert!(!YamlString::is_document_start_line(b"---\n----: >", 10));
         assert!(YamlString::is_document_start_line(b"a: 1\n--- >", 9));
+    }
+
+    /// #8798: a block scalar's base indent is the column of the innermost enclosing dash,
+    /// explicit `?` / `:` marker, or mapping key — whether the header sits on its own line
+    /// below the marker, after extra spaces past `-` / `?` / `:`, or after a collection on the
+    /// value side of an explicit entry.
+    #[test]
+    fn block_scalar_owner_column_after_markers_and_extra_spaces_8798() {
+        for (doc, want) in [
+            // Shape 1: header on its own line after an explicit marker
+            ("- ?\n  |2-\n     x\n  : 1\n", r#"[{" x":1}]"#),
+            ("- ? # c\n  |2-\n     x\n  : 1\n", r#"[{" x":1}]"#),
+            ("- ? # comment:\n  |2-\n     x\n  : 1\n", r#"[{" x":1}]"#),
+            ("- ? !tag\n  |2-\n     x\n  : 1\n", r#"[{" x":1}]"#),
+            ("-   ?\n    |2-\n       x\n    : 1\n", r#"[{" x":1}]"#),
+            ("- - ?\n    |2-\n       x\n    : 1\n", r#"[[{" x":1}]]"#),
+            ("- ? k\n  :\n    |2-\n     x\n", r#"[{"k":" x"}]"#),
+            ("- ? k\n  : -\n      |2-\n       x\n", r#"[{"k":[" x"]}]"#),
+            (
+                "- ? k\n  : a:\n      |2-\n       x\n",
+                r#"[{"k":{"a":" x"}}]"#,
+            ),
+            (
+                "- ? k\n  : ?\n      |2-\n       x\n    : 1\n",
+                r#"[{"k":{" x":1}}]"#,
+            ),
+            // Shape 2: more than one space after `-`
+            ("-  ? |2-\n     x\n   : 1\n", r#"[{"x":1}]"#),
+            ("-   ? |2-\n      x\n    : 1\n", r#"[{"x":1}]"#),
+            ("-  a: |2-\n     x\n", r#"[{"a":"x"}]"#),
+            ("-   a: |2-\n      x\n", r#"[{"a":"x"}]"#),
+            ("-  |2-\n   x\n", r#"[" x"]"#),
+            ("-   -  |2-\n      x\n", r#"[["x"]]"#),
+            ("-  -  a: |2-\n        x\n", r#"[[{"a":"x"}]]"#),
+            ("-  &a k: |2-\n     x\n", r#"[{"k":"x"}]"#),
+            ("-  k: &a |2-\n     x\n", r#"[{"k":"x"}]"#),
+            ("-  \"a # b\": |2-\n     x\n", r#"[{"a # b":"x"}]"#),
+            ("-  \"- a\": |2-\n     x\n", r#"[{"- a":"x"}]"#),
+            // Shape 3: collection on the value side of an explicit entry
+            ("- ? k\n  : - |2-\n      x\n", r#"[{"k":["x"]}]"#),
+            ("- ? k\n  : a: |2-\n      x\n", r#"[{"k":{"a":"x"}}]"#),
+            ("- ? k\n  : ? |2-\n      x\n    : 1\n", r#"[{"k":{"x":1}}]"#),
+            ("? k\n: - |2-\n    x\n", r#"{"k":["x"]}"#),
+            ("? k\n:  -  |2-\n     x\n", r#"{"k":["x"]}"#),
+            ("? k\n: a: |2-\n    x\n", r#"{"k":{"a":"x"}}"#),
+            ("? k\n:  a: |2-\n     x\n", r#"{"k":{"a":"x"}}"#),
+            ("? k\n: &a b: |2-\n     x\n", r#"{"k":{"b":" x"}}"#),
+            (
+                "-  ? k\n   :  -  a: |2-\n           x\n",
+                r#"[{"k":[{"a":"x"}]}]"#,
+            ),
+            // Quoted keys with marker-like prefixes at column 0
+            ("\"- a\": |2-\n   x\n", r#"{"- a":" x"}"#),
+            ("\": a\": |2-\n   x\n", r#"{": a":" x"}"#),
+            ("\"? a\": |2-\n   x\n", r#"{"? a":" x"}"#),
+            // CRLF and lone CR variants for own-line lookback
+            ("- ?\r\n  |2-\r\n     x\r\n  : 1\r\n", r#"[{" x":1}]"#),
+            ("- ?\r  |2-\r     x\r  : 1\r", r#"[{" x":1}]"#),
+        ] {
+            let bytes = doc.as_bytes();
+            let index = YamlIndex::build(bytes).unwrap_or_else(|e| panic!("{doc:?}: {e:?}"));
+            assert_eq!(index.root(bytes).to_json_document(), want, "{doc:?}");
+        }
     }
 
     /// #6067: the writers that transcode a double-quoted body to JSON, and the one that streams it,

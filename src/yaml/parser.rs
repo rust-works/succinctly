@@ -6036,26 +6036,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// The markers a content line opens with, past which its key or content stands: how many bytes
     /// they take (their spacing included), and the last one's column and whether it is a dash. One
-    /// walk for [`Self::previous_line_key`] and [`Self::deferred_value_owner`], so the two cannot
-    /// disagree on where a key stands (#6543, #6565).
+    /// walk for [`Self::previous_line_key`], [`Self::deferred_value_owner`], and
+    /// [`block_line_owner_indent`], so the parser and block-scalar reader cannot disagree on where
+    /// a marker or key stands (#6543, #6565, #8798).
     fn walk_line_markers(
         lead: usize,
         rest: &[u8],
         markers: LineMarkers,
     ) -> (usize, Option<(usize, bool)>) {
-        let mut marker_len = 0;
-        let mut last_marker = None;
-        while rest.get(marker_len).is_some_and(|&b| {
-            b == b'-' || (markers == LineMarkers::Explicit && (b == b'?' || b == b':'))
-        }) && Self::is_ws_break_or_eoi(rest.get(marker_len + 1).copied())
-        {
-            last_marker = Some((lead + marker_len, rest[marker_len] == b'-'));
-            marker_len += 1;
-            while matches!(rest.get(marker_len), Some(b' ' | b'\t')) {
-                marker_len += 1;
-            }
-        }
-        (marker_len, last_marker)
+        walk_line_markers(lead, rest, markers == LineMarkers::Explicit)
     }
 
     /// Whether the value that the dash or key at column `owner` leaves for the lines below it is
@@ -12097,7 +12086,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
 /// Whether `line` is, ignoring a trailing ` #` comment and the whitespace before it, a key
 /// written up to its colon (`k:`, `- k:`).
-pub(crate) fn line_ends_with_colon_before_comment(line: &[u8]) -> bool {
+fn line_ends_with_colon_before_comment(line: &[u8]) -> bool {
     let code_end = (0..line.len())
         .find(|&i| line[i] == b'#' && (i == 0 || matches!(line[i - 1], b' ' | b'\t')))
         .unwrap_or(line.len());
@@ -12162,7 +12151,7 @@ fn trim_spaces_end(bytes: &[u8]) -> &[u8] {
 /// comes back without the whitespace before the properties. A `#` opens a comment only outside a
 /// quoted key (`"x # y":`), a quote opens one only at the start of a token (`it's` does not), and
 /// a property never starts inside one, so `"a: !x":` has none.
-pub(crate) fn split_trailing_properties(line: &[u8]) -> (&[u8], &[u8]) {
+fn split_trailing_properties(line: &[u8]) -> (&[u8], &[u8]) {
     let mut quote = None;
     let mut code_end = line.len();
     // The first byte past the last closing quote: no property token starts before it.
@@ -12221,6 +12210,47 @@ pub(crate) fn split_trailing_properties(line: &[u8]) -> (&[u8], &[u8]) {
 /// (#4530).
 fn line_ends_with_colon_after_properties(line: &[u8]) -> bool {
     split_trailing_properties(line).0.last() == Some(&b':')
+}
+
+/// Walk the leading block-collection markers on `rest` (`-`, and `?` / `:` when `explicit` is
+/// `true`), returning `(marker_len, last_marker)` where `last_marker` is `(column, is_dash)`.
+/// Shared by [`Parser::walk_line_markers`] and [`block_line_owner_indent`] so the parser and
+/// block-scalar reader agree on every marker and key column (#8798).
+fn walk_line_markers(lead: usize, rest: &[u8], explicit: bool) -> (usize, Option<(usize, bool)>) {
+    let mut marker_len = 0;
+    let mut last_marker = None;
+    while rest
+        .get(marker_len)
+        .is_some_and(|&b| b == b'-' || (explicit && (b == b'?' || b == b':')))
+        && super::is_seq_indicator_next(rest.get(marker_len + 1).copied())
+    {
+        last_marker = Some((lead + marker_len, rest[marker_len] == b'-'));
+        marker_len += 1;
+        while matches!(rest.get(marker_len), Some(b' ' | b'\t')) {
+            marker_len += 1;
+        }
+    }
+    (marker_len, last_marker)
+}
+
+/// The column of the block structure (sequence dash, explicit `?` / `:` marker, or mapping key)
+/// that owns a block scalar on or directly below this line (#8798).
+///
+/// Walks every leading `-`, `?` and `:` marker on `rest` (which starts at column `lead`):
+/// - If what remains ends with a mapping key's colon once trailing comments and node properties
+///   are set aside, the mapping starts at that key's own column (`lead + marker_len`): `k: |2-`,
+///   `-  k: |2-`, `-  &a k: |2-`, `: a: |2-`, `: -  a:` / `|2-`, and quoted keys such as
+///   `"- a": |2-` or `- "a # b": |2-`.
+/// - Otherwise, the owner is the last marker's own column (`- |2-`, `-   -  |2-`, `-  ? |2-`,
+///   `- ?` / `|2-`, `: |2-`, `: - |2-`, `: ? |2-`, `- !<tag:yaml.org,2002:str> |2-`), or `lead`
+///   when no marker opened the line (`--- |2-`, bare root).
+pub(crate) fn block_line_owner_indent(lead: usize, rest: &[u8]) -> usize {
+    let (marker_len, last_marker) = walk_line_markers(lead, rest, true);
+    let tail = &rest[marker_len..];
+    if line_ends_with_colon_after_properties(tail) {
+        return lead + marker_len;
+    }
+    last_marker.map_or(lead, |(col, _)| col)
 }
 
 /// Whether `rest` starts a `%YAML` directive line, which yq's header slurp sets aside in the head of a
