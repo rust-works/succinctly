@@ -17027,7 +17027,9 @@ fn eval_comma_generic<S: EvalSemantics, V: DocumentValue>(
     // The nodes held so far, while every branch has answered nodes (and `keep_nodes` asked for it).
     let mut held: Vec<V::Cursor> = Vec::new();
     let mut holding = keep_nodes;
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter_if(exprs.len() > 1);
     for expr in exprs {
+        let _branch = alias_scope.enter_body();
         let result = eval_single::<S, _>(expr, value.clone(), optional, cursor);
         if holding {
             match result.materialize_lazy::<S>() {
@@ -24474,7 +24476,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // Mirrors `eval::eval_each`'s own `Comma` arm exactly: the sink *is*
         // the accumulator, so there is nothing to promote/collect here.
         Expr::Comma(exprs) => {
+            let alias_scope = super::eval::alias_identity::Scope::<S>::enter_if(exprs.len() > 1);
             for e in exprs {
+                let _branch = alias_scope.enter_body();
                 match eval_each_generic::<S, V>(e, value.clone(), optional, cursor, sink) {
                     Flow::Exhausted => {}
                     stopped_or_escaped => return stopped_or_escaped,
@@ -26340,6 +26344,7 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let mut outer_stopped = false;
     let escape = StashedEscape::new();
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     let cond_flow = eval_each_generic::<S, V>(cond, value.clone(), optional, cursor, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside
         // `cond`; it supersedes whatever the retried-past call decided --
@@ -26351,6 +26356,7 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
             Ok(b) => b,
             Err(control) => return escape.stop(control),
         };
+        let _branch_scope = alias_scope.enter_body();
         let branch = if truthy { then_branch } else { else_branch };
         match eval_each_generic::<S, V>(branch, value.clone(), optional, cursor, sink) {
             Flow::Exhausted => Demand::Continue,
@@ -26361,6 +26367,7 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
             Flow::Escaped(control) => escape.stop(control),
         }
     });
+    drop(alias_scope);
 
     if outer_stopped {
         return cond_flow;
@@ -27320,6 +27327,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
             )
     };
     let bound_any = core::cell::Cell::new(false);
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     // #2650: the source reads under the read-only absent-key rule and the body
     // does not; see `eval::yq_as_source_scope`. #8495: also restore the ambient
     // detached-origin flag before running the body, combined into one guard.
@@ -27332,6 +27340,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
         cursor,
         &defer,
         |bound| {
+            let _body_alias = alias_scope.enter_body();
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
@@ -27400,6 +27409,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
         },
     );
     drop(source_scope);
+    drop(alias_scope);
     // yq's `as` runs its body once, with the variable unbound, when the source
     // has no output (#4139); see `eval::yq_runs_as_body_without_source`.
     if super::eval::yq_runs_as_body_without_source::<S>(bound_any.get(), &flow) {
@@ -27486,8 +27496,10 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     };
     drop(source_scope);
     let outer_origin = node_origin::current();
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     let reads_var = super::eval::as_body_reads_var(body, var);
     let mut bind = |bound: OwnedValue, origin: Option<BindOrigin>, bound_detached: bool| -> Flow {
+        let _body_alias = alias_scope.enter_body();
         let substituted = if reads_var.reads {
             with_origin_detached(bound_detached, || {
                 Cow::Owned(substitute_bound_var_from::<S>(
@@ -27660,12 +27672,14 @@ fn each_as_pattern_generic<S: EvalSemantics, V: DocumentValue>(
     // #3466: whether this bind follows the document at all.
     let tracked = crate::jq::eval::destructure_identity_tracked::<S>(patterns, body);
 
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     fanout_arg_each_generic_with_origin::<S, V, _>(
         expr,
         value.clone(),
         optional,
         cursor,
         |bound_val, origin| {
+            let _body_alias = alias_scope.enter_body();
             // A source that names no node of this document (an owned value,
             // a constructed one, another document) binds by value alone.
             let source = cursor
@@ -29251,6 +29265,7 @@ fn each_select_generic<S: EvalSemantics, V: DocumentValue>(
     }
     let mut already_emitted = false;
     let mut escape: Option<Control> = None;
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     // #6130: yq's `select` reads its condition read-only (a pipe from an absent key is empty); the
     // sink runs inside the condition's own sink and does not.
     let previous = yq_read_only_context::active();
@@ -29265,11 +29280,13 @@ fn each_select_generic<S: EvalSemantics, V: DocumentValue>(
         if !select_emits::<S>(truthy, &mut already_emitted) {
             return Demand::Continue;
         }
+        let _down = alias_scope.enter_body();
         match cursor {
             Some(c) => sink.push(GenericItem::OneCursor(c)),
             None => sink.push(GenericItem::One(value.clone())),
         }
     });
+    drop(alias_scope);
     resume_from_escape(escape, flow)
 }
 
@@ -34104,6 +34121,7 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let outer_origin = node_origin::current();
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     let mut produced = false;
     let mut outer_stopped = false;
     let mut escape: Option<Control> = None;
@@ -34115,10 +34133,12 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
         &mut |item: GenericItem<V>| {
             produced = true;
             if generic_item_is_truthy::<V>(&item) {
+                alias_scope.record_current();
                 let demand = sink.push(item);
                 outer_stopped |= demand == Demand::Stop;
                 return demand;
             }
+            let right_scope = alias_scope.enter_body();
             let mut replaced = false;
             let right_flow = with_opt_node_origin(outer_origin, || {
                 eval_each_generic::<S, V>(
@@ -34132,6 +34152,9 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
                     },
                 )
             });
+            if !replaced {
+                right_scope.discard();
+            }
             match right_flow {
                 Flow::Exhausted if replaced => Demand::Continue,
                 Flow::Exhausted => {
@@ -34147,6 +34170,7 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
             }
         },
     );
+    drop(alias_scope);
     if outer_stopped || escape.is_some() {
         return resume_from_escape(escape, left_flow);
     }
@@ -51722,6 +51746,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             // #6130: yq's `select` reads its condition read-only, so a pipe from an absent key is
             // empty; the scope is gone before anything downstream runs.
             let cond_result = {
+                let _iso = super::eval::alias_identity::isolate_subexpr::<S>();
                 let _scope = super::eval::yq_as_source_scope::<S>();
                 eval_single::<S, _>(cond, value.clone(), false, cursor)
             };

@@ -1901,6 +1901,28 @@ pub struct MergedMember {
     pub fallbacks: Vec<Vec<OwnedValue>>,
 }
 
+/// One atomic deletion recorded while applying `del()` or `delpaths()` so [`alias_identity`]
+/// can rebase tracked anchor, alias and merged-member positions past removed items (#8762).
+/// Every container path and index is in pre-delete coordinates of the deletion step that produced
+/// it, so all ops in one batch commute independently.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) enum RemovalOp {
+    /// The root document itself was deleted (`del(.)`, `delpaths([[]])`).
+    Root,
+    /// Mapping keys removed from the object at `container`.
+    ObjectKeys(Vec<OwnedValue>, Vec<String>),
+    /// Sorted, deduplicated 0-based indices removed from the array at `container`.
+    ArrayIndices(Vec<OwnedValue>, Vec<usize>),
+}
+
+/// Accumulates the exact [`RemovalOp`]s performed during a `del()` walk (#8762).
+#[derive(Debug, Default)]
+pub(crate) struct DeleteRemovals {
+    path: Vec<OwnedValue>,
+    ops: Vec<RemovalOp>,
+}
+
 /// Ambient alias-identity table for yq-mode writes (#1351 — the remaining half of
 /// ADR-0017's mechanism 2).
 ///
@@ -1984,6 +2006,8 @@ pub mod alias_identity {
         /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
         /// only in the first (#8139).
         wrote: core::cell::Cell<bool>,
+        /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
+        rebased: bool,
     }
 
     impl AliasTable {
@@ -2027,7 +2051,89 @@ pub mod alias_identity {
                 merged_prefixes: std::collections::HashSet::new(),
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
+                rebased: false,
             }
+        }
+
+        /// Rebase every tracked anchor, alias and merged-member position past the simultaneous
+        /// removals `ops` (#8762). A group whose anchor was removed is dropped (its declaration is
+        /// gone, matching #2501's detached-node rule); surviving aliases whose anchor survived
+        /// shift to their post-delete indices.
+        fn rebase(&self, ops: &[super::RemovalOp]) -> Self {
+            let mut new_groups = vec_with_capacity(self.groups.len());
+            for (def, aliases) in &self.groups {
+                let Some(new_def) = rebase_path(def, ops) else {
+                    continue;
+                };
+                let new_aliases: Vec<Vec<OwnedValue>> = aliases
+                    .iter()
+                    .filter_map(|alias| rebase_path(alias, ops))
+                    .collect();
+                if !new_aliases.is_empty() {
+                    new_groups.push((new_def, new_aliases));
+                }
+            }
+            let mut new_merged = vec_with_capacity(self.merged.len());
+            for m in &self.merged {
+                let Some(member) = rebase_path(&m.member, ops) else {
+                    continue;
+                };
+                let mut fallbacks: Vec<Vec<OwnedValue>> = m
+                    .fallbacks
+                    .iter()
+                    .filter_map(|fb| rebase_path(fb, ops))
+                    .collect();
+                // Promote `render_home` to the next fallback only when the key itself was removed
+                // from a surviving source mapping; if the whole source mapping was deleted, the
+                // member is detached from its merge source (#8762).
+                let render_home = match rebase_path(&m.render_home, ops) {
+                    Some(home) => home,
+                    None => {
+                        let parent_survived = m
+                            .render_home
+                            .split_last()
+                            .and_then(|(_, parent)| rebase_path(parent, ops))
+                            .is_some();
+                        if parent_survived && !fallbacks.is_empty() {
+                            fallbacks.remove(0)
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                // Likewise for `write_home`: fall back only when only the key was removed from a
+                // surviving source mapping. If the whole `write_home` mapping was removed, keep
+                // `write_home == member` so writes through `member` do not corrupt another source
+                // mapping while reads still follow a surviving `render_home` (#8762).
+                let write_home = match rebase_path(&m.write_home, ops) {
+                    Some(home) => home,
+                    None => {
+                        let parent_survived = m
+                            .write_home
+                            .split_last()
+                            .and_then(|(_, parent)| rebase_path(parent, ops))
+                            .is_some();
+                        if parent_survived {
+                            fallbacks
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| render_home.clone())
+                        } else {
+                            member.clone()
+                        }
+                    }
+                };
+                new_merged.push(MergedMember {
+                    member,
+                    write_home,
+                    render_home,
+                    fallbacks,
+                });
+            }
+            let mut table = Self::from_groups(new_groups).with_merged(new_merged);
+            table.wrote.set(true);
+            table.rebased = true;
+            table
         }
 
         /// Whether the write being made is the filter's first, over the document as read
@@ -2049,6 +2155,11 @@ pub mod alias_identity {
         #[must_use]
         pub fn with_merged(mut self, merged: Vec<MergedMember>) -> Self {
             for (idx, member) in merged.iter().enumerate() {
+                // A detached write-home (`write_home == member`, #8762) still mirrors updates from
+                // its surviving `render_home`, but writes through `member` stay positional.
+                if member.write_home == member.member {
+                    continue;
+                }
                 let steps = &member.member;
                 // A position of string and index steps, which is all the document walk produces.
                 if let Some(key) = position_key(steps) {
@@ -2101,15 +2212,30 @@ pub mod alias_identity {
 
     thread_local! {
         static TABLE: RefCell<Option<Rc<AliasTable>>> = const { RefCell::new(None) };
+        /// Cached `TABLE.is_some()` so [`active`] is a single TLS byte load without a `RefCell`
+        /// borrow (#8762).
+        static HAS_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Active alias-table isolation scopes (pushed only when `S::TAG == EvalTag::Yq &&
+        /// active()`, keeping hot evaluator frames small and zero-cost for `JqSemantics`, #8762).
+        static SCOPES: RefCell<Vec<ScopeFrame>> = const { RefCell::new(Vec::new()) };
         /// Set while [`without_slice_collapse`] runs.
         static NO_SLICE_COLLAPSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many update bodies are running with a path of their own (see [`enter_update_body`]).
         static BODY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    struct ScopeFrame {
+        pre: Rc<AliasTable>,
+        saved_source: Option<Rc<AliasTable>>,
+        last_body: Option<Rc<AliasTable>>,
+    }
+
+    const SCOPE_INACTIVE: u32 = u32::MAX;
+
     /// Whether the evaluation is inside an update body that runs below the document's root.
+    #[inline(always)]
     fn in_update_body() -> bool {
-        BODY_DEPTH.with(|d| d.get() > 0)
+        BODY_DEPTH.with(std::cell::Cell::get) > 0
     }
 
     /// Ends [`enter_update_body`]'s scope on drop.
@@ -2136,12 +2262,189 @@ pub mod alias_identity {
 
     /// Whether a table is installed for the current evaluation, and the position it names is the
     /// one being written.
+    #[inline(always)]
     pub fn active() -> bool {
-        !in_update_body() && TABLE.with(|t| t.borrow().is_some())
+        HAS_TABLE.with(std::cell::Cell::get) && !in_update_body()
+    }
+
+    /// Whether the currently installed table has been rebased past a `del` or `delpaths` (#8762).
+    pub fn was_rebased() -> bool {
+        HAS_TABLE.with(std::cell::Cell::get)
+            && TABLE.with(|t| t.borrow().as_ref().is_some_and(|table| table.rebased))
+    }
+
+    /// Zero-cost for `JqSemantics` (`S::TAG != EvalTag::Yq` folds away every check and `Drop`),
+    /// and 4 bytes on the stack for `YqSemantics` (#8762): isolates a source/condition/predicate
+    /// from its body/branches/downstream sink so a `del` in one cannot leak into the other.
+    #[must_use]
+    pub(crate) struct Scope<S: super::EvalSemantics>(u32, core::marker::PhantomData<S>);
+
+    /// Active body/branch guard obtained from [`Scope::enter_body`] (#8762).
+    #[must_use]
+    pub(crate) struct BodyScope<S: super::EvalSemantics>(u32, core::marker::PhantomData<S>);
+
+    impl<S: super::EvalSemantics> Scope<S> {
+        #[inline(always)]
+        pub(crate) fn enter() -> Self {
+            if S::TAG == super::EvalTag::Yq && active() {
+                Self(scope_push_slow(), core::marker::PhantomData)
+            } else {
+                Self(SCOPE_INACTIVE, core::marker::PhantomData)
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn enter_if(cond: bool) -> Self {
+            if S::TAG == super::EvalTag::Yq && cond && active() {
+                Self(scope_push_slow(), core::marker::PhantomData)
+            } else {
+                Self(SCOPE_INACTIVE, core::marker::PhantomData)
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn enter_body(&self) -> BodyScope<S> {
+            if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
+                scope_enter_body_slow(self.0);
+                BodyScope(self.0, core::marker::PhantomData)
+            } else {
+                BodyScope(SCOPE_INACTIVE, core::marker::PhantomData)
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn record_current(&self) {
+            if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
+                scope_record_current_slow(self.0);
+            }
+        }
+    }
+
+    impl<S: super::EvalSemantics> BodyScope<S> {
+        /// Drop this body scope without recording its final table as `last_body` (e.g. a `//`
+        /// right-hand side that produced no replacement outputs).
+        #[inline(always)]
+        pub(crate) fn discard(mut self) {
+            if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
+                let idx = self.0;
+                self.0 = SCOPE_INACTIVE;
+                scope_exit_body_discard_slow(idx);
+            }
+        }
+    }
+
+    impl<S: super::EvalSemantics> Drop for BodyScope<S> {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
+                scope_exit_body_slow(self.0);
+            }
+        }
+    }
+
+    impl<S: super::EvalSemantics> Drop for Scope<S> {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
+                scope_pop_slow(self.0);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_push_slow() -> u32 {
+        let Some(pre) = TABLE.with(|t| t.borrow().clone()) else {
+            return SCOPE_INACTIVE;
+        };
+        SCOPES.with(|s| {
+            let mut scopes = s.borrow_mut();
+            let idx = scopes.len() as u32;
+            scopes.push(ScopeFrame {
+                pre,
+                saved_source: None,
+                last_body: None,
+            });
+            idx
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_enter_body_slow(idx: u32) {
+        let cur = TABLE.with(|t| t.borrow().clone());
+        let pre = SCOPES.with(|s| {
+            let mut scopes = s.borrow_mut();
+            let frame = &mut scopes[idx as usize];
+            frame.saved_source = cur;
+            frame.pre.clone()
+        });
+        TABLE.with(|t| *t.borrow_mut() = Some(pre));
+        HAS_TABLE.with(|a| a.set(true));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_exit_body_slow(idx: u32) {
+        let body = TABLE.with(|t| t.borrow().clone());
+        let src = SCOPES.with(|s| {
+            let mut scopes = s.borrow_mut();
+            let frame = &mut scopes[idx as usize];
+            if let Some(b) = body {
+                frame.last_body = Some(b);
+            }
+            frame.saved_source.take()
+        });
+        if let Some(src) = src {
+            TABLE.with(|t| *t.borrow_mut() = Some(src));
+            HAS_TABLE.with(|a| a.set(true));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_exit_body_discard_slow(idx: u32) {
+        let src = SCOPES.with(|s| s.borrow_mut()[idx as usize].saved_source.take());
+        if let Some(src) = src {
+            TABLE.with(|t| *t.borrow_mut() = Some(src));
+            HAS_TABLE.with(|a| a.set(true));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_record_current_slow(idx: u32) {
+        if let Some(cur) = TABLE.with(|t| t.borrow().clone()) {
+            SCOPES.with(|s| {
+                s.borrow_mut()[idx as usize].last_body = Some(cur);
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_pop_slow(idx: u32) {
+        let restore = SCOPES.with(|s| {
+            let mut scopes = s.borrow_mut();
+            debug_assert_eq!(scopes.len(), idx as usize + 1);
+            let frame = scopes.pop().expect("balanced alias scope");
+            frame.last_body.unwrap_or(frame.pre)
+        });
+        TABLE.with(|t| *t.borrow_mut() = Some(restore));
+        HAS_TABLE.with(|a| a.set(true));
+    }
+
+    /// RAII guard that snapshots the active `AliasTable` and restores it on drop (#8762), so a
+    /// subexpression evaluating against `.` without replacing the outer document (assignment RHS,
+    /// dynamic LHS index, `select` predicate, `setpath`/`delpaths` arguments, `debug(msg)`) cannot
+    /// rebase or mutate the outer table. Zero-cost for `JqSemantics`.
+    #[inline(always)]
+    pub(crate) fn isolate_subexpr<S: super::EvalSemantics>() -> Scope<S> {
+        Scope::enter()
     }
 
     fn with_table<R>(f: impl FnOnce(&AliasTable) -> R) -> Option<R> {
-        if in_update_body() {
+        if !active() {
             return None;
         }
         let table = TABLE.with(|t| t.borrow().clone())?;
@@ -2156,6 +2459,7 @@ pub mod alias_identity {
     impl Drop for Guard {
         fn drop(&mut self) {
             let previous = self.0.take();
+            HAS_TABLE.with(|a| a.set(previous.is_some()));
             TABLE.with(|t| *t.borrow_mut() = previous);
         }
     }
@@ -2179,6 +2483,7 @@ pub mod alias_identity {
     /// Installs `table` for the caller's scope.
     pub fn enter(table: AliasTable) -> Guard {
         let previous = TABLE.with(|t| t.borrow_mut().replace(Rc::new(table)));
+        HAS_TABLE.with(|a| a.set(true));
         Guard(previous)
     }
 
@@ -2886,6 +3191,71 @@ pub mod alias_identity {
         });
     }
 
+    /// Apply a simultaneous batch of pre-delete [`RemovalOp`]s to `path` (#8762).
+    /// Returns `None` if `path` or any of its ancestors was removed; otherwise returns the
+    /// post-delete path with every affected array index shifted down.
+    pub(super) fn rebase_path(
+        path: &[OwnedValue],
+        ops: &[super::RemovalOp],
+    ) -> Option<Vec<OwnedValue>> {
+        let mut rebased = path.to_vec();
+        for op in ops {
+            match op {
+                super::RemovalOp::Root => return None,
+                super::RemovalOp::ObjectKeys(container, keys) => {
+                    if path.len() > container.len() && path[..container.len()] == container[..] {
+                        if let OwnedValue::String(k) = &path[container.len()] {
+                            if keys.iter().any(|removed| removed == k.as_str()) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                super::RemovalOp::ArrayIndices(container, removed) => {
+                    if path.len() > container.len() && path[..container.len()] == container[..] {
+                        if let OwnedValue::Int(slot) = &path[container.len()] {
+                            let Ok(slot_u) = usize::try_from(*slot) else {
+                                continue;
+                            };
+                            if removed.binary_search(&slot_u).is_ok() {
+                                return None;
+                            }
+                            let shift = removed.partition_point(|&r| r < slot_u);
+                            if shift > 0 {
+                                rebased[container.len()] = OwnedValue::Int((slot_u - shift) as i64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(rebased)
+    }
+
+    /// After a `del` or `delpaths` has run, mirror any changed shared nodes from `pre` (pre-delete
+    /// coordinates) to `post` (rebased coordinates), and rebase the active table so subsequent
+    /// paths and pipe stages see the shifted positions (#8762).
+    pub(crate) fn mirror_and_rebase_after_del(
+        pre: &OwnedValue,
+        post: &mut OwnedValue,
+        ops: &[super::RemovalOp],
+    ) {
+        if ops.is_empty() {
+            mirror_after_write(pre, post);
+            return;
+        }
+        if in_update_body() {
+            return;
+        }
+        let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
+            return;
+        };
+        super::propagate_merged_members_rebased(pre, post, &table.merged, ops);
+        super::propagate_anchor_writes_rebased(pre, post, &table.groups, ops);
+        let rebased = Rc::new(table.rebase(ops));
+        TABLE.with(|t| *t.borrow_mut() = Some(rebased));
+    }
+
     /// Mirrors an in-place walk pad (array extension or `null` vivification during `del()`, #8728)
     /// onto every alias and merged member without marking the filter's first write complete.
     pub(crate) fn mirror_pad(pre: &OwnedValue, post: &mut OwnedValue) {
@@ -3585,6 +3955,49 @@ pub mod alias_identity {
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
+
+    pub(crate) fn mirror_and_rebase_after_del(
+        _pre: &OwnedValue,
+        _post: &mut OwnedValue,
+        _ops: &[super::RemovalOp],
+    ) {
+    }
+
+    #[must_use]
+    pub(crate) struct Scope<S: super::EvalSemantics>(core::marker::PhantomData<S>);
+
+    #[must_use]
+    pub(crate) struct BodyScope<S: super::EvalSemantics>(core::marker::PhantomData<S>);
+
+    impl<S: super::EvalSemantics> Scope<S> {
+        #[inline(always)]
+        pub(crate) fn enter() -> Self {
+            Self(core::marker::PhantomData)
+        }
+
+        #[inline(always)]
+        pub(crate) fn enter_if(_cond: bool) -> Self {
+            Self(core::marker::PhantomData)
+        }
+
+        #[inline(always)]
+        pub(crate) fn enter_body(&self) -> BodyScope<S> {
+            BodyScope(core::marker::PhantomData)
+        }
+
+        #[inline(always)]
+        pub(crate) fn record_current(&self) {}
+    }
+
+    impl<S: super::EvalSemantics> BodyScope<S> {
+        #[inline(always)]
+        pub(crate) fn discard(self) {}
+    }
+
+    #[inline(always)]
+    pub(crate) fn isolate_subexpr<S: super::EvalSemantics>() -> Scope<S> {
+        Scope::enter()
+    }
 
     pub(crate) fn mirror_pad(_pre: &OwnedValue, _post: &mut OwnedValue) {}
 
@@ -7664,8 +8077,10 @@ fn eval_comma<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // of `eval_pipe` (#295).
     let mut borrowed: Vec<StandardJson<'a, W>> = Vec::new();
     let mut owned: Option<Vec<OwnedValue>> = None;
+    let alias_scope = alias_identity::Scope::<S>::enter_if(exprs.len() > 1);
 
     for expr in exprs {
+        let _branch = alias_scope.enter_body();
         match eval_single::<W, S>(expr, value.clone(), optional).materialize_cursor() {
             // #1790: to_owned, not to_owned_lossy -- a heterogeneous
             // comma (a navigable branch alongside an already-owned one,
@@ -11132,7 +11547,9 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // the accumulator, so #353's borrowed/owned promotion has nothing to
         // promote here.
         Expr::Comma(exprs) => {
+            let alias_scope = alias_identity::Scope::<S>::enter_if(exprs.len() > 1);
             for e in exprs {
+                let _branch = alias_scope.enter_body();
                 match eval_each::<W, S>(e, value.clone(), optional, sink) {
                     Flow::Exhausted => {}
                     stopped_or_escaped => return stopped_or_escaped,
@@ -11741,6 +12158,7 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
+    let alias_scope = alias_identity::Scope::<S>::enter();
     let cond_flow = eval_each::<W, S>(cond, value.clone(), optional, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside the
         // driven operand; it supersedes whatever the retried-past call decided.
@@ -11750,12 +12168,14 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(false) => else_branch,
             Err(e) => return escape.stop(Control::Error(e)),
         };
+        let _branch_scope = alias_scope.enter_body();
         match eval_each::<W, S>(branch, value.clone(), optional, sink) {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
             Flow::Escaped(control) => escape.stop(control),
         }
     });
+    drop(alias_scope);
 
     escape.resume(cond_flow, direct_pattern_retry(cond))
 }
@@ -11906,6 +12326,7 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let mut bound_any = false;
+    let alias_scope = alias_identity::Scope::<S>::enter();
     let previous = yq_read_only_context::active();
     let source_scope = yq_as_source_scope::<S>();
     // #7471: a body that does not read `$var` is evaluated as it is.
@@ -11916,6 +12337,7 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         |mut bound_val, origin| {
             bound_any = true;
+            let _body_alias = alias_scope.enter_body();
             // #2650: the body is not part of the source; see `yq_as_source_scope`.
             let _body_scope =
                 S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(|| yq_read_only_context::restore(previous));
@@ -11929,14 +12351,16 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let _embed =
                 super::eval_generic::embed_table_push::<S>(origin.as_ref(), &mut bound_val);
             if !reads_var.reads {
-                return eval_each::<W, S>(body, value.clone(), optional, sink);
+                eval_each::<W, S>(body, value.clone(), optional, sink)
+            } else {
+                let substituted_body =
+                    substitute_bound_var_from::<S>(expr, body, var, &bound_val, origin);
+                eval_each::<W, S>(&substituted_body, value.clone(), optional, sink)
             }
-            let substituted_body =
-                substitute_bound_var_from::<S>(expr, body, var, &bound_val, origin);
-            eval_each::<W, S>(&substituted_body, value.clone(), optional, sink)
         },
     );
     drop(source_scope);
+    drop(alias_scope);
     // yq's `as` runs its body once, with the variable unbound, when the source
     // has no output (#4139).
     if yq_runs_as_body_without_source::<S>(bound_any, &flow) {
@@ -12088,7 +12512,9 @@ fn each_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         .then(|| standard_json_node_cursor(&value))
         .flatten();
 
+    let alias_scope = alias_identity::Scope::<S>::enter();
     fanout_arg_each_with_origin::<W, S, _>(expr, value.clone(), optional, |bound_val, origin| {
+        let _body_alias = alias_scope.enter_body();
         // A source that names no node of this document (an owned value, a
         // constructed one, another document) binds by value alone.
         let source = anchor
@@ -13348,6 +13774,7 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
+    let alias_scope = alias_identity::Scope::<S>::enter();
     let mut produced = false;
     let mut outer_stopped = false;
     let mut escape: Option<Control> = None;
@@ -13355,15 +13782,20 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
         produced = true;
         // yq mode: a YAML cursor never presents an unreadable token (#7449).
         if item.truthiness().unwrap_or(true) {
+            alias_scope.record_current();
             let demand = sink(item);
             outer_stopped |= demand == Demand::Stop;
             return demand;
         }
+        let right_scope = alias_scope.enter_body();
         let mut replaced = false;
         let right_flow = eval_each::<W, S>(right, value.clone(), optional, &mut |out| {
             replaced = true;
             sink(out)
         });
+        if !replaced {
+            right_scope.discard();
+        }
         match right_flow {
             Flow::Exhausted if replaced => Demand::Continue,
             Flow::Exhausted => {
@@ -13378,6 +13810,7 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
             Flow::Escaped(control) => stop_with_escape(&mut escape, control),
         }
     });
+    drop(alias_scope);
     if outer_stopped || escape.is_some() {
         return resume_from_escape(escape, left_flow);
     }
@@ -13474,6 +13907,7 @@ fn each_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let mut already_emitted = false;
+    let alias_scope = alias_identity::Scope::<S>::enter();
     // #6130: the condition reads read-only, the sink does not (it runs inside the condition's own).
     let previous = yq_read_only_context::active();
     let _scope = yq_as_source_scope::<S>();
@@ -13488,11 +13922,13 @@ fn each_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(e) => return escape.stop(Control::Error(e)),
         };
         if select_emits::<S>(truthy, &mut already_emitted) {
+            let _down = alias_scope.enter_body();
             sink(Item::Borrowed(value.clone()))
         } else {
             Demand::Continue
         }
     });
+    drop(alias_scope);
     escape.resume(flow, direct_pattern_retry(cond))
 }
 
@@ -26387,6 +26823,7 @@ fn eval_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let alias_scope = alias_identity::Scope::<S>::enter();
     let mut lefts: Vec<OwnedValue> = Vec::new();
     let left_control = push_owned_values::<W, S>(
         eval_single::<W, S>(left, value.clone(), optional),
@@ -26396,15 +26833,18 @@ fn eval_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     let mut out: Vec<OwnedValue> = Vec::new();
     for item in lefts {
         if item.is_truthy() {
+            alias_scope.record_current();
             out.push(item);
             continue;
         }
+        let right_scope = alias_scope.enter_body();
         let mut replacement: Vec<OwnedValue> = Vec::new();
         let right_control = push_owned_values::<W, S>(
             eval_single::<W, S>(right, value.clone(), optional),
             &mut replacement,
         );
         if replacement.is_empty() && right_control.is_none() {
+            right_scope.discard();
             out.push(item);
         } else {
             out.append(&mut replacement);
@@ -26413,6 +26853,7 @@ fn eval_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
             return partial(out, control);
         }
     }
+    drop(alias_scope);
     match left_control {
         Some(control) => partial(out, control),
         None if !produced => eval_single::<W, S>(right, value, optional),
@@ -26432,8 +26873,10 @@ fn eval_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let alias_scope = alias_identity::Scope::<S>::enter();
     let cond_result = eval_single::<W, S>(cond, value.clone(), optional);
     eval_fanout::<_, S>(cond_result, |truthy| {
+        let _branch = alias_scope.enter_body();
         if truthy {
             eval_single::<W, S>(then_branch, value.clone(), optional)
         } else {
@@ -28256,6 +28699,7 @@ fn builtin_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     // #6130: yq's `select` runs its condition read-only, so a pipe from an absent key is empty.
     let cond_result = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
         let _scope = yq_as_source_scope::<S>();
         eval_single::<W, S>(cond, value.clone(), optional)
     };
@@ -49218,6 +49662,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             None => {}
         }
     }
+    let _iso = alias_identity::isolate_subexpr::<S>();
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
     let _write_rhs = yq_write_rhs::enter();
     // #2481: `eval_owned_input` round-trips the working copy through a
@@ -91180,6 +91625,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     if !needs_path_prepass(expr) {
         return Ok(DelPaths::Verbatim);
     }
+    let _iso = alias_identity::isolate_subexpr::<S>();
     // #4461: a slice bound's count error waits for a target that is in the document.
     let _deleting = (S::TAG == EvalTag::Yq).then(yq_delete_context::enter);
     let _single =
@@ -92900,6 +93346,7 @@ fn resolve_dynamic_indexes_all<S: EvalSemantics>(
     input: &OwnedValue,
     defer_trailing_iterate: bool,
 ) -> Result<Vec<Expr>, (Vec<Expr>, EvalEscape)> {
+    let _iso = alias_identity::isolate_subexpr::<S>();
     // #4401: a comma of write targets that holds a static member (`(.a[], .b[]) = v`) resolves
     // member by member in yq mode. Resolved jointly, the dynamic resolver walked `.b[]` as a read
     // and raised `Cannot iterate over null` on an absent `.b`; as its own static path it reaches
@@ -94834,6 +95281,7 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #2650: the source reads under the read-only absent-key rule, so a key it
     // does not find binds nothing (see `yq_as_source_scope`). Dropped before
     // the body runs, which keeps the scope it was entered from.
+    let alias_scope = alias_identity::Scope::<S>::enter();
     let source_scope = yq_as_source_scope::<S>();
     let source_outputs = |source: &Expr| {
         // Evaluate the expression to get the value to bind
@@ -94889,12 +95337,14 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq's `as` runs its body once, with the variable unbound, when the source
     // has no output (#4139); see `yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && bound_values.is_empty() && bound_control.is_none() {
+        drop(alias_scope);
         return eval_single::<W, S>(body, value, optional);
     }
 
     // #7471: a body that does not read `$var` is evaluated as it is.
     let reads_var = as_body_reads_var(body, var);
     for (i, mut bound_val) in bound_values.into_iter().enumerate() {
+        let _body_alias = alias_scope.enter_body();
         let origin = bound_origins.get(i).cloned().flatten();
         // #2889 Stage B: same registration, same bind-scoped guard, as
         // `each_as`/`each_as_generic` -- see `eval_generic::embed_table`.
@@ -94912,6 +95362,7 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return partial(all_results, control);
         }
     }
+    drop(alias_scope);
 
     match bound_control {
         Some(control) => partial(all_results, control),
@@ -108442,6 +108893,133 @@ fn propagate_merged_members(pre: &OwnedValue, post: &mut OwnedValue, merged: &[M
     }
 }
 
+/// [`propagate_anchor_writes`] across a `del` / `delpaths` whose exact pre-delete removals are
+/// `ops` (#8762): reads `pre` at each anchor/alias's old position and reads/writes `post` at its
+/// rebased position, so a deletion that both mutates inside an anchor and shifts it along its
+/// sequence mirrors to the moved aliases accurately.
+#[cfg(feature = "std")]
+fn propagate_anchor_writes_rebased(
+    pre: &OwnedValue,
+    post: &mut OwnedValue,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    ops: &[RemovalOp],
+) {
+    struct RebasedGroup {
+        new_def: Vec<OwnedValue>,
+        aliases: Vec<(Vec<OwnedValue>, Option<OwnedValue>)>,
+    }
+
+    let mut rebased: Vec<RebasedGroup> = vec_with_capacity(groups.len());
+    for (def, aliases) in groups {
+        let Some(new_def) = alias_identity::rebase_path(def, ops) else {
+            continue;
+        };
+        let def_pre = get_value_at_path(pre, def);
+        let rebased_aliases: Vec<(Vec<OwnedValue>, Option<OwnedValue>)> = aliases
+            .iter()
+            .filter_map(|alias| {
+                let new_alias = alias_identity::rebase_path(alias, ops)?;
+                let want = get_value_at_path(pre, alias)
+                    .filter(|v| def_pre.as_ref().is_some_and(|d| v.identical(d)));
+                Some((new_alias, want))
+            })
+            .collect();
+        if !rebased_aliases.is_empty() {
+            rebased.push(RebasedGroup {
+                new_def,
+                aliases: rebased_aliases,
+            });
+        }
+    }
+
+    for _ in 0..rebased.len() {
+        let mut changed = false;
+        for group in &mut rebased {
+            let Some(new) = get_value_at_path(post, &group.new_def) else {
+                continue;
+            };
+            for (new_alias, expected) in &mut group.aliases {
+                let Some(want) = expected.as_ref() else {
+                    continue;
+                };
+                if want.identical(&new) {
+                    continue;
+                }
+                if !get_value_at_path(post, new_alias).is_some_and(|v| v.identical(want)) {
+                    continue;
+                }
+                if replace_existing_at_path(post, new_alias, new.clone()) {
+                    *expected = Some(new.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// [`propagate_merged_members`] across a `del` / `delpaths` whose exact pre-delete removals are
+/// `ops` (#8762).
+#[cfg(feature = "std")]
+fn propagate_merged_members_rebased(
+    pre: &OwnedValue,
+    post: &mut OwnedValue,
+    merged: &[MergedMember],
+    ops: &[RemovalOp],
+) {
+    for member in merged {
+        let Some(new_member) = alias_identity::rebase_path(&member.member, ops) else {
+            continue;
+        };
+        let (Some(slot_pre), Some(home_pre)) = (
+            get_value_at_path(pre, &member.member),
+            get_value_at_path(pre, &member.render_home),
+        ) else {
+            continue;
+        };
+        if !slot_pre.identical(&home_pre) {
+            continue;
+        }
+        if !get_value_at_path(post, &new_member).is_some_and(|v| v.identical(&slot_pre)) {
+            continue;
+        }
+        let post_home = alias_identity::rebase_path(&member.render_home, ops)
+            .and_then(|home| get_value_at_path(post, &home));
+        match post_home {
+            Some(new) if new.identical(&slot_pre) => {}
+            Some(new) => {
+                replace_existing_at_path(post, &new_member, new);
+            }
+            None => {
+                let source_is_mapping = member
+                    .render_home
+                    .split_last()
+                    .and_then(|(_, parent)| alias_identity::rebase_path(parent, ops))
+                    .and_then(|parent| get_value_at_path(post, &parent))
+                    .is_some_and(|v| matches!(v, OwnedValue::Object(_)));
+                if !source_is_mapping {
+                    continue;
+                }
+                match member
+                    .fallbacks
+                    .iter()
+                    .filter_map(|home| alias_identity::rebase_path(home, ops))
+                    .find_map(|home| get_value_at_path(post, &home))
+                {
+                    Some(value) => {
+                        replace_existing_at_path(post, &new_member, value);
+                    }
+                    None => {
+                        remove_existing_at_path(post, &new_member);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The per-write merged-member mirror, run over a whole pipe, as [`sync_aliased_paths`] is for the aliases
 /// (#6785): `pristine` is the document the pipe started from.
 pub fn sync_merged_members(
@@ -108572,8 +109150,10 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    let (mut paths, trailing) =
-        stream_outputs::<_, S>(eval_single::<W, S>(path_expr, value.clone(), optional));
+    let (mut paths, trailing) = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        stream_outputs::<_, S>(eval_single::<W, S>(path_expr, value.clone(), optional))
+    };
     let found = paths.len();
     if apply_arg_fanout(ArgFanout::RejectMany, &mut paths).is_err() {
         // A count violation is only ever a symptom of an argument that also escaped, so the
@@ -108613,8 +109193,10 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         };
     }
 
-    let (mut values, trailing) =
-        stream_outputs::<_, S>(eval_single::<W, S>(val_expr, value.clone(), optional));
+    let (mut values, trailing) = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        stream_outputs::<_, S>(eval_single::<W, S>(val_expr, value.clone(), optional))
+    };
     let found = values.len();
     if apply_arg_fanout(ArgFanout::RejectMany, &mut values).is_err() {
         return match trailing {
@@ -108977,7 +109559,16 @@ fn yq_delete_index_sequence(
     arr: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
     steps: &[i64],
 ) -> Result<(), EvalError> {
-    let mut len = arr.len();
+    yq_delete_index_sequence_recording(arr, steps, None)
+}
+
+fn yq_delete_index_sequence_recording(
+    arr: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
+    steps: &[i64],
+    removed_out: Option<&mut Vec<usize>>,
+) -> Result<(), EvalError> {
+    let orig_len = arr.len();
+    let mut len = orig_len;
     let mut nodes: Vec<usize> = vec_with_capacity(steps.len());
     for &step in steps {
         if step >= 0 {
@@ -109003,6 +109594,9 @@ fn yq_delete_index_sequence(
     if repeated && len <= YQ_DELETE_REPLAY_LEN_LIMIT {
         replay_repeated_deletions(&nodes, &mut keep);
     }
+    if let Some(removed_out) = removed_out {
+        removed_out.extend((0..orig_len).filter(|&i| !keep[i]));
+    }
     let mut position = 0usize;
     arr.retain(|_| {
         position += 1;
@@ -109019,6 +109613,15 @@ fn delete_keys(
     value: OwnedValue,
     keys: &[&OwnedValue],
     yq_mode: bool,
+) -> Result<OwnedValue, EvalError> {
+    delete_keys_recording(value, keys, yq_mode, None)
+}
+
+fn delete_keys_recording(
+    value: OwnedValue,
+    keys: &[&OwnedValue],
+    yq_mode: bool,
+    log: Option<&mut DeleteRemovals>,
 ) -> Result<OwnedValue, EvalError> {
     if keys.is_empty() {
         return Ok(value);
@@ -109074,10 +109677,22 @@ fn delete_keys(
             // time, so deleting half of a 60k-key object cost 4.4s against jq's
             // 0.02s. `retain` is `shift_remove`'s equal for a single key and
             // linear for any number of them.
+            if let Some(log) = log {
+                let removed: Vec<String> = doomed
+                    .iter()
+                    .filter(|k| entries.contains_key(**k))
+                    .map(|k| (*k).to_string())
+                    .collect();
+                if !removed.is_empty() {
+                    log.ops
+                        .push(RemovalOp::ObjectKeys(log.path.clone(), removed));
+                }
+            }
             entries.retain(|name, _| !doomed.contains(name.as_str()));
             Ok(OwnedValue::Object(entries))
         }
         OwnedValue::Array(mut arr) => {
+            let orig_len = arr.len();
             // A key that is not a number is jq's `Cannot delete <kind> element
             // of array`. An object-shaped key is jq's slice descriptor
             // (`.[a:b]`), which contributes its whole element range.
@@ -109185,6 +109800,14 @@ fn delete_keys(
             }
             indices.sort_unstable();
             indices.dedup();
+            if let Some(log) = log {
+                let removed: Vec<usize> =
+                    indices.iter().copied().filter(|&i| i < orig_len).collect();
+                if !removed.is_empty() {
+                    log.ops
+                        .push(RemovalOp::ArrayIndices(log.path.clone(), removed));
+                }
+            }
             // One `retain` pass with a cursor into the ascending index list. A
             // `Vec::remove` per key would be quadratic, and `delpaths` is
             // precisely how a filter deletes many elements at once.
@@ -110273,8 +110896,13 @@ fn delete_redirected_paths(
             if trie.root_is_terminal() {
                 return Ok(OwnedValue::Null);
             }
-            let mut doc = delete_trie_apply(doc, &trie, DELETE_TRIE_ROOT, yq_mode)?;
-            alias_identity::mirror_after_write(pre, &mut doc);
+            let mut log = alias_identity::active().then(DeleteRemovals::default);
+            let mut doc =
+                delete_trie_apply_recording(doc, &trie, DELETE_TRIE_ROOT, yq_mode, log.as_mut())?;
+            match log {
+                Some(log) => alias_identity::mirror_and_rebase_after_del(pre, &mut doc, &log.ops),
+                None => alias_identity::mirror_after_write(pre, &mut doc),
+            }
             Ok(doc)
         }
     }
@@ -110496,10 +111124,20 @@ fn del_branch_slice_paths<S: EvalSemantics>(branches: &[PathBranch<'_>]) -> Vec<
 /// The pre-#1690 `delete_expr_paths_at`, rewritten against a [`DeleteTrie`]
 /// node instead of a position across a slice of flat paths.
 fn delete_trie_apply(
+    value: OwnedValue,
+    trie: &DeleteTrie,
+    id: u32,
+    yq_mode: bool,
+) -> Result<OwnedValue, EvalError> {
+    delete_trie_apply_recording(value, trie, id, yq_mode, None)
+}
+
+fn delete_trie_apply_recording(
     mut value: OwnedValue,
     trie: &DeleteTrie,
     id: u32,
     yq_mode: bool,
+    mut log: Option<&mut DeleteRemovals>,
 ) -> Result<OwnedValue, EvalError> {
     let node = trie.node(id);
     // The pre-#1690 `delete_expr_paths_at`'s `paths.is_empty()` guard. Only the root can
@@ -110527,12 +111165,12 @@ fn delete_trie_apply(
     // entered.
     let mut named_terminals = Vec::new();
     if yq_mode && node.has_fields() && matches!(value, OwnedValue::Array(_)) {
-        (value, named_terminals) = delete_trie_array_by_names(value, trie, id)?;
+        (value, named_terminals) = delete_trie_array_by_names(value, trie, id, log.as_deref_mut())?;
     } else if node.has_fields() {
-        value = delete_trie_object(value, trie, id, yq_mode)?;
+        value = delete_trie_object(value, trie, id, yq_mode, log.as_deref_mut())?;
     }
     if node.has_indices() || !named_terminals.is_empty() {
-        value = delete_trie_array(value, trie, id, yq_mode, &named_terminals)?;
+        value = delete_trie_array(value, trie, id, yq_mode, &named_terminals, log)?;
     }
     Ok(value)
 }
@@ -110566,6 +111204,7 @@ fn delete_trie_object(
     trie: &DeleteTrie,
     id: u32,
     yq_mode: bool,
+    mut log: Option<&mut DeleteRemovals>,
 ) -> Result<OwnedValue, EvalError> {
     let node = trie.node(id).edges();
     // `null` tolerates any field key unconditionally — `null | del(.a)` is
@@ -110619,7 +111258,15 @@ fn delete_trie_object(
         match entries.get_mut(name.as_str()) {
             Some(target) => {
                 let old = core::mem::replace(target, OwnedValue::Null);
-                *target = delete_trie_apply(old, trie, child, yq_mode)?;
+                if let Some(log) = log.as_deref_mut() {
+                    log.path.push(OwnedValue::String(name.clone().into()));
+                }
+                let updated =
+                    delete_trie_apply_recording(old, trie, child, yq_mode, log.as_deref_mut());
+                if let Some(log) = log.as_deref_mut() {
+                    log.path.pop();
+                }
+                *target = updated?;
             }
             // A field the object doesn't have is a dead end, not an error
             // (#527) — and the tail decides whether it stays one.
@@ -110635,7 +111282,7 @@ fn delete_trie_object(
         .collect();
     if !doomed.is_empty() {
         let key_refs: Vec<&OwnedValue> = doomed.iter().collect();
-        value = delete_keys(value, &key_refs, yq_mode)?;
+        value = delete_keys_recording(value, &key_refs, yq_mode, log)?;
     }
 
     Ok(value)
@@ -110650,6 +111297,7 @@ fn delete_trie_array_by_names(
     mut value: OwnedValue,
     trie: &DeleteTrie,
     id: u32,
+    mut log: Option<&mut DeleteRemovals>,
 ) -> Result<(OwnedValue, Vec<OwnedValue>), EvalError> {
     let node = trie.node(id).edges();
     for &slot in &node.field_groups {
@@ -110666,10 +111314,18 @@ fn delete_trie_array_by_names(
         let OwnedValue::Array(arr) = &mut value else {
             break;
         };
-        match array_slot(arr.len(), idx).and_then(|at| arr.get_mut(at)) {
-            Some(target) => {
+        match array_slot(arr.len(), idx).and_then(|at| arr.get_mut(at).map(|t| (at, t))) {
+            Some((at, target)) => {
                 let old = core::mem::replace(target, OwnedValue::Null);
-                *target = delete_trie_apply(old, trie, child, true)?;
+                if let Some(log) = log.as_deref_mut() {
+                    log.path.push(OwnedValue::Int(at as i64));
+                }
+                let updated =
+                    delete_trie_apply_recording(old, trie, child, true, log.as_deref_mut());
+                if let Some(log) = log.as_deref_mut() {
+                    log.path.pop();
+                }
+                *target = updated?;
             }
             None => delete_trie_through_absent(trie, child)?,
         }
@@ -110720,6 +111376,7 @@ fn delete_trie_array(
     yq_mode: bool,
     // #4404: the terminal elements `Field` edges named by an integer string add to this node's own.
     named_terminals: &[OwnedValue],
+    mut log: Option<&mut DeleteRemovals>,
 ) -> Result<OwnedValue, EvalError> {
     let node = trie.node(id).edges();
     // #2323: real yq auto-vivifies a `null` root into `[]` ahead of an
@@ -110810,7 +111467,15 @@ fn delete_trie_array(
             match value.as_object_mut().and_then(|m| m.get_mut(text.as_str())) {
                 Some(target) => {
                     let old = core::mem::replace(target, OwnedValue::Null);
-                    *target = delete_trie_apply(old, trie, child, yq_mode)?;
+                    if let Some(log) = log.as_deref_mut() {
+                        log.path.push(OwnedValue::String(text.into()));
+                    }
+                    let updated =
+                        delete_trie_apply_recording(old, trie, child, yq_mode, log.as_deref_mut());
+                    if let Some(log) = log.as_deref_mut() {
+                        log.path.pop();
+                    }
+                    *target = updated?;
                 }
                 None => delete_trie_through_absent(trie, child)?,
             }
@@ -110964,7 +111629,20 @@ fn delete_trie_array(
                         DeleteIndexResolution::InRange(actual) => {
                             let target = &mut arr[actual];
                             let old = core::mem::replace(target, OwnedValue::Null);
-                            *target = delete_trie_apply(old, trie, child, yq_mode)?;
+                            if let Some(log) = log.as_deref_mut() {
+                                log.path.push(OwnedValue::Int(actual as i64));
+                            }
+                            let updated = delete_trie_apply_recording(
+                                old,
+                                trie,
+                                child,
+                                yq_mode,
+                                log.as_deref_mut(),
+                            );
+                            if let Some(log) = log.as_deref_mut() {
+                                log.path.pop();
+                            }
+                            *target = updated?;
                         }
                         DeleteIndexResolution::PositiveOutOfRange(index) if yq_mode => {
                             pad_with_nulls(&mut arr.make_vec(), index, true)?;
@@ -111004,7 +111682,16 @@ fn delete_trie_array(
     // #4749: yq deletes a batch of plain indices in its own order -- see
     // [`yq_delete_index_sequence`] -- so it replaces the `delete_keys` batch below.
     if let (Some(steps), OwnedValue::Array(arr)) = (&sequence, &mut value) {
-        yq_delete_index_sequence(&mut arr.make_vec(), steps)?;
+        if let Some(log) = log {
+            let mut removed = Vec::new();
+            yq_delete_index_sequence_recording(&mut arr.make_vec(), steps, Some(&mut removed))?;
+            if !removed.is_empty() {
+                log.ops
+                    .push(RemovalOp::ArrayIndices(log.path.clone(), removed));
+            }
+        } else {
+            yq_delete_index_sequence(&mut arr.make_vec(), steps)?;
+        }
         return Ok(value);
     }
     // Terminal indices go through `delete_keys`, which silently drops an
@@ -111034,7 +111721,7 @@ fn delete_trie_array(
     doomed.extend_from_slice(named_terminals);
     if !doomed.is_empty() {
         let key_refs: Vec<&OwnedValue> = doomed.iter().collect();
-        value = delete_keys(value, &key_refs, yq_mode)?;
+        value = delete_keys_recording(value, &key_refs, yq_mode, log)?;
     }
 
     Ok(value)
@@ -113388,10 +114075,13 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         value_override: None,
         slice_source: None,
     }];
-    let targets = match yq_del_walk_expr(path_expr, seed, &mut result, false) {
-        Ok(targets) => targets,
-        Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
-        Err(escape) => return escape.into(),
+    let targets = {
+        let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+        match yq_del_walk_expr(path_expr, seed, &mut result, false) {
+            Ok(targets) => targets,
+            Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
+            Err(escape) => return escape.into(),
+        }
     };
     // Back-to-front deletion (#1865): stop at the last parentless node or root.
     let live_paths: Vec<Vec<YqDelPathStep>> = match targets.iter().rposition(|n| {
@@ -113491,7 +114181,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // #1351: pre-write snapshot for the alias mirror, only while a table is
     // installed (never in jq mode).
-    let del_pre = alias_identity::active().then(|| result.clone());
+    let del_pre = (S::TAG == EvalTag::Yq && alias_identity::active()).then(|| result.clone());
     let del_redirect = alias_identity::Redirect::SINGLE;
 
     // #4476: a value derived from a navigated node keeps that node's slot in yq, so it is the
@@ -113829,7 +114519,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // (the `Optional` box and the `Vec`'s own) to hand `delete_at_path` a
     // path it only reads.
     let identity = Expr::Identity;
-    let lend = !alias_identity::active();
+    let lend = S::TAG != EvalTag::Yq || !alias_identity::active();
     let mut paths: Cow<'_, [Expr]> = match resolved {
         DelPaths::Verbatim if lend => Cow::Borrowed(core::slice::from_ref(path_expr)),
         DelPaths::Root if lend => Cow::Borrowed(core::slice::from_ref(&identity)),
@@ -113874,6 +114564,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // condition, so a second per-path check here would be unreachable dead
     // code, not a real fallback.)
     let mut result = result;
+    let mut del_ops: Vec<RemovalOp> = Vec::new();
     for path in paths.iter() {
         // yq's chained-scalar-slice del() rule (#1116, generalized by
         // #1219 to a whole trailing slice-run) — a *different* rule from
@@ -113921,6 +114612,9 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 _ => {}
             }
         }
+        if del_pre.is_some() {
+            collect_single_del_removals(&result, effective_path, &mut del_ops);
+        }
         if let Err(e) = delete_at_path(
             &mut result,
             effective_path,
@@ -113935,10 +114629,175 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
         }
     }
-    if let Some(pre) = &del_pre {
-        alias_identity::mirror_after_write(pre, &mut result);
+    if S::TAG == EvalTag::Yq {
+        if let Some(pre) = &del_pre {
+            alias_identity::mirror_and_rebase_after_del(pre, &mut result, &del_ops);
+        }
     }
     QueryResult::Owned(result)
+}
+
+/// Record the exact [`RemovalOp`] that `delete_at_path` performs for a single already-resolved
+/// yq `del()` path `path_expr` against `pre`, so [`alias_identity`] can rebase tracked positions
+/// past it (#8762).
+fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec<RemovalOp>) {
+    let mut components = Vec::new();
+    push_path_components(&mut components, path_expr);
+    let Some((last, parents)) = components.split_last() else {
+        return;
+    };
+    let mut container_path: Vec<OwnedValue> = vec_with_capacity(parents.len());
+    let mut cur = pre;
+    for step in parents {
+        let (step, _) = unwrap_path_component(step);
+        match (step, cur) {
+            (Expr::Identity, _) => {}
+            (Expr::Field(name), OwnedValue::Object(map)) => {
+                let Some(next) = map.get(name.as_str()) else {
+                    return;
+                };
+                container_path.push(OwnedValue::String(name.clone().into()));
+                cur = next;
+            }
+            (Expr::Field(name), OwnedValue::Array(arr)) => {
+                let Some(at) = yq_field_name_as_index::<YqSemantics>(name)
+                    .and_then(|idx| array_slot(arr.len(), idx))
+                else {
+                    return;
+                };
+                container_path.push(OwnedValue::Int(at as i64));
+                cur = &arr[at];
+            }
+            (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
+                let Some(at) = array_slot(arr.len(), *idx) else {
+                    return;
+                };
+                container_path.push(OwnedValue::Int(at as i64));
+                cur = &arr[at];
+            }
+            (Expr::Index { idx, key }, OwnedValue::Object(map)) => {
+                let val = index_component_value(*idx, key.as_ref());
+                let Some(text) = yq_scalar_text::<YqSemantics>(&val) else {
+                    return;
+                };
+                let Some(next) = map.get(text.as_ref()) else {
+                    return;
+                };
+                container_path.push(OwnedValue::String(text.into_owned().into()));
+                cur = next;
+            }
+            _ => return,
+        }
+    }
+    let (last, _) = unwrap_path_component(last);
+    match (last, cur) {
+        (Expr::Field(name), OwnedValue::Object(map)) if map.contains_key(name.as_str()) => {
+            out.push(RemovalOp::ObjectKeys(container_path, vec![name.clone()]));
+        }
+        (Expr::Field(name), OwnedValue::Array(arr)) => {
+            if let Some(at) = yq_field_name_as_index::<YqSemantics>(name)
+                .and_then(|idx| array_slot(arr.len(), idx))
+            {
+                out.push(RemovalOp::ArrayIndices(container_path, vec![at]));
+            }
+        }
+        (Expr::Index { idx, key }, OwnedValue::Array(arr)) => {
+            let exact = index_component_value(*idx, key.as_ref());
+            if let DeleteIndexResolution::InRange(at) = resolve_dels_index(&exact, arr.len(), true)
+            {
+                out.push(RemovalOp::ArrayIndices(container_path, vec![at]));
+            }
+        }
+        (Expr::Iterate, OwnedValue::Array(arr)) if !arr.is_empty() => {
+            out.push(RemovalOp::ArrayIndices(
+                container_path,
+                (0..arr.len()).collect(),
+            ));
+        }
+        (Expr::Iterate, OwnedValue::Object(map)) if !map.is_empty() => {
+            out.push(RemovalOp::ObjectKeys(
+                container_path,
+                map.keys().cloned().collect(),
+            ));
+        }
+        (Expr::Slice { start, end, .. }, OwnedValue::Array(arr)) => {
+            let range = SliceBounds::from_literals(*start, *end).resolve(arr.len());
+            if !range.is_empty() {
+                out.push(RemovalOp::ArrayIndices(container_path, range.collect()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Record the exact [`RemovalOp`] that one yq-mode `delpaths` path performs against `pre` (#8762).
+fn collect_delpath_removals(pre: &OwnedValue, path: &[OwnedValue], out: &mut Vec<RemovalOp>) {
+    let Some((last, parents)) = path.split_last() else {
+        out.push(RemovalOp::Root);
+        return;
+    };
+    let mut container_path: Vec<OwnedValue> = vec_with_capacity(parents.len());
+    let mut cur = pre;
+    for step in parents {
+        match (step, cur) {
+            (OwnedValue::String(name), OwnedValue::Object(map)) => {
+                let Some(next) = map.get(name.as_str()) else {
+                    return;
+                };
+                container_path.push(OwnedValue::String(name.clone()));
+                cur = next;
+            }
+            (OwnedValue::Object(_) | OwnedValue::Array(_), _) => return,
+            (step, OwnedValue::Object(map)) => {
+                let Some(text) = yq_integer_component_text(step) else {
+                    return;
+                };
+                let Some(next) = map.get(text.as_str()) else {
+                    return;
+                };
+                container_path.push(OwnedValue::String(text.into()));
+                cur = next;
+            }
+            (OwnedValue::String(name), OwnedValue::Array(arr)) => {
+                let Some(at) = yq_field_name_as_index::<YqSemantics>(name)
+                    .and_then(|idx| array_slot(arr.len(), idx))
+                else {
+                    return;
+                };
+                container_path.push(OwnedValue::Int(at as i64));
+                cur = &arr[at];
+            }
+            (step, OwnedValue::Array(arr)) => {
+                let Some(at) = step.as_i64().and_then(|idx| array_slot(arr.len(), idx)) else {
+                    return;
+                };
+                container_path.push(OwnedValue::Int(at as i64));
+                cur = &arr[at];
+            }
+            _ => return,
+        }
+    }
+    match (last, cur) {
+        (OwnedValue::String(name), OwnedValue::Object(map)) if map.contains_key(name.as_str()) => {
+            out.push(RemovalOp::ObjectKeys(
+                container_path,
+                vec![name.to_string()],
+            ));
+        }
+        (OwnedValue::String(name), OwnedValue::Array(arr)) => {
+            if let Some(at) = yq_field_name_as_index::<YqSemantics>(name)
+                .and_then(|idx| array_slot(arr.len(), idx))
+            {
+                out.push(RemovalOp::ArrayIndices(container_path, vec![at]));
+            }
+        }
+        (step, OwnedValue::Array(arr)) => {
+            if let DeleteIndexResolution::InRange(at) = resolve_dels_index(step, arr.len(), true) {
+                out.push(RemovalOp::ArrayIndices(container_path, vec![at]));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `sort_keys(f)` (yq, #2855): for every path `f` resolves, reorder that
@@ -120610,6 +121469,7 @@ fn builtin_delpaths<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // rather than unwinding to the label, and for the reason the old comment
     // gave: the `1` output fails first, and a body failure outranks a
     // trailing control that has not been reached yet.
+    let alias_scope = alias_identity::Scope::<S>::enter();
     fanout_arg::<W, S, _>(
         paths_expr,
         value.clone(),
@@ -120617,7 +121477,10 @@ fn builtin_delpaths<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // Real yq refuses a multi-output `delpaths` argument outright rather
         // than taking its first -- see `ArgFanout::RejectMany`.
         ArgFanout::reject_many_in_yq::<S>(),
-        |paths_owned| delpaths_one::<W, S>(&value, paths_owned, optional),
+        |paths_owned| {
+            let _body = alias_scope.enter_body();
+            delpaths_one::<W, S>(&value, paths_owned, optional)
+        },
     )
 }
 
@@ -120813,6 +121676,10 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Some(redirected) => redirected,
                     None => path,
                 };
+                let mut ops = Vec::new();
+                if let Some(pre) = &pre {
+                    collect_delpath_removals(pre, path, &mut ops);
+                }
                 v = if path.is_empty() {
                     root_deleted = true;
                     OwnedValue::Null
@@ -120823,7 +121690,7 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     delete_paths_sorted::<S>(v, core::slice::from_ref(&path), 0)?
                 };
                 if let Some(pre) = &pre {
-                    alias_identity::mirror_after_write(pre, &mut v);
+                    alias_identity::mirror_and_rebase_after_del(pre, &mut v, &ops);
                 }
             }
             Ok(v)
@@ -122017,10 +122884,13 @@ fn builtin_debug_msg<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // raise-on-decode-failure rule and the `to_owned_or_suppress!` swap.
     let owned = to_owned_or_suppress!(&value, optional);
     // #3036: `owned` is this arm's own input, unrebuilt -- bridged.
-    let flow = eval_each_owned::<S>(msg, &owned, false, Reentry::Proven, &mut |msg_value| {
-        write_debug_line::<S>(&msg_value);
-        Demand::Continue
-    });
+    let flow = {
+        let _iso = alias_identity::isolate_subexpr::<S>();
+        eval_each_owned::<S>(msg, &owned, false, Reentry::Proven, &mut |msg_value| {
+            write_debug_line::<S>(&msg_value);
+            Demand::Continue
+        })
+    };
     // This sink never answers `Stop`, so `Flow::Stopped` cannot actually
     // occur -- folded into "no trailing control" anyway rather than
     // `unreachable!()`, the same "a defensible answer beats a panic"
@@ -124073,6 +124943,7 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let alias_scope = alias_identity::Scope::<S>::enter();
     // Evaluate the expression to get the value to destructure
     let bound_result = eval_single::<W, S>(expr, value.clone(), optional);
 
@@ -124101,6 +124972,7 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut all_results: Vec<OwnedValue> = Vec::new();
 
     for bound_val in bound_values {
+        let _body_alias = alias_scope.enter_body();
         match try_pattern_alternatives::<W, S>(
             patterns,
             &all_var_names,
@@ -124116,6 +124988,7 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         }
     }
+    drop(alias_scope);
 
     match bound_control {
         Some(control) => partial(all_results, control),
@@ -178825,8 +179698,15 @@ mod tests {
             idx: 2,
             key: Some(NumberKey::Literal(2.0, "2.0".into())),
         });
-        let err = delete_trie_array(OwnedValue::Int(5), &trie, DELETE_TRIE_ROOT, false, &[])
-            .expect_err("not an array");
+        let err = delete_trie_array(
+            OwnedValue::Int(5),
+            &trie,
+            DELETE_TRIE_ROOT,
+            false,
+            &[],
+            None,
+        )
+        .expect_err("not an array");
         assert_eq!(err.message, "Cannot index number with number");
     }
 
@@ -178853,12 +179733,20 @@ mod tests {
             DELETE_TRIE_ROOT,
             false,
             &[],
+            None,
         )
         .expect_err("not an array");
         assert_eq!(err.message, "Cannot delete fields from string");
 
-        let err = delete_trie_array(OwnedValue::Bool(true), &trie, DELETE_TRIE_ROOT, false, &[])
-            .expect_err("not an array");
+        let err = delete_trie_array(
+            OwnedValue::Bool(true),
+            &trie,
+            DELETE_TRIE_ROOT,
+            false,
+            &[],
+            None,
+        )
+        .expect_err("not an array");
         assert_eq!(err.message, "Cannot index boolean with object");
     }
 
@@ -178873,13 +179761,27 @@ mod tests {
     #[test]
     fn test_delete_trie_array_yq_mode_noop_scoped_to_index_step_2106() {
         let index_trie = one_step_trie(Expr::index(0));
-        let value = delete_trie_array(OwnedValue::Int(5), &index_trie, DELETE_TRIE_ROOT, true, &[])
-            .expect("index step scalar no-op in yq mode");
+        let value = delete_trie_array(
+            OwnedValue::Int(5),
+            &index_trie,
+            DELETE_TRIE_ROOT,
+            true,
+            &[],
+            None,
+        )
+        .expect("index step scalar no-op in yq mode");
         assert_eq!(value, OwnedValue::Int(5));
 
         let slice_trie = one_step_trie(Expr::slice(Some(1), Some(3)));
-        let err = delete_trie_array(OwnedValue::Int(5), &slice_trie, DELETE_TRIE_ROOT, true, &[])
-            .expect_err("slice step must still error even in yq mode");
+        let err = delete_trie_array(
+            OwnedValue::Int(5),
+            &slice_trie,
+            DELETE_TRIE_ROOT,
+            true,
+            &[],
+            None,
+        )
+        .expect_err("slice step must still error even in yq mode");
         assert_eq!(err.message, "Cannot index number with object");
     }
 
@@ -191846,6 +192748,239 @@ mod tests {
                 assert!(alias_identity::active());
             }
             assert!(!alias_identity::active());
+        }
+
+        #[test]
+        fn rebase_path_and_table_across_removals_8762() {
+            let path = vec![OwnedValue::String("s".into()), OwnedValue::Int(3)];
+            assert_eq!(alias_identity::rebase_path(&path, &[RemovalOp::Root]), None);
+            assert_eq!(
+                alias_identity::rebase_path(
+                    &path,
+                    &[RemovalOp::ObjectKeys(vec![], vec!["s".into()])]
+                ),
+                None
+            );
+            assert_eq!(
+                alias_identity::rebase_path(
+                    &path,
+                    &[RemovalOp::ArrayIndices(
+                        vec![OwnedValue::String("s".into())],
+                        vec![0, 2]
+                    )]
+                ),
+                Some(vec![OwnedValue::String("s".into()), OwnedValue::Int(1)])
+            );
+            assert_eq!(
+                alias_identity::rebase_path(
+                    &path,
+                    &[RemovalOp::ArrayIndices(
+                        vec![OwnedValue::String("s".into())],
+                        vec![3]
+                    )]
+                ),
+                None
+            );
+
+            // Empty ops delegate to mirror_after_write without marking rebased.
+            let _guard = alias_identity::enter(table());
+            assert!(!alias_identity::was_rebased());
+            let pre = json(DOC);
+            let mut post = json(r#"{"a":{"p":9,"q":2},"b":{"p":1,"q":2},"c":{"p":1,"q":2}}"#);
+            alias_identity::mirror_and_rebase_after_del(&pre, &mut post, &[]);
+            assert!(!alias_identity::was_rebased());
+            assert_eq!(
+                post,
+                json(r#"{"a":{"p":9,"q":2},"b":{"p":9,"q":2},"c":{"p":9,"q":2}}"#)
+            );
+
+            // `Scope` isolates a source rebase from its body and restores on drop, while
+            // `JqSemantics` scopes are no-ops.
+            let ops = [RemovalOp::ObjectKeys(vec![], vec!["b".into()])];
+            {
+                let scope = alias_identity::Scope::<YqSemantics>::enter();
+                let mut post2 = json(r#"{"a":{"p":5,"q":2},"c":{"p":9,"q":2}}"#);
+                alias_identity::mirror_and_rebase_after_del(&post, &mut post2, &ops);
+                assert!(alias_identity::was_rebased());
+                assert_eq!(post2, json(r#"{"a":{"p":5,"q":2},"c":{"p":5,"q":2}}"#));
+                {
+                    let body = scope.enter_body();
+                    assert!(!alias_identity::was_rebased());
+                    body.discard();
+                }
+                assert!(alias_identity::was_rebased());
+            }
+            assert!(!alias_identity::was_rebased());
+
+            // RAII `isolate_subexpr` restores both the table and its `rebased` flag on drop.
+            {
+                let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+                let mut post_iso = json(r#"{"a":{"p":5,"q":2},"c":{"p":9,"q":2}}"#);
+                alias_identity::mirror_and_rebase_after_del(&post, &mut post_iso, &ops);
+                assert!(alias_identity::was_rebased());
+            }
+            assert!(!alias_identity::was_rebased());
+
+            // Inside an update body, mirror_and_rebase_after_del is a no-op.
+            {
+                let _body = alias_identity::enter_update_body();
+                let mut untouched = json(DOC);
+                alias_identity::mirror_and_rebase_after_del(&pre, &mut untouched, &ops);
+                assert!(!alias_identity::was_rebased());
+            }
+            drop(_guard);
+            // Without a table installed, mirror_and_rebase_after_del is a no-op.
+            let mut no_table_post = json(DOC);
+            alias_identity::mirror_and_rebase_after_del(&pre, &mut no_table_post, &ops);
+            assert!(!alias_identity::was_rebased());
+
+            // Multi-source merged-member rebase: fallback promotion, source-mapping deletion,
+            // member deletion, and value propagation.
+            let merged_table =
+                alias_identity::AliasTable::from_groups(vec![]).with_merged(vec![MergedMember {
+                    member: vec![
+                        OwnedValue::String("s".into()),
+                        OwnedValue::Int(3),
+                        OwnedValue::String("k".into()),
+                    ],
+                    write_home: vec![
+                        OwnedValue::String("s".into()),
+                        OwnedValue::Int(2),
+                        OwnedValue::String("k".into()),
+                    ],
+                    render_home: vec![
+                        OwnedValue::String("s".into()),
+                        OwnedValue::Int(1),
+                        OwnedValue::String("k".into()),
+                    ],
+                    fallbacks: vec![vec![
+                        OwnedValue::String("s".into()),
+                        OwnedValue::Int(2),
+                        OwnedValue::String("k".into()),
+                    ]],
+                }]);
+            let _mg = alias_identity::enter(merged_table);
+            let pre_m = json(r#"{"s":[0,{"k":1},{"k":2},{"k":1}]}"#);
+            let mut post_m = json(r#"{"s":[{"k":9},{"k":2},{"k":1}]}"#);
+            alias_identity::mirror_and_rebase_after_del(
+                &pre_m,
+                &mut post_m,
+                &[RemovalOp::ArrayIndices(
+                    vec![OwnedValue::String("s".into())],
+                    vec![0],
+                )],
+            );
+            assert_eq!(post_m, json(r#"{"s":[{"k":9},{"k":2},{"k":9}]}"#));
+            // Deleting `write_home` (`s[1].k`) falls back `write_home` to `render_home`.
+            let pre_m2 = post_m.clone();
+            let mut post_m2 = json(r#"{"s":[{"k":9},{},{"k":9}]}"#);
+            alias_identity::mirror_and_rebase_after_del(
+                &pre_m2,
+                &mut post_m2,
+                &[RemovalOp::ObjectKeys(
+                    vec![OwnedValue::String("s".into()), OwnedValue::Int(1)],
+                    vec!["k".into()],
+                )],
+            );
+            assert_eq!(post_m2, json(r#"{"s":[{"k":9},{},{"k":9}]}"#));
+            // Deleting the member itself drops the MergedMember.
+            let pre_m3 = post_m2.clone();
+            let mut post_m3 = json(r#"{"s":[{"k":9},{}]}"#);
+            alias_identity::mirror_and_rebase_after_del(
+                &pre_m3,
+                &mut post_m3,
+                &[RemovalOp::ArrayIndices(
+                    vec![OwnedValue::String("s".into())],
+                    vec![2],
+                )],
+            );
+            assert_eq!(post_m3, json(r#"{"s":[{"k":9},{}]}"#));
+        }
+
+        #[test]
+        fn collect_single_del_and_delpath_removals_edge_cases_8762() {
+            let doc = json(r#"{"a":1,"m":{"0":{"k":2}},"s":[[10,20],30]}"#);
+            let mut ops = Vec::new();
+            // Empty / missing / non-matching shapes record nothing.
+            collect_single_del_removals(&doc, &Expr::Identity, &mut ops);
+            collect_single_del_removals(&doc, &Expr::Field("missing".into()), &mut ops);
+            collect_single_del_removals(
+                &doc,
+                &Expr::Pipe(vec![Expr::Field("missing".into()), Expr::Field("k".into())].into()),
+                &mut ops,
+            );
+            assert!(ops.is_empty());
+
+            // Iterate over array and object, slice over array, numeric key on object, string index on array.
+            collect_single_del_removals(
+                &doc,
+                &Expr::Pipe(vec![Expr::Field("s".into()), Expr::Iterate].into()),
+                &mut ops,
+            );
+            collect_single_del_removals(
+                &doc,
+                &Expr::Pipe(vec![Expr::Field("m".into()), Expr::Iterate].into()),
+                &mut ops,
+            );
+            collect_single_del_removals(
+                &doc,
+                &Expr::Pipe(vec![Expr::Field("s".into()), Expr::slice(Some(0), Some(1))].into()),
+                &mut ops,
+            );
+            collect_single_del_removals(
+                &doc,
+                &Expr::Pipe(
+                    vec![
+                        Expr::Field("m".into()),
+                        Expr::index(0),
+                        Expr::Field("k".into()),
+                    ]
+                    .into(),
+                ),
+                &mut ops,
+            );
+            collect_single_del_removals(
+                &doc,
+                &Expr::Pipe(
+                    vec![
+                        Expr::Field("s".into()),
+                        Expr::Field("0".into()),
+                        Expr::index(1),
+                    ]
+                    .into(),
+                ),
+                &mut ops,
+            );
+            assert_eq!(ops.len(), 5);
+
+            // `collect_delpath_removals` shapes: root, integer key on object, string key on array,
+            // missing parent, and out-of-range index.
+            let mut dops = Vec::new();
+            collect_delpath_removals(&doc, &[], &mut dops);
+            collect_delpath_removals(
+                &doc,
+                &[
+                    OwnedValue::String("m".into()),
+                    OwnedValue::Int(0),
+                    OwnedValue::String("k".into()),
+                ],
+                &mut dops,
+            );
+            collect_delpath_removals(
+                &doc,
+                &[
+                    OwnedValue::String("s".into()),
+                    OwnedValue::String("0".into()),
+                    OwnedValue::String("1".into()),
+                ],
+                &mut dops,
+            );
+            collect_delpath_removals(
+                &doc,
+                &[OwnedValue::String("missing".into()), OwnedValue::Int(0)],
+                &mut dops,
+            );
+            assert_eq!(dops.len(), 3);
         }
     }
 

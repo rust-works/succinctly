@@ -147,17 +147,21 @@ consequences are recorded divergences/limitations rather than matches:
   in both tools.
 - **A declaration deleted earlier in the pipe leaves nothing to redirect to.**
   `del(.a) | .b.p = 9` writes `b` positionally and `c` does not follow (yq prints `b: *x` /
-  `c: *x` with no `&x` anywhere — the unreadable-output case above). Likewise an alias
-  group's paths are recorded against the pristine document, so an array-shifting stage
-  ahead of the write (`del(.items[0]) | .items[0].n = 9`) leaves them one element off
+  `c: *x` with no `&x` anywhere — the unreadable-output case above). `del` and `delpaths`
+  now rebase the alias table, merged members, and write targets past removed sequence items
+  ([#8762](https://github.com/rust-works/succinctly/issues/8762)), so `del(.items[0]) | .items[0].n = 9`,
+  `del(.s[0]) | .s[1].k = 2`, `del(.s[0, 2])`, and multi-path `delpaths([["s",0],["x",0]])`
+  keep every surviving anchor, `*a` mark, and shared node in sync (removing an anchored item
+  itself, such as `del(.s[1])` over `s: [5, &a 1, 2, *a, *a]`, still prints `s: [5, 2, 1, 1]`
+  per rule 4(a) above, because yq's `s: [5, 2, *a, *a]` cannot be read back). Non-`del`
+  array-shifting stages ahead of a write (such as `.items |= reverse | .items[0].n = 9` or a
+  prepend) still keep the pristine positions
   ([#2501](https://github.com/rust-works/succinctly/issues/2501), the value-level twin of
   #870).
   A declaration deleted by the same `del` is no such obstacle ([#8444](https://github.com/rust-works/succinctly/issues/8444)): the targets below it are deleted from the shared node first, so over `x: &anc [1, 2]` / `y: *anc`, `del(.x, .y[0])` leaves `y` holding `[2]` and `del(.x, .y[2].q[1:])` leaves it padded to `[1, 2, null]`, as in yq (`-o=json`); the first left `[1, 2]` here before.
   yq's YAML output there is a dangling `y: *anc`, which this tool prints as the value instead.
   A mapping a `<<` merge lists counts as such a declaration whether or not an alias names it: over `base: &b {k: 1, arr: [1, 2]}` and an `m` that merges `<<: *b` beside `z: 3`, `del(.base, .m.k)` prints `{"m":{"arr":[1,2],"z":3}}`, as yq does.
-  Three neighbouring shapes still differ, as on main, all unfixed residuals.
-  A `del` that shifts an alias along its sequence and also writes through the anchor leaves the moved alias holding the old value: `del(.x[0], .s[1])` over `x: &a [1, 2]` / `s: [*a, 5, *a, 6]` is `{"x":[2],"s":[[2],[2],6]}` in yq and `{"x":[2],"s":[[2],[1,2],6]}` here ([#8479](https://github.com/rust-works/succinctly/issues/8479)).
-  Deleting an anchored sequence item moves its `&a` onto the item that takes its index in YAML output: `del(.s[0], .s[2][0])` over `s: [&a [1, 2], 5, *a, 6]` prints `s: [&a 5, [2], 6]` ([#8481](https://github.com/rust-works/succinctly/issues/8481)).
+  One neighbouring residual still differs (the sequence-shifting residuals from [#8479](https://github.com/rust-works/succinctly/issues/8479) and [#8481](https://github.com/rust-works/succinctly/issues/8481) are resolved).
   After the later of two `<<` sources loses a key both hold, yq lists the merged keys with that key after the later source's (`del(.b.k)` over `a: &a {k: 1, arr: [1, 2]}`, `b: &b {k: 2, j: 5}` and `m` merging `<<: [*a, *b]` beside `z: 3` gives `m` as `{"j":5,"k":1,"arr":[1,2],"z":3}`), where this keeps the original order ([#8482](https://github.com/rust-works/succinctly/issues/8482)).
 
 Wherever the redirect declines, the values differ and the identical-value clause drops the

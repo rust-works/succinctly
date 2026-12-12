@@ -4963,6 +4963,17 @@ fn mark_written_keys(
 /// rejected by [`static_path_steps`] instead of being resolved against a
 /// document that may already be stale.
 fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<WriteTarget>> {
+    collect_write_targets_with_aliases(expr, doc, &[])
+}
+
+/// [`collect_write_targets`] with the document's alias groups (#8548, #8762): redirects paths
+/// through aliases stage by stage — rebasing the groups past each stage's `del`s and `delpaths`
+/// entries — *before* [`resolve_stage_order`] aligns coordinates across stages.
+fn collect_write_targets_with_aliases(
+    expr: &Expr,
+    doc: Option<&OwnedValue>,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Option<Vec<WriteTarget>> {
     /// The stage of the next write: one past the last target pushed (a comma `del` pushes
     /// several targets under one stage).
     fn next_stage(out: &[WriteTarget]) -> usize {
@@ -4985,6 +4996,92 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
         push_at(lhs, kind, flags, appends, stage, out)
     }
 
+    fn static_comma_key_step(expr: &Expr) -> Option<PathStep> {
+        let expr = strip_parens(expr);
+        if let Some((idx, text)) = Expr::spelled_int_key(expr) {
+            return Some(PathStep::Spelled(idx, text.into()));
+        }
+        match expr {
+            Expr::Literal(Literal::String(key)) => Some(PathStep::Key(key.to_string())),
+            Expr::Literal(Literal::Int(idx)) => Some(PathStep::Index(*idx)),
+            Expr::Literal(Literal::NumberLiteral(jq::NumberRepr::Int(idx), _)) => {
+                Some(PathStep::Index(*idx))
+            }
+            _ => None,
+        }
+    }
+
+    fn push_static_comma_keys(expr: &Expr, out: &mut Vec<PathStep>) -> bool {
+        match strip_parens(expr) {
+            Expr::Comma(items) => items.iter().all(|item| push_static_comma_keys(item, out)),
+            other => {
+                let Some(step) = static_comma_key_step(other) else {
+                    return false;
+                };
+                out.push(step);
+                true
+            }
+        }
+    }
+
+    /// Expand a `del(...)` target into every concrete static path it names, including static
+    /// comma-index shapes such as `.s[0, 2]`, `.s[(0, 1), 2]`, and `.s[0, 1][0]` (#8762).
+    fn static_del_paths(lhs: &Expr) -> Option<Vec<Vec<PathStep>>> {
+        if let Some(prefix) = del_slice_run_prefix(lhs) {
+            return Some(vec![prefix]);
+        }
+        match lhs {
+            Expr::Paren(inner) | Expr::Optional(inner) => static_del_paths(inner),
+            Expr::Comma(branches) => {
+                let mut all = Vec::new();
+                for b in branches {
+                    all.extend(static_del_paths(b)?);
+                }
+                Some(all)
+            }
+            Expr::IndexExpr { target, key } => {
+                let Expr::Comma(_) = strip_parens(key) else {
+                    let mut path = Vec::new();
+                    return static_path_steps_each(lhs, false, &mut path).then_some(vec![path]);
+                };
+                let prefixes = static_del_paths(target)?;
+                let mut steps = Vec::new();
+                if !push_static_comma_keys(key, &mut steps) {
+                    return None;
+                }
+                let mut all = Vec::new();
+                for prefix in &prefixes {
+                    for step in &steps {
+                        let mut p = prefix.clone();
+                        p.push(step.clone());
+                        all.push(p);
+                    }
+                }
+                Some(all)
+            }
+            Expr::Pipe(stages) => {
+                let mut paths = vec![Vec::new()];
+                for stage in stages {
+                    let tails = static_del_paths(stage)?;
+                    let mut next = Vec::new();
+                    for prefix in &paths {
+                        for tail in &tails {
+                            let mut p = prefix.clone();
+                            p.extend(tail.iter().cloned());
+                            next.push(p);
+                        }
+                    }
+                    paths = next;
+                }
+                Some(paths)
+            }
+            _ => {
+                let mut path = Vec::new();
+                static_path_steps_each(lhs, false, &mut path).then_some(vec![path])
+            }
+        }
+    }
+
     fn push_at(
         lhs: &Expr,
         kind: WriteKind,
@@ -4993,15 +5090,29 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
         stage: usize,
         out: &mut Vec<WriteTarget>,
     ) -> bool {
+        if kind == WriteKind::Del {
+            let Some(paths) = static_del_paths(lhs) else {
+                return false;
+            };
+            for path in paths {
+                out.push(WriteTarget {
+                    path,
+                    kind,
+                    fresh,
+                    copies,
+                    stage,
+                    appends,
+                    literal_keys: None,
+                    spelled_keys: Vec::new(),
+                });
+            }
+            return true;
+        }
         match lhs {
             Expr::Paren(inner) => push_at(inner, kind, (fresh, copies), appends, stage, out),
-            // `del(.arr[0], .arr[2])` removes both, and each branch is a
-            // path of its own — a generator is only valid on a `del`'s
-            // left, never an assignment's, so this arm is gated on `Del`
-            // rather than accepting `.a, .b = 1`. The one assignment it takes is an append
-            // (`(.a, .b) += "z"`, `(.a, .b) |= . + "z"`, #7070), which writes each branch's own
+            // `(.a, .b) += "z"`, `(.a, .b) |= . + "z"` (#7070): writes each branch's own
             // sequence the same way.
-            Expr::Comma(branches) if kind == WriteKind::Del || appends => branches
+            Expr::Comma(branches) if appends => branches
                 .iter()
                 .all(|b| push_at(b, kind, (fresh, copies), appends, stage, out)),
             _ => {
@@ -5009,14 +5120,8 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                 // #7236: a write of a closed literal reaches every member `.[]` yields, and each
                 // gets the node a literal builds. Nothing else is read through `.[]` here.
                 let each = kind == WriteKind::Set && fresh;
-                // #8461: a `del` that ends at a slice removes the node the slice was taken from.
-                match (kind == WriteKind::Del)
-                    .then(|| del_slice_run_prefix(lhs))
-                    .flatten()
-                {
-                    Some(prefix) => path = prefix,
-                    None if static_path_steps_each(lhs, each, &mut path) => {}
-                    None => return false,
+                if !static_path_steps_each(lhs, each, &mut path) {
+                    return false;
                 }
                 out.push(WriteTarget {
                     path,
@@ -5113,33 +5218,33 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
                 });
                 true
             }
-            // Only a one-path list: yq applies `delpaths` sequentially (a
-            // second index resolves against the already-shortened array, so
-            // `[["arr",0],["arr",2]]` on three elements deletes one, verified
-            // live), which is not the simultaneous set `array_sources` models
-            // for `del(.a, .b)`; a longer list gives up as a non-static write.
+            // yq applies `delpaths` sequentially — each entry sees the document the earlier ones
+            // left behind — which is identical to a pipe of single-path `del` stages (#8762).
+            // `resolve_stage_order` aligns those sequential stages against the pristine document,
+            // so `delpaths([["s",0],["x",0]])` and `delpaths([["s",0],["s",2]])` keep every
+            // surviving node's anchor, alias and comment instead of falling back to positional
+            // lockstep.
             Expr::Builtin(Builtin::DelPaths(paths)) => {
                 let Expr::Array(inner) = paths.as_ref() else {
                     return false;
                 };
                 let items = array_literal_items(inner);
-                let [single] = items.as_slice() else {
-                    return false;
-                };
-                let mut steps = Vec::new();
-                if !literal_path_steps(single, &mut steps) {
-                    return false;
+                for item in items {
+                    let mut steps = Vec::new();
+                    if !literal_path_steps(item, &mut steps) || steps.is_empty() {
+                        return false;
+                    }
+                    out.push(WriteTarget {
+                        path: steps,
+                        kind: WriteKind::Del,
+                        fresh: false,
+                        copies: false,
+                        stage: next_stage(out),
+                        appends: false,
+                        literal_keys: None,
+                        spelled_keys: Vec::new(),
+                    });
                 }
-                out.push(WriteTarget {
-                    path: steps,
-                    kind: WriteKind::Del,
-                    fresh: false,
-                    copies: false,
-                    stage: next_stage(out),
-                    appends: false,
-                    literal_keys: None,
-                    spelled_keys: Vec::new(),
-                });
                 true
             }
             Expr::Identity
@@ -5197,6 +5302,12 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
         return None;
     }
     resolve_spelled_steps(&mut out, doc);
+    if !groups.is_empty() {
+        if out.iter().any(renumbers_array) {
+            resolve_negative_steps(&mut out, doc);
+        }
+        out = redirect_targets_through_aliases(out, groups);
+    }
     resolve_stage_order(out, doc)
 }
 
@@ -5213,10 +5324,18 @@ fn collect_write_targets(expr: &Expr, doc: Option<&OwnedValue>) -> Option<Vec<Wr
 fn resolve_spelled_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) {
     for i in 0..targets.len() {
         for p in 0..targets[i].path.len() {
-            let PathStep::Spelled(idx, text) = &targets[i].path[p] else {
-                continue;
+            let (is_spelled, idx, text) = match &targets[i].path[p] {
+                PathStep::Spelled(idx, text) => (true, *idx, text.clone()),
+                // #4404, #8762: yq reads a decimal-integer string step (`"0"`) as an array index
+                // when deleting from a sequence (`del(.s["0"])`, `delpaths([["s", "0"], ...])`).
+                PathStep::Key(text) if targets[i].kind == WriteKind::Del => {
+                    let Ok(idx) = text.parse::<i64>() else {
+                        continue;
+                    };
+                    (false, idx, text.clone())
+                }
+                _ => continue,
             };
-            let (idx, text) = (*idx, text.clone());
             let container = &targets[i].path[..p];
             let leads = |steps: &[PathStep]| {
                 steps.len() <= container.len()
@@ -5233,12 +5352,19 @@ fn resolve_spelled_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) 
                         && leads(&u.path[..u.path.len() - 1]))
             });
             let known = doc.filter(|_| !moved && !container.contains(&PathStep::Each));
-            let step = match known.and_then(|doc| read_owned_at(doc, container)) {
-                Some(OwnedValue::Object(_)) => {
-                    targets[i].spelled_keys.push(p);
-                    PathStep::Key(text)
+            let resolved = known.and_then(|doc| read_owned_at(doc, container));
+            let step = if is_spelled {
+                match resolved {
+                    Some(OwnedValue::Object(_)) => {
+                        targets[i].spelled_keys.push(p);
+                        PathStep::Key(text)
+                    }
+                    _ => PathStep::Index(idx),
                 }
-                _ => PathStep::Index(idx),
+            } else if matches!(resolved, Some(OwnedValue::Array(_))) {
+                PathStep::Index(idx)
+            } else {
+                continue;
             };
             targets[i].path[p] = step;
         }
@@ -5534,14 +5660,14 @@ fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
 /// `*b`) moved onto the anchor's node (`.base.p[0]`), as the evaluator writes it (#1351, #8548).
 /// A path that ends at the alias stays: it rebinds the position and leaves the anchor alone.
 ///
-/// Left as written where an earlier stage's `del` renumbered a sequence the alias position lies
-/// in: the positions in `groups` are those of the pristine document, and the slot no longer
-/// holds what it did.
+/// Walks stages in execution order, rebasing the live alias groups past each stage's `del`s and
+/// dropping aliases rebound by a `Set` (#8762), so a write after `del(.s[0])` or `delpaths(...)`
+/// still lands on the anchor's moved position before [`resolve_stage_order`] aligns coordinates.
 fn redirect_targets_through_aliases(
     mut targets: Vec<WriteTarget>,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
 ) -> Vec<WriteTarget> {
-    if groups.is_empty() {
+    if groups.is_empty() || targets.is_empty() {
         return targets;
     }
     let as_value = |step: &PathStep| match step {
@@ -5554,55 +5680,156 @@ fn redirect_targets_through_aliases(
         OwnedValue::Int(slot) => Some(PathStep::Index(*slot)),
         _ => None,
     };
-    let renumberers: Vec<(usize, Vec<PathStep>)> = targets
-        .iter()
-        .filter(|d| renumbers_array(d))
-        .map(|d| (d.stage, d.path[..d.path.len() - 1].to_vec()))
-        .collect();
+    let mut live_groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = groups.to_vec();
+    let mut invalidated_arrays: Vec<Vec<OwnedValue>> = Vec::new();
     let hops: usize = groups
         .iter()
         .map(|(_, aliases)| aliases.len())
         .sum::<usize>()
         + 1;
-    for target in &mut targets {
-        'hops: for _ in 0..hops {
+
+    let mut start = 0;
+    while start < targets.len() {
+        let stage = targets[start].stage;
+        let mut end = start + 1;
+        while end < targets.len() && targets[end].stage == stage {
+            end += 1;
+        }
+
+        // 1. Redirect every target in this stage through the currently live alias groups.
+        for target in &mut targets[start..end] {
+            'hops: for _ in 0..hops {
+                let Some(values) = target
+                    .path
+                    .iter()
+                    .map(as_value)
+                    .collect::<Option<Vec<OwnedValue>>>()
+                else {
+                    break;
+                };
+                for cut in 1..values.len() {
+                    let Some((anchor, _)) = live_groups
+                        .iter()
+                        .find(|(_, aliases)| aliases.iter().any(|a| a[..] == values[..cut]))
+                    else {
+                        continue;
+                    };
+                    if invalidated_arrays
+                        .iter()
+                        .any(|array| cut >= array.len() && values[..array.len()] == array[..])
+                    {
+                        break 'hops;
+                    }
+                    let Some(head) = anchor
+                        .iter()
+                        .map(as_step)
+                        .collect::<Option<Vec<PathStep>>>()
+                    else {
+                        break 'hops;
+                    };
+                    target.path.splice(..cut, head);
+                    continue 'hops;
+                }
+                break;
+            }
+        }
+
+        // 2. Advance `live_groups` past this stage's rebinds and deletions for later stages.
+        let mut removed_keys: Vec<(Vec<OwnedValue>, String)> = Vec::new();
+        let mut array_mentions: Vec<(Vec<OwnedValue>, Vec<usize>)> = Vec::new();
+        for target in &targets[start..end] {
             let Some(values) = target
                 .path
                 .iter()
                 .map(as_value)
                 .collect::<Option<Vec<OwnedValue>>>()
             else {
-                break;
+                continue;
             };
-            for cut in 1..values.len() {
-                let Some((anchor, _)) = groups
-                    .iter()
-                    .find(|(_, aliases)| aliases.iter().any(|a| a[..] == values[..cut]))
-                else {
-                    continue;
-                };
-                let moved = renumberers.iter().any(|(stage, array)| {
-                    *stage < target.stage
-                        && target.path.len() >= array.len()
-                        && target.path[..array.len().min(cut)] == array[..array.len().min(cut)]
-                        && array.len() <= cut
-                });
-                if moved {
-                    break 'hops;
+            match target.kind {
+                WriteKind::Set => {
+                    // Rebinding an alias position detaches it for later stages.
+                    for (_, aliases) in &mut live_groups {
+                        aliases.retain(|a| a[..] != values[..]);
+                    }
+                    live_groups.retain(|(_, aliases)| !aliases.is_empty());
                 }
-                let Some(head) = anchor
-                    .iter()
-                    .map(as_step)
-                    .collect::<Option<Vec<PathStep>>>()
-                else {
-                    break 'hops;
-                };
-                target.path.splice(..cut, head);
-                continue 'hops;
+                WriteKind::Del => {
+                    let Some((last, parent)) = values.split_last() else {
+                        live_groups.clear();
+                        break;
+                    };
+                    match last {
+                        OwnedValue::String(key) => {
+                            removed_keys.push((parent.to_vec(), key.to_string()));
+                        }
+                        OwnedValue::Int(slot) if *slot < 0 => {
+                            let parent_vec = parent.to_vec();
+                            if !invalidated_arrays.contains(&parent_vec) {
+                                invalidated_arrays.push(parent_vec);
+                            }
+                        }
+                        OwnedValue::Int(slot) => {
+                            let slot = *slot as usize;
+                            match array_mentions.iter_mut().find(|(a, _)| a[..] == parent[..]) {
+                                Some((_, slots)) => slots.push(slot),
+                                None => array_mentions.push((parent.to_vec(), vec![slot])),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            break;
         }
+
+        if !removed_keys.is_empty() || !array_mentions.is_empty() {
+            let array_removals: Vec<(Vec<OwnedValue>, Vec<usize>)> = array_mentions
+                .into_iter()
+                .map(|(array, slots)| (array, effective_removals(&slots)))
+                .collect();
+            let rebase_one = |path: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
+                let mut out = path.to_vec();
+                for (container, key) in &removed_keys {
+                    if path.len() > container.len() && path[..container.len()] == container[..] {
+                        if let OwnedValue::String(k) = &path[container.len()] {
+                            if k.as_str() == key {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                for (container, removed) in &array_removals {
+                    if path.len() > container.len() && path[..container.len()] == container[..] {
+                        if let OwnedValue::Int(slot) = &path[container.len()] {
+                            let Ok(slot_u) = usize::try_from(*slot) else {
+                                continue;
+                            };
+                            if removed.binary_search(&slot_u).is_ok() {
+                                return None;
+                            }
+                            let shift = removed.partition_point(|&r| r < slot_u);
+                            if shift > 0 {
+                                out[container.len()] = OwnedValue::Int((slot_u - shift) as i64);
+                            }
+                        }
+                    }
+                }
+                Some(out)
+            };
+            live_groups = live_groups
+                .into_iter()
+                .filter_map(|(def, aliases)| {
+                    let new_def = rebase_one(&def)?;
+                    let new_aliases: Vec<Vec<OwnedValue>> =
+                        aliases.into_iter().filter_map(|a| rebase_one(&a)).collect();
+                    (!new_aliases.is_empty()).then_some((new_def, new_aliases))
+                })
+                .collect();
+        }
+
+        start = end;
     }
+
     targets
 }
 
@@ -14033,21 +14260,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
     // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
     // `"0"`). Asked under the alias table above, as the evaluator asks it.
+    let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _)| groups.as_slice());
     let write_targets = presentation_sync_ctx
         .as_ref()
         .and_then(|(pristine, _)| {
-            collect_write_targets(expr, Some(pristine)).or_else(|| {
+            collect_write_targets_with_aliases(expr, Some(pristine), alias_groups).or_else(|| {
                 let placeholder = jq::yq_unread_rhs_write(expr, pristine)?;
-                collect_write_targets(&placeholder, Some(pristine))
+                collect_write_targets_with_aliases(&placeholder, Some(pristine), alias_groups)
             })
         })
         .unwrap_or_default();
-    // #8548: the evaluator writes a path that goes through an alias into the anchor's node, so the
-    // reconcile has to look for the write there too.
-    let write_targets = match &alias_sync_ctx {
-        Some((_, groups, _)) => redirect_targets_through_aliases(write_targets, groups),
-        None => write_targets,
-    };
     // #4856: a query that is itself a `,` is answered branch by branch (see
     // `top_level_comma_branches`), so a node among computed values keeps its presentation.
     let comma_branches = top_level_comma_branches(expr);
@@ -14319,9 +14541,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             }
         }
     };
+    let alias_rebased;
     let mut docs = match comma_branches {
         None => {
             let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
+            alias_rebased = alias_identity::was_rebased();
             drop(alias_identity_guard.take());
             convert(sink, result)
         }
@@ -14344,6 +14568,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     break;
                 }
             }
+            alias_rebased = alias_identity::was_rebased();
             drop(alias_identity_guard.take());
             Ok(if failed { Vec::new() } else { all })
         }
@@ -14451,11 +14676,17 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    if let Some((pristine, groups, merged)) = alias_sync_ctx {
-        if let Ok(docs) = &mut docs {
-            for (value, _comments) in docs.iter_mut() {
-                sync_merged_members(value, pristine, merged);
-                sync_aliased_paths(value, pristine, groups);
+    // When `alias_identity` rebased past a `del`/`delpaths` during evaluation (#8762), every write
+    // has already been mirrored against the live rebased positions; running the pristine-coordinate
+    // fallback here would read stale positions and risk overwriting an item that shifted into an
+    // anchor's old index.
+    if !alias_rebased {
+        if let Some((pristine, groups, merged)) = alias_sync_ctx {
+            if let Ok(docs) = &mut docs {
+                for (value, _comments) in docs.iter_mut() {
+                    sync_merged_members(value, pristine, merged);
+                    sync_aliased_paths(value, pristine, groups);
+                }
             }
         }
     }
@@ -24049,12 +24280,21 @@ mod tests {
         assert_eq!(targets_of(&delpaths(Expr::Identity)), None);
         // `delpaths`' own list holds a path that isn't an array literal.
         assert_eq!(targets_of(&delpaths(array_of(vec![Expr::Identity]))), None);
-        // `delpaths` accepts only exactly one path per call.
+        // `delpaths` accepts multiple sequential paths (#8762) and empty `[]`, but rejects an
+        // empty path entry `[[]]` (root delete).
         assert_eq!(
             targets_of(&delpaths(array_of(vec![
                 array_of(vec![str_lit("a")]),
                 array_of(vec![str_lit("b")]),
             ]))),
+            Some(vec![
+                (vec![PathStep::Key("a".into())], WriteKind::Del),
+                (vec![PathStep::Key("b".into())], WriteKind::Del),
+            ])
+        );
+        assert_eq!(targets_of(&delpaths(array_of(vec![]))), Some(vec![]));
+        assert_eq!(
+            targets_of(&delpaths(array_of(vec![array_of(vec![])]))),
             None
         );
         // A path item that is neither a string nor an integer key.
@@ -24065,6 +24305,130 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// #8762: comma-index `del(.s[0, 2])` and stage-ordered alias redirection across `del`s.
+    #[test]
+    fn del_comma_index_and_rebased_alias_targets_8762() {
+        let parsed = jq::parse("del(.s[0, 2])").unwrap();
+        assert_eq!(
+            targets_of(&parsed),
+            Some(vec![
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(0)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(2)],
+                    WriteKind::Del
+                ),
+            ])
+        );
+        let non_static = jq::parse("del(.s[0, .i])").unwrap();
+        assert_eq!(targets_of(&non_static), None);
+        let nested_comma = jq::parse("del(.s[(0, 1), 2])").unwrap();
+        assert_eq!(
+            targets_of(&nested_comma),
+            Some(vec![
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(0)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(1)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(2)],
+                    WriteKind::Del
+                ),
+            ])
+        );
+        let str_comma = jq::parse(r#"del(.m["a", "b"])"#).unwrap();
+        assert_eq!(
+            targets_of(&str_comma),
+            Some(vec![
+                (
+                    vec![PathStep::Key("m".into()), PathStep::Key("a".into())],
+                    WriteKind::Del
+                ),
+                (
+                    vec![PathStep::Key("m".into()), PathStep::Key("b".into())],
+                    WriteKind::Del
+                ),
+            ])
+        );
+        let spelled_comma = Expr::Builtin(Builtin::Del(Box::new(Expr::IndexExpr {
+            target: Box::new(Expr::Field("s".into())),
+            key: Box::new(Expr::Comma(vec![
+                Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(1), "0x1".into())),
+                Expr::Literal(Literal::Int(-1)),
+            ])),
+        })));
+        assert!(targets_of(&spelled_comma).is_some());
+
+        // Stage-ordered alias redirection: `del(.s[0]) | .s[2][0] = 9` over `s: [5, &a [1, 2], 3, *a]`
+        // rebases `&a` (`s[1]` -> `s[0]`) and `*a` (`s[3]` -> `s[2]`) before redirecting stage 1's
+        // `.s[2][0]` onto `.s[0][0]`.
+        let expr = jq::parse("del(.s[0]) | .s[2][0] = 9").unwrap();
+        let groups = vec![(
+            vec![OwnedValue::String("s".into()), OwnedValue::Int(1)],
+            vec![vec![OwnedValue::String("s".into()), OwnedValue::Int(3)]],
+        )];
+        let targets = collect_write_targets_with_aliases(&expr, None, &groups).unwrap();
+        let summary: Vec<(Vec<PathStep>, WriteKind)> =
+            targets.into_iter().map(|t| (t.path, t.kind)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(0)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![
+                        PathStep::Key("s".into()),
+                        PathStep::Index(0),
+                        PathStep::Index(0),
+                    ],
+                    WriteKind::Set
+                ),
+            ]
+        );
+
+        // Multiple deletions in one stage (`del(.s[0], .s[2]) | .s[1][0] = 9`), object-key
+        // deletion (`del(.a) | .b.p = 9`), root deletion (`del(.) | .b.p = 9`), and an unresolved
+        // negative `del` that invalidates the array for later redirects.
+        let multi = jq::parse("del(.s[0], .s[2]) | .s[1][0] = 9").unwrap();
+        let multi_targets = collect_write_targets_with_aliases(&multi, None, &groups).unwrap();
+        assert_eq!(
+            multi_targets.last().unwrap().path,
+            vec![
+                PathStep::Key("s".into()),
+                PathStep::Index(0),
+                PathStep::Index(0),
+            ]
+        );
+        let obj_groups = vec![(
+            vec![OwnedValue::String("a".into())],
+            vec![vec![OwnedValue::String("b".into())]],
+        )];
+        let del_obj = jq::parse("del(.a) | .b.p = 9").unwrap();
+        let del_obj_targets =
+            collect_write_targets_with_aliases(&del_obj, None, &obj_groups).unwrap();
+        assert_eq!(
+            del_obj_targets.last().unwrap().path,
+            vec![PathStep::Key("b".into()), PathStep::Key("p".into())]
+        );
+        let del_root = jq::parse("del(.) | .b.p = 9").unwrap();
+        let del_root_targets =
+            collect_write_targets_with_aliases(&del_root, None, &obj_groups).unwrap();
+        assert_eq!(
+            del_root_targets.last().unwrap().path,
+            vec![PathStep::Key("b".into()), PathStep::Key("p".into())]
+        );
+        let neg_expr = jq::parse("del(.s[-1]) | .s[3][0] = 9").unwrap();
+        assert!(collect_write_targets_with_aliases(&neg_expr, None, &groups).is_none());
     }
 
     /// A plain `Literal::Int` path item -- reachable from a leading-zero
