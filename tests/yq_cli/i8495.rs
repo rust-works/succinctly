@@ -35,6 +35,8 @@ const SEQ_IN_ROOT: &str =
 /// Root sequences containing anchored mappings and aliases.
 const ALIAS_DOC1: &str = "- &a\n  k: 1\n- *a\n---\n- &b\n  k: 2\n- *b\n";
 const ALIAS_DOC2: &str = "- &c\n  k: 3\n- *c\n---\n- &d\n  k: 4\n- *d\n";
+const NESTED_ALIAS_DOC: &str = "- &a\n  k: 1\n- m: *a\n---\n- &b\n  k: 2\n- m: *b\n";
+const ALIAS_OFFSET_DOC: &str = "- &a\n  k: 1\n- z\n- *a\n---\n- &b\n  k: 2\n- z\n- *b\n";
 const ARRAY_ALIAS_DOC: &str = "- &a [10, 20]\n- *a\n---\n- &b [30, 40]\n- *b\n";
 
 fn json(filter: &str, input: &str) -> Result<(String, String, i32)> {
@@ -423,5 +425,322 @@ fn root_slice_alias_member_reattaches_on_dereference_8495() -> Result<()> {
         (stdout.as_str(), stderr.as_str(), code),
         ("[10,0,1]\n[10,0,1]\n[30,0,4]\n[30,1,4]\n", "", 0)
     );
+    Ok(())
+}
+
+#[test]
+fn root_slice_unions_depth_optional_and_origin_preservation_8495() -> Result<()> {
+    for (doc, filter, expected) in [
+        // Ambient NodeOrigin fields survive detachment and alias re-attachment inside unions.
+        (
+            ALIAS_DOC1,
+            ".[1:] | .[0] | ((.k | . + 0 | document_index), 1)",
+            "0\n1\n1\n1\n",
+        ),
+        // Depth > 1 inside root-slice members stays detached across unions and computed slices.
+        (
+            MAP_IN_ROOT,
+            ".[1:] | .[0] | .b | (., document_index)",
+            "2\n0\n4\n0\n",
+        ),
+        (
+            MAP_IN_ROOT,
+            ".[1:] | .[] | .b | (., document_index)",
+            "2\n0\n4\n0\n",
+        ),
+        (
+            MAP_IN_ROOT,
+            ".[1:] | .[0] | (.b | (., document_index))",
+            "2\n0\n4\n0\n",
+        ),
+        (
+            MAP_IN_ROOT,
+            ".[(1+0):] | .[0] | .b | (., document_index)",
+            "2\n0\n4\n0\n",
+        ),
+        // Optional `?` steps preserve root-slice detachment.
+        (
+            D2,
+            ".[1:] | .[0]? | (., document_index)",
+            "\"y\"\n0\n\"w\"\n0\n",
+        ),
+        (
+            D2,
+            ".[1:] | .[]? | (., document_index)",
+            "\"y\"\n0\n\"w\"\n0\n",
+        ),
+        (
+            D2,
+            ".[1:]? | (., document_index)",
+            "[\"y\"]\n0\n[\"w\"]\n0\n",
+        ),
+        // Mixed alias / non-alias unions re-attach only the dereferenced alias branches.
+        (
+            ALIAS_DOC1,
+            ".[1:] | .[] | (.k, .) | document_index",
+            "0\n0\n1\n0\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[1:] | .[0] | (.k, .k) | document_index",
+            "0\n0\n1\n1\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[0:2] | .[] | .k | (document_index, file_index)",
+            "0\n0\n0\n0\n0\n1\n0\n0\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+
+    // Depth > 1 under `--eval-all` stays detached too.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ".[1:] | .[0] | .b | (., document_index)",
+        MAP_IN_ROOT,
+        &["ea", "-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2\n4\n0\n0\n", "", 0)
+    );
+
+    // Multi-file union re-attachment preserves file_index and filename.
+    let mut fa1 = NamedTempFile::new()?;
+    let mut fa2 = NamedTempFile::new()?;
+    write!(fa1, "{ALIAS_DOC1}")?;
+    write!(fa2, "{ALIAS_DOC2}")?;
+    let p1 = fa1.path().to_str().expect("utf-8 temp path");
+    let p2 = fa2.path().to_str().expect("utf-8 temp path");
+    let paths = [fa1.path(), fa2.path()];
+    let expected =
+        format!("[0,0,\"{p1}\"]\n1\n[1,0,\"{p1}\"]\n1\n[0,1,\"{p2}\"]\n1\n[1,1,\"{p2}\"]\n1\n");
+    let (stdout, stderr, code) = run_yq_files(
+        ".[1:] | .[0] | ((.k | . + 0 | [document_index, file_index, filename]), 1)",
+        &paths,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (expected.as_str(), "", 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn root_slice_bound_variables_preserve_their_own_origin_8495() -> Result<()> {
+    for (filter, expected) in [
+        // Bound attached variable `$orig` does not inherit downstream root-slice detachment.
+        (
+            ".[0] as $orig | .[1:] | .[0] | [$orig | document_index, document_index]",
+            "[0,0]\n[1,0]\n",
+        ),
+        (
+            ".[0] as $orig | .[1:] | .[] | [$orig | document_index, document_index]",
+            "[0,0]\n[1,0]\n",
+        ),
+        (
+            ".[0] as $orig | .[1:] | .[($orig | document_index)] | [., document_index]",
+            "[\"y\",0]\n[null,0]\n",
+        ),
+        // Bound detached variable `$s` stays detached without detaching ambient `.`.
+        (
+            ".[1:] as $s | [document_index, ($s | document_index), ($s[0] | document_index)]",
+            "[0,0,0]\n[1,0,0]\n",
+        ),
+        (".[1:] as $s | $s | document_index", "0\n0\n"),
+        (
+            ".[1:] as $s | $s | .[] | [., document_index]",
+            "[\"y\",0]\n[\"w\",0]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, D2)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn root_slice_compound_and_nested_alias_reattachment_8495() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            NESTED_ALIAS_DOC,
+            ".[1:] | .[0] | .m.k | document_index",
+            "0\n1\n",
+        ),
+        (
+            NESTED_ALIAS_DOC,
+            ".[1:] | .[] | .m.k | document_index",
+            "0\n1\n",
+        ),
+        (
+            NESTED_ALIAS_DOC,
+            ".[1:] | .[0] | (.m | .k) | document_index",
+            "0\n1\n",
+        ),
+        (
+            NESTED_ALIAS_DOC,
+            ".[1:] | .[0].m.k | document_index",
+            "0\n1\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[1:] | .[0] | (.k | .) | document_index",
+            "0\n1\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[1:] | .[0] | (.k | [key, document_index])",
+            "[\"k\",0]\n[\"k\",1]\n",
+        ),
+        (ALIAS_DOC1, ".[1:] | (.[0] | .k | document_index)", "0\n1\n"),
+        (
+            ALIAS_DOC1,
+            ".[1:][(0+0)][(\"k\" + \"\")] | document_index",
+            "0\n1\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[1:] | .[0] | (\"k\" as $k | .[$k]) | document_index",
+            "0\n1\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[0:2] | .[1:] | .[0] | .k | document_index",
+            "0\n1\n",
+        ),
+        (
+            ALIAS_DOC1,
+            ".[0:2] | .[1:] | .[] | .k | document_index",
+            "0\n1\n",
+        ),
+        (
+            ALIAS_OFFSET_DOC,
+            ".[1:] | .[1] | (.k | [key, path, document_index])",
+            "[\"k\",[0,\"k\"],0]\n[\"k\",[0,\"k\"],1]\n",
+        ),
+        (
+            ALIAS_OFFSET_DOC,
+            ".[1:] | .[1] | [key, path, document_index]",
+            "[1,[1],0]\n[1,[1],0]\n",
+        ),
+        (
+            ARRAY_ALIAS_DOC,
+            ".[1:][(0+0)][(0+0)] | document_index",
+            "0\n1\n",
+        ),
+        (
+            ARRAY_ALIAS_DOC,
+            ".[1:] | .[0] | (.[0] | .) | document_index",
+            "0\n1\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+
+    let mut fa1 = NamedTempFile::new()?;
+    let mut fa2 = NamedTempFile::new()?;
+    write!(fa1, "{ALIAS_DOC1}")?;
+    write!(fa2, "{ALIAS_DOC2}")?;
+    let p1 = fa1.path().to_str().expect("utf-8 temp path");
+    let p2 = fa2.path().to_str().expect("utf-8 temp path");
+    let paths = [fa1.path(), fa2.path()];
+    let expected = format!("[0,\"{p1}\"]\n[0,\"{p1}\"]\n[1,\"{p2}\"]\n[1,\"{p2}\"]\n");
+    let (stdout, stderr, code) = run_yq_files(
+        ".[1:] | .[0] | (.k | [file_index, filename])",
+        &paths,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (expected.as_str(), "", 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn root_slice_non_pipe_wrappers_and_write_rhs_8495() -> Result<()> {
+    for (doc, filter, expected) in [
+        // Alternative `//`, `as`, and binary operators preserve detachment from root slices.
+        (D2, "(false // (.[1:] | .[])) | document_index", "0\n0\n"),
+        (D2, "(false // .[1:]) | document_index", "0\n0\n"),
+        (D2, "(false // .[1:][(0+0)]) | document_index", "0\n0\n"),
+        (D2, "(1 as $i | .[$i:]) | document_index", "0\n0\n"),
+        (D2, "(. as $r | $r[1:]) | document_index", "0\n0\n"),
+        (D2, "(.[1:] + [\"q\"]) | document_index", "0\n0\n"),
+        (D2, "(.[1:] == [\"y\"]) | document_index", "0\n0\n"),
+        // Non-slice binary controls keep the document's number.
+        (D2, "(.[0] + \"!\") | document_index", "0\n1\n"),
+        (D2, "(.[0] == \"x\") | document_index", "0\n1\n"),
+        // Root-level `=` and `|=` RHS/filter slices detach.
+        (
+            D2,
+            ".[0] = (.[1:] | .[0] | document_index)",
+            "[0,\"y\"]\n[0,\"w\"]\n",
+        ),
+        (D2, ". |= (.[1:] | .[0] | document_index)", "0\n0\n"),
+        (
+            D2,
+            ".[0] = (.[1:] | document_index)",
+            "[0,\"y\"]\n[0,\"w\"]\n",
+        ),
+        (
+            D2,
+            ".[0] = (.[1:] | .[] | document_index)",
+            "[0,\"y\"]\n[0,\"w\"]\n",
+        ),
+        // Non-root `|=` and nested `=`/`|=` controls do not detach.
+        (
+            D2,
+            ".[0] |= (.[1:] | document_index)",
+            "[0,\"y\"]\n[1,\"w\"]\n",
+        ),
+        (
+            NESTED_DOC1,
+            ".a |= (.[1:] | .[0] | document_index)",
+            "{\"a\":0}\n{\"a\":1}\n",
+        ),
+        (
+            NESTED_DOC1,
+            ".a[0] = (.a[1:] | .[0] | document_index)",
+            "{\"a\":[0,2,3]}\n{\"a\":[1,\"y\"]}\n",
+        ),
+        (
+            NESTED_DOC1,
+            ".a | (.[0] = (.[1:] | .[0] | document_index))",
+            "[0,2,3]\n[1,\"y\"]\n",
+        ),
+        (
+            NESTED_DOC1,
+            ".a | (. |= (.[1:] | .[0] | document_index))",
+            "0\n1\n",
+        ),
+        (
+            NESTED_DOC1,
+            ".a[0:2] | .[1:] | .[0] | document_index",
+            "0\n1\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
     Ok(())
 }

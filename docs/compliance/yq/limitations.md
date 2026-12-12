@@ -1420,7 +1420,7 @@ It answers the document the evaluation is in.
 That is what a node a write produced keeps in yq (`.x = 5 | document_index` is `0` then `1` over a two-document file), and so does an absent key (`.zz | document_index`).
 It is not what a node the filter builds has: `[.x] | document_index`, `"s" | document_index`, `to_entries | .[0] | document_index` and `with_entries(.) | document_index` are `0` in yq, and the number of the document here.
 A `load()`ed document is the same gap from the other side: `load("f2.yaml") | document_index` is `0` in yq, and the number of the document being read here.
-A node a cursor still places keeps its own number.
+A node a cursor still places keeps its own number, except a slice of a document's root sequence (`.[1:]` and its direct or non-alias descendants), which is detached in yq (`document_index` / `file_index` = `0`, `filename` = `""`, unless dereferencing an alias re-attaches it to its anchor's document; #8495).
 
 ### `. as $x | [$x]` under `--eval-all` collects one copy per document, not one per binding (#2427)
 
