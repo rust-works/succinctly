@@ -87,11 +87,11 @@ use super::eval::{
     streams_unbounded, substitute_bound_var_from, substitute_deferred_var, substitute_vars,
     suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text,
     try_compare_op, try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty,
-    yq_assign_rhs_document, yq_bool_null_key_into_null, yq_construction_key, yq_dedup_key,
-    yq_empty_context_reemit, yq_empty_input_reemit, yq_empty_left_skips_right,
-    yq_empty_operand_output, yq_field_index_on_scalar_is_empty, yq_first_of_each_key,
-    yq_index_key_is_numeric, yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check,
-    yq_negative_index_error, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
+    yq_assign_rhs_document, yq_construction_key, yq_dedup_key, yq_empty_context_reemit,
+    yq_empty_input_reemit, yq_empty_left_skips_right, yq_empty_operand_output,
+    yq_field_index_on_scalar_is_empty, yq_first_of_each_key, yq_index_key_is_numeric,
+    yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check, yq_negative_index_error,
+    yq_non_numeric_mapping_key_text, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
     yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in,
     yq_together_rhs, BinaryFanoutRules, ComputedSliceBound, Control, Demand, EmptyOperandOp,
     EvalError, EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd,
@@ -35953,7 +35953,11 @@ fn index_one_generic<S: EvalSemantics, V: DocumentValue>(
             Ok(Some(c)) => return GenericResult::OneCursor(c),
             Ok(None) => {
                 if !yq_index_key_is_numeric(key) {
-                    return GenericResult::Owned(OwnedValue::Null);
+                    return if yq_absent_key_read_is_empty::<S>() {
+                        GenericResult::None
+                    } else {
+                        GenericResult::Owned(OwnedValue::Null)
+                    };
                 }
             }
             Err(err) => return GenericResult::Error(err),
@@ -36101,9 +36105,14 @@ fn index_one_generic<S: EvalSemantics, V: DocumentValue>(
         {
             GenericResult::None
         }
-        // #4087: yq reads a boolean or `null` key on `null` as `null`.
-        _ if target_is_null() && yq_bool_null_key_into_null::<S>(key) => {
-            GenericResult::Owned(OwnedValue::Null)
+        // #4087/#8490: yq reads a boolean, `null`, array, or object key on `null` as `null`
+        // (or nothing in a read-only context).
+        _ if target_is_null() && yq_non_numeric_mapping_key_text::<S>(key).is_some() => {
+            if yq_absent_key_read_is_empty::<S>() {
+                GenericResult::None
+            } else {
+                GenericResult::Owned(OwnedValue::Null)
+            }
         }
         _ if optional => GenericResult::None,
         _ => GenericResult::Error(EvalError::cannot_index(target.type_name(), key)),
@@ -45691,7 +45700,12 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                     Err(control) => return walk_error.stop(control), // patchcov: coverage tolerate-line reason="defensive: the Field step on a member the lookup just found raises only for a malformed member or the walk-depth guard, which no test document reaches through a spelled bracket (#8070)"
                 }
             }
-            match path_component_step_expr(&component) {
+            match path_component_step_expr(&component).or_else(|| {
+                (path_node_type_name::<V>(&tpos.node) != "array")
+                    .then(|| yq_non_numeric_mapping_key_text::<S>(&component))
+                    .flatten()
+                    .map(|t| Expr::Field(String::from(t)))
+            }) {
                 Some(step) => {
                     let step = if bracket_optional {
                         Expr::Optional(Box::new(step))
@@ -56100,6 +56114,9 @@ fn owned_index_component<S: EvalSemantics>(target: &OwnedValue, key: OwnedValue)
             if *i < 0 && resolved >= 0 {
                 return OwnedValue::Int(resolved);
             }
+        }
+        if let Some(text) = yq_non_numeric_mapping_key_text::<S>(&key) {
+            return OwnedValue::String(text.into());
         }
     }
     key
