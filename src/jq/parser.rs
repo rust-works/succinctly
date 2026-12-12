@@ -1050,10 +1050,76 @@ fn yq_bare_first_after_operand(input: &str, owner: YqMinusOwner, position: usize
     yq_unary_minus(input, Some(owner), position)
 }
 
-/// One link of yq's right-folding arithmetic level ([`Parser::parse_yq_arithmetic`]).
+/// yq v4.53.3's error when `as` is evaluated outside a direct `|` or `ireduce` parent (#8003).
+const YQ_AS_NEEDS_PIPE_ERROR: &str = "must use variable with a pipe, e.g. `exp as $x | ...`";
+
+/// Build `Expr::Error(Some(msg // discarded))` so the runtime error raises `msg` without
+/// evaluating `discarded` (the non-empty string literal `msg` is truthy), still re-emits over an
+/// empty context (`yq_empty_context_reemit_in` sees `Expr::Error(Some(Alternative(Lit, _)))`),
+/// and still keeps `discarded` in the AST so the resolver rejects any undefined function call in
+/// it (#8003).
+#[cold]
+#[inline(never)]
+fn yq_error_with_discarded(msg: &str, discarded: Expr) -> Expr {
+    Expr::Error(Some(Box::new(Expr::Alternative(
+        Box::new(Expr::Literal(Literal::String(msg.into()))),
+        Box::new(discarded),
+    ))))
+}
+
+/// One link of yq's right-folding arithmetic level ([`Parser::parse_yq_arithmetic`]):
+/// `+ - * / % //` and `*=` (all precedence 42 in `pkg/yqlib/operation.go` at v4.53.3; #5630, #8003).
 enum YqArithLink {
     Arith(ArithOp),
     Alternative,
+    MulAssign(MergeFlags),
+}
+
+/// The yq precedence-40 operator at the top of an expression built by
+/// [`Parser::parse_assignment_level`] (#8003). In yq v4.53.3 (`pkg/yqlib/operation.go`), these
+/// share precedence 40 with `as` and associate to the right (`expression_postfix.go` pops only a
+/// strictly higher precedence), so `A OP B as $x ireduce (...)` parses with `OP` as `ireduce`'s
+/// left operand, which `reduceOperator` refuses with
+/// `reduce must be given a variables assignment, got <NAME> instead`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YqFortyOp {
+    Assign,
+    AddAssign,
+    SubtractAssign,
+    Equals,
+    NotEquals,
+    Compare,
+    AssignComment,
+    AssignTag,
+    AssignStyle,
+    AssignAnchor,
+    AssignAlias,
+}
+
+impl YqFortyOp {
+    fn from_compare_op(op: CompareOp) -> Self {
+        match op {
+            CompareOp::Eq => Self::Equals,
+            CompareOp::Ne => Self::NotEquals,
+            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => Self::Compare,
+        }
+    }
+
+    fn yq_name(self) -> &'static str {
+        match self {
+            Self::Assign => "ASSIGN",
+            Self::AddAssign => "ADD_ASSIGN",
+            Self::SubtractAssign => "SUBTRACT_ASSIGN",
+            Self::Equals => "EQUALS",
+            Self::NotEquals => "NOT_EQUALS",
+            Self::Compare => "COMPARE",
+            Self::AssignComment => "ASSIGN_COMMENT",
+            Self::AssignTag => "ASSIGN_TAG",
+            Self::AssignStyle => "ASSIGN_STYLE",
+            Self::AssignAnchor => "ASSIGN_ANCHOR",
+            Self::AssignAlias => "ASSIGN_ALIAS",
+        }
+    }
 }
 
 /// [`Parser::pair_group_budget`]'s starting value (#4185).
@@ -2954,6 +3020,24 @@ struct Parser<'a> {
     /// over comments without recording one, and [`Self::claim_yq_semicolon_owner`] reads this
     /// instead of the text before the cursor.
     last_semicolon_end: usize,
+    /// yq mode (#8003): the outermost precedence-40 operator that [`Self::parse_assignment_level`]
+    /// just built (`=`, `|=`, `+=`, `-=`, `==`, `!=`, `<`/`<=`/`>`/`>=`, or a metadata assignment).
+    /// Cleared after [`Self::parse_assignment_target`] so tighter expressions (including `(...)`
+    /// and `*=` at precedence 42) leave it `None`. Read by [`Self::parse_binding`] when `ireduce`
+    /// follows.
+    yq_forty_op: Option<YqFortyOp>,
+    /// yq mode (#8003): true while parsing the right side of a precedence-40 operator
+    /// ([`Self::parse_yq_forty_group_operand`]), cleared inside [`Self::parse_assignment_target`]
+    /// so parenthesised expressions start fresh. While true, `as` is parsed inside the precedence-40
+    /// group (matching yq's right-associative precedence 40) rather than waiting for
+    /// [`Self::parse_binding`].
+    in_yq_forty_rhs: bool,
+    /// yq mode (#8003): true if the last precedence-40 expression parsed by
+    /// [`Self::parse_assignment_level`] contained a nested `as` binding inside its right-hand
+    /// side (directly or through chained precedence-40 operators like `==` or `=`). Cleared after
+    /// [`Self::parse_assignment_target`] so parenthesised expressions do not leak it. Read by
+    /// [`Self::try_parse_meta_op`] so metadata assignments propagate yq's `as`-needs-pipe error.
+    yq_forty_saw_as: bool,
 }
 
 /// Where one ordinary function call's identifier begins in the filter source
@@ -3228,15 +3312,27 @@ fn yq_spellings_of(keyword: &str) -> impl Iterator<Item = &'static str> {
 /// leading-`.` handler from swallowing one of these as an ordinary field
 /// name, e.g. `. style = "flow"` addressing the root's own style rather than
 /// a field named `style`).
-const META_OP_KEYWORDS: &[(&str, MetaSlot)] = &[
-    ("line_comment", MetaSlot::LineComment),
-    ("head_comment", MetaSlot::HeadComment),
-    ("foot_comment", MetaSlot::FootComment),
-    ("comments", MetaSlot::Comments),
-    ("style", MetaSlot::Style),
-    ("tag", MetaSlot::Tag),
-    ("anchor", MetaSlot::Anchor),
-    ("alias", MetaSlot::Alias),
+const META_OP_KEYWORDS: &[(&str, MetaSlot, YqFortyOp)] = &[
+    (
+        "line_comment",
+        MetaSlot::LineComment,
+        YqFortyOp::AssignComment,
+    ),
+    (
+        "head_comment",
+        MetaSlot::HeadComment,
+        YqFortyOp::AssignComment,
+    ),
+    (
+        "foot_comment",
+        MetaSlot::FootComment,
+        YqFortyOp::AssignComment,
+    ),
+    ("comments", MetaSlot::Comments, YqFortyOp::AssignComment),
+    ("style", MetaSlot::Style, YqFortyOp::AssignStyle),
+    ("tag", MetaSlot::Tag, YqFortyOp::AssignTag),
+    ("anchor", MetaSlot::Anchor, YqFortyOp::AssignAnchor),
+    ("alias", MetaSlot::Alias, YqFortyOp::AssignAlias),
 ];
 
 /// The variable [`bind_retrying_value_arg`] binds a builtin's argument to. Not spellable in
@@ -4517,6 +4613,9 @@ impl<'a> Parser<'a> {
             yq_minus_owner: None,
             yq_op_at: 0,
             last_semicolon_end: 0,
+            yq_forty_op: None,
+            in_yq_forty_rhs: false,
+            yq_forty_saw_as: false,
         }
     }
 
@@ -13810,7 +13909,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Consume the next link of yq's arithmetic level, if one follows: `+ - * / % //` (and `*`'s
-    /// merge flags). Not the compound assignments (`+=`, `*=`, `//=` ...), which end the level.
+    /// merge flags) and `*=` (precedence 42 in `operation.go` at v4.53.3, #8003). Not the
+    /// precedence-40 or jq-only compound assignments (`+=`, `-=`, `/=`, `%=`, `//=`), which end the
+    /// level.
     ///
     /// A `-` directly followed by a digit is no link (#7998): yq's lexer tries its number tokens
     /// (`-?\d+`, `-?\d+(\.\d+)`, `-?[1-9](\.\d+)?[Ee][-+]?\d+`) before `Subtract`, so it reads
@@ -13821,8 +13922,15 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         self.yq_op_at = self.pos;
         let peek2 = self.peek_str(2);
-        if matches!(peek2, "+=" | "-=" | "*=" | "%=" | "/=") || self.peek_str(3) == "//=" {
+        if matches!(peek2, "+=" | "-=" | "%=" | "/=") || self.peek_str(3) == "//=" {
             return Ok(None);
+        }
+        if peek2 == "*=" {
+            self.next();
+            self.next();
+            let flags = self.scan_merge_flags();
+            self.skip_ws();
+            return Ok(Some(YqArithLink::MulAssign(flags)));
         }
         let Some(c) = self.peek() else {
             return Ok(None);
@@ -13854,17 +13962,28 @@ impl<'a> Parser<'a> {
         Ok(Some(link))
     }
 
-    /// yq mode: `+ - * / % //` are one precedence (42, `operation.go` v4.53.3) and a stack that
+    /// yq mode: `+ - * / % // *=` are one precedence (42, `operation.go` v4.53.3) and a stack that
     /// pops only a strictly higher one, so a chain folds from the right: `2 * 3 + 4` is
-    /// `2 * (3 + 4)`, `10 - 3 - 2` is `10 - (3 - 2)` and `1 // 2 == 2` is `(1 // 2) == 2` (#5630).
-    /// The chain is gathered in a loop and folded afterwards, so its length costs
-    /// [`Self::check_expr_nesting`] and not stack.
+    /// `2 * (3 + 4)`, `10 - 3 - 2` is `10 - (3 - 2)`, `1 // 2 == 2` is `(1 // 2) == 2` (#5630),
+    /// and `.[0] *= .[1] = 5` is `(.[0] *= .[1]) = 5` (#8003). The chain is gathered in a loop and
+    /// folded afterwards, so its length costs [`Self::check_expr_nesting`] and not stack.
     #[inline(never)]
     fn parse_yq_arithmetic(&mut self) -> Result<Expr, ParseError> {
         let mut operands = vec![self.parse_operand()?];
         let mut links = Vec::new();
         let mut claimed = false;
         while let Some(link) = self.take_yq_arithmetic_op()? {
+            if matches!(link, YqArithLink::MulAssign(_))
+                && operands
+                    .last()
+                    .is_some_and(|left| left.key_node_prefix().is_some())
+            {
+                self.release_yq_minus_owner(claimed);
+                return Err(ParseError::new(
+                    "(PATH | key) can only be assigned with = or |= (#6089)",
+                    self.yq_op_at,
+                ));
+            }
             if links.is_empty() {
                 claimed = self.claim_yq_minus_owner(YqMinusOwner::Token(self.yq_op_at));
             }
@@ -13883,6 +14002,9 @@ impl<'a> Parser<'a> {
                     settle: ArithSettleMemo::default(),
                 },
                 YqArithLink::Alternative => Expr::Alternative(Box::new(left), Box::new(folded)),
+                YqArithLink::MulAssign(flags) => self.shadowed_update_assignment(
+                    self.compound_assign(AssignOp::Mul(flags), left, folded),
+                ),
             };
         }
         Ok(folded)
@@ -14109,9 +14231,9 @@ impl<'a> Parser<'a> {
     /// to the ordinary operator checks and any leftover keyword surfaces as
     /// a normal parse error.
     fn try_parse_meta_op(&mut self, left: Expr) -> Result<Result<Expr, Expr>, ParseError> {
-        let Some(&(keyword, slot)) = META_OP_KEYWORDS
+        let Some(&(keyword, slot, forty_op)) = META_OP_KEYWORDS
             .iter()
-            .find(|(kw, slot)| self.matches_keyword(kw) && self.meta_slot_in_mode(*slot))
+            .find(|(kw, slot, _)| self.matches_keyword(kw) && self.meta_slot_in_mode(*slot))
         else {
             return Ok(Err(left));
         };
@@ -14136,9 +14258,36 @@ impl<'a> Parser<'a> {
         };
 
         self.skip_ws();
-        let value = self.parse_alternative()?;
+        let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named(keyword));
+        let value = self.parse_yq_forty_group_operand();
+        self.release_yq_minus_owner(claimed);
+        let value = value?;
+        self.yq_forty_op = Some(forty_op);
+        let target = Self::fold_sum_or_merge_key(left);
+        if self.yq_forty_saw_as {
+            // #8003: `eval_meta_assign` ignores a `MetaAssign`'s RHS on non-plain-write routes
+            // (and `yq_runner` refuses `tag =` when piped), so lower directly when the RHS
+            // contains a nested precedence-40 `as` binding. Evaluation order matches yq v4.53.3:
+            // - all 8 `|=` variants evaluate LHS per-node before RHS (`select(false)` skips RHS);
+            // - comment `=` (`line_comment`/`head_comment`/`foot_comment`/`comments`) evaluates
+            //   LHS before RHS, running RHS even when LHS is empty;
+            // - non-comment `=` (`tag`/`style`/`anchor`/`alias`) evaluates RHS before LHS.
+            if is_update {
+                return Ok(Ok(Expr::Update {
+                    path: Box::new(target),
+                    filter: Box::new(value),
+                }));
+            }
+            let eval_target = Expr::pipe(vec![target, Expr::Builtin(Builtin::Empty)]);
+            let ordered = if forty_op == YqFortyOp::AssignComment {
+                vec![eval_target, value]
+            } else {
+                vec![value, eval_target]
+            };
+            return Ok(Ok(Expr::comma(ordered)));
+        }
         Ok(Ok(Expr::MetaAssign {
-            target: Box::new(Self::fold_sum_or_merge_key(left)),
+            target: Box::new(target),
             slot,
             value: Box::new(value),
             is_update,
@@ -14151,9 +14300,9 @@ impl<'a> Parser<'a> {
     /// whitespace/comments) by `=` or `|=`? Saves and restores `self.pos`
     /// rather than duplicating `skip_ws`'s whitespace/comment rules.
     fn peeks_meta_op_keyword_then_assign(&mut self) -> bool {
-        let Some(&(keyword, _)) = META_OP_KEYWORDS
+        let Some(&(keyword, _, _)) = META_OP_KEYWORDS
             .iter()
-            .find(|(kw, slot)| self.matches_keyword(kw) && self.meta_slot_in_mode(*slot))
+            .find(|(kw, slot, _)| self.matches_keyword(kw) && self.meta_slot_in_mode(*slot))
         else {
             return false;
         };
@@ -14186,18 +14335,27 @@ impl<'a> Parser<'a> {
     }
 
     /// An operand of an assignment operator, or its left side: in jq mode everything tighter than
-    /// `//`, which ends it ([`Self::parse_assignment`]); in yq mode an alternative-level expression.
+    /// `//`, which ends it ([`Self::parse_assignment`]); in yq mode the rest of the precedence-40
+    /// group.
     fn parse_assignment_operand(&mut self) -> Result<Expr, ParseError> {
+        self.parse_assignment_operand_with_as(true)
+    }
+
+    /// [`Self::parse_assignment_operand`] with `track_as`: true for yq's own precedence-40
+    /// operators and false for jq-only `--jq-extensions` operators (`//=`, `/=`, `%=`) that do
+    /// not exist in yq's precedence table (#8003). Single helper so `parse_assignment_level`'s
+    /// compound-assignment branch keeps one `?` slot (#6981).
+    fn parse_assignment_operand_with_as(&mut self, track_as: bool) -> Result<Expr, ParseError> {
         if self.mode == ParserMode::Jq {
             self.parse_or()
         } else {
-            self.parse_yq_forty_group_operand()
+            self.parse_yq_forty_group_operand_inner(track_as)
         }
     }
 
     /// yq mode: the right side of an assignment or comparison is the rest of the precedence-40
-    /// group (`= |= += == < ...`, which fold from the right, #5630), so it recurses into
-    /// [`Self::parse_assignment_level`]. Charged against the nesting limit like any nested
+    /// group (`= |= += -= == < ... as`, which fold from the right, #5630, #8003), so it recurses
+    /// into [`Self::parse_assignment_level`]. Charged against the nesting limit like any nested
     /// expression, and kept out of line so the recursive frame stays small.
     ///
     /// Each step is charged [`YQ_FORTY_GROUP_WEIGHT`] levels, not one: unlike the arithmetic and
@@ -14205,25 +14363,34 @@ impl<'a> Parser<'a> {
     /// [`Self::parse_assignment_level`] frame, and a debug build's 2 MiB test stack overflowed on
     /// a 5,000-link `==` chain at the plain limit (ARM64 CI, #5630). A chain of more than
     /// `MAX_EXPR_DEPTH / YQ_FORTY_GROUP_WEIGHT` comparisons or assignments is a parse error.
-    #[inline(never)]
     fn parse_yq_forty_group_operand(&mut self) -> Result<Expr, ParseError> {
+        self.parse_yq_forty_group_operand_inner(true)
+    }
+
+    #[inline(never)]
+    fn parse_yq_forty_group_operand_inner(&mut self, track_as: bool) -> Result<Expr, ParseError> {
         self.check_expr_nesting(YQ_FORTY_GROUP_WEIGHT)?;
         let claimed = self.claim_yq_minus_owner(YqMinusOwner::Token(self.yq_op_at));
+        let prev_in_rhs = core::mem::replace(&mut self.in_yq_forty_rhs, track_as);
         self.expr_depth += YQ_FORTY_GROUP_WEIGHT;
         let result = self.parse_assignment_level();
         self.expr_depth -= YQ_FORTY_GROUP_WEIGHT;
+        self.in_yq_forty_rhs = prev_in_rhs;
         self.release_yq_minus_owner(claimed);
         result
     }
 
     /// The left side of an assignment or comparison: everything tighter than the precedence-40
-    /// group. In yq mode that is the arithmetic level (which holds `//`); in jq mode everything
-    /// tighter than `//` ([`Self::parse_assignment`]).
+    /// group. In yq mode that is the arithmetic level (which holds `//` and `*=`); in jq mode
+    /// everything tighter than `//` ([`Self::parse_assignment`]).
     fn parse_assignment_target(&mut self) -> Result<Expr, ParseError> {
         if self.mode == ParserMode::Jq {
             self.parse_or()
         } else {
-            self.parse_additive()
+            let prev_in_rhs = core::mem::replace(&mut self.in_yq_forty_rhs, false);
+            let result = self.parse_yq_arithmetic();
+            self.in_yq_forty_rhs = prev_in_rhs;
+            result
         }
     }
 
@@ -14232,11 +14399,36 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_yq_comparison_tail(&mut self, left: Expr, op: CompareOp) -> Result<Expr, ParseError> {
         let right = self.parse_yq_forty_group_operand()?;
+        self.yq_forty_op = Some(YqFortyOp::from_compare_op(op));
         Ok(Expr::Compare {
             op,
             left: Box::new(left),
             right: Box::new(right),
         })
+    }
+
+    /// yq mode (#8003): `as` inside the right side of a precedence-40 operator (`=`, `|=`, `+=`,
+    /// `-=`, `==`, `!=`, `<`/`<=`/`>`/`>=`, or a metadata assignment). Because `as` shares
+    /// precedence 40 and associates to the right, `A = B as $x ...` parses as `A = (B as $x)`.
+    /// Evaluated outside a direct `|` or `ireduce` parent, yq's `assignVariableOperator`
+    /// immediately raises `must use variable with a pipe, e.g. \`exp as $x | ...\`` without
+    /// evaluating `B`. If `ireduce` follows the enclosing precedence-40 expression,
+    /// [`Self::parse_binding`] discards this error and raises `reduce`'s own non-variable-LHS
+    /// error instead.
+    #[cold]
+    #[inline(never)]
+    fn parse_yq_nested_as_in_forty_rhs(&mut self, left: Expr) -> Result<Expr, ParseError> {
+        self.consume_keyword("as");
+        self.skip_ws();
+        let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named("as"));
+        let rhs = self.parse_yq_forty_group_operand();
+        self.release_yq_minus_owner(claimed);
+        let rhs = rhs?;
+        self.yq_forty_saw_as = true;
+        Ok(yq_error_with_discarded(
+            YQ_AS_NEEDS_PIPE_ERROR,
+            Expr::comma(vec![left, rhs]),
+        ))
     }
 
     /// The path step a key kept by [`Self::keep_string_key_after_sum_or_merge`] was before it was
@@ -14401,6 +14593,8 @@ impl<'a> Parser<'a> {
     /// Assignment has higher precedence than pipe; against `//` see [`Self::parse_assignment`].
     fn parse_assignment_level(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_assignment_target()?;
+        self.yq_forty_op = None;
+        self.yq_forty_saw_as = false;
         self.skip_ws();
 
         // yq metadata-assignment grammar (#798) -- must be tried before the
@@ -14438,6 +14632,9 @@ impl<'a> Parser<'a> {
             self.next(); // =
             self.skip_ws();
             let filter = self.parse_assignment_operand()?;
+            if self.mode == ParserMode::Yq {
+                self.yq_forty_op = Some(YqFortyOp::Assign);
+            }
             return Ok(self.shadowed(self.finish_update(left, filter)));
         }
 
@@ -14448,30 +14645,24 @@ impl<'a> Parser<'a> {
             self.next(); // /
             self.next(); // =
             self.skip_ws();
-            let value = self.parse_assignment_operand()?;
+            let value = self.parse_assignment_operand_with_as(false)?;
+            self.yq_forty_op = None;
+            self.yq_forty_saw_as = false;
             return Ok(self.shadowed_update_assignment(Expr::AlternativeAssign {
                 path: Box::new(Self::fold_sum_or_merge_key(left)),
                 value: Box::new(value),
             }));
         }
 
-        // Check for *= (merge assignment), with optional yq merge-flag
-        // suffixes after the '=': *=, *=+, *=?, *=n, *=d, *=c, combinable
-        // (e.g. *=+d). Flags come after '=', never before it — `.a *+= .b`
-        // is not the append-merge-assign spelling in real yq either.
+        // Check for *= (multiply assignment; jq mode only — in yq mode `*=` is
+        // already taken at precedence 42 in `parse_yq_arithmetic`, #8003).
         if peek2 == "*=" {
-            self.refuse_operator_assign(&left)?;
             self.next(); // *
             self.next(); // =
-            let flags = if self.mode == ParserMode::Yq {
-                self.scan_merge_flags()
-            } else {
-                MergeFlags::default()
-            };
             self.skip_ws();
             let value = self.parse_assignment_operand()?;
             return Ok(self.shadowed_update_assignment(self.compound_assign(
-                AssignOp::Mul(flags),
+                AssignOp::Mul(MergeFlags::default()),
                 left,
                 value,
             )));
@@ -14493,7 +14684,18 @@ impl<'a> Parser<'a> {
                 self.next(); // op char
                 self.next(); // =
                 self.skip_ws();
-                let value = self.parse_assignment_operand()?;
+                let forty_op = match op {
+                    AssignOp::Add => Some(YqFortyOp::AddAssign),
+                    AssignOp::Sub => Some(YqFortyOp::SubtractAssign),
+                    _ => None,
+                };
+                let value = self.parse_assignment_operand_with_as(forty_op.is_some())?;
+                if self.mode == ParserMode::Yq {
+                    self.yq_forty_op = forty_op;
+                    if forty_op.is_none() {
+                        self.yq_forty_saw_as = false;
+                    }
+                }
                 return Ok(self.shadowed_update_assignment(self.compound_assign(op, left, value)));
             }
         }
@@ -14504,12 +14706,18 @@ impl<'a> Parser<'a> {
             self.next(); // =
             self.skip_ws();
             let value = self.parse_assignment_operand()?;
+            if self.mode == ParserMode::Yq {
+                self.yq_forty_op = Some(YqFortyOp::Assign);
+            }
             return Ok(self.shadowed(self.assign_or_rename_key(left, value, false)));
         }
 
         if self.mode == ParserMode::Yq {
             if let Some(op) = self.take_comparison_op() {
                 return self.parse_yq_comparison_tail(left, op);
+            }
+            if self.in_yq_forty_rhs && self.matches_keyword("as") {
+                return self.parse_yq_nested_as_in_forty_rhs(left);
             }
         }
 
@@ -14856,6 +15064,12 @@ impl<'a> Parser<'a> {
             return self.parse_as_pattern(expr);
         }
 
+        if self.mode == ParserMode::Yq && self.matches_keyword("ireduce") {
+            if let Some(op) = self.yq_forty_op.take() {
+                return self.finish_ireduce_non_var_lhs(expr, op);
+            }
+        }
+
         Ok(expr)
     }
 
@@ -15002,6 +15216,44 @@ impl<'a> Parser<'a> {
         Ok(Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
             "reduce must be given a block, got UNION instead".into(),
         ))))))
+    }
+
+    /// A yq `ireduce (...)` whose left operand is a precedence-40 operator rather than `as`
+    /// (#8003), e.g. `.[0] = .[] as $x ireduce (0; .)`.
+    ///
+    /// In yq, `=`, `|=`, `+=`, `-=`, comparisons and metadata assignments share precedence 40 with
+    /// `as` and associate to the right, while `ireduce` sits at precedence 35. So the outermost
+    /// precedence-40 operator `op` becomes `ireduce`'s left operand, and `reduceOperator` rejects
+    /// it before evaluating LHS or the `(INIT; UPDATE)` block (even if INIT is a union or has no
+    /// `;`). The check runs at evaluation time, so the expression is yq's `error` with that
+    /// message, firing on empty inputs and behind `select(false)` and skipped behind `false and`.
+    #[cold]
+    #[inline(never)]
+    fn finish_ireduce_non_var_lhs(&mut self, lhs: Expr, op: YqFortyOp) -> Result<Expr, ParseError> {
+        self.consume_keyword("ireduce");
+        self.skip_ws();
+        self.expect('(')?;
+        self.skip_ws();
+        let claimed = self.claim_yq_minus_owner(YqMinusOwner::Named("ireduce"));
+        let mut discarded = vec![lhs];
+        let parsed = (|| {
+            discarded.push(self.parse_expr()?);
+            self.skip_ws();
+            while self.peek() == Some(';') {
+                self.next();
+                self.skip_ws();
+                discarded.push(self.parse_expr()?);
+                self.skip_ws();
+            }
+            self.expect(')')
+        })();
+        self.release_yq_minus_owner(claimed);
+        parsed?;
+        let msg = alloc::format!(
+            "reduce must be given a variables assignment, got {} instead",
+            op.yq_name()
+        );
+        Ok(yq_error_with_discarded(&msg, Expr::comma(discarded)))
     }
 
     /// Parse the pattern part of an `as` binding, including any
@@ -21311,5 +21563,81 @@ mod tests {
         let yq = parse_with_mode_and_extensions("def _plus(a;b): 1; . + 1", ParserMode::Yq, true)
             .expect("parses");
         assert_eq!(candidates(&yq), Vec::<String>::new());
+    }
+
+    /// #8003: in yq mode, `=`, `|=`, `+=`, `-=`, comparisons and metadata assignments share
+    /// precedence 40 with `as` and fold right, while `*=` sits at precedence 42 alongside
+    /// `+ - * / % //`.
+    #[test]
+    fn yq_forty_group_and_mul_assign_precedence_8003() {
+        let yq = |src: &str| parse_with_mode(src, ParserMode::Yq).unwrap();
+        let yq_ext = |src: &str| parse_with_mode_and_extensions(src, ParserMode::Yq, true).unwrap();
+
+        // `*=` sits at precedence 42, tighter than `=` and `==`, and folds right with `+`.
+        assert!(matches!(
+            yq(".[0] *= .[1] == 2"),
+            Expr::Compare {
+                op: CompareOp::Eq,
+                left,
+                ..
+            } if matches!(*left, Expr::CompoundAssign { op: AssignOp::Mul(_), .. })
+        ));
+        assert!(matches!(
+            yq(".[0] *= .[1] = 5"),
+            Expr::Assign { path, .. }
+                if matches!(*path, Expr::CompoundAssign { op: AssignOp::Mul(_), .. })
+        ));
+        assert!(matches!(
+            yq(".[0] *= .[1] + 5"),
+            Expr::CompoundAssign {
+                op: AssignOp::Mul(_),
+                value,
+                ..
+            } if matches!(*value, Expr::Arithmetic { op: ArithOp::Add, .. })
+        ));
+        // `*=` binds tighter than `as`, so `.[0] *= .[] as $x ireduce (0; .)` is a fold.
+        assert!(matches!(
+            yq(".[0] *= .[] as $x ireduce (0; .)"),
+            Expr::Reduce { input, .. }
+                if matches!(*input, Expr::CompoundAssign { op: AssignOp::Mul(_), .. })
+        ));
+        // Precedence-40 operators before `as $x ireduce (...)` lower to yq's runtime error naming
+        // the outermost operator.
+        for (src, op) in [
+            (".[0] = .[] as $x ireduce (0; .)", "ASSIGN"),
+            (".[0] |= .[] as $x ireduce (0; .)", "ASSIGN"),
+            (".[0] += .[] as $x ireduce (0; .)", "ADD_ASSIGN"),
+            (".[0] -= .[] as $x ireduce (0; .)", "SUBTRACT_ASSIGN"),
+            (".[0] == .[] as $x ireduce (0; .)", "EQUALS"),
+            (".[0] != .[] as $x ireduce (0; .)", "NOT_EQUALS"),
+            (".[0] < .[] as $x ireduce (0; .)", "COMPARE"),
+            (".[0] tag = .[] as $x ireduce (0; .)", "ASSIGN_TAG"),
+            (".[0] *= .[1] = .[] as $x ireduce (0; .)", "ASSIGN"),
+            (".[0] += .[1] = .[] as $x ireduce (0; .)", "ADD_ASSIGN"),
+        ] {
+            let expected = format!("reduce must be given a variables assignment, got {op} instead");
+            assert!(
+                matches!(
+                    yq(src),
+                    Expr::Error(Some(msg))
+                        if matches!(
+                            *msg,
+                            Expr::Alternative(ref lit, _)
+                                if matches!(**lit, Expr::Literal(Literal::String(ref s)) if s.as_str() == expected)
+                        )
+                ),
+                "{src}"
+            );
+        }
+        // jq-only `//=`, `/=`, `%=` under `--jq-extensions` keep working without a yq op name.
+        for op in ["//=", "/=", "%="] {
+            let src = format!(".[0] {op} .[] as $x ireduce (0; .)");
+            assert!(matches!(yq_ext(&src), Expr::Reduce { .. }), "{src}");
+        }
+        // jq mode is untouched: `.[0] = .[1] as $x | $x` still binds `$x` on the right of `=`.
+        assert!(matches!(
+            parse(".[0] = .[1] as $x | $x").unwrap(),
+            Expr::Assign { value, .. } if matches!(*value, Expr::As { .. })
+        ));
     }
 }
