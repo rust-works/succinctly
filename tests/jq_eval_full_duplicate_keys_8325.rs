@@ -401,6 +401,128 @@ const ROWS: &[(&str, &str, &str)] = &[
         r"to_entries | length",
         r"17",
     ),
+    // #8338: backward key-span derivation edge cases (escaped quotes, trailing backslashes,
+    // empty keys, whitespace around `:`, colons/commas inside keys, non-ASCII/escaped keys after
+    // an ASCII prefix, shadowed containers/type-incompatible values, and 16/17-key boundaries).
+    (r#"{"a\"b":1,"a\"b":2}"#, r"[..] | length", r"2"),
+    (r#"{"a\"b":1,"a\"b":2}"#, r"[.[]]", r"[2]"),
+    (r#"{"a\"b":1,"a\"b":2}"#, r"map(.)", r"[2]"),
+    (r#"{"a\"b":1,"b":2}"#, r"[..] | length", r"3"),
+    (r#"{"a\"b":1,"b":2}"#, r"[.[]]", r"[1,2]"),
+    (r#"{"a\\b":1,"a\\b":2}"#, r"[..] | length", r"2"),
+    (r#"{"a\\b":1,"a\\b":2}"#, r"map(.)", r"[2]"),
+    (r#"{"a\\":1,"a\\":2}"#, r"[..] | length", r"2"),
+    (r#"{"a\\":1,"a\\":2}"#, r"map(.)", r"[2]"),
+    (r#"{"a\\\"b":1,"a\\\"b":2}"#, r"[..] | length", r"2"),
+    (r#"{"a\\\"b":1,"b":2}"#, r"[..] | length", r"3"),
+    (r#"{"a\\\"b":1,"b":2}"#, r"map(.)", r"[1,2]"),
+    (r#"{"":1,"":2}"#, r"[..] | length", r"2"),
+    (r#"{"":1,"":2}"#, r"map(.)", r"[2]"),
+    (r#"{"":1,"a":2}"#, r"[..] | length", r"3"),
+    (r#"{"":1,"a":2}"#, r"map(.)", r"[1,2]"),
+    (r#"{"a":1,"":2,"":3}"#, r"[..] | length", r"3"),
+    (r#"{"a":1,"":2,"":3}"#, r"map(.)", r"[1,3]"),
+    (
+        "{\t\"a\" \r\n : \t 1 , \n \"a\" : 2 }",
+        r"[..] | length",
+        r"2",
+    ),
+    ("{\t\"a\" \r\n : \t 1 , \n \"a\" : 2 }", r"map(.)", r"[2]"),
+    (
+        "{\t\"a\" \r\n : \t 1 , \n \"b\" : 2 }",
+        r"[..] | length",
+        r"3",
+    ),
+    ("{\t\"a\" \r\n : \t 1 , \n \"b\" : 2 }", r"map(.)", r"[1,2]"),
+    (r#"{"a:b":1,"a:b":2}"#, r"[..] | length", r"2"),
+    (r#"{"a,b":1,"b":2}"#, r"[..] | length", r"3"),
+    (r#"{"a":1,"b":2,"\u0063":3}"#, r"[..] | length", r"4"),
+    (r#"{"a":1,"b":2,"\u0063":3}"#, r"map(.)", r"[1,2,3]"),
+    (r#"{"a":1,"b":2,"\u0061":3}"#, r"[..] | length", r"3"),
+    (r#"{"a":1,"b":2,"\u0061":3}"#, r"map(.)", r"[3,2]"),
+    (r#"{"a":1,"b":2,"é":3}"#, r"[..] | length", r"4"),
+    (r#"{"a":1,"b":2,"é":3}"#, r"map(.)", r"[1,2,3]"),
+    (r#"{"a":1,"b":2,"\u00e9":3,"é":4}"#, r"[..] | length", r"4"),
+    (r#"{"a":1,"b":2,"\u00e9":3,"é":4}"#, r"map(.)", r"[1,2,4]"),
+    (
+        r#"{"a":{"x":1,"y":2},"b":3,"a":4}"#,
+        r"[..]",
+        r#"[{"a":4,"b":3},4,3]"#,
+    ),
+    (
+        r#"{"a":{"x":1,"y":2},"b":3,"a":4}"#,
+        r"[.. | numbers]",
+        r"[4,3]",
+    ),
+    (r#"{"a":"bad","a":1}"#, r"map(. + 1)", r"[2]"),
+    (r#"{"a":"bad","a":1}"#, r"add", r"1"),
+    (r#"{"a":[1,2],"b":[3],"a":[4]}"#, r"flatten", r"[4,3]"),
+    (r#"{"a":[1],"b":2,"a":3}"#, r#"join(",")"#, r#""3,2""#),
+    (
+        r#"{"a":{"key":"x","value":1},"b":{"key":"y","value":2},"a":{"key":"x","value":9}}"#,
+        r"from_entries",
+        r#"{"x":9,"y":2}"#,
+    ),
+    (
+        r#"{"a":{"key":"x","value":1},"b":{"key":"y","value":2}}"#,
+        r"from_entries",
+        r#"{"x":1,"y":2}"#,
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15}"#,
+        r"[..] | length",
+        r"17",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15}"#,
+        r"map(.)",
+        r"[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k0":99}"#,
+        r"[..] | length",
+        r"16",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k0":99}"#,
+        r"map(.)",
+        r"[99,1,2,3,4,5,6,7,8,9,10,11,12,13,14]",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16}"#,
+        r"[..] | length",
+        r"18",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16}"#,
+        r"map(.)",
+        r"[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k0":99}"#,
+        r"[..] | length",
+        r"17",
+    ),
+    (
+        r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k0":99}"#,
+        r"map(.)",
+        r"[99,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]",
+    ),
+    // #8338: container member followed by distinct, wide, escaped, and duplicate siblings.
+    (r#"{"a":[1,2],"b":3,"c":4}"#, r"[..] | length", r"6"),
+    (r#"{"a":1,"b":[2,3]}"#, r"[..] | length", r"5"),
+    (r#"{"a":[1,2],"\u0062":3}"#, r"[..] | length", r"5"),
+    (r#"{"a":[1,2],"\u0061":3}"#, r"[..] | length", r"2"),
+    (
+        r#"{"a":[1,2],"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16}"#,
+        r"[..] | length",
+        r"20",
+    ),
+    (
+        r#"{"a":[1,2],"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"a":99}"#,
+        r"[..] | length",
+        r"17",
+    ),
 ];
 
 /// The outputs of `result` one per line, or `error: <message>`.
@@ -488,5 +610,68 @@ fn yq_mode_iterates_the_object_yq_reads_8325() {
                 .join("\n"),
         };
         assert_eq!(got, want, "yq eval_full: {program} over {doc}");
+    }
+}
+
+/// #8338: malformed object text must never panic in `key_span_before_value`, and malformed
+/// keys/delimiters must fall through to `effective_value_cursors_checked` and raise an error.
+#[test]
+fn malformed_objects_error_without_panicking_8338() {
+    let malformed_errors = [
+        r#"{"a":1, 2:3}"#,
+        r#"{"a":1 : "b":2}"#,
+        r#"{"a":1, "a" "b":2}"#,
+        r#"{,"a":1,"b":2}"#,
+        r#"{"a":1, foo"b":2}"#,
+        r#"{{"x":1}:2,"b":3}"#,
+        r#"{"a":1,"a":2,"c"}"#,
+    ];
+    for doc in malformed_errors {
+        let json = doc.as_bytes();
+        let index = JsonIndex::build(json);
+        for program in ["[..] | length", "map(.)", "add", "flatten", r#"join(",")"#] {
+            let expr = parse(program).expect("parses");
+            let full = eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(json));
+            assert!(
+                matches!(full, QueryResult::Error(_)),
+                "expected error from eval_full for {program} on {doc}, got {full:?}"
+            );
+        }
+    }
+    // Truncated / unpaired single-field objects never panic.
+    for doc in [r#"{"a"}"#, r#"{"a":1,"b"}"#, r#"{"a":1"#, r#"{""#] {
+        let json = doc.as_bytes();
+        let index = JsonIndex::build(json);
+        for program in ["[..] | length", "map(.)"] {
+            let expr = parse(program).expect("parses");
+            let _ = eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(json));
+        }
+    }
+}
+
+/// #8338: nested duplicate-key objects whose earlier sibling is a container must verify sibling
+/// keys before descending, staying O(depth) rather than O(2^depth) on re-walks.
+#[test]
+fn nested_duplicate_keys_after_container_stay_linear_8338() {
+    let depth = 40usize;
+    for dup_key in [r#""a""#, r#""\u0061""#] {
+        let mut doc = String::from("0");
+        for _ in 0..depth {
+            doc = format!(r#"{{"a":1,"b":{doc},{dup_key}:2}}"#);
+        }
+        let json = doc.as_bytes();
+        let index = JsonIndex::build(json);
+        for (program, want) in [
+            ("[..] | length", (2 * depth + 1).to_string()),
+            ("[.. | numbers] | length", (depth + 1).to_string()),
+        ] {
+            let expr = parse(program).expect("parses");
+            let full = eval_full::<Vec<u64>, JqSemantics>(&expr, index.root(json));
+            assert_eq!(
+                render(full),
+                want,
+                "eval_full linearity for {program} with dup_key={dup_key}"
+            );
+        }
     }
 }

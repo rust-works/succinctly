@@ -526,7 +526,9 @@ impl EvalSemantics for YqSemantics {
     const RAISE_ON_UNDECODABLE_KEY: bool = true;
 }
 
-use crate::json::light::{JsonCursor, JsonElements, JsonFields, StandardJson};
+use crate::json::light::{
+    JsonCursor, JsonElements, JsonField, JsonFields, JsonIndex, StandardJson,
+};
 
 use super::expr::{
     retention_scope, ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BoundBody, Builtin, CompareOp,
@@ -8363,12 +8365,28 @@ fn object_escape_result<'a, W: Clone + AsRef<[u64]>>(escape: ObjectEscape) -> Qu
 /// evaluator's own `.[]` and `..` do (#1344, #1398).
 ///
 /// The one definition of "the values of an object" for every walk here that takes them straight
-/// off the document (`..`, `map`, `add`, `flatten`, `join`, `from_entries`, and the pairing of
-/// `min_by` and its siblings). A raw walk of the members counted both of `{"a":1,"a":2}`, so
-/// `[..] | length` was `3` where jq answers `2`.
+/// off the document (`map`, `add`, `flatten`, `join`, `from_entries`, and the pairing of `min_by`
+/// and its siblings; `..` uses the same rule fused directly into [`collect_object_recursive`]).
+/// A raw walk of the members counted both of `{"a":1,"a":2}`, so `[..] | length` was `3` where
+/// jq answers `2`.
+#[allow(clippy::large_enum_variant)] // `Small` is the common 2..=16-field path and stays inline on the stack to avoid a heap allocation per object; `ObjectValues` is short-lived and never stored in a collection or recursive frame (#8338).
 enum ObjectValues<'a, W: Clone + AsRef<[u64]>> {
-    /// The members as they stand: no key repeats, which is nearly every object.
+    /// Zero-field object, or an object certified distinct by [`stream_len`] (wide or containing an
+    /// escaped or non-ASCII key).
     Walk(JsonFields<'a, W>),
+    /// A single-member object: its sole value cursor was already located by `uncons`, with no key
+    /// check needed (#8338).
+    One(Option<JsonCursor<'a, W>>),
+    /// 2..=[`PAIRWISE_KEY_FIELDS`] distinct escape-free ASCII members collected in one BP pass,
+    /// keeping each member's `(bp_pos, text_pos)` so iteration pays neither a second BP walk nor a
+    /// second `text_position()` select (#8338).
+    Small {
+        text: &'a [u8],
+        index: &'a JsonIndex<W>,
+        entries: [(usize, usize); PAIRWISE_KEY_FIELDS],
+        pos: u8,
+        len: u8,
+    },
     /// The members after the collapse of an object that repeats a key.
     Collapsed(alloc::vec::IntoIter<JsonCursor<'a, W>>),
 }
@@ -8379,72 +8397,167 @@ impl<'a, W: Clone + AsRef<[u64]>> Iterator for ObjectValues<'a, W> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Walk(fields) => fields.next().map(|field| field.value()),
+            Self::One(cursor) => cursor.take().map(|cursor| cursor.value()),
+            Self::Small {
+                text,
+                index,
+                entries,
+                pos,
+                len,
+            } => {
+                if *pos >= *len {
+                    return None;
+                }
+                let (bp_pos, val_pos) = entries[*pos as usize];
+                *pos += 1;
+                Some(JsonCursor::from_bp_position(*index, text, bp_pos).value_at(val_pos))
+            }
             Self::Collapsed(cursors) => cursors.next().map(|cursor| cursor.value()),
         }
     }
 }
 
-/// The widest object whose keys [`has_repeated_key`] compares pairwise: it holds their spans on
-/// the stack, and the comparisons grow with the square of the count.
+/// The widest object whose keys are compared pairwise on the stack: the comparisons grow with the
+/// square of the count.
 const PAIRWISE_KEY_FIELDS: usize = 16;
 
-/// Whether `fields` repeats a key, decided without allocating or hashing where it can be.
+#[inline]
+const fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Derive the raw unquoted bytes of an escape-free ASCII object key immediately before the
+/// member's value at `val_pos` in `text` (#8338).
 ///
-/// An object of up to [`PAIRWISE_KEY_FIELDS`] members whose keys are all escape-free ASCII
-/// strings compares their source spans pairwise, which for such a key are its decoded text. Any
-/// other object (a wider one, or one with a key that holds a backslash or a byte past ASCII, which
-/// can spell the same key another way, as `"a"` and `"\u0061"` do) asks the census,
-/// [`stream_len`], whose hashes are of the decoded keys: it answers `None` for an object it
-/// cannot call (a malformed one), which is treated as repeating so that the collapse raises what
-/// it raises.
-fn has_repeated_key<W: Clone + AsRef<[u64]>>(fields: &JsonFields<'_, W>) -> bool {
-    let mut spans: [&[u8]; PAIRWISE_KEY_FIELDS] = [&[]; PAIRWISE_KEY_FIELDS];
-    let mut count = 0usize;
-    let mut walk = *fields;
-    let pairwise = loop {
-        let Some((field, rest)) = walk.uncons() else {
-            break true;
-        };
-        walk = rest;
-        // An object of one member repeats nothing, so its key is never read.
-        if count == 0 && walk.is_empty() {
-            return false;
+/// The value's text position is already resolved for reading the value itself, so scanning
+/// backwards across `:` and optional JSON whitespace avoids a separate `text_position()` select
+/// for every key.
+///
+/// Returns `None` whenever:
+/// - the bytes before `val_pos` do not match `({|,) ws* "<key>" ws* : ws*` (for `is_first` =
+///   true/false respectively),
+/// - `<key>` contains `\` (any escape sequence, including `\"` or `\\`) or a non-ASCII byte
+///   (`>= 0x80`, which can alias a `\uXXXX` escape).
+///
+/// Note that requiring `{` or `,` (past optional JSON whitespace) immediately before the opening
+/// quote also rejects an escaped quote `\"` inside a longer key (whose preceding byte is `\`) as
+/// well as malformed tokens preceding the key. Any `None` falls back to [`stream_len`] /
+/// [`effective_value_cursors_checked`].
+#[inline]
+fn key_span_before_value(text: &[u8], val_pos: usize, is_first: bool) -> Option<&[u8]> {
+    if val_pos > text.len() {
+        return None;
+    }
+    let mut i = val_pos;
+    while i > 0 && is_json_ws(text[i - 1]) {
+        i -= 1;
+    }
+    if i == 0 || text[i - 1] != b':' {
+        return None;
+    }
+    i -= 1;
+    while i > 0 && is_json_ws(text[i - 1]) {
+        i -= 1;
+    }
+    if i == 0 || text[i - 1] != b'"' {
+        return None;
+    }
+    let close_quote = i - 1;
+    i = close_quote;
+    let open_quote = loop {
+        if i == 0 {
+            return None;
         }
-        if count == PAIRWISE_KEY_FIELDS {
-            break false;
+        i -= 1;
+        let b = text[i];
+        if b == b'"' {
+            break i;
         }
-        let StandardJson::String(key) = field.key() else {
-            break false;
-        };
-        let (raw, escaped, _) = key.raw_and_escaped();
-        if escaped || raw.len() < 2 || raw[raw.len() - 1] != b'"' || !raw.is_ascii() {
-            break false;
+        if b == b'\\' || b >= 0x80 {
+            return None;
         }
-        let span = &raw[1..raw.len() - 1];
-        if spans[..count].contains(&span) {
-            return true;
-        }
-        spans[count] = span;
-        count += 1;
     };
-    !pairwise && stream_len(fields, true).is_none()
+    let mut j = open_quote;
+    while j > 0 && is_json_ws(text[j - 1]) {
+        j -= 1;
+    }
+    let expected_delim = if is_first { b'{' } else { b',' };
+    if j == 0 || text[j - 1] != expected_delim {
+        return None;
+    }
+    Some(&text[open_quote + 1..close_quote])
 }
 
 /// The values of `fields` as [`ObjectValues`] reads them.
 ///
-/// An object that repeats no key is walked as it stands, as it was before #8325, at the price of
-/// the check ([`has_repeated_key`]); one that does goes through
-/// `effective_value_cursors_checked`, which the generic evaluator's `.[]` takes too and which
-/// raises what `.[]` raises.
+/// An object of up to [`PAIRWISE_KEY_FIELDS`] escape-free ASCII keys is walked once in BP,
+/// deriving each key's span backwards from the already-resolved value text position
+/// ([`key_span_before_value`]) and keeping the resolved `(bp_pos, text_pos)` pairs on the stack so
+/// iteration pays neither a second BP walk nor a key `text_position()` select (#8338). A wider
+/// object or one with an escaped/non-ASCII/malformed key asks [`stream_len`]; one that repeats a
+/// key (or fails the census) goes through [`effective_value_cursors_checked`], which the generic
+/// evaluator's `.[]` takes too and which raises what `.[]` raises.
 fn object_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     fields: JsonFields<'_, W>,
 ) -> Result<ObjectValues<'_, W>, EvalError> {
-    if !has_repeated_key(&fields) {
+    let Some((first, rest)) = fields.uncons() else {
         return Ok(ObjectValues::Walk(fields));
+    };
+    // An object of one member repeats nothing, so its key is never read.
+    if rest.is_empty() {
+        return Ok(ObjectValues::One(Some(first.value_cursor())));
     }
-    let cursors =
-        effective_value_cursors_checked(&fields, true, S::ITERATION_COLLAPSES_COLLECTION_KEYS)?;
-    Ok(ObjectValues::Collapsed(cursors.into_iter()))
+    let first_val = first.value_cursor();
+    let text = first_val.text();
+    let index = first_val.index();
+    let mut spans: [&[u8]; PAIRWISE_KEY_FIELDS] = [&[]; PAIRWISE_KEY_FIELDS];
+    let mut entries: [(usize, usize); PAIRWISE_KEY_FIELDS] = [(0, 0); PAIRWISE_KEY_FIELDS];
+    let mut count = 0usize;
+    let mut current = Some((first, rest));
+    enum Check {
+        Distinct,
+        NeedCensus,
+        Duplicate,
+    }
+    let check = loop {
+        let Some((field, next_rest)) = current else {
+            break Check::Distinct;
+        };
+        if count == PAIRWISE_KEY_FIELDS {
+            break Check::NeedCensus;
+        }
+        let value_cursor = field.value_cursor();
+        let Some((val_pos, span)) = value_cursor.text_position().and_then(|val_pos| {
+            key_span_before_value(text, val_pos, count == 0).map(|span| (val_pos, span))
+        }) else {
+            break Check::NeedCensus;
+        };
+        if spans[..count].contains(&span) {
+            break Check::Duplicate;
+        }
+        spans[count] = span;
+        entries[count] = (value_cursor.bp_position(), val_pos);
+        count += 1;
+        current = next_rest.uncons();
+    };
+    match check {
+        Check::Distinct => Ok(ObjectValues::Small {
+            text,
+            index,
+            entries,
+            pos: 0,
+            len: count as u8,
+        }),
+        Check::NeedCensus if stream_len(&fields, true).is_some() => Ok(ObjectValues::Walk(fields)),
+        Check::NeedCensus | Check::Duplicate => {
+            let cursors = effective_value_cursors_checked(
+                &fields,
+                true,
+                S::ITERATION_COLLAPSES_COLLECTION_KEYS,
+            )?;
+            Ok(ObjectValues::Collapsed(cursors.into_iter()))
+        }
+    }
 }
 
 /// [`object_values`], each decoded to an owned value.
@@ -8481,13 +8594,173 @@ fn collect_recursive<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         }
         StandardJson::Object(fields) => {
-            for member in object_values::<W, S>(*fields)? {
-                collect_recursive::<W, S>(&member, results)?;
-            }
+            collect_object_recursive::<W, S>(*fields, results)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+/// What [`scan_multi_field_object_for_recursive`] decided for an object with at least two members
+/// (#8338). Keeping this return value small lets the 256-byte `spans` buffer live on the
+/// non-recursive helper's frame and leave the stack before `collect_recursive` recurses.
+enum MultiFieldPlan<'a, W: Clone + AsRef<[u64]>> {
+    /// Every member was a scalar with a distinct escape-free ASCII key and has already been pushed
+    /// to `results`.
+    Done,
+    /// Every key in the object is distinct; any leading scalars before `first_pending` have
+    /// already been pushed to `results`, and `first_pending` followed by `rest` remain to be
+    /// walked without re-checking keys.
+    Descend {
+        first_pending: StandardJson<'a, W>,
+        rest: JsonFields<'a, W>,
+    },
+    /// A key repeats or the object failed the census; `results` has been rolled back to
+    /// `checkpoint`, and these collapsed cursors from [`effective_value_cursors_checked`] remain
+    /// to be walked.
+    Collapsed(Vec<JsonCursor<'a, W>>),
+}
+
+/// Recursive descent into an object's members, fusing the duplicate-key check into the single
+/// document-order walk (#8338).
+///
+/// Empty and single-member objects never touch the pairwise span buffer, and multi-field objects
+/// finish their non-recursive key check in [`scan_multi_field_object_for_recursive`] before any
+/// recursive descent so neither the 256-byte span buffer stays live on the call stack nor can a
+/// later duplicate key force a re-walk of an already-descended container.
+#[inline]
+fn collect_object_recursive<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    fields: JsonFields<'a, W>,
+    results: &mut Vec<StandardJson<'a, W>>,
+) -> Result<(), EvalError> {
+    let Some((first, rest)) = fields.uncons() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        return collect_recursive::<W, S>(&first.value(), results);
+    }
+    match scan_multi_field_object_for_recursive::<W, S>(fields, first, rest, results)? {
+        MultiFieldPlan::Done => Ok(()),
+        MultiFieldPlan::Descend {
+            first_pending,
+            rest,
+        } => {
+            collect_recursive::<W, S>(&first_pending, results)?;
+            for field in rest {
+                collect_recursive::<W, S>(&field.value(), results)?;
+            }
+            Ok(())
+        }
+        MultiFieldPlan::Collapsed(cursors) => {
+            for cursor in cursors {
+                collect_recursive::<W, S>(&cursor.value(), results)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Non-recursive single-pass scan for an object with at least two members (#8338): derives each
+/// escape-free ASCII key span backwards from the value's already-resolved text position and pushes
+/// leading scalars straight into `results` in document order (keeping `ib_select1_sequential`'s
+/// hint monotonic).
+///
+/// On the first container member (`Array` or `Object`), all remaining sibling keys are verified
+/// before returning [`MultiFieldPlan::Descend`] so a later duplicate never rolls back a recursive
+/// descent (preventing O(2^depth) re-walks on nested duplicate-key objects). If a duplicate key is
+/// found or the census [`stream_len`] declines the object, `results` is truncated back to
+/// `checkpoint` (discarding only leading scalars) and [`effective_value_cursors_checked`] produces
+/// the collapsed cursors.
+#[inline(never)]
+fn scan_multi_field_object_for_recursive<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    fields: JsonFields<'a, W>,
+    first: JsonField<'a, W>,
+    rest: JsonFields<'a, W>,
+    results: &mut Vec<StandardJson<'a, W>>,
+) -> Result<MultiFieldPlan<'a, W>, EvalError> {
+    let checkpoint = results.len();
+    let text = first.value_cursor().text();
+    let mut spans: [&[u8]; PAIRWISE_KEY_FIELDS] = [&[]; PAIRWISE_KEY_FIELDS];
+    let mut count = 0usize;
+    let mut current = Some((first, rest));
+    enum ScanStop<'a, W: Clone + AsRef<[u64]>> {
+        Done,
+        Container(StandardJson<'a, W>, JsonFields<'a, W>),
+        CheckCensus(JsonField<'a, W>, JsonFields<'a, W>),
+        Duplicate,
+    }
+    let stop = loop {
+        let Some((field, next_rest)) = current else {
+            break ScanStop::Done;
+        };
+        if count == PAIRWISE_KEY_FIELDS {
+            break ScanStop::CheckCensus(field, next_rest);
+        }
+        let value_cursor = field.value_cursor();
+        let Some((val_pos, span)) = value_cursor.text_position().and_then(|val_pos| {
+            key_span_before_value(text, val_pos, count == 0).map(|span| (val_pos, span))
+        }) else {
+            break ScanStop::CheckCensus(field, next_rest);
+        };
+        if spans[..count].contains(&span) {
+            break ScanStop::Duplicate;
+        }
+        spans[count] = span;
+        count += 1;
+        match value_cursor.value_at(val_pos) {
+            member @ (StandardJson::Array(_) | StandardJson::Object(_)) => {
+                break ScanStop::Container(member, next_rest);
+            }
+            scalar => results.push(scalar),
+        }
+        current = next_rest.uncons();
+    };
+    match stop {
+        ScanStop::Done => return Ok(MultiFieldPlan::Done),
+        ScanStop::Container(member, next_rest) => {
+            let mut check_walk = next_rest;
+            let distinct = loop {
+                let Some((field, tail)) = check_walk.uncons() else {
+                    break true;
+                };
+                if count == PAIRWISE_KEY_FIELDS {
+                    break stream_len(&fields, true).is_some();
+                }
+                let Some(span) = field
+                    .value_cursor()
+                    .text_position()
+                    .and_then(|val_pos| key_span_before_value(text, val_pos, false))
+                else {
+                    break stream_len(&fields, true).is_some();
+                };
+                if spans[..count].contains(&span) {
+                    break false;
+                }
+                spans[count] = span;
+                count += 1;
+                check_walk = tail;
+            };
+            if distinct {
+                return Ok(MultiFieldPlan::Descend {
+                    first_pending: member,
+                    rest: next_rest,
+                });
+            }
+        }
+        ScanStop::CheckCensus(resume_field, resume_rest) => {
+            if stream_len(&fields, true).is_some() {
+                return Ok(MultiFieldPlan::Descend {
+                    first_pending: resume_field.value(),
+                    rest: resume_rest,
+                });
+            }
+        }
+        ScanStop::Duplicate => {}
+    }
+    results.truncate(checkpoint);
+    let cursors =
+        effective_value_cursors_checked(&fields, true, S::ITERATION_COLLAPSES_COLLECTION_KEYS)?;
+    Ok(MultiFieldPlan::Collapsed(cursors))
 }
 
 /// Resolve the accumulated prefix for a terminal control arm (`Error`/
@@ -197682,5 +197955,148 @@ mod owned_transpose_move_8569 {
         let (acc, ctrl) = run_reduce_step("$x | transpose", matrix(), false, 0, true);
         assert_eq!(acc, "99");
         assert!(ctrl.is_some());
+    }
+}
+
+#[cfg(test)]
+mod key_span_before_value_8338 {
+    use super::*;
+
+    #[test]
+    fn key_span_before_value_edge_cases_8338() {
+        // Basic compact first & later keys.
+        let compact = br#"{"a":1,"beta":2}"#;
+        assert_eq!(key_span_before_value(compact, 5, true), Some(&b"a"[..]));
+        assert_eq!(
+            key_span_before_value(compact, 14, false),
+            Some(&b"beta"[..])
+        );
+        // Wrong `is_first` delimiter is rejected.
+        assert_eq!(key_span_before_value(compact, 5, false), None);
+        assert_eq!(key_span_before_value(compact, 14, true), None);
+
+        // JSON whitespace (` `, `\t`, `\r`, `\n`) around `{`, `,`, `:`, and value.
+        let spaced = b"{ \t\r\n \"ka\" \t : \r\n 1 , \n\t \"kb\" : \t 2 }";
+        let v1 = spaced.iter().position(|&b| b == b'1').unwrap();
+        let v2 = spaced.iter().position(|&b| b == b'2').unwrap();
+        assert_eq!(key_span_before_value(spaced, v1, true), Some(&b"ka"[..]));
+        assert_eq!(key_span_before_value(spaced, v2, false), Some(&b"kb"[..]));
+
+        // Empty keys (first and later).
+        let empty = br#"{"":1,"":2}"#;
+        assert_eq!(key_span_before_value(empty, 4, true), Some(&b""[..]));
+        assert_eq!(key_span_before_value(empty, 9, false), Some(&b""[..]));
+
+        // Colons, commas, braces, and brackets inside an escape-free ASCII key.
+        let punct = br#"{"a:b,c{d}e":1,"x:y":2}"#;
+        let p1 = punct.iter().position(|&b| b == b'1').unwrap();
+        let p2 = punct.iter().position(|&b| b == b'2').unwrap();
+        assert_eq!(
+            key_span_before_value(punct, p1, true),
+            Some(&b"a:b,c{d}e"[..])
+        );
+        assert_eq!(key_span_before_value(punct, p2, false), Some(&b"x:y"[..]));
+
+        // Escaped quotes, even/odd trailing backslashes, other escapes, and non-ASCII all decline.
+        for doc in [
+            r#"{"a\"b":1}"#,
+            r#"{"a\\\"b":1}"#,
+            r#"{"a\\":1}"#,
+            r#"{"a\\b":1}"#,
+            r#"{"\u0061":1}"#,
+            r#"{"\"":1}"#,
+            "{\"é\":1}",
+            "{\"日本語\":1}",
+        ] {
+            let bytes = doc.as_bytes();
+            let v = bytes.iter().position(|&b| b == b'1').unwrap();
+            assert_eq!(
+                key_span_before_value(bytes, v, true),
+                None,
+                "expected fallback for {doc}"
+            );
+        }
+
+        // Out-of-bounds, zero offset, missing colon/quote/opening quote, and malformed prefixes.
+        assert_eq!(key_span_before_value(b"", 0, true), None);
+        assert_eq!(key_span_before_value(b"{}", 99, true), None);
+        assert_eq!(key_span_before_value(br#"{"a" 1}"#, 5, true), None);
+        assert_eq!(key_span_before_value(b"{123:1}", 5, true), None);
+        assert_eq!(key_span_before_value(b"{:1}", 2, true), None);
+        assert_eq!(key_span_before_value(br#"a":1"#, 3, true), None);
+        assert_eq!(key_span_before_value(br#"":1"#, 2, true), None);
+        assert_eq!(key_span_before_value(br#""a":1"#, 4, true), None);
+        assert_eq!(key_span_before_value(br#"{,"a":1}"#, 6, true), None);
+        assert_eq!(
+            key_span_before_value(br#"{"a":1 : "b":2}"#, 13, false),
+            None
+        );
+        assert_eq!(key_span_before_value(br#"{"a":1 "b":2}"#, 11, false), None);
+        assert_eq!(
+            key_span_before_value(br#"{"a":1, "a" "b":2}"#, 16, false),
+            None
+        );
+        assert_eq!(
+            key_span_before_value(br#"{"a":1, foo"b":2}"#, 15, false),
+            None
+        );
+    }
+
+    #[test]
+    fn key_span_and_object_values_agree_with_reference_8338() {
+        let docs = [
+            "{}",
+            r#"{"a":1}"#,
+            r#"{"a":1,"b":2}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"":1,"":2}"#,
+            r#"{"":1,"a":2}"#,
+            r#"{"a\"b":1,"b":2}"#,
+            r#"{"a\"b":1,"a\"b":2}"#,
+            r#"{"a\\":1,"a\\":2}"#,
+            r#"{"a\\\"b":1,"a\\\"b":2}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"a":1,"\u0062":2}"#,
+            "{\"a\":1,\"é\":2}",
+            "{\"é\":1,\"\\u00e9\":2}",
+            "{ \"a\" \t : \r\n {\"x\":1,\"y\":2} , \"b\" : [3,4] }",
+            r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15}"#,
+            r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16}"#,
+            r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k0":99}"#,
+        ];
+        for doc in docs {
+            let bytes = doc.as_bytes();
+            let index = crate::json::JsonIndex::build(bytes);
+            let StandardJson::Object(fields) = index.root(bytes).value() else {
+                panic!("expected object: {doc}");
+            };
+            // Whenever `key_span_before_value` returns `Some(span)`, it must match `field.key()`.
+            let mut walk = fields;
+            let mut idx = 0usize;
+            while let Some((field, rest)) = walk.uncons() {
+                if let Some(val_pos) = field.value_cursor().text_position() {
+                    if let Some(span) = key_span_before_value(bytes, val_pos, idx == 0) {
+                        let StandardJson::String(key) = field.key() else {
+                            panic!("key_span_before_value accepted non-string key in {doc}");
+                        };
+                        let decoded = key.as_str().expect("escape-free ASCII key decodes");
+                        assert_eq!(span, decoded.as_bytes(), "mismatch at field {idx} in {doc}");
+                    }
+                }
+                walk = rest;
+                idx += 1;
+            }
+            // `object_values` must produce the exact same values as `effective_value_cursors_checked`.
+            let got: Vec<String> = object_values::<Vec<u64>, JqSemantics>(fields)
+                .expect("valid object")
+                .map(|v| to_owned::<JqSemantics, _>(&v).unwrap().to_json())
+                .collect();
+            let want: Vec<String> = effective_value_cursors_checked(&fields, true, false)
+                .expect("valid object")
+                .into_iter()
+                .map(|c| to_owned::<JqSemantics, _>(&c.value()).unwrap().to_json())
+                .collect();
+            assert_eq!(got, want, "object_values mismatch for {doc}");
+        }
     }
 }
