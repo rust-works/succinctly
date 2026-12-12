@@ -3792,7 +3792,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
-        self.pos - line_start
+        // A `--- ` ahead of a `-` or `?` marker is stripped by yq's header slurp (#6996, #8822).
+        (self.pos - line_start).saturating_sub(marker_line_offset(self.input, self.pos))
     }
 
     /// Build a `YamlError::UnexpectedCharacter` for the byte at `offset`
@@ -3932,6 +3933,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // after a property (`[!!str "a]", b]`, `[&x "a]"]`) still opens a string.
         let mut word_first = 0u8;
         let mut prev_word_first = 0u8;
+        // Whether a `:` in `prev` can be followed immediately (without a blank) by a quoted
+        // value: only after a JSON-like key (`"a":"b"`, `[1]:"b"`, `{a}:"b"`) or an empty-key
+        // opener (`{:"b"}`, `{? :"b"}`), not inside a plain scalar (`[foo:'bar]`, #8822).
+        let mut colon_allows_adjacent_quote = false;
         while i < input.len() {
             let b = input[i];
             if Self::is_inline_whitespace(b) {
@@ -3944,10 +3949,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 word_first = b;
             }
             let after_property = blank_before && matches!(prev_word_first, b'&' | b'!');
+            let quote_opener = after_property
+                || matches!(prev, b'[' | b'{' | b',')
+                || (prev == b'?' && blank_before)
+                || (prev == b':' && (blank_before || colon_allows_adjacent_quote));
             match b {
-                b'"' | b'\''
-                    if after_property || matches!(prev, b'[' | b'{' | b',' | b':' | b'?') =>
-                {
+                b'"' | b'\'' if quote_opener => {
                     i += 1;
                     loop {
                         match input.get(i) {
@@ -3983,6 +3990,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 _ if self.is_any_break_at(i) => return false,
                 _ => {}
             }
+            colon_allows_adjacent_quote =
+                b == b':' && matches!(prev, b'"' | b'\'' | b']' | b'}' | b'{' | b'?');
             prev = b;
             blank_before = false;
             i += 1;
@@ -5680,8 +5689,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // The exception is `- &a k: v` / `- !!str k: v`, where the property
         // binds to the *key* of the compact mapping (matching yq); that shape
         // is left for parse_compact_mapping_entry to record.
-        let prefixed_item = matches!(self.peek(), Some(b'&' | b'!'))
-            && !self.node_properties_prefix_mapping_entry();
+        let key_has_properties =
+            matches!(self.peek(), Some(b'&' | b'!')) && self.node_properties_prefix_mapping_entry();
+        let prefixed_item = matches!(self.peek(), Some(b'&' | b'!')) && !key_has_properties;
         let had_property = if prefixed_item {
             self.parse_node_properties()?
         } else {
@@ -5753,7 +5763,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // #6288: `- : b` has no key and no `?` before the `:`, which yq refuses (a tag or an
             // anchor first, `- !!str : b`, is an empty key it reads, and starts with neither).
             return Err(self.err_unexpected_char(self.pos, "did not find expected key"));
-        } else if self.looks_like_mapping_entry() || self.looks_like_flow_keyed_mapping_entry() {
+        } else if key_has_properties
+            || self.looks_like_mapping_entry()
+            || self.looks_like_flow_keyed_mapping_entry()
+        {
             // Check for compact mapping: `- key: value` (or `- [a, b]: value`, #1188)
             // This is a mapping entry directly as the sequence item value
             // The sequence item contains a mapping.
@@ -6918,7 +6931,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Check for a property before the key. Those of a compact mapping's first key are left
         // for that mapping (#8696).
         let mut key_is_compact_mapping = self.properties_prefix_compact_mapping();
+        let prop_start = self.pos;
         let mut key_has_properties = !key_is_compact_mapping && self.parse_node_properties()?;
+        let mut key_prop_kinds = if key_has_properties {
+            let (kinds, dup) = property_kinds(&self.input[prop_start..self.pos]);
+            self.require_consistent_indentation(!dup)?;
+            kinds
+        } else {
+            [false; 2]
+        };
 
         // Standalone comments attach to the key node (#798), which every
         // arm below opens at `self.bp_pos` -- inline, on a later line, or
@@ -6935,10 +6956,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // dropped (#2811 review: `? a\n:\n  - 1\n# c\n`).
         self.attach_head_foot_to_key_at(self.bp_pos, indent);
 
-        // Check what the key is
-        if self.at_line_end() {
+        // Check what the key is. Walk past any properties-only lines below `?` (`- ?\n  &a\n  |2-`)
+        // so the properties stay on this key's BP position, duplicate property kinds across lines
+        // are refused, and the key is still recorded as pending (#8822).
+        let mut deferred_prop_comment = false;
+        while self.at_line_end() {
             // Key content might be on next line(s), or this could be an empty key
-            // Save position for potential empty key emission (after the `?`)
+            // Save position for potential empty key emission (after `?` or its properties)
             let key_pos = self.pos;
             self.skip_to_eol();
 
@@ -6948,8 +6972,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if self.peek().is_none() {
                 // EOF - empty key (null) with implicit null value
                 // Emit empty key node using the position after `?`
+                let eof = self.pos;
                 self.pos = key_pos;
                 self.write_empty_explicit_key(question);
+                if deferred_prop_comment {
+                    self.pos = eof;
+                }
                 self.set_pending_explicit_key(owner_depth, true);
                 return Ok(());
             }
@@ -6979,49 +7007,43 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && !key_sequence_at_indicator_column
                 && !key_block_scalar_at_indicator_column
             {
-                // Next content is at same or lower indent
-                if next_char == Some(b':')
-                    && (next_indent == indent)
-                    && self.is_ws_break_or_eoi_at(saved_pos + next_indent + 1)
-                {
-                    // `: value` at same indent - empty key (null), value follows
-                    // Emit empty key node using the position after `?`
-                    self.pos = key_pos;
-                    self.write_empty_explicit_key(question);
-                    // Restore position for main loop to process `: value`
-                    self.pos = saved_pos;
-                    self.set_pending_explicit_key(owner_depth, true);
-                    return Ok(());
-                }
-                // Other content at same/lower indent - empty key (null) with implicit null value
-                // Emit empty key node using the position after `?`
+                // Next content is at same or lower indent - empty key (null).
                 self.pos = key_pos;
                 self.write_empty_explicit_key(question);
-                // Restore position for main loop to process next content
+                // Restore position for main loop to process `: value` or next content
                 self.pos = saved_pos;
                 self.set_pending_explicit_key(owner_depth, true);
                 return Ok(());
             }
 
-            // Content at deeper indent: that is the key content. Parsed here as if it
-            // had followed the `?` on its own line, so the key is recorded as pending and
-            // the entry after it is not taken for its value (#4532).
+            // Content at deeper indent (or same-indent `-` / `|` / `>`): that is the key content.
+            // Parsed here as if it had followed the `?` on its own line, so the key is recorded as
+            // pending and the entry after it is not taken for its value (#4532).
             self.advance_by(next_indent);
             // #6325: and a bare `: ` opening the key's content on the line below (`?⏎  : x`).
             bare_colon_key = self.at_bare_colon();
-            // Properties on the `?` line then belong to the node on this line, which they may
-            // stand before (`? !!str⏎  ? a`).
+            // Properties on the `?` line (or an earlier properties-only line) then belong to the
+            // node on this line, which they may stand before (`? !!str⏎  ? a`).
             key_has_properties = false;
+            deferred_prop_comment = false;
             // Node properties on the content line belong to the key, as on the `?` line. When
-            // they stand alone on it the key content is a further line down, which the main loop
-            // reads as it always has.
+            // they stand alone on it, keep looping so the properties stay on the key's BP position
+            // and the key content below (including an own-line block scalar) is read as the key
+            // (#8822).
             key_is_compact_mapping = self.properties_prefix_compact_mapping();
             if !key_is_compact_mapping && matches!(self.peek(), Some(b'&' | b'!')) {
                 let properties_start = self.pos;
-                key_has_properties = self.parse_node_properties()? || key_has_properties;
-                if self.at_line_end() {
-                    self.pos = properties_start;
-                    return Ok(());
+                key_has_properties = self.parse_node_properties()?;
+                let (new_kinds, dup) = property_kinds(&self.input[properties_start..self.pos]);
+                let repeats = dup
+                    || (new_kinds[0] && key_prop_kinds[0])
+                    || (new_kinds[1] && key_prop_kinds[1]);
+                self.require_consistent_indentation(!repeats)?;
+                key_prop_kinds[0] |= new_kinds[0];
+                key_prop_kinds[1] |= new_kinds[1];
+                if self.at_line_end() && self.peek() == Some(b'#') {
+                    self.defer_line_comment();
+                    deferred_prop_comment = true;
                 }
             }
         }
@@ -7108,9 +7130,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         value_on_a_later_line = true;
                     }
                 }
+                let key_has_props = !value_on_a_later_line
+                    && matches!(self.peek(), Some(b'&' | b'!'))
+                    && self.node_properties_prefix_mapping_entry();
                 if !value_on_a_later_line
                     && matches!(self.peek(), Some(b'&' | b'!'))
-                    && !self.node_properties_prefix_mapping_entry()
+                    && !key_has_props
                 {
                     let properties_start = self.pos;
                     self.parse_node_properties()?;
@@ -7139,7 +7164,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // outer key waits behind the inner one's. A later item is dispatched by
                         // `parse_sequence_item`, which finds the outer key already waiting.
                         self.parse_nested_explicit_key(false, Some(owner_depth))?;
-                    } else if self.looks_like_mapping_entry() {
+                    } else if key_has_props
+                        || self.looks_like_mapping_entry()
+                        || self.looks_like_flow_keyed_mapping_entry()
+                    {
                         // The key's real column, not a hardcoded `indent + 3`
                         // - `- ` is already skipped above, so `self.pos` sits
                         // at the key. `indent + 3` was wrong even for the
@@ -10139,7 +10167,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Parse a block scalar (| or >) including all content lines.
     fn parse_block_scalar(&mut self, base_indent: usize) -> Result<(), YamlError> {
         self.block_header_pos = self.pos;
-        let base_indent = base_indent.saturating_sub(marker_line_offset(self.input, self.pos));
         // Mark the indicator position
         self.set_ib();
         self.write_bp_open();
@@ -11330,8 +11357,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// else is not a value slot and keeps the path it always took.
     fn previous_content_line_defers_its_value(&self) -> bool {
         self.previous_content_line().is_some_and(|(lead, rest)| {
-            line_ends_with_colon_before_comment(rest)
-                || line_ends_with_colon_after_properties(rest)
+            line_ends_with_colon_after_properties(rest)
                 || Self::deferred_value_owner(lead, rest).is_some()
         })
     }
@@ -11349,11 +11375,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let key = self.previous_line_key(LineMarkers::Explicit)?;
         let owner = match key.last_marker {
             Some((column, _)) if only_node_properties(key.text) => column,
-            _ if line_ends_with_colon_before_comment(key.text)
-                || line_ends_with_colon_after_properties(key.text) =>
-            {
-                key.column
-            }
+            _ if line_ends_with_colon_after_properties(key.text) => key.column,
             _ => return None,
         };
         (indent < owner).then_some(match key.last_marker {
@@ -11393,6 +11415,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             end = prev_start;
             let line = &self.input[prev_start..prev_end];
+            let line = &line[leading_marker_offset(line)..];
             let lead = line.iter().take_while(|&&b| b == b' ').count();
             let rest = &line[lead..];
             if rest.is_empty() || rest[0] == b'#' || only_node_properties(rest) {
@@ -11651,22 +11674,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// across lines are fine in either order. A line above that does not defer its value to the
     /// cursor's line names a different node, and nothing is repeated.
     fn own_line_properties_repeat_a_kind(&self, start: usize) -> bool {
-        fn kinds(properties: &[u8], seen: &mut [bool; 2]) -> [bool; 2] {
-            let mut found = [false; 2];
-            for token in properties.split(|&b| b == b' ' || b == b'\t') {
-                match token.first() {
-                    Some(b'!') => found[0] = true,
-                    Some(b'&') => found[1] = true,
-                    _ => {}
-                }
-            }
-            for (slot, hit) in seen.iter_mut().zip(found) {
-                *slot |= hit;
-            }
-            found
-        }
         let mut above = [false; 2];
-        let current = kinds(&self.input[start..self.pos], &mut [false; 2]);
+        let (current, dup) = property_kinds(&self.input[start..self.pos]);
+        if dup {
+            return true;
+        }
         let mut end = start;
         while end > 0 && self.input[end - 1] == b' ' {
             end -= 1;
@@ -11683,21 +11695,25 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             end = prev_start;
             let line = &self.input[prev_start..prev_end];
+            let line = &line[leading_marker_offset(line)..];
             let lead = line.iter().take_while(|&&b| b == b' ').count();
             let rest = &line[lead..];
             if rest.is_empty() || rest[0] == b'#' {
                 continue;
             }
             let (_, properties) = split_trailing_properties(rest);
+            let (found, _) = property_kinds(properties);
             if only_node_properties(rest) {
-                kinds(properties, &mut above);
+                above[0] |= found[0];
+                above[1] |= found[1];
                 continue;
             }
             if Self::deferred_value_owner(lead, rest).is_none() {
                 return false;
             }
             // The owner's own trailing properties.
-            kinds(properties, &mut above);
+            above[0] |= found[0];
+            above[1] |= found[1];
             break;
         }
         (current[0] && above[0]) || (current[1] && above[1])
@@ -12184,48 +12200,89 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 }
 
-/// Whether `line` is, ignoring a trailing ` #` comment and the whitespace before it, a key
-/// written up to its colon (`k:`, `- k:`).
-fn line_ends_with_colon_before_comment(line: &[u8]) -> bool {
-    let code_end = (0..line.len())
-        .find(|&i| line[i] == b'#' && (i == 0 || matches!(line[i - 1], b' ' | b'\t')))
-        .unwrap_or(line.len());
-    let mut end = code_end;
-    while end > 0 && matches!(line[end - 1], b' ' | b'\t') {
-        end -= 1;
+/// Whether a whitespace-separated property slice contains a tag (`!`, index 0) or an anchor
+/// (`&`, index 1), and whether either kind appears more than once in the slice (#4851, #8822).
+fn property_kinds(properties: &[u8]) -> ([bool; 2], bool) {
+    let mut found = [false; 2];
+    let mut dup = false;
+    for token in properties.split(|&b| b == b' ' || b == b'\t') {
+        let slot = match token.first() {
+            Some(b'!') => 0,
+            Some(b'&') => 1,
+            _ => continue,
+        };
+        if found[slot] {
+            dup = true;
+        }
+        found[slot] = true;
     }
-    end > 0 && line[end - 1] == b':'
+    (found, dup)
 }
 
-/// The width of the `--- ` ahead of a sequence item on `pos`'s line, `0` on any other line.
+/// The width of the `--- ` ahead of a block-collection indicator (`-` or `?`) on `line`, `0` on
+/// any other line (#6996, #8822).
 ///
-/// yq measures the columns of such a line as though the marker were not there (#6996): under
-/// `--- - x: >` the key stands at column 2, so a line at column 6 is the scalar's text. The
-/// parser and the scalar reader both ask here, so they take the same lines for the text.
+/// yq's header slurp strips a leading `--- ` before handing the remainder to go-yaml, so under
+/// `--- - x: >`, `--- - a:` / `    |2-`, `--- - ?` / `  |2-`, or `--- ? ?` / `  |2-`, columns on
+/// that line are measured as though the marker were not there.
 ///
-/// Only a `- ` after the marker counts. A mapping there (`--- x: >`) already reads as yq does,
-/// and the buffer `--- k:` / `  - x: >` is parsed from keeps no break before the item.
-pub(crate) fn marker_line_offset(text: &[u8], pos: usize) -> usize {
-    let line_start = text[..pos]
-        .iter()
-        .rposition(|&b| matches!(b, b'\n' | b'\r'))
-        .map_or(0, |at| at + 1);
-    let Some(rest) = text[line_start..pos].strip_prefix(b"---") else {
+/// Only a `-` or `?` (followed by whitespace or end of slice) after the marker counts: a mapping
+/// there (`--- x: >`) already sits at column 0, and the buffer `--- k:` / `  - x: >` is parsed
+/// from keeps no break before the item.
+pub(crate) fn leading_marker_offset(line: &[u8]) -> usize {
+    let Some(rest) = line.strip_prefix(b"---") else {
         return 0;
     };
     let blanks = rest
         .iter()
         .take_while(|b| matches!(b, b' ' | b'\t'))
         .count();
+    if blanks == 0 {
+        return 0;
+    }
     match rest.get(blanks..) {
-        Some([b'-', b' ' | b'\t', ..]) if blanks > 0 => 3 + blanks,
+        Some([b'-' | b'?', b' ' | b'\t', ..] | [b'-' | b'?']) => 3 + blanks,
         _ => 0,
     }
 }
 
+/// The width of the `--- ` ahead of a block-collection indicator (`-` or `?`) on `pos`'s line,
+/// `0` on any other line (#6996, #8822).
+pub(crate) fn marker_line_offset(text: &[u8], pos: usize) -> usize {
+    let line_start = text[..pos]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |at| at + 1);
+    leading_marker_offset(&text[line_start..pos])
+}
+
+/// Whether a single whitespace-delimited token is a YAML node property (`&anchor` or `!tag`), and
+/// not a mapping key (`&x:`) or malformed verbatim tag (`!<tag>:`).
+///
+/// Non-verbatim tags (`!tag:`, `!!str:`, `!:`) may end in `:` because `:` is a URI character in
+/// YAML tags (confirmed against yq v4.53.3: `- !tag: |2-`, `- !!str: |2-`, `- ? !tag:\n  |2-`).
+/// Anchors never end in `:` (`- &a: |2-` is an anchored empty key followed by `:`). Verbatim
+/// tags (`!<...>`) end at `>`, so `!<...>` followed by `:` is not a tag (#8822).
+fn is_node_property_token(token: &[u8]) -> bool {
+    match token.first() {
+        Some(b'&') => {
+            token.len() > 1
+                && token.last() != Some(&b':')
+                && !token
+                    .iter()
+                    .any(|b| matches!(b, b',' | b'[' | b']' | b'{' | b'}'))
+        }
+        Some(b'!') if is_verbatim_tag(token, 0) => token.len() >= 3 && token.last() == Some(&b'>'),
+        Some(b'!') => !token
+            .iter()
+            .any(|b| matches!(b, b',' | b'[' | b']' | b'{' | b'}')),
+        _ => false,
+    }
+}
+
 /// Whether every whitespace-separated token of `bytes`, a trailing ` #` comment aside, is a node
-/// property (`&anchor`, `!tag`, `!!str`, `!<verbatim>`) -- and not a key that merely begins with
-/// one (`&x:`). True for an empty slice (#4271).
+/// property (`&anchor`, `!tag`, `!!str`, `!tag:`, `!<verbatim>`) -- and not a key that merely
+/// begins with one (`&x:`). True for an empty slice (#4271, #8822).
 pub(crate) fn only_node_properties(bytes: &[u8]) -> bool {
     let code_end = (0..bytes.len())
         .find(|&i| bytes[i] == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')))
@@ -12233,7 +12290,7 @@ pub(crate) fn only_node_properties(bytes: &[u8]) -> bool {
     bytes[..code_end]
         .split(|&b| b == b' ' || b == b'\t')
         .filter(|token| !token.is_empty())
-        .all(|token| matches!(token[0], b'&' | b'!') && token[token.len() - 1] != b':')
+        .all(is_node_property_token)
 }
 
 /// `bytes` without its trailing spaces and tabs.
@@ -12245,16 +12302,56 @@ fn trim_spaces_end(bytes: &[u8]) -> &[u8] {
     &bytes[..len]
 }
 
+/// Whether `prefix` may stand directly before trailing node properties on a line: nothing at all
+/// (a properties-only line or tail after already-stripped markers), a mapping key ending in `:`,
+/// or solely leading block-collection markers (`-`, `- -`, `- ?`, `: -`) (#8822).
+///
+/// Anything else (`a` before `!tag:` in `a !tag:`, `hello` before `!:` in `hello !:`, `a` before
+/// `&b !c:` in `a &b !c:`) means the trailing `&`/`!` tokens are words of a plain scalar or plain
+/// key, not node properties.
+fn can_precede_trailing_properties(prefix: &[u8]) -> bool {
+    prefix.is_empty()
+        || prefix.last() == Some(&b':')
+        || walk_line_markers(0, prefix, true).0 == prefix.len()
+}
+
+/// Whether `before` (already trimmed of trailing whitespace) may stand immediately before a
+/// top-level `[` or `{` that opens a flow collection on a line: empty, leading block-collection
+/// markers, a mapping key ending in `:`, or any of those followed by node properties (`&k`, `!t`)
+/// -- and not an ordinary plain-scalar word like `a` in `a ["b # c"]:` (#8822).
+fn can_precede_flow_collection(before: &[u8]) -> bool {
+    let mut prefix = before;
+    loop {
+        if can_precede_trailing_properties(prefix) {
+            return true;
+        }
+        let separator = prefix.iter().rposition(|&b| matches!(b, b' ' | b'\t'));
+        let token_start = separator.map_or(0, |at| at + 1);
+        if !is_node_property_token(&prefix[token_start..]) {
+            return false;
+        }
+        prefix = trim_spaces_end(&prefix[..token_start]);
+        if separator.is_none() {
+            return true;
+        }
+    }
+}
+
 /// `line` (already without its leading spaces) split into the code before its node properties and
 /// those properties: a trailing comment is set aside, then the `&anchor` / `!tag` tokens at the
-/// end of what is left (`k: &x !!seq`, `- &x`), up to the first token that is not one. The code
-/// comes back without the whitespace before the properties. A `#` opens a comment only outside a
-/// quoted key (`"x # y":`), a quote opens one only at the start of a token (`it's` does not), and
-/// a property never starts inside one, so `"a: !x":` has none.
+/// end of what is left (`k: &x !!seq`, `- &x`, `!tag:`), up to the leftmost split whose prefix
+/// can legally precede trailing properties. The code comes back without the whitespace before the
+/// properties. A `#` opens a comment only outside a quoted scalar (`"x # y":`, `["a # b"]:`), a
+/// quote opens one only at the start of a token or inside a flow collection after `[`, `{`, `,`,
+/// or a flow mapping value's `:` (`{"a":"b"}`, `{:"b"}`, `{? :"b"}`; `it's` and `[foo:'bar]` do
+/// not), and a property never starts inside a quoted scalar or flow collection (#6392, #8822).
 fn split_trailing_properties(line: &[u8]) -> (&[u8], &[u8]) {
     let mut quote = None;
+    let mut flow_depth: usize = 0;
     let mut code_end = line.len();
-    // The first byte past the last closing quote: no property token starts before it.
+    // The first byte past the last closing quote or flow collection: no property token starts
+    // before it, and inside flow context a `:` immediately following this offset (spaces aside)
+    // is a JSON-like key's colon that may precede a quoted value without whitespace (`{"a":"b"}`).
     let mut outside_from = 0;
     let mut i = 0;
     while i < line.len() {
@@ -12269,10 +12366,35 @@ fn split_trailing_properties(line: &[u8]) -> (&[u8], &[u8]) {
                 outside_from = i + 1;
             }
             Some(_) => {}
-            None if matches!(b, b'"' | b'\'')
-                && (i == 0 || matches!(line[i - 1], b' ' | b'\t')) =>
+            None if matches!(b, b'[' | b'{')
+                && (flow_depth > 0
+                    || ((i == 0 || matches!(line[i - 1], b' ' | b'\t'))
+                        && can_precede_flow_collection(trim_spaces_end(&line[..i])))) =>
             {
-                quote = Some(b);
+                flow_depth += 1;
+            }
+            None if matches!(b, b']' | b'}') && flow_depth > 0 => {
+                flow_depth -= 1;
+                outside_from = i + 1;
+            }
+            None if matches!(b, b'"' | b'\'') => {
+                let opens_quote = i == 0
+                    || matches!(line[i - 1], b' ' | b'\t')
+                    || (flow_depth > 0
+                        && (matches!(line[i - 1], b'[' | b'{' | b',')
+                            || (line[i - 1] == b':' && {
+                                let before_colon = trim_spaces_end(&line[..i - 1]);
+                                (outside_from > 0 && before_colon.len() == outside_from)
+                                    || before_colon.last() == Some(&b'{')
+                                    || (before_colon.last() == Some(&b'?')
+                                        && matches!(
+                                            before_colon.get(before_colon.len().wrapping_sub(2)),
+                                            Some(b' ' | b'\t' | b'{' | b',')
+                                        ))
+                            })));
+                if opens_quote {
+                    quote = Some(b);
+                }
             }
             None if b == b'#' && (i == 0 || matches!(line[i - 1], b' ' | b'\t')) => {
                 code_end = i;
@@ -12282,27 +12404,31 @@ fn split_trailing_properties(line: &[u8]) -> (&[u8], &[u8]) {
         }
         i += 1;
     }
-    let mut code = trim_spaces_end(&line[..code_end]);
-    let mut properties_start = code.len();
+    if flow_depth > 0 || quote.is_some() {
+        outside_from = code_end;
+    }
+    let raw_code = trim_spaces_end(&line[..code_end]);
+    let mut code = raw_code;
+    let mut best_split: Option<(&[u8], usize)> = None;
     loop {
         let separator = code.iter().rposition(|&b| matches!(b, b' ' | b'\t'));
         let token_start = separator.map_or(0, |at| at + 1);
         let token = &code[token_start..];
-        // The first token of the line has nothing before it to make it a property of a key, so
-        // it is one only if it does not end in the key's colon (`&x:`).
-        let is_property = matches!(token.first(), Some(b'&' | b'!'))
-            && (separator.is_some() || token.last() != Some(&b':'));
-        if token_start < outside_from || !is_property {
+        if token_start < outside_from || !is_node_property_token(token) {
             break;
         }
-        properties_start = token_start;
         code = trim_spaces_end(&code[..token_start]);
+        if can_precede_trailing_properties(code) {
+            best_split = Some((code, token_start));
+        }
         if separator.is_none() {
             break;
         }
     }
-    let properties = &line[properties_start.min(code_end)..code_end];
-    (code, properties)
+    match best_split {
+        Some((prefix, props_start)) => (prefix, &line[props_start.min(code_end)..code_end]),
+        None => (raw_code, &[]),
+    }
 }
 
 /// Whether `line` (already without its leading spaces) ends in a `:` once a trailing comment and
@@ -15694,5 +15820,213 @@ mod tests {
         let idx_slow = p_true.parse().unwrap();
         assert_eq!(idx_yq.ib, idx_slow.ib);
         assert_eq!(idx_yq.bp, idx_slow.bp);
+    }
+
+    #[test]
+    fn split_trailing_properties_and_owner_indent_8822() {
+        // 1. Multi-word plain keys ending with `&...:` or `!...:`.
+        assert_eq!(
+            split_trailing_properties(b"a &b:"),
+            (&b"a &b:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"hello !:"),
+            (&b"hello !:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a !tag:"),
+            (&b"a !tag:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a &b !c:"),
+            (&b"a &b !c:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a !t1: &x"),
+            (&b"a !t1:"[..], &b"&x"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a !t1: !t2:"),
+            (&b"a !t1:"[..], &b"!t2:"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a !t1: &x !t2:"),
+            (&b"a !t1:"[..], &b"&x !t2:"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a &b: !tag:"),
+            (&b"a &b:"[..], &b"!tag:"[..])
+        );
+        assert_eq!(block_line_owner_indent(0, b"- a &b: "), 2);
+        assert_eq!(block_line_owner_indent(0, b"- hello !: "), 2);
+        assert_eq!(block_line_owner_indent(2, b": a &b: "), 4);
+
+        // 2. Colon-ending tag properties vs anchored/tagged empty keys.
+        assert!(only_node_properties(b"!tag:"));
+        assert!(only_node_properties(b"!!str:"));
+        assert!(only_node_properties(b"&a !tag: # c"));
+        assert!(!only_node_properties(b"&a:"));
+        assert!(!only_node_properties(b"!<tag:yaml.org,2002:str>:"));
+        assert!(!only_node_properties(b"!tag :"));
+        assert_eq!(
+            split_trailing_properties(b"!tag:"),
+            (&b""[..], &b"!tag:"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"!!str:"),
+            (&b""[..], &b"!!str:"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"&a !tag:"),
+            (&b""[..], &b"&a !tag:"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"!tag: &a"),
+            (&b""[..], &b"!tag: &a"[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"- !tag:"),
+            (&b"-"[..], &b"!tag:"[..])
+        );
+        assert_eq!(split_trailing_properties(b"&a:"), (&b"&a:"[..], &b""[..]));
+        assert_eq!(
+            split_trailing_properties(b"!t &b:"),
+            (&b"!t &b:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"!tag :"),
+            (&b"!tag :"[..], &b""[..])
+        );
+        assert_eq!(block_line_owner_indent(0, b"- !tag: "), 0);
+        assert_eq!(block_line_owner_indent(0, b"- !!str: "), 0);
+        assert_eq!(block_line_owner_indent(0, b"- &a !tag: "), 0);
+        assert_eq!(block_line_owner_indent(0, b"- !tag: &a "), 0);
+        assert_eq!(block_line_owner_indent(0, b"- &a: "), 2);
+        assert_eq!(block_line_owner_indent(0, b"- !tag : "), 2);
+        assert_eq!(block_line_owner_indent(0, b"- ? !tag:"), 2);
+        assert_eq!(block_line_owner_indent(0, b"- ? !tag: "), 2);
+
+        // 3. Flow-collection keys containing quoted `#`, while keeping mid-word `'` plain.
+        assert_eq!(
+            split_trailing_properties(b"[\"a # b\"]: "),
+            (&b"[\"a # b\"]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"{\"x # y\": 1}: "),
+            (&b"{\"x # y\": 1}:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"['it''s # ok']: "),
+            (&b"['it''s # ok']:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"[1,\"a # b\"]: "),
+            (&b"[1,\"a # b\"]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"{\"a\":\"b # c\"}: "),
+            (&b"{\"a\":\"b # c\"}:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"{:\"b # c\"}: "),
+            (&b"{:\"b # c\"}:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"{ :\"b # c\"}: "),
+            (&b"{ :\"b # c\"}:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"[a, {:\"b # c\"}]: "),
+            (&b"[a, {:\"b # c\"}]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"{? :\"b # c\"}: "),
+            (&b"{? :\"b # c\"}:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"[foo:'bar]: # comment"),
+            (&b"[foo:'bar]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"[foo?:'bar]: # comment"),
+            (&b"[foo?:'bar]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a [\"b # c\"]:"),
+            (&b"a [\"b"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"a {\"b # c\": 1}:"),
+            (&b"a {\"b"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"&k [\"a # b\"]: "),
+            (&b"&k [\"a # b\"]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"!t: [\"a # b\"]: "),
+            (&b"!t: [\"a # b\"]:"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"{a: &x"),
+            (&b"{a: &x"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"\"a &x"),
+            (&b"\"a &x"[..], &b""[..])
+        );
+        assert_eq!(
+            split_trailing_properties(b"it's # comment:"),
+            (&b"it's"[..], &b""[..])
+        );
+        assert_eq!(block_line_owner_indent(0, b"- [\"a # b\"]: "), 2);
+        assert_eq!(block_line_owner_indent(0, b"- {\"x # y\": 1}: "), 2);
+        assert_eq!(block_line_owner_indent(0, b"- {:\"b # c\"}: "), 2);
+        assert_eq!(block_line_owner_indent(0, b"- a [\"b # c\"]:"), 0);
+
+        // 4. Leading `--- ` offset ahead of `-` and `?`.
+        assert_eq!(leading_marker_offset(b"--- - a:"), 4);
+        assert_eq!(leading_marker_offset(b"--- - ?"), 4);
+        assert_eq!(leading_marker_offset(b"---  - a:"), 5);
+        assert_eq!(leading_marker_offset(b"--- -"), 4);
+        assert_eq!(leading_marker_offset(b"--- ? ?"), 4);
+        assert_eq!(leading_marker_offset(b"--- a:"), 0);
+        assert_eq!(leading_marker_offset(b"--- -a:"), 0);
+        assert_eq!(leading_marker_offset(b"  ---"), 0);
+
+        // 5. Full parse of properties-only lines under explicit `?` and `--- -` shapes.
+        for doc in [
+            "- ?\n    &a\n    |2-\n     x\n  : 1\n",
+            "- ?\n    !t\n    |2-\n     x\n  : 1\n",
+            "- ?\n    &a !t\n    |2-\n     x\n  : 1\n",
+            "- ?\n    &a\n    !t\n    |2-\n     x\n  : *a\n",
+            "?\n  &a\n  |2-\n   x\n: *a\n",
+            "- ?\n    &a\n    k\n  : *a\n",
+            "- ?\n    &a\n  : *a\n",
+            "--- - a:\n    |2-\n     x\n",
+            "--- - ?\n  |2-\n     x\n  : 1\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build_yq(doc.as_bytes()).is_ok(),
+                "expected build_yq ok for {doc:?}"
+            );
+        }
+        for bad in [
+            "- ?\n    &a\n    &b\n    |2-\n     x\n  : 1\n",
+            "- ?\n    !t1\n    !t2\n    |2-\n     x\n  : 1\n",
+            "- ?\n    &a &b\n    |2-\n     x\n  : 1\n",
+            "- ?\n    !t1 !t2\n    |2-\n     x\n  : 1\n",
+            "- ? &a\n    &b\n    k\n  : 1\n",
+            "- ? &a &b\n    k\n  : 1\n",
+            "- ? !t1 !t2\n    k\n  : 1\n",
+            "- ? !t1\n    !t2 k\n  : 1\n",
+            "a:\n  &a &b\n  |2-\n   x\n",
+            "a:\n  !t1 !t2\n  |2-\n   x\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build_yq(bad.as_bytes()).is_err(),
+                "expected build_yq err for {bad:?}"
+            );
+        }
     }
 }
