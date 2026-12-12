@@ -277,8 +277,9 @@ fn all_input_formats_load_decoders_and_front_matter_8511() -> Result<()> {
     Ok(())
 }
 
-/// Preserved behaviors: `yq-locate` stays lossy (#1759), `\/` (#8802) and `\'` (#8759) stay
-/// accepted in yq mode, and `succinctly jq` keeps its existing lossy fallback behavior.
+/// Preserved behaviors: `yq-locate` stays lossy (#1759), `\'` (#8759) stays accepted in yq mode
+/// (while `\/` is now refused, #8802), and `succinctly jq` keeps its existing lossy fallback
+/// behavior.
 #[test]
 fn preserved_escape_and_locate_and_jq_behaviors_8511() -> Result<()> {
     // `yq-locate` opts out of yq's escape rejection so diagnostic locate still answers (#1759).
@@ -297,9 +298,16 @@ fn preserved_escape_and_locate_and_jq_behaviors_8511() -> Result<()> {
     );
     assert_eq!(String::from_utf8(output.stdout)?.trim(), r#".[0]["b\\qc"]"#);
 
-    // `\/` (#8802) and `\'` (#8759) stay accepted in yq mode.
+    // `\/` (#8802) is now refused in yq YAML mode, matching `yq` v4.53.3 / go-yaml v3.
+    let (out, err, code) = run_yq_stdin_with_stderr(".", "\"a\\/b\": 1\n", &[])?;
+    assert_eq!((code, out.as_str()), (1, ""), "stderr={err:?}");
+    assert!(
+        err.contains("found unknown escape character"),
+        "stderr={err:?}"
+    );
+
+    // `\'` (#8759) and valid YAML escapes stay accepted in yq mode.
     for (input, expected) in [
-        ("\"a\\/b\": 1\n", "\"a/b\": 1\n"),
         ("\"a\\'b\": 1\n", "\"a'b\": 1\n"),
         ("a: \"x\\\t y\"\n", "a: \"x\\t y\"\n"),
         ("a: \"x\\\u{0085}y\"\n", "a: \"xy\"\n"),

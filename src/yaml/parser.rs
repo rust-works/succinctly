@@ -13087,8 +13087,28 @@ mod tests {
                 ..
             })
         ));
-        // `\/` (#8802) and `\'` (#8759) stay accepted in yq mode.
-        assert!(build_semi_index_yq(br#""a\/b\'c": 1"#).is_ok());
+        // `\'` (#8759) stays accepted in yq mode.
+        assert!(build_semi_index_yq(br#""a\'c": 1"#).is_ok());
+        // `\/` (#8802) is refused in yq YAML mode, while library YAML 1.2, lossy `yq-locate`,
+        // and strict JSON keep accepting it.
+        let slash = br#""a\/b": 1"#;
+        assert!(build_semi_index(slash).is_ok());
+        assert!(build_semi_index_yq_lossy_escapes(slash).is_ok());
+        assert!(build_semi_index_json_strict(br#"{"a\/b": 1}"#).is_ok());
+        assert!(matches!(
+            build_semi_index_yq(slash),
+            Err(YamlError::UnexpectedCharacter {
+                context: "found unknown escape character",
+                ..
+            })
+        ));
+        assert!(matches!(
+            build_semi_index_yq_no_head(slash),
+            Err(YamlError::UnexpectedCharacter {
+                context: "found unknown escape character",
+                ..
+            })
+        ));
     }
 
     /// #2778: `json_strict_plain_scalar_ok`'s accept/reject boundary, copied

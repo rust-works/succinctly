@@ -295,10 +295,12 @@ pub(crate) enum QuotedSpanEnd {
 /// Decodes a single-byte double-quoted YAML escape introducer (excluding line continuations and
 /// variable-length `\x`/`\u`/`\U` escapes).
 ///
-/// The single source of truth shared by [`YQ_ONE_BYTE_ESCAPE`] (used in
-/// [`parser::Parser::parse_double_quoted`]) and the double-quoted decoders in `light.rs` (#8801).
-/// `\'` is accepted for YAML (go-yaml, #8759) and rejected for JSON-sourced strings. `\/` remains
-/// accepted for now (#8802).
+/// Shared by [`YQ_ONE_BYTE_ESCAPE`] (used in [`parser::Parser::parse_double_quoted`]) and the
+/// double-quoted decoders in `light.rs` (#8801). `\'` is accepted for YAML (go-yaml, #8759) and
+/// rejected for JSON-sourced strings. `\/` remains accepted here for library YAML 1.2
+/// (`YamlIndex::build`), `-p json`, and lossy `yq-locate`, while [`YQ_ONE_BYTE_ESCAPE`] is
+/// deliberately stricter and refuses `\/` in `succinctly yq` YAML mode (#8802, matching
+/// `yq` v4.53.3 / go-yaml v3).
 #[inline]
 pub(crate) const fn decode_yaml_fixed_escape(b: u8, json_sourced: bool) -> Option<char> {
     match b {
@@ -331,15 +333,18 @@ pub(crate) const fn decode_yaml_fixed_escape(b: u8, json_sourced: bool) -> Optio
 }
 
 /// Fast O(1) table of single-byte double-quoted YAML escape introducers accepted in yq mode
-/// (`0abt\tnvfre "'/\N_LP\n\r`), derived directly from [`decode_yaml_fixed_escape`] so the parser
-/// and decoders cannot drift (#8801).
+/// (`0abt\tnvfre "'\N_LP\n\r`), derived directly from [`decode_yaml_fixed_escape`] except for
+/// `b'/'`, where `YQ_ONE_BYTE_ESCAPE` is deliberately stricter (#8802, matching `yq` v4.53.3 /
+/// go-yaml v3): `succinctly yq` YAML mode refuses `\/`, while library YAML 1.2
+/// (`YamlIndex::build`), `-p json`, and lossy `yq-locate` continue to accept `\/` (#8801).
 pub(crate) const YQ_ONE_BYTE_ESCAPE: [bool; 256] = {
     let mut table = [false; 256];
     let mut b = 0usize;
     while b < 256 {
         let byte = b as u8;
-        table[b] =
-            decode_yaml_fixed_escape(byte, false).is_some() || byte == b'\n' || byte == b'\r';
+        table[b] = (byte != b'/' && decode_yaml_fixed_escape(byte, false).is_some())
+            || byte == b'\n'
+            || byte == b'\r';
         b += 1;
     }
     table

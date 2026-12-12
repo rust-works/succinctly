@@ -17784,11 +17784,21 @@ mod tests {
                 );
             }
             if !json_sourced {
-                // In YAML mode the parser predicate and decoder accept-set match exactly.
-                assert_eq!(
-                    parser_val_ok, decoded_ok,
-                    "YAML parser and decode_double_quoted disagreed: body={body:?}"
-                );
+                // In YAML mode the parser predicate and decoder accept-set match everywhere except
+                // `\/` (#8802): yq YAML mode deliberately refuses `\/` while the shared decoders
+                // keep accepting it for library YAML 1.2 (`YamlIndex::build`), `-p json`, and
+                // lossy `yq-locate`.
+                if body == b"x\\/y" {
+                    assert!(
+                        !parser_val_ok && decoded_ok && write_ok && stream_ok,
+                        "expected yq YAML parser to refuse `\\/` while decoders still accept it"
+                    );
+                } else {
+                    assert_eq!(
+                        parser_val_ok, decoded_ok,
+                        "YAML parser and decode_double_quoted disagreed: body={body:?}"
+                    );
+                }
             }
         };
 
