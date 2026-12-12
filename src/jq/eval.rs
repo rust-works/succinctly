@@ -46727,12 +46727,13 @@ fn eval_prepared_full_routed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ///
 /// - A program the call machine took runs there first, unless a second run would repeat one of
 ///   its effects ([`PreparedRoute::dispatch_lenient`](super::path_mode::PreparedRoute::dispatch_lenient)).
-/// - Where that run answers an owned value this result cannot carry (anything but `null` and a
-///   boolean, [`lenient_drops`]) and copied a node of the document into a value on the way
-///   ([`super::path_mode::note_copied`]), the program runs again on the route without the machine,
-///   as every program ran here before #8332 (`with_nodes_only`), and that run is the answer: the
-///   shipped route may hand back borrowed a node the machine answered owned (`[f] | .[0]`). A run
-///   that copied no node answers owned only what the shipped route answers owned, and stands.
+/// - Where that run answers an owned value this result cannot carry that the shipped route could
+///   still borrow ([`lenient_may_borrow`]), copied a node of the document into a value on the way
+///   ([`super::path_mode::note_copied`]), and is not a root form guaranteed to construct a freshly
+///   owned value on either route (`code.owns_output()`, #8643), the program runs again on the
+///   route without the machine, as every program ran here before #8332 (`with_nodes_only`), and
+///   that run is the answer: the shipped route may hand back borrowed a node the machine answered
+///   owned (`[f] | .[0]`). Otherwise the machine's answer stands without a second run.
 pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     route: &super::path_mode::PreparedRoute,
@@ -46742,15 +46743,20 @@ pub(crate) fn eval_prepared_lenient<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     // yq mode decides nothing about the machine here and runs once, as before #8332: its entries
     // read no jq-mode dispatch, so a first run would be the shipped one, run twice.
     let first = route.dispatch_lenient();
-    if S::TAG == EvalTag::Jq && matches!(first, super::path_mode::PreparedDispatch::Machine(_)) {
-        let (result, copied) = super::path_mode::copies_nodes(|| {
-            eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor)
-        });
-        // An owned output of a run that copied no node is one the shipped route answers owned too.
-        if !copied || !lenient_drops(&result) {
-            return query_result_to_lenient(result);
+    if S::TAG == EvalTag::Jq {
+        if let super::path_mode::PreparedDispatch::Machine(code) = first {
+            let (result, copied) = super::path_mode::copies_nodes(|| {
+                eval_prepared_document::<W, S>(expr, first, reads_var_in_path, cursor)
+            });
+            // An owned output of a run that copied no node, a program whose top-level form always
+            // builds an owned value on the shipped route too, or a result holding a computed
+            // `OwnedValue::Int` (every JSON document number materializes as
+            // `OwnedValue::NumberLiteral`) stands without a second run (#8332, #8643).
+            if !copied || code.owns_output() || !lenient_may_borrow(&result) {
+                return query_result_to_lenient(result);
+            }
+            super::path_mode::note_lenient_rerun();
         }
-        super::path_mode::note_lenient_rerun();
     }
     query_result_to_lenient(super::path_mode::with_nodes_only(|| {
         eval_prepared_document::<W, S>(expr, route.dispatch_fallback(), reads_var_in_path, cursor)
@@ -46836,13 +46842,22 @@ fn generic_to_query_result<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// first, as through [`eval`], so a recursion past the shipped evaluators' native-stack floor
 /// answers as jq does instead of being refused. The machine can answer a node of the document as
 /// an owned value ([`eval`]'s `# Recursion`: one that passed through a constructor or a variable,
-/// `[f] | .[0]`), which this result cannot carry; where its run answers an owned value other than
-/// `null` or a boolean, having copied a node of the document into a value on the way (promoted it
-/// other than to compare it or to add it to a number, materialized the document, or taken a
-/// container a leaf built over it), the program runs again on the route without the machine, as
-/// every program ran here from #8315 to #8332, and that run's answer is returned. A run that
-/// copied no node answers owned only values the shipped route answers owned too, so its answer
-/// stands. A program with an effect a
+/// `[f] | .[0]`), which this result cannot carry; where its run copied a node of the document into
+/// a value on the way (promoted it other than to compare it or to add it to a number, materialized
+/// the document, or taken a container a leaf built over it) *and* the result could still be
+/// borrowed on the shipped route, the program runs again on the route without the machine, as
+/// every program ran here from #8315 to #8332, and that run's answer is returned. The second run
+/// is skipped (#8332, #8643) whenever:
+/// - the run copied no node (its owned outputs are owned on the shipped route too);
+/// - the program's root form unconditionally builds a freshly owned value on either route
+///   (`Code::owns_output`: constructors, literals, interpolation, format, comparisons, and
+///   unshadowed `length`/`type`/`tostring`/`tojson`/`keys`/`keys_unsorted`/`utf8bytelength`); or
+/// - the result is already carried without dropping (`null`, booleans, or a `ManyOwned` of only
+///   those), or holds a computed `OwnedValue::Int` (every non-bridge JSON document number
+///   materializes as `OwnedValue::NumberLiteral`, and `ManyOwned` is all-or-nothing, so one
+///   computed integer rules out a borrowed answer on the shipped route too).
+///
+/// A program with an effect a
 /// second run would repeat (`debug`, `stderr`, `input`, `halt`, ...) runs on that route from the
 /// start, so its effect happens once. A program the machine does not take runs as before, and so
 /// does every program in yq mode, once, without the machine.
@@ -46877,13 +46892,22 @@ fn lenient_owned<'v, V: Clone + AsRef<[u64]>>(v: &OwnedValue) -> Option<Standard
     }
 }
 
-/// Whether [`query_result_to_lenient`] drops an output of `result` for being owned (#8332): an
-/// owned value other than `null` and a boolean. An error, a halt and a partial result drop every
-/// output whatever they are, so they do not count.
-fn lenient_drops<W: Clone + AsRef<[u64]>>(result: &QueryResult<'_, W>) -> bool {
+/// Whether [`query_result_to_lenient`] drops an output of `result` for being owned *and* the
+/// shipped route could still borrow every output of `result` (#8332, #8643): an owned value other
+/// than `null` and a boolean, with no computed `OwnedValue::Int` in the result (enforced by
+/// `debug_assert!` in [`OwnedValue::from_json_number`]: every non-bridge JSON document number in
+/// jq mode materializes as `OwnedValue::NumberLiteral`, and `query_result_to_lenient` is
+/// all-or-nothing on `ManyOwned`, so one computed integer rules out a borrowed answer). An error,
+/// a halt and a partial result drop every output whatever they are, so they do not count.
+fn lenient_may_borrow<W: Clone + AsRef<[u64]>>(result: &QueryResult<'_, W>) -> bool {
     match result {
-        QueryResult::Owned(v) => lenient_owned::<W>(v).is_none(),
-        QueryResult::ManyOwned(vs) => vs.iter().any(|v| lenient_owned::<W>(v).is_none()),
+        QueryResult::Owned(v) => {
+            lenient_owned::<W>(v).is_none() && !matches!(v, OwnedValue::Int(_))
+        }
+        QueryResult::ManyOwned(vs) => {
+            vs.iter().any(|v| lenient_owned::<W>(v).is_none())
+                && !vs.iter().any(|v| matches!(v, OwnedValue::Int(_)))
+        }
         _ => false,
     }
 }

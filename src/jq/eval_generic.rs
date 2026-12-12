@@ -17350,6 +17350,17 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         }
     }
 
+    fn type_bit(&self, node: usize) -> Result<u8, EvalError> {
+        let c = self.cursor(node)?;
+        let value = c.value();
+        if value.is_error() {
+            return Err(EvalError::malformed_json_text(c.doc_text()));
+        }
+        let name = tagged_type_name(&value, Some(c));
+        self.count_read(node);
+        Ok(super::path_mode::type_name_bit(name))
+    }
+
     fn small(&self, least: usize) -> bool {
         // A node opens at a byte of its own, so a document of fewer bytes than `least` holds fewer
         // nodes, which an NDJSON record answers without the match of its root (#8288).

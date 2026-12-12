@@ -4431,7 +4431,7 @@ impl OwnedValue {
         if let Some(text) = n.bridge_signed_overflowed_int() {
             return Self::from_number_literal::<S>(text);
         }
-        match Self::from_number_bytes::<S>(n.raw_bytes()) {
+        let owned = match Self::from_number_bytes::<S>(n.raw_bytes()) {
             // `token_address` is `None` only for a bridge token, which
             // returned above.
             Self::Float(f) if S::DECNUMBER_LITERALS && f.is_nan() => {
@@ -4440,7 +4440,15 @@ impl OwnedValue {
                 })
             }
             other => other,
-        }
+        };
+        // #8643: `eval_prepared_lenient`'s `lenient_may_borrow` relies on non-bridge JSON
+        // document numbers in jq mode never materializing as `OwnedValue::Int`.
+        debug_assert!(
+            !S::DECNUMBER_LITERALS || !matches!(owned, Self::Int(_)),
+            "jq-mode JSON document number materialized as OwnedValue::Int: {:?}",
+            n.raw_bytes()
+        );
+        owned
     }
 
     /// A NaN that jq *parsed* rather than computed, carrying the identity
