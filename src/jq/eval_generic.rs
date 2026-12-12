@@ -25378,6 +25378,10 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
         escape.begin();
         match item {
             GenericItem::One(v) => {
+                // STYLE-0012: this materializes the *key* generator's output, evaluated with a
+                // hardcoded `optional: false` above -- `.[k]?` suppresses only its own final index
+                // step, never an error raised while computing `k` (same exemption as
+                // `each_index_expr_generic`).
                 let k = match to_owned_index_key::<_, S>(&v) {
                     Ok(k) => k,
                     Err(e) => return escape.stop(Control::Error(e)),
@@ -25389,6 +25393,7 @@ fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
                 }
             }
             GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                // STYLE-0012: same key-generator materialization exemption as the `One` arm above.
                 let k = match to_owned_index_key_cursor::<_, S>(&c) {
                     Ok(k) => k,
                     Err(e) => return escape.stop(Control::Error(e)),
