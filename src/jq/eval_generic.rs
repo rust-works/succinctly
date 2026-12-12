@@ -53384,6 +53384,11 @@ fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
             let Some(key) = key_display_string(&field.key) else {
                 return GenericResult::Error(fields.malformed_member_error()); // patchcov: coverage tolerate-line reason="unreachable: `malformed_object_member` above already proved every key stringifies"
             };
+            // STYLE-0013: `value_delimiter_ok` directly, not `DocumentField::delimiters_ok`.
+            // `malformed_object_member` above already ran the key-only walk (checking every
+            // member's preceding comma and key stringifiability), and `effective_fields_with_raw_last`
+            // collapses duplicate keys so `delimiters_ok`'s `is_first` positional flag no longer
+            // matches source order (same split as `Builtin::ToEntries`).
             if !value_delimiter_ok::<V::Fields>(Some(&field.value), &field.value_cursor) {
                 return GenericResult::Error(fields.malformed_member_error());
             }
