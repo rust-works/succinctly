@@ -69,7 +69,7 @@ use super::parser::{
     take_collected_arg_call, JOIN_IDX_VAR,
 };
 use super::walk::{any_subexpr, builtin_kids, map_builtin_subexprs, BuiltinKids};
-use super::{Builtin, Expr, ObjectKey, Pattern, StringPart};
+use super::{Builtin, Expr, Literal, ObjectKey, Pattern, StringPart};
 
 /// The module-level `def` a module-body diagnostic sits inside (#3085): the
 /// scope its occurrence index is counted in.
@@ -1603,6 +1603,24 @@ pub fn resolve_func_calls(expr: &mut Expr) -> Result<(), UnresolvedCall> {
     }
 }
 
+/// Like [`resolve_func_calls`], for yq mode (#8472).
+///
+/// yq lexes and parses each string interpolation `\(...)` slot lazily only when the enclosing
+/// string is evaluated, so an unresolved call inside an interpolation slot (`.[0] // "\(nope)"`)
+/// is deferred into an `Expr::Error` replacing that slot rather than refused before the filter
+/// runs. Unresolved calls outside interpolation slots are still refused up front, and in-scope
+/// `def`s (under `--jq-extensions`) still resolve inside slots.
+pub fn resolve_func_calls_yq(expr: &mut Expr) -> Result<(), UnresolvedCall> {
+    walk_resolve_with(expr, true)
+        .errors
+        .into_iter()
+        .find_map(|e| match e {
+            ResolveError::Call(c) => Some(c),
+            ResolveError::Var(_) | ResolveError::Break(_) => None,
+        })
+        .map_or(Ok(()), Err)
+}
+
 /// Like [`resolve_func_calls`], but keeps traversing past an unresolvable
 /// call instead of stopping at the first.
 ///
@@ -1692,6 +1710,10 @@ pub fn resolve_all_jq(expr: &mut Expr) -> Vec<ResolveError> {
 
 /// The walk behind [`resolve_all`] and [`resolve_all_jq`].
 fn walk_resolve(expr: &mut Expr) -> CheckCtx {
+    walk_resolve_with(expr, false)
+}
+
+fn walk_resolve_with(expr: &mut Expr, defer_interp_func_errors: bool) -> CheckCtx {
     // #2740: a `def` whose call never appears anywhere reachable is never
     // checked -- jq's own compiler never compiles such a body either, since
     // it only ever compiles a `def` at the call site substituting it in.
@@ -1703,7 +1725,10 @@ fn walk_resolve(expr: &mut Expr) -> CheckCtx {
     build_call_graph(expr, &mut reach_scope, None, &mut graph, &mut roots);
     let reachable = compute_reachable(&graph, &roots);
 
-    let mut cx = CheckCtx::default();
+    let mut cx = CheckCtx {
+        defer_interp_func_errors,
+        ..CheckCtx::default()
+    };
     check(expr, &mut cx, &reachable);
     cx
 }
@@ -1767,6 +1792,9 @@ struct CheckCtx {
     /// `errors`, the unit each diagnostic was found in.
     blocks: Blocks,
     error_blocks: Vec<usize>,
+    /// yq mode (#8472): defer unresolved function calls inside a string interpolation slot into
+    /// an `Expr::Error` replacing the slot, instead of failing the whole program before it runs.
+    defer_interp_func_errors: bool,
 }
 
 /// The compile units real jq reports errors against (#3391).
@@ -3151,17 +3179,36 @@ fn check(expr: &mut Expr, cx: &mut CheckCtx, reachable: &BTreeSet<usize>) {
         // `"\(map(ua))\(map(ub))"` come out `ub`, `ua` -- the same right to
         // left order as any other `+`.
         Expr::StringInterpolation(parts) => {
-            let mut marks = Vec::new();
-            for part in parts.iter_mut() {
-                if let StringPart::Expr(e) = part {
-                    if marks.is_empty() {
+            if cx.defer_interp_func_errors {
+                for part in parts.iter_mut() {
+                    if let StringPart::Expr(e) = part {
+                        let before = cx.errors.len();
+                        check(e, cx, reachable);
+                        let first_call_err = cx.errors[before..].iter().find_map(|err| match err {
+                            ResolveError::Call(c) => Some(c.to_string()),
+                            ResolveError::Var(_) | ResolveError::Break(_) => None,
+                        });
+                        cx.truncate_errors(before);
+                        if let Some(msg) = first_call_err {
+                            **e = Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
+                                msg.into(),
+                            )))));
+                        }
+                    }
+                }
+            } else {
+                let mut marks = Vec::new();
+                for part in parts.iter_mut() {
+                    if let StringPart::Expr(e) = part {
+                        if marks.is_empty() {
+                            marks.push(cx.mark());
+                        }
+                        check(e, cx, reachable);
                         marks.push(cx.mark());
                     }
-                    check(e, cx, reachable);
-                    marks.push(cx.mark());
                 }
+                cx.reorder_reversed(&marks);
             }
-            cx.reorder_reversed(&marks);
         }
 
         // No builtin introduces a function or variable binding, so its

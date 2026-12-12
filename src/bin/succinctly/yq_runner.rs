@@ -18203,11 +18203,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // unfaithful to here. Reporting only the first is simply what this
     // extension has always done, not a shortcut #2037 introduced or one that
     // needs revisiting alongside it.
-    if let Err(unresolved) = jq::resolve_func_calls(&mut program.expr) {
+    if let Err(unresolved) = jq::resolve_func_calls_yq(&mut program.expr) {
         anyhow::bail!("{unresolved}");
     }
     if let Some(several) = &mut several_documents_program {
-        if let Err(unresolved) = jq::resolve_func_calls(&mut several.expr) {
+        if let Err(unresolved) = jq::resolve_func_calls_yq(&mut several.expr) {
             anyhow::bail!("{unresolved}");
         }
     }
@@ -18305,7 +18305,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #1473: the filename expression is a second, independently parsed
             // program, so it needs its own resolution pass -- the main
             // filter's says nothing about it.
-            if let Err(unresolved) = jq::resolve_func_calls(&mut expr) {
+            if let Err(unresolved) = jq::resolve_func_calls_yq(&mut expr) {
                 anyhow::bail!("{unresolved} in --split-exp expression");
             }
             Ok(expr)
