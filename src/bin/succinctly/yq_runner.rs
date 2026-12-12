@@ -1303,10 +1303,24 @@ fn read_input_noting_empty_document(
     })
 }
 
+/// Whether `text` contains a byte sequence yq's YAML reader refuses (`0x00..=0x1F` other than
+/// TAB, LF, CR, or UTF-8 `U+FFFE`/`U+FFFF`, #8804).
+fn bytes_contain_yaml_refused_control(text: &[u8]) -> bool {
+    text.iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        || text
+            .windows(3)
+            .any(|w| matches!(w, [0xEF, 0xBF, 0xBE | 0xBF]))
+}
+
 /// Whether `text` holds one document and no content: blank lines, `#` comment lines and at most
 /// one `---` marker line (#5357). A tab or a `\r` is not blank here, so those keep the route they
-/// had.
+/// had. A text containing a disallowed control byte is also excluded (#8804) so BOM-prefixed
+/// comment-only files like `\xef\xbb\xbf# \x01\n` are rejected rather than collapsed to `\n`.
 fn holds_no_content(text: &[u8]) -> bool {
+    if bytes_contain_yaml_refused_control(text) {
+        return false;
+    }
     let mut markers = 0;
     for line in text.split(|&b| b == b'\n') {
         let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
@@ -1614,10 +1628,34 @@ fn build_yq_source(
     bytes: &[u8],
     had_bom: bool,
 ) -> Result<YamlIndex<Vec<u64>>, succinctly::yaml::YamlError> {
+    build_yq_source_with_controls(bytes, had_bom, false)
+}
+
+/// [`build_yq_source`], with `controls_no_head` forcing disallowed control characters to be checked
+/// from byte 0 even when `had_bom` is `false` (#8804: later `--eval-all` files that keep
+/// header-model formatting, and comment-only files under `--header-preprocess=false`).
+///
+/// Transcoded non-YAML inputs (`-p props`, `-p xml`, `-p csv`/`-p tsv`, `-p ini`, `-p toml`) opt
+/// out of control-character rejection because `yq` accepts control bytes inside decoded comments
+/// and scalars there.
+fn build_yq_source_with_controls(
+    bytes: &[u8],
+    had_bom: bool,
+    controls_no_head: bool,
+) -> Result<YamlIndex<Vec<u64>>, succinctly::yaml::YamlError> {
     // #8162: yq's `null` from an empty XML input has no header either (`-o=xml` writes nothing for
     // it, where it writes `<!--` / `-->` for the header of an empty YAML input).
-    let mut index = if had_bom || is_xml_null_document(bytes) {
+    let no_head = had_bom || is_xml_null_document(bytes);
+    let check_controls_no_head = no_head
+        || controls_no_head
+        || !HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed)
+        || FRONT_MATTER_AFTER_BOM.load(std::sync::atomic::Ordering::Relaxed);
+    let mut index = if transcoded_input().is_some() {
+        YamlIndex::build_yq_allow_controls(bytes, no_head)
+    } else if no_head {
         YamlIndex::build_yq_after_bom(bytes)
+    } else if check_controls_no_head {
+        YamlIndex::build_yq_controls_no_head(bytes)
     } else {
         YamlIndex::build_yq(bytes)
     }?;
@@ -2572,7 +2610,10 @@ fn eval_all_documents(
         // plain `parse_input` for JSON-sourced input) now reports its
         // own nesting-depth violations as a catchable error rather than
         // panicking -- see that function's own doc comment for why.
-        let inputs = parse_input(bytes, *format, *after_bom)?;
+        // #8804: yq never runs `--header-preprocess` on later `--eval-all` files, so check
+        // disallowed control bytes from byte 0 even when document formatting kept the header route.
+        let controls_no_head = !glue_leading_marker_for(true, *file_idx);
+        let inputs = parse_input_with_controls(bytes, *format, *after_bom, controls_no_head)?;
         for (doc_idx, input) in inputs.into_iter().enumerate() {
             let should_include = document.map_or(true, |target| target == global_doc_index);
             if should_include {
@@ -3289,6 +3330,15 @@ fn parse_json_input_from_cursor<W: AsRef<[u64]> + Clone>(
 
 /// Parse input bytes according to the specified format.
 fn parse_input(bytes: &[u8], format: InputFormat, after_bom: bool) -> Result<Vec<OwnedValue>> {
+    parse_input_with_controls(bytes, format, after_bom, false)
+}
+
+fn parse_input_with_controls(
+    bytes: &[u8],
+    format: InputFormat,
+    after_bom: bool,
+    controls_no_head: bool,
+) -> Result<Vec<OwnedValue>> {
     match format {
         // A string format's bytes are the JSON string they decoded to (#6925); a props file's are
         // YAML by now, and are not read here.
@@ -3308,7 +3358,7 @@ fn parse_input(bytes: &[u8], format: InputFormat, after_bom: bool) -> Result<Vec
         | InputFormat::Toml
         | InputFormat::Kyaml => {
             // Parse as YAML (Auto defaults to YAML when no extension hint)
-            let mut index = build_yq_source(bytes, after_bom)
+            let mut index = build_yq_source_with_controls(bytes, after_bom, controls_no_head)
                 .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
             index.render_merges_through_aliases_only(); // #4987, see the stdin site
             note_synthesized_empty(&mut index); // #5008
@@ -3351,6 +3401,8 @@ struct DirectEvalOptions {
     stop_at_error: bool,
     /// The source lost a leading byte-order mark, so yq read it with no header (#6762).
     after_bom: bool,
+    /// Check disallowed control characters from byte 0 even when `after_bom` is `false` (#8804).
+    controls_no_head: bool,
 }
 
 /// Evaluate YAML *or JSON* input directly using the generic evaluator with
@@ -3388,6 +3440,7 @@ fn evaluate_yaml_direct_filtered(
         mark_json_sourced,
         stop_at_error,
         after_bom,
+        controls_no_head,
     } = opts;
     // #2279: build_json_sourced parses with JSON's flow-sequence delimiter
     // rules *and* marks the index; the two cannot be applied separately,
@@ -3401,7 +3454,8 @@ fn evaluate_yaml_direct_filtered(
         streamed = stream;
         index
     } else {
-        build_yq_source(source, after_bom).map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
+        build_yq_source_with_controls(source, after_bom, controls_no_head)
+            .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
     };
     index.render_merges_through_aliases_only(); // #4987, see the stdin site
     note_synthesized_empty(&mut index); // #5008
@@ -3853,6 +3907,7 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
             mark_json_sourced: false,
             stop_at_error: true,
             after_bom,
+            controls_no_head: false,
         },
     );
     let (doc_results, num_docs) = eval_result?; // patchcov: coverage tolerate-line reason="unreachable: bytes already parsed successfully by every caller (#1350)"
@@ -17585,6 +17640,7 @@ static FRONT_MATTER_AFTER_BOM: std::sync::atomic::AtomicBool =
 
 fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     HEADER_PREPROCESS.store(args.header_preprocess, std::sync::atomic::Ordering::Relaxed);
+    succinctly::jq::set_yq_header_preprocess(args.header_preprocess);
     FRONT_MATTER_AFTER_BOM.store(false, std::sync::atomic::Ordering::Relaxed);
     MARKED_FRONT_MATTERS.with(|files| files.borrow_mut().clear());
     // #7025: yq's `--string-interpolation` is a process-wide setting of its lexer.
@@ -19454,7 +19510,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         index
                     })
                 } else {
-                    build_yq_source(&yaml_bytes, had_bom)
+                    build_yq_source_with_controls(
+                        &yaml_bytes,
+                        had_bom,
+                        !glue_leading_marker_for(args.eval_all, file_index),
+                    )
                 };
                 let mut index = match built {
                     Ok(index) => index,
@@ -19827,9 +19887,18 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && !found_no_match(args.exit_status, any_truthy)
             {
                 if resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json {
-                    let original = std::fs::read(first)
+                    let mut original = std::fs::read(first)
                         .with_context(|| format!("failed to read file: {first}"))?;
-                    let after_bom = original.starts_with(b"\xEF\xBB\xBF");
+                    let bom_len = front_matter::leading_bom_len(&original);
+                    original.drain(..bom_len);
+                    let after_bom = bom_len > 0;
+                    if !after_bom && HEADER_PREPROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Some(glued) =
+                            succinctly::yaml::glue_after_leading_marker_text(&original)
+                        {
+                            original = glued;
+                        }
+                    }
                     refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
                 }
                 // #8172: a first file holding no document `--doc` selects keeps its bytes.
@@ -19965,6 +20034,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         mark_json_sourced: *format == InputFormat::Json,
                         stop_at_error: true,
                         after_bom: *after_bom,
+                        controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
                     },
                 )?;
                 global_doc_index += num_docs;
@@ -20482,8 +20552,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // `can_inplace_fast_path` now requires `!any_input_is_json`
                 // (see its own doc comment), so `format` is never `Json`
                 // for any file reaching this branch.
-                let mut index = build_yq_source(&input_bytes, had_bom)
-                    .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
+                let mut index = build_yq_source_with_controls(
+                    &input_bytes,
+                    had_bom,
+                    !glue_leading_marker_for(args.eval_all, file_index),
+                )
+                .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
                 if args.no_doc {
                     index.suppress_header_doc_markers(); // #2795, see the stdin site
                 }
@@ -20712,6 +20786,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             mark_json_sourced: false,
                             stop_at_error: false,
                             after_bom: had_bom,
+                            controls_no_head: !glue_leading_marker_for(args.eval_all, file_index),
                         },
                     )?;
                     global_doc_index += num_docs;
@@ -20991,6 +21066,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     mark_json_sourced: *format == InputFormat::Json,
                     stop_at_error: true,
                     after_bom: *after_bom,
+                    controls_no_head: !glue_leading_marker_for(args.eval_all, *file_index),
                 },
             )?;
             global_doc_index += num_docs;
@@ -21502,6 +21578,16 @@ mod tests {
         );
         // Nothing at all is not rewritten (the synthesized empty document is the reader's).
         assert_eq!(settle_bom_source(Vec::new(), true), (Vec::new(), true));
+        // #8804: disallowed control characters keep their bytes and mark so `build_yq_after_bom`
+        // rejects them rather than collapsing the file to `\n`.
+        assert_eq!(
+            settle_bom_source(b"# \x01\n".to_vec(), true),
+            (b"# \x01\n".to_vec(), true)
+        );
+        assert_eq!(
+            settle_bom_source("---\n# \u{fffe}\n".as_bytes().to_vec(), true),
+            ("---\n# \u{fffe}\n".as_bytes().to_vec(), true)
+        );
     }
 
     /// #8127: the texts yq's YAML decoder reads no document from when no header is set aside, and
@@ -22570,6 +22656,7 @@ mod tests {
                 mark_json_sourced: false,
                 stop_at_error: false,
                 after_bom: false,
+                controls_no_head: false,
             },
         )
         .unwrap();
@@ -22592,6 +22679,7 @@ mod tests {
                 mark_json_sourced: false,
                 stop_at_error: false,
                 after_bom: false,
+                controls_no_head: false,
             },
         )
         .unwrap();
@@ -24757,6 +24845,7 @@ mod tests {
                     mark_json_sourced: false,
                     stop_at_error: false,
                     after_bom: false,
+                    controls_no_head: false,
                 },
             )
             .unwrap();
@@ -24778,6 +24867,7 @@ mod tests {
                 mark_json_sourced: false,
                 stop_at_error: false,
                 after_bom: false,
+                controls_no_head: false,
             },
         )
         .unwrap();
@@ -24876,6 +24966,7 @@ mod tests {
                     mark_json_sourced: false,
                     stop_at_error: false,
                     after_bom: false,
+                    controls_no_head: false,
                 },
             )
             .unwrap();
@@ -24962,6 +25053,7 @@ mod tests {
                     mark_json_sourced: false,
                     stop_at_error: false,
                     after_bom: false,
+                    controls_no_head: false,
                 },
             )
             .unwrap();
@@ -25067,6 +25159,7 @@ mod tests {
                     mark_json_sourced: false,
                     stop_at_error: false,
                     after_bom: false,
+                    controls_no_head: false,
                 },
             )
             .unwrap();

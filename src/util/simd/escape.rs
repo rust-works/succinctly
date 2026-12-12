@@ -569,6 +569,7 @@ unsafe fn contains_byte_sse2(bytes: &[u8], byte: u8) -> bool {
 /// its cost is charged against documents that never see a `\r`. See the note
 /// above the kernels for why it is hand-written rather than macro-generated.
 #[inline]
+#[allow(dead_code)] // used in Parser's debug_assert! and unit tests (#340, #8804)
 pub fn contains_cr(input: &[u8]) -> bool {
     contains_byte(input, b'\r')
 }
@@ -608,6 +609,761 @@ pub fn contains_byte(input: &[u8], byte: u8) -> bool {
     ))]
     {
         input.contains(&byte)
+    }
+}
+
+// ---- Single-pass branch-free YAML pre-scans (#8804) -------------------------
+//
+// `build_semi_index_impl` needs whole-input facts up front in one pass instead
+// of the previous two separate scans (`contains_cr` + `Parser::new`'s
+// `contains_byte(b'\t')`):
+//
+// 1. `prescan_yaml_cr_tab(input) -> (has_cr, has_tab)` — used when
+//    `!mode.yq_check_controls` (`YamlIndex::build`, `-p json`, `yq-locate`,
+//    transcoded inputs). Runs 4 ALU ops/chunk (NEON 4x16B = 64B/iter,
+//    AVX2 4x32B = 128B/iter, SSE2 4x16B = 64B/iter) with 2-way ILP.
+//
+// 2. `prescan_yaml_controls(input) -> YamlPrescan` — used when
+//    `mode.yq_check_controls` (`succinctly yq` YAML mode). Answers `has_cr`,
+//    `has_tab`, `has_disallowed_c0` (`< 0x20` other than `\t`, `\n`, `\r`),
+//    and `may_have_fffe_ffff` (`0xEF` present — `U+FFFE` is `EF BF BE` and
+//    `U+FFFF` is `EF BF BF`; absent from ASCII, Latin, Cyrillic, CJK Unified,
+//    and emoji):
+//    - NEON (4x16B = 64B/iter, 4 ALU ops/16B, 2-way ILP): `vqtbl2q_u8` over a
+//      32-entry table for `0x00..=0x1F` (`\t`=1, `\n`=0, `\r`=2, other C0=4;
+//      hardware zeroes all `>= 0x20`) plus `vceqq_u8(v, 0xEF)`.
+//    - AVX2 (4x32B = 128B/iter, 7 ALU ops/32B, 2-way ILP, 10 YMM regs):
+//      `adds_epu8(v, 0x70)` + `shuffle_epi8(lut_lo, s)` classifies `0x00..=0x0F`
+//      (bit 7 is 1 for all `>= 0x10`, zeroing the shuffle), `min_epu8(v ^ 0x10)`
+//      detects any byte in `0x10..=0x1F` (iff unsigned min `< 0x10`), plus
+//      `cmpeq(v, 0xEF)`.
+//    - SSE2 (2x16B = 32B/iter, 11 ALU ops/16B, 8 persistent XMM regs):
+//      `v | allowed_ws` unsigned-min trick plus `cmpeq(v, 0xEF)`.
+
+/// 32-byte classification table for C0 bytes (`0x00..=0x1F`) used by NEON `vqtbl2q_u8`:
+/// - `0x09` (`\t`) -> `1`
+/// - `0x0A` (`\n`) -> `0`
+/// - `0x0D` (`\r`) -> `2`
+/// - all other 29 bytes in `0x00..=0x1F` -> `4` (disallowed C0)
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+const C0_LUT_LO: [u8; 16] = [
+    4, 4, 4, 4, 4, 4, 4, 4, // 0x00..=0x07
+    4, 1, 0, 4, 4, 2, 4, 4, // 0x08..=0x0F (0x09=TAB, 0x0A=LF, 0x0D=CR)
+];
+
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+const C0_LUT_HI: [u8; 16] = [4; 16]; // 0x10..=0x1F: all disallowed C0
+
+/// NEON match mask for disallowed C0 control bytes (`< 0x20`, excluding `\t`, `\n`, `\r`).
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn disallowed_c0_neon_mask(chunk: uint8x16_t) -> uint8x16_t {
+    let lt20 = vcltq_u8(chunk, vdupq_n_u8(0x20));
+    let allowed = vorrq_u8(
+        vorrq_u8(
+            vceqq_u8(chunk, vdupq_n_u8(b'\n')),
+            vceqq_u8(chunk, vdupq_n_u8(b'\r')),
+        ),
+        vceqq_u8(chunk, vdupq_n_u8(b'\t')),
+    );
+    vbicq_u8(lt20, allowed)
+}
+
+/// AVX2 match mask for disallowed C0 control bytes (`< 0x20`, excluding `\t`, `\n`, `\r`).
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn disallowed_c0_avx2_mask(chunk: __m256i) -> __m256i {
+    // Unsigned `byte <= 0x1F` via saturating unsigned subtraction (see `json_avx2_mask`).
+    let lt20 = _mm256_cmpeq_epi8(
+        _mm256_subs_epu8(chunk, _mm256_set1_epi8(0x1F)),
+        _mm256_setzero_si256(),
+    );
+    let allowed = _mm256_or_si256(
+        _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b'\n' as i8)),
+            _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b'\r' as i8)),
+        ),
+        _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(b'\t' as i8)),
+    );
+    _mm256_andnot_si256(allowed, lt20)
+}
+
+/// SSE2 match mask for disallowed C0 control bytes (`< 0x20`, excluding `\t`, `\n`, `\r`).
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn disallowed_c0_sse2_mask(chunk: __m128i) -> __m128i {
+    let lt20 = _mm_cmpeq_epi8(
+        _mm_subs_epu8(chunk, _mm_set1_epi8(0x1F)),
+        _mm_setzero_si128(),
+    );
+    let allowed = _mm_or_si128(
+        _mm_or_si128(
+            _mm_cmpeq_epi8(chunk, _mm_set1_epi8(b'\n' as i8)),
+            _mm_cmpeq_epi8(chunk, _mm_set1_epi8(b'\r' as i8)),
+        ),
+        _mm_cmpeq_epi8(chunk, _mm_set1_epi8(b'\t' as i8)),
+    );
+    _mm_andnot_si128(allowed, lt20)
+}
+
+define_escape_scanner! {
+    /// Disallowed YAML C0 control-byte scanner (`< 0x20`, excluding `\t`, `\n`, `\r`).
+    mod disallowed_c0;
+    scalar: |b| b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r';
+    neon_mask: disallowed_c0_neon_mask;
+    avx2_mask: disallowed_c0_avx2_mask;
+    sse2_mask: disallowed_c0_sse2_mask;
+}
+
+/// NEON match mask for UTF-8 lead byte `0xEF` (prefix of `U+FFFE`/`U+FFFF`).
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn byte_ef_neon_mask(chunk: uint8x16_t) -> uint8x16_t {
+    vceqq_u8(chunk, vdupq_n_u8(0xEF))
+}
+
+/// AVX2 match mask for UTF-8 lead byte `0xEF` (prefix of `U+FFFE`/`U+FFFF`).
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn byte_ef_avx2_mask(chunk: __m256i) -> __m256i {
+    _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(0xEFu8 as i8))
+}
+
+/// SSE2 match mask for UTF-8 lead byte `0xEF` (prefix of `U+FFFE`/`U+FFFF`).
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn byte_ef_sse2_mask(chunk: __m128i) -> __m128i {
+    _mm_cmpeq_epi8(chunk, _mm_set1_epi8(0xEFu8 as i8))
+}
+
+define_escape_scanner! {
+    /// Fast SIMD `0xEF` lead-byte scanner for the cold `U+FFFE`/`U+FFFF` offset search.
+    mod byte_ef;
+    scalar: |b| b == 0xEF;
+    neon_mask: byte_ef_neon_mask;
+    avx2_mask: byte_ef_avx2_mask;
+    sse2_mask: byte_ef_sse2_mask;
+}
+
+/// Find the first disallowed YAML C0 byte (`< 0x20`, excluding `\t`, `\n`, `\r`) at or after
+/// `start`, or `input.len()` if none exists (#8804).
+#[inline]
+pub fn find_disallowed_c0(input: &[u8], start: usize) -> usize {
+    disallowed_c0::find(input, start)
+}
+
+/// Byte offset of the first UTF-8 `U+FFFE` (`EF BF BE`) or `U+FFFF` (`EF BF BF`)
+/// at or after `start`, stopping before `end`, using SIMD to skip non-`0xEF` spans (#8804).
+pub fn find_nonchar_fffe_ffff(input: &[u8], start: usize, end: usize) -> Option<usize> {
+    let bound = end.min(input.len());
+    let limit = bound.checked_sub(2)?;
+    let mut i = start;
+    while i < limit {
+        let at = byte_ef::find(&input[..limit], i);
+        if at >= limit {
+            return None;
+        }
+        if input[at + 1] == 0xBF && matches!(input[at + 2], 0xBE | 0xBF) {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Summary of the single-pass branch-free YAML control pre-scan (#8804).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YamlPrescan {
+    /// Whether the buffer contains any `\r` (`0x0D`).
+    pub has_cr: bool,
+    /// Whether the buffer contains any `\t` (`0x09`).
+    pub has_tab: bool,
+    /// Whether the buffer contains any disallowed C0 byte (`< 0x20` other than `\t`, `\n`, `\r`).
+    pub has_disallowed_c0: bool,
+    /// Whether `0xEF` appears anywhere in the buffer (necessary condition for UTF-8 `U+FFFE`
+    /// `EF BF BE` or `U+FFFF` `EF BF BF`; absent from ASCII, Latin, Cyrillic, CJK Unified, and
+    /// emoji).
+    pub may_have_fffe_ffff: bool,
+}
+
+/// Fold a scalar remainder into `state` and return `(has_cr, has_tab)`.
+#[inline(always)]
+fn prescan_yaml_cr_tab_tail(bytes: &[u8], mut has_cr: bool, mut has_tab: bool) -> (bool, bool) {
+    for &b in bytes {
+        has_cr |= b == b'\r';
+        has_tab |= b == b'\t';
+    }
+    (has_cr, has_tab)
+}
+
+/// Portable scalar `(has_cr, has_tab)` pre-scan.
+#[inline]
+fn prescan_yaml_cr_tab_scalar(bytes: &[u8]) -> (bool, bool) {
+    prescan_yaml_cr_tab_tail(bytes, false, false)
+}
+
+/// NEON: 64 bytes/iter (4x16B), 4 ALU ops/16B, 2-way ILP `(has_cr, has_tab)` pre-scan.
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+#[target_feature(enable = "neon")]
+unsafe fn prescan_yaml_cr_tab_neon(bytes: &[u8]) -> (bool, bool) {
+    let n = bytes.len();
+    if n < 16 {
+        return prescan_yaml_cr_tab_scalar(bytes);
+    }
+    let p = bytes.as_ptr();
+    let v_cr = vdupq_n_u8(b'\r');
+    let v_tab = vdupq_n_u8(b'\t');
+    let mut acc_cr0 = vdupq_n_u8(0);
+    let mut acc_cr1 = vdupq_n_u8(0);
+    let mut acc_tab0 = vdupq_n_u8(0);
+    let mut acc_tab1 = vdupq_n_u8(0);
+
+    let mut i = 0;
+    while i + 64 <= n {
+        let v0 = vld1q_u8(p.add(i));
+        let v1 = vld1q_u8(p.add(i + 16));
+        let v2 = vld1q_u8(p.add(i + 32));
+        let v3 = vld1q_u8(p.add(i + 48));
+        acc_cr0 = vorrq_u8(acc_cr0, vceqq_u8(v0, v_cr));
+        acc_tab0 = vorrq_u8(acc_tab0, vceqq_u8(v0, v_tab));
+        acc_cr1 = vorrq_u8(acc_cr1, vceqq_u8(v1, v_cr));
+        acc_tab1 = vorrq_u8(acc_tab1, vceqq_u8(v1, v_tab));
+        acc_cr0 = vorrq_u8(acc_cr0, vceqq_u8(v2, v_cr));
+        acc_tab0 = vorrq_u8(acc_tab0, vceqq_u8(v2, v_tab));
+        acc_cr1 = vorrq_u8(acc_cr1, vceqq_u8(v3, v_cr));
+        acc_tab1 = vorrq_u8(acc_tab1, vceqq_u8(v3, v_tab));
+        i += 64;
+    }
+    acc_cr0 = vorrq_u8(acc_cr0, acc_cr1);
+    acc_tab0 = vorrq_u8(acc_tab0, acc_tab1);
+    while i + 16 <= n {
+        let v = vld1q_u8(p.add(i));
+        acc_cr0 = vorrq_u8(acc_cr0, vceqq_u8(v, v_cr));
+        acc_tab0 = vorrq_u8(acc_tab0, vceqq_u8(v, v_tab));
+        i += 16;
+    }
+
+    prescan_yaml_cr_tab_tail(
+        &bytes[i..],
+        vmaxvq_u8(acc_cr0) != 0,
+        vmaxvq_u8(acc_tab0) != 0,
+    )
+}
+
+/// AVX2: 128 bytes/iter (4x32B), 4 ALU ops/32B, 2-way ILP `(has_cr, has_tab)` pre-scan.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn prescan_yaml_cr_tab_avx2(bytes: &[u8]) -> (bool, bool) {
+    let n = bytes.len();
+    if n < 32 {
+        return prescan_yaml_cr_tab_sse2(bytes);
+    }
+    let p = bytes.as_ptr();
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+    let v_tab = _mm256_set1_epi8(b'\t' as i8);
+    let mut acc_cr0 = _mm256_setzero_si256();
+    let mut acc_cr1 = _mm256_setzero_si256();
+    let mut acc_tab0 = _mm256_setzero_si256();
+    let mut acc_tab1 = _mm256_setzero_si256();
+
+    let mut i = 0;
+    while i + 128 <= n {
+        let v0 = _mm256_loadu_si256(p.add(i).cast::<__m256i>());
+        let v1 = _mm256_loadu_si256(p.add(i + 32).cast::<__m256i>());
+        let v2 = _mm256_loadu_si256(p.add(i + 64).cast::<__m256i>());
+        let v3 = _mm256_loadu_si256(p.add(i + 96).cast::<__m256i>());
+        acc_cr0 = _mm256_or_si256(acc_cr0, _mm256_cmpeq_epi8(v0, v_cr));
+        acc_tab0 = _mm256_or_si256(acc_tab0, _mm256_cmpeq_epi8(v0, v_tab));
+        acc_cr1 = _mm256_or_si256(acc_cr1, _mm256_cmpeq_epi8(v1, v_cr));
+        acc_tab1 = _mm256_or_si256(acc_tab1, _mm256_cmpeq_epi8(v1, v_tab));
+        acc_cr0 = _mm256_or_si256(acc_cr0, _mm256_cmpeq_epi8(v2, v_cr));
+        acc_tab0 = _mm256_or_si256(acc_tab0, _mm256_cmpeq_epi8(v2, v_tab));
+        acc_cr1 = _mm256_or_si256(acc_cr1, _mm256_cmpeq_epi8(v3, v_cr));
+        acc_tab1 = _mm256_or_si256(acc_tab1, _mm256_cmpeq_epi8(v3, v_tab));
+        i += 128;
+    }
+    acc_cr0 = _mm256_or_si256(acc_cr0, acc_cr1);
+    acc_tab0 = _mm256_or_si256(acc_tab0, acc_tab1);
+    while i + 32 <= n {
+        let v = _mm256_loadu_si256(p.add(i).cast::<__m256i>());
+        acc_cr0 = _mm256_or_si256(acc_cr0, _mm256_cmpeq_epi8(v, v_cr));
+        acc_tab0 = _mm256_or_si256(acc_tab0, _mm256_cmpeq_epi8(v, v_tab));
+        i += 32;
+    }
+
+    prescan_yaml_cr_tab_tail(
+        &bytes[i..],
+        _mm256_testz_si256(acc_cr0, acc_cr0) == 0,
+        _mm256_testz_si256(acc_tab0, acc_tab0) == 0,
+    )
+}
+
+/// SSE2: 64 bytes/iter (4x16B), 4 ALU ops/16B, 2-way ILP `(has_cr, has_tab)` pre-scan.
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+#[target_feature(enable = "sse2")]
+unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool) {
+    let n = bytes.len();
+    if n < 16 {
+        return prescan_yaml_cr_tab_scalar(bytes);
+    }
+    let p = bytes.as_ptr();
+    let v_cr = _mm_set1_epi8(b'\r' as i8);
+    let v_tab = _mm_set1_epi8(b'\t' as i8);
+    let mut acc_cr0 = _mm_setzero_si128();
+    let mut acc_cr1 = _mm_setzero_si128();
+    let mut acc_tab0 = _mm_setzero_si128();
+    let mut acc_tab1 = _mm_setzero_si128();
+
+    let mut i = 0;
+    while i + 64 <= n {
+        let v0 = _mm_loadu_si128(p.add(i).cast::<__m128i>());
+        let v1 = _mm_loadu_si128(p.add(i + 16).cast::<__m128i>());
+        let v2 = _mm_loadu_si128(p.add(i + 32).cast::<__m128i>());
+        let v3 = _mm_loadu_si128(p.add(i + 48).cast::<__m128i>());
+        acc_cr0 = _mm_or_si128(acc_cr0, _mm_cmpeq_epi8(v0, v_cr));
+        acc_tab0 = _mm_or_si128(acc_tab0, _mm_cmpeq_epi8(v0, v_tab));
+        acc_cr1 = _mm_or_si128(acc_cr1, _mm_cmpeq_epi8(v1, v_cr));
+        acc_tab1 = _mm_or_si128(acc_tab1, _mm_cmpeq_epi8(v1, v_tab));
+        acc_cr0 = _mm_or_si128(acc_cr0, _mm_cmpeq_epi8(v2, v_cr));
+        acc_tab0 = _mm_or_si128(acc_tab0, _mm_cmpeq_epi8(v2, v_tab));
+        acc_cr1 = _mm_or_si128(acc_cr1, _mm_cmpeq_epi8(v3, v_cr));
+        acc_tab1 = _mm_or_si128(acc_tab1, _mm_cmpeq_epi8(v3, v_tab));
+        i += 64;
+    }
+    acc_cr0 = _mm_or_si128(acc_cr0, acc_cr1);
+    acc_tab0 = _mm_or_si128(acc_tab0, acc_tab1);
+    while i + 16 <= n {
+        let v = _mm_loadu_si128(p.add(i).cast::<__m128i>());
+        acc_cr0 = _mm_or_si128(acc_cr0, _mm_cmpeq_epi8(v, v_cr));
+        acc_tab0 = _mm_or_si128(acc_tab0, _mm_cmpeq_epi8(v, v_tab));
+        i += 16;
+    }
+
+    prescan_yaml_cr_tab_tail(
+        &bytes[i..],
+        _mm_movemask_epi8(acc_cr0) != 0,
+        _mm_movemask_epi8(acc_tab0) != 0,
+    )
+}
+
+/// Tier selection split out so both branches are deterministically testable on AVX2 CI runners.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[inline(always)]
+fn prescan_yaml_cr_tab_dispatch(input: &[u8], use_avx2: bool) -> (bool, bool) {
+    if use_avx2 {
+        // SAFETY: callers pass true only when AVX2 is detected.
+        unsafe { prescan_yaml_cr_tab_avx2(input) }
+    } else {
+        // SAFETY: SSE2 is the x86_64 baseline.
+        unsafe { prescan_yaml_cr_tab_sse2(input) }
+    }
+}
+
+/// Single-pass branch-free YAML `(has_cr, has_tab)` pre-scan for callers that do not check
+/// disallowed control characters (`YamlIndex::build`, `-p json`, `yq-locate`, transcoded inputs,
+/// #8804).
+#[inline]
+pub fn prescan_yaml_cr_tab(input: &[u8]) -> (bool, bool) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(feature = "broadword-yaml"),
+        not(feature = "scalar-yaml")
+    ))]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { prescan_yaml_cr_tab_neon(input) }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+    {
+        #[cfg(any(test, feature = "std"))]
+        {
+            prescan_yaml_cr_tab_dispatch(input, avx2_enabled())
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            // SAFETY: SSE2 is the x86_64 baseline.
+            unsafe { prescan_yaml_cr_tab_sse2(input) }
+        }
+    }
+
+    #[cfg(any(
+        feature = "scalar-yaml",
+        all(target_arch = "aarch64", feature = "broadword-yaml"),
+        not(any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    {
+        prescan_yaml_cr_tab_scalar(input)
+    }
+}
+
+/// Fold a scalar remainder into `s` and finalize [`YamlPrescan`].
+#[inline(always)]
+fn prescan_yaml_tail(bytes: &[u8], mut s: YamlPrescan) -> YamlPrescan {
+    for &b in bytes {
+        s.has_cr |= b == b'\r';
+        s.has_tab |= b == b'\t';
+        s.has_disallowed_c0 |= b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r';
+        s.may_have_fffe_ffff |= b == 0xEF;
+    }
+    s
+}
+
+/// Portable scalar control pre-scan (also the reference for per-kernel tests).
+#[inline]
+fn prescan_yaml_scalar(bytes: &[u8]) -> YamlPrescan {
+    prescan_yaml_tail(
+        bytes,
+        YamlPrescan {
+            has_cr: false,
+            has_tab: false,
+            has_disallowed_c0: false,
+            may_have_fffe_ffff: false,
+        },
+    )
+}
+
+/// Horizontal bitwise OR across the 16 byte lanes of an SSE2 vector.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn sse2_or_u8(v: __m128i) -> u8 {
+    let v = _mm_or_si128(v, _mm_srli_si128::<8>(v));
+    let v = _mm_or_si128(v, _mm_srli_si128::<4>(v));
+    let v = _mm_or_si128(v, _mm_srli_si128::<2>(v));
+    let v = _mm_or_si128(v, _mm_srli_si128::<1>(v));
+    (_mm_cvtsi128_si32(v) & 0xFF) as u8
+}
+
+/// NEON: 64 bytes/iter (4x16B), 4 ALU ops/16B (`vqtbl2q_u8` + `vceqq_u8`), 2-way ILP.
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+#[target_feature(enable = "neon")]
+unsafe fn prescan_yaml_neon(bytes: &[u8]) -> YamlPrescan {
+    let n = bytes.len();
+    if n < 16 {
+        return prescan_yaml_scalar(bytes);
+    }
+    let p = bytes.as_ptr();
+    let lut32 = uint8x16x2_t(vld1q_u8(C0_LUT_LO.as_ptr()), vld1q_u8(C0_LUT_HI.as_ptr()));
+    let v_ef = vdupq_n_u8(0xEF);
+
+    let mut acc_cls0 = vdupq_n_u8(0);
+    let mut acc_cls1 = vdupq_n_u8(0);
+    let mut acc_ef0 = vdupq_n_u8(0);
+    let mut acc_ef1 = vdupq_n_u8(0);
+
+    let mut i = 0;
+    while i + 64 <= n {
+        let v0 = vld1q_u8(p.add(i));
+        let v1 = vld1q_u8(p.add(i + 16));
+        let v2 = vld1q_u8(p.add(i + 32));
+        let v3 = vld1q_u8(p.add(i + 48));
+        acc_cls0 = vorrq_u8(acc_cls0, vqtbl2q_u8(lut32, v0));
+        acc_ef0 = vorrq_u8(acc_ef0, vceqq_u8(v0, v_ef));
+        acc_cls1 = vorrq_u8(acc_cls1, vqtbl2q_u8(lut32, v1));
+        acc_ef1 = vorrq_u8(acc_ef1, vceqq_u8(v1, v_ef));
+        acc_cls0 = vorrq_u8(acc_cls0, vqtbl2q_u8(lut32, v2));
+        acc_ef0 = vorrq_u8(acc_ef0, vceqq_u8(v2, v_ef));
+        acc_cls1 = vorrq_u8(acc_cls1, vqtbl2q_u8(lut32, v3));
+        acc_ef1 = vorrq_u8(acc_ef1, vceqq_u8(v3, v_ef));
+        i += 64;
+    }
+    acc_cls0 = vorrq_u8(acc_cls0, acc_cls1);
+    acc_ef0 = vorrq_u8(acc_ef0, acc_ef1);
+    while i + 16 <= n {
+        let v = vld1q_u8(p.add(i));
+        acc_cls0 = vorrq_u8(acc_cls0, vqtbl2q_u8(lut32, v));
+        acc_ef0 = vorrq_u8(acc_ef0, vceqq_u8(v, v_ef));
+        i += 16;
+    }
+
+    // Horizontal bitwise OR across all 16 byte lanes of `acc_cls0`.
+    let cls8 = vorr_u8(vget_low_u8(acc_cls0), vget_high_u8(acc_cls0));
+    let cls_u64 = vget_lane_u64::<0>(vreinterpret_u64_u8(cls8));
+    let cls_u32 = (cls_u64 | (cls_u64 >> 32)) as u32;
+    let cls_u16 = (cls_u32 | (cls_u32 >> 16)) as u16;
+    let cls = (cls_u16 | (cls_u16 >> 8)) as u8;
+
+    prescan_yaml_tail(
+        &bytes[i..],
+        YamlPrescan {
+            has_tab: (cls & 1) != 0,
+            has_cr: (cls & 2) != 0,
+            has_disallowed_c0: (cls & 4) != 0,
+            may_have_fffe_ffff: vmaxvq_u8(acc_ef0) != 0,
+        },
+    )
+}
+
+/// AVX2: 128 bytes/iter (4x32B), 7 ALU ops/32B, 2-way ILP, 10 persistent YMM regs (zero spills).
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn prescan_yaml_avx2(bytes: &[u8]) -> YamlPrescan {
+    let n = bytes.len();
+    if n < 32 {
+        return prescan_yaml_sse2(bytes);
+    }
+    let p = bytes.as_ptr();
+    let v_70 = _mm256_set1_epi8(0x70);
+    // 16-byte C0 classification table (0x00..=0x0F) broadcast to both 128-bit lanes:
+    // 0x09=TAB(1), 0x0A=LF(0), 0x0D=CR(2), all other 0x00..=0x0F=disallowed(4).
+    let lut_lo = _mm256_setr_epi8(
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 0, 4, 4, 2, 4, 4, //
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 0, 4, 4, 2, 4, 4,
+    );
+    let v_10 = _mm256_set1_epi8(0x10);
+    let v_ef = _mm256_set1_epi8(0xEFu8 as i8);
+
+    let mut acc_cls0 = _mm256_setzero_si256();
+    let mut acc_cls1 = _mm256_setzero_si256();
+    let mut acc_hi10_0 = _mm256_set1_epi8(-1);
+    let mut acc_hi10_1 = _mm256_set1_epi8(-1);
+    let mut acc_ef0 = _mm256_setzero_si256();
+    let mut acc_ef1 = _mm256_setzero_si256();
+
+    macro_rules! step {
+        ($v:expr, $cls:ident, $hi10:ident, $ef:ident) => {{
+            let v = $v;
+            // `0x00..=0x0F` -> `0x70..=0x7F` (bit 7 = 0, low nibble preserved);
+            // `>= 0x10` -> `>= 0x80` (bit 7 = 1, so `pshufb` outputs 0).
+            let s = _mm256_adds_epu8(v, v_70);
+            $cls = _mm256_or_si256($cls, _mm256_shuffle_epi8(lut_lo, s));
+            // `0x10..=0x1F` maps to `0x00..=0x0F` (< 0x10 unsigned); all other bytes >= 0x10.
+            $hi10 = _mm256_min_epu8($hi10, _mm256_xor_si256(v, v_10));
+            $ef = _mm256_or_si256($ef, _mm256_cmpeq_epi8(v, v_ef));
+        }};
+    }
+
+    let mut i = 0;
+    while i + 128 <= n {
+        step!(
+            _mm256_loadu_si256(p.add(i).cast::<__m256i>()),
+            acc_cls0,
+            acc_hi10_0,
+            acc_ef0
+        );
+        step!(
+            _mm256_loadu_si256(p.add(i + 32).cast::<__m256i>()),
+            acc_cls1,
+            acc_hi10_1,
+            acc_ef1
+        );
+        step!(
+            _mm256_loadu_si256(p.add(i + 64).cast::<__m256i>()),
+            acc_cls0,
+            acc_hi10_0,
+            acc_ef0
+        );
+        step!(
+            _mm256_loadu_si256(p.add(i + 96).cast::<__m256i>()),
+            acc_cls1,
+            acc_hi10_1,
+            acc_ef1
+        );
+        i += 128;
+    }
+    acc_cls0 = _mm256_or_si256(acc_cls0, acc_cls1);
+    acc_hi10_0 = _mm256_min_epu8(acc_hi10_0, acc_hi10_1);
+    acc_ef0 = _mm256_or_si256(acc_ef0, acc_ef1);
+    while i + 32 <= n {
+        step!(
+            _mm256_loadu_si256(p.add(i).cast::<__m256i>()),
+            acc_cls0,
+            acc_hi10_0,
+            acc_ef0
+        );
+        i += 32;
+    }
+
+    let cls128 = _mm_or_si128(
+        _mm256_castsi256_si128(acc_cls0),
+        _mm256_extracti128_si256::<1>(acc_cls0),
+    );
+    let cls = sse2_or_u8(cls128);
+    let hi10_mask = _mm256_cmpeq_epi8(
+        _mm256_subs_epu8(acc_hi10_0, _mm256_set1_epi8(0x0F)),
+        _mm256_setzero_si256(),
+    );
+    let has_hi10 = _mm256_testz_si256(hi10_mask, hi10_mask) == 0;
+
+    prescan_yaml_tail(
+        &bytes[i..],
+        YamlPrescan {
+            has_tab: (cls & 1) != 0,
+            has_cr: (cls & 2) != 0,
+            has_disallowed_c0: (cls & 4) != 0 || has_hi10,
+            may_have_fffe_ffff: _mm256_testz_si256(acc_ef0, acc_ef0) == 0,
+        },
+    )
+}
+
+/// SSE2 baseline (`no_std` x86_64): 32 bytes/iter (2x16B), 11 ALU ops/16B, 8 persistent XMM regs.
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+#[target_feature(enable = "sse2")]
+unsafe fn prescan_yaml_sse2(bytes: &[u8]) -> YamlPrescan {
+    let n = bytes.len();
+    if n < 16 {
+        return prescan_yaml_scalar(bytes);
+    }
+    let p = bytes.as_ptr();
+    let v_lf = _mm_set1_epi8(b'\n' as i8);
+    let v_cr = _mm_set1_epi8(b'\r' as i8);
+    let v_tab = _mm_set1_epi8(b'\t' as i8);
+    let v_ef = _mm_set1_epi8(0xEFu8 as i8);
+
+    let mut acc_cr = _mm_setzero_si128();
+    let mut acc_tab = _mm_setzero_si128();
+    let mut acc_min = _mm_set1_epi8(-1);
+    let mut acc_ef = _mm_setzero_si128();
+
+    macro_rules! step {
+        ($v:expr) => {{
+            let v = $v;
+            let eq_cr = _mm_cmpeq_epi8(v, v_cr);
+            acc_cr = _mm_or_si128(acc_cr, eq_cr);
+            let t = _mm_or_si128(v, eq_cr);
+            let eq_tab = _mm_cmpeq_epi8(v, v_tab);
+            acc_tab = _mm_or_si128(acc_tab, eq_tab);
+            let t = _mm_or_si128(t, eq_tab);
+            let t = _mm_or_si128(t, _mm_cmpeq_epi8(v, v_lf));
+            acc_min = _mm_min_epu8(acc_min, t);
+            acc_ef = _mm_or_si128(acc_ef, _mm_cmpeq_epi8(v, v_ef));
+        }};
+    }
+
+    let mut i = 0;
+    while i + 32 <= n {
+        step!(_mm_loadu_si128(p.add(i).cast::<__m128i>()));
+        step!(_mm_loadu_si128(p.add(i + 16).cast::<__m128i>()));
+        i += 32;
+    }
+    if i + 16 <= n {
+        step!(_mm_loadu_si128(p.add(i).cast::<__m128i>()));
+        i += 16;
+    }
+
+    let bad_c0 = _mm_cmpeq_epi8(
+        _mm_subs_epu8(acc_min, _mm_set1_epi8(0x1F)),
+        _mm_setzero_si128(),
+    );
+
+    prescan_yaml_tail(
+        &bytes[i..],
+        YamlPrescan {
+            has_cr: _mm_movemask_epi8(acc_cr) != 0,
+            has_tab: _mm_movemask_epi8(acc_tab) != 0,
+            has_disallowed_c0: _mm_movemask_epi8(bad_c0) != 0,
+            may_have_fffe_ffff: _mm_movemask_epi8(acc_ef) != 0,
+        },
+    )
+}
+
+/// Tier selection split out so both branches are deterministically testable on AVX2 CI runners
+/// (mirrors `define_escape_scanner!`'s `dispatch` helper).
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[inline(always)]
+fn prescan_yaml_dispatch(input: &[u8], use_avx2: bool) -> YamlPrescan {
+    if use_avx2 {
+        // SAFETY: callers pass true only when AVX2 is detected.
+        unsafe { prescan_yaml_avx2(input) }
+    } else {
+        // SAFETY: SSE2 is the x86_64 baseline.
+        unsafe { prescan_yaml_sse2(input) }
+    }
+}
+
+/// Single-pass branch-free YAML pre-scan for CR, TAB, disallowed C0, and potential
+/// `U+FFFE`/`U+FFFF` (`0xEF` present) (#8804).
+#[inline]
+pub fn prescan_yaml_controls(input: &[u8]) -> YamlPrescan {
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(feature = "broadword-yaml"),
+        not(feature = "scalar-yaml")
+    ))]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { prescan_yaml_neon(input) }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+    {
+        #[cfg(any(test, feature = "std"))]
+        {
+            prescan_yaml_dispatch(input, avx2_enabled())
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            // SAFETY: SSE2 is the x86_64 baseline.
+            unsafe { prescan_yaml_sse2(input) }
+        }
+    }
+
+    #[cfg(any(
+        feature = "scalar-yaml",
+        all(target_arch = "aarch64", feature = "broadword-yaml"),
+        not(any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    {
+        prescan_yaml_scalar(input)
     }
 }
 
@@ -1181,6 +1937,273 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        /// #8804: `prescan_yaml_controls`, `prescan_yaml_cr_tab`, `find_disallowed_c0`, and
+        /// `find_nonchar_fffe_ffff` agree with an independent bytewise reference across lengths
+        /// 0..=300, every byte value `0x00..=0xFF`, chunk boundaries, CRLF/TAB/emoji/CJK/BOM
+        /// shapes, and every available SIMD kernel directly.
+        #[test]
+        fn prescan_yaml_controls_matches_reference_8804() {
+            use super::super::{
+                find_disallowed_c0, find_nonchar_fffe_ffff, prescan_yaml_controls,
+                prescan_yaml_cr_tab, prescan_yaml_cr_tab_scalar, prescan_yaml_scalar, YamlPrescan,
+            };
+
+            fn reference(input: &[u8]) -> YamlPrescan {
+                YamlPrescan {
+                    has_cr: input.contains(&b'\r'),
+                    has_tab: input.contains(&b'\t'),
+                    has_disallowed_c0: input
+                        .iter()
+                        .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')),
+                    may_have_fffe_ffff: input.contains(&0xEF),
+                }
+            }
+
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+            let has_avx2 =
+                crate::util::simd::note_simd_skip_unless(is_x86_feature_detected!("avx2"), "avx2");
+
+            let check_all_kernels = |input: &[u8], label: &str| {
+                let want = reference(input);
+                let want_cr_tab = (want.has_cr, want.has_tab);
+                assert_eq!(prescan_yaml_controls(input), want, "dispatch: {label}");
+                assert_eq!(prescan_yaml_scalar(input), want, "scalar: {label}");
+                assert_eq!(
+                    prescan_yaml_cr_tab(input),
+                    want_cr_tab,
+                    "cr_tab dispatch: {label}"
+                );
+                assert_eq!(
+                    prescan_yaml_cr_tab_scalar(input),
+                    want_cr_tab,
+                    "cr_tab scalar: {label}"
+                );
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    not(feature = "broadword-yaml"),
+                    not(feature = "scalar-yaml")
+                ))]
+                {
+                    // SAFETY: NEON is mandatory on aarch64.
+                    assert_eq!(
+                        unsafe { super::super::prescan_yaml_neon(input) },
+                        want,
+                        "NEON: {label}"
+                    );
+                    assert_eq!(
+                        unsafe { super::super::prescan_yaml_cr_tab_neon(input) },
+                        want_cr_tab,
+                        "cr_tab NEON: {label}"
+                    );
+                }
+                #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+                {
+                    // SAFETY: SSE2 is the x86_64 baseline.
+                    assert_eq!(
+                        unsafe { super::super::prescan_yaml_sse2(input) },
+                        want,
+                        "SSE2: {label}"
+                    );
+                    assert_eq!(
+                        unsafe { super::super::prescan_yaml_cr_tab_sse2(input) },
+                        want_cr_tab,
+                        "cr_tab SSE2: {label}"
+                    );
+                    if has_avx2 {
+                        // SAFETY: guarded by runtime detection.
+                        assert_eq!(
+                            unsafe { super::super::prescan_yaml_avx2(input) },
+                            want,
+                            "AVX2: {label}"
+                        );
+                        assert_eq!(
+                            unsafe { super::super::prescan_yaml_cr_tab_avx2(input) },
+                            want_cr_tab,
+                            "cr_tab AVX2: {label}"
+                        );
+                    }
+                }
+                let want_c0 = input
+                    .iter()
+                    .position(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+                    .unwrap_or(input.len());
+                assert_eq!(find_disallowed_c0(input, 0), want_c0, "find_c0: {label}");
+                let want_nonchar = input
+                    .windows(3)
+                    .position(|w| matches!(w, [0xEF, 0xBF, 0xBE | 0xBF]));
+                assert_eq!(
+                    find_nonchar_fffe_ffff(input, 0, input.len()),
+                    want_nonchar,
+                    "find_nonchar: {label}"
+                );
+            };
+
+            // Lengths 0..=300: clean ASCII, all-LF, CRLF, tabbed ASCII.
+            for len in 0..=300usize {
+                check_all_kernels(&vec![b'a'; len], &format!("ascii len={len}"));
+                check_all_kernels(&vec![b'\n'; len], &format!("lf len={len}"));
+            }
+            for len in [
+                0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 96, 127, 128, 129, 256, 300,
+            ] {
+                let mut crlf = vec![b'a'; len];
+                for chunk in crlf.chunks_mut(10) {
+                    if chunk.len() >= 2 {
+                        chunk[0] = b'\r';
+                        chunk[1] = b'\n';
+                    }
+                }
+                check_all_kernels(&crlf, &format!("crlf len={len}"));
+                let mut tabbed = vec![b'a'; len];
+                if !tabbed.is_empty() {
+                    tabbed[len / 2] = b'\t';
+                }
+                check_all_kernels(&tabbed, &format!("tabbed len={len}"));
+            }
+
+            // Every single byte 0x00..=0xFF at alignments covering 16B/32B/64B/128B chunks & tails
+            // (including every byte in 0x10..=0x1F to pin AVX2's `xor 0x10 / min_epu8` path).
+            for byte in 0u8..=255 {
+                for pos in [
+                    0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 139,
+                ] {
+                    let mut buf = vec![b'a'; 140];
+                    buf[10] = b'\n';
+                    buf[pos] = byte;
+                    check_all_kernels(&buf, &format!("byte={byte:#04x} pos={pos}"));
+                }
+            }
+
+            // Specific Unicode/byte cases:
+            // - Latin, Cyrillic, CJK Unified, emoji -> no `0xEF`, so `may_have_fffe_ffff == false`
+            // - CJK fullwidth (EF BC/BD), U+FEFF (EF BB BF), U+FFFD (EF BF BD) -> `0xEF` present
+            //   so `may_have_fffe_ffff == true`, `find_nonchar_fffe_ffff == None`
+            // - U+FFFE (EF BF BE) / U+FFFF (EF BF BF) across 16B/32B/64B/128B boundaries
+            let bom_doc = "\u{FEFF}a: 1\nb: 2\n".repeat(10);
+            let cjk_unified = "日本語のテキスト漢字中文テスト\n".repeat(10);
+            let cjk_fullwidth = "ａｂｃ：１２３４５６７８９０\n".repeat(10);
+            let emoji_doc = "a: 😀🎉🚀🔥💯\n".repeat(20);
+            let fffd_doc = "a: \u{FFFD}\n".repeat(20);
+            let only_bf = [b'a', 0xBF, b'b', b'\n'].repeat(40);
+            let only_ef = [b'a', 0xEF, 0xBB, b'\n'].repeat(40);
+            let named_cases: &[(&str, &[u8])] = &[
+                ("bom", bom_doc.as_bytes()),
+                ("cjk_unified", cjk_unified.as_bytes()),
+                ("cjk_fullwidth", cjk_fullwidth.as_bytes()),
+                ("emoji", emoji_doc.as_bytes()),
+                ("fffd", fffd_doc.as_bytes()),
+                ("only_bf", &only_bf),
+                ("only_ef", &only_ef),
+                ("crlf_clean", b"a: 1\r\nb: 2\r\n"),
+                ("tab_clean", b"a:\t1\nb: 2\n"),
+                ("crlf_tab_clean", b"a:\t1\r\nb: 2\r\n"),
+                ("crlf_soh", b"a: 1\r\nb: \x01\r\n"),
+                ("tab_us", b"a:\t1\nb: \x1f\n"),
+                ("fffe_before_c0", "a: x\u{fffe}\x01y\n".as_bytes()),
+                ("c0_before_fffe", "a: x\x01\u{fffe}y\n".as_bytes()),
+                ("double_ef_fffe", b"a: x\xef\xef\xbf\xbey\n"),
+                ("double_ef_ffff", b"a: x\xef\xef\xbf\xbfy\n"),
+            ];
+            for &(name, slice) in named_cases {
+                check_all_kernels(slice, name);
+            }
+            assert!(!prescan_yaml_controls(cjk_unified.as_bytes()).may_have_fffe_ffff);
+            assert!(!prescan_yaml_controls(emoji_doc.as_bytes()).may_have_fffe_ffff);
+            assert!(!prescan_yaml_controls(&only_bf).may_have_fffe_ffff);
+            for benign_ef in [
+                bom_doc.as_bytes(),
+                cjk_fullwidth.as_bytes(),
+                fffd_doc.as_bytes(),
+                only_ef.as_slice(),
+            ] {
+                assert!(prescan_yaml_controls(benign_ef).may_have_fffe_ffff);
+                assert_eq!(find_nonchar_fffe_ffff(benign_ef, 0, benign_ef.len()), None);
+            }
+
+            // Split U+FFFE / U+FFFF across 16B, 32B, 64B, 128B boundaries.
+            for boundary in [16usize, 32, 64, 128] {
+                for seq in [&[0xEFu8, 0xBF, 0xBE][..], &[0xEF, 0xBF, 0xBF][..]] {
+                    for delta in [0usize, 1, 2] {
+                        let pos = boundary - delta;
+                        let mut buf = vec![b'a'; boundary + 16];
+                        buf[pos..pos + 3].copy_from_slice(seq);
+                        check_all_kernels(
+                            &buf,
+                            &format!("split seq={seq:?} boundary={boundary} pos={pos}"),
+                        );
+                    }
+                }
+            }
+
+            // `find_nonchar_fffe_ffff` respects `start` and `end` bounds.
+            let two = "a: \u{fffe} b: \u{ffff}\n".as_bytes();
+            assert_eq!(find_nonchar_fffe_ffff(two, 0, two.len()), Some(3));
+            assert_eq!(find_nonchar_fffe_ffff(two, 0, 5), None); // `end` cuts off 3rd byte
+            assert_eq!(find_nonchar_fffe_ffff(two, 0, 6), Some(3));
+            assert_eq!(find_nonchar_fffe_ffff(two, 4, two.len()), Some(10));
+            assert_eq!(find_nonchar_fffe_ffff(two, 11, two.len()), None);
+
+            // Multi-class >=128B buffers placing `\t` (bit 0), `\r` (bit 1), a disallowed low C0
+            // byte (`0x01`, bit 2), a `0x10..=0x1F` byte (`0x10`), and `0xEF` in distinct lanes
+            // across both 2-way ILP accumulators (`acc_*0` and `acc_*1`), pinning horizontal OR
+            // reduction on NEON (64B/iter) and AVX2 (128B/iter) directly.
+            for &(tab_pos, cr_pos, lo_pos, hi_pos, ef_pos) in &[
+                (1usize, 18, 35, 52, 69),
+                (3, 36, 70, 104, 130),
+                (17, 1, 51, 33, 129),
+            ] {
+                let mut buf = vec![b'a'; 160];
+                buf[tab_pos] = b'\t';
+                buf[cr_pos] = b'\r';
+                buf[lo_pos] = 0x01;
+                check_all_kernels(&buf, "multi_class_lo");
+                buf[hi_pos] = 0x10;
+                buf[ef_pos] = 0xEF;
+                check_all_kernels(&buf, "multi_class_all");
+                // Also without disallowed C0 (`\t` + `\r` in distinct lanes -> bit 0 | bit 1).
+                let mut cr_tab_only = vec![b'a'; 160];
+                cr_tab_only[tab_pos] = b'\t';
+                cr_tab_only[cr_pos] = b'\r';
+                check_all_kernels(&cr_tab_only, "multi_class_cr_tab");
+            }
+
+            // Direct scalar fallback checks for `disallowed_c0` and `byte_ef`.
+            let c0_sample = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x01bbbb\xef\xbf\xbecccc";
+            assert_eq!(super::super::disallowed_c0::scalar(c0_sample, 0), 33);
+            assert_eq!(super::super::byte_ef::scalar(c0_sample, 0), 38);
+
+            // Cover both tiers of `prescan_yaml_dispatch`, `prescan_yaml_cr_tab_dispatch`,
+            // `disallowed_c0::dispatch`, and `byte_ef::dispatch` on x86_64 (even on AVX2 CI).
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+            {
+                let sample = b"a: 1\r\nb:\t2\nc: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+                let want = reference(sample);
+                let want_cr_tab = (want.has_cr, want.has_tab);
+                assert_eq!(super::super::prescan_yaml_dispatch(sample, false), want);
+                assert_eq!(
+                    super::super::prescan_yaml_cr_tab_dispatch(sample, false),
+                    want_cr_tab
+                );
+                assert_eq!(
+                    super::super::disallowed_c0::dispatch(c0_sample, 0, false),
+                    33
+                );
+                assert_eq!(super::super::byte_ef::dispatch(c0_sample, 0, false), 38);
+                if has_avx2 {
+                    assert_eq!(super::super::prescan_yaml_dispatch(sample, true), want);
+                    assert_eq!(
+                        super::super::prescan_yaml_cr_tab_dispatch(sample, true),
+                        want_cr_tab
+                    );
+                    assert_eq!(
+                        super::super::disallowed_c0::dispatch(c0_sample, 0, true),
+                        33
+                    );
+                    assert_eq!(super::super::byte_ef::dispatch(c0_sample, 0, true), 38);
                 }
             }
         }

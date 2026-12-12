@@ -98,8 +98,8 @@ pub fn run_yq_locate(args: YqLocateArgs) -> Result<i32> {
         );
     }
 
-    // Build the YAML index without rejecting invalid escapes so diagnostic locate keeps working
-    // lossily on malformed files (#1759, #8801).
+    // Build the YAML index without rejecting invalid escapes or disallowed control characters so
+    // diagnostic locate keeps working lossily on malformed files (#1759, #8801, #8804).
     let index = YamlIndex::build_yq_lossy_escapes(text)
         .with_context(|| format!("Failed to parse YAML file: {}", args.file.display()))?;
 

@@ -9328,15 +9328,14 @@ fn test_color_terminator_ordering_survives_unbalanced_quote_in_value_1708() -> R
     Ok(())
 }
 
-/// #1708 code review: a value containing a literal `\u{1}` byte -- the
-/// original fix's own marker character -- must not be misread as a
-/// terminator boundary and split one result into two. Recording boundaries
-/// out-of-band (`ColorSink::record_boundary`) rather than via an in-band
-/// marker character removes this collision entirely, regardless of what
+/// #1708 code review: a value containing a `\u{1}` byte (written as YAML `\x01` escape, #8804)
+/// -- the original fix's own marker character -- must not be misread as a terminator boundary and
+/// split one result into two. Recording boundaries out-of-band (`ColorSink::record_boundary`)
+/// rather than via an in-band marker character removes this collision entirely, regardless of what
 /// byte value the source data happens to contain.
 #[test]
 fn test_color_terminator_ordering_survives_embedded_control_char_in_value_1708() -> Result<()> {
-    let (output, code) = run_yq_stdin(".a", "a: {k: \"x\x01y\"}\n", &["-C", "-0"])?;
+    let (output, code) = run_yq_stdin(".a", "a: {k: \"x\\x01y\"}\n", &["-C", "-0"])?;
     assert_eq!(code, 0);
     let terminator_positions: Vec<usize> = output.match_indices('\0').map(|(i, _)| i).collect();
     assert_eq!(

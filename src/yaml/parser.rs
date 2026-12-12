@@ -807,11 +807,26 @@ struct Parser<'a, const HAS_CR: bool> {
 }
 
 impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
+    #[cfg(test)]
     fn new(input: &'a [u8]) -> Self {
+        let may_hold_unicode_break = crate::util::simd::escape::contains_byte(input, b'\t')
+            && (crate::util::simd::escape::contains_byte(input, 0xC2)
+                || crate::util::simd::escape::contains_byte(input, 0xE2));
+        Self::new_with_unicode_break(input, may_hold_unicode_break)
+    }
+
+    fn new_with_unicode_break(input: &'a [u8], may_hold_unicode_break: bool) -> Self {
         debug_assert!(
             HAS_CR || !crate::util::simd::escape::contains_cr(input),
             "Parser::<false> built for input containing a carriage return: the \
              LF-only specialization would silently mis-parse it (#340)"
+        );
+        debug_assert_eq!(
+            may_hold_unicode_break,
+            crate::util::simd::escape::contains_byte(input, b'\t')
+                && (crate::util::simd::escape::contains_byte(input, 0xC2)
+                    || crate::util::simd::escape::contains_byte(input, 0xE2)),
+            "may_hold_unicode_break pre-scan disagreed with byte scan (#6214, #8804)"
         );
         let ib_words = vec![0u64; input.len().div_ceil(64).max(1)];
         let bp_words = vec![0u64; input.len().div_ceil(32).max(1)]; // ~2x IB for BP
@@ -873,9 +888,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             document_start_bp_pos: 0,
             pending_explicit_key: None,
             last_plain_content_end: 0,
-            may_hold_unicode_break: crate::util::simd::escape::contains_byte(input, b'\t')
-                && (crate::util::simd::escape::contains_byte(input, 0xC2)
-                    || crate::util::simd::escape::contains_byte(input, 0xE2)),
+            may_hold_unicode_break,
             last_plain_scalar: None,
             explicit_key_scalar_start: None,
             explicit_key_node_closed: false,
@@ -12543,13 +12556,15 @@ pub fn build_semi_index_yq(input: &[u8]) -> Result<SemiIndex, YamlError> {
         BuildMode {
             yq_mode: true,
             yq_check_escapes: true,
+            yq_check_controls: true,
             ..BuildMode::default()
         },
     )
 }
 
-/// [`build_semi_index_yq`] without double-quoted escape validation, for `yq-locate` (#1759, #8801)
-/// so diagnostic offset lookup still works lossily on files with malformed escapes.
+/// [`build_semi_index_yq`] without double-quoted escape or control-character validation, for
+/// `yq-locate` (#1759, #8801, #8804) so diagnostic offset lookup still works lossily on files
+/// `succinctly yq` rejects.
 ///
 /// # Errors
 ///
@@ -12560,6 +12575,7 @@ pub fn build_semi_index_yq_lossy_escapes(input: &[u8]) -> Result<SemiIndex, Yaml
         BuildMode {
             yq_mode: true,
             yq_check_escapes: false,
+            yq_check_controls: false,
             ..BuildMode::default()
         },
     )
@@ -12578,6 +12594,52 @@ pub fn build_semi_index_yq_no_head(input: &[u8]) -> Result<SemiIndex, YamlError>
             yq_mode: true,
             yq_no_head: true,
             yq_check_escapes: true,
+            yq_check_controls: true,
+            yq_controls_no_head: true,
+            ..BuildMode::default()
+        },
+    )
+}
+
+/// [`build_semi_index_yq`] checking disallowed control characters from byte 0 rather than skipping
+/// a slurped header (#8804): used for later `--eval-all` files and `--header-preprocess=false`
+/// comment-only inputs that keep header-model document formatting while matching `yq`'s no-header
+/// control rejection.
+///
+/// # Errors
+///
+/// As [`build_semi_index`].
+pub fn build_semi_index_yq_controls_no_head(input: &[u8]) -> Result<SemiIndex, YamlError> {
+    build_semi_index_impl(
+        input,
+        BuildMode {
+            yq_mode: true,
+            yq_check_escapes: true,
+            yq_check_controls: true,
+            yq_controls_no_head: true,
+            ..BuildMode::default()
+        },
+    )
+}
+
+/// [`build_semi_index_yq`] without rejecting disallowed control characters (#8804): used for
+/// transcoded non-YAML input formats (`-p props`, `-p xml`, `-p csv`/`-p tsv`, `-p ini`,
+/// `-p toml`) where `yq` accepts control bytes inside decoded comments or scalars.
+///
+/// # Errors
+///
+/// As [`build_semi_index`].
+pub fn build_semi_index_yq_allow_controls(
+    input: &[u8],
+    no_head: bool,
+) -> Result<SemiIndex, YamlError> {
+    build_semi_index_impl(
+        input,
+        BuildMode {
+            yq_mode: true,
+            yq_no_head: no_head,
+            yq_check_escapes: true,
+            yq_check_controls: false,
             ..BuildMode::default()
         },
     )
@@ -12618,6 +12680,11 @@ struct BuildMode {
     yq_no_head: bool,
     /// `Parser::yq_check_escapes`.
     yq_check_escapes: bool,
+    /// Reject disallowed control characters (C0 bytes other than TAB, LF, CR, plus
+    /// `U+FFFE`/`U+FFFF`) as go-yaml does (#8804).
+    yq_check_controls: bool,
+    /// Check control characters from byte 0 instead of skipping `slurped_header_end` (#8804).
+    yq_controls_no_head: bool,
 }
 
 #[cfg(feature = "std")]
@@ -12651,6 +12718,59 @@ fn is_front_matter_read_as_text(input: &[u8]) -> bool {
     }
 }
 
+/// Cold error path for yq-mode disallowed control-character rejection (#8804).
+///
+/// Reached only when the single-pass SIMD pre-scan observed either a disallowed C0 byte or `0xEF`
+/// (lead byte of `U+FFFE`/`U+FFFF`). Locates the exact earliest offending byte offset (accounting
+/// for yq's `--header-preprocess` slurped header unless `controls_no_head` is set) and returns
+/// [`YamlError::ControlCharacter`].
+#[cold]
+#[inline(never)]
+fn check_yq_disallowed_controls(
+    input: &[u8],
+    scan: crate::util::simd::escape::YamlPrescan,
+    controls_no_head: bool,
+) -> Result<(), YamlError> {
+    let find_from = |start: usize| -> Option<usize> {
+        let first_c0 = if scan.has_disallowed_c0 {
+            let pos = crate::util::simd::escape::find_disallowed_c0(input, start);
+            (pos < input.len()).then_some(pos)
+        } else {
+            None
+        };
+        let first_nonchar = if scan.may_have_fffe_ffff {
+            // Any 3-byte `EF BF (BE|BF)` sequence before `first_c0` ends before `first_c0`
+            // because its bytes are all >= 0xBE and cannot overlap a C0 byte (< 0x20).
+            let end = first_c0.unwrap_or(input.len());
+            crate::util::simd::escape::find_nonchar_fffe_ffff(input, start, end)
+        } else {
+            None
+        };
+        match (first_c0, first_nonchar) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    };
+
+    let Some(offset) = find_from(0) else {
+        return Ok(());
+    };
+    let disallowed = if controls_no_head {
+        Some(offset)
+    } else {
+        let header_end = super::yq_header::slurped_header_end(input);
+        if offset < header_end {
+            find_from(header_end)
+        } else {
+            Some(offset)
+        }
+    };
+    if let Some(offset) = disallowed {
+        return Err(YamlError::ControlCharacter { offset });
+    }
+    Ok(())
+}
+
 fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, YamlError> {
     // Text positions (bp_to_text/bp_to_text_end and the select samples and
     // rank arrays derived from them) are stored as u32, so inputs past
@@ -12661,13 +12781,25 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
     if u32::try_from(input.len()).is_err() {
         return Err(YamlError::InputTooLarge { len: input.len() });
     }
-    // One SIMD pass to pick the parser's `HAS_CR` monomorphization (#340). LF-only
-    // documents — the overwhelming majority — then parse with every `\r` arm the
-    // #324 correctness fix added compiled out. The scan reads the input straight
-    // through at 16-32 bytes per iteration and leaves it warm in cache for the
-    // parse that follows.
-    if crate::util::simd::escape::contains_cr(input) {
-        let mut p = Parser::<true>::new(input);
+    // Single-pass branch-free SIMD pre-scan (#340, #6214, #8804): replaces the previous two
+    // separate `contains_cr` + `contains_byte(b'\t')` scans with one pass. Non-control-checking
+    // modes (`YamlIndex::build`, `-p json`, `yq-locate`, transcoded inputs) run the 4-op/chunk
+    // `prescan_yaml_cr_tab`; yq YAML mode runs `prescan_yaml_controls` (4 ops/16B NEON, 7 ops/32B
+    // AVX2) and only enters the cold offset search when a disallowed C0 byte or `0xEF` is present.
+    let (has_cr, has_tab) = if mode.yq_check_controls {
+        let scan = crate::util::simd::escape::prescan_yaml_controls(input);
+        if scan.has_disallowed_c0 || scan.may_have_fffe_ffff {
+            check_yq_disallowed_controls(input, scan, mode.yq_no_head || mode.yq_controls_no_head)?;
+        }
+        (scan.has_cr, scan.has_tab)
+    } else {
+        crate::util::simd::escape::prescan_yaml_cr_tab(input)
+    };
+    let may_hold_unicode_break = has_tab
+        && (crate::util::simd::escape::contains_byte(input, 0xC2)
+            || crate::util::simd::escape::contains_byte(input, 0xE2));
+    if has_cr {
+        let mut p = Parser::<true>::new_with_unicode_break(input, may_hold_unicode_break);
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
@@ -12675,7 +12807,7 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
         p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     } else {
-        let mut p = Parser::<false>::new(input);
+        let mut p = Parser::<false>::new_with_unicode_break(input, may_hold_unicode_break);
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
@@ -15010,5 +15142,188 @@ mod tests {
                 "expected ok for {doc:?}"
             );
         }
+    }
+
+    /// #8804: yq mode rejects all C0 control bytes other than TAB, LF, CR (plus U+FFFE and
+    /// U+FFFF) across every scalar style, mapping key, flow collection, and comment, while
+    /// accepting TAB, LF, CR, DEL (0x7F), C1 codepoints (U+0080..=U+009F), U+FEFF, U+FFFD,
+    /// U+FDD0, and U+1FFFE, and leaving `YamlIndex::build` (YAML 1.2), `build_json_sourced`,
+    /// `build_yq_lossy_escapes`, and `build_yq_allow_controls` permissive.
+    #[test]
+    fn yq_mode_rejects_disallowed_control_characters_8804() {
+        use crate::yaml::YamlIndex;
+
+        let make_contexts = |payload: &[u8]| -> Vec<(&'static str, Vec<u8>, usize)> {
+            let wrap = |prefix: &[u8], suffix: &[u8]| {
+                let mut v = Vec::with_capacity(prefix.len() + payload.len() + suffix.len());
+                v.extend_from_slice(prefix);
+                v.extend_from_slice(payload);
+                v.extend_from_slice(suffix);
+                (v, prefix.len())
+            };
+            let specs: [(&'static str, &[u8], &[u8]); 11] = [
+                ("dq_val", b"a: \"x", b"y\"\n"),
+                ("sq_val", b"a: 'x", b"y'\n"),
+                ("plain_val", b"a: x", b"y\n"),
+                ("lit_block", b"a: |\n  x", b"y\n"),
+                ("fold_block", b"a: >\n  x", b"y\n"),
+                ("plain_key", b"k", b"y: 1\n"),
+                ("dq_key", b"\"k", b"y\": 1\n"),
+                ("sq_key", b"'k", b"y': 1\n"),
+                ("comment", b"a: 1 # x", b"y\n"),
+                ("flow_seq", b"[x", b"y]\n"),
+                ("flow_map", b"{a: x", b"y}\n"),
+            ];
+            specs
+                .into_iter()
+                .map(|(name, pre, suf)| {
+                    let (buf, off) = wrap(pre, suf);
+                    (name, buf, off)
+                })
+                .collect()
+        };
+
+        // Every disallowed C0 byte (0x00..=0x1F except TAB, LF, CR) is rejected everywhere.
+        for byte in 0x00u8..=0x1F {
+            if matches!(byte, b'\t' | b'\n' | b'\r') {
+                continue;
+            }
+            for (ctx, doc, expected_off) in make_contexts(&[byte]) {
+                let err = YamlIndex::build_yq(&doc).unwrap_err();
+                assert_eq!(
+                    err,
+                    YamlError::ControlCharacter {
+                        offset: expected_off
+                    },
+                    "byte {byte:#04x} in {ctx}"
+                );
+            }
+        }
+
+        // U+FFFE and U+FFFF are rejected with the same error across every context.
+        for ch in ['\u{FFFE}', '\u{FFFF}'] {
+            let mut buf = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buf).as_bytes();
+            for (ctx, doc, expected_off) in make_contexts(encoded) {
+                let err = YamlIndex::build_yq(&doc).unwrap_err();
+                assert_eq!(
+                    err,
+                    YamlError::ControlCharacter {
+                        offset: expected_off
+                    },
+                    "U+{:04X} in {ctx}",
+                    ch as u32
+                );
+            }
+        }
+
+        // Earliest offset wins when both a C0 byte and U+FFFE/U+FFFF are present.
+        assert_eq!(
+            YamlIndex::build_yq("a: x\u{fffe}\x01y\n".as_bytes()).unwrap_err(),
+            YamlError::ControlCharacter { offset: 4 }
+        );
+        assert_eq!(
+            YamlIndex::build_yq("a: x\x01\u{fffe}y\n".as_bytes()).unwrap_err(),
+            YamlError::ControlCharacter { offset: 4 }
+        );
+
+        // Accepted bytes: TAB, LF, CR, DEL (0x7F), C1 (U+0080..=U+009F), U+FEFF, U+FFFD,
+        // U+FDD0, U+1FFFE, and escaped `\x01` / `\u0001`.
+        for (ctx, doc, _) in make_contexts(b"\t") {
+            assert!(YamlIndex::build_yq(&doc).is_ok(), "TAB in {ctx}");
+        }
+        for (ctx, doc, _) in make_contexts(b"\x7F") {
+            assert!(YamlIndex::build_yq(&doc).is_ok(), "DEL in {ctx}");
+        }
+        for cp in 0x80u32..=0x9F {
+            let ch = char::from_u32(cp).unwrap();
+            let mut buf = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buf).as_bytes();
+            if cp == 0x85 {
+                let mut doc = Vec::from(&b"a: \"x"[..]);
+                doc.extend_from_slice(encoded);
+                doc.extend_from_slice(b"y\"\n");
+                assert!(YamlIndex::build_yq(&doc).is_ok(), "U+0085 NEL in dq_val");
+            } else {
+                for (ctx, doc, _) in make_contexts(encoded) {
+                    assert!(YamlIndex::build_yq(&doc).is_ok(), "U+{cp:04X} in {ctx}");
+                }
+            }
+        }
+        for doc in [
+            "a: \"x\u{FEFF}y\"\n",
+            "a: \"x\u{FFFD}y\"\n",
+            "a: \"ａｂｃ：１２３\"\n",
+            "a: \"x\u{FDD0}y\"\n",
+            "a: \"x\u{1FFFE}y\"\n",
+            "a: \"x\\x01y\"\n",
+            "a: \"x\\u0001y\"\n",
+            "a: \"x\ny\"\n",
+            "a: \"x\ry\"\n",
+            "a: 1\r\nb: 2\r\n",
+        ] {
+            assert!(
+                YamlIndex::build_yq(doc.as_bytes()).is_ok(),
+                "expected ok for {doc:?}"
+            );
+        }
+        // Benign `0xEF` (CJK fullwidth `EF BC 81`) before a real `U+FFFE` or C0 still reports the
+        // exact offending offset.
+        assert_eq!(
+            YamlIndex::build_yq("a: \"！\u{fffe}\"\n".as_bytes()).unwrap_err(),
+            YamlError::ControlCharacter { offset: 7 }
+        );
+        assert_eq!(
+            YamlIndex::build_yq("a: \"！\x01\"\n".as_bytes()).unwrap_err(),
+            YamlError::ControlCharacter { offset: 7 }
+        );
+
+        // Slurped header accepted by `build_yq`, rejected by `build_yq_after_bom` and
+        // `build_yq_controls_no_head`, and accepted by `build_yq_allow_controls` /
+        // `build_yq_lossy_escapes` / library `build`.
+        let header_cases: &[(&[u8], usize)] = &[
+            (b"# \x01\na: 1\n", 2),
+            (b"---\n# \x01\na: 1\n", 6),
+            (b"# \x01\n", 2),
+        ];
+        for &(doc, expected_off) in header_cases {
+            assert!(YamlIndex::build_yq(doc).is_ok(), "build_yq({doc:?})");
+            assert_eq!(
+                YamlIndex::build_yq_after_bom(doc).unwrap_err(),
+                YamlError::ControlCharacter {
+                    offset: expected_off
+                },
+                "build_yq_after_bom({doc:?})"
+            );
+            assert_eq!(
+                YamlIndex::build_yq_controls_no_head(doc).unwrap_err(),
+                YamlError::ControlCharacter {
+                    offset: expected_off
+                },
+                "build_yq_controls_no_head({doc:?})"
+            );
+        }
+        // Header C0/U+FFFE followed by body C0/U+FFFE reports the body offset (same- and
+        // cross-kind pairs).
+        assert_eq!(
+            YamlIndex::build_yq(b"# \x01\na: \x02\n").unwrap_err(),
+            YamlError::ControlCharacter { offset: 7 }
+        );
+        assert_eq!(
+            YamlIndex::build_yq("# \x01\na: \u{fffe}\n".as_bytes()).unwrap_err(),
+            YamlError::ControlCharacter { offset: 7 }
+        );
+        assert_eq!(
+            YamlIndex::build_yq("# \u{fffe}\na: \x01\n".as_bytes()).unwrap_err(),
+            YamlError::ControlCharacter { offset: 9 }
+        );
+
+        // Opt-outs: library `build`, `build_json_sourced`, `build_yq_lossy_escapes`, and
+        // `build_yq_allow_controls` do not reject control bytes.
+        assert!(YamlIndex::build(b"a: \"x\x01y\"\n").is_ok());
+        assert!(YamlIndex::build_json_sourced(b"{\"a\":\"x\x01y\"}\n").is_ok());
+        assert!(YamlIndex::build_yq_lossy_escapes(b"a: \"x\x01y\"\n").is_ok());
+        assert!(YamlIndex::build_yq_allow_controls(b"a: 1\n# hi\x01\nb: 2\n", false).is_ok());
+        assert!(YamlIndex::build_yq_allow_controls(b"# hi\x01\nb: 2\n", true).is_ok());
     }
 }

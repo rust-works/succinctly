@@ -304,10 +304,12 @@ position. This is not a yq-fidelity divergence — real yq rejects the whole doc
 time, so there is no yq behaviour to match either way — and it is sanctioned by
 [ADR-0018](../../adrs/adr-0018.md)'s #2103 amendment, which lists it as an instance.
 
-**Narrowed for YAML double-quoted escapes by [#8801](https://github.com/rust-works/succinctly/issues/8801) (adopted 2026-12-12).**
+**Narrowed for YAML double-quoted escapes by [#8801](https://github.com/rust-works/succinctly/issues/8801) and for disallowed YAML control characters by [#8804](https://github.com/rust-works/succinctly/issues/8804) (both adopted 2026-12-12).**
 `succinctly yq` now validates double-quoted YAML escapes at parse time (on the backslash branch `Parser::parse_double_quoted` already takes), so documents with invalid escapes such as `"bad\q"`, `"\x"`, or `"\ud800"` are rejected at exit 1 for every filter (including `1+1`, `select`, `not`, `and`, `or`, `//`, `any`/`all`, and slices), matching `yq` v4.53.3.
 Since [#8802](https://github.com/rust-works/succinctly/issues/8802), `\/` in double-quoted YAML strings is rejected the same way in `succinctly yq` YAML mode (matching `yq` v4.53.3 / go-yaml v3 across stdin, `.yaml` files, `from_yaml`, `from_json`, `load("f.yaml")`, `--front-matter`, `env(X)`, and `-p csv` auto-parse), while library `YamlIndex::build` (YAML 1.2), `-p json`, `.json` files, and lossy `yq-locate` continue to accept `\/`.
-The #2103/#2173/#2692 lazy-validation history below still explains why truthiness probes do not recursively walk alias fan-outs (#1804/#2476) and still governs non-escape faults such as nesting depth past 256 levels (#998/#2627).
+`succinctly yq` also rejects disallowed raw control characters (C0 bytes `0x00..=0x1F` other than TAB, LF, and CR, plus `U+FFFE` and `U+FFFF`) at parse time in YAML inputs via a single-pass branch-free SIMD pre-scan, matching `yq` v4.53.3 (`control characters are not allowed`) for every filter while respecting `--header-preprocess` on the first file and checking from byte 0 under `--header-preprocess=false`, after a leading BOM, on later `--eval-all` files, and in `load()`.
+Non-YAML formats where `yq` accepts control bytes (`-p json`, `-p props`, `-p xml`, `-p csv`/`-p tsv`, `-p ini`, `-p toml`, and `from_props`/`from_xml`/`from_csv`/`load_props`/`load_xml`), `yq-locate`, library `YamlIndex::build`, and `succinctly jq` opt out.
+The #2103/#2173/#2692 lazy-validation history below still explains why truthiness probes do not recursively walk alias fan-outs (#1804/#2476) and still governs non-escape/non-control faults such as nesting depth past 256 levels (#998/#2627).
 
 ```bash
 $ printf 'a: &a ["bad\\q"]\nb: *a\n' | succinctly yq 'select(.b) | 1'
@@ -8193,7 +8195,8 @@ Still different:
 - Under `--unwrapScalar=false`, `-i` writes a document with no content without the empty line yq writes after its header (`-i` leaves `# h` as it was, where yq writes `# h` and an empty line).
   yq's `-i` over several files writes every result to the first, where `succinctly yq` writes each file back to itself, so the line would change files yq leaves alone ([#8201](https://github.com/rust-works/succinctly/issues/8201)).
 - Under `--unwrapScalar=false` a later file of one `---` document with a comment still takes the header route, which prints the lines under the marker as written, with no empty line of the document's own, and drops a comment beside the marker: yq prints the empty line first and every comment under it (`a: 1` / `---` / blank / `# c` for `--- # c`).
-- A later file's `---` document is not read this way when the file ends a line of text in a lone `\r` or holds a Unicode line break (U+0085, U+2028, U+2029) or a character yq's reader refuses: such a file is read as a first file would be, where yq reads what follows the break or fails.
+- A later file's `---` document is not read this way when the file ends a line of text in a lone `\r` or holds a Unicode line break (U+0085, U+2028, U+2029): such a file is read as a first file would be, where yq reads what follows the break.
+  A later file containing a disallowed control character (`0x00..=0x1F` other than TAB/LF/CR, `U+FFFE`, or `U+FFFF`) is now rejected at exit 1 as yq does ([#8804](https://github.com/rust-works/succinctly/issues/8804)).
 - Under `-N`, the line a later `---` document now prints turns some runs that matched yq only because two differences cancelled into runs that differ.
   Such a run is short where another file prints a line fewer than in yq, which the lines once printed around a blank-lined later `---` made up for: a later file of `---` / `---` does.
   `yq ea -N 'select(di == 0)'` over `a: 1`, a file of `---` / `---` and a file of a blank line, `---` and a blank line prints two blank lines, in either order of the last two, and `succinctly yq` prints one.
@@ -8203,7 +8206,7 @@ Still different:
 - A later file's `---` document that the filter builds or selects (`select(true)`, `[.]`, `ea -i`) is spelled `null`, where yq prints it empty.
 - A later file whose content follows a comment and a Unicode line break (`# c`, U+2028, `b: 2`) is a `null` document, where yq reads the mapping after the break.
 - A few texts yq reads nothing from are still a `null` document: ones that mix a tab with a Unicode line break (U+0085, U+2028, U+2029), and some that start with two byte-order marks.
-  A comment-only text with a tab or a control character that yq fails to read is read as a `null` document too.
+  A comment-only text with a tab that yq fails to read is read as a `null` document too; disallowed control characters are now rejected at exit 1 as yq does ([#8804](https://github.com/rust-works/succinctly/issues/8804)).
 - Without `--eval-all`, a file that is a byte-order mark followed by comments or blank lines, and a CSV or TSV file with no record, are each a `null` document, where yq reads none among other files.
 - Under `--header-preprocess=false`, a later file of only a byte-order mark is no document, where yq reads one.
 - `ea -i` with an empty first file stops with `YAML parse error: empty input`, where yq writes the result into it.

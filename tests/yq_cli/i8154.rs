@@ -237,21 +237,26 @@ fn content_after_another_line_break_is_still_read_8154() -> Result<()> {
     check(&["ea"], ".", &[A, "--- # c\u{85}b: 2\n"], "a: 1\n---\n\n")
 }
 
-/// yq fails to read a control character or U+FFFE, even in a comment. A file holding one keeps the
-/// route it had.
+/// yq fails to read a control character or U+FFFE, even in a comment. Since #8804 `succinctly yq`
+/// rejects all three at exit 1 as yq does, checking later `--eval-all` files from byte 0.
 #[test]
 fn a_marker_file_yq_refuses_keeps_its_route_8154() -> Result<()> {
     // yq fails here too.
     let ran = run(&["ea", "-0"], "select(fi == 1)", &[A, "---\n# \0\n"], None)?;
     assert_eq!((ran.out.as_str(), ran.code), ("", Some(1)), "{}", ran.err);
-    // Known differences: yq fails on both of these.
     for later in ["---\n# \u{1}\n", "---\n# \u{fffe}\n"] {
-        check(
-            &["ea", "-N"],
-            ".",
-            &[A, later],
-            &format!("a: 1\n{}", &later[4..]),
-        )?;
+        let ran = run(&["ea", "-N"], ".", &[A, later], None)?;
+        assert_eq!(
+            (ran.out.as_str(), ran.code),
+            ("", Some(1)),
+            "{later:?}: {}",
+            ran.err
+        );
+        assert!(
+            ran.err.contains("control characters are not allowed"),
+            "{later:?}: {}",
+            ran.err
+        );
     }
     Ok(())
 }
