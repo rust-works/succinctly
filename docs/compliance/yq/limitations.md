@@ -8326,7 +8326,7 @@ picked once per run, from the *first* file's extension, for every file, as in yq
 the regenerated text, not the file ([#4646](https://github.com/rust-works/succinctly/issues/4646)). For YAML input
 `line` and `column` are therefore asked of the source instead: the node's path from its document's root is followed
 again on the document's own index (`yq_runner/source_positions.rs`, installed around the run when the filter reads
-`line` or `column`), so a merge key, an alias, an integer key, a mapping key (`.l | key | line`), and an element
+`line` or `column` or for `*`-bearing YAML inputs so alias checks behave the same with or without `line`/`column`), so a merge key, an alias, an integer key, a mapping key (`.l | key | line`), and an element
 indexed out of a slice of a sequence (`.a[1:] | .[0] | line`, [#8523](https://github.com/rust-works/succinctly/issues/8523),
 while the source resolver still distinguishes an alias slice so `.b[1:] | .[0] | line` answers `0`) answer as they do
 on the streaming route, and a stream's second document counts from its own origin. A node with no counterpart in the
@@ -8424,7 +8424,7 @@ That is not specific to aliases: any `del` whose path ends in a slice of a seque
 `tests/yq_cli/i7111.rs` pins 62 rows captured from yq v4.53.3 and 7 refusals, on a sequence, a mapping, a scalar, an empty sequence and an alias inside a sequence.
 These still read the anchored value here, where yq reads the alias node:
 - a copy of the alias that the filter makes: the right side of an assignment (`.d = (.c | length)` is `2` here and `0` in yq, `.d = .c[0:1]` is `[5]` and `[]`), `.c |= length`, `to_entries | map(.value | length)`, `map_values(length)`, `[.c, .n] | map(length)` and `{"k": .c} | .k | length`;
-- `--eval-all` / `ea` (and `--slurp`), which evaluate on owned values: `.c | length` is `2` here and `0` in yq, and so is a slice whose bound is a variable (`.k as $i | .c[$i:]` is `[6]` here and `[]` in yq), while a literal slice (`[]`) agrees;
+- `--slurp`, which evaluates on owned values: `.[0].c | length` is `2` here and `0` in yq (since [#8523](https://github.com/rust-works/succinctly/issues/8523), `--eval-all` / `ea` installs the source resolver for `*`-bearing YAML inputs, so `.c | length` is `0`, `.k as $i | .c[$i:]` is `[]`, and `.c | keys` raises there, as in yq);
 - the wording of the `keys` refusal: `null (null) has no keys` here, `cannot get keys of , keys only works for maps and arrays` in yq (both exit 1);
 - every other operator that reads the alias node's own content, which yq refuses or answers from the anchor's name: `first`, `sort`, `reverse`, `unique`, `flatten`, `to_entries`, `any`, `all`, `join`, `contains`, `pick` and `has` on an alias to a collection, and on an alias to a scalar `upcase`, `downcase`, `trim`, `test`, `split` and `sub` (`.t | upcase` is `"Z"` in yq when `t: *z` and `z: &z hello`: the anchor's name, not its value).
 `with_entries` is refused since #8174, within the limits of the next section.
@@ -8441,7 +8441,7 @@ Any other stage anywhere in the program keeps the old answer, because so many of
 - `parent` names the anchor's node in yq, so `(.y.p | parent) | with_entries(.)` answers;
 - a predicate reads the alias node's own content: `.y | select(has("p")) | with_entries(.)` and `.y | select(length > 0) | with_entries(.)` select nothing in yq, and a `null` alias is truthy and not `null` there (`.m | select(not)` and `select(. == null)` over `n: &n` / `m: *n` select nothing);
 - `eval` runs a program the check does not see.
-That leaves these answering here where yq raises: `select`, `//`, `map`, `..`, an object built around the alias, a write anywhere (`.y |= with_entries(.)`, `with(.y; with_entries(.))`), a copy the filter makes (`.y | map_values(.) | with_entries(.)`), `--eval-all` / `ea` and `--slurp` (owned values), and a library caller that does not open `jq::enter_alias_refusal_scope`.
+That leaves these answering here where yq raises: `select`, `//`, `map`, `..`, an object built around the alias, a write anywhere (`.y |= with_entries(.)`, `with(.y; with_entries(.))`), a copy the filter makes (`.y | map_values(.) | with_entries(.)`), `--slurp` (owned values; `--eval-all` / `ea` now refuses via the source resolver since [#8523](https://github.com/rust-works/succinctly/issues/8523)), and a library caller that does not open `jq::enter_alias_refusal_scope`.
 A `with_entries` body may hold any stage but a metadata write, `parent` or `eval` while it is the program's only `with_entries`, the program has no comma and the body reads no variable.
 Otherwise every body must be navigation too: an encoder in one body explodes the alias a variable names, in place, so `.y as $v | (.a | with_entries(select(($v | tojson) != ""))) as $e | $v | with_entries(.)` answers `p: 1` in yq, and keeps that answer here.
 That leaves `.y as $v | (.a | with_entries(select(($v | tojson) != ""))) as $e | .y | with_entries(.)` answering here where yq raises.

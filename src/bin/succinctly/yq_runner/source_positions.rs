@@ -25,26 +25,36 @@ use crate::cli::InputFormat;
 
 type Cursor<'a> = YamlCursor<'a, Vec<u64>>;
 
-/// Installs the resolver for a run whose filter reads `line` or `column`, until the returned
-/// guard is dropped. The sources are the run's own, in the order `eval_all_documents` reads them.
+/// Installs the resolver for a run whose filter reads `line` or `column` or whose YAML inputs
+/// contain `*` (potential aliases), until the returned guard is dropped (#4646, #8523).
+///
+/// The sources are the run's own, in the order `eval_all_documents` reads them. When the filter
+/// reads neither `line` nor `column`, only `*`-bearing YAML sources are kept so alias-free files
+/// pay nothing and `Loaded` stays lazy until an alias check reaches one.
 pub(super) fn enter(
     expr: &Expr,
     input_sources: &[GatheredSource],
 ) -> Option<jq::SourcePositionsScope> {
-    if !jq::walk::uses_position_builtins(expr) {
-        return None;
-    }
+    let needs_positions = jq::walk::uses_position_builtins(expr);
     let sources: Vec<Source> = input_sources
         .iter()
-        .filter(|(_, format, ..)| *format != InputFormat::Json)
-        .map(|(bytes, _, _, after_bom, file)| Source {
-            file: *file,
-            has_alias_byte: bytes.contains(&b'*'),
-            bytes: bytes.clone(),
-            after_bom: *after_bom,
-            loaded: OnceCell::new(),
+        .filter_map(|(bytes, format, _, after_bom, file)| {
+            if *format == InputFormat::Json {
+                return None;
+            }
+            let has_alias_byte = bytes.contains(&b'*');
+            (needs_positions || has_alias_byte).then(|| Source {
+                file: *file,
+                has_alias_byte,
+                bytes: bytes.clone(),
+                after_bom: *after_bom,
+                loaded: OnceCell::new(),
+            })
         })
         .collect();
+    if !needs_positions && sources.is_empty() {
+        return None;
+    }
     Some(jq::enter_source_positions_scope(Rc::new(Sources(sources))))
 }
 
