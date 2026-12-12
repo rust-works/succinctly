@@ -1417,7 +1417,7 @@ fn yq_scan_jq_ext_slot_end(rest: &str) -> Option<usize> {
     let mut stack = alloc::vec![false];
     let mut j = 0usize;
     while j < bytes.len() {
-        let in_string = *stack.last()?;
+        let in_string = stack[stack.len() - 1];
         if in_string {
             match bytes[j] {
                 b'\\' => {
@@ -1443,6 +1443,11 @@ fn yq_scan_jq_ext_slot_end(rest: &str) -> Option<usize> {
             }
         } else {
             match bytes[j] {
+                b'#' => {
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                }
                 b'\\' => {
                     let run_start = j;
                     while j < bytes.len() && bytes[j] == b'\\' {
@@ -1462,6 +1467,7 @@ fn yq_scan_jq_ext_slot_end(rest: &str) -> Option<usize> {
                             }
                             j += 1;
                         }
+                        Some(b')') => j += 1,
                         _ => {}
                     }
                 }
@@ -5731,12 +5737,10 @@ impl<'a> Parser<'a> {
             let expr = self.parse_expr();
             self.yq_minus_owner = outer_owner;
             self.interp_depth -= 1;
-            let expr = expr?;
+            expr?;
             self.skip_ws();
             self.expect(')')?;
-            let expr = Expr::Pipe(vec![expr, Expr::Builtin(Builtin::ToString)].into());
-            parts.push(StringPart::Expr(Box::new(expr)));
-            return Ok(());
+            return Err(ParseError::new("unclosed interpolation slot", slot_start));
         };
 
         let slot_end = slot_start + rel_close;

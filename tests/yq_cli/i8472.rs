@@ -73,6 +73,11 @@ fn unevaluated_bad_interpolation_slots_succeed_8472() -> Result<()> {
         ),
         // Null spelling re-parse path (`~` / `Null`) with a lazy bad slot.
         (r#".[0] // "\(~ | first)""#, ARR, "1\n"),
+        // Unbound variables inside and outside interpolation slots stay permissive in yq.
+        (r#""\($missing)""#, ARR, "\"\"\n"),
+        (r#".[0] // "\($missing) \(nope)""#, ARR, "1\n"),
+        ("$missing // 1", ARR, "1\n"),
+        (r#"1 as $x | "\($x)""#, ARR, "\"1\"\n"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, input, args)?;
         assert_eq!(
@@ -269,6 +274,11 @@ fn unescaped_quote_in_slot_stays_immediate_parse_error_8472() -> Result<()> {
         assert_eq!((out.as_str(), code), ("", 1), "{filter:?}: {err}");
         assert!(err.contains("--jq-extensions"), "{filter:?}: {err}");
     }
+    // An unescaped `"` inside a `#` comment ends the outer string in yq's lexer (`Error: 1:9:
+    // lexer: invalid input text "x\n)\""`), so it is also refused at parse time.
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("\"\\(1 # \"x\n)\"", ARR, &["-o=json", "-I=0", "--"])?;
+    assert_eq!((out.as_str(), code), ("", 1), "comment quote: {err}");
     Ok(())
 }
 
@@ -291,6 +301,19 @@ fn jq_extensions_lazy_interpolation_slots_8472() -> Result<()> {
         (r#".[5] // "\("a\"b")""#, "\"a\\\"b\"\n"),
         (r#".[0] // "\(\"a\")""#, "1\n"),
         (r#".[0] // "\(1\))""#, "1\n"),
+        // Escaped `)` runs under `--jq-extensions` (#7105 parity): `\)` and `\\)` do not close
+        // prematurely; `\\\)` closes its slot (top-level and nested).
+        (r#".[0] // "\(1\) + "x")""#, "1\n"),
+        (r#".[0] // "\(1\\) + "x")""#, "1\n"),
+        (r#".[0] // "\(1\\\))""#, "1\n"),
+        (r#".[0] // "\((1\\\)))""#, "1\n"),
+        // Comments inside `--jq-extensions` slots ignore unmatched `(` and `"`.
+        ("if false then \"\\(.a | first # (\n)\" else 1 end", "1\n"),
+        ("if false then \"\\(.a | first # \"\n)\" else 1 end", "1\n"),
+        // Local `def` and `label`/`break` inside a `--jq-extensions` slot.
+        (r#""\(def f: 1; f)""#, "\"1\"\n"),
+        (r#"label $out | "\(break $out)""#, ""),
+        (r#".[0] // "\(break $missing)""#, "1\n"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, ARR, args)?;
         assert_eq!(
@@ -319,13 +342,25 @@ fn jq_extensions_lazy_interpolation_slots_8472() -> Result<()> {
             r#""\(.a | first) \(error("boom"))""#,
             "'|' expects 2 args but there is 1",
         ),
+        (
+            "if true then \"\\(.a | first # (\n)\" else 1 end",
+            "'|' expects 2 args but there is 1",
+        ),
+        (
+            "if true then \"\\(.a | first # \"\n)\" else 1 end",
+            "'|' expects 2 args but there is 1",
+        ),
+        (r#""\(1\)""#, ""),
+        (r#""\(1\\\))""#, ""),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, ARR, args)?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter:?}: {err}");
-        assert!(
-            err.contains(needle),
-            "{filter:?}: want {needle:?}, got {err:?}"
-        );
+        if !needle.is_empty() {
+            assert!(
+                err.contains(needle),
+                "{filter:?}: want {needle:?}, got {err:?}"
+            );
+        }
     }
     Ok(())
 }
