@@ -47102,15 +47102,15 @@ pub fn enter_document_index_scope(document: usize) -> Option<FileIndexScope> {
 }
 
 /// Make `line`/`column` of a node read under `--eval-all` answer the position in the source text
-/// `resolver` names, until the returned guard is dropped (#4646).
+/// Install `resolver` as the source-node resolver until the returned guard is dropped (#4646,
+/// #8523).
 ///
 /// `--eval-all` evaluates each document through a reindexed copy, whose own cursor indexes the
-/// regenerated text; `resolver(file, document, path)` is asked instead, and answers
-/// `(line, column)` of the node at `path` in the document the caller read (of its key when the
-/// flag is set), or `None` where the source has no such node.
+/// regenerated text and has every alias expanded; `resolver` is asked instead for the source
+/// `(line, column)` and whether a node was an alias in the original YAML source.
 #[must_use = "the scope ends when the guard is dropped"]
 pub fn enter_source_positions_scope(
-    resolver: alloc::rc::Rc<super::eval_generic::SourcePositionFn>,
+    resolver: alloc::rc::Rc<dyn super::eval_generic::SourceResolver>,
 ) -> SourcePositionsScope {
     SourcePositionsScope(super::eval_generic::enter_source_positions(resolver))
 }
