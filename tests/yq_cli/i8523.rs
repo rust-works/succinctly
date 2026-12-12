@@ -332,3 +332,59 @@ fn eval_all_multi_doc_and_multi_file_slice_positions_8523() -> Result<()> {
     );
     Ok(())
 }
+
+/// Alias detection under `--eval-all` does not depend on whether `line`/`column` appears in the
+/// filter (#8523 review): every slice, `length`, and `keys` query over an alias produces the same
+/// value/error with or without an unreachable `(select(false) | line)` branch, and computed-bound
+/// path-context slices (`.b[(1+0):] | .[0] | [., line, file_index]`) also see the alias as empty.
+#[test]
+fn eval_all_alias_handling_is_independent_of_position_builtins_8523() -> Result<()> {
+    let seq_alias = "a: &s\n  - 10\n  - 20\n  - 30\nb: *s\n";
+    for (filter, expected) in [
+        (".b[1:] | .[0] | [., file_index]", "[null,0]\n"),
+        (".b[1:] | .[0] | [., path]", "[null,[\"b\",0]]\n"),
+        (".b[1:] | .[0] | [., key]", "[null,0]\n"),
+        ("[.b[1:] | .[0]]", "[null]\n"),
+        ("1 as $i | .b[$i:] | .[0]", "null\n"),
+        (".b | length", "0\n"),
+        (".b[(1+0):] | .[0] | [., file_index]", "[null,0]\n"),
+        (".b[(1+0):] | .[0] | [., line, file_index]", "[null,0,0]\n"),
+        (".a[(1+0):] | .[0] | [., line, file_index]", "[20,3,0]\n"),
+    ] {
+        let bare = ea_json(filter, seq_alias)?;
+        assert_eq!(
+            (bare.0.as_str(), bare.1.as_str(), bare.2),
+            (expected, "", 0),
+            "{filter}"
+        );
+        let with_dead_line = ea_json(&format!("((select(false) | line), ({filter}))"), seq_alias)?;
+        assert_eq!(with_dead_line, bare, "dead line changed {filter}");
+    }
+
+    // `.b | keys` raises on the unexploded alias both without and with a dead `line` branch
+    // (same error as plain `succinctly yq '.b | keys'`).
+    let keys_plain = run_yq_stdin_with_stderr(".b | keys", seq_alias, &["-o=json", "-I=0"])?;
+    let keys_ea = ea_json(".b | keys", seq_alias)?;
+    let keys_ea_dead = ea_json("((select(false) | line), (.b | keys))", seq_alias)?;
+    assert_eq!(keys_ea.2, 1);
+    assert_eq!(keys_ea, keys_plain);
+    assert_eq!(keys_ea_dead, keys_ea);
+
+    // String alias sliced with `path` stays empty (`[]`) with or without `line`.
+    let str_alias = "s: &s \"abcdef\"\nas: *s\n";
+    for (filter, expected) in [
+        (".as[1:3] | [., path]", "[[],[\"as\"]]\n"),
+        (".as[1:3] | [., line, path]", "[[],0,[\"as\"]]\n"),
+        (".s[1:3] | [., path]", "[\"bc\",[\"s\"]]\n"),
+    ] {
+        let bare = ea_json(filter, str_alias)?;
+        assert_eq!(
+            (bare.0.as_str(), bare.1.as_str(), bare.2),
+            (expected, "", 0),
+            "{filter}"
+        );
+        let with_dead_line = ea_json(&format!("((select(false) | line), ({filter}))"), str_alias)?;
+        assert_eq!(with_dead_line, bare, "dead line changed {filter}");
+    }
+    Ok(())
+}
