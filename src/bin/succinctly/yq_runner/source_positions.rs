@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use succinctly::jq::document::{DocumentCursor, DocumentElements, DocumentFields, DocumentValue};
-use succinctly::jq::eval_generic::{SourcePath, SourcePathStep, SourceResolver};
+use succinctly::jq::eval_generic::{SourceAliasTarget, SourcePath, SourcePathStep, SourceResolver};
 use succinctly::jq::{self, Expr};
 use succinctly::yaml::{YamlCursor, YamlIndex, YamlValue};
 
@@ -88,6 +88,19 @@ impl SourceResolver for Sources {
             .iter()
             .find(|source| source.file == file)
             .is_some_and(|source| source.is_alias(document, path, at_key))
+    }
+
+    fn alias_target_path(
+        &self,
+        file: usize,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<SourceAliasTarget> {
+        self.0
+            .iter()
+            .find(|source| source.file == file)?
+            .alias_target_path(document, path, at_key)
     }
 }
 
@@ -207,6 +220,74 @@ impl Source {
                     .is_some_and(|node| node.is_alias())
         })
     }
+
+    /// Path steps from the document root to the resolved anchor target when the node `path` leads
+    /// to in document `document` is an alias (#8489).
+    fn alias_target_path(
+        &self,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<SourceAliasTarget> {
+        let loaded = self.loaded()?;
+        if !loaded.index.has_aliases() {
+            return None;
+        }
+        let node = self.resolve_node(loaded, document, path, at_key)?;
+        if !node.is_alias() {
+            return None;
+        }
+        let target = node.alias_target_cursor()?;
+        source_cursor_path_steps(&target)
+    }
+}
+
+/// Climb `target` back to its document root, returning the `SourcePathStep`s from root to `target`
+/// and whether any mapping step is shadowed by a later duplicate key in the same mapping (#8489).
+fn source_cursor_path_steps(target: &Cursor<'_>) -> Option<SourceAliasTarget> {
+    let mut steps = Vec::new();
+    let mut shadowed = false;
+    let mut cur = *target;
+    while let Some(parent) = cur.document_parent() {
+        let pv = parent.value();
+        if let Some(mut fields) = pv.as_object() {
+            let mut found_key: Option<String> = None;
+            while let Some((key_cursor, value_cursor, next)) =
+                DocumentFields::uncons_cursors(&fields)
+            {
+                let key = match key_cursor.value() {
+                    YamlValue::Mapping(_) | YamlValue::Sequence(_) => Some(String::new()),
+                    other => other.as_str().map(std::borrow::Cow::into_owned),
+                };
+                if let Some(ref target_key) = found_key {
+                    if key.as_deref() == Some(target_key.as_str()) {
+                        shadowed = true;
+                        break;
+                    }
+                } else if value_cursor.node_id() == cur.node_id() {
+                    found_key = key;
+                }
+                fields = next;
+            }
+            steps.push(SourcePathStep::Member(found_key?));
+        } else {
+            let mut elements = pv.as_array()?;
+            let mut index = 0usize;
+            let mut found = None;
+            while let Some((element, next)) = DocumentElements::uncons_cursor(&elements) {
+                if element.node_id() == cur.node_id() {
+                    found = Some(SourcePathStep::Element(index));
+                    break;
+                }
+                index += 1;
+                elements = next;
+            }
+            steps.push(found?);
+        }
+        cur = parent;
+    }
+    steps.reverse();
+    Some(SourceAliasTarget { steps, shadowed })
 }
 
 impl Loaded {
