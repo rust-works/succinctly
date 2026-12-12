@@ -306,6 +306,7 @@ time, so there is no yq behaviour to match either way — and it is sanctioned b
 
 **Narrowed for YAML double-quoted escapes by [#8801](https://github.com/rust-works/succinctly/issues/8801) (adopted 2026-12-12).**
 `succinctly yq` now validates double-quoted YAML escapes at parse time (on the backslash branch `Parser::parse_double_quoted` already takes), so documents with invalid escapes such as `"bad\q"`, `"\x"`, or `"\ud800"` are rejected at exit 1 for every filter (including `1+1`, `select`, `not`, `and`, `or`, `//`, `any`/`all`, and slices), matching `yq` v4.53.3.
+Since [#8802](https://github.com/rust-works/succinctly/issues/8802), `\/` in double-quoted YAML strings is rejected the same way in `succinctly yq` YAML mode (matching `yq` v4.53.3 / go-yaml v3 across stdin, `.yaml` files, `from_yaml`, `from_json`, `load("f.yaml")`, `--front-matter`, `env(X)`, and `-p csv` auto-parse), while library `YamlIndex::build` (YAML 1.2), `-p json`, `.json` files, and lossy `yq-locate` continue to accept `\/`.
 The #2103/#2173/#2692 lazy-validation history below still explains why truthiness probes do not recursively walk alias fan-outs (#1804/#2476) and still governs non-escape faults such as nesting depth past 256 levels (#998/#2627).
 
 ```bash
@@ -2177,7 +2178,7 @@ by raw LF, CR, or CRLF errors, even in an unselected value or an object key.
 before lazy decoding or streaming output can reinterpret the break as a YAML
 line continuation and silently discard it.
 Since [#8511](https://github.com/rust-works/succinctly/issues/8511), `json_strict` also checks that `\u` is followed by four ASCII hex digits in keys and values alike (rejecting `"\u00zz"` and `"\u12"` while keeping UTF-16 surrogates accepted for Go-compatible decoding, #3589).
-Genuine YAML validates double-quoted escapes against yq's go-yaml set in yq mode ([#8801](https://github.com/rust-works/succinctly/issues/8801)) while retaining YAML line continuations and YAML escapes.
+Genuine YAML validates double-quoted escapes against yq's go-yaml set in yq mode ([#8801](https://github.com/rust-works/succinctly/issues/8801), including refusing `\/` since [#8802](https://github.com/rust-works/succinctly/issues/8802)) while retaining YAML line continuations and YAML escapes.
 Raw *unescaped* control bytes in JSON
 strings retain yq's leniency and are preserved by #3380; this check applies
 only immediately after a backslash. Error wording uses succinctly's existing
@@ -4201,6 +4202,7 @@ What stays different is the rest of go-yaml's decoding, which this hand-written 
 - Three marks before `[1]` leave the third in the text, so yq answers the string; here it is an error.
 - Whitespace alone is `null`; here it is an error.
 - An error is worded by go-yaml (`Error: EOF`, `yaml: while parsing a flow sequence ...`); here it is `Invalid numeric literal` or `Expected JSON value`, with the same exit status.
+- Escaped solidus `\/` in JSON strings is rejected by real `yq` v4.53.3 in both `fromjson` and `load("f.json")` because yq routes them through go-yaml (`found unknown escape character`), while `succinctly yq` continues to accept `\/` in `fromjson` (#3032) and `load("f.json")` because both use JSON parsers ([#8802](https://github.com/rust-works/succinctly/issues/8802), out of scope for YAML-mode escape validation).
 
 ### `parent` doesn't auto-vivify the missing node it navigated through
 
