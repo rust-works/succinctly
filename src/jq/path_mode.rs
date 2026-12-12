@@ -3507,9 +3507,7 @@ pub(crate) trait DocNodes {
     fn key(&self, node: usize) -> Result<Option<OwnedValue>, EvalError>;
     /// Bare `path` of `node`: the path from the document root (#8611 Decision D2-b).
     fn path(&self, node: usize) -> Result<Vec<OwnedValue>, EvalError>;
-    /// `parent` of `node`: its parent's node id, or `None` at the document root (#8611).
-    fn parent(&self, node: usize) -> Option<usize>;
-    /// `parent(n)` of `node`: the ancestor `n` levels up, or `None` past the root (#8611).
+    /// `parent` / `parent(n)` of `node`: the ancestor `n` levels up, or `None` past the root (#8611).
     fn ancestor(&self, node: usize, n: usize) -> Option<usize>;
     /// 1-based line of `node` in the document text (#8611).
     fn line(&self, node: usize) -> i64;

@@ -1134,6 +1134,8 @@ fn parse_ext_int_arg(args: &OwnedValue, min: i64, err: &'static str) -> Result<u
 /// The path component recorded for an index step on `container` by `key` (#8611 Decision D2-b):
 /// in-bounds array indices (including negative and float indices) resolve to their non-negative
 /// integer position, matching document-node array indexing.
+#[cold]
+#[inline(never)]
 fn resolved_step_key(container: &OwnedValue, key: &OwnedValue) -> OwnedValue {
     if let OwnedValue::Array(items) = container {
         if let Some(idx) = array_index(items.len(), key) {
@@ -1145,6 +1147,8 @@ fn resolved_step_key(container: &OwnedValue, key: &OwnedValue) -> OwnedValue {
 
 /// `alias` text for a non-document value (`DocVal::Owned` or `DocVal::Pos`), matching
 /// `eval_generic::eval_builtin_in` for `Builtin::Alias`.
+#[cold]
+#[inline(never)]
 fn owned_alias_text(v: &OwnedValue) -> String {
     match v {
         OwnedValue::String(s) => s.to_string(),
@@ -4742,6 +4746,28 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         self.push_owned(out)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn step_index_ext(&mut self, c: V, k: OwnedValue, opt: bool) -> Result<bool, Raise> {
+        let parent = c.clone_fast();
+        let c = self.promote(c)?;
+        if !self.reg.intact(&c) {
+            return Err(index_not_intact(&k, &c));
+        }
+        match self.it.jv_get(&c, &k) {
+            Ok(v) => {
+                let step_key = resolved_step_key(&c, &k);
+                if self.reg.tracking() {
+                    self.track(k, v.clone());
+                }
+                self.push(V::step(v, parent, step_key))?;
+                Ok(true)
+            }
+            Err(Raise::Error(_)) if opt => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     #[inline(never)]
     fn step_index(&mut self) -> Result<(), Raise> {
         let k = self.pop_owned()?;
@@ -4750,17 +4776,16 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             let v = self.index_node(node, &k)?;
             return self.push(v);
         }
-        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
+        if V::DOC && self.code.extensions {
+            self.step_index_ext(c, k, false)?;
+            return Ok(());
+        }
         let c = self.promote(c)?;
-        let step_key = parent.as_ref().map(|_| resolved_step_key(&c, &k));
         let v = if self.reg.tracking() {
             self.tracked_index(c, k)?
         } else {
             self.it.jv_get(&c, &k)?
         };
-        if let Some(parent) = parent {
-            return self.push(V::step(v, parent, step_key.expect("computed above")));
-        }
         self.push_owned(v)
     }
 
@@ -4772,17 +4797,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             let v = self.index_node(node, key)?;
             return self.push(v);
         }
-        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
+        if V::DOC && self.code.extensions {
+            let key = key.clone();
+            self.step_index_ext(c, key, false)?;
+            return Ok(());
+        }
         let c = self.promote(c)?;
-        let step_key = parent.as_ref().map(|_| resolved_step_key(&c, key));
         let v = if self.reg.tracking() {
             self.tracked_index(c, key.clone())?
         } else {
             self.it.jv_get(&c, key)?
         };
-        if let Some(parent) = parent {
-            return self.push(V::step(v, parent, step_key.expect("computed above")));
-        }
         self.push_owned(v)
     }
 
@@ -4801,7 +4826,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 Err(other) => Err(other),
             };
         }
-        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
+        if V::DOC && self.code.extensions {
+            return Ok(if self.step_index_ext(c, k, true)? {
+                Flow::Next(pc + 1)
+            } else {
+                Flow::Back
+            });
+        }
         let c = self.promote(c)?;
         if !self.reg.intact(&c) {
             // `path_intact` raises under `INDEX_OPT` too.
@@ -4809,15 +4840,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         match self.it.jv_get(&c, &k) {
             Ok(v) => {
-                let step_key = parent.as_ref().map(|_| resolved_step_key(&c, &k));
                 if self.reg.tracking() {
                     self.track(k, v.clone());
                 }
-                if let Some(parent) = parent {
-                    self.push(V::step(v, parent, step_key.expect("computed above")))?;
-                } else {
-                    self.push_owned(v)?;
-                }
+                self.push_owned(v)?;
                 Ok(Flow::Next(pc + 1))
             }
             // `INDEX_OPT` drops the get's own error, never an escape raised past every
@@ -5021,18 +5047,12 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     ),
                 })
             }
-            ExtOp::Parent => match doc_v {
-                DocVal::Node(node) => match doc_or_err(self.doc)?.parent(*node) {
-                    Some(p) => ExtOut::Val(V::of_node(p)),
-                    None => ExtOut::Back,
-                },
-                DocVal::Pos(p) => ExtOut::Val(V::from_doc(p.parent.clone())),
-                DocVal::Owned(_) => ExtOut::Back,
-            },
-            ExtOp::ParentN => {
-                let n_val = arg.expect("popped above");
-                let mut n = super::super::eval::classify_parent_n::<JqSemantics>(&n_val, 0)
-                    .map_err(raise_eval)?;
+            ExtOp::Parent | ExtOp::ParentN => {
+                let mut n = match arg {
+                    Some(n_val) => super::super::eval::classify_parent_n::<JqSemantics>(&n_val, 0)
+                        .map_err(raise_eval)?,
+                    None => 1,
+                };
                 if n == 0 {
                     ExtOut::Val(v)
                 } else {
@@ -5086,52 +5106,56 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     (DocVal::Node(node), Some(doc)) => {
                         doc.node_meta(*node, kind).map_err(Self::doc_raise)?
                     }
-                    (DocVal::Pos(p), _) if kind == NodeMeta::Alias => owned_alias_text(&p.value),
-                    (DocVal::Owned(val), _) if kind == NodeMeta::Alias => owned_alias_text(val),
+                    _ if kind == NodeMeta::Alias => {
+                        doc_v.as_owned().map(owned_alias_text).unwrap_or_default()
+                    }
                     _ => String::new(),
                 };
                 ExtOut::Owned(OwnedValue::String(text.into()))
             }
-            ExtOp::AtOffset => {
+            ExtOp::AtOffset | ExtOp::AtPosition => {
+                let is_pos = matches!(op, ExtOp::AtPosition);
                 let args = arg.expect("popped above");
-                let offset =
-                    parse_ext_int_arg(&args, 0, "at_offset requires a non-negative integer")?;
-                let node = v
-                    .node()
-                    .ok_or_else(|| ext_err("at_offset requires document cursor context"))?;
-                match doc_or_err(self.doc)?.at_offset(node, offset) {
-                    Some(target) => ExtOut::Val(V::of_node(target)),
-                    None => {
-                        return Err(raise_msg(EvalError::new(format!(
-                            "no node at offset {offset}"
-                        ))));
-                    }
-                }
-            }
-            ExtOp::AtPosition => {
-                let col_args = arg.expect("popped above");
-                let line_val = self.pop_owned()?;
-                let line = match line_val.as_i64() {
-                    Some(i) if i > 0 => i as usize,
-                    _ => {
-                        // patchcov: coverage tolerate-line reason="unreachable: ValidatePosLine checked positive i64 before AtPosition"
-                        return Err(ext_err("at_position requires positive integers for line"));
-                    }
+                let (first, second) = if is_pos {
+                    let line_val = self.pop_owned()?;
+                    let line = match line_val.as_i64() {
+                        Some(i) if i > 0 => i as usize,
+                        _ => {
+                            // patchcov: coverage tolerate-line reason="unreachable: ValidatePosLine checked positive i64 before AtPosition"
+                            return Err(ext_err("at_position requires positive integers for line"));
+                        }
+                    };
+                    let col = parse_ext_int_arg(
+                        &args,
+                        1,
+                        "at_position requires positive integers for column",
+                    )?;
+                    (line, Some(col))
+                } else {
+                    let offset =
+                        parse_ext_int_arg(&args, 0, "at_offset requires a non-negative integer")?;
+                    (offset, None)
                 };
-                let col = parse_ext_int_arg(
-                    &col_args,
-                    1,
-                    "at_position requires positive integers for column",
-                )?;
-                let node = v
-                    .node()
-                    .ok_or_else(|| ext_err("at_position requires document cursor context"))?;
-                match doc_or_err(self.doc)?.at_position(node, line, col) {
+                let node = v.node().ok_or_else(|| {
+                    ext_err(if is_pos {
+                        "at_position requires document cursor context"
+                    } else {
+                        "at_offset requires document cursor context"
+                    })
+                })?;
+                let doc = doc_or_err(self.doc)?;
+                let found = match second {
+                    Some(col) => doc.at_position(node, first, col),
+                    None => doc.at_offset(node, first),
+                };
+                match found {
                     Some(target) => ExtOut::Val(V::of_node(target)),
                     None => {
-                        return Err(raise_msg(EvalError::new(format!(
-                            "no node at position line {line} column {col}"
-                        ))));
+                        let msg = match second {
+                            Some(col) => format!("no node at position line {first} column {col}"),
+                            None => format!("no node at offset {first}"),
+                        };
+                        return Err(raise_msg(EvalError::new(msg)));
                     }
                 }
             }
