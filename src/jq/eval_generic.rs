@@ -8074,7 +8074,9 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
         Ok(owned) => {
-            eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
+            crate::jq::eval::yq_owned_at_doc_root::with(is_yq_root_cursor::<S, _>(cursor), || {
+                eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
+            })
         }
         Err(e) if suppresses(&e, optional) => GenericResult::None,
         Err(e) => GenericResult::Error(e),
@@ -8105,7 +8107,9 @@ fn bridge_to_full_evaluator_flow<S: EvalSemantics, V: DocumentValue>(
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
         Ok(owned) => drain_result_generic(
-            eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted),
+            crate::jq::eval::yq_owned_at_doc_root::with(is_yq_root_cursor::<S, _>(cursor), || {
+                eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
+            }),
             sink,
         ),
         Err(e) if suppresses(&e, optional) => Flow::Exhausted,
@@ -8217,8 +8221,10 @@ fn bridge_update_flow<S: EvalSemantics, V: DocumentValue>(
                 }
                 crate::jq::eval::OwnedStep::Declined(owned) => owned,
             };
-            let result =
-                eval_each_owned_collect::<S, V>(expr, &owned, optional, Reentry::Against(root));
+            let result = crate::jq::eval::yq_owned_at_doc_root::with(
+                is_yq_root_cursor::<S, _>(cursor),
+                || eval_each_owned_collect::<S, V>(expr, &owned, optional, Reentry::Against(root)),
+            );
             drop(owned);
             drain_result_generic(result, sink)
         }
@@ -13927,6 +13933,14 @@ pub(crate) struct NodeOrigin {
     /// as in yq (#4544) rather than reading the position of the bridge text
     /// `--eval-all` reindexes it into.
     pub(crate) json_sourced: bool,
+    /// Set while evaluating a node detached from any document by a yq root slice (#8495):
+    /// `document_index` is `0`, `file_index` is `0`, and `filename` is `""`, while the original
+    /// fields stay intact so stepping through an alias cursor restores the document's own origin.
+    pub(crate) detached: bool,
+    /// Set when this detached origin was fabricated from an ambient `None` (e.g. `--slurp`)
+    /// rather than from a real document origin, so leaving detachment restores `None` instead of
+    /// exposing a fabricated `file: 0` origin (#8495).
+    pub(crate) synthetic: bool,
 }
 
 /// The ambient [`NodeOrigin`]. Same `thread_local!`-with-restore shape, and
@@ -13959,11 +13973,134 @@ mod node_origin {
         Guard(CURRENT.with(|c| c.replace(Some(origin))))
     }
 
+    /// Installs `origin` (including `None`) until the returned guard is dropped (#8495).
+    pub(crate) fn enter_opt(origin: Option<NodeOrigin>) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(origin)))
+    }
+
     /// Installs `origin` for `f`'s dynamic extent, restoring the previous
     /// value on the way out -- including when `f` escapes with a control.
     pub(crate) fn with<R>(origin: NodeOrigin, f: impl FnOnce() -> R) -> R {
         let _guard = enter(origin);
         f()
+    }
+
+    /// Installs `origin` (including `None`) for `f`'s dynamic extent, restoring the previous
+    /// value on the way out (#8495).
+    pub(crate) fn with_opt<R>(origin: Option<NodeOrigin>, f: impl FnOnce() -> R) -> R {
+        let _guard = Guard(CURRENT.with(|c| c.replace(origin)));
+        f()
+    }
+
+    /// 1-byte RAII guard restoring only `NodeOrigin::detached` (or `None` / synthetic detached
+    /// when toggling from an ambient `None`, e.g. `--slurp`), keeping hot evaluator frames tiny
+    /// (#8495, ADR-0025).
+    /// Encoding: 0 = no-op, 1 = restore `detached = false`, 2 = restore `detached = true`,
+    /// 3 = restore `None`, 4 = restore synthetic `Some(detached_origin_from(None))`.
+    #[must_use]
+    pub(crate) struct DetachedGuard(u8);
+
+    pub(crate) fn enter_detached(target: bool) -> DetachedGuard {
+        let prev = CURRENT.with(|c| match c.get() {
+            Some(origin) if origin.detached == target => 0,
+            Some(origin) if !target && origin.synthetic => {
+                c.set(None);
+                4
+            }
+            Some(origin) => {
+                c.set(Some(NodeOrigin {
+                    detached: target,
+                    ..origin
+                }));
+                if origin.detached {
+                    2
+                } else {
+                    1
+                }
+            }
+            None if !target => 0,
+            None => {
+                c.set(Some(super::detached_origin_from(None)));
+                3
+            }
+        });
+        DetachedGuard(prev)
+    }
+
+    pub(crate) fn enter_detached_for<S: crate::jq::eval::EvalSemantics>(
+        target: bool,
+    ) -> DetachedGuard {
+        if S::TAG != crate::jq::eval::EvalTag::Yq {
+            return DetachedGuard(0);
+        }
+        enter_detached(target)
+    }
+
+    impl Drop for DetachedGuard {
+        fn drop(&mut self) {
+            restore_detached_code(self.0);
+        }
+    }
+
+    fn restore_detached_code(code: u8) {
+        match code {
+            0 => {}
+            1 => CURRENT.with(|c| {
+                if let Some(origin) = c.get() {
+                    c.set(Some(NodeOrigin {
+                        detached: false,
+                        ..origin
+                    }));
+                }
+            }),
+            2 => CURRENT.with(|c| {
+                if let Some(origin) = c.get() {
+                    c.set(Some(NodeOrigin {
+                        detached: true,
+                        ..origin
+                    }));
+                }
+            }),
+            4 => CURRENT.with(|c| c.set(Some(super::detached_origin_from(None)))),
+            _ => CURRENT.with(|c| c.set(None)),
+        }
+    }
+
+    /// Combined 1-byte RAII guard for `each_as_generic`'s body scope: restores both
+    /// `yq_read_only_context` and `NodeOrigin::detached` without a closure, `Option`, or second
+    /// guard in `each_as_generic`'s hot debug recursion frame (#8495, ADR-0025).
+    /// Encoding: `0` = no-op; otherwise bit 0 = active, bit 1 = restore `yq_read_only_context`,
+    /// bits 2..=4 = `DetachedGuard` restore code (`0..=4`).
+    #[must_use]
+    pub(crate) struct AsBodyGuard(u8);
+
+    impl Drop for AsBodyGuard {
+        fn drop(&mut self) {
+            if (self.0 & 1) != 0 {
+                restore_detached_code((self.0 >> 2) & 7);
+                let _ = crate::jq::eval::yq_read_only_context::replace((self.0 & 2) != 0);
+            }
+        }
+    }
+
+    pub(crate) fn capture_as_scope<S: crate::jq::eval::EvalSemantics>() -> u8 {
+        if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
+            return 0;
+        }
+        let ro = u8::from(crate::jq::eval::yq_read_only_context::active());
+        let det = u8::from(super::ambient_origin_detached());
+        ro | (det << 1)
+    }
+
+    pub(crate) fn restore_as_scope<S: crate::jq::eval::EvalSemantics>(saved: u8) -> AsBodyGuard {
+        if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
+            return AsBodyGuard(0);
+        }
+        let prev_ro = crate::jq::eval::yq_read_only_context::replace((saved & 1) != 0);
+        let det_guard = enter_detached((saved & 2) != 0);
+        let det_code = det_guard.0;
+        core::mem::forget(det_guard);
+        AsBodyGuard(1 | (u8::from(prev_ro) << 1) | (det_code << 2))
     }
 }
 
@@ -13983,8 +14120,38 @@ mod node_origin {
         Guard
     }
 
+    pub(crate) fn enter_opt(_origin: Option<NodeOrigin>) -> Guard {
+        Guard
+    }
+
     pub(crate) fn with<R>(_origin: NodeOrigin, f: impl FnOnce() -> R) -> R {
         f()
+    }
+
+    pub(crate) fn with_opt<R>(_origin: Option<NodeOrigin>, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+
+    pub(crate) struct DetachedGuard;
+
+    pub(crate) fn enter_detached(_target: bool) -> DetachedGuard {
+        DetachedGuard
+    }
+
+    pub(crate) fn enter_detached_for<S: crate::jq::eval::EvalSemantics>(
+        _target: bool,
+    ) -> DetachedGuard {
+        DetachedGuard
+    }
+
+    pub(crate) struct AsBodyGuard;
+
+    pub(crate) fn capture_as_scope<S: crate::jq::eval::EvalSemantics>() -> u8 {
+        0
+    }
+
+    pub(crate) fn restore_as_scope<S: crate::jq::eval::EvalSemantics>(_saved: u8) -> AsBodyGuard {
+        AsBodyGuard
     }
 }
 
@@ -14029,6 +14196,177 @@ fn ambient_json_sourced() -> bool {
     node_origin::current().is_some_and(|origin| origin.json_sourced)
 }
 
+/// Whether the ambient node origin is detached from any document (e.g. a yq slice of a document's
+/// root, #8495).
+pub(crate) fn ambient_origin_detached() -> bool {
+    node_origin::current().is_some_and(|origin| origin.detached)
+}
+
+/// Build a detached [`NodeOrigin`] from `base`, keeping its original fields so an alias
+/// dereference can re-attach to the document (#8495).
+fn detached_origin_from(base: Option<NodeOrigin>) -> NodeOrigin {
+    match base {
+        Some(origin) => NodeOrigin {
+            detached: true,
+            ..origin
+        },
+        None => NodeOrigin {
+            file: 0,
+            document: None,
+            document_fallback: None,
+            json_sourced: false,
+            detached: true,
+            synthetic: true,
+        },
+    }
+}
+
+/// Run `f` with the ambient [`NodeOrigin`] marked detached (`document_index == 0`,
+/// `file_index == 0`, `filename == ""`, #8495).
+fn with_detached_node_origin<R>(f: impl FnOnce() -> R) -> R {
+    with_node_origin(detached_origin_from(node_origin::current()), f)
+}
+
+/// Run `f` with the ambient [`NodeOrigin`] re-attached to the document if it was detached (#8495).
+fn with_attached_node_origin<R>(f: impl FnOnce() -> R) -> R {
+    match node_origin::current() {
+        Some(origin) if origin.detached && origin.synthetic => with_opt_node_origin(None, f),
+        Some(origin) if origin.detached => with_node_origin(
+            NodeOrigin {
+                detached: false,
+                ..origin
+            },
+            f,
+        ),
+        _ => f(),
+    }
+}
+
+/// Run `f` with the ambient origin restored to `origin` (including `None`, #8495).
+fn with_opt_node_origin<R>(origin: Option<NodeOrigin>, f: impl FnOnce() -> R) -> R {
+    node_origin::with_opt(origin, f)
+}
+
+/// Enter a scope with the ambient [`NodeOrigin`]'s detached flag set to `detached` (#8495).
+pub(crate) fn enter_origin_detached(detached: bool) -> Option<NodeOriginGuard> {
+    if detached {
+        Some(enter_node_origin(detached_origin_from(
+            node_origin::current(),
+        )))
+    } else {
+        let origin = node_origin::current()?;
+        if !origin.detached {
+            return None;
+        }
+        if origin.synthetic {
+            Some(node_origin::enter_opt(None))
+        } else {
+            Some(enter_node_origin(NodeOrigin {
+                detached: false,
+                ..origin
+            }))
+        }
+    }
+}
+
+/// Run `f` detached if `detached` is `true`, otherwise unchanged (#8495).
+pub(crate) fn with_detached_if<R>(detached: bool, f: impl FnOnce() -> R) -> R {
+    if detached {
+        with_detached_node_origin(f)
+    } else {
+        f()
+    }
+}
+
+/// Run `f` with the ambient origin's detached flag set to `detached` (#8495).
+pub(crate) fn with_origin_detached<R>(detached: bool, f: impl FnOnce() -> R) -> R {
+    if detached {
+        with_detached_node_origin(f)
+    } else {
+        with_attached_node_origin(f)
+    }
+}
+
+/// Whether `cursor` stands at a document's root in yq mode (#8495).
+fn is_yq_root_cursor<S: EvalSemantics, C: DocumentCursor>(cursor: Option<C>) -> bool {
+    S::TAG == EvalTag::Yq && cursor.is_some_and(|c| c.document_parent().is_none())
+}
+
+/// Whether any stage in `exprs` reads `document_index`, `file_index`, or `filename`, so a yq-mode
+/// pipe takes the sink route where root-slice detachment and alias re-attachment propagate
+/// dynamically per emitted item (#8495). `any_subexpr` already descends into `DefCall` bodies.
+fn stages_read_origin_metadata(exprs: &[Expr]) -> bool {
+    exprs.iter().any(|stage| {
+        any_subexpr(stage, &mut |e| {
+            matches!(
+                e,
+                Expr::Builtin(Builtin::DocumentIndex | Builtin::FileIndex | Builtin::Filename)
+            )
+        })
+    })
+}
+
+/// Whether `expr` contains any slice expression (#8495).
+fn expr_has_slice(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+    })
+}
+
+/// Whether `expr` may alter the ambient `NodeOrigin::detached` flag in yq mode (so settling into
+/// a plain `GenericItem<V>` buffer would drop the per-item detached bit, #8495).
+fn yq_expr_may_change_detached(expr: &Expr) -> bool {
+    ambient_origin_detached()
+        || any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::TrackedVar(_)
+            )
+        })
+}
+
+/// Whether `exprs` has any nested `Expr::Pipe` stage (excluding dotless-bracket markers, #8053)
+/// that `yq_flatten_keeping_dotless` can flatten (#8495).
+fn yq_pipe_has_flattenable_stage(exprs: &[Expr]) -> bool {
+    exprs.iter().any(|stage| {
+        let inner = unwrap_paren(stage);
+        inner.yq_dotless_bracket().is_none() && matches!(inner, Expr::Pipe(_))
+    })
+}
+
+/// Whether `expr` reads a structural path position (`key`, `path`, `parent`, `parent(n)`), as
+/// opposed to file/origin metadata (`file_index`, `filename`) which reads `node_origin` directly
+/// when no `file_origin` table is active (#8495).
+fn expr_reads_structural_path(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::ParentN(_)
+            )
+        )
+    })
+}
+
+/// Whether `rest` steps into a child of its input node before reading any position metadata,
+/// so running `rest` directly on a live alias cursor dereferences the alias back into its anchor
+/// document rather than materializing at the slice member's position (#8495).
+fn rest_dereferences_alias_first(rest: &[Expr]) -> bool {
+    let Some(first) = rest.first() else {
+        return false;
+    };
+    match strip_parens(first) {
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::IndexExpr { target, .. } => {
+            matches!(strip_parens(target), Expr::Identity)
+                || rest_dereferences_alias_first(core::slice::from_ref(target))
+        }
+        Expr::Optional(inner) => rest_dereferences_alias_first(core::slice::from_ref(inner)),
+        Expr::Pipe(inner) => rest_dereferences_alias_first(inner),
+        _ => false,
+    }
+}
+
 /// `file_index` from the ambient node origin, if one is installed.
 ///
 /// Consulted *before* [`file_index_for_path`]'s own table: the origin is a
@@ -14036,22 +14374,30 @@ fn ambient_json_sourced() -> bool {
 /// position inside one combined array, and only one of the two is ever
 /// installed at a time.
 pub(crate) fn ambient_file_index() -> Option<i64> {
-    node_origin::current().and_then(|o| i64::try_from(o.file).ok())
+    let origin = node_origin::current()?;
+    if origin.detached {
+        return Some(0);
+    }
+    i64::try_from(origin.file).ok()
 }
 
 /// `document_index` for a node with no cursor: the number [`enter_document_in_origin`] left (#6950).
 pub(crate) fn ambient_document_fallback() -> Option<i64> {
-    node_origin::current()
-        .and_then(|o| o.document_fallback)
-        .and_then(|d| i64::try_from(d).ok())
+    let origin = node_origin::current()?;
+    if origin.detached {
+        return Some(0);
+    }
+    origin.document_fallback.and_then(|d| i64::try_from(d).ok())
 }
 
 /// `document_index` from the ambient node origin, if one is installed and
 /// carries a document number.
 pub(crate) fn ambient_document_index() -> Option<i64> {
-    node_origin::current()
-        .and_then(|o| o.document)
-        .and_then(|d| i64::try_from(d).ok())
+    let origin = node_origin::current()?;
+    if origin.detached {
+        return Some(0);
+    }
+    origin.document.and_then(|d| i64::try_from(d).ok())
 }
 
 /// The embed table (#2889): the `OwnedValue` each in-scope `as` binding
@@ -16439,6 +16785,9 @@ fn file_index_for_path(path: &[OwnedValue]) -> i64 {
 /// there, which is the right number for `file_index` but names a file the
 /// node did not come from (`-s`, which installs no per-file scope).
 fn filename_for_path(path: &[OwnedValue]) -> String {
+    if ambient_origin_detached() {
+        return String::new();
+    }
     if ambient_file_index().is_none() && file_origin::current().is_none() {
         return String::new();
     }
@@ -19088,8 +19437,10 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 Ok((value, cursor)) => {
                     match fused_slice_pipe_head_result::<S, V>(&stages[j..], value.clone(), cursor)
                     {
-                        Some((head, rest)) => {
-                            return fold_pipe_stages::<S, V>(head, rest, optional);
+                        Some((head, rest, detached)) => {
+                            return with_detached_if(detached, || {
+                                fold_pipe_stages::<S, V>(head, rest, optional)
+                            });
                         }
                         None => match cursor {
                             Some(cursor) => GenericResult::OneCursor(cursor),
@@ -20796,10 +21147,13 @@ fn each_lazy_seq_iterate_sink<S: EvalSemantics, V: DocumentValue>(
 /// evaluator, `to_entries`) does see it (#2261 closed that gap in
 /// `collect_cursors_checked` itself) -- only this demand-aware path takes
 /// the early-exit trade. Recorded in `docs/compliance/jq/limitations.md`.
-fn each_lazy_array_iterate_sink<V: DocumentValue>(
+fn each_lazy_array_iterate_sink<S: EvalSemantics, V: DocumentValue>(
     elements: V::Elements,
+    container_cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let _attached = (S::TAG == EvalTag::Yq && container_cursor.is_some_and(|c| c.is_alias()))
+        .then(|| node_origin::enter_detached(false));
     let mut elems = elements;
     let mut is_first = true;
     // #2261: the last real element's own cursor, retained past the loop so
@@ -21660,6 +22014,12 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    // #8495: in yq mode, a pipe that reads `document_index`/`file_index`/`filename` (or runs under
+    // an already-detached origin) uses the sink route so root-slice detachment, alias
+    // re-attachment, and bound-variable origins propagate dynamically per emitted item.
+    if S::TAG == EvalTag::Yq && (ambient_origin_detached() || stages_read_origin_metadata(exprs)) {
+        return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
+    }
     // #6943: a pipe with a stage that yq answers once over an empty context list is the sink
     // route's (it counts), as the union walk is. A collection `[...]` is the stage most pipes
     // have and the routes below build it lazily, so for that one the answer is asked for only when
@@ -21882,10 +22242,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         {
             return done;
         }
-        if let Some((head, rest)) =
-            fused_slice_pipe_head_result::<S, V>(exprs, value.clone(), cursor)
+        if let Some(done) =
+            try_fused_slice_pipe_fold::<S, V>(exprs, value.clone(), cursor, optional)
         {
-            return fold_pipe_stages::<S, V>(head, rest, optional);
+            return done;
         }
     }
 
@@ -22316,7 +22676,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // navigation, `.a[2:][$k]`) reads the slice's resolved range, as the `[k]` pipe form does.
             if is_fusable_index_target(target) {
                 if let Some(head) =
-                    fused_slice_index_node::<S, V>(target, key, value.clone(), cursor)
+                    fused_slice_index_head::<S, V>(target, key, value.clone(), cursor)
                 {
                     return head;
                 }
@@ -23485,6 +23845,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // exactly as every other funnel does -- demoting a marker that
             // does not name it and, in jq mode, promoting an `Untracked`
             // one that *is* it (`.a as $y | .a | ($y.b) = 9`, #3037).
+            let at_doc_root = is_yq_root_cursor::<S, _>(cursor);
             let root = RootWitness::of(cursor.as_ref());
             let expr = reroot_for_reentry::<S>(expr, &root);
             let expr = expr.as_ref();
@@ -23534,6 +23895,8 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // premise holds only as far as that document's own construction
             // does, which is the same one the sibling bridges' reuse (see
             // `bridge_input_over`) already relies on.
+            let _at_root = (S::TAG == EvalTag::Yq && at_doc_root)
+                .then(|| crate::jq::eval::yq_owned_at_doc_root::enter(true));
             match full_eval::<Vec<u64>, S>(expr, cursor) {
                 QueryResult::One(v) => {
                     // Convert StandardJson back to OwnedValue
@@ -24145,14 +24508,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Shared(inner) if matches!(inner.expr(), Expr::Shared(_)) => {
             eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
         }
-        Expr::Shared(inner) => {
-            // #3287: see `eval::is_eager_arg`; #7870: `eval::each_lazy_arg`.
-            if is_eager_arg(inner) {
-                drain_result_generic(eval_single::<S, V>(inner, value, optional, cursor), sink)
-            } else {
-                each_lazy_arg_generic::<S, V>(inner, value, optional, cursor, sink)
-            }
-        }
+        Expr::Shared(inner) => each_shared_generic::<S, V>(inner, value, optional, cursor, sink),
 
         // See `each_limit_generic`'s own doc comment.
         Expr::Limit { n, expr } => {
@@ -24188,13 +24544,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // below and the object case) -- `each_lazy_array_iterate_sink` takes
         // only the elements, so a zero-element `[,]` streamed nothing and
         // succeeded. See `empty_container_gap_error`.
-        Expr::Iterate => match value.as_array() {
-            Some(elements) => match empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
-                Ok(()) => each_lazy_array_iterate_sink(elements, sink),
-                Err(err) => Flow::Escaped(Control::Error(err)),
-            },
-            None => drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink),
-        },
+        Expr::Iterate => each_iterate_generic::<S, V>(expr, value, optional, cursor, sink),
 
         // #2014: `repeat(f)` has no native arm in this evaluator at all --
         // the `_` fallback below evaluates it *eagerly*, which bridges all
@@ -24356,16 +24706,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // jq mode only -- see `each_index_expr_generic`'s own doc comment
         // for why yq mode keeps the pre-existing eager fallback below.
         Expr::IndexExpr { target, key } if streams_escaped_generator_prefix::<S>() => {
-            // #4317, #4323: the sink route's twin of the fusion in `eval_single`.
-            if is_fusable_index_target(target) {
-                if let Some(item) =
-                    fused_slice_index_node::<S, V>(target, key, value.clone(), cursor)
-                        .and_then(fused_read_item)
-                {
-                    return push_one_generic(item, sink);
-                }
-            }
-            each_index_expr_generic::<S, V>(target, key, value, optional, cursor, sink)
+            each_index_expr_or_fused_generic::<S, V>(target, key, value, optional, cursor, sink)
         }
         // Likewise for a computed slice's bounds (#3471): the slices are pushed
         // as each `(s, e)` pair produces them, so a `?//` inside a bound sees
@@ -24680,8 +25021,408 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             bridge_update_flow::<S, V>(expr, value, cursor, optional, sink)
         }
 
+        _ => eval_each_generic_fallback::<S, V>(expr, value, optional, cursor, sink),
+    }
+}
+
+/// Out-of-line `Expr::Shared` arm for [`eval_each_generic`] so `GenericResult<V>` stays off hot
+/// recursion frames (ADR-0025).
+#[inline(never)]
+fn each_shared_generic<S: EvalSemantics, V: DocumentValue>(
+    inner: &SharedArg,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    // #3287: see `eval::is_eager_arg`; #7870: `eval::each_lazy_arg`.
+    if is_eager_arg(inner) {
+        drain_result_generic(eval_single::<S, V>(inner, value, optional, cursor), sink)
+    } else {
+        each_lazy_arg_generic::<S, V>(inner, value, optional, cursor, sink)
+    }
+}
+
+/// Out-of-line `IndexExpr` arm for [`eval_each_generic`] so the fused `Option<GenericItem<V>>`
+/// temporary stays off hot recursion frames (ADR-0025).
+#[inline(never)]
+fn each_index_expr_or_fused_generic<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    // #4317, #4323: the sink route's twin of the fusion in `eval_single`.
+    if is_fusable_index_target(target) {
+        if let Some(item) = fused_slice_index_item::<S, V>(target, key, value.clone(), cursor) {
+            return push_one_generic(item, sink);
+        }
+    }
+    each_index_expr_generic::<S, V>(target, key, value, optional, cursor, sink)
+}
+
+/// Out-of-line `.[]` arm for [`eval_each_generic`] so its locals stay off hot recursion frames
+/// (ADR-0025).
+#[inline(never)]
+fn each_iterate_generic<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    match value.as_array() {
+        Some(elements) => match empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
+            Ok(()) => each_lazy_array_iterate_sink::<S, V>(elements, cursor, sink),
+            Err(err) => Flow::Escaped(Control::Error(err)),
+        },
+        None => eval_each_generic_fallback::<S, V>(expr, value, optional, cursor, sink),
+    }
+}
+
+/// Wildcard exit of [`eval_each_generic`], out of line so yq's dynamic root-slice detachment and
+/// alias re-attachment (#8495) do not widen [`eval_each_generic`]'s hot recursion frame.
+#[inline(never)]
+fn eval_each_generic_fallback<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if S::TAG != EvalTag::Yq {
+        return drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink);
+    }
+    match expr {
+        Expr::Slice { .. } => {
+            let detach = is_yq_root_cursor::<S, _>(cursor);
+            let res = eval_single::<S, V>(expr, value, optional, cursor);
+            with_detached_if(detach, || drain_result_generic(res, sink))
+        }
+        Expr::SliceExpr { target, start, end }
+            if ambient_origin_detached()
+                || is_yq_root_cursor::<S, _>(cursor)
+                || expr_has_slice(target)
+                || matches!(strip_parens(target), Expr::TrackedVar(_)) =>
+        {
+            yq_each_slice_expr_generic::<S, V>(target, start, end, value, optional, cursor, sink)
+        }
+        Expr::IndexExpr { target, key } => {
+            if is_fusable_index_target(target) {
+                if let Some((head, detached)) =
+                    fused_slice_index_node::<S, V>(target, key, value.clone(), cursor)
+                {
+                    return with_detached_if(detached, || drain_result_generic(head, sink));
+                }
+            }
+            if ambient_origin_detached() || expr_has_slice(target) {
+                yq_each_index_expr_generic::<S, V>(target, key, value, optional, cursor, sink)
+            } else {
+                drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink)
+            }
+        }
+        Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
+            if ambient_origin_detached() && cursor.is_some_and(|c| c.is_alias()) =>
+        {
+            let res = eval_single::<S, V>(expr, value, optional, cursor);
+            with_attached_node_origin(|| drain_result_generic(res, sink))
+        }
+        Expr::TrackedVar(var) => {
+            let res = eval_single::<S, V>(expr, value, optional, cursor);
+            match var.detached_origin {
+                Some(detached) => {
+                    with_origin_detached(detached, || drain_result_generic(res, sink))
+                }
+                None => drain_result_generic(res, sink),
+            }
+        }
         _ => drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink),
     }
+}
+
+/// yq-mode computed slice (`E[s:e]`) on the sink route, preserving per-target root-slice
+/// detachment dynamically across `sink.push` (#8495).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn yq_each_slice_expr_generic<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    start: &Option<Box<Expr>>,
+    end: &Option<Box<Expr>>,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let outer_origin = node_origin::current();
+    let stash = StashedEscape::new();
+    let end_direct_retry = end
+        .as_deref()
+        .is_some_and(crate::jq::eval::direct_pattern_retry);
+    let mut start_sink = |s: ComputedSliceBound| -> Demand {
+        stash.begin();
+        if let Err(count_error) = &s {
+            return with_opt_node_origin(outer_origin, || {
+                yq_slice_bound_count_verdict_generic::<S, V>(
+                    target,
+                    value.clone(),
+                    optional,
+                    cursor,
+                    count_error,
+                    &stash,
+                )
+            });
+        }
+        let mut end_sink = |e: ComputedSliceBound| -> Demand {
+            stash.begin();
+            if let Err(count_error) = &e {
+                return with_opt_node_origin(outer_origin, || {
+                    yq_slice_bound_count_verdict_generic::<S, V>(
+                        target,
+                        value.clone(),
+                        optional,
+                        cursor,
+                        count_error,
+                        &stash,
+                    )
+                });
+            }
+            let mut targets: Vec<(GenericItem<V>, bool)> = Vec::new();
+            let target_flow = with_opt_node_origin(outer_origin, || {
+                eval_each_generic::<S, V>(
+                    target,
+                    value.clone(),
+                    false,
+                    cursor,
+                    &mut |item: GenericItem<V>| {
+                        let is_root = matches!(
+                            &item,
+                            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+                                if c.document_parent().is_none()
+                        );
+                        targets.push((item, ambient_origin_detached() || is_root));
+                        Demand::Continue
+                    },
+                )
+            });
+            match target_flow {
+                Flow::Escaped(control) => return stash.stop(control),
+                Flow::Stopped {
+                    pending: Some(control),
+                } => return stash.stop(control),
+                Flow::Exhausted | Flow::Stopped { pending: None } => {}
+            }
+            for (item, item_detached) in targets {
+                let sliced = match item {
+                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                        let v = c.value();
+                        if let Some(err) = empty_container_gap_error(&v, Some(&c)) {
+                            return stash.stop(Control::Error(err));
+                        }
+                        if yq_scalar_is_not_a_string::<S, V>(&c, &v) {
+                            match slice_owned_value_read_computed::<S>(
+                                &OwnedValue::array(),
+                                &s,
+                                &e,
+                                optional,
+                            ) {
+                                Ok(Some(out)) => Some(out),
+                                Ok(None) => None,
+                                Err(err) => return stash.stop(Control::Error(err)),
+                            }
+                        } else {
+                            match slice_one_generic_computed::<S, V>(v, &s, &e, optional) {
+                                GenericResult::Owned(out) => Some(out),
+                                GenericResult::None => None,
+                                GenericResult::Error(err) => {
+                                    return stash.stop(Control::Error(err));
+                                }
+                                _ => None,
+                            }
+                        }
+                    }
+                    GenericItem::One(v) => {
+                        match slice_one_generic_computed::<S, V>(v, &s, &e, optional) {
+                            GenericResult::Owned(out) => Some(out),
+                            GenericResult::None => None,
+                            GenericResult::Error(err) => return stash.stop(Control::Error(err)),
+                            _ => None,
+                        }
+                    }
+                    other => {
+                        let owned = match generic_item_into_owned::<_, S>(other) {
+                            Ok(o) => o,
+                            Err(control) => return stash.stop(control),
+                        };
+                        match slice_owned_value_read_computed::<S>(&owned, &s, &e, optional) {
+                            Ok(Some(out)) => Some(out),
+                            Ok(None) => None,
+                            Err(err) => return stash.stop(Control::Error(err)),
+                        }
+                    }
+                };
+                if let Some(out) = sliced {
+                    let demand =
+                        with_origin_detached(item_detached, || sink.push(GenericItem::Owned(out)));
+                    if demand == Demand::Stop {
+                        return Demand::Stop;
+                    }
+                }
+            }
+            Demand::Continue
+        };
+        let end_flow = with_opt_node_origin(outer_origin, || {
+            each_slice_bound_generic::<S, V>(end, value.clone(), cursor, f64::ceil, &mut end_sink)
+        });
+        stash.settle(&end_flow, end_direct_retry);
+        if stash.is_set() {
+            return Demand::Stop;
+        }
+        match end_flow {
+            Flow::Exhausted => Demand::Continue,
+            Flow::Stopped { .. } => Demand::Stop,
+            Flow::Escaped(control) => stash.stop(control),
+        }
+    };
+    let flow =
+        each_slice_bound_generic::<S, V>(start, value.clone(), cursor, f64::floor, &mut start_sink);
+    stash.resume(
+        flow,
+        start
+            .as_deref()
+            .is_some_and(crate::jq::eval::direct_pattern_retry),
+    )
+}
+
+/// yq-mode computed index (`E[k]`) on the sink route, preserving root-slice detachment and
+/// re-attaching when indexing through an alias cursor (#8495).
+#[inline(never)]
+fn yq_each_index_expr_generic<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let outer_origin = node_origin::current();
+    let sum_or_merge = crate::jq::eval::yq_sum_or_merge_read::<S>(target);
+    let escape = StashedEscape::new();
+    let mut index_key = |k: &OwnedValue| -> bool {
+        let mut targets: Vec<(GenericItem<V>, bool)> = Vec::new();
+        let target_flow = with_opt_node_origin(outer_origin, || {
+            eval_each_generic::<S, V>(target, value.clone(), false, cursor, &mut |item| {
+                targets.push((item, ambient_origin_detached()));
+                Demand::Continue
+            })
+        });
+        match target_flow {
+            Flow::Escaped(control) => {
+                escape.stop(control);
+                return false;
+            }
+            Flow::Stopped {
+                pending: Some(control),
+            } => {
+                escape.stop(control);
+                return false;
+            }
+            Flow::Exhausted | Flow::Stopped { pending: None } => {}
+        }
+        for (item, target_detached) in targets {
+            let flow = match item {
+                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                    let v = c.value();
+                    if let Some(err) = empty_container_gap_error(&v, Some(&c)) {
+                        escape.stop(Control::Error(err));
+                        return false;
+                    }
+                    let out_detached = if target_detached && c.is_alias() {
+                        false
+                    } else {
+                        target_detached
+                    };
+                    let res = index_one_generic::<S, V>(v, Some(&c), k, optional);
+                    with_origin_detached(out_detached, || drain_result_generic(res, sink))
+                }
+                GenericItem::One(v) => {
+                    let res = index_one_generic::<S, V>(v, None, k, optional);
+                    with_origin_detached(target_detached, || drain_result_generic(res, sink))
+                }
+                other => match generic_item_into_owned::<_, S>(other) {
+                    Ok(owned) => {
+                        match index_owned_checked::<S>(sum_or_merge, &owned, k, optional) {
+                            Ok(Some(v)) => with_origin_detached(target_detached, || {
+                                push_one_generic(GenericItem::Owned(v), sink)
+                            }),
+                            Ok(None) => Flow::Exhausted,
+                            Err(e) => Flow::Escaped(Control::Error(e)),
+                        }
+                    }
+                    Err(control) => Flow::Escaped(control),
+                },
+            };
+            match flow {
+                Flow::Exhausted => {}
+                Flow::Stopped { .. } => return false,
+                Flow::Escaped(control) => {
+                    escape.stop(control);
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let flow = eval_each_generic::<S, V>(key, value.clone(), false, cursor, &mut |item| {
+        escape.begin();
+        match item {
+            GenericItem::One(v) => {
+                // STYLE-0012: this materializes the *key* generator's output, evaluated with a
+                // hardcoded `optional: false` above -- `.[k]?` suppresses only its own final index
+                // step, never an error raised while computing `k` (same exemption as
+                // `each_index_expr_generic`).
+                let k = match to_owned_index_key::<_, S>(&v) {
+                    Ok(k) => k,
+                    Err(e) => return escape.stop(Control::Error(e)),
+                };
+                if index_key(&k) {
+                    Demand::Continue
+                } else {
+                    Demand::Stop
+                }
+            }
+            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                // STYLE-0012: same key-generator materialization exemption as the `One` arm above.
+                let k = match to_owned_index_key_cursor::<_, S>(&c) {
+                    Ok(k) => k,
+                    Err(e) => return escape.stop(Control::Error(e)),
+                };
+                if index_key(&k) {
+                    Demand::Continue
+                } else {
+                    Demand::Stop
+                }
+            }
+            other => {
+                let (ks, ended) =
+                    match generic_item_to_result(other).collect_owned_with_escape::<S>() {
+                        Ok(keys) => keys,
+                        Err(e) => return escape.stop(Control::Error(e)),
+                    };
+                for k in &ks {
+                    if !index_key(k) {
+                        return Demand::Stop;
+                    }
+                }
+                match ended {
+                    Some(control) => escape.stop(control),
+                    None => Demand::Continue,
+                }
+            }
+        }
+    });
+    escape.resume(flow, crate::jq::eval::direct_pattern_retry(key))
 }
 
 /// The generic evaluator's own `foreach` expr drive (#2180 WP3, #2668),
@@ -26444,8 +27185,9 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     };
     let bound_any = core::cell::Cell::new(false);
     // #2650: the source reads under the read-only absent-key rule and the body
-    // does not; see `eval::yq_as_source_scope`.
-    let previous = yq_read_only_context::active();
+    // does not; see `eval::yq_as_source_scope`. #8495: also restore the ambient
+    // detached-origin flag before running the body, combined into one guard.
+    let previous = node_origin::capture_as_scope::<S>();
     let source_scope = super::eval::yq_as_source_scope::<S>();
     let flow = fanout_arg_each_generic_deferring::<S, V, _>(
         expr,
@@ -26454,8 +27196,6 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
         cursor,
         &defer,
         |bound| {
-            let _body_scope =
-                S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(|| yq_read_only_context::restore(previous));
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
@@ -26483,6 +27223,9 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     } else {
                         alloc::borrow::Cow::Borrowed(body)
                     };
+                    // Restore read-only scope and outer detached-origin AFTER
+                    // `substitute_bound_var_from` captured the bound value's origin (#8495).
+                    let _body_scope = node_origin::restore_as_scope::<S>(previous);
                     eval_each_generic::<S, V>(
                         &substituted_body,
                         value.clone(),
@@ -26606,25 +27349,31 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
         None => None,
     };
     drop(source_scope);
+    let outer_origin = node_origin::current();
     let reads_var = super::eval::as_body_reads_var(body, var);
-    let mut bind = |bound: OwnedValue, origin: Option<BindOrigin>| -> Flow {
+    let mut bind = |bound: OwnedValue, origin: Option<BindOrigin>, bound_detached: bool| -> Flow {
         let substituted = if reads_var.reads {
-            Cow::Owned(substitute_bound_var_from::<S>(
-                source, body, var, &bound, origin,
-            ))
+            with_origin_detached(bound_detached, || {
+                Cow::Owned(substitute_bound_var_from::<S>(
+                    source, body, var, &bound, origin,
+                ))
+            })
         } else {
             Cow::Borrowed(body)
         };
-        eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink)
+        with_opt_node_origin(outer_origin, || {
+            eval_each_generic::<S, V>(&substituted, value.clone(), optional, Some(root), sink)
+        })
     };
     // A union's values are all made before any body runs, as the walk makes them; a single stage
     // binds each value as it comes.
-    let mut made: Vec<BoundValue> = Vec::new();
+    let mut made: Vec<(OwnedValue, Option<BindOrigin>, bool)> = Vec::new();
     let mut ended: Option<Flow> = None;
     let mut run = || {
         for leaf in &shape.leaves {
             for &node in &nodes {
                 let mut take = |item: GenericItem<V>| -> Demand {
+                    let bound_detached = ambient_origin_detached();
                     let (bound, origin) = match generic_item_into_owned_with_origin::<V, S>(item) {
                         Ok(pair) => pair,
                         Err(control) => {
@@ -26634,10 +27383,10 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
                     };
                     let origin = origin.or_else(|| yq_bind_leaf_origin(leaf, &node));
                     if shape.union {
-                        made.push((bound, origin));
+                        made.push((bound, origin, bound_detached));
                         return Demand::Continue;
                     }
-                    match bind(bound, origin) {
+                    match bind(bound, origin, bound_detached) {
                         Flow::Exhausted => Demand::Continue,
                         other => {
                             ended = Some(other);
@@ -26676,8 +27425,8 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
     if !matches!(flow, Flow::Exhausted) {
         return Some(flow);
     }
-    for (bound, origin) in made {
-        match bind(bound, origin) {
+    for (bound, origin, bound_detached) in made {
+        match bind(bound, origin, bound_detached) {
             Flow::Exhausted => {}
             other => return Some(other),
         }
@@ -29105,6 +29854,16 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     if let Some(flow) = try_yq_context_pipe::<S, V>(exprs, value.clone(), optional, cursor, sink) {
         return flow;
     }
+    // #8495: flatten nested yq pipes around slices (e.g. `.[1:] | (.[0] | .k | di)` or
+    // `.[1:] | .[0] | (.k | [key, di])`) so slice fusion and path-context walks see the flat
+    // navigation chain and preserve live alias cursors.
+    if S::TAG == EvalTag::Yq
+        && exprs.len() > 1
+        && yq_pipe_has_flattenable_stage(exprs)
+        && (ambient_origin_detached() || exprs.iter().any(expr_has_slice))
+    {
+        return eval_each_pipe_flattened_yq::<S, V>(exprs, value, optional, cursor, sink);
+    }
     // The pipe's remembered answer when the caller holds the `Expr::Pipe`
     // (#3886); a sub-slice is walked.
     let needs_path = needs_path.unwrap_or_else(|| tail.needs_path_context());
@@ -29176,10 +29935,10 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         {
             return flow;
         }
-        if let Some((head, rest)) =
-            fused_slice_pipe_head_result::<S, V>(exprs, value.clone(), cursor)
+        if let Some(flow) =
+            try_fused_slice_pipe_sink::<S, V>(exprs, value.clone(), cursor, optional, sink)
         {
-            return finish_fused_slice_pipe::<S, V>(head, rest, optional, sink);
+            return flow;
         }
     }
 
@@ -29381,6 +30140,7 @@ enum YqContextNode<V: DocumentValue> {
 struct YqContextTag {
     together: bool,
     origin: Option<NodeOrigin>,
+    detached: bool,
 }
 
 #[derive(Clone)]
@@ -29731,10 +30491,16 @@ fn run_yq_stages_over_item<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     match item.tag.origin {
-        Some(origin) => with_node_origin(origin, || {
+        Some(origin) => with_node_origin(
+            NodeOrigin {
+                detached: item.tag.detached,
+                ..origin
+            },
+            || run_yq_stages_bare::<S, V>(rest, item, optional, sink),
+        ),
+        None => with_origin_detached(item.tag.detached, || {
             run_yq_stages_bare::<S, V>(rest, item, optional, sink)
         }),
-        None => run_yq_stages_bare::<S, V>(rest, item, optional, sink),
     }
 }
 
@@ -29778,7 +30544,12 @@ fn collect_yq_context<S: EvalSemantics, V: DocumentValue>(
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
     let flow = eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, &mut |item| {
-        match yq_context_item::<_, S>(item, cur.get()) {
+        let mut tag = cur.get();
+        tag.detached = ambient_origin_detached();
+        if let Some(ref mut origin) = tag.origin {
+            origin.detached = tag.detached;
+        }
+        match yq_context_item::<_, S>(item, tag) {
             Ok(entry) => {
                 out.push(entry);
                 Demand::Continue
@@ -30205,7 +30976,10 @@ fn yq_list_stage_over(
         }
     }
     let (at, kind) = found?;
-    if stages.iter().any(needs_path_context) && head_can_yield_absent(&stages[..at]) {
+    let needs_absent_path = stages.iter().any(|s| {
+        needs_path_context(s) && (file_origin::current().is_some() || expr_reads_structural_path(s))
+    });
+    if needs_absent_path && head_can_yield_absent(&stages[..at]) {
         return None;
     }
     Some((at, kind))
@@ -30304,6 +31078,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             cur.set(YqContextTag {
                 together: item.tag.together && preserves,
                 origin: item.tag.origin,
+                detached: item.tag.detached,
             });
             // A rest of the pipe the walk owns is one entry's (see `REEMIT_SUPPRESSED`).
             let flow = {
@@ -30848,6 +31623,7 @@ fn boolean_together<S: EvalSemantics, V: DocumentValue>(
             YqContextTag {
                 together: false,
                 origin,
+                detached: origin.is_some_and(|o| o.detached),
             },
         )
     };
@@ -31067,6 +31843,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             YqContextTag {
                 together: false,
                 origin: item.tag.origin,
+                detached: item.tag.detached,
             },
         )
     };
@@ -31554,6 +32331,7 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
                 YqContextTag {
                     together: false,
                     origin: item.tag.origin,
+                    detached: item.tag.detached,
                 },
             );
             let deleted = collect_yq_context::<S, V>(
@@ -31798,6 +32576,7 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
                     YqContextTag {
                         together: false,
                         origin: node.tag.origin,
+                        detached: node.tag.detached,
                     },
                 );
                 let one = collect_yq_context::<S, V>(
@@ -31941,6 +32720,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
     // it on before the entry's next output arrives.)
     let left_origin: core::cell::Cell<Option<NodeOrigin>> = core::cell::Cell::new(None);
     let left_together = core::cell::Cell::new(false);
+    let left_detached = core::cell::Cell::new(false);
     let read_only_operands = matches!(
         stage,
         Expr::Compare {
@@ -31967,6 +32747,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             let mut noting = forward_budget(budget, |item: GenericItem<V>| -> Demand {
                 left_origin.set(node_origin::current());
                 left_together.set(cur.get().together);
+                left_detached.set(ambient_origin_detached());
                 outside.push(item)
             });
             eval_yq_context_pipe::<S, V>(&flat, context, false, cur, &mut noting)
@@ -31983,6 +32764,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
     // array per result). A comparison's boolean is a node of its own, with neither.
     let is_comparison = matches!(stage, Expr::Compare { .. });
     let mut collect = |item: GenericItem<V>| {
+        let detached = tracks_left && left_detached.get();
         let tag = YqContextTag {
             together: !is_comparison && tracks_left && left_together.get(),
             origin: if keeps_left_origin && !(is_comparison && left_together.get()) {
@@ -31990,6 +32772,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             } else {
                 None
             },
+            detached,
         };
         match yq_context_item::<_, S>(item, tag) {
             Ok(entry) => {
@@ -32077,14 +32860,19 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
     // The cursor, when there is one, so a path-context stage downstream still
     // has a position to answer from.
+    let root_tag = YqContextTag {
+        together: false,
+        origin: None,
+        detached: ambient_origin_detached(),
+    };
     let root = YqContextItem::new(
         match cursor {
             Some(c) => YqContextNode::Cursor(c),
             None => YqContextNode::Value(value),
         },
-        YqContextTag::default(),
+        root_tag,
     );
-    let cur = core::cell::Cell::new(YqContextTag::default());
+    let cur = core::cell::Cell::new(root_tag);
     Some(eval_yq_context_pipe::<S, V>(
         &flat,
         core::slice::from_ref(&root),
@@ -32133,6 +32921,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
                 YqContextTag {
                     together: true,
                     origin: Some(doc.origin),
+                    detached: doc.origin.detached,
                 },
             )
         })
@@ -32586,7 +33375,9 @@ fn binary_fanout_each_generic<V: DocumentValue, S: EvalSemantics>(
 ) -> Flow {
     // #3296: decided once per operator, as in `eval::binary_fanout_each`;
     // #4132 measured it, see docs/optimizations/jq-settled-operands.md.
-    if settles_both(left, right) {
+    // #8495: in yq mode, skip settling when an operand can alter `NodeOrigin::detached`, so the
+    // left operand's live detached state reaches `on_outer` without widening `SettledOutputs`.
+    if settles_both_for::<S>(left, right) {
         binary_fanout_each_generic_with::<V, S>(
             settled_operand_strategy_generic(each_operand),
             left,
@@ -32642,12 +33433,15 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         (right, left)
     };
 
+    let outer_detached = S::TAG == EvalTag::Yq && ambient_origin_detached();
+
     // The rewrite depends only on `inner_expr`, so it is computed at most
     // once however many outer values find the inner operand empty (#2588).
     let inner_reemit: core::cell::OnceCell<Option<Expr>> = core::cell::OnceCell::new();
     let mut on_outer = |outer_item: GenericItem<V>| {
         abort.begin();
         outer_seen.set(outer_seen.get() + 1);
+        let left_detached = S::TAG == EvalTag::Yq && ambient_origin_detached();
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -32667,7 +33461,10 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 (inner_val, outer_val.clone())
             };
             match combine(left_val, right_val) {
-                Ok(v) => sink.push(GenericItem::Owned(v)),
+                Ok(v) => {
+                    let _left = node_origin::enter_detached_for::<S>(left_detached);
+                    sink.push(GenericItem::Owned(v))
+                }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
                 // `"a" + 1`, `1 / 0`, and friends) and, in yq mode, by
                 // `Expr::Compare` (`try_compare_op` refuses `2 > true`,
@@ -32683,7 +33480,10 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 }),
             }
         };
-        let mut inner = each_operand(inner_expr, &mut on_inner);
+        let mut inner = {
+            let _outer = node_origin::enter_detached_for::<S>(outer_detached);
+            each_operand(inner_expr, &mut on_inner)
+        };
 
         // #3293: a retry inside `inner_expr` that produced nothing never
         // re-invoked the closure above to reset `abort`.
@@ -33163,6 +33963,7 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let outer_origin = node_origin::current();
     let mut produced = false;
     let mut outer_stopped = false;
     let mut escape: Option<Control> = None;
@@ -33179,16 +33980,18 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
                 return demand;
             }
             let mut replaced = false;
-            let right_flow = eval_each_generic::<S, V>(
-                right,
-                value.clone(),
-                optional,
-                cursor,
-                &mut |out: GenericItem<V>| {
-                    replaced = true;
-                    sink.push(out)
-                },
-            );
+            let right_flow = with_opt_node_origin(outer_origin, || {
+                eval_each_generic::<S, V>(
+                    right,
+                    value.clone(),
+                    optional,
+                    cursor,
+                    &mut |out: GenericItem<V>| {
+                        replaced = true;
+                        sink.push(out)
+                    },
+                )
+            });
             match right_flow {
                 Flow::Exhausted if replaced => Demand::Continue,
                 Flow::Exhausted => {
@@ -34308,6 +35111,23 @@ fn each_probed_arg_generic<S: EvalSemantics, V: DocumentValue>(
 /// output reaches `sink` (#3296) -- so a bound source's consumer, often the
 /// rest of a recursion (`f(n - 1) as $a | f(n - 2) as $b | $a + $b`), does not
 /// run on top of the source's own frames.
+fn settles_both_for<S: EvalSemantics>(left: &Expr, right: &Expr) -> bool {
+    if matches!(S::TAG, EvalTag::Yq)
+        && (yq_expr_may_change_detached(left) || yq_expr_may_change_detached(right))
+    {
+        return false;
+    }
+    settles_both(left, right)
+}
+
+fn settles_before_consumer_for<S: EvalSemantics>(expr: &Expr) -> bool {
+    if S::TAG == EvalTag::Yq && yq_expr_may_change_detached(expr) {
+        return false;
+    }
+    settles_before_consumer(expr)
+        || (S::TAG == EvalTag::Jq && crate::jq::tail_call::recursive_call_answers_once(expr))
+}
+
 fn settled_each_generic<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     value: V,
@@ -34316,10 +35136,8 @@ fn settled_each_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     // #7460: or a call to a def that may recurse and answers once, as `eval::fanout_arg_each_inner`
-    // settles it.
-    if !(settles_before_consumer(expr)
-        || (S::TAG == EvalTag::Jq && crate::jq::tail_call::recursive_call_answers_once(expr)))
-    {
+    // settles it. #8495: in yq mode, skip settling when `expr` can change `NodeOrigin::detached`.
+    if !settles_before_consumer_for::<S>(expr) {
         return eval_each_generic::<S, V>(expr, value, optional, cursor, sink);
     }
     settle_then_replay(
@@ -37070,21 +37888,73 @@ fn fused_slice_chain_read<S: EvalSemantics, V: DocumentValue>(
     steps: &[Expr],
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<GenericResult<V>> {
-    let element = try_fused_slice_read_node::<S, V>(slice, SliceRead::Index(k), value, cursor)?;
-    match fold_pipe_stages::<S, V>(element, steps, false) {
-        GenericResult::Owned(owned) => Some(GenericResult::Owned(owned)),
-        GenericResult::One(value) => to_owned::<S, _>(&value).ok().map(GenericResult::Owned),
+) -> Option<(GenericResult<V>, bool)> {
+    let (element, detached) =
+        try_fused_slice_read_node::<S, V>(slice, SliceRead::Index(k), value, cursor)?;
+    let mut still_detached = detached;
+    let stepped = if detached && S::TAG == EvalTag::Yq {
+        let mut flat: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(steps, &mut flat);
+        let mut out: Option<(GenericItem<V>, bool)> = None;
+        let mut count = 0usize;
+        let flow = with_detached_node_origin(|| match element {
+            GenericResult::OneCursor(c) => eval_each_pipe_generic::<S, V>(
+                RestTail::unowned(&flat),
+                None,
+                c.value(),
+                false,
+                Some(c),
+                &mut |item| {
+                    count += 1;
+                    if count == 1 {
+                        out = Some((item, ambient_origin_detached()));
+                        Demand::Continue
+                    } else {
+                        Demand::Stop
+                    }
+                },
+            ),
+            GenericResult::One(v) => eval_each_pipe_generic::<S, V>(
+                RestTail::unowned(&flat),
+                None,
+                v,
+                false,
+                None,
+                &mut |item| {
+                    count += 1;
+                    if count == 1 {
+                        out = Some((item, ambient_origin_detached()));
+                        Demand::Continue
+                    } else {
+                        Demand::Stop
+                    }
+                },
+            ),
+            _ => Flow::Stopped { pending: None },
+        });
+        if !matches!(flow, Flow::Exhausted) || count != 1 {
+            return None;
+        }
+        let (item, d) = out?;
+        still_detached = d;
+        generic_item_to_result(item)
+    } else {
+        fold_pipe_stages::<S, V>(element, steps, false)
+    };
+    let result = match stepped {
+        GenericResult::Owned(owned) => GenericResult::Owned(owned),
+        GenericResult::One(value) => GenericResult::Owned(to_owned::<S, _>(&value).ok()?),
         // #8515: yq's element is its own node (see `try_fused_slice_read_node`), and a step below it
         // reads a node of it, which converts because the element did.
         GenericResult::OneCursor(cursor) if S::TAG == EvalTag::Yq => {
-            Some(GenericResult::OneCursor(cursor))
+            GenericResult::OneCursor(cursor)
         }
-        GenericResult::OneCursor(cursor) => to_owned_cursor::<S, _>(&cursor)
-            .ok()
-            .map(GenericResult::Owned),
-        _ => None,
-    }
+        GenericResult::OneCursor(cursor) => {
+            GenericResult::Owned(to_owned_cursor::<S, _>(&cursor).ok()?)
+        }
+        _ => return None,
+    };
+    Some((result, still_detached))
 }
 
 /// The one value `bound` produces, or `None` when it produces none, several, or
@@ -37151,23 +38021,23 @@ fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
     read: SliceRead,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<GenericResult<V>> {
+) -> Option<(GenericResult<V>, bool)> {
     // jq's `first` is `.[0]` and `last` is `.[-1]`; yq's are other builtins. Decided before
     // anything is evaluated, so yq pays nothing for the decline.
     if matches!(read, SliceRead::First | SliceRead::Last) && S::TAG != EvalTag::Jq {
         return None;
     }
-    let (elements, range) = fused_slice_window::<S, V>(slice, value, cursor)?;
+    let (elements, range, target_is_root) = fused_slice_window::<S, V>(slice, value, cursor)?;
     match fused_slice_landing::<S>(read, &range)? {
-        SliceLanding::Value(owned) => Some(GenericResult::Owned(owned)),
+        SliceLanding::Value(owned) => Some((GenericResult::Owned(owned), target_is_root)),
         SliceLanding::Element(position) => {
             let cursor = crate::jq::array_index::get_cursor_memoized(&elements, position)?;
             if S::TAG == EvalTag::Yq && !reindexed_stand_in(&cursor) {
-                return Some(GenericResult::OneCursor(cursor));
+                return Some((GenericResult::OneCursor(cursor), target_is_root));
             }
             to_owned_cursor::<S, _>(&cursor)
                 .ok()
-                .map(GenericResult::Owned)
+                .map(|owned| (GenericResult::Owned(owned), target_is_root))
         }
     }
 }
@@ -37190,7 +38060,7 @@ fn try_fused_slice_read<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
 ) -> Option<OwnedValue> {
     try_fused_slice_read_node::<S, V>(slice, read, value, cursor)
-        .and_then(fused_read_to_owned::<S, V>)
+        .and_then(|(head, _)| fused_read_to_owned::<S, V>(head))
 }
 
 /// What a fused slice read answers once the slice's range is known (#4195, #4286).
@@ -37286,12 +38156,25 @@ pub(crate) fn eval_owned_fused_slice_read<S: EvalSemantics>(
 /// The array a fused slice stage reads and the range of it the slice covers (#4195): the
 /// front half every fused read shares. `slice` is the `E[a:b]` stage; `None` is a decline, as
 /// for [`try_fused_slice_read_node`], with nothing visible done before it.
+/// Result of resolving a fused slice target's array, bounds, and root-detachment flag (#8495).
+struct FusedSliceTarget<V: DocumentValue> {
+    elements: V::Elements,
+    start: Option<SliceBound>,
+    end: Option<SliceBound>,
+    target_is_root: bool,
+}
+
 fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<(V::Elements, core::ops::Range<usize>)> {
-    let (elements, start, end) = fused_slice_target::<S, V>(slice, value, cursor)?;
+) -> Option<(V::Elements, core::ops::Range<usize>, bool)> {
+    let FusedSliceTarget {
+        elements,
+        start,
+        end,
+        target_is_root,
+    } = fused_slice_target::<S, V>(slice, value, cursor)?;
     let len = crate::jq::array_index::len_checked_memoized(&elements).ok()?;
     // #6984: a bound with a fractional part below zero folds against `len`, as `parse_slice` does.
     let (start, end) = fold_bounds(start, end, || Some(len));
@@ -37301,16 +38184,17 @@ fn fused_slice_window<S: EvalSemantics, V: DocumentValue>(
         return None;
     }
     let range = SliceBounds::from_literals(start, end).resolve(len);
-    Some((elements, range))
+    Some((elements, range, target_is_root))
 }
 
-/// [`fused_slice_window`] before the length: the array a fused slice stage reads and the slice's
-/// bounds, unresolved. `None` declines, with nothing visible done before it.
+/// [`fused_slice_window`] before the length: the array a fused slice stage reads, the slice's
+/// bounds (unresolved), and whether the sliced target is a yq document root (#8495). `None`
+/// declines, with nothing visible done before it.
 fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<(V::Elements, Option<SliceBound>, Option<SliceBound>)> {
+) -> Option<FusedSliceTarget<V>> {
     // The target first: it is the cheapest thing to rule out, so a string, `null`
     // or object target declines before either bound is evaluated. A literal-bounded slice
     // (#4323) slices the pipe's input itself, with its bounds already folded.
@@ -37321,18 +38205,19 @@ fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
     let alias = |c: &Option<V::Cursor>| {
         S::TAG == EvalTag::Yq && c.as_ref().is_some_and(yq_unexploded_alias)
     };
-    let (target, computed_bounds, literal_bounds) = match slice {
+    let (target, target_cursor, computed_bounds, literal_bounds) = match slice {
         Expr::SliceExpr { target, start, end } => {
-            let target = match eval_single::<S, V>(target, value.clone(), false, cursor) {
-                GenericResult::One(v) => v,
-                GenericResult::OneCursor(c) if alias(&Some(c)) => return None,
-                GenericResult::OneCursor(c) => c.value(),
-                _ => return None,
-            };
-            (target, Some((start, end)), (None, None))
+            let (target, target_cursor) =
+                match eval_single::<S, V>(target, value.clone(), false, cursor) {
+                    GenericResult::One(v) => (v, None),
+                    GenericResult::OneCursor(c) if alias(&Some(c)) => return None,
+                    GenericResult::OneCursor(c) => (c.value(), Some(c)),
+                    _ => return None,
+                };
+            (target, target_cursor, Some((start, end)), (None, None))
         }
         Expr::Slice { .. } if alias(&cursor) => return None,
-        Expr::Slice { start, end, .. } => (value.clone(), None, (*start, *end)),
+        Expr::Slice { start, end, .. } => (value.clone(), cursor, None, (*start, *end)),
         // `.a[2:]` as a nested stage (#4406): the pure prefix reads the array, the literal bounds
         // are the slice's own. yq's `.a[$i:]` (#8438) is the same chain with computed bounds,
         // which read the array the prefix answers.
@@ -37357,10 +38242,12 @@ fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
                 return None;
             }
             match bounds {
-                ChainSliceBounds::Literal(start, end) => (target, None, (start, end)),
+                ChainSliceBounds::Literal(start, end) => {
+                    (target, target_cursor, None, (start, end))
+                }
                 ChainSliceBounds::Computed(start, end) => {
                     bound_input = (target.clone(), target_cursor);
-                    (target, Some((start, end)), (None, None))
+                    (target, target_cursor, Some((start, end)), (None, None))
                 }
             }
         }
@@ -37382,7 +38269,12 @@ fn fused_slice_target<S: EvalSemantics, V: DocumentValue>(
             literal_bounds.1.map(SliceBound::int),
         ),
     };
-    Some((elements, start, end))
+    Some(FusedSliceTarget {
+        elements,
+        start,
+        end,
+        target_is_root: is_yq_root_cursor::<S, _>(target_cursor),
+    })
 }
 
 /// The fused head of a pipe (#4195): when `exprs` starts with a slice and a read
@@ -37402,39 +38294,63 @@ pub(crate) fn fused_slice_pipe_head<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<(OwnedValue, &[Expr])> {
-    let (head, rest) = fused_slice_pipe_head_result::<S, V>(exprs, value, cursor)?;
+    let (head, rest, _) = fused_slice_pipe_head_result::<S, V>(exprs, value, cursor)?;
     Some((fused_read_to_owned::<S, V>(head)?, rest))
 }
 
 /// [`fused_slice_pipe_head`] for the generic evaluator's pipes, which take a yq element as its
 /// own node (#8515, see [`try_fused_slice_read_node`]): the read's answer as one `Owned`, `One` or
-/// `OneCursor` result.
+/// `OneCursor` result, the remaining stages, and whether the result came from a yq root slice and
+/// stays detached from the document origin (#8495).
 #[inline(never)]
 fn fused_slice_pipe_head_result<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<(GenericResult<V>, &[Expr])> {
+) -> Option<(GenericResult<V>, &[Expr], bool)> {
     let Some((slice, read)) = fusable_slice_read(exprs) else {
         // #8453: an index read with navigation after it (`.a[1:] | .[0].id`).
         if let Some((slice, k, steps)) = fusable_slice_chain_read(exprs) {
-            let head = fused_slice_chain_read::<S, V>(slice, k, steps, value, cursor)?;
-            return Some((head, &exprs[2..]));
+            let (head, detached) = fused_slice_chain_read::<S, V>(slice, k, steps, value, cursor)?;
+            return Some((head, &exprs[2..], detached));
         }
         // #8515: a computed index in the pipe spelling (`.a[1:] | .[$i]`), as the chain spelling
         // `.a[1:][$i]` reads it.
         if S::TAG == EvalTag::Yq {
             if let Some((slice, key)) = fusable_slice_closed_index(exprs) {
-                let head = fused_slice_index_node::<S, V>(slice, key, value, cursor)?;
-                return Some((head, &exprs[2..]));
+                let (head, detached) = fused_slice_index_node::<S, V>(slice, key, value, cursor)?;
+                return Some((head, &exprs[2..], detached));
+            }
+            // #8495: chained literal slices followed by a read (e.g. `.[0:2] | .[1:] | .[0]`)
+            // keep element cursors intact so alias dereference re-attaches.
+            if let Some((elements, range, consumed, detached)) =
+                fused_yq_chained_slice_window::<S, V>(exprs, value.clone(), cursor)
+            {
+                let read = match exprs.get(consumed)? {
+                    Expr::Index { idx, key: None } => SliceRead::Index(*idx),
+                    Expr::Builtin(Builtin::Length) => SliceRead::Length,
+                    _ => return None,
+                };
+                let head = match fused_slice_landing::<S>(read, &range)? {
+                    SliceLanding::Value(owned) => GenericResult::Owned(owned),
+                    SliceLanding::Element(position) => {
+                        let c = crate::jq::array_index::get_cursor_memoized(&elements, position)?;
+                        if !reindexed_stand_in(&c) {
+                            GenericResult::OneCursor(c)
+                        } else {
+                            GenericResult::Owned(to_owned_cursor::<S, _>(&c).ok()?)
+                        }
+                    }
+                };
+                return Some((head, &exprs[consumed + 1..], detached));
             }
         }
         // #6692: not a read, but a second slice of the first (`.[$i:][:2]`).
         let owned = fused_slice_of_slice::<S, V>(exprs, value, cursor)?;
-        return Some((GenericResult::Owned(owned), &exprs[2..]));
+        return Some((GenericResult::Owned(owned), &exprs[2..], false));
     };
-    let head = try_fused_slice_read_node::<S, V>(slice, read, value, cursor)?;
-    Some((head, &exprs[2..]))
+    let (head, detached) = try_fused_slice_read_node::<S, V>(slice, read, value, cursor)?;
+    Some((head, &exprs[2..], detached))
 }
 
 /// A fused slice read's answer as an owned value, for the callers that hold values only. `None`
@@ -37472,14 +38388,65 @@ pub fn slice_iterate_fuses(stage: &Expr) -> bool {
 /// [`fused_slice_window`] declines (an alias target among them), and a gap between elements
 /// that `.[]`'s own check raises. Nothing visible happens before a decline: the slice is pure by
 /// the gate. Out of line for the reason [`fused_slice_pipe_head`] gives.
+/// Result of [`fused_slice_iterate_head`]: element cursors, remaining stages, and root-slice
+/// detachment flag (#8495).
+struct FusedSliceIterate<'a, V: DocumentValue> {
+    cursors: Vec<V::Cursor>,
+    rest: &'a [Expr],
+    detached: bool,
+}
+
+/// Fold consecutive literal `Expr::Slice` stages in yq mode onto a single underlying array range
+/// (#8495), so `.[0:2] | .[1:] | .[0]` and `.[0:2] | .[1:] | .[]` keep element cursors intact.
+fn fused_yq_chained_slice_window<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<(V::Elements, core::ops::Range<usize>, usize, bool)> {
+    if S::TAG != EvalTag::Yq
+        || exprs.len() < 3
+        || !is_pure_fusable_slice(&exprs[0])
+        || !matches!(exprs[1], Expr::Slice { .. })
+    {
+        return None;
+    }
+    let (elements, mut range, target_is_root) =
+        fused_slice_window::<S, V>(&exprs[0], value, cursor)?;
+    let mut consumed = 1usize;
+    while let Some(Expr::Slice { start, end, .. }) = exprs.get(consumed) {
+        let sub = SliceBounds::from_literals(*start, *end).resolve(range.len());
+        range = (range.start + sub.start)..(range.start + sub.end);
+        consumed += 1;
+    }
+    Some((elements, range, consumed, target_is_root))
+}
+
 #[inline(never)]
 fn fused_slice_iterate_head<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<(Vec<V::Cursor>, &[Expr])> {
+) -> Option<FusedSliceIterate<'_, V>> {
     if S::TAG != EvalTag::Yq {
         return None;
+    }
+    if let Some((elements, range, consumed, detached)) =
+        fused_yq_chained_slice_window::<S, V>(exprs, value.clone(), cursor)
+    {
+        if matches!(exprs.get(consumed), Some(Expr::Iterate)) {
+            let (mut cursors, slice_range) =
+                crate::jq::array_index::slice_cursors(&elements, Some(range.clone()), |_| {
+                    range.clone()
+                })
+                .ok()?;
+            cursors.truncate(slice_range.end);
+            cursors.drain(..slice_range.start);
+            return Some(FusedSliceIterate {
+                cursors,
+                rest: &exprs[consumed + 1..],
+                detached,
+            });
+        }
     }
     let [head, Expr::Iterate, ..] = exprs else {
         return None;
@@ -37487,8 +38454,12 @@ fn fused_slice_iterate_head<S: EvalSemantics, V: DocumentValue>(
     if !is_pure_fusable_slice(head) {
         return None;
     }
-    let cursors = fused_slice_cursors::<S, V>(head, value, cursor)?;
-    Some((cursors, &exprs[2..]))
+    let (cursors, detached) = fused_slice_cursors::<S, V>(head, value, cursor)?;
+    Some(FusedSliceIterate {
+        cursors,
+        rest: &exprs[2..],
+        detached,
+    })
 }
 
 /// The element nodes the slice `head` covers, in order, read from its resolved range without
@@ -37501,8 +38472,13 @@ fn fused_slice_cursors<S: EvalSemantics, V: DocumentValue>(
     head: &Expr,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<Vec<V::Cursor>> {
-    let (elements, start, end) = fused_slice_target::<S, V>(head, value, cursor)?;
+) -> Option<(Vec<V::Cursor>, bool)> {
+    let FusedSliceTarget {
+        elements,
+        start,
+        end,
+        target_is_root,
+    } = fused_slice_target::<S, V>(head, value, cursor)?;
     // #6257: an array with no element has nothing to fuse, and `[,]`'s gap is the ordinary
     // route's to raise (#2594).
     elements.uncons_cursor()?;
@@ -37531,7 +38507,7 @@ fn fused_slice_cursors<S: EvalSemantics, V: DocumentValue>(
     .ok()?;
     cursors.truncate(range.end);
     cursors.drain(..range.start);
-    Some(cursors)
+    Some((cursors, target_is_root))
 }
 
 /// yq's slice alone, `E[a:b]` (#8444): the sequence of the element nodes it covers.
@@ -37554,7 +38530,7 @@ pub fn eval_yq_slice_of_nodes<C: DocumentCursor>(
     if !is_pure_fusable_slice(slice) {
         return None;
     }
-    let cursors =
+    let (cursors, _) =
         fused_slice_cursors::<YqSemantics, C::Value>(slice, cursor.value(), Some(cursor))?;
     Some(GenericResult::LazySeq(Box::new(
         LazySeq::from_slice_cursors(cursors),
@@ -37571,13 +38547,19 @@ fn fused_slice_iterate_fold<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     optional: bool,
 ) -> Option<GenericResult<V>> {
-    let (cursors, rest) = fused_slice_iterate_head::<S, V>(exprs, value, cursor)?;
+    let FusedSliceIterate {
+        cursors,
+        rest,
+        detached,
+    } = fused_slice_iterate_head::<S, V>(exprs, value, cursor)?;
     let head = if cursors.is_empty() {
         GenericResult::None
     } else {
         GenericResult::ManyCursor(cursors)
     };
-    Some(fold_pipe_stages::<S, V>(head, rest, optional))
+    Some(with_detached_if(detached, || {
+        fold_pipe_stages::<S, V>(head, rest, optional)
+    }))
 }
 
 /// [`fused_slice_iterate_fold`] for the sink route: each element node driven through the stages
@@ -37596,21 +38578,29 @@ fn fused_slice_iterate_sink<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
-    let (cursors, rest) = fused_slice_iterate_head::<S, V>(exprs, value, cursor)?;
-    if rest.is_empty() {
-        for c in cursors {
-            if sink.push(GenericItem::OneCursor(c)) == Demand::Stop {
-                return Some(Flow::Stopped { pending: None });
-            }
-        }
-        return Some(Flow::Exhausted);
-    }
-    Some(drive_pipe_elements_generic::<S, V>(
-        cursors.into_iter().map(|c| Ok(GenericItem::OneCursor(c))),
+    let FusedSliceIterate {
+        cursors,
         rest,
-        optional,
-        sink,
-    ))
+        detached,
+    } = fused_slice_iterate_head::<S, V>(exprs, value, cursor)?;
+    if rest.is_empty() {
+        return Some(with_detached_if(detached, || {
+            for c in cursors {
+                if sink.push(GenericItem::OneCursor(c)) == Demand::Stop {
+                    return Flow::Stopped { pending: None };
+                }
+            }
+            Flow::Exhausted
+        }));
+    }
+    Some(with_detached_if(detached, || {
+        drive_pipe_elements_generic::<S, V>(
+            cursors.into_iter().map(|c| Ok(GenericItem::OneCursor(c))),
+            rest,
+            optional,
+            sink,
+        )
+    }))
 }
 
 /// `E[a:b][c:d]` for a literal second slice (#6692): the first slice's resolved range, then the
@@ -37652,7 +38642,7 @@ pub(crate) fn fused_slice_of_slice_parts<S: EvalSemantics, V: DocumentValue>(
     if S::TAG != EvalTag::Jq || !is_pure_fusable_slice(first) {
         return None;
     }
-    let (elements, outer) = fused_slice_window::<S, V>(first, value, cursor)?;
+    let (elements, outer, _) = fused_slice_window::<S, V>(first, value, cursor)?;
     let inner = SliceBounds::from_literals(*start, *end).resolve(outer.len());
     Some((elements, outer, inner))
 }
@@ -37687,7 +38677,7 @@ fn fused_slice_index_node<S: EvalSemantics, V: DocumentValue>(
     key: &Expr,
     value: V,
     cursor: Option<V::Cursor>,
-) -> Option<GenericResult<V>> {
+) -> Option<(GenericResult<V>, bool)> {
     if !(is_pure_fusable_slice(slice) && is_pure_slice_operand(key)) {
         return None;
     }
@@ -37711,6 +38701,31 @@ fn fused_slice_index_node<S: EvalSemantics, V: DocumentValue>(
     try_fused_slice_read_node::<S, V>(slice, SliceRead::Index(k), value, cursor)
 }
 
+/// [`fused_slice_index_node`] discarding the detachment flag, out of line so `eval_single`'s
+/// frame does not hold a `(GenericResult<V>, bool)` tuple (ADR-0025).
+#[inline(never)]
+fn fused_slice_index_head<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<GenericResult<V>> {
+    fused_slice_index_node::<S, V>(target, key, value, cursor).map(|(head, _)| head)
+}
+
+/// [`fused_slice_index_node`] converted to a single [`GenericItem`], out of line so
+/// `eval_each_generic`'s frame does not hold a `(GenericResult<V>, bool)` tuple (ADR-0025).
+#[inline(never)]
+fn fused_slice_index_item<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    value: V,
+    cursor: Option<V::Cursor>,
+) -> Option<GenericItem<V>> {
+    fused_slice_index_node::<S, V>(target, key, value, cursor)
+        .and_then(|(head, _)| fused_read_item(head))
+}
+
 /// [`fused_slice_index_node`]'s answer as a value.
 #[cfg(test)]
 fn fused_slice_index<S: EvalSemantics, V: DocumentValue>(
@@ -37719,7 +38734,8 @@ fn fused_slice_index<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<OwnedValue> {
-    fused_slice_index_node::<S, V>(slice, key, value, cursor).and_then(fused_read_to_owned::<S, V>)
+    fused_slice_index_node::<S, V>(slice, key, value, cursor)
+        .and_then(|(head, _)| fused_read_to_owned::<S, V>(head))
 }
 
 /// A pipe that reads the key of a computed-slice element and nothing else of the path (#4286,
@@ -37860,7 +38876,7 @@ fn try_fused_slice_key<S: EvalSemantics, V: DocumentValue>(
         steps,
         rest,
     } = fusable_slice_key(exprs)?;
-    let (elements, range) = fused_slice_window::<S, V>(slice, value, cursor)?;
+    let (elements, range, _) = fused_slice_window::<S, V>(slice, value, cursor)?;
     let mut answer = if steps.is_empty() {
         OwnedValue::Int(k)
     } else {
@@ -37901,6 +38917,57 @@ fn fused_read_item<V: DocumentValue>(head: GenericResult<V>) -> Option<GenericIt
 /// forwards the downstream flow unchanged for a first stage that cannot retry, and a
 /// pure slice cannot; what it adds on an escape is the nonretryable mark. Out of line
 /// for the reason [`fused_slice_pipe_head`] gives.
+/// Out-of-line yq pipe-flattening helper for [`eval_each_pipe_generic_stages`] so `Vec<Expr>` and
+/// `RestTail` stay off hot jq recursion frames (#8495, ADR-0025).
+#[inline(never)]
+fn eval_each_pipe_flattened_yq<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+    eval_each_pipe_generic_stages::<S, V>(
+        RestTail::unowned(&flat),
+        None,
+        value,
+        optional,
+        cursor,
+        sink,
+    )
+}
+
+/// Out-of-line fused-slice fold wrapper for [`eval_single_pipe_stages`] (ADR-0025).
+#[inline(never)]
+fn try_fused_slice_pipe_fold<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    let (head, rest, detached) = fused_slice_pipe_head_result::<S, V>(exprs, value, cursor)?;
+    Some(with_detached_if(detached, || {
+        fold_pipe_stages::<S, V>(head, rest, optional)
+    }))
+}
+
+/// Out-of-line fused-slice sink wrapper for [`eval_each_pipe_generic_stages`] (ADR-0025).
+#[inline(never)]
+fn try_fused_slice_pipe_sink<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    cursor: Option<V::Cursor>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    let (head, rest, detached) = fused_slice_pipe_head_result::<S, V>(exprs, value, cursor)?;
+    Some(with_detached_if(detached, || {
+        finish_fused_slice_pipe::<S, V>(head, rest, optional, sink)
+    }))
+}
+
 #[inline(never)]
 fn finish_fused_slice_pipe<S: EvalSemantics, V: DocumentValue>(
     head: GenericResult<V>,
@@ -42256,6 +43323,9 @@ struct PathContextPos<V: DocumentValue> {
     /// (`parent(0)`) can produce a position with this set; every step lands
     /// on an ordinary node.
     at_key: bool,
+    /// `true` when this position came from slicing a document's root in yq mode (and has not
+    /// since stepped through an alias cursor back into the original document, #8495).
+    detached_origin: bool,
 }
 
 impl<V: DocumentValue> Clone for PathContextPos<V> {
@@ -42264,8 +43334,49 @@ impl<V: DocumentValue> Clone for PathContextPos<V> {
             node: self.node.clone(),
             trail: self.trail.clone(),
             at_key: self.at_key,
+            detached_origin: self.detached_origin,
         }
     }
+}
+
+/// Whether slicing `pos` in yq mode detaches the result from the document origin (#8495).
+fn pos_is_root_for_slice<V: DocumentValue>(pos: &PathContextPos<V>) -> bool {
+    pos.detached_origin
+        || (pos.trail.depth() == 0
+            && matches!(pos.node, PathNode::At(c) if c.document_parent().is_none()))
+}
+
+/// Detached-origin state after taking a child navigation step from `pos`: stepping through an
+/// alias node jumps back to its anchor in the original document tree, restoring the origin (#8495).
+fn step_detached_origin<V: DocumentValue>(pos: &PathContextPos<V>) -> bool {
+    pos.detached_origin && !matches!(pos.node, PathNode::At(c) if c.is_alias())
+}
+
+/// Build the child [`PathContextPos`] reached by one navigational step from `pos`, re-climbing
+/// from the live cursor when stepping through an alias member of a yq slice so `path`/`key`
+/// reflect the anchor's document position rather than the slice trail (#8495).
+fn path_context_step_pos<S: EvalSemantics, V: DocumentValue>(
+    pos: &PathContextPos<V>,
+    trail: PathContextTrail<V>,
+    node: PathNode<V>,
+    child_detached: bool,
+) -> Result<PathContextPos<V>, Control> {
+    if S::TAG == EvalTag::Yq
+        && matches!(pos.node, PathNode::At(c) if c.is_alias())
+        && path_context_at_slice_member::<S, V>(pos)
+    {
+        if let PathNode::At(child) = node {
+            let mut jumped = path_context_root_for::<S, V>(child)?;
+            jumped.detached_origin = child_detached;
+            return Ok(jumped);
+        }
+    }
+    Ok(PathContextPos {
+        node,
+        trail,
+        at_key: false,
+        detached_origin: child_detached,
+    })
 }
 
 /// What a position emits as a value: the cursor itself, never a freshly
@@ -42474,6 +43585,7 @@ fn path_context_hop<V: DocumentValue>(
         node,
         trail,
         at_key: false,
+        detached_origin: pos.detached_origin,
     })
 }
 
@@ -42539,11 +43651,20 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
             let anchor =
                 live(&pos.node).or_else(|| pos.trail.links().find_map(|link| live(&link.from)));
             match anchor.and_then(|a| bind_origin_cursor(&var.node, &a)) {
-                Some(c) => out.push(path_context_root_for::<S, V>(c)?),
+                Some(c) => {
+                    let mut p = path_context_root_for::<S, V>(c)?;
+                    if S::TAG == EvalTag::Yq {
+                        if let Some(detached) = var.detached_origin {
+                            p.detached_origin = detached;
+                        }
+                    }
+                    out.push(p);
+                }
                 None => out.push(PathContextPos {
                     node: PathNode::Owned(Rc::new(var.value.clone()), None),
                     trail: PathContextTrail::root(),
                     at_key: false,
+                    detached_origin: S::TAG == EvalTag::Yq && var.detached_origin.unwrap_or(false),
                 }),
             }
             Ok(())
@@ -42570,6 +43691,8 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
             // arm no longer keeps a `(trail, node)` buffer of its own beside
             // the `out` it is filling.
             let depth = pos.trail.depth();
+            let child_detached = step_detached_origin(pos);
+            let mut climb_err: Option<Control> = None;
             path_step_each_generic::<S, V, _>(
                 expr,
                 &pos.node,
@@ -42581,16 +43704,23 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
                         depth + 1,
                         "a navigational step appends exactly one path component"
                     );
-                    out.push(PathContextPos {
-                        node,
-                        trail,
-                        at_key: false,
-                    });
-                    Demand::Continue
+                    match path_context_step_pos::<S, V>(pos, trail, node, child_detached) {
+                        Ok(next) => {
+                            out.push(next);
+                            Demand::Continue
+                        }
+                        Err(ctrl) => {
+                            climb_err = Some(ctrl);
+                            Demand::Stop
+                        }
+                    }
                 },
             )
-            .map(|_| ())
-            .map_err(Control::Error)
+            .map_err(Control::Error)?;
+            if let Some(ctrl) = climb_err {
+                return Err(ctrl);
+            }
+            Ok(())
         }
         Expr::Comma(exprs) => {
             for e in exprs {
@@ -42916,6 +44046,7 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
                     node: PathNode::Owned(Rc::new(v), None),
                     trail: pos.trail.clone(),
                     at_key: false,
+                    detached_origin: pos.detached_origin,
                 });
             }
             control.map_or(Ok(()), Err)
@@ -42951,7 +44082,11 @@ fn path_context_step_owned_nav<S: EvalSemantics, V: DocumentValue>(
         Expr::Slice { .. } => slice_source_members::<S, V>(&pos.node, &value),
         _ => None,
     };
-    path_context_push_owned_children(pos, children, out, |child| {
+    let detached_origin = pos.detached_origin
+        || (S::TAG == EvalTag::Yq
+            && matches!(expr, Expr::Slice { .. })
+            && pos_is_root_for_slice(pos));
+    path_context_push_owned_children(pos, children, detached_origin, out, |child| {
         let (Some(source), Expr::Slice { start, end, .. }) = (&source, expr) else {
             return None;
         };
@@ -42968,6 +44103,7 @@ fn path_context_step_owned_nav<S: EvalSemantics, V: DocumentValue>(
 fn path_context_push_owned_children<V: DocumentValue>(
     pos: &PathContextPos<V>,
     children: Vec<(Option<OwnedValue>, OwnedValue)>,
+    detached_origin: bool,
     out: &mut Vec<PathContextPos<V>>,
     members: impl Fn(&OwnedValue) -> Option<Rc<SliceMembers<V>>>,
 ) {
@@ -42979,11 +44115,13 @@ fn path_context_push_owned_children<V: DocumentValue>(
                 node,
                 trail: pos.trail.extend_from(component, &pos.node),
                 at_key: false,
+                detached_origin,
             }),
             None => out.push(PathContextPos {
                 node,
                 trail: pos.trail.clone(),
                 at_key: false,
+                detached_origin,
             }),
         }
     }
@@ -43182,9 +44320,12 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                 let (values, control) =
                     owned_identity_values::<S>(&slice, &value, false, &RootWitness::Owned);
                 let source = slice_source_members::<S, V>(&tpos.node, &value);
+                let detached_origin =
+                    tpos.detached_origin || (S::TAG == EvalTag::Yq && pos_is_root_for_slice(tpos));
                 path_context_push_owned_children(
                     tpos,
                     values.into_iter().map(|v| (component.clone(), v)).collect(),
+                    detached_origin,
                     out,
                     |child| {
                         let source = source.as_ref()?;
@@ -43616,6 +44757,7 @@ fn path_context_getpath_walk_one<S: EvalSemantics, V: DocumentValue>(
                             .into_iter()
                             .map(|v| (Some(component.clone()), v))
                             .collect(),
+                        cpos.detached_origin,
                         &mut next,
                         |_| None,
                     );
@@ -43749,6 +44891,7 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
         if let Some(settled) = swallowed_path_leaf::<S, V>(&Expr::Iterate, None, &pos.node) {
             return settled.map(|()| Demand::Continue).map_err(Control::Error);
         }
+        let child_detached = step_detached_origin(pos);
         let stepped = path_iterate_step_generic::<S, V, _>(
             &pos.node,
             &pos.trail,
@@ -43759,6 +44902,7 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
                     node,
                     trail,
                     at_key: false,
+                    detached_origin: child_detached,
                 });
                 Demand::Continue
             },
@@ -43877,6 +45021,7 @@ fn path_context_try_handler<S: EvalSemantics, V: DocumentValue>(
             node: PathNode::Owned(Rc::new(v), None),
             trail: pos.trail.clone(),
             at_key: false,
+            detached_origin: pos.detached_origin,
         });
     }
     control.map_or(Ok(()), Err)
@@ -44062,6 +45207,7 @@ fn path_context_step_target<S: EvalSemantics, V: DocumentValue>(
             node: PathNode::Owned(Rc::new(value), None),
             trail: PathContextTrail::root(),
             at_key: false,
+            detached_origin: pos.detached_origin,
         });
     }
     control.map_or(Ok(()), Err)
@@ -44817,34 +45963,37 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
     pos: &PathContextPos<V>,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    // `path_context_component_walkable` keeps the constant-only gate, so no
-    // `parent` can appear in a component.
-    let expr = match path_context_resolve_at_pos::<S, V>(expr, pos) {
-        Ok(e) => e,
-        Err(e) => return Flow::Escaped(Control::Error(e)),
-    };
-    match &pos.node {
-        PathNode::At(c) => {
-            let mut decode_err: Option<Control> = None;
-            let flow = eval_each_generic::<S, V>(&expr, c.value(), false, Some(*c), &mut |item| {
-                match generic_item_into_owned::<_, S>(item) {
-                    Ok(owned) => sink(owned),
-                    Err(control) => stop_with_escape(&mut decode_err, control),
-                }
-            });
-            decode_err.map_or(flow, Flow::Escaped)
+    with_origin_detached(pos.detached_origin, || {
+        // `path_context_component_walkable` keeps the constant-only gate, so no
+        // `parent` can appear in a component.
+        let expr = match path_context_resolve_at_pos::<S, V>(expr, pos) {
+            Ok(e) => e,
+            Err(e) => return Flow::Escaped(Control::Error(e)),
+        };
+        match &pos.node {
+            PathNode::At(c) => {
+                let mut decode_err: Option<Control> = None;
+                let flow =
+                    eval_each_generic::<S, V>(&expr, c.value(), false, Some(*c), &mut |item| {
+                        match generic_item_into_owned::<_, S>(item) {
+                            Ok(owned) => sink(owned),
+                            Err(control) => stop_with_escape(&mut decode_err, control),
+                        }
+                    });
+                decode_err.map_or(flow, Flow::Escaped)
+            }
+            // `Absent` evaluates the component against the `null` it holds; an
+            // `Owned` node against its own value -- the only difference between
+            // the two arms.
+            PathNode::Absent | PathNode::Owned(..) => {
+                let value: &OwnedValue = match &pos.node {
+                    PathNode::Owned(v, _) => v,
+                    _ => &OwnedValue::Null,
+                };
+                eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
+            }
         }
-        // `Absent` evaluates the component against the `null` it holds; an
-        // `Owned` node against its own value -- the only difference between
-        // the two arms.
-        PathNode::Absent | PathNode::Owned(..) => {
-            let value: &OwnedValue = match &pos.node {
-                PathNode::Owned(v, _) => v,
-                _ => &OwnedValue::Null,
-            };
-            eval_each_owned::<S>(&expr, value, false, Reentry::REBUILT, sink)
-        }
-    }
+    })
 }
 
 /// Every value a computed component takes at `pos` (#2471), collected eagerly
@@ -44911,6 +46060,7 @@ fn path_context_step_spelled_key<S: EvalSemantics, V: DocumentValue>(
             node: PathNode::Absent,
             trail: tpos.trail.extend_from(OwnedValue::Int(*idx), &tpos.node),
             at_key: false,
+            detached_origin: step_detached_origin(tpos),
         });
         return Some(Ok(()));
     }
@@ -45123,20 +46273,31 @@ fn path_context_step_each<S: EvalSemantics, V: DocumentValue>(
     // step back for; that is what makes them safe to deliver as they are
     // found. An owned node keeps the collecting route below.
     if is_literal_navigation(expr, pos) {
-        return path_step_each_generic::<S, V, _>(
+        let child_detached = step_detached_origin(pos);
+        let mut climb_err: Option<Control> = None;
+        let demand = path_step_each_generic::<S, V, _>(
             expr,
             &pos.node,
             &pos.trail,
             true,
-            &mut |trail, node, _| {
-                sink(PathContextPos {
-                    node,
-                    trail,
-                    at_key: false,
-                })
+            &mut |trail, node, _| match path_context_step_pos::<S, V>(
+                pos,
+                trail,
+                node,
+                child_detached,
+            ) {
+                Ok(next) => sink(next),
+                Err(ctrl) => {
+                    climb_err = Some(ctrl);
+                    Demand::Stop
+                }
             },
         )
-        .map_err(Control::Error);
+        .map_err(Control::Error)?;
+        return match climb_err {
+            Some(ctrl) => Err(ctrl),
+            None => Ok(demand),
+        };
     }
     path_context_step_collecting::<S, V>(expr, pos, sink)
 }
@@ -45269,7 +46430,9 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
         // answer from the key -- see `path_context_emitting_value`.
         Expr::Builtin(Builtin::PathNoArg | Builtin::Key) => {
             match path_context_emitting_value::<S, V>(expr, pos, None) {
-                Ok(Some(item)) => Ok(sink.push(item)),
+                Ok(Some(item)) => Ok(with_origin_detached(pos.detached_origin, || {
+                    sink.push(item)
+                })),
                 Ok(None) => Ok(Demand::Continue),
                 // `cursor_key`'s malformed-member-key error path, pre-existing
                 // before this refactor merged this arm with `PathNoArg`'s.
@@ -45277,7 +46440,9 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
             }
         }
         _ => path_context_step_each::<S, V>(expr, pos, &mut |head| {
-            sink.push(path_context_emit_node(&head.node))
+            with_origin_detached(head.detached_origin, || {
+                sink.push(path_context_emit_node(&head.node))
+            })
         }),
     }
 }
@@ -45316,6 +46481,7 @@ fn path_context_iterate_key<S: EvalSemantics, V: DocumentValue>(
 ) -> Result<Demand, Control> {
     let key = Expr::Builtin(Builtin::Key);
     let mut failure = None;
+    let child_detached = step_detached_origin(pos);
     let stepped = path_step_each_generic::<S, V, _>(
         &Expr::Iterate,
         &pos.node,
@@ -45326,9 +46492,10 @@ fn path_context_iterate_key<S: EvalSemantics, V: DocumentValue>(
                 node,
                 trail,
                 at_key: false,
+                detached_origin: child_detached,
             };
             match path_context_emitting_value::<S, V>(&key, &head, member_key) {
-                Ok(Some(item)) => sink.push(item),
+                Ok(Some(item)) => with_origin_detached(head.detached_origin, || sink.push(item)),
                 Ok(None) => Demand::Continue, // patchcov: coverage tolerate-line reason="unreachable: key emits nothing only at a key node (an iteration's child is not one) and at the document root, which no iteration reaches (#2789)"
                 Err(error) => stash_iterate_key_error(&mut failure, error),
             }
@@ -45357,7 +46524,9 @@ fn path_context_walk_pipe<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Result<Demand, Control> {
     match exprs.split_first() {
-        None => Ok(sink.push(path_context_emit_node(&pos.node))),
+        None => Ok(with_origin_detached(pos.detached_origin, || {
+            sink.push(path_context_emit_node(&pos.node))
+        })),
         Some((first, [])) => path_context_walk_generic::<S, V>(first, pos, sink),
         // #2789: `.[] | key` -- the iteration already holds each member's key node.
         Some((first, [key])) if is_iterate_then_key(first, key, pos) => {
@@ -47462,6 +48631,7 @@ fn path_context_root_for<S: EvalSemantics, V: DocumentValue>(
         node: PathNode::At(root),
         trail: PathContextTrail::from_climb_members(path, ancestors, &members),
         at_key,
+        detached_origin: ambient_origin_detached(),
     })
 }
 
@@ -48885,12 +50055,25 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     // that decode is the size of the node, and per position it made the route quadratic.
     let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
-        let flow = match &pos.node {
+        let flow = with_origin_detached(pos.detached_origin, || match &pos.node {
             // #8444: a slice member reads its node from the cursor and its position from the
             // trail, so `key`/`path` become the trail's constants before the cursor runs `rest`,
             // and a `rest` that needs more of the position runs over the member's value at the
             // trail's identity, as an owned node would.
             PathNode::At(c) if path_context_at_slice_member::<S, V>(&pos) => {
+                // #8495: stepping through an alias member of a slice jumps to the anchor in its
+                // original document tree, so run `rest` directly on the live alias cursor instead
+                // of materializing at the slice member's position.
+                if S::TAG == EvalTag::Yq && c.is_alias() && rest_dereferences_alias_first(rest) {
+                    return eval_each_pipe_generic::<S, V>(
+                        RestTail::unowned(rest),
+                        None,
+                        c.value(),
+                        false,
+                        Some(*c),
+                        sink,
+                    );
+                }
                 // Only the constants route is resolved: the resolver asserts
                 // that `parent` has an ancestor source, which the identity
                 // route's `rest` (`parent | length`) has no use for.
@@ -48985,7 +50168,7 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
                     }
                 }
             }
-        };
+        });
         match flow {
             Flow::Exhausted => Demand::Continue,
             other => {
@@ -56805,13 +57988,33 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
     if owned_identity_nav_supported(stage) {
         let mut out = Vec::new();
         let step_result = owned_identity_step::<S, V>(stage, &value, &id, optional, &mut out);
+        let stage_detached = if S::TAG == EvalTag::Yq {
+            match strip_parens(stage) {
+                Expr::TrackedVar(var) => var.detached_origin,
+                Expr::Slice { .. } | Expr::SliceExpr { .. }
+                    if id.ancestors.is_empty()
+                        && id.base.is_some_and(|c| c.document_parent().is_none()) =>
+                {
+                    Some(true)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // #2495: `out` holds every pair this stage already produced,
         // regardless of whether it went on to succeed or escape -- deliver
         // that prefix through `rest`/`tail` first (the same "everything
         // before it was already delivered" contract `Flow::Escaped` states
         // elsewhere in this file), and only then report the stage's own
         // escape, if it had one.
-        match continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow()) {
+        let cont = match stage_detached {
+            Some(detached) => with_origin_detached(detached, || {
+                continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow())
+            }),
+            None => continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow()),
+        };
+        match cont {
             Flow::Exhausted => {}
             other => return other,
         }
@@ -60468,6 +61671,7 @@ mod tests {
                 document: cursor_a.document_token(),
             }),
             fold_share: false,
+            detached_origin: None,
         });
 
         let result = eval_single::<JqSemantics, _>(
@@ -78536,6 +79740,7 @@ mod tests {
             node: PathNode::Absent,
             trail,
             at_key: false,
+            detached_origin: false,
         };
         for filter in [
             "key",
@@ -79166,6 +80371,7 @@ mod tests {
             node: PathNode::Owned(Rc::new(OwnedValue::Int(7)), None),
             trail: PathContextTrail::root(),
             at_key: true,
+            detached_origin: false,
         };
         // A zero-distance hop needs the position's own node, which is not
         // stored in its trail. The position wrapper supplies that case.
@@ -81999,6 +83205,7 @@ mod tests {
             ),
             trail: PathContextTrail::root(),
             at_key: false,
+            detached_origin: false,
         };
         let mut owned_positions = Vec::new();
         let owned_result =
@@ -82050,6 +83257,7 @@ mod tests {
             node: PathNode::Owned(Rc::new(OwnedValue::Null), None),
             trail: PathContextTrail::root(),
             at_key: false,
+            detached_origin: false,
         };
         let mut reached = Vec::new();
         let result = path_context_step_each::<JqSemantics, Json>(
@@ -82068,6 +83276,7 @@ mod tests {
             node: PathNode::Absent,
             trail: PathContextTrail::root(),
             at_key: false,
+            detached_origin: false,
         };
         for read_only in [false, true] {
             let _scope = read_only.then(yq_read_only_context::enter);

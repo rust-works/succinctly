@@ -107,6 +107,9 @@ pub struct Tracked {
     /// the write may store, so `null | . += $a` keeps `$a`'s storage. What the two uses share
     /// is the contract, not the fold.
     pub fold_share: bool,
+    /// In yq mode, whether the bound value's origin was detached from its document (e.g. a slice
+    /// of a document's root, #8495). `None` in jq mode or for non-`as` markers.
+    pub detached_origin: Option<bool>,
 }
 
 /// How an [`Expr::TrackedVar`] snapshot may be recognised in path position
@@ -261,6 +264,7 @@ impl Tracked {
             origin: Origin::Snapshot,
             node: None,
             fold_share: false,
+            detached_origin: None,
         })
     }
 }
