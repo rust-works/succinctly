@@ -3984,7 +3984,28 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return false;
         }
 
-        // Scan for `: ` pattern in unquoted key
+        // Scan for `: ` pattern in unquoted key.
+        // Skip any leading Unicode line breaks (U+0085 NEL, U+2028 LS, U+2029 PS) and
+        // leading spaces after them: go-yaml treats a leading NEL before a key as a break
+        // before the entry (`\u{0085}k: 1` is `{"k":1}`, #8703), whereas an internal
+        // Unicode line break inside the key (`a\u{2028}b: 1`, `a\u{0085}b: 1`,
+        // `a\u{2029}b: 1`, `a\u{2028}: 1`) spans lines and cannot be an implicit key
+        // (#8809).
+        while i < self.input.len() && matches!(self.input[i], 0xC2 | 0xE2) {
+            let len = self.unicode_break_len_at(i);
+            if len == 0 {
+                break;
+            }
+            i += len;
+            while i < self.input.len() && self.input[i] == b' ' {
+                i += 1;
+            }
+            if i < self.input.len() && self.input[i] == b'\t' {
+                return false;
+            }
+        }
+        let key_start = i;
+
         while i < self.input.len() {
             match self.input[i] {
                 b':' => {
@@ -3995,12 +4016,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         None
                     };
                     if Self::is_ws_break_or_eoi(next) {
-                        return true;
+                        // A `:` immediately after leading Unicode breaks (`\u{0085}: 1`) has
+                        // no key before it; yq refuses it as `did not find expected key`.
+                        // (An unprefixed leading `:` was already handled at the top.)
+                        return i > key_start;
                     }
                     i += 1; // Colon not followed by whitespace, continue
                 }
                 // Line ended without finding `: `
                 b if Self::is_break(b) => return false,
+                // #8809: an internal Unicode line break (U+0085 NEL, U+2028 LS, U+2029 PS)
+                // ends the line in go-yaml's sense, so an unquoted implicit key cannot cross it.
+                0xC2 | 0xE2 if self.unicode_break_len_at(i) > 0 => return false,
                 // #5062: a `#` after a space or tab starts a comment (the s-separate-in-line rule
                 // `parse_unquoted_key` applies, #370/#410), so a `: ` after it is the comment's
                 // (`- a # TODO: x` is the scalar `a`, not a key).
@@ -7513,6 +7540,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.write_bp_open();
                 let end_pos = self.parse_unquoted_value_with_indent(indent);
                 self.check_plain_scalar()?;
+                self.reject_content_after_inline_value()?;
                 self.set_bp_text_end(end_pos);
                 self.write_bp_close();
             }
@@ -15325,5 +15353,99 @@ mod tests {
         assert!(YamlIndex::build_yq_lossy_escapes(b"a: \"x\x01y\"\n").is_ok());
         assert!(YamlIndex::build_yq_allow_controls(b"a: 1\n# hi\x01\nb: 2\n", false).is_ok());
         assert!(YamlIndex::build_yq_allow_controls(b"# hi\x01\nb: 2\n", true).is_ok());
+    }
+
+    /// #8809: an unquoted block implicit mapping key cannot contain an internal Unicode line break
+    /// (U+0085 NEL, U+2028 LS, or U+2029 PS), while leading NEL (`\u{0085}k: 1`, #8703), non-break
+    /// UTF-8 sharing lead bytes `0xC2`/`0xE2`, explicit `? ` keys, and non-key plain scalars stay
+    /// accepted.
+    #[test]
+    fn unquoted_implicit_key_with_internal_unicode_break_is_refused_8809() {
+        for input in [
+            "a\u{0085}b: 1\n",
+            "a\u{2028}b: 1\n",
+            "a\u{2029}b: 1\n",
+            "a \u{0085} b: 1\n",
+            "a \u{2028} b: 1\n",
+            "a \u{2029} b: 1\n",
+            "a\u{0085}: 1\n",
+            "a\u{2028}: 1\n",
+            "a\u{2029}: 1\n",
+            "a:b\u{2028}c: 1\n",
+            ":a\u{2028}b: 1\n",
+            "\u{0085}: 1\n",
+            "\u{2028}: 1\n",
+            "\u{2029}: 1\n",
+            "\u{0085} : 1\n",
+            "\u{0085}\tk: 1\n",
+            "\u{2028}\tk: 1\n",
+            "\u{0085}a\u{0085}b: 1\n",
+            "\u{0085}  a\u{2028}  b: 1\n",
+        ] {
+            assert!(
+                !Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "HAS_CR=false looks_like_mapping_entry({input:?})"
+            );
+            assert!(
+                !Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "HAS_CR=true looks_like_mapping_entry({input:?})"
+            );
+        }
+
+        for input in [
+            "\u{0085}k: 1\n",
+            "\u{0085} k: 1\n",
+            "\u{0085}  k: 1\n",
+            "a\u{00A9}b\u{2014}c: 1\n",
+            "a\u{00A0}b: 1\n",
+            "\u{00A9}k: 1\n",
+            "\u{2014}k: 1\n",
+            ":foo: 1\n",
+        ] {
+            assert!(
+                Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "HAS_CR=false looks_like_mapping_entry({input:?})"
+            );
+            assert!(
+                Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "HAS_CR=true looks_like_mapping_entry({input:?})"
+            );
+        }
+
+        for doc in [
+            "a\u{0085}b: 1\n",
+            "a\u{2028}b: 1\n",
+            "a\u{2029}b: 1\n",
+            "a\u{2028}: 1\n",
+            "a\u{0085} : 1\n",
+            "outer:\n  a\u{2028}  b: 1\n",
+            "- a\u{2028}b: 1\n",
+            "- a\u{0085}  b: 1\n",
+            "&a k\u{2028}m: 1\n",
+            "!!str k\u{0085}m: 1\n",
+            "? a\u{2028}  b: 1\n",
+            "? k\n: a\u{2028}  b: 1\n",
+            "? ? k\n  : a\u{2028}    b: 1\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build(doc.as_bytes()).is_err(),
+                "expected error for {doc:?}"
+            );
+        }
+
+        for doc in [
+            "\u{0085}k: 1\n",
+            "a: 1\n\u{0085}b: 2\n",
+            "a\u{00A9}b\u{2014}c: 1\n",
+            "a\u{2028}b\n",
+            "k: a\u{2028}  b\n",
+            "- a\u{2028}  b\n",
+            "? a\u{2028}  b\n: 1\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build(doc.as_bytes()).is_ok(),
+                "expected ok for {doc:?}"
+            );
+        }
     }
 }
