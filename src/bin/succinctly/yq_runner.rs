@@ -5011,8 +5011,21 @@ fn collect_write_targets_with_aliases(
         }
     }
 
+    fn push_static_comma_keys(expr: &Expr, out: &mut Vec<PathStep>) -> bool {
+        match strip_parens(expr) {
+            Expr::Comma(items) => items.iter().all(|item| push_static_comma_keys(item, out)),
+            other => {
+                let Some(step) = static_comma_key_step(other) else {
+                    return false;
+                };
+                out.push(step);
+                true
+            }
+        }
+    }
+
     /// Expand a `del(...)` target into every concrete static path it names, including static
-    /// comma-index shapes such as `.s[0, 2]` and `.s[0, 1][0]` (#8762).
+    /// comma-index shapes such as `.s[0, 2]`, `.s[(0, 1), 2]`, and `.s[0, 1][0]` (#8762).
     fn static_del_paths(lhs: &Expr) -> Option<Vec<Vec<PathStep>>> {
         if let Some(prefix) = del_slice_run_prefix(lhs) {
             return Some(vec![prefix]);
@@ -5027,15 +5040,15 @@ fn collect_write_targets_with_aliases(
                 Some(all)
             }
             Expr::IndexExpr { target, key } => {
-                let Expr::Comma(keys) = strip_parens(key) else {
+                let Expr::Comma(_) = strip_parens(key) else {
                     let mut path = Vec::new();
                     return static_path_steps_each(lhs, false, &mut path).then_some(vec![path]);
                 };
                 let prefixes = static_del_paths(target)?;
-                let steps: Vec<PathStep> = keys
-                    .iter()
-                    .map(static_comma_key_step)
-                    .collect::<Option<_>>()?;
+                let mut steps = Vec::new();
+                if !push_static_comma_keys(key, &mut steps) {
+                    return None;
+                }
                 let mut all = Vec::new();
                 for prefix in &prefixes {
                     for step in &steps {
@@ -24308,6 +24321,24 @@ mod tests {
         );
         let non_static = jq::parse("del(.s[0, .i])").unwrap();
         assert_eq!(targets_of(&non_static), None);
+        let nested_comma = jq::parse("del(.s[(0, 1), 2])").unwrap();
+        assert_eq!(
+            targets_of(&nested_comma),
+            Some(vec![
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(0)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(1)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(2)],
+                    WriteKind::Del
+                ),
+            ])
+        );
         let str_comma = jq::parse(r#"del(.m["a", "b"])"#).unwrap();
         assert_eq!(
             targets_of(&str_comma),

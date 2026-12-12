@@ -313,3 +313,161 @@ fn inplace_delpaths_and_piped_del_keep_alias_marks() -> Result<()> {
     }
     Ok(())
 }
+
+/// #8762 review: `del`/`delpaths` inside subexpressions whose copy of `.` is discarded (assignment
+/// RHS, dynamic LHS index, `select` predicate, `as` source, `setpath`/`delpaths` arguments,
+/// `debug(msg)`) must not mutate or rebase the outer `AliasTable`.
+#[test]
+fn subexpression_del_does_not_corrupt_outer_alias_table() {
+    let mapping_seq = "s: [5, &a {k: 1}, 2, *a]\n";
+    assert_yq(
+        mapping_seq,
+        ".s[3].k = (del(.s[0]) | .s[0].k + 8)",
+        "s: [5, &a {k: 9}, 2, *a]\n",
+    );
+
+    let scalar_seq = "s: [5, &a 1, 2, *a]\n";
+    assert_yq(
+        scalar_seq,
+        ".x = (del(.s[0]) | .s[0]) | .s[1] = 99",
+        "s: [5, &a 99, 2, *a]\nx: 1\n",
+    );
+    assert_yq(
+        scalar_seq,
+        "select((del(.s[0]) | .s[0]) == 1) | .s[1] = 99",
+        "s: [5, &a 99, 2, *a]\n",
+    );
+    assert_yq(
+        scalar_seq,
+        "(del(.s[0]) | .s[0]) as $v | .s[1] = 99",
+        "s: [5, &a 99, 2, *a]\n",
+    );
+    assert_yq(
+        scalar_seq,
+        "(del(.s[0]) | select(false)) as $v | .s[1] = 99",
+        "s: [5, &a 99, 2, *a]\n",
+    );
+    assert_yq(
+        scalar_seq,
+        r#"setpath(["x"]; del(.s[0]) | .s[0]) | .s[1] = 99"#,
+        "s: [5, &a 99, 2, *a]\nx: 1\n",
+    );
+    assert_yq(
+        scalar_seq,
+        r#"setpath(["x", (del(.s[0]) | .s[0])]; 7) | .s[1] = 99"#,
+        "s: [5, &a 99, 2, *a]\nx:\n  - null\n  - 7\n",
+    );
+    assert_yq(
+        scalar_seq,
+        r#"delpaths([["x", (del(.s[0]) | .s[0])]]) | .s[1] = 99"#,
+        "s: [5, &a 99, 2, *a]\n",
+    );
+    assert_yq(
+        scalar_seq,
+        ".s[(del(.s[0]) | .s[0])] = 99",
+        "s: [5, &a 99, 2, *a]\n",
+    );
+    assert_yq(
+        scalar_seq,
+        "del(.x[(del(.s[0]) | .s[0])]) | .s[1] = 99",
+        "s: [5, &a 99, 2, *a]\n",
+    );
+    assert_yq(
+        scalar_seq,
+        ".s[1] += (del(.s[0]) | .s[0])",
+        "s: [5, &a 2, 2, *a]\n",
+    );
+    let (out, code) = run_yq_stdin(
+        "debug(del(.s[0]) | .s[0]) | .s[1] = 99",
+        scalar_seq,
+        &["--jq-extensions"],
+    )
+    .expect("yq runs");
+    assert_eq!((out.as_str(), code), ("s: [5, &a 99, 2, *a]\n", 0));
+}
+
+/// #8762 review: multi-binding `as` (and pattern destructuring `as`) on the CLI cursor path must
+/// restore the pre-`as` `AliasTable` before each iteration so Iteration 1's rebased table never
+/// leaks into Iteration 2.
+#[test]
+fn multi_binding_as_isolates_rebased_alias_table_per_iteration() {
+    let doc = "s: [5, &a {k: 1}, 2, *a]\n";
+    assert_yq_json(
+        doc,
+        "(0, 2) as $i | del(.s[$i]) | .s[2].k = 99",
+        "{\"s\":[{\"k\":99},2,{\"k\":99}]}\n{\"s\":[5,{\"k\":99},{\"k\":99}]}\n",
+    );
+    assert_yq_json(
+        doc,
+        "(2, 0) as $i | del(.s[$i]) | .s[2].k = 99",
+        "{\"s\":[5,{\"k\":99},{\"k\":99}]}\n{\"s\":[{\"k\":99},2,{\"k\":99}]}\n",
+    );
+    assert_yq_json(
+        "s: [9, 5, &a {k: 1}, 2, *a]\n",
+        "del(.s[0]) | (0, 2) as $i | del(.s[$i]) | .s[2].k = 99",
+        "{\"s\":[{\"k\":99},2,{\"k\":99}]}\n{\"s\":[5,{\"k\":99},{\"k\":99}]}\n",
+    );
+    for (prog, expected) in [
+        (
+            "([0], [2]) as [$i] | del(.s[$i]) | .s[2].k = 99",
+            "{\"s\":[{\"k\":99},2,{\"k\":99}]}\n{\"s\":[5,{\"k\":99},{\"k\":99}]}\n",
+        ),
+        (
+            "([2], [0]) as [$i] | del(.s[$i]) | .s[2].k = 99",
+            "{\"s\":[5,{\"k\":99},{\"k\":99}]}\n{\"s\":[{\"k\":99},2,{\"k\":99}]}\n",
+        ),
+    ] {
+        let (out, code) =
+            run_yq_stdin(prog, doc, &["--jq-extensions", "-o=json", "-I=0"]).expect("yq runs");
+        assert_eq!((out.as_str(), code), (expected, 0), "{prog}");
+    }
+}
+
+/// #8762 review: deleting a whole `<<` source mapping must detach the merged member rather than
+/// promoting `render_home` onto a lower-priority source or falling `write_home` back onto a
+/// higher-priority source mapping.
+#[test]
+fn deleting_whole_merge_source_mapping_does_not_corrupt_member_or_peer() {
+    // Deleting `&a` (`render_home` source mapping): writing surviving `&b.k = 9` leaves `m.k = 1`
+    // (matches yq v4.53.3).
+    assert_yq_json(
+        "s: [0, &a {k: 1}, &b {k: 1, j: 3}, {<<: [*a, *b], m: 4}]\n",
+        "del(.s[1]) | .s[1].k = 9",
+        "{\"s\":[0,{\"k\":9,\"j\":3},{\"k\":1,\"j\":3,\"m\":4}]}\n",
+    );
+    // Deleting `&b` (`write_home` source mapping): writing `m.k = 9` must not corrupt surviving
+    // `&a.k = 1`, while writing surviving `&a.k = 9` still mirrors into `m.k`.
+    let multi = "s: [0, &a {k: 1}, &b {k: 2, j: 3}, {<<: [*a, *b], m: 4}]\n";
+    assert_yq_json(
+        multi,
+        "del(.s[2]) | .s[2].k = 9",
+        "{\"s\":[0,{\"k\":1},{\"k\":9,\"j\":3,\"m\":4}]}\n",
+    );
+    assert_yq_json(
+        multi,
+        "del(.s[2]) | .s[1].k = 9",
+        "{\"s\":[0,{\"k\":9},{\"k\":9,\"j\":3,\"m\":4}]}\n",
+    );
+    // Deleting only the key `k` from surviving `&b` or `&a` still falls back / promotes.
+    assert_yq_json(
+        multi,
+        "del(.s[2].k) | .s[3].k = 9",
+        "{\"s\":[0,{\"k\":9},{\"j\":3},{\"k\":9,\"j\":3,\"m\":4}]}\n",
+    );
+    assert_yq_json(
+        multi,
+        "del(.s[1].k) | .s[2].k = 9",
+        "{\"s\":[0,{},{\"k\":9,\"j\":3},{\"k\":9,\"j\":3,\"m\":4}]}\n",
+    );
+}
+
+/// #8762 review polish: nested comma inside a `del` index (`del(.s[(0, 1), 2])`) flattens all
+/// static index keys so alias marks stay aligned.
+#[test]
+fn nested_comma_del_index_preserves_alias_marks() {
+    assert_yq(
+        "s: [5, 6, 7, &a 1, *a]\n",
+        "del(.s[(0, 1), 2])",
+        "s: [&a 1, *a]\n",
+    );
+}

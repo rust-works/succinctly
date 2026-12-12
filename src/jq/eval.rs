@@ -2083,17 +2083,46 @@ pub mod alias_identity {
                     .iter()
                     .filter_map(|fb| rebase_path(fb, ops))
                     .collect();
+                // Promote `render_home` to the next fallback only when the key itself was removed
+                // from a surviving source mapping; if the whole source mapping was deleted, the
+                // member is detached from its merge source (#8762).
                 let render_home = match rebase_path(&m.render_home, ops) {
                     Some(home) => home,
-                    None if !fallbacks.is_empty() => fallbacks.remove(0),
-                    None => continue,
+                    None => {
+                        let parent_survived = m
+                            .render_home
+                            .split_last()
+                            .and_then(|(_, parent)| rebase_path(parent, ops))
+                            .is_some();
+                        if parent_survived && !fallbacks.is_empty() {
+                            fallbacks.remove(0)
+                        } else {
+                            continue;
+                        }
+                    }
                 };
-                let write_home = rebase_path(&m.write_home, ops).unwrap_or_else(|| {
-                    fallbacks
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| render_home.clone())
-                });
+                // Likewise for `write_home`: fall back only when only the key was removed from a
+                // surviving source mapping. If the whole `write_home` mapping was removed, keep
+                // `write_home == member` so writes through `member` do not corrupt another source
+                // mapping while reads still follow a surviving `render_home` (#8762).
+                let write_home = match rebase_path(&m.write_home, ops) {
+                    Some(home) => home,
+                    None => {
+                        let parent_survived = m
+                            .write_home
+                            .split_last()
+                            .and_then(|(_, parent)| rebase_path(parent, ops))
+                            .is_some();
+                        if parent_survived {
+                            fallbacks
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| render_home.clone())
+                        } else {
+                            member.clone()
+                        }
+                    }
+                };
                 new_merged.push(MergedMember {
                     member,
                     write_home,
@@ -2126,6 +2155,11 @@ pub mod alias_identity {
         #[must_use]
         pub fn with_merged(mut self, merged: Vec<MergedMember>) -> Self {
             for (idx, member) in merged.iter().enumerate() {
+                // A detached write-home (`write_home == member`, #8762) still mirrors updates from
+                // its surviving `render_home`, but writes through `member` stay positional.
+                if member.write_home == member.member {
+                    continue;
+                }
                 let steps = &member.member;
                 // A position of string and index steps, which is all the document walk produces.
                 if let Some(key) = position_key(steps) {
@@ -2222,8 +2256,9 @@ pub mod alias_identity {
         TABLE.with(|t| t.borrow().as_ref().is_some_and(|table| table.rebased))
     }
 
-    /// Cheap O(1) snapshot of the currently installed table, used to isolate multi-binding `as`
-    /// iterations that evaluate independently against the same input document (#8762).
+    /// Cheap O(1) snapshot of the currently installed table, used to isolate subexpressions,
+    /// multi-binding `as` iterations, and sibling comma branches (#8762).
+    #[derive(Clone)]
     pub(crate) struct TableSnapshot(Option<Rc<AliasTable>>);
 
     pub(crate) fn snapshot() -> TableSnapshot {
@@ -2232,6 +2267,25 @@ pub mod alias_identity {
 
     pub(crate) fn restore(snap: &TableSnapshot) {
         TABLE.with(|t| (*t.borrow_mut()).clone_from(&snap.0));
+    }
+
+    /// RAII guard that snapshots the active `AliasTable` and restores it on drop (#8762), so a
+    /// subexpression evaluating against `.` without replacing the outer document (assignment RHS,
+    /// dynamic LHS index, `select` predicate, `setpath`/`delpaths` arguments, `debug(msg)`) cannot
+    /// rebase or mutate the outer table.
+    #[must_use]
+    pub(crate) struct IsolateGuard(Option<Rc<AliasTable>>);
+
+    impl Drop for IsolateGuard {
+        fn drop(&mut self) {
+            if let Some(saved) = self.0.take() {
+                TABLE.with(|t| *t.borrow_mut() = Some(saved));
+            }
+        }
+    }
+
+    pub(crate) fn isolate_subexpr() -> IsolateGuard {
+        IsolateGuard(TABLE.with(|t| t.borrow().clone()))
     }
 
     fn with_table<R>(f: impl FnOnce(&AliasTable) -> R) -> Option<R> {
@@ -3752,6 +3806,7 @@ pub mod alias_identity {
     ) {
     }
 
+    #[derive(Clone)]
     pub(crate) struct TableSnapshot;
 
     pub(crate) fn snapshot() -> TableSnapshot {
@@ -3759,6 +3814,13 @@ pub mod alias_identity {
     }
 
     pub(crate) fn restore(_snap: &TableSnapshot) {}
+
+    #[must_use]
+    pub(crate) struct IsolateGuard;
+
+    pub(crate) fn isolate_subexpr() -> IsolateGuard {
+        IsolateGuard
+    }
 
     pub(crate) fn mirror_pad(_pre: &OwnedValue, _post: &mut OwnedValue) {}
 
@@ -7820,8 +7882,14 @@ fn eval_comma<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // of `eval_pipe` (#295).
     let mut borrowed: Vec<StandardJson<'a, W>> = Vec::new();
     let mut owned: Option<Vec<OwnedValue>> = None;
+    let table_snap = (exprs.len() > 1 && alias_identity::active()).then(alias_identity::snapshot);
 
-    for expr in exprs {
+    for (i, expr) in exprs.iter().enumerate() {
+        if i > 0 {
+            if let Some(snap) = &table_snap {
+                alias_identity::restore(snap);
+            }
+        }
         match eval_single::<W, S>(expr, value.clone(), optional).materialize_cursor() {
             // #1790: to_owned, not to_owned_lossy -- a heterogeneous
             // comma (a navigable branch alongside an already-owned one,
@@ -11288,7 +11356,14 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // the accumulator, so #353's borrowed/owned promotion has nothing to
         // promote here.
         Expr::Comma(exprs) => {
-            for e in exprs {
+            let table_snap =
+                (exprs.len() > 1 && alias_identity::active()).then(alias_identity::snapshot);
+            for (i, e) in exprs.iter().enumerate() {
+                if i > 0 {
+                    if let Some(snap) = &table_snap {
+                        alias_identity::restore(snap);
+                    }
+                }
                 match eval_each::<W, S>(e, value.clone(), optional, sink) {
                     Flow::Exhausted => {}
                     stopped_or_escaped => return stopped_or_escaped,
@@ -11897,6 +11972,8 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
+    let pre_if = alias_identity::active().then(alias_identity::snapshot);
+    let mut branch_table: Option<alias_identity::TableSnapshot> = None;
     let cond_flow = eval_each::<W, S>(cond, value.clone(), optional, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside the
         // driven operand; it supersedes whatever the retried-past call decided.
@@ -11906,12 +11983,25 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(false) => else_branch,
             Err(e) => return escape.stop(Control::Error(e)),
         };
-        match eval_each::<W, S>(branch, value.clone(), optional, sink) {
+        let cond_table = pre_if.as_ref().map(|snap| {
+            let cur = alias_identity::snapshot();
+            alias_identity::restore(snap);
+            cur
+        });
+        let res = eval_each::<W, S>(branch, value.clone(), optional, sink);
+        if let Some(cond_snap) = cond_table {
+            branch_table = Some(alias_identity::snapshot());
+            alias_identity::restore(&cond_snap);
+        }
+        match res {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
             Flow::Escaped(control) => escape.stop(control),
         }
     });
+    if let Some(snap) = branch_table.as_ref().or(pre_if.as_ref()) {
+        alias_identity::restore(snap);
+    }
 
     escape.resume(cond_flow, direct_pattern_retry(cond))
 }
@@ -12062,6 +12152,8 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let mut bound_any = false;
+    let pre_as = alias_identity::active().then(alias_identity::snapshot);
+    let mut body_table: Option<alias_identity::TableSnapshot> = None;
     let previous = yq_read_only_context::active();
     let source_scope = yq_as_source_scope::<S>();
     // #7471: a body that does not read `$var` is evaluated as it is.
@@ -12072,6 +12164,11 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         |mut bound_val, origin| {
             bound_any = true;
+            let source_table = pre_as.as_ref().map(|snap| {
+                let cur = alias_identity::snapshot();
+                alias_identity::restore(snap);
+                cur
+            });
             // #2650: the body is not part of the source; see `yq_as_source_scope`.
             let _body_scope =
                 S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(|| yq_read_only_context::restore(previous));
@@ -12084,15 +12181,24 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `break` included.
             let _embed =
                 super::eval_generic::embed_table_push::<S>(origin.as_ref(), &mut bound_val);
-            if !reads_var.reads {
-                return eval_each::<W, S>(body, value.clone(), optional, sink);
+            let body_flow = if !reads_var.reads {
+                eval_each::<W, S>(body, value.clone(), optional, sink)
+            } else {
+                let substituted_body =
+                    substitute_bound_var_from::<S>(expr, body, var, &bound_val, origin);
+                eval_each::<W, S>(&substituted_body, value.clone(), optional, sink)
+            };
+            if let Some(src_snap) = source_table {
+                body_table = Some(alias_identity::snapshot());
+                alias_identity::restore(&src_snap);
             }
-            let substituted_body =
-                substitute_bound_var_from::<S>(expr, body, var, &bound_val, origin);
-            eval_each::<W, S>(&substituted_body, value.clone(), optional, sink)
+            body_flow
         },
     );
     drop(source_scope);
+    if let Some(snap) = body_table.as_ref().or(pre_as.as_ref()) {
+        alias_identity::restore(snap);
+    }
     // yq's `as` runs its body once, with the variable unbound, when the source
     // has no output (#4139).
     if yq_runs_as_body_without_source::<S>(bound_any, &flow) {
@@ -12244,23 +12350,44 @@ fn each_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         .then(|| standard_json_node_cursor(&value))
         .flatten();
 
-    fanout_arg_each_with_origin::<W, S, _>(expr, value.clone(), optional, |bound_val, origin| {
-        // A source that names no node of this document (an owned value, a
-        // constructed one, another document) binds by value alone.
-        let source = anchor
-            .as_ref()
-            .and_then(|anchor| super::eval_generic::bind_origin_cursor(&origin, anchor));
-        each_pattern_alternatives::<W, S>(
-            patterns,
-            &all_var_names,
-            body,
-            &bound_val,
-            source,
-            &value,
-            optional,
-            sink,
-        )
-    })
+    let pre_as = alias_identity::active().then(alias_identity::snapshot);
+    let mut body_table: Option<alias_identity::TableSnapshot> = None;
+    let flow = fanout_arg_each_with_origin::<W, S, _>(
+        expr,
+        value.clone(),
+        optional,
+        |bound_val, origin| {
+            let source_table = pre_as.as_ref().map(|snap| {
+                let cur = alias_identity::snapshot();
+                alias_identity::restore(snap);
+                cur
+            });
+            // A source that names no node of this document (an owned value, a
+            // constructed one, another document) binds by value alone.
+            let source = anchor
+                .as_ref()
+                .and_then(|anchor| super::eval_generic::bind_origin_cursor(&origin, anchor));
+            let body_flow = each_pattern_alternatives::<W, S>(
+                patterns,
+                &all_var_names,
+                body,
+                &bound_val,
+                source,
+                &value,
+                optional,
+                sink,
+            );
+            if let Some(src_snap) = source_table {
+                body_table = Some(alias_identity::snapshot());
+                alias_identity::restore(&src_snap);
+            }
+            body_flow
+        },
+    );
+    if let Some(snap) = body_table.as_ref().or(pre_as.as_ref()) {
+        alias_identity::restore(snap);
+    }
+    flow
 }
 
 /// Sink-based twin of [`try_pattern_alternatives`]: same `?//`-alternative
@@ -13504,22 +13631,38 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
+    let pre_alt = alias_identity::active().then(alias_identity::snapshot);
     let mut produced = false;
     let mut outer_stopped = false;
     let mut escape: Option<Control> = None;
+    let mut last_table: Option<alias_identity::TableSnapshot> = None;
     let left_flow = eval_each::<W, S>(left, value.clone(), optional, &mut |item| {
         produced = true;
         // yq mode: a YAML cursor never presents an unreadable token (#7449).
         if item.truthiness().unwrap_or(true) {
+            if pre_alt.is_some() {
+                last_table = Some(alias_identity::snapshot());
+            }
             let demand = sink(item);
             outer_stopped |= demand == Demand::Stop;
             return demand;
         }
+        let left_table = pre_alt.as_ref().map(|snap| {
+            let cur = alias_identity::snapshot();
+            alias_identity::restore(snap);
+            cur
+        });
         let mut replaced = false;
         let right_flow = eval_each::<W, S>(right, value.clone(), optional, &mut |out| {
             replaced = true;
             sink(out)
         });
+        if let Some(left_snap) = left_table {
+            if replaced {
+                last_table = Some(alias_identity::snapshot());
+            }
+            alias_identity::restore(&left_snap);
+        }
         match right_flow {
             Flow::Exhausted if replaced => Demand::Continue,
             Flow::Exhausted => {
@@ -13535,12 +13678,30 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
         }
     });
     if outer_stopped || escape.is_some() {
+        if let Some(snap) = last_table.as_ref().or(pre_alt.as_ref()) {
+            alias_identity::restore(snap);
+        }
         return resume_from_escape(escape, left_flow);
     }
     match left_flow {
-        Flow::Escaped(control) => Flow::Escaped(control),
-        Flow::Exhausted | Flow::Stopped { .. } if produced => Flow::Exhausted,
-        Flow::Exhausted | Flow::Stopped { .. } => eval_each::<W, S>(right, value, optional, sink),
+        Flow::Escaped(control) => {
+            if let Some(snap) = pre_alt.as_ref() {
+                alias_identity::restore(snap);
+            }
+            Flow::Escaped(control)
+        }
+        Flow::Exhausted | Flow::Stopped { .. } if produced => {
+            if let Some(snap) = last_table.as_ref().or(pre_alt.as_ref()) {
+                alias_identity::restore(snap);
+            }
+            Flow::Exhausted
+        }
+        Flow::Exhausted | Flow::Stopped { .. } => {
+            if let Some(snap) = pre_alt.as_ref() {
+                alias_identity::restore(snap);
+            }
+            eval_each::<W, S>(right, value, optional, sink)
+        }
     }
 }
 
@@ -13630,6 +13791,8 @@ fn each_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let mut already_emitted = false;
+    let pre_cond = alias_identity::active().then(alias_identity::snapshot);
+    let mut downstream_table: Option<alias_identity::TableSnapshot> = None;
     // #6130: the condition reads read-only, the sink does not (it runs inside the condition's own).
     let previous = yq_read_only_context::active();
     let _scope = yq_as_source_scope::<S>();
@@ -13644,11 +13807,22 @@ fn each_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(e) => return escape.stop(Control::Error(e)),
         };
         if select_emits::<S>(truthy, &mut already_emitted) {
-            sink(Item::Borrowed(value.clone()))
+            if let Some(snap) = &pre_cond {
+                alias_identity::restore(snap);
+            }
+            let demand = sink(Item::Borrowed(value.clone()));
+            if let Some(snap) = &pre_cond {
+                downstream_table = Some(alias_identity::snapshot());
+                alias_identity::restore(snap);
+            }
+            demand
         } else {
             Demand::Continue
         }
     });
+    if let Some(snap) = downstream_table.as_ref().or(pre_cond.as_ref()) {
+        alias_identity::restore(snap);
+    }
     escape.resume(flow, direct_pattern_retry(cond))
 }
 
@@ -26543,17 +26717,26 @@ fn eval_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let pre_alt = alias_identity::active().then(alias_identity::snapshot);
     let mut lefts: Vec<OwnedValue> = Vec::new();
     let left_control = push_owned_values::<W, S>(
         eval_single::<W, S>(left, value.clone(), optional),
         &mut lefts,
     );
+    let left_table = pre_alt.is_some().then(alias_identity::snapshot);
     let produced = !lefts.is_empty();
     let mut out: Vec<OwnedValue> = Vec::new();
+    let mut last_table: Option<alias_identity::TableSnapshot> = None;
     for item in lefts {
         if item.is_truthy() {
+            if left_table.is_some() {
+                last_table.clone_from(&left_table);
+            }
             out.push(item);
             continue;
+        }
+        if let Some(snap) = &pre_alt {
+            alias_identity::restore(snap);
         }
         let mut replacement: Vec<OwnedValue> = Vec::new();
         let right_control = push_owned_values::<W, S>(
@@ -26563,16 +26746,37 @@ fn eval_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
         if replacement.is_empty() && right_control.is_none() {
             out.push(item);
         } else {
+            if pre_alt.is_some() {
+                last_table = Some(alias_identity::snapshot());
+            }
             out.append(&mut replacement);
         }
         if let Some(control) = right_control {
+            if let Some(snap) = last_table.as_ref().or(pre_alt.as_ref()) {
+                alias_identity::restore(snap);
+            }
             return partial(out, control);
         }
     }
     match left_control {
-        Some(control) => partial(out, control),
-        None if !produced => eval_single::<W, S>(right, value, optional),
-        None => owned_vec_to_result(out),
+        Some(control) => {
+            if let Some(snap) = last_table.as_ref().or(pre_alt.as_ref()) {
+                alias_identity::restore(snap);
+            }
+            partial(out, control)
+        }
+        None if !produced => {
+            if let Some(snap) = &pre_alt {
+                alias_identity::restore(snap);
+            }
+            eval_single::<W, S>(right, value, optional)
+        }
+        None => {
+            if let Some(snap) = last_table.as_ref().or(pre_alt.as_ref()) {
+                alias_identity::restore(snap);
+            }
+            owned_vec_to_result(out)
+        }
     }
 }
 
@@ -26588,8 +26792,15 @@ fn eval_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    let cond_result = eval_single::<W, S>(cond, value.clone(), optional);
+    let pre_if = alias_identity::active().then(alias_identity::snapshot);
+    let cond_result = {
+        let _iso = alias_identity::isolate_subexpr();
+        eval_single::<W, S>(cond, value.clone(), optional)
+    };
     eval_fanout::<_, S>(cond_result, |truthy| {
+        if let Some(snap) = &pre_if {
+            alias_identity::restore(snap);
+        }
         if truthy {
             eval_single::<W, S>(then_branch, value.clone(), optional)
         } else {
@@ -28411,6 +28622,7 @@ fn builtin_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     // #6130: yq's `select` runs its condition read-only, so a pipe from an absent key is empty.
     let cond_result = {
+        let _iso = alias_identity::isolate_subexpr();
         let _scope = yq_as_source_scope::<S>();
         eval_single::<W, S>(cond, value.clone(), optional)
     };
@@ -49373,6 +49585,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             None => {}
         }
     }
+    let _iso = alias_identity::isolate_subexpr();
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
     let _write_rhs = yq_write_rhs::enter();
     // #2481: `eval_owned_input` round-trips the working copy through a
@@ -91334,6 +91547,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
     if !needs_path_prepass(expr) {
         return Ok(DelPaths::Verbatim);
     }
+    let _iso = alias_identity::isolate_subexpr();
     // #4461: a slice bound's count error waits for a target that is in the document.
     let _deleting = (S::TAG == EvalTag::Yq).then(yq_delete_context::enter);
     let _single =
@@ -92949,6 +93163,7 @@ fn resolve_dynamic_indexes_all<S: EvalSemantics>(
     input: &OwnedValue,
     defer_trailing_iterate: bool,
 ) -> Result<Vec<Expr>, (Vec<Expr>, EvalEscape)> {
+    let _iso = alias_identity::isolate_subexpr();
     // #4401: a comma of write targets that holds a static member (`(.a[], .b[]) = v`) resolves
     // member by member in yq mode. Resolved jointly, the dynamic resolver walked `.b[]` as a read
     // and raised `Cannot iterate over null` on an absent `.b`; as its own static path it reaches
@@ -94883,6 +95098,7 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #2650: the source reads under the read-only absent-key rule, so a key it
     // does not find binds nothing (see `yq_as_source_scope`). Dropped before
     // the body runs, which keeps the scope it was entered from.
+    let pre_as = alias_identity::active().then(alias_identity::snapshot);
     let source_scope = yq_as_source_scope::<S>();
     let source_outputs = |source: &Expr| {
         // Evaluate the expression to get the value to bind
@@ -94938,18 +95154,19 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq's `as` runs its body once, with the variable unbound, when the source
     // has no output (#4139); see `yq_runs_as_body_without_source`.
     if S::TAG == EvalTag::Yq && bound_values.is_empty() && bound_control.is_none() {
+        if let Some(snap) = &pre_as {
+            alias_identity::restore(snap);
+        }
         return eval_single::<W, S>(body, value, optional);
     }
 
     // #7471: a body that does not read `$var` is evaluated as it is.
     let reads_var = as_body_reads_var(body, var);
-    let table_snap =
-        (bound_values.len() > 1 && alias_identity::active()).then(alias_identity::snapshot);
+    let mut ran_body = false;
     for (i, mut bound_val) in bound_values.into_iter().enumerate() {
-        if i > 0 {
-            if let Some(snap) = &table_snap {
-                alias_identity::restore(snap);
-            }
+        ran_body = true;
+        if let Some(snap) = &pre_as {
+            alias_identity::restore(snap);
         }
         let origin = bound_origins.get(i).cloned().flatten();
         // #2889 Stage B: same registration, same bind-scoped guard, as
@@ -94966,6 +95183,11 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // The outputs already produced no longer vanish (#400, #494).
         if let Some(control) = push_owned_values::<_, S>(body_result, &mut all_results) {
             return partial(all_results, control);
+        }
+    }
+    if !ran_body {
+        if let Some(snap) = &pre_as {
+            alias_identity::restore(snap);
         }
     }
 
@@ -108755,8 +108977,10 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    let (mut paths, trailing) =
-        stream_outputs::<_, S>(eval_single::<W, S>(path_expr, value.clone(), optional));
+    let (mut paths, trailing) = {
+        let _iso = alias_identity::isolate_subexpr();
+        stream_outputs::<_, S>(eval_single::<W, S>(path_expr, value.clone(), optional))
+    };
     let found = paths.len();
     if apply_arg_fanout(ArgFanout::RejectMany, &mut paths).is_err() {
         // A count violation is only ever a symptom of an argument that also escaped, so the
@@ -108796,8 +109020,10 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         };
     }
 
-    let (mut values, trailing) =
-        stream_outputs::<_, S>(eval_single::<W, S>(val_expr, value.clone(), optional));
+    let (mut values, trailing) = {
+        let _iso = alias_identity::isolate_subexpr();
+        stream_outputs::<_, S>(eval_single::<W, S>(val_expr, value.clone(), optional))
+    };
     let found = values.len();
     if apply_arg_fanout(ArgFanout::RejectMany, &mut values).is_err() {
         return match trailing {
@@ -113676,10 +113902,13 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         value_override: None,
         slice_source: None,
     }];
-    let targets = match yq_del_walk_expr(path_expr, seed, &mut result, false) {
-        Ok(targets) => targets,
-        Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
-        Err(escape) => return escape.into(),
+    let targets = {
+        let _iso = alias_identity::isolate_subexpr();
+        match yq_del_walk_expr(path_expr, seed, &mut result, false) {
+            Ok(targets) => targets,
+            Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
+            Err(escape) => return escape.into(),
+        }
     };
     // Back-to-front deletion (#1865): stop at the last parentless node or root.
     let live_paths: Vec<Vec<YqDelPathStep>> = match targets.iter().rposition(|n| {
@@ -121065,15 +121294,29 @@ fn builtin_delpaths<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // rather than unwinding to the label, and for the reason the old comment
     // gave: the `1` output fails first, and a body failure outranks a
     // trailing control that has not been reached yet.
-    fanout_arg::<W, S, _>(
+    let pre = alias_identity::active().then(alias_identity::snapshot);
+    let mut ran = false;
+    let res = fanout_arg::<W, S, _>(
         paths_expr,
         value.clone(),
         optional,
         // Real yq refuses a multi-output `delpaths` argument outright rather
         // than taking its first -- see `ArgFanout::RejectMany`.
         ArgFanout::reject_many_in_yq::<S>(),
-        |paths_owned| delpaths_one::<W, S>(&value, paths_owned, optional),
-    )
+        |paths_owned| {
+            ran = true;
+            if let Some(snap) = &pre {
+                alias_identity::restore(snap);
+            }
+            delpaths_one::<W, S>(&value, paths_owned, optional)
+        },
+    );
+    if !ran {
+        if let Some(snap) = &pre {
+            alias_identity::restore(snap);
+        }
+    }
+    res
 }
 
 /// `delpaths`'s deletion for one already-resolved path list — the body of
@@ -122476,10 +122719,13 @@ fn builtin_debug_msg<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // raise-on-decode-failure rule and the `to_owned_or_suppress!` swap.
     let owned = to_owned_or_suppress!(&value, optional);
     // #3036: `owned` is this arm's own input, unrebuilt -- bridged.
-    let flow = eval_each_owned::<S>(msg, &owned, false, Reentry::Proven, &mut |msg_value| {
-        write_debug_line::<S>(&msg_value);
-        Demand::Continue
-    });
+    let flow = {
+        let _iso = alias_identity::isolate_subexpr();
+        eval_each_owned::<S>(msg, &owned, false, Reentry::Proven, &mut |msg_value| {
+            write_debug_line::<S>(&msg_value);
+            Demand::Continue
+        })
+    };
     // This sink never answers `Stop`, so `Flow::Stopped` cannot actually
     // occur -- folded into "no trailing control" anyway rather than
     // `unreachable!()`, the same "a defensible answer beats a panic"
@@ -124532,6 +124778,7 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let pre_as = alias_identity::active().then(alias_identity::snapshot);
     // Evaluate the expression to get the value to destructure
     let bound_result = eval_single::<W, S>(expr, value.clone(), optional);
 
@@ -124558,14 +124805,12 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let all_var_names = pattern_alternatives_var_names(patterns);
 
     let mut all_results: Vec<OwnedValue> = Vec::new();
-    let table_snap =
-        (bound_values.len() > 1 && alias_identity::active()).then(alias_identity::snapshot);
+    let mut ran_body = false;
 
-    for (i, bound_val) in bound_values.into_iter().enumerate() {
-        if i > 0 {
-            if let Some(snap) = &table_snap {
-                alias_identity::restore(snap);
-            }
+    for bound_val in bound_values {
+        ran_body = true;
+        if let Some(snap) = &pre_as {
+            alias_identity::restore(snap);
         }
         match try_pattern_alternatives::<W, S>(
             patterns,
@@ -124580,6 +124825,11 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 all_results.extend(vs);
                 return partial(all_results, control);
             }
+        }
+    }
+    if !ran_body {
+        if let Some(snap) = &pre_as {
+            alias_identity::restore(snap);
         }
     }
 
@@ -192395,6 +192645,15 @@ mod tests {
             assert!(alias_identity::was_rebased());
             assert_eq!(post2, json(r#"{"a":{"p":5,"q":2},"c":{"p":5,"q":2}}"#));
             alias_identity::restore(&snap);
+            assert!(!alias_identity::was_rebased());
+
+            // RAII `isolate_subexpr` restores both the table and its `rebased` flag on drop.
+            {
+                let _iso = alias_identity::isolate_subexpr();
+                let mut post_iso = json(r#"{"a":{"p":5,"q":2},"c":{"p":9,"q":2}}"#);
+                alias_identity::mirror_and_rebase_after_del(&post, &mut post_iso, &ops);
+                assert!(alias_identity::was_rebased());
+            }
             assert!(!alias_identity::was_rebased());
 
             // Inside an update body, mirror_and_rebase_after_del is a no-op.
