@@ -91180,19 +91180,17 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
         }
         let stop = if yq_del_target_ends_in_constant(target) {
             true
-        } else if yq_del_target_ends_once(target)
-            || (!other && yq_del_target_may_reemit_after_empty(target))
-        {
+        } else if yq_del_target_ends_once(target) {
             let Some(answered) = yq_del_target_answers::<S>(target, input)? else {
                 return Ok(None);
             };
             answered
         } else {
-            if other {
+            if other || yq_del_target_may_reemit_after_empty(target) {
                 let Some(answered) = yq_del_target_answers::<S>(target, input)? else {
                     return Ok(None);
                 };
-                if answered {
+                if other && answered {
                     return Ok(None);
                 }
             }
@@ -91425,8 +91423,10 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
 
 /// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
 /// ones with no parent in yq (#8267), so [`yq_del_branches_with_empty_context_stops`] may stop at
-/// it once it has checked that it answers. Its last stage, after any trailing `select` or
-/// `to_number` (which hand a parentless node on without a parent), is a constant
+/// it once it has checked that it answers. Its last stage, after any trailing `select`,
+/// `to_number`, or metadata reader ([`is_yq_metadata_reader`], which hand a parentless node on
+/// without a parent; a metadata reader after a step into a temporary container like `{"a": 1} |
+/// .a | line` keeps that container as its parent and is not a stop, #8278), is a constant
 /// ([`yq_del_target_ends_in_constant`]'s or any re-emitting/built-once parentless stage such as an
 /// object constructor or `env(NAME)` that may raise, #8278), an `error(...)`, a string
 /// interpolation, an arithmetic, comparison, or boolean operator over such operands (`1 + 1`,
@@ -91456,7 +91456,7 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
                     !matches!(
                         unwrap_paren(s),
                         Expr::Builtin(Builtin::Select(_) | Builtin::ToNumber)
-                    )
+                    ) && !is_yq_metadata_reader(s)
                 });
                 judged.is_some_and(|at| tail(&stages[at]))
             }
