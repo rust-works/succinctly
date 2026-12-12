@@ -3194,8 +3194,9 @@ mod tests {
             ("m:\n  \"\\u003c\\u003c\": 1\n", true),
             ("m:\n  \"\\U0000003c<\": 1\n", true),
             ("a: 1 <<\n", true),
-            ("m:\n  \"<\\\n  <\": 1\n", true),
-            // An explicit key: yq refuses a quoted implicit key that continues on the next line.
+            // Explicit keys: yq refuses a quoted implicit key that continues on the next line
+            // (#6288, #8803).
+            ("m:\n  ? \"<\\\n    <\"\n  : 1\n", true),
             ("m:\n  ? \"<\\\r\n    <\"\n  : 1\n", true),
             ("a: 1 <", false),
         ] {

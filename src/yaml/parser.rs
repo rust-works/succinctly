@@ -3300,6 +3300,32 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// Whether `pos` starts any line break in go-yaml's sense (`\n`, `\r`, NEL, LS, or PS),
+    /// respecting this parser's `HAS_CR` specialization on the ASCII fast path (#8803).
+    #[inline]
+    fn is_any_break_at(&self, pos: usize) -> bool {
+        match self.input.get(pos) {
+            Some(&b) if Self::is_break(b) => true,
+            Some(0xC2 | 0xE2) => self.unicode_break_len_at(pos) > 0,
+            _ => false,
+        }
+    }
+
+    /// Whether `self.input[start..end]` contains any line break in go-yaml's sense (`\n`, `\r`,
+    /// U+0085 NEL, U+2028 LS, or U+2029 PS) (#6208, #8803).
+    #[inline]
+    fn slice_contains_any_break(&self, start: usize, end: usize) -> bool {
+        let bytes = &self.input[start..end];
+        for (offset, &b) in bytes.iter().enumerate() {
+            if Self::is_break(b)
+                || (matches!(b, 0xC2 | 0xE2) && self.unicode_break_len_at(start + offset) > 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Is the current position at a line break?
     #[inline]
     fn at_break(&self) -> bool {
@@ -3823,12 +3849,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     loop {
                         match input.get(i) {
                             None => return false,
-                            Some(&c) if Self::is_break(c) => return false,
+                            Some(_) if self.is_any_break_at(i) => return false,
                             // An escaped line break would carry the key onto
-                            // another line, which an implicit key cannot do.
+                            // another line, which an implicit key cannot do (#8803).
                             Some(b'\\') if b == b'"' => match input.get(i + 1) {
                                 None => return false,
-                                Some(&c) if Self::is_break(c) => return false,
+                                Some(_) if self.is_any_break_at(i + 1) => return false,
                                 Some(_) => i += 2,
                             },
                             Some(&c) if c == b => {
@@ -3851,7 +3877,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                 }
                 b'#' if blank_before => return false,
-                c if Self::is_break(c) => return false,
+                _ if self.is_any_break_at(i) => return false,
                 _ => {}
             }
             prev = b;
@@ -3916,9 +3942,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     i += 1; // Skip closing quote
                     break;
                 } else if self.input[i] == b'\\' && quote == b'"' {
-                    i += 2; // Skip escape sequence in double-quoted
-                } else if Self::is_break(self.input[i]) {
-                    return false; // Unclosed quote
+                    // An implicit key cannot span lines, even through an escaped line break
+                    // (LF, CR, CRLF, NEL, LS, or PS; #8803).
+                    if self.is_any_break_at(i + 1) {
+                        return false;
+                    }
+                    i += 2; // Skip single-line escape sequence in double-quoted
+                } else if self.is_any_break_at(i) {
+                    return false; // Unclosed or multi-line quote
                 } else {
                     i += 1;
                 }
@@ -7048,16 +7079,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.write_bp_open();
                 self.name_key_collection_by_anchor();
                 self.parse_flow_sequence()?;
-                self.reject_trailing_flow_content(true)?;
+                // Valid single-line `? [1, 2]: value` is already handled by the
+                // `looks_like_flow_keyed_mapping_entry()` arm above (#1188); a `:` after a
+                // multi-line flow collection here is invalid trailing content (#8803).
+                self.reject_trailing_flow_content(false)?;
                 self.write_bp_close();
                 self.explicit_key_node_closed = true;
             }
             Some(b'{') => {
-                // Flow mapping as key -- see the `[` arm above (#902).
+                // Flow mapping as key -- see the `[` arm above (#902, #8803).
                 self.write_bp_open();
                 self.name_key_collection_by_anchor();
                 self.parse_flow_mapping()?;
-                self.reject_trailing_flow_content(true)?;
+                self.reject_trailing_flow_content(false)?;
                 self.write_bp_close();
                 self.explicit_key_node_closed = true;
             }
@@ -8117,11 +8151,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Skip whitespace before colon
         self.skip_inline_whitespace();
 
-        if self.peek() == Some(b':')
-            && self.input[key_start..key_end]
-                .iter()
-                .any(|&b| matches!(b, b'\n' | b'\r'))
-        {
+        if self.peek() == Some(b':') && self.slice_contains_any_break(key_start, key_end) {
             return Err(self.err_unexpected_char(key_start, "expected ',' or ']' after a key"));
         }
 
@@ -8803,11 +8833,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // multi-line quoted or nested-collection key); yq refuses it as `did not
                 // find expected ',' or '}'`. Without a `:` the same text is a multi-line plain
                 // scalar entry (`{x⏎ y}`), and the explicit `? key` form may span lines.
-                if !explicit
-                    && self.input[key_start..self.pos]
-                        .iter()
-                        .any(|&b| matches!(b, b'\n' | b'\r'))
-                {
+                if !explicit && self.slice_contains_any_break(key_start, self.pos) {
                     return Err(
                         self.err_unexpected_char(key_start, "expected ',' or '}' after a key")
                     );
@@ -14825,6 +14851,144 @@ mod tests {
             ("!", "!"),
         ] {
             assert_eq!(yq_tag_spelling(verbatim), spelled, "{verbatim}");
+        }
+    }
+
+    /// #8803: an implicit key cannot span lines, whether through an unescaped or an escaped line
+    /// break (LF, CR, CRLF, U+0085 NEL, U+2028 LS, or U+2029 PS). Single-line escapes (`\n`,
+    /// `\L`, `\\`), explicit `? ` keys, and double-quoted values stay accepted.
+    #[test]
+    fn implicit_key_spanning_lines_through_escaped_or_unicode_break_is_refused_8803() {
+        for input in [
+            "\"a\\\n  z\": 1\n",
+            "\"a\\\r\n  z\": 1\n",
+            "\"a\\\r  z\": 1\n",
+            "\"a\\\u{2028}  z\": 1\n",
+            "\"a\\\u{0085}  z\": 1\n",
+            "\"a\\\u{2029}  z\": 1\n",
+            "\"a\n  z\": 1\n",
+            "\"a\u{2028}  z\": 1\n",
+            "\"a\u{0085}  z\": 1\n",
+            "\"a\u{2029}  z\": 1\n",
+            "'a\n  z': 1\n",
+            "'a\u{2028}  z': 1\n",
+            "'a\u{0085}  z': 1\n",
+            "'a\u{2029}  z': 1\n",
+            "\"a\\\\\n  z\": 1\n",
+            "\"a\\\\\\\n  z\": 1\n",
+            "\"a\\",
+        ] {
+            assert!(
+                !Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "HAS_CR=true looks_like_mapping_entry({input:?})"
+            );
+            if !input.contains('\r') {
+                assert!(
+                    !Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
+                    "HAS_CR=false looks_like_mapping_entry({input:?})"
+                );
+            }
+        }
+
+        for input in [
+            "\"a\\nz\": 1\n",
+            "\"a\\Lz\": 1\n",
+            "\"a\\\\\": 1\n",
+            "\"a\u{00A9}b\u{2014}c\": 1\n",
+        ] {
+            assert!(
+                Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "looks_like_mapping_entry({input:?})"
+            );
+            assert!(
+                Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
+                "HAS_CR=true looks_like_mapping_entry({input:?})"
+            );
+        }
+
+        for input in [
+            "[\"a\\\n  z\"]: 1\n",
+            "[\"a\\\u{2028}  z\"]: 1\n",
+            "[\"a\\\u{0085}  z\"]: 1\n",
+            "[\"a\\\u{2029}  z\"]: 1\n",
+            "[\"a\u{2028}  z\"]: 1\n",
+            "[a\u{2028}  z]: 1\n",
+            "{\"a\\\n  z\"}: 1\n",
+        ] {
+            assert!(
+                !Parser::<false>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
+                "looks_like_flow_keyed_mapping_entry({input:?})"
+            );
+            assert!(
+                !Parser::<true>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
+                "HAS_CR=true looks_like_flow_keyed_mapping_entry({input:?})"
+            );
+        }
+        for input in ["[\"a\\\r  z\"]: 1\n", "[\"a\\\r\n  z\"]: 1\n"] {
+            assert!(
+                !Parser::<true>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
+                "HAS_CR=true looks_like_flow_keyed_mapping_entry({input:?})"
+            );
+        }
+        for input in [
+            "[\"a\\nz\"]: 1\n",
+            "[\"a\u{00A9}b\u{2014}c\"]: 1\n",
+            "{\"a\\nz\"}: 1\n",
+        ] {
+            assert!(
+                Parser::<false>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
+                "looks_like_flow_keyed_mapping_entry({input:?})"
+            );
+        }
+
+        for doc in [
+            "\"a\\\n  z\": 1\n",
+            "\"a\\\r\n  z\": 1\n",
+            "\"a\\\r  z\": 1\n",
+            "\"a\\\u{2028}  z\": 1\n",
+            "\"a\\\u{0085}  z\": 1\n",
+            "\"a\\\u{2029}  z\": 1\n",
+            "\"a\\\"\n  z\": 1\n",
+            "- \"a\\\n  z\": 1\n",
+            "- \"a\\\u{2028}  z\": 1\n",
+            "- \"a\\\u{0085}  z\": 1\n",
+            "{\"a\\\n  z\": 1}\n",
+            "{\"a\\\u{2028}  z\": 1}\n",
+            "{\"a\\\u{0085}  z\": 1}\n",
+            "{\"a\\\u{2029}  z\": 1}\n",
+            "[\"a\\\n  z\": 1]\n",
+            "[\"a\\\u{2028}  z\": 1]\n",
+            "[\"a\\\u{0085}  z\": 1]\n",
+            "[\"a\\\u{2029}  z\": 1]\n",
+            "? [\"a\\\n  z\"]: 1\n",
+            "? [\"a\\\u{2028}  z\"]: 1\n",
+            "? {\"a\\\n  z\"}: 1\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build(doc.as_bytes()).is_err(),
+                "expected error for {doc:?}"
+            );
+        }
+
+        for doc in [
+            "? \"a\\\n  z\"\n: 1\n",
+            "? \"a\\\u{2028}  z\"\n: 1\n",
+            "{? \"a\\\n  z\": 1}\n",
+            "{? \"a\\\u{2028}  z\": 1}\n",
+            "{\"a\\\n  z\"}\n",
+            "{\"a\\\u{2028}  z\"}\n",
+            "a: \"x\\\n  y\"\n",
+            "a: \"x\\\u{2028}  y\"\n",
+            "[\"x\\\n  y\"]\n",
+            "\"a\\nz\": 1\n",
+            "{\"a\\nz\": 1}\n",
+            "[\"a\\nz\": 1]\n",
+            "{\"a\u{00A9}b\u{2014}c\": 1}\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build(doc.as_bytes()).is_ok(),
+                "expected ok for {doc:?}"
+            );
         }
     }
 }
