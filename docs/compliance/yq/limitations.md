@@ -8313,8 +8313,7 @@ again on the document's own index (`yq_runner/source_positions.rs`, installed ar
 indexed out of a slice of a sequence (`.a[1:] | .[0] | line`, [#8523](https://github.com/rust-works/succinctly/issues/8523),
 while the source resolver still distinguishes an alias slice so `.b[1:] | .[0] | line` answers `0`) answer as they do
 on the streaming route, and a stream's second document counts from its own origin. A node with no counterpart in the
-source answers `[0,0]`: a value the filter rebuilt (mapped, sorted, constructed or assigned, or a slice of a slice such
-as `.a[1:][1:] | .[0] | line`), which the streaming route answers `0` for as well, except that it still reads a plain
+source answers `[0,0]`: a value the filter rebuilt (mapped, sorted, constructed or assigned), which the streaming route answers `0` for as well, except that it still reads a plain
 collect (`[.a[]] | .[1] | line` is `3` there, `0` under `--eval-all`). yq keeps the position through all of these. Still different: yq numbers the
 lines of a file that **opens with a comment** one too high when it is not the first file of the run (`# c` / `k: 1` as
 the second file reports `.k` on line 2 where the same file alone reports 1), which is not reproduced.

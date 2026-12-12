@@ -386,5 +386,34 @@ fn eval_all_alias_handling_is_independent_of_position_builtins_8523() -> Result<
         let with_dead_line = ea_json(&format!("((select(false) | line), ({filter}))"), str_alias)?;
         assert_eq!(with_dead_line, bare, "dead line changed {filter}");
     }
+
+    // Chained slices under `--eval-all` (#8495 + #8523): sequence slices resolve the element's
+    // source position, alias slices stay empty, and root-sequence slices detach `document_index`
+    // while keeping `line`.
+    for (filter, expected) in [
+        (".a[1:][1:] | .[0] | [., line, column]", "[30,4,5]\n"),
+        (".a[1:] | .[1:] | .[0] | [., line, column]", "[30,4,5]\n"),
+        (".b[1:][1:] | .[0] | [., line]", "[null,0]\n"),
+        (".b[1:] | .[1:] | .[0] | [., line]", "[null,0]\n"),
+    ] {
+        let (stdout, stderr, code) = ea_json(filter, seq_alias)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    let root_multi = "- 10\n- 20\n- 30\n---\n- 100\n- 200\n- 300\n";
+    for filter in [
+        ".[1:][1:] | .[0] | [., line, document_index]",
+        ".[1:] | .[1:] | .[0] | [., line, document_index]",
+    ] {
+        let (stdout, stderr, code) = ea_json(filter, root_multi)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("[30,3,0]\n[300,7,0]\n", "", 0),
+            "{filter}"
+        );
+    }
     Ok(())
 }
