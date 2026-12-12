@@ -50262,7 +50262,11 @@ fn path_context_absent_identity<V: DocumentValue, S: EvalSemantics>(
         return Ok(id);
     };
     let mut parent = match base_cache {
-        Some((cached, value)) if cached.same_node(&base) => Rc::clone(value),
+        Some((cached, value))
+            if cached.document_token() == base.document_token() && cached.same_node(&base) =>
+        {
+            Rc::clone(value)
+        }
         _ => {
             let value = Rc::new(to_owned_cursor::<S, _>(&base)?);
             *base_cache = Some((base, Rc::clone(&value)));

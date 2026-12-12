@@ -577,21 +577,22 @@ fn eval_all_cross_file_base_cache_and_list_stages_8460() -> Result<()> {
     check_ea(&[f1, f2], rows)?;
     check_ea_args(&[j1, j2], &["-p=json"], rows)?;
 
-    // Direct `DocumentCursor::same_node` check across separate YAML and JSON indices.
+    // Separate YAML and JSON indices get distinct `document_token()` values even when `same_node`
+    // matches on `bp_pos`, keeping `base_cache` isolated across files under `--eval-all`.
     use succinctly::jq::document::DocumentCursor;
     let yi1 = succinctly::yaml::YamlIndex::build(f1.as_bytes())?;
     let yi2 = succinctly::yaml::YamlIndex::build(f2.as_bytes())?;
     let yc1 = yi1.root(f1.as_bytes());
     let yc2 = yi2.root(f2.as_bytes());
-    assert!(yc1.same_node(&yc1));
-    assert!(!yc1.same_node(&yc2));
+    assert_eq!(yc1.document_token(), yc1.document_token());
+    assert_ne!(yc1.document_token(), yc2.document_token());
 
     let ji1 = succinctly::json::JsonIndex::build(j1.as_bytes());
     let ji2 = succinctly::json::JsonIndex::build(j2.as_bytes());
     let jc1 = ji1.root(j1.as_bytes());
     let jc2 = ji2.root(j2.as_bytes());
-    assert!(jc1.same_node(&jc1));
-    assert!(!jc1.same_node(&jc2));
+    assert_eq!(jc1.document_token(), jc1.document_token());
+    assert_ne!(jc1.document_token(), jc2.document_token());
     Ok(())
 }
 
