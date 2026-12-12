@@ -415,6 +415,160 @@ fn alias_documents_pad_and_preserve_anchors_8728() -> Result<()> {
     Ok(())
 }
 
+/// Review follow-up regressions for #8728:
+/// 1. `?` only suppresses errors on the outermost indexing/slice operation itself, not target/key/bound errors.
+/// 2. Computed integer `IndexExpr` keys delete mapping members (`del(.a[0 + 1])`, `del(.a[0 - 1])`).
+/// 3. `#8020` guard: `select(has(...))` / `select(length ...)` on alias/merge-key docs stay refused rather than deleting aliases/merged maps.
+/// 4. `parent` through an alias deletes the anchor slot, not the alias slot.
+/// 5. Slice continuations through aliases/merges with `select(...)` or `[]` reach the anchor.
+#[test]
+fn review_regressions_optional_computed_keys_select_parent_and_alias_slices_8728() -> Result<()> {
+    // 1. Optional must not swallow errors in IndexExpr target/key or SliceExpr bounds.
+    for (input, filter) in [
+        (r#"{"a":[1,2,3]}"#, r#"del(.a[error("z")]?)"#),
+        ("[1,2,3]", "del(.[.x]?)"),
+        (r#"{"a":[1]}"#, "del(.a.x[0 + 1]?)"),
+        (r#"{"a":[1,2,3]}"#, "del(.a[null:2]?)"),
+        (r#"{"a":[1,2,3]}"#, "del(.a[1.5:2]?)"),
+        (r#"{"a":[1,2,3]}"#, r#"del(.a["x":2]?)"#),
+        (r#"{"a":[1,2,3]}"#, "del(.a[.x:2]?)"),
+        (r#"{"a":[1,2,3]}"#, r#"del(.a[error("z"):2]?)"#),
+        (r#"{"a":[1,2,3]}"#, "del(.a[(0,1):2]?)"),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (out.as_str(), code),
+            ("", 1),
+            "expected error for {filter} over {input:?} (stderr={err:?})"
+        );
+    }
+    // Positive controls: `?` still suppresses indexing-step type errors on the outermost step.
+    assert_yq_json(&[
+        (r#"{"a":[1,2,3]}"#, "del(.a[1.5]?)", r#"{"a":[1,2,3]}"#),
+        (r#"{"a":[1,2,3]}"#, r#"del(.a["x"]?)"#, r#"{"a":[1,2,3]}"#),
+        (r#"{"a":[1,2,3]}"#, "del(.a.x?)", r#"{"a":[1,2,3]}"#),
+        (r#"{"a":[1,2,3]}"#, "del(.a[0 + 1]?)", r#"{"a":[1,3]}"#),
+        (r#"{"a":[1,2,3]}"#, "del(.a[true]?)", r#"{"a":[1,2,3]}"#),
+    ])?;
+
+    // 2. Computed integer `IndexExpr` keys on objects delete the named key.
+    assert_yq_json(&[
+        (
+            r#"{"a":{"1":1,"b":2}}"#,
+            "del(.a[0 + 1])",
+            r#"{"a":{"b":2}}"#,
+        ),
+        (
+            r#"{"a":{"-1":1,"b":2}}"#,
+            "del(.a[0 - 1])",
+            r#"{"a":{"b":2}}"#,
+        ),
+        (
+            r#"{"a":{"1":[1,2,3]}}"#,
+            "del(.a[0 + 1][1:])",
+            r#"{"a":{}}"#,
+        ),
+        (
+            r#"{"a":{"1":1,"b":2}}"#,
+            "1 as $k | del(.a[$k])",
+            r#"{"a":{"b":2}}"#,
+        ),
+    ])?;
+
+    // 3. #8020 safety: `select(has(...))` / `select(length ...)` on alias/merge-key docs refuse
+    // rather than silently deleting aliases or merged mappings.
+    for (input, filter) in [
+        (
+            "d: &x {p: 1}\ne: *x\nf: {p: 2}\n",
+            r#"del(.[] | select(has("p")) | tostring)"#,
+        ),
+        (
+            "m: {<<: {x: 1, y: 2}, z: 3}\nn: {x: 5}\n",
+            r#"del(.[] | select(has("x")) | tostring)"#,
+        ),
+        (
+            "d: &x [1, 2]\ne: *x\nf: [3]\n",
+            "del(.[] | select(length == 2) | tostring)",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (out.as_str(), code),
+            ("", 1),
+            "expected refusal (no silent deletion) for {filter} over {input:?} (stderr={err:?})"
+        );
+    }
+
+    // 4. `parent` through an alias deletes the anchor slot, leaving the alias intact.
+    assert_yq_json(&[
+        (
+            "a: &a [1]\nb: *a\n",
+            "del(.b[3] | parent)",
+            r#"{"b":[1,null,null,null]}"#,
+        ),
+        ("a: &a [1]\nb: *a\n", "del(.b[0] | parent)", r#"{"b":[1]}"#),
+        (
+            "a: &a {x: 1}\nb: *a\n",
+            "del(.b.x | parent)",
+            r#"{"b":{"x":1}}"#,
+        ),
+        (
+            "a: &a {x: {y: 1}}\nb: *a\n",
+            "del(.b.x.y | parent)",
+            r#"{"a":{},"b":{}}"#,
+        ),
+    ])?;
+
+    // 5. Slice continuations through aliases with `select(...)`, `[]`, or padding reach the anchor.
+    assert_yq_json(&[
+        (
+            "a: &a {x: 1}\ns: [*a]\n",
+            "del(.s[0:1][0].x | select(true))",
+            r#"{"a":{},"s":[{}]}"#,
+        ),
+        (
+            "a: &a {x: 1}\ns: [*a]\n",
+            "del(.s[0:1][0].x | select(false))",
+            r#"{"a":{"x":1},"s":[{"x":1}]}"#,
+        ),
+        (
+            "a: &a {x: 1}\ns: [*a]\n",
+            "del(.s[0:1][0].x | [])",
+            r#"{"a":{},"s":[{}]}"#,
+        ),
+        (
+            "a: &a {x: 1}\ns: [*a]\n",
+            "del(.s[0:1][0])",
+            r#"{"a":{"x":1},"s":[{"x":1}]}"#,
+        ),
+        (
+            "a: &a [1]\ns: [*a]\n",
+            "del(.s[0:1][0][3] | select(false))",
+            r#"{"a":[1,null,null,null],"s":[[1,null,null,null]]}"#,
+        ),
+    ])?;
+    assert_yq_err(&[(
+        "a: &a [1]\nb: *a\n",
+        r#"del(.b[3][1:][] | error("z"))"#,
+        "z",
+    )])?;
+
+    // Also verify string-index and mapping-member slice-continuation padding (#8728 limitations update).
+    assert_yq_json(&[
+        (
+            r#"{"a":[1]}"#,
+            r#"del(.a."3"[1:][0])"#,
+            r#"{"a":[1,null,null,null]}"#,
+        ),
+        (
+            "a:\n  1: [1]\n",
+            "del(.a[1][3][1:][0])",
+            r#"{"a":{"1":[1,null,null,null]}}"#,
+        ),
+    ])?;
+    Ok(())
+}
+
 /// `succinctly jq` stays untouched and follows jq 1.7.1 on all 10 shapes.
 #[test]
 fn jq_mode_stays_untouched_8728() -> Result<()> {
