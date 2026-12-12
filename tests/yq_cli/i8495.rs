@@ -1,0 +1,427 @@
+//! #8495: in yq v4.53.3, a slice calls `CreateReplacement` on its target node, inheriting the
+//! target's `Parent` (and leaving `Document = 0`, `FileIndex = 0`, `Filename = ""`). A slice of a
+//! nested sequence (`.a[1:]`, `.[1] | .[1:]`) inherits the target's parent and keeps the document's
+//! `document_index`, `file_index`, and `filename`; a slice of a document's root sequence (`.[1:]`)
+//! has `Parent == nil`, so the slice and its members answer `0` for `document_index`/`di` and
+//! `file_index`/`fi`, and `""` for `filename` (while keeping each member's `line`, `line_comment`,
+//! and `key` under the slice). Stepping through an alias member dereferences back to its anchor in
+//! the original document tree, restoring the document's origin.
+//!
+//! Every expected output was captured live from Homebrew yq v4.53.3 (`-o=json -I=0`).
+
+use std::io::Write;
+
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::{run_yq_files, run_yq_stdin_with_stderr};
+
+/// Issue #8495's two-document root sequence with line comments.
+const D2: &str = "- x # ex\n- y # why\n---\n- z\n- w # dub\n";
+
+/// Second file for multi-file tests.
+const D2_FILE2: &str = "- p # pee\n- q # cue\n---\n- r\n- s # ess\n";
+
+/// Nested sequences under `a` across two documents.
+const NESTED_DOC1: &str =
+    "a:\n  - 1 # one\n  - 2 # two\n  - 3 # three\n---\na:\n  - x # ex\n  - y # why\n";
+const NESTED_DOC2: &str = "a:\n  - m\n  - n\n";
+
+/// Root sequences containing mappings and nested sequences.
+const MAP_IN_ROOT: &str = "- a: 1 # a1\n- b: 2 # b2\n---\n- a: 3 # a3\n- b: 4 # b4\n";
+const SEQ_IN_ROOT: &str =
+    "- [10, 20, 30]\n- [40, 50, 60]\n---\n- [70, 80, 90]\n- [100, 110, 120]\n";
+
+/// Root sequences containing anchored mappings and aliases.
+const ALIAS_DOC1: &str = "- &a\n  k: 1\n- *a\n---\n- &b\n  k: 2\n- *b\n";
+const ALIAS_DOC2: &str = "- &c\n  k: 3\n- *c\n---\n- &d\n  k: 4\n- *d\n";
+const ARRAY_ALIAS_DOC: &str = "- &a [10, 20]\n- *a\n---\n- &b [30, 40]\n- *b\n";
+
+fn json(filter: &str, input: &str) -> Result<(String, String, i32)> {
+    run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])
+}
+
+#[test]
+fn root_sequence_slice_document_index_is_zero_8495() -> Result<()> {
+    for (filter, expected) in [
+        (".[1:] | document_index", "0\n0\n"),
+        (".[1:] | di", "0\n0\n"),
+        (".[1:] | .[] | document_index", "0\n0\n"),
+        (".[1:] | .[] | di", "0\n0\n"),
+        ("[.[1:] | .[] | document_index]", "[0]\n[0]\n"),
+        (
+            ".[1:] | .[] | [key, line, line_comment, document_index]",
+            "[0,2,\"why\",0]\n[0,5,\"dub\",0]\n",
+        ),
+        (
+            ".[1:] | .[0] | [key, line, line_comment, document_index]",
+            "[0,2,\"why\",0]\n[0,5,\"dub\",0]\n",
+        ),
+        (
+            ".[1:] | .[0] | [line, line_comment, document_index]",
+            "[2,\"why\",0]\n[5,\"dub\",0]\n",
+        ),
+        (".[1:] | .[0] | document_index", "0\n0\n"),
+        (".[1:][0] | document_index", "0\n0\n"),
+        (
+            ".[1:][0] | [key, line, document_index]",
+            "[0,2,0]\n[0,5,0]\n",
+        ),
+        (
+            ".[-1:] | .[0] | [key, line, document_index]",
+            "[0,2,0]\n[0,5,0]\n",
+        ),
+        (".[-1:] | .[0] | [line, document_index]", "[2,0]\n[5,0]\n"),
+        (".[-1:][0] | document_index", "0\n0\n"),
+        (
+            ".[:] | .[] | [key, line, document_index]",
+            "[0,1,0]\n[1,2,0]\n[0,4,0]\n[1,5,0]\n",
+        ),
+        (
+            ".[0:2] | .[] | [key, line, document_index]",
+            "[0,1,0]\n[1,2,0]\n[0,4,0]\n[1,5,0]\n",
+        ),
+        (".[5:6] | document_index", "0\n0\n"),
+        (".[5:6] | .[] | document_index", ""),
+        // Computed bounds (including bounds that read `document_index` before detaching).
+        (".[(1+0):] | .[] | document_index", "0\n0\n"),
+        (
+            ".[(1+0):] | .[] | [key, line, document_index]",
+            "[0,2,0]\n[0,5,0]\n",
+        ),
+        (".[(1+0):] | .[0] | document_index", "0\n0\n"),
+        (
+            ".[length - 1:] | .[0] | [line, document_index]",
+            "[2,0]\n[5,0]\n",
+        ),
+        (
+            ".[length - 1:] | .[] | [key, line, document_index]",
+            "[0,2,0]\n[0,5,0]\n",
+        ),
+        (
+            ".[(document_index):] | .[] | [., document_index]",
+            "[\"x\",0]\n[\"y\",0]\n[\"w\",0]\n",
+        ),
+        // Chained slices.
+        (
+            ".[0:2] | .[1:] | .[] | [key, line, document_index]",
+            "[0,2,0]\n[0,5,0]\n",
+        ),
+        (".[0:2] | .[1:] | .[] | document_index", "0\n0\n"),
+        (
+            ".[0:2] | .[1:] | .[0] | [key, line, document_index]",
+            "[0,2,0]\n[0,5,0]\n",
+        ),
+        (".[0:2] | .[1:] | .[0] | document_index", "0\n0\n"),
+        (".[0:2][1:] | .[] | document_index", "0\n0\n"),
+        (".[0:2][1:][0] | document_index", "0\n0\n"),
+        // Parenthesized pipes, recursion, map, parent, key, path, length, select, unions, root var.
+        (
+            "(. | .[1:]) | .[] | [., key, line, document_index]",
+            "[\"y\",0,2,0]\n[\"w\",0,5,0]\n",
+        ),
+        (
+            "(. | .[1:]) | .[0] | [., line, document_index]",
+            "[\"y\",2,0]\n[\"w\",5,0]\n",
+        ),
+        (
+            ".[1:] | .. | [., document_index]",
+            "[[\"y\"],0]\n[\"y\",0]\n[[\"w\"],0]\n[\"w\",0]\n",
+        ),
+        (".[1:] | map(document_index)", "[0]\n[0]\n"),
+        (".[1:] | .[0] | parent | document_index", "0\n0\n"),
+        (".[1:] | .[0] | key | document_index", "0\n0\n"),
+        (".[1:] | .[0] | path | document_index", "0\n0\n"),
+        (".[1:] | length | document_index", "0\n0\n"),
+        (
+            ".[1:] | .[0] | select(document_index == 0)",
+            "\"y\"\n\"w\"\n",
+        ),
+        (".[1:] | .[0] | select(document_index == 1)", ""),
+        (
+            "select(document_index == 1) | .[1:] | .[] | [., document_index]",
+            "[]\n[\"w\",0]\n",
+        ),
+        (
+            "[document_index, (.[1:] | .[0] | document_index), document_index]",
+            "[0,0,0]\n[1,0,1]\n",
+        ),
+        ("(., .[1:]) | document_index", "0\n0\n1\n0\n"),
+        (".[1:] | (document_index, file_index)", "0\n0\n0\n0\n"),
+        (
+            ". as $r | $r[1:] | .[] | [., document_index]",
+            "[\"y\",0]\n[\"w\",0]\n",
+        ),
+        // Non-slice controls keep each document's number.
+        (
+            ".[] | [key, document_index]",
+            "[0,0]\n[1,0]\n[0,1]\n[1,1]\n",
+        ),
+        (".[1] | document_index", "0\n1\n"),
+    ] {
+        let (stdout, stderr, code) = json(filter, D2)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn root_slice_nested_members_and_string_root_slice_8495() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            MAP_IN_ROOT,
+            ".[1:] | .[] | .b | [., line, document_index]",
+            "[2,2,0]\n[4,5,0]\n",
+        ),
+        (
+            MAP_IN_ROOT,
+            ".[1:] | .[0] | .b | [., line, document_index]",
+            "[2,2,0]\n[4,5,0]\n",
+        ),
+        (
+            MAP_IN_ROOT,
+            ".[1:] | .[0].b | [., line, document_index]",
+            "[2,2,0]\n[4,5,0]\n",
+        ),
+        (
+            MAP_IN_ROOT,
+            ".[0:2] | .[] | .[] | [., key, line, document_index]",
+            "[1,\"a\",1,0]\n[2,\"b\",2,0]\n[3,\"a\",4,0]\n[4,\"b\",5,0]\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ".[1:] | .[0] | .[1:] | .[] | [., document_index]",
+            "[50,0]\n[60,0]\n[110,0]\n[120,0]\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ".[1:] | .[0] | .[1:] | document_index",
+            "0\n0\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ".[1:] | .[0] | .[1] | [., document_index]",
+            "[50,0]\n[110,0]\n",
+        ),
+        // Slicing a non-root element keeps the document number.
+        (
+            SEQ_IN_ROOT,
+            ".[1] | .[1:] | .[] | [., document_index]",
+            "[50,0]\n[60,0]\n[110,1]\n[120,1]\n",
+        ),
+        (SEQ_IN_ROOT, ".[1] | .[1:] | document_index", "0\n1\n"),
+        // Root string slice detaches too.
+        (
+            "\"hello\"\n---\n\"world\"\n",
+            ".[1:] | [., document_index]",
+            "[\"ello\",0]\n[\"orld\",0]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn root_slice_multi_file_and_eval_all_8495() -> Result<()> {
+    let mut f1 = NamedTempFile::new()?;
+    let mut f2 = NamedTempFile::new()?;
+    write!(f1, "{D2}")?;
+    write!(f2, "{D2_FILE2}")?;
+    let paths = [f1.path(), f2.path()];
+
+    for (filter, expected) in [
+        (".[1:] | document_index", "0\n0\n0\n0\n"),
+        (".[1:] | file_index", "0\n0\n0\n0\n"),
+        (".[1:] | fi", "0\n0\n0\n0\n"),
+        (".[1:] | filename", "\"\"\n\"\"\n\"\"\n\"\"\n"),
+        (
+            ".[1:] | .[] | [., document_index, file_index, filename]",
+            "[\"y\",0,0,\"\"]\n[\"w\",0,0,\"\"]\n[\"q\",0,0,\"\"]\n[\"s\",0,0,\"\"]\n",
+        ),
+        (
+            ".[1:] | .[0] | [., document_index, file_index, filename]",
+            "[\"y\",0,0,\"\"]\n[\"w\",0,0,\"\"]\n[\"q\",0,0,\"\"]\n[\"s\",0,0,\"\"]\n",
+        ),
+        (
+            ".[1:] | .[] | [., key, document_index, file_index, filename]",
+            "[\"y\",0,0,0,\"\"]\n[\"w\",0,0,0,\"\"]\n[\"q\",0,0,0,\"\"]\n[\"s\",0,0,0,\"\"]\n",
+        ),
+        // Non-slice controls keep document and file index.
+        (
+            ".[1] | [., document_index, file_index]",
+            "[\"y\",0,0]\n[\"w\",1,0]\n[\"q\",0,1]\n[\"s\",1,1]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "no-ea: {filter}"
+        );
+    }
+
+    for (filter, expected) in [
+        (".[1:] | document_index", "0\n0\n0\n0\n"),
+        (".[1:] | file_index", "0\n0\n0\n0\n"),
+        (".[1:] | filename", "\"\"\n\"\"\n\"\"\n\"\"\n"),
+        (
+            ".[1:] | .[] | [., document_index, file_index]",
+            "[\"y\",0,0]\n[\"w\",0,0]\n[\"q\",0,0]\n[\"s\",0,0]\n",
+        ),
+        (
+            ".[1:] | .[0] | [., document_index, file_index]",
+            "[\"y\",0,0]\n[\"w\",0,0]\n[\"q\",0,0]\n[\"s\",0,0]\n",
+        ),
+        (
+            ".[1:] | .[] | [., key, document_index, file_index]",
+            "[\"y\",0,0,0]\n[\"w\",0,0,0]\n[\"q\",0,0,0]\n[\"s\",0,0,0]\n",
+        ),
+        (
+            ".[1:] | (document_index, file_index)",
+            "0\n0\n0\n0\n0\n0\n0\n0\n",
+        ),
+        ("(., .[1:]) | document_index", "0\n1\n0\n1\n0\n0\n0\n0\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &["ea", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "ea: {filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_sequence_slice_keeps_document_and_file_index_8495() -> Result<()> {
+    let mut fn1 = NamedTempFile::new()?;
+    let mut fn2 = NamedTempFile::new()?;
+    write!(fn1, "{NESTED_DOC1}")?;
+    write!(fn2, "{NESTED_DOC2}")?;
+    let paths = [fn1.path(), fn2.path()];
+
+    for (filter, expected) in [
+        (".a[1:] | document_index", "0\n1\n0\n"),
+        (".a[1:] | file_index", "0\n0\n1\n"),
+        (
+            ".a[1:] | .[] | [., document_index, file_index]",
+            "[2,0,0]\n[3,0,0]\n[\"y\",1,0]\n[\"n\",0,1]\n",
+        ),
+        (
+            ".a[1:] | .[0] | [., document_index, file_index]",
+            "[2,0,0]\n[\"y\",1,0]\n[\"n\",0,1]\n",
+        ),
+        (
+            ".a | .[1:] | .[] | [., document_index, file_index]",
+            "[2,0,0]\n[3,0,0]\n[\"y\",1,0]\n[\"n\",0,1]\n",
+        ),
+        (
+            ".a | .[1:] | .[0] | [., document_index, file_index]",
+            "[2,0,0]\n[\"y\",1,0]\n[\"n\",0,1]\n",
+        ),
+        (".a | .[1:] | document_index", "0\n1\n0\n"),
+        (
+            ".a[1:] | .[] | [key, line, document_index, file_index]",
+            "[0,3,0,0]\n[1,4,0,0]\n[0,8,1,0]\n[0,3,0,1]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn root_slice_alias_member_reattaches_on_dereference_8495() -> Result<()> {
+    let mut fa1 = NamedTempFile::new()?;
+    let mut fa2 = NamedTempFile::new()?;
+    write!(fa1, "{ALIAS_DOC1}")?;
+    write!(fa2, "{ALIAS_DOC2}")?;
+    let p1 = fa1.path().to_str().expect("utf-8 temp path");
+    let p2 = fa2.path().to_str().expect("utf-8 temp path");
+    let paths = [fa1.path(), fa2.path()];
+
+    // At the alias node itself, origin stays detached.
+    let (stdout, stderr, code) = run_yq_files(
+        ".[1:] | .[] | [., document_index, file_index, filename]",
+        &paths,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[{\"k\":1},0,0,\"\"]\n[{\"k\":2},0,0,\"\"]\n[{\"k\":3},0,0,\"\"]\n[{\"k\":4},0,0,\"\"]\n",
+            "",
+            0,
+        )
+    );
+
+    // Stepping into `.k` through `*a`/`*b`/`*c`/`*d` jumps back to the anchor in the document tree.
+    let expected_deref =
+        format!("[1,0,0,\"{p1}\"]\n[2,1,0,\"{p1}\"]\n[3,0,1,\"{p2}\"]\n[4,1,1,\"{p2}\"]\n");
+    for filter in [
+        ".[1:] | .[0] | .k | [., document_index, file_index, filename]",
+        "(.[1:] | .[0] | .k) | [., document_index, file_index, filename]",
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected_deref.as_str(), "", 0),
+            "{filter}"
+        );
+    }
+
+    // Non-alias element stays detached; alias element re-attaches.
+    let expected_mixed = format!(
+        "[1,0,0,\"\"]\n[1,0,0,\"{p1}\"]\n[2,0,0,\"\"]\n[2,1,0,\"{p1}\"]\n[3,0,0,\"\"]\n[3,0,1,\"{p2}\"]\n[4,0,0,\"\"]\n[4,1,1,\"{p2}\"]\n"
+    );
+    let (stdout, stderr, code) = run_yq_files(
+        ".[0:2] | .[] | .k | [., document_index, file_index, filename]",
+        &paths,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (expected_mixed.as_str(), "", 0)
+    );
+
+    // Re-attaching inside a sub-expression does not leak out to sibling expressions.
+    let (stdout, stderr, code) = run_yq_files(
+        ".[1:] | .[0] | [., (.k | document_index), document_index]",
+        &paths,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[{\"k\":1},0,0]\n[{\"k\":2},1,0]\n[{\"k\":3},0,0]\n[{\"k\":4},1,0]\n",
+            "",
+            0,
+        )
+    );
+
+    // Array alias inside root sequence.
+    let (stdout, stderr, code) = json(
+        ".[0:2] | .[] | .[0] | [., document_index, line]",
+        ARRAY_ALIAS_DOC,
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[10,0,1]\n[10,0,1]\n[30,0,4]\n[30,1,4]\n", "", 0)
+    );
+    Ok(())
+}

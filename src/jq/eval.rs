@@ -27196,10 +27196,14 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // No ambient origin at all (`-s`, which installs no per-file scope)
         // is `""`, not file 0: yq names no file for a slurped array.
         Builtin::Filename => QueryResult::Owned(OwnedValue::String(
-            super::eval_generic::ambient_file_index()
-                .map(super::eval_generic::filename_of_file)
-                .unwrap_or_default()
-                .into(),
+            if super::eval_generic::ambient_origin_detached() {
+                String::new()
+            } else {
+                super::eval_generic::ambient_file_index()
+                    .map(super::eval_generic::filename_of_file)
+                    .unwrap_or_default()
+            }
+            .into(),
         )),
         Builtin::Shuffle => builtin_shuffle::<W, S>(value, optional),
         Builtin::Pivot => builtin_pivot::<W, S>(value, optional),
@@ -47045,6 +47049,7 @@ pub fn enter_file_index_scope(file_index: usize) -> FileIndexScope {
             document: None,
             document_fallback: None,
             json_sourced: false,
+            detached: false,
         },
     ))
 }
@@ -47241,6 +47246,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 document: Some(*document),
                 document_fallback: None,
                 json_sourced: *json_sourced,
+                detached: false,
             },
         })
         .collect();
