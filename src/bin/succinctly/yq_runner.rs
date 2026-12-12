@@ -10411,7 +10411,10 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     let is_reader = |stage: &Expr| match strip_parens(stage) {
         Expr::Builtin(b) => {
             is_node_metadata_slot(b)
-                || matches!(b, Builtin::Tag | Builtin::PathNoArg | Builtin::Key)
+                || matches!(
+                    b,
+                    Builtin::Tag | Builtin::PathNoArg | Builtin::IsKey | Builtin::Key
+                )
         }
         _ => false,
     };
@@ -13043,6 +13046,7 @@ fn is_node_context_read(b: &Builtin) -> bool {
         b,
         Builtin::Path(_)
             | Builtin::PathNoArg
+            | Builtin::IsKey
             | Builtin::Paths
             | Builtin::PathsFilter(_)
             | Builtin::LeafPaths
@@ -13192,6 +13196,7 @@ fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
                         Builtin::Tag
                             | Builtin::Type
                             | Builtin::PathNoArg
+                            | Builtin::IsKey
                             | Builtin::Key
                             | Builtin::ToString
                             | Builtin::Length

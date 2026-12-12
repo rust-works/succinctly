@@ -700,6 +700,7 @@ fn builtin_settles_wide(builtin: &Builtin, budget: &mut u32, cx: &Ctx<'_>) -> bo
         | Builtin::RecurseCond(_, _)
         | Builtin::RecurseDown
         | Builtin::PathNoArg
+        | Builtin::IsKey
         | Builtin::Parent
         | Builtin::ParentN(_)
         | Builtin::Paths

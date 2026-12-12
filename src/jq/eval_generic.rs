@@ -13897,6 +13897,7 @@ pub(crate) fn resolve_path_context_at<S: EvalSemantics>(
         &PathContextAt {
             key,
             path: &|| Cow::Borrowed(path),
+            at_key: false,
             parent_of: Some(parent_of),
             prefetch: None,
             prefetch_escaped: None,
@@ -14342,7 +14343,11 @@ fn expr_reads_structural_path(expr: &Expr) -> bool {
         matches!(
             e,
             Expr::Builtin(
-                Builtin::Key | Builtin::PathNoArg | Builtin::Parent | Builtin::ParentN(_)
+                Builtin::Key
+                    | Builtin::IsKey
+                    | Builtin::PathNoArg
+                    | Builtin::Parent
+                    | Builtin::ParentN(_)
             )
         )
     })
@@ -29899,7 +29904,11 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         // `c: [10, 20]`), which is what the eager route answered and what
         // the staged fallback below would lose.
         if let Some(root) = cursor {
-            if owned_identity_pipe_enters_at_first(exprs) {
+            // #8585: in yq mode bare `first` on a live cursor yields the key cursor (mapping) or
+            // element-0 cursor (sequence), never an absent position — keep it on the cursor pipe
+            // so `path`/`key`/`is_key`/collection keys/key metadata see the key node directly.
+            let yq_bare_first_head = S::TAG == EvalTag::Yq && starts_with_bare_first(&exprs[0]);
+            if !yq_bare_first_head && owned_identity_pipe_enters_at_first(exprs) {
                 // STYLE-0012: an undecodable node is the decode failure the
                 // whole query answers with (#1755), not something this
                 // route's ambient `?` may swallow -- the same rule the
@@ -43033,7 +43042,7 @@ fn path_context_is_cursor_walkable(expr: &Expr) -> bool {
             Expr::Paren(inner) | Expr::Array(inner) => path_context_is_cursor_walkable(inner),
             Expr::Comma(exprs) => exprs.iter().all(path_context_is_cursor_walkable),
             Expr::Pipe(exprs) => path_context_pipe_is_walkable(exprs),
-            Expr::Builtin(Builtin::PathNoArg | Builtin::Key) => true,
+            Expr::Builtin(Builtin::PathNoArg | Builtin::Key | Builtin::IsKey) => true,
             _ => false,
         }
 }
@@ -43581,10 +43590,17 @@ fn path_context_hop<V: DocumentValue>(
         return Some(pos.clone());
     }
     let (trail, node) = pos.trail.hop(n)?;
+    // A collection key (`{? {q: 1}: x}`, `{? [1]: x}`) is itself a container, so `parent` from
+    // inside it lands back on a key node (`first | .q | parent | is_key` is `true` in yq v4.53.3;
+    // #8585).
+    let at_key = match &node {
+        PathNode::At(c) => matches!(cursor_slot(c), Ok(Some(CursorSlot::Key(_)))),
+        PathNode::Absent | PathNode::Owned(..) => false,
+    };
     Some(PathContextPos {
         node,
         trail,
-        at_key: false,
+        at_key,
         detached_origin: pos.detached_origin,
     })
 }
@@ -46127,6 +46143,7 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::PathNoArg) => {
             Ok(owned(OwnedValue::Array(pos.trail.to_vec().into())))
         }
+        Expr::Builtin(Builtin::IsKey) => Ok(owned(OwnedValue::Bool(pos.at_key))),
         Expr::Builtin(Builtin::Key) if pos.at_key => Ok(None),
         Expr::Builtin(Builtin::Key) => match pos.trail.last_component() {
             // #2801: in yq mode an integer-spelled mapping key (`-3:` included) is an integer
@@ -46428,7 +46445,7 @@ fn path_context_walk_generic<S: EvalSemantics, V: DocumentValue>(
         // string key on a live node is emitted as the key *node* (one
         // sibling hop, still constant) so the metadata builtins after it
         // answer from the key -- see `path_context_emitting_value`.
-        Expr::Builtin(Builtin::PathNoArg | Builtin::Key) => {
+        Expr::Builtin(Builtin::PathNoArg | Builtin::Key | Builtin::IsKey) => {
             match path_context_emitting_value::<S, V>(expr, pos, None) {
                 Ok(Some(item)) => Ok(with_origin_detached(pos.detached_origin, || {
                     sink.push(item)
@@ -47385,27 +47402,52 @@ fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSl
     slot_memo::note_parent_valued();
     let parent_value = parent.value();
     if let Some(fields) = parent_value.as_object() {
-        if C::RESUMABLE_ELEMENT_SCAN {
-            return member_slot_resumable(c, parent, &fields);
-        }
-        let mut f = fields.clone();
-        while let Some((field, rest)) = f.uncons() {
-            let is_value = field.value_cursor.same_node(c);
-            if is_value || field.key_cursor.same_node(c) {
-                let Some(key) = key_display_string(&field.key) else {
-                    return Err(fields.malformed_member_error());
-                };
-                let key = OwnedValue::String(key.into_owned().into());
-                return Ok(Some(if is_value {
-                    CursorSlot::Value {
-                        key,
-                        key_cursor: field.key_cursor,
-                    }
-                } else {
-                    CursorSlot::Key(key)
-                }));
+        let found = if C::RESUMABLE_ELEMENT_SCAN {
+            member_slot_resumable(c, parent, &fields)?
+        } else {
+            let mut found = None;
+            let mut f = fields.clone();
+            while let Some((field, rest)) = f.uncons() {
+                let is_value = field.value_cursor.same_node(c);
+                if is_value
+                    || field.key_cursor.same_node(c)
+                    || field.key_cursor.is_key_wrapper_of(c)
+                {
+                    let Some(key) = key_display_string(&field.key) else {
+                        return Err(fields.malformed_member_error());
+                    };
+                    let key = OwnedValue::String(key.into_owned().into());
+                    found = Some(if is_value {
+                        CursorSlot::Value {
+                            key,
+                            key_cursor: field.key_cursor,
+                        }
+                    } else {
+                        CursorSlot::Key(key)
+                    });
+                    break;
+                }
+                f = rest;
             }
-            f = rest;
+            found
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        // #8585: a raw `<<` merge key (reached via bare `first`) is omitted by merge-resolved
+        // `as_object()`, so check `as_object_listed()` only on a miss.
+        if let Some(mut listed) = parent_value.as_object_listed() {
+            while let Some((field, rest)) = listed.uncons() {
+                if field.key_cursor.same_node(c) || field.key_cursor.is_key_wrapper_of(c) {
+                    let Some(key) = key_display_string(&field.key) else {
+                        return Err(listed.malformed_member_error());
+                    };
+                    return Ok(Some(CursorSlot::Key(OwnedValue::String(
+                        key.into_owned().into(),
+                    ))));
+                }
+                listed = rest;
+            }
         }
         Ok(None)
     } else if let Some(elements) = parent_value.as_array() {
@@ -47766,7 +47808,7 @@ fn member_slot_resumable<C: DocumentCursor>(
     while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
         slot_memo::note_scanned();
         let is_value = value_cursor.same_node(c);
-        if is_value || key_cursor.same_node(c) {
+        if is_value || key_cursor.same_node(c) || key_cursor.is_key_wrapper_of(c) {
             if scanned >= SLOT_MEMO_MIN_SCAN {
                 remember_member(document, parent_id, &value_cursor, None);
             }
@@ -47965,10 +48007,12 @@ fn cursor_path_ancestors_members_for<S: EvalSemantics, C: DocumentCursor>(
         }
         let key = match slot {
             CursorSlot::Value { key, key_cursor } => retype_member_key(retype, key, &key_cursor),
-            // The climb stands on the key node itself, so `cur` is its cursor.
+            // A key node's own path component in yq is the raw string spelling, never retyped to
+            // an integer (`{1: x}` -> `first | path` and `.[1] | key | path` are both `["1"]`,
+            // while `.[1] | path` is `[1]`; yq v4.53.3, #8585).
             CursorSlot::Key(key) => {
                 at_key |= first;
-                retype_member_key(retype, key, &cur)
+                key
             }
             CursorSlot::Element(index) => OwnedValue::Int(index),
         };
@@ -48426,6 +48470,7 @@ fn path_context_single_native(expr: &Expr) -> bool {
         Expr::FirstExpr(inner) | Expr::LastExpr(inner) => path_context_single_native(inner),
         Expr::Builtin(
             Builtin::Key
+            | Builtin::IsKey
             | Builtin::Parent
             | Builtin::PathNoArg
             | Builtin::FileIndex
@@ -48901,7 +48946,11 @@ fn path_context_resolvable(expr: &Expr, admits: ResolveAdmits) -> bool {
     let sub = |e: &Expr| path_context_resolvable(e, admits);
     match expr {
         Expr::Builtin(
-            Builtin::Key | Builtin::PathNoArg | Builtin::FileIndex | Builtin::Filename,
+            Builtin::Key
+            | Builtin::IsKey
+            | Builtin::PathNoArg
+            | Builtin::FileIndex
+            | Builtin::Filename,
         ) => true,
         // #2472: a node, not a constant -- resolvable only where the caller
         // carries the identity to climb.
@@ -49398,6 +49447,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
         &PathContextAt {
             key: pos.trail.last_component(),
             path: &|| Cow::Owned(pos.trail.to_vec()),
+            at_key: pos.at_key,
             parent_of: None,
             prefetch: None,
             prefetch_escaped: None,
@@ -49424,6 +49474,7 @@ struct PathContextAt<'a> {
     /// `key`-only read cost O(depth) per evaluation. A caller already holding
     /// a slice lends it (`Cow::Borrowed`).
     path: &'a dyn Fn() -> Cow<'a, [OwnedValue]>,
+    at_key: bool,
     parent_of: Option<&'a dyn Fn(usize) -> Result<Option<OwnedValue>, EvalError>>,
     /// spine 2416 (identity pass): what to do with a sub-expression whose
     /// reads the rewrite cannot resolve -- a pipe that moves before it reads
@@ -49478,6 +49529,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         Expr::Builtin(Builtin::PathNoArg) => {
             Expr::tracked_value(OwnedValue::array_from(path().iter().cloned().collect()))
         }
+        Expr::Builtin(Builtin::IsKey) => Expr::tracked_value(OwnedValue::Bool(at.at_key)),
         // The position's own file, read from the absolute `path` (`file_index_for_path`): the generic
         // route carries a file-origin table (`with_file_origin`, spine 2416 step 5), which is what
         // this reads, since the identity pass resolves a handler's read here too
@@ -50553,6 +50605,75 @@ fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
     GenericResult::Owned(OwnedValue::Object(result_map.into()))
 }
 
+/// #8585: yq's `map_values(first)` over a document mapping or sequence, evaluated on each member's
+/// live cursor so collection keys (`{? {q: 1}: x}`) are preserved as their collection value rather
+/// than stringified to `""` by an eager container materialization. Declines on duplicate keys or
+/// non-containers so the general path handles shadow preservation and yq's scalar no-op.
+#[inline(never)]
+fn yq_map_values_first_of_document<S: EvalSemantics, V: DocumentValue>(
+    value: &V,
+    cursor: Option<V::Cursor>,
+) -> Option<GenericResult<V>> {
+    let cursor = cursor?;
+    let first_of = |member: V, member_cursor: V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
+        match eval_builtin::<S, V>(&Builtin::First, member, false, Some(member_cursor)) {
+            GenericResult::OneCursor(kc) => Ok(Some(to_owned_cursor::<S, _>(&kc)?)),
+            GenericResult::Owned(o) => Ok(Some(o)),
+            GenericResult::None => Ok(Some(to_owned_cursor::<S, _>(&member_cursor)?)),
+            GenericResult::Error(e) => Err(e),
+            _ => Ok(None),
+        }
+    };
+    if let Some(fields) = value.as_object() {
+        if let Err(e) = validate_cursor::<S, _>(&cursor) {
+            return Some(GenericResult::Error(e));
+        }
+        let walk = match effective_fields_checked_iter(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+            Ok(walk) => walk,
+            Err(e) => return Some(GenericResult::Error(e)),
+        };
+        let mut result_map = FieldMap::with_capacity(walk.len());
+        let mut guard = DisplayKeyGuard::default();
+        for field in walk {
+            let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
+                return Some(GenericResult::Error(fields.malformed_member_error()));
+            };
+            let key = key.into_owned();
+            if result_map.contains_key(&key) {
+                return None;
+            }
+            let val = match first_of(field.value, field.value_cursor) {
+                Ok(Some(v)) => v,
+                Ok(None) => return None,
+                Err(e) => return Some(GenericResult::Error(e)),
+            };
+            if !guard.check(&result_map, &key, is_fallback) {
+                return Some(GenericResult::Error(EvalError::colliding_display_key(&key)));
+            }
+            result_map.insert(key, val);
+        }
+        return Some(GenericResult::Owned(OwnedValue::Object(result_map.into())));
+    }
+    if let Some(elements) = value.as_array() {
+        if let Err(e) = validate_cursor::<S, _>(&cursor) {
+            return Some(GenericResult::Error(e));
+        }
+        let mut items = Vec::new();
+        let mut rest = elements;
+        while let Some((elem_cursor, next)) = rest.uncons_cursor() {
+            let val = match first_of(elem_cursor.value(), elem_cursor) {
+                Ok(Some(v)) => v,
+                Ok(None) => return None,
+                Err(e) => return Some(GenericResult::Error(e)),
+            };
+            items.push(val);
+            rest = next;
+        }
+        return Some(GenericResult::Owned(OwnedValue::Array(items.into())));
+    }
+    None
+}
+
 /// The scalar node at `cursor` as yq's `omit`/`pick` compare it (#8262), or `None` for an alias or
 /// a collection, which no scalar key matches. A plain scalar is its source text under its explicit
 /// tag or the tag the text resolves to; any other is its value, under its explicit tag if it has
@@ -50918,13 +51039,30 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
         if S::TAG == EvalTag::Yq
             && matches!(family, MapFamily::Map)
             && cursor.is_some()
-            && needs_path_context(f)
-            && !crate::jq::eval::needs_path_context_outside_errors(f)
+            && ((needs_path_context(f) && !crate::jq::eval::needs_path_context_outside_errors(f))
+                || crate::jq::walk::contains_builtin(f, |b| matches!(b, Builtin::First)))
             && (value.as_object().is_some_and(|m| !m.is_empty())
                 || value.as_array().is_some_and(|a| !a.is_empty()))
         {
-            let collected = Expr::array(Expr::pipe(vec![Expr::Iterate, f.clone()]));
+            let mut stages = vec![Expr::Iterate];
+            match strip_parens(f) {
+                Expr::Pipe(inner) => stages.extend(inner.iter().cloned()),
+                other => stages.push(other.clone()),
+            }
+            let collected = Expr::array(Expr::pipe(stages));
             return eval_single::<S, V>(&collected, value, optional, cursor);
+        }
+        // #8585: yq's `map_values(first)` over a live container runs bare `first` on each member
+        // cursor so collection keys (`{? {q: 1}: x}`) are preserved instead of stringified to `""`
+        // by an eager container materialization.
+        if S::TAG == EvalTag::Yq
+            && matches!(family, MapFamily::MapValues)
+            && matches!(strip_parens(f), Expr::Builtin(Builtin::First))
+            && cursor.is_some()
+        {
+            if let Some(answer) = yq_map_values_first_of_document::<S, V>(&value, cursor) {
+                return answer;
+            }
         }
     }
     // #2471 (gate reason 1 of spine 2416): a map-family body that reads path
@@ -52114,9 +52252,13 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             },
         ),
 
-        // #8464: yq's bare `first` is its own operator, not jq's `.[0]`: a non-empty sequence answers
-        // its element 0, a mapping its first key, and anything else nothing.
+        // #8464/#8585: yq's bare `first` is its own operator, not jq's `.[0]`: a non-empty
+        // sequence answers its element 0, a mapping its first key node, and anything else
+        // (including an alias node, v4.53.3) nothing.
         Builtin::First if S::TAG == EvalTag::Yq => {
+            if cursor.as_ref().is_some_and(DocumentCursor::is_alias) {
+                return GenericResult::None;
+            }
             if let Some(elements) = value.as_array() {
                 if let Err(err) = empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
                     return GenericResult::Error(err);
@@ -53069,6 +53211,11 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 Err(e) => GenericResult::Error(e),
             }
         }
+        Builtin::IsKey if cursor.is_some() => match cursor_slot(&cursor.expect("guarded")) {
+            Ok(Some(CursorSlot::Key(_))) => GenericResult::Owned(OwnedValue::Bool(true)),
+            Ok(_) => GenericResult::Owned(OwnedValue::Bool(false)),
+            Err(e) => GenericResult::Error(e),
+        },
         Builtin::Parent if cursor.is_some() => cursor
             .expect("guarded")
             .document_parent()
@@ -53637,8 +53784,23 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     /// *positioned at* the key node has that key (`.a.b | key | tostring |
     /// key` is `"b"` in yq v4.53.3), whereas the live key node itself has
     /// none -- that is `key_node` above, and `cursor_key`'s own answer.
-    fn key(&self) -> Result<Option<OwnedValue>, EvalError> {
+    /// Whether this identity currently stands on a mapping key node (#8585): either explicitly
+    /// flagged by `key`/yq `first` (`self.key_node`), or an unrebuilt live cursor whose document
+    /// slot is `CursorSlot::Key`.
+    fn is_key_node(&self) -> Result<bool, EvalError> {
         if self.key_node {
+            return Ok(true);
+        }
+        if self.exact && self.ancestors.is_empty() {
+            if let Some(c) = self.base {
+                return Ok(matches!(cursor_slot(&c)?, Some(CursorSlot::Key(_))));
+            }
+        }
+        Ok(false)
+    }
+
+    fn key(&self) -> Result<Option<OwnedValue>, EvalError> {
+        if self.is_key_node()? {
             return Ok(None);
         }
         match self.ancestors.last() {
@@ -54103,7 +54265,7 @@ fn owned_identity_rule(stage: &Expr) -> Option<OwnedIdentityRule> {
             // sending the whole pipe to the eager evaluator. `key` alone
             // carries the key-node flag; see `OwnedIdentityRule::KeyNode`.
             Builtin::Key => KeyNode,
-            Builtin::PathNoArg | Builtin::FileIndex | Builtin::Filename => Keeps,
+            Builtin::PathNoArg | Builtin::IsKey | Builtin::FileIndex | Builtin::Filename => Keeps,
             Builtin::Map(_) | Builtin::Filter(_) => DetachesContainer,
             // `min_by`/`max_by` pick a child exactly as `min`/`max` do
             // (jq-only; the model is the captured `min`/`max` rule).
@@ -54151,6 +54313,15 @@ pub(super) fn strip_parens(mut expr: &Expr) -> &Expr {
         expr = inner;
     }
     expr
+}
+
+/// Whether `expr` begins with bare `first` (peeling parens and nested pipes; #8585).
+fn starts_with_bare_first(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Builtin(Builtin::First) => true,
+        Expr::Pipe(inner) => inner.first().is_some_and(starts_with_bare_first),
+        _ => false,
+    }
 }
 
 /// Peel any enclosing `Expr::Paren` and `Expr::Optional` wrappers off `expr`, returning the inner
@@ -54354,7 +54525,11 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             // path-context read is answered from the identity rather than
             // ending the pipe here.
             Expr::Builtin(
-                Builtin::Key | Builtin::PathNoArg | Builtin::FileIndex | Builtin::Filename,
+                Builtin::Key
+                | Builtin::IsKey
+                | Builtin::PathNoArg
+                | Builtin::FileIndex
+                | Builtin::Filename,
             ) => {}
             Expr::Builtin(Builtin::Parent) => {}
             // spine 2416 (walk residue): `n` is a value read at this
@@ -54738,7 +54913,13 @@ fn owned_identity_leaving_stage_supported(stage: &Expr) -> bool {
 fn owned_identity_emits_position(stage: &Expr) -> bool {
     matches!(
         strip_parens(stage),
-        Expr::Builtin(Builtin::Key | Builtin::PathNoArg | Builtin::FileIndex | Builtin::Filename)
+        Expr::Builtin(
+            Builtin::Key
+                | Builtin::IsKey
+                | Builtin::PathNoArg
+                | Builtin::FileIndex
+                | Builtin::Filename,
+        )
     )
 }
 
@@ -54876,6 +55057,28 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::GetPath(path_expr)) => {
             owned_identity_getpath_step::<S, V>(path_expr, value, id, optional, out)
         }
+        // #8464/#8585: yq's bare `first` on an owned value is element 0 of a non-empty array,
+        // the first key (as a key node) of a non-empty object, and nothing on anything else.
+        Expr::Builtin(Builtin::First) if S::TAG == EvalTag::Yq => match value {
+            OwnedValue::Array(items) if !items.is_empty() => owned_identity_step::<S, V>(
+                &Expr::Index { idx: 0, key: None },
+                value,
+                id,
+                optional,
+                out,
+            ),
+            OwnedValue::Object(fields) => {
+                if let Some((first_key, _)) = fields.iter().next() {
+                    let key_val = OwnedValue::String(first_key.clone().into());
+                    let vid = id
+                        .child(&Rc::new(value.clone()), key_val.clone())
+                        .with_key_node(true);
+                    out.push((key_val, vid));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        },
         // spine 2416 (walk residue): the navigation `first`/`last`/`nth(n)`
         // desugar to -- see `owned_identity_nav_supported`.
         Expr::Builtin(Builtin::First) => owned_identity_step::<S, V>(
@@ -55007,11 +55210,13 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
     }
     let key = id.key()?;
     let path = id.path()?;
+    let at_key = id.is_key_node()?;
     path_context_resolve_constants::<S>(
         expr,
         &PathContextAt {
             key: key.as_ref(),
             path: &|| Cow::Borrowed(path.as_slice()),
+            at_key,
             // A computed component keeps the constant-only gate
             // ([`owned_identity_component_supported`]), so no `parent` can
             // appear in one.
@@ -56106,7 +56311,7 @@ fn yq_body_reads_only_var_position(body: &Expr, var: &str) -> bool {
                 if is_var(&pair[0])
                     && matches!(
                         unwrap_paren(&pair[1]),
-                        Expr::Builtin(Builtin::PathNoArg | Builtin::Key)
+                        Expr::Builtin(Builtin::PathNoArg | Builtin::IsKey | Builtin::Key)
                     )
                 {
                     placed.push(unwrap_paren(&pair[0]) as *const Expr);
@@ -56245,7 +56450,7 @@ fn yq_union_placed_leaves(stages: &[Expr], at: usize) -> Vec<bool> {
     let reads_position = matches!(
         stages.get(at + 1).map(unwrap_paren),
         Some(Expr::Builtin(
-            Builtin::PathNoArg | Builtin::Key | Builtin::Parent
+            Builtin::PathNoArg | Builtin::IsKey | Builtin::Key | Builtin::Parent,
         ))
     );
     if !reads_position {
@@ -57529,11 +57734,13 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         }
         caught
     };
+    let at_key = id.is_key_node()?;
     path_context_resolve_constants::<S>(
         stage,
         &PathContextAt {
             key: key.as_ref(),
             path: &|| Cow::Borrowed(path.as_slice()),
+            at_key,
             parent_of: Some(&parent_of),
             prefetch: Some(&prefetch),
             prefetch_escaped: Some(&prefetch_escaped),
@@ -58191,7 +58398,17 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             Ok(path) => eval_owned_identity_stages::<S, V>(
                 rest,
                 Cow::Owned(OwnedValue::array_from(path)),
-                id.without_meta(),
+                id.rebuilt().without_meta().with_key_node(false),
+                optional,
+                tail,
+            ),
+            Err(e) => Flow::Escaped(Control::Error(e)),
+        },
+        Expr::Builtin(Builtin::IsKey) => match id.is_key_node() {
+            Ok(is_key) => eval_owned_identity_stages::<S, V>(
+                rest,
+                Cow::Owned(OwnedValue::Bool(is_key)),
+                id.rebuilt().without_meta().with_key_node(false),
                 optional,
                 tail,
             ),
@@ -61561,6 +61778,7 @@ mod tests {
                 &PathContextAt {
                     key: Some(&key),
                     path: &|| Cow::Borrowed(path.as_slice()),
+                    at_key: false,
                     parent_of: None,
                     prefetch: None,
                     prefetch_escaped: None,
