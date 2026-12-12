@@ -196,12 +196,33 @@ const NON_FOLD_AS_ERROR_ROWS: &[&str] = &[
     ".[0] >= .[1] as $x | $x",
     ".[0] line_comment = \"a\" as $x | $x",
     ".[0] line_comment |= \"a\" as $x | $x",
+    ".[0] head_comment = \"a\" as $x | $x",
+    ".[0] head_comment |= \"a\" as $x | $x",
+    ".[0] foot_comment = \"a\" as $x | $x",
+    ".[0] foot_comment |= \"a\" as $x | $x",
     ".[0] comments = \"a\" as $x | $x",
+    ".[0] comments |= \"a\" as $x | $x",
     ".[0] tag = \"!!str\" as $x | $x",
     ".[0] tag |= \"!!str\" as $x | $x",
     ".[0] style = \"double\" as $x | $x",
+    ".[0] style |= \"double\" as $x | $x",
     ".[0] anchor = \"a\" as $x | $x",
+    ".[0] anchor |= \"a\" as $x | $x",
     ".[0] alias = \"a\" as $x | $x",
+    ".[0] alias |= \"a\" as $x | $x",
+    // Chained precedence-40 RHS on metadata assignments (`=` and `|=`).
+    ".[0] line_comment = \"a\" == \"b\" as $x | $x",
+    ".[0] head_comment = \"a\" == \"b\" as $x | $x",
+    ".[0] foot_comment = \"a\" == \"b\" as $x | $x",
+    ".[0] comments = \"a\" == \"b\" as $x | $x",
+    ".[0] tag = \"!!str\" == \"a\" as $x | $x",
+    ".[0] style = \"double\" == \"a\" as $x | $x",
+    ".[0] anchor = \"a\" == \"b\" as $x | $x",
+    ".[0] alias = \"a\" == \"b\" as $x | $x",
+    ".[0] line_comment = .[1] = \"a\" as $x | $x",
+    ".[0] tag = .[1] = \"a\" as $x | $x",
+    ".[0] line_comment |= \"a\" == \"b\" as $x | $x",
+    ".[0] tag |= \"!!str\" == \"a\" as $x | $x",
     ".[0] = .[1] = 9 as $x | $x",
     ".[0] = .[1] as $a as $b | $a",
     ".[0] = 1 as $x = 2",
@@ -209,8 +230,22 @@ const NON_FOLD_AS_ERROR_ROWS: &[&str] = &[
     ".[0] = .[1] as $x",
     ".[0] = error(\"rhs\") as $x | $x",
     "select(false) == 1 as $x | $x",
-    "select(false) tag = \"!!str\" as $x | $x",
     "select(false) line_comment = \"a\" as $x | $x",
+    "select(false) head_comment = \"a\" as $x | $x",
+    "select(false) foot_comment = \"a\" as $x | $x",
+    "select(false) comments = \"a\" as $x | $x",
+    "select(false) tag = \"!!str\" as $x | $x",
+    "select(false) style = \"a\" as $x | $x",
+    "select(false) anchor = \"a\" as $x | $x",
+    "select(false) alias = \"a\" as $x | $x",
+    // Non-comment metadata `=` evaluates RHS before LHS in yq v4.53.3.
+    "error(\"lhs\") tag = \"a\" as $x | $x",
+    "error(\"lhs\") style = \"a\" as $x | $x",
+    "error(\"lhs\") anchor = \"a\" as $x | $x",
+    "error(\"lhs\") alias = \"a\" as $x | $x",
+    // Re-emits behind an empty context (`select(false)`).
+    ".[] | select(false) | (.[0] tag = \"!!str\" as $x | $x)",
+    ".[] | select(false) | (.[0] line_comment = \"a\" as $x | $x)",
     ".[0] = .[1] as $x | $x | . + 1",
     ". | .[0] = .[1] as $x | $x",
     ".x = 1 as $y | {($y): 1}",
@@ -246,13 +281,58 @@ fn non_fold_as_after_precedence_forty_op_raises_8003() -> Result<()> {
             "{filter} {args:?} on {input:?}"
         );
     }
-    // LHS error runs before RHS `as` error on `=`.
-    let (stdout, stderr, code) =
-        run_yq_stdin_with_stderr("error(\"lhs\") = 1 as $x | $x", INPUT, JSON)?;
-    assert_eq!(
-        (stdout.as_str(), stderr.trim_end(), code),
-        ("", "Error: lhs", 1)
-    );
+    // LHS error runs before RHS `as` error on `=`, comment `=`, all metadata `|=`, and when a
+    // non-comment metadata `=`'s RHS yields nothing (`select(false) = ...`).
+    for filter in [
+        "error(\"lhs\") = 1 as $x | $x",
+        "error(\"lhs\") line_comment = \"a\" as $x | $x",
+        "error(\"lhs\") head_comment = \"a\" as $x | $x",
+        "error(\"lhs\") foot_comment = \"a\" as $x | $x",
+        "error(\"lhs\") comments = \"a\" as $x | $x",
+        "error(\"lhs\") line_comment |= \"a\" as $x | $x",
+        "error(\"lhs\") head_comment |= \"a\" as $x | $x",
+        "error(\"lhs\") foot_comment |= \"a\" as $x | $x",
+        "error(\"lhs\") comments |= \"a\" as $x | $x",
+        "error(\"lhs\") tag |= \"a\" as $x | $x",
+        "error(\"lhs\") style |= \"a\" as $x | $x",
+        "error(\"lhs\") anchor |= \"a\" as $x | $x",
+        "error(\"lhs\") alias |= \"a\" as $x | $x",
+        "error(\"lhs\") tag = select(false) = \"a\" as $x | $x",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, INPUT, JSON)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), code),
+            ("", "Error: lhs", 1),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Undefined function calls inside discarded subexpressions of a malformed precedence-40 `ireduce`
+/// or nested `as` are still rejected by the resolver (even behind a short-circuited `false and`),
+/// matching yq v4.53.3's compile-time lexer rejection.
+#[test]
+fn undefined_functions_in_discarded_subexprs_still_raise_8003() -> Result<()> {
+    for filter in [
+        "false and (.[0] = .[] as $x ireduce (0; nope))",
+        "false and (.[0] = .[] as $x ireduce (nope; .))",
+        "false and (.[0] = nope as $x | $x)",
+        "false and (.[0] = 1 as nope | $x)",
+        "nope = .[] as $x ireduce (0; .)",
+        "false and (nope = .[] as $x ireduce (0; .))",
+        "false and (nope line_comment = \"a\" as $x | $x)",
+        "false and (nope tag = \"!!str\" as $x | $x)",
+        "false and (nope line_comment |= \"a\" as $x | $x)",
+        "false and (nope tag |= \"!!str\" as $x | $x)",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, INPUT, JSON)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.lines().next(), code),
+            ("", Some("Error: nope/0 is not defined"), 1),
+            "{filter}"
+        );
+    }
     Ok(())
 }
 
@@ -321,7 +401,19 @@ const ACCEPTED_ROWS: &[(&str, &str, &str)] = &[
     ("select(false) += 1 as $x | $x", INPUT, ""),
     ("select(false) -= 1 as $x | $x", INPUT, ""),
     ("select(false) line_comment |= \"a\" as $x | $x", INPUT, ""),
+    ("select(false) head_comment |= \"a\" as $x | $x", INPUT, ""),
+    ("select(false) foot_comment |= \"a\" as $x | $x", INPUT, ""),
+    ("select(false) comments |= \"a\" as $x | $x", INPUT, ""),
     ("select(false) tag |= \"!!str\" as $x | $x", INPUT, ""),
+    ("select(false) style |= \"a\" as $x | $x", INPUT, ""),
+    ("select(false) anchor |= \"a\" as $x | $x", INPUT, ""),
+    ("select(false) alias |= \"a\" as $x | $x", INPUT, ""),
+    (
+        ".[0] line_comment = select(false) = \"a\" as $x | $x",
+        INPUT,
+        "",
+    ),
+    (".[0] tag = select(false) = \"a\" as $x | $x", INPUT, ""),
 ];
 
 #[test]
@@ -331,6 +423,11 @@ fn valid_forms_and_short_circuits_still_succeed_8003() -> Result<()> {
         assert_eq!(code, 0, "{filter}: {stderr}");
         assert_eq!(stdout, expected, "{filter}");
     }
+    // A chained comparison without `as` on a metadata assignment's RHS still writes the metadata.
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(".[0] line_comment = \"a\" == \"b\"", INPUT, &[])?;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "[1, # false\n  2]\n");
     Ok(())
 }
 
