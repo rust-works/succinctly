@@ -1674,6 +1674,14 @@ pub trait DocumentValue: Sized + Clone {
         key_display_string_kind(self)
     }
 
+    /// Like [`display_key_kind`](Self::display_key_kind), but returns `Err(reason)` when the key
+    /// is a string (or alias to a string) whose bytes fail to decode, instead of substituting a
+    /// fallback spelling (#8511). Complex YAML keys still return `Ok(Some(("", true)))` so
+    /// [`DisplayKeyGuard`] continues to catch colliding complex keys.
+    fn display_key_kind_checked(&self) -> Result<Option<(Cow<'_, str>, bool)>, &'static str> {
+        self.decoded_key_str().map(|opt| opt.map(|k| (k, false)))
+    }
+
     /// The text a key reads as when its bytes do not decode but the document's reader substitutes
     /// them (yq's JSON reader turns each invalid byte into U+FFFD, #4536), or `None` for a key that
     /// decodes, or one that stays undecodable. A `keys` element made of such a key's cursor would
@@ -2721,16 +2729,26 @@ impl DisplayKeyGuard {
 /// `yq_runner.rs` `--input-format json` bridge (`pub` for that reason,
 /// same as [`DisplayKeyGuard`] and [`key_display_string`] before it) -- one
 /// definition rather than a sixth hand-copied guard-and-raise sequence.
-pub fn resolve_display_key<V: DocumentValue, M: KeyedMap + ?Sized>(
+pub fn resolve_display_key<S: EvalSemantics, V: DocumentValue, M: KeyedMap + ?Sized>(
     key: &V,
     map: &M,
     guard: &mut DisplayKeyGuard,
 ) -> Result<Option<String>, EvalError> {
-    // `display_key_kind`, not `key_display_string_kind`: only a map build
-    // needs a YAML complex key flagged as a fallback (#2519) -- see the
-    // trait method for why the read-only walks keep the narrower flag.
-    let Some((key, is_fallback)) = key.display_key_kind() else {
-        return Ok(None);
+    // `display_key_kind` / `display_key_kind_checked`, not `key_display_string_kind`: only a map
+    // build needs a YAML complex key flagged as a fallback (#2519) -- see the trait method for why
+    // the read-only walks keep the narrower flag. Under `S::RAISE_ON_UNDECODABLE_KEY` (yq mode,
+    // #8511), a decode failure raises instead of substituting a fallback spelling.
+    let (key, is_fallback) = if S::RAISE_ON_UNDECODABLE_KEY {
+        match key.display_key_kind_checked() {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(None),
+            Err(reason) => return Err(EvalError::decode_failure(reason)),
+        }
+    } else {
+        let Some(pair) = key.display_key_kind() else {
+            return Ok(None);
+        };
+        pair
     };
     let key = key.into_owned();
     if !guard.check(map, &key, is_fallback) {
@@ -5627,7 +5645,7 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     /// `Self::Value::Cursor`, which it does not. `F` is inferred from
     /// `fields`, so call sites lose the fully-qualified
     /// `::<<C::Value as DocumentValue>::Fields>` spelling entirely.
-    pub fn checked_key<F, M: KeyedMap + ?Sized>(
+    pub fn checked_key<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
         &self,
         fields: &F,
         map: &M,
@@ -5637,7 +5655,7 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     where
         F: DocumentFields<Value = V, Cursor = C>,
     {
-        checked_cursors_key(
+        checked_cursors_key::<S, F, M>(
             &self.key,
             &self.key_cursor,
             Some(&self.value),
@@ -5661,7 +5679,7 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     /// members precede this one. STYLE-0013:
     /// the delimiter half is [`delimiters_ok`](Self::delimiters_ok), not a
     /// copy.
-    pub fn checked_key_lazy<F>(
+    pub fn checked_key_lazy<S: EvalSemantics, F>(
         &self,
         fields: &F,
         first: impl FnOnce() -> Option<F>,
@@ -5671,7 +5689,7 @@ impl<V: DocumentValue, C: DocumentCursor> DocumentField<V, C> {
     where
         F: DocumentFields<Value = V, Cursor = C>,
     {
-        checked_cursors_key_lazy(
+        checked_cursors_key_lazy::<S, F>(
             &self.key,
             &self.key_cursor,
             Some(&self.value),
@@ -5701,7 +5719,7 @@ pub fn member_delimiters_ok<F: DocumentFields>(
 /// ([`DocumentFields::uncons_cursors`]) rather than a [`DocumentField`] (#8350).
 #[inline]
 #[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `DocumentField::checked_key` unpacked onto cursors so callers avoid building the 152-byte `DocumentField` (#8350)
-pub fn checked_cursors_key<F, M: KeyedMap + ?Sized>(
+pub fn checked_cursors_key<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
     key: &F::Value,
     key_cursor: &F::Cursor,
     value: Option<&F::Value>,
@@ -5714,7 +5732,7 @@ pub fn checked_cursors_key<F, M: KeyedMap + ?Sized>(
 where
     F: DocumentFields,
 {
-    let resolved = checked_member_key(key, fields, map, guard)?;
+    let resolved = checked_member_key::<S, F, M>(key, fields, map, guard)?;
     if !member_delimiters_ok::<F>(key, key_cursor, value, value_cursor, is_first) {
         return Err(fields.malformed_member_error());
     }
@@ -5725,7 +5743,7 @@ where
 /// ([`DocumentFields::uncons_cursors`]) rather than a [`DocumentField`] (#8350).
 #[inline]
 #[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `DocumentField::checked_key_lazy` unpacked onto cursors so callers avoid building the 152-byte `DocumentField` (#8350)
-pub fn checked_cursors_key_lazy<F>(
+pub fn checked_cursors_key_lazy<S: EvalSemantics, F>(
     key: &F::Value,
     key_cursor: &F::Cursor,
     value: Option<&F::Value>,
@@ -5738,7 +5756,7 @@ pub fn checked_cursors_key_lazy<F>(
 where
     F: DocumentFields,
 {
-    ledger.admit(key, first, consumed, fields)?;
+    ledger.admit::<S, F>(key, first, consumed, fields)?;
     if !member_delimiters_ok::<F>(key, key_cursor, value, value_cursor, consumed == 0) {
         return Err(fields.malformed_member_error());
     }
@@ -5747,12 +5765,12 @@ where
 
 /// The key half of [`DocumentField::checked_key`], with no delimiter check.
 ///
-/// A member's display key under the #1642 collision rules, or the
-/// malformed-member error for a key that will not stringify at all (#1194).
-/// One definition for `checked_key` and for the walks that read a member as
-/// `(key, value, cursor)` ([`DocumentFields::try_for_each_member`]) because
-/// their format checks no delimiters (#2664).
-pub fn checked_member_key<F, M: KeyedMap + ?Sized>(
+/// A member's display key under the #1642 collision rules (or raising on a decode failure when
+/// `S::RAISE_ON_UNDECODABLE_KEY`, #8511), or the malformed-member error for a key that will not
+/// stringify at all (#1194). One definition for `checked_key` and for the walks that read a
+/// member as `(key, value, cursor)` ([`DocumentFields::try_for_each_member`]) because their format
+/// checks no delimiters (#2664).
+pub fn checked_member_key<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
     key: &F::Value,
     fields: &F,
     map: &M,
@@ -5761,7 +5779,7 @@ pub fn checked_member_key<F, M: KeyedMap + ?Sized>(
 where
     F: DocumentFields,
 {
-    resolve_display_key(key, map, guard)?.ok_or_else(|| fields.malformed_member_error())
+    resolve_display_key::<S, _, _>(key, map, guard)?.ok_or_else(|| fields.malformed_member_error())
 }
 
 /// The #1642 key-collision bookkeeping of an object walk that keeps none of
@@ -5793,15 +5811,24 @@ impl LazyKeyLedger {
     /// `display_key_kind`, not `key_display_string_kind`: the object this
     /// mirrors is `to_owned_cursor`'s, whose map build also flags a YAML
     /// complex key as a fallback (#2519).
-    fn admit<F: DocumentFields>(
+    fn admit<S: EvalSemantics, F: DocumentFields>(
         &mut self,
         key: &F::Value,
         first: impl FnOnce() -> Option<F>,
         consumed: usize,
         fields: &F,
     ) -> Result<(), EvalError> {
-        let Some((key, is_fallback)) = key.display_key_kind() else {
-            return Err(fields.malformed_member_error());
+        let (key, is_fallback) = if S::RAISE_ON_UNDECODABLE_KEY {
+            match key.display_key_kind_checked() {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Err(fields.malformed_member_error()),
+                Err(reason) => return Err(EvalError::decode_failure(reason)),
+            }
+        } else {
+            let Some(pair) = key.display_key_kind() else {
+                return Err(fields.malformed_member_error());
+            };
+            pair
         };
         if !self.seeded {
             if !is_fallback {
@@ -7727,9 +7754,10 @@ mod cursors_validation_tests {
 
     use super::{
         checked_cursors_key, checked_cursors_key_lazy, effective_value_cursors_checked,
-        member_delimiters_ok, repeat_plan_checked, DisplayKeyGuard, DocumentCursor, DocumentFields,
-        DocumentValue, LazyKeyLedger,
+        member_delimiters_ok, repeat_plan_checked, resolve_display_key, DisplayKeyGuard,
+        DocumentCursor, DocumentFields, DocumentValue, LazyKeyLedger,
     };
+    use crate::jq::{JqSemantics, YqSemantics};
     use crate::json::light::JsonFields;
     use crate::json::JsonIndex;
     use crate::yaml::{YamlFields, YamlIndex};
@@ -7796,9 +7824,9 @@ mod cursors_validation_tests {
                 );
 
                 let res_field = field
-                    .checked_key(&f_field, &map_a, &mut guard_a, is_first)
+                    .checked_key::<JqSemantics, _, _>(&f_field, &map_a, &mut guard_a, is_first)
                     .map_err(|e| e.message);
-                let res_cur_val = checked_cursors_key(
+                let res_cur_val = checked_cursors_key::<JqSemantics, _, _>(
                     &k,
                     &kc,
                     Some(&v),
@@ -7809,16 +7837,29 @@ mod cursors_validation_tests {
                     is_first,
                 )
                 .map_err(|e| e.message);
-                let res_cur_none =
-                    checked_cursors_key(&k, &kc, None, &vc, &f_cur, &map_c, &mut guard_c, is_first)
-                        .map_err(|e| e.message);
+                let res_cur_none = checked_cursors_key::<JqSemantics, _, _>(
+                    &k,
+                    &kc,
+                    None,
+                    &vc,
+                    &f_cur,
+                    &map_c,
+                    &mut guard_c,
+                    is_first,
+                )
+                .map_err(|e| e.message);
                 assert_eq!(res_field, res_cur_val, "{}", String::from_utf8_lossy(doc));
                 assert_eq!(res_field, res_cur_none, "{}", String::from_utf8_lossy(doc));
 
                 let lazy_field = field
-                    .checked_key_lazy(&f_field, || Some(fields), consumed, &mut ledger_a)
+                    .checked_key_lazy::<JqSemantics, _>(
+                        &f_field,
+                        || Some(fields),
+                        consumed,
+                        &mut ledger_a,
+                    )
                     .map_err(|e| e.message);
-                let lazy_cur = checked_cursors_key_lazy(
+                let lazy_cur = checked_cursors_key_lazy::<JqSemantics, _>(
                     &k,
                     &kc,
                     None,
@@ -7926,9 +7967,9 @@ mod cursors_validation_tests {
                         "{doc:?}"
                     );
                     let res_a = field
-                        .checked_key(&f_field, &map_a, &mut guard_a, is_first)
+                        .checked_key::<JqSemantics, _, _>(&f_field, &map_a, &mut guard_a, is_first)
                         .map_err(|e| e.message);
-                    let res_b = checked_cursors_key(
+                    let res_b = checked_cursors_key::<JqSemantics, _, _>(
                         &k,
                         &kc,
                         None,
@@ -7942,14 +7983,14 @@ mod cursors_validation_tests {
                     assert_eq!(res_a, res_b, "{doc:?}");
 
                     let lazy_a = field
-                        .checked_key_lazy(
+                        .checked_key_lazy::<JqSemantics, _>(
                             &f_field,
                             || Some(fields.clone()),
                             consumed,
                             &mut ledger_a,
                         )
                         .map_err(|e| e.message);
-                    let lazy_b = checked_cursors_key_lazy(
+                    let lazy_b = checked_cursors_key_lazy::<JqSemantics, _>(
                         &k,
                         &kc,
                         None,
@@ -7995,6 +8036,121 @@ mod cursors_validation_tests {
             assert!(
                 visited_mappings > 0,
                 "YAML fixture must exercise at least one mapping: {doc:?}"
+            );
+        }
+    }
+
+    /// #8511: `EvalSemantics::RAISE_ON_UNDECODABLE_KEY` makes `resolve_display_key` raise a decode
+    /// failure in yq mode while keeping jq mode's lossy fallback, complex YAML keys (#222/#2519),
+    /// and JSON-sourced invalid-UTF-8 keys (#4536) intact.
+    #[test]
+    fn resolve_display_key_respects_raise_on_undecodable_key_8511() {
+        // 1. JSON object with undecodable key (`\q`, `\u00zz`, `\uD83D\u00zz`).
+        for doc in [
+            br#"{"a\q":1}"#.as_slice(),
+            br#"{"\u00zz":1}"#.as_slice(),
+            br#"{"\uD83D\u00zz":1}"#.as_slice(),
+        ] {
+            let index = JsonIndex::build(doc);
+            let fields = index.root(doc).value().as_object().expect("object");
+            let (kc, _, _) = fields.uncons_cursors().expect("first field");
+            let kv = kc.value();
+            let map: IndexMap<String, ()> = IndexMap::new();
+            let mut jq_guard = DisplayKeyGuard::default();
+            let mut yq_guard = DisplayKeyGuard::default();
+            assert!(
+                resolve_display_key::<JqSemantics, _, _>(&kv, &map, &mut jq_guard)
+                    .unwrap()
+                    .is_some(),
+                "jq mode keeps lossy fallback"
+            );
+            let err = resolve_display_key::<YqSemantics, _, _>(&kv, &map, &mut yq_guard)
+                .expect_err("yq mode raises on undecodable JSON key");
+            assert!(err.is_decode_failure(), "{err:?}");
+        }
+
+        // 1b. JsonIndex bridge (`--slurp`, `--eval-all`, `--inplace`, `load("f.json")`) preserves
+        // #4536 invalid-UTF-8 keys and #3589 lone-high-surrogate keys in yq mode.
+        for (doc, want) in [
+            (&b"{\"x\xe4y\":1}"[..], "x\u{fffd}y"),
+            (&b"{\"x\xe4\\ny\":1}"[..], "x\u{fffd}\ny"),
+            (&b"{\"\\uD800\":1}"[..], "\u{fffd}"),
+            (&b"{\"\\uD83D\\u0041\":1}"[..], "\u{fffd}A"),
+            (&b"{\"\\uD83D\\uDE00\":1}"[..], "\u{1f600}"),
+        ] {
+            let index = JsonIndex::build(doc);
+            let fields = index.root(doc).value().as_object().expect("object");
+            let (kc, _, _) = fields.uncons_cursors().expect("first field");
+            let kv = kc.value();
+            let map: IndexMap<String, ()> = IndexMap::new();
+            assert_eq!(
+                resolve_display_key::<YqSemantics, _, _>(
+                    &kv,
+                    &map,
+                    &mut DisplayKeyGuard::default()
+                )
+                .unwrap()
+                .as_deref(),
+                Some(want),
+                "JsonIndex yq key for {doc:?}"
+            );
+        }
+
+        // 2. Library YAML index with undecodable key raises in yq mode, keeps fallback in jq mode.
+        let bad_yaml = b"\"a\\qb\": 1\n";
+        let index = YamlIndex::build(bad_yaml).expect("library build");
+        let root = index.root(bad_yaml).first_child().expect("doc");
+        let fields = root.value().as_object().expect("mapping");
+        let (kc, _, _) = fields.uncons_cursors().expect("first field");
+        let kv = kc.value();
+        let map: IndexMap<String, ()> = IndexMap::new();
+        assert_eq!(
+            resolve_display_key::<JqSemantics, _, _>(&kv, &map, &mut DisplayKeyGuard::default())
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        let err =
+            resolve_display_key::<YqSemantics, _, _>(&kv, &map, &mut DisplayKeyGuard::default())
+                .expect_err("yq mode raises on undecodable YAML key");
+        assert!(err.is_decode_failure(), "{err:?}");
+
+        // 3. Complex YAML key (`? [1]`) is NOT a decode failure: stays `""` in yq mode.
+        let complex_yaml = b"? [1]\n: 2\n";
+        let index = YamlIndex::build(complex_yaml).expect("build");
+        let root = index.root(complex_yaml).first_child().expect("doc");
+        let fields = root.value().as_object().expect("mapping");
+        let (kc, _, _) = fields.uncons_cursors().expect("first field");
+        let kv = kc.value();
+        let map: IndexMap<String, ()> = IndexMap::new();
+        assert_eq!(
+            resolve_display_key::<YqSemantics, _, _>(&kv, &map, &mut DisplayKeyGuard::default())
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+
+        // 4. JSON-sourced invalid-UTF-8 key (#4536) and lone-surrogate key (#3589) still decode to
+        // U+FFFD in yq mode.
+        for (doc, want) in [
+            (&b"{\"x\xe4y\":1}"[..], "x\u{fffd}y"),
+            (&b"{\"\\uD800\":1}"[..], "\u{fffd}"),
+        ] {
+            let index = YamlIndex::build_json_sourced(doc).expect("build_json_sourced");
+            let root = index.root(doc).first_child().expect("doc");
+            let fields = root.value().as_object().expect("mapping");
+            let (kc, _, _) = fields.uncons_cursors().expect("first field");
+            let kv = kc.value();
+            let map: IndexMap<String, ()> = IndexMap::new();
+            assert_eq!(
+                resolve_display_key::<YqSemantics, _, _>(
+                    &kv,
+                    &map,
+                    &mut DisplayKeyGuard::default()
+                )
+                .unwrap()
+                .as_deref(),
+                Some(want)
             );
         }
     }

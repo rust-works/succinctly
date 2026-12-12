@@ -92,7 +92,12 @@ fn test_at_sh_refusals_5837() -> Result<()> {
             "{filter}"
         );
     }
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".a | @sh", "a: \"\\ud83d\"\n", &[])?;
-    assert_eq!((stderr.trim(), code), ("Error: invalid escape sequence", 1));
+    // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".a | @sh", "a: \"\\ud83d\"\n", &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
+    assert!(
+        stderr.contains("found unknown escape character"),
+        "{stderr:?}"
+    );
     Ok(())
 }

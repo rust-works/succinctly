@@ -2988,6 +2988,92 @@ fn parse_hex4(hex: &[u8]) -> Result<u16, JsonError> {
     Ok(value)
 }
 
+/// Decodes a JSON object key under yq's JSON reader (`goccy/go-json`) rules (#8511): raw invalid
+/// UTF-8 bytes become U+FFFD per byte (#4536) and unpaired UTF-16 surrogates become U+FFFD while
+/// valid surrogate pairs join (#3589). Invalid escape introducers (`\q`) and non-hex/truncated
+/// `\u` escapes (`\u00zz`, `\u12`) still return `Err`.
+#[cold]
+#[inline(never)]
+fn decode_json_key_yq(s: &JsonString<'_>) -> Result<String, JsonError> {
+    fn push_char(out: &mut Vec<u8>, c: char) {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+
+    let raw = s.raw_bytes();
+    if raw.len() < 2 || raw[0] != b'"' || raw[raw.len() - 1] != b'"' {
+        return Err(JsonError::InvalidEscape);
+    }
+    let repaired = crate::text::utf8::substitute_invalid_utf8_per_byte(&raw[1..raw.len() - 1]);
+    let bytes = repaired.as_slice();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                return Err(JsonError::InvalidEscape);
+            }
+            i += 1;
+            match bytes[i] {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    if i + 4 >= bytes.len() {
+                        return Err(JsonError::InvalidUnicodeEscape);
+                    }
+                    let codepoint = parse_hex4(&bytes[i + 1..i + 5])?;
+                    i += 4;
+                    if (0xD800..=0xDBFF).contains(&codepoint) {
+                        let low = match bytes.get(i + 1..) {
+                            Some([b'\\', b'u', low_hex @ ..]) if low_hex.len() >= 4 => {
+                                parse_hex4(&low_hex[..4])
+                                    .ok()
+                                    .filter(|low| (0xDC00..=0xDFFF).contains(low))
+                            }
+                            _ => None,
+                        };
+                        if let Some(low) = low {
+                            let cp = 0x10000
+                                + ((codepoint as u32 - 0xD800) << 10)
+                                + (low as u32 - 0xDC00);
+                            let c = char::from_u32(cp).ok_or(JsonError::InvalidUnicodeEscape)?;
+                            push_char(&mut out, c);
+                            i += 6;
+                        } else {
+                            // Unpaired high surrogate -> U+FFFD; do not consume following bytes so
+                            // any malformed `\u` after it is still caught on the next iteration.
+                            push_char(&mut out, '\u{FFFD}');
+                        }
+                    } else if (0xDC00..=0xDFFF).contains(&codepoint) {
+                        push_char(&mut out, '\u{FFFD}');
+                    } else {
+                        push_char(
+                            &mut out,
+                            char::from_u32(codepoint as u32)
+                                .expect("non-surrogate u16 is always a valid char"),
+                        );
+                    }
+                }
+                _ => return Err(JsonError::InvalidEscape),
+            }
+            i += 1;
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\\' {
+                i += 1;
+            }
+            out.extend_from_slice(&bytes[start..i]);
+        }
+    }
+    String::from_utf8(out).map_err(|_| JsonError::InvalidUtf8)
+}
+
 // ============================================================================
 // JsonNumber: Lazy number parsing
 // ============================================================================
@@ -5943,6 +6029,27 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for StandardJson<'a, W> {
         }
     }
 
+    /// Like [`decoded_key_str`](Self::decoded_key_str), but applies yq's JSON reader key rules on
+    /// decode failure (#8511): per-byte U+FFFD substitution for raw invalid UTF-8 (#4536) and
+    /// Go-compatible surrogate decoding (`\uD800` -> U+FFFD, valid surrogate pairs joined, #3589),
+    /// while still returning `Err` for invalid escape introducers (`\q`) and malformed `\u` hex
+    /// digits (`\u00zz`, `\u12`). Only called when `EvalSemantics::RAISE_ON_UNDECODABLE_KEY` is
+    /// true (yq mode), leaving `succinctly jq` untouched.
+    fn display_key_kind_checked(&self) -> Result<Option<(Cow<'_, str>, bool)>, &'static str> {
+        match self {
+            StandardJson::String(s) => match s.as_str() {
+                Ok(text) => Ok(Some((text, false))),
+                Err(JsonError::InvalidUtf8 | JsonError::InvalidUnicodeEscape) => {
+                    decode_json_key_yq(s)
+                        .map(|text| Some((Cow::Owned(text), false)))
+                        .map_err(JsonError::message)
+                }
+                Err(e) => Err(e.message()),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// Unlike [`key_raw_unescaped`](Self::key_raw_unescaped), this answers
     /// for an escaped span too -- including one whose escape is invalid --
     /// since it exists only as a display fallback for a key that fails to
@@ -8207,7 +8314,7 @@ fn stream_json_as_yaml<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
                     // Key -- decoded content, not `raw_bytes()` (see the
                     // scalar `String` arm above for why).
                     if let StandardJson::String(k) = field.key() {
-                        let key_str = k.as_str().map_err(|_| core::fmt::Error)?;
+                        let key_str = k.as_str().map_err(json_decode_failure)?;
                         stream_json_string_as_yaml(out, &key_str)?;
                     } else {
                         out.write_str("\"\"")?;
@@ -8228,7 +8335,7 @@ fn stream_json_as_yaml<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
                     // Key -- decoded content, not `raw_bytes()` (see the
                     // scalar `String` arm above for why).
                     if let StandardJson::String(k) = field.key() {
-                        let key_str = k.as_str().map_err(|_| core::fmt::Error)?;
+                        let key_str = k.as_str().map_err(json_decode_failure)?;
                         stream_json_string_as_yaml(out, &key_str)?;
                     } else {
                         out.write_str("\"\"")?;

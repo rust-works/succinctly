@@ -424,6 +424,14 @@ pub trait EvalSemantics: Copy + Default {
     /// [`Self::CONSUMERS_DRIVE_PREFETCHED_BODY`]), and yq has none of the
     /// effectful builtins outside `--jq-extensions`.
     const PIPE_EFFECTS_RUN_DEPTH_FIRST: bool;
+
+    /// If true (yq, #8511), a mapping key that fails to decode raises a decode failure instead of
+    /// falling back to a lossy display spelling (`""` or raw source bytes). Complex YAML keys
+    /// (#222/#2519) and JSON-sourced invalid-UTF-8 keys (#4536) are not decode failures and keep
+    /// their display spellings. If false (jq, #1642), an undecodable object key falls back to its
+    /// lossy display spelling, guarded against collisions by
+    /// [`DisplayKeyGuard`](super::document::DisplayKeyGuard).
+    const RAISE_ON_UNDECODABLE_KEY: bool;
 }
 
 /// jq-compatible evaluation semantics (default).
@@ -468,6 +476,7 @@ impl EvalSemantics for JqSemantics {
     const ALTERNATIVE_IS_PER_LEFT_OUTPUT: bool = false;
     const CONSUMERS_DRIVE_PREFETCHED_BODY: bool = true;
     const PIPE_EFFECTS_RUN_DEPTH_FIRST: bool = true;
+    const RAISE_ON_UNDECODABLE_KEY: bool = false;
 }
 
 /// yq-compatible evaluation semantics.
@@ -514,6 +523,7 @@ impl EvalSemantics for YqSemantics {
     const ALTERNATIVE_IS_PER_LEFT_OUTPUT: bool = true;
     const CONSUMERS_DRIVE_PREFETCHED_BODY: bool = false;
     const PIPE_EFFECTS_RUN_DEPTH_FIRST: bool = false;
+    const RAISE_ON_UNDECODABLE_KEY: bool = true;
 }
 
 use crate::json::light::{JsonCursor, JsonElements, JsonFields, StandardJson};
@@ -4958,7 +4968,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 // function had none of the delimiter half before #2262.
                 let key_value = key_cursor.value();
                 let field_value = value_cursor.value();
-                let key = checked_cursors_key(
+                let key = checked_cursors_key::<S, _, _>(
                     &key_value,
                     &key_cursor,
                     Some(&field_value),
@@ -117233,7 +117243,12 @@ fn yq_parse_snippet<S: EvalSemantics>(text: String) -> OwnedValue {
         return OwnedValue::Null;
     }
     let bytes = text.as_bytes();
-    let parsed = crate::yaml::YamlIndex::build(bytes).ok().and_then(|index| {
+    let built = if S::TAG == EvalTag::Yq {
+        crate::yaml::YamlIndex::build_yq(bytes)
+    } else {
+        crate::yaml::YamlIndex::build(bytes)
+    };
+    let parsed = built.ok().and_then(|index| {
         let root = index.root(bytes);
         let crate::yaml::YamlValue::Sequence(docs) = root.value() else {
             return None; // patchcov: coverage tolerate-line reason="unreachable: a YAML index's root is always the document sequence (#4206)"
@@ -117858,7 +117873,14 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let file_bytes: &[u8] = file_bytes
             .strip_prefix(b"\xEF\xBB\xBF")
             .unwrap_or(&file_bytes);
-        match crate::yaml::YamlIndex::build(file_bytes) {
+        // #8511/#8801: in yq mode parse with yq's escape checks (and no header slurp, matching
+        // `yq`'s `load()` and `yq_runner::load_document_pair`).
+        let built = if yq {
+            crate::yaml::YamlIndex::build_yq_after_bom(file_bytes)
+        } else {
+            crate::yaml::YamlIndex::build(file_bytes)
+        };
+        match built {
             Ok(index) => {
                 let root = index.root(file_bytes);
                 // YAML documents are wrapped in a sequence at the root

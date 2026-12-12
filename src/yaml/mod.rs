@@ -292,6 +292,141 @@ pub(crate) enum QuotedSpanEnd {
     Unterminated,
 }
 
+/// Decodes a single-byte double-quoted YAML escape introducer (excluding line continuations and
+/// variable-length `\x`/`\u`/`\U` escapes).
+///
+/// The single source of truth shared by [`YQ_ONE_BYTE_ESCAPE`] (used in
+/// [`parser::Parser::parse_double_quoted`]) and the double-quoted decoders in `light.rs` (#8801).
+/// `\'` is accepted for YAML (go-yaml, #8759) and rejected for JSON-sourced strings. `\/` remains
+/// accepted for now (#8802).
+#[inline]
+pub(crate) const fn decode_yaml_fixed_escape(b: u8, json_sourced: bool) -> Option<char> {
+    match b {
+        b'0' => Some('\0'),
+        b'a' => Some('\x07'),
+        b'b' => Some('\x08'),
+        b't' | b'\t' => Some('\t'),
+        b'n' => Some('\n'),
+        b'v' => Some('\x0B'),
+        b'f' => Some('\x0C'),
+        b'r' => Some('\r'),
+        b'e' => Some('\x1B'),
+        b' ' => Some(' '),
+        b'"' => Some('"'),
+        b'\'' => {
+            if json_sourced {
+                None
+            } else {
+                Some('\'')
+            }
+        }
+        b'/' => Some('/'),
+        b'\\' => Some('\\'),
+        b'N' => Some('\u{0085}'),
+        b'_' => Some('\u{00A0}'),
+        b'L' => Some('\u{2028}'),
+        b'P' => Some('\u{2029}'),
+        _ => None,
+    }
+}
+
+/// Fast O(1) table of single-byte double-quoted YAML escape introducers accepted in yq mode
+/// (`0abt\tnvfre "'/\N_LP\n\r`), derived directly from [`decode_yaml_fixed_escape`] so the parser
+/// and decoders cannot drift (#8801).
+pub(crate) const YQ_ONE_BYTE_ESCAPE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let byte = b as u8;
+        table[b] =
+            decode_yaml_fixed_escape(byte, false).is_some() || byte == b'\n' || byte == b'\r';
+        b += 1;
+    }
+    table
+};
+
+/// Parses ASCII hex digits into a `u32`, returning `None` if any byte is not a hex digit.
+#[inline]
+pub(crate) fn parse_yaml_hex(hex: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for &b in hex {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        value = value * 16 + u32::from(digit);
+    }
+    Some(value)
+}
+
+/// Decodes `\xNN` whose `x` is at `bytes[at]`, returning `(char, last_consumed_index)`.
+#[inline]
+pub(crate) fn decode_yaml_x_escape(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let rest = bytes.get(at + 1..)?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let val = parse_yaml_hex(&rest[..2])?;
+    Some((char::from_u32(val)?, at + 2))
+}
+
+/// Decodes YAML `\uNNNN` (strict: rejects UTF-16 surrogates) whose `u` is at `bytes[at]`,
+/// returning `(char, last_consumed_index)`.
+#[inline]
+pub(crate) fn decode_yaml_u_escape_strict(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let rest = bytes.get(at + 1..)?;
+    if rest.len() < 4 {
+        return None;
+    }
+    let codepoint = parse_yaml_hex(&rest[..4])?;
+    Some((char::from_u32(codepoint)?, at + 4))
+}
+
+/// Decodes `\UNNNNNNNN` whose `U` is at `bytes[at]`, returning `(char, last_consumed_index)`.
+#[inline]
+pub(crate) fn decode_yaml_big_u_escape(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let rest = bytes.get(at + 1..)?;
+    if rest.len() < 8 {
+        return None;
+    }
+    let codepoint = parse_yaml_hex(&rest[..8])?;
+    Some((char::from_u32(codepoint)?, at + 8))
+}
+
+/// Byte width of a multi-byte Unicode line break (U+0085, U+2028, U+2029) at `bytes[at]`.
+#[inline]
+pub(crate) fn unicode_line_break_len(bytes: &[u8], at: usize) -> Option<usize> {
+    match bytes.get(at..)? {
+        [0xC2, 0x85, ..] => Some(2),
+        [0xE2, 0x80, 0xA8 | 0xA9, ..] => Some(3),
+        _ => None,
+    }
+}
+
+/// Validates a multi-byte or hex double-quoted escape whose introducer byte is at `bytes[at]`
+/// (the cold path after [`YQ_ONE_BYTE_ESCAPE`] returns `false`, #8801).
+pub(crate) fn yq_long_escape_ok(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at) {
+        Some(b'x') => decode_yaml_x_escape(bytes, at).is_some(),
+        Some(b'u') => decode_yaml_u_escape_strict(bytes, at).is_some(),
+        Some(b'U') => decode_yaml_big_u_escape(bytes, at).is_some(),
+        Some(0xC2 | 0xE2) => unicode_line_break_len(bytes, at).is_some(),
+        _ => false,
+    }
+}
+
+/// Validates that a JSON `\uXXXX` escape whose `u` is at `bytes[at]` is followed by 4 ASCII hex
+/// digits (#8511). Surrogates are permitted here because yq's JSON reader decodes pairs and turns
+/// lone surrogates into U+FFFD (#3589).
+#[inline]
+pub(crate) fn json_u_escape_ok(bytes: &[u8], at: usize) -> bool {
+    bytes
+        .get(at + 1..)
+        .is_some_and(|rest| rest.len() >= 4 && parse_yaml_hex(&rest[..4]).is_some())
+}
+
 #[doc(hidden)] // shared with the `succinctly yq` DOM writer; not a supported API
 pub use encode_style::{
     go_yaml_block_scalar, go_yaml_explicit_key_scalar, go_yaml_forces_double_quotes,

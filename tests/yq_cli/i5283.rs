@@ -116,26 +116,19 @@ fn test_an_error_in_one_branch_prints_nothing_5283() -> Result<()> {
     Ok(())
 }
 
-/// The colliding-undecodable-key document: real yq rejects it for every filter, a lone `.` echoes
-/// it here, and a comma of navigation reads it the same way `.` does now (#2645). Anything that
-/// builds a map from it (`[.]`) still raises, as the limitations page records.
+/// #8511/#8801: invalid double-quoted YAML escapes (including lone surrogates) are rejected at
+/// parse time in yq mode for every filter, matching real yq, rather than printing `""`.
 #[test]
 fn test_a_comma_reads_a_colliding_undecodable_key_as_dot_does_5283() -> Result<()> {
     let doc = "\"\\ud800\": 1\n\"\\ud800\": 2\nk: 3\n";
-    let (dot, code) = run_yq_stdin(".", doc, &[])?;
-    assert_eq!((dot.as_str(), code), ("\"\": 1\n\"\": 2\nk: 3\n", 0));
-    for (filter, expected) in [
-        (". , .", dot.clone()),
-        (".k, .", format!("3\n{dot}")),
-        (".b, .", format!("null\n{dot}")),
-    ] {
-        let (out, code) = run_yq_stdin(filter, doc, &[])?;
-        assert_eq!(code, 0, "{filter}");
-        assert_eq!(out, expected, "{filter}");
+    for filter in [".", ". , .", ".k, .", ".b, .", "[.], ."] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}: stderr={err}");
+        assert!(
+            err.contains("found unknown escape character"),
+            "{filter}: stderr={err}"
+        );
     }
-    let (out, err, code) = run_yq_stdin_with_stderr("[.], .", doc, &[])?;
-    assert_eq!((out.as_str(), code), ("", 1));
-    assert!(err.contains("is ambiguous"), "stderr: {err}");
     Ok(())
 }
 

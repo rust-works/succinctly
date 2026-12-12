@@ -181,16 +181,20 @@ fn test_a_failing_file_among_several_writes_no_separator_3475() -> Result<()> {
             output.status.code().unwrap_or(-1),
         ))
     };
-    // A wrong-shaped document (the error is the query's) and an undecodable one (the error is the
-    // array's own check) each print the diagnostic and nothing else.
+    // A wrong-shaped document (the error is the query's) and an invalid-escape file (now rejected
+    // at parse time, matching yq, #8511/#8801) each print the diagnostic and nothing else.
     assert_eq!(run(&["f1.yaml", "f2.yaml"])?, ("- [1]\n".to_string(), 1));
     assert_eq!(run(&["f1.yaml", "f3.yaml"])?, ("- [1]\n".to_string(), 1));
-    // The run goes on past a failing file, as for any other query, and the failed one leaves no
-    // empty document between the others. `[.a]` builds a node with no document, so no `---`
-    // separates the two either, as in yq over `f1.yaml f4.yaml` (#7019).
+    // A query-failing file (`f2.yaml`) and a parse-failing file (`f3.yaml`, invalid escape, now
+    // rejected at parse time, #8511/#8801) each stop before `f4.yaml` and write no stray `---`
+    // separator, matching `yq v4.53.3` (`- [1]\n`, exit 1).
+    assert_eq!(
+        run(&["f1.yaml", "f2.yaml", "f4.yaml"])?,
+        ("- [1]\n".to_string(), 1)
+    );
     assert_eq!(
         run(&["f1.yaml", "f3.yaml", "f4.yaml"])?,
-        ("- [1]\n- [3]\n".to_string(), 1)
+        ("- [1]\n".to_string(), 1)
     );
     Ok(())
 }
@@ -224,9 +228,9 @@ fn test_an_array_of_nodes_is_all_or_nothing_3475() -> Result<()> {
     for (doc, filters, expected) in [
         (
             bad_escape,
-            // `select(true)` reads nothing, so the failure is the array's own check.
+            // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode.
             &["[.[]]", "[.[] | select(true)]", "[.[1]]"][..],
-            "invalid escape sequence",
+            "found unknown escape character",
         ),
         (
             colliding,

@@ -816,7 +816,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
             let key_value = key_cursor.value();
             let field_value = value_cursor.value();
-            let key = checked_cursors_key(
+            let key = checked_cursors_key::<S, _, _>(
                 &key_value,
                 &key_cursor,
                 Some(&field_value),
@@ -1071,7 +1071,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
             // the walk avoids building `DocumentField`.
             let key_value = key_cursor.value();
             let field_value = value_cursor.value();
-            let key = checked_cursors_key(
+            let key = checked_cursors_key::<S, _, _>(
                 &key_value,
                 &key_cursor,
                 Some(&field_value),
@@ -2406,7 +2406,7 @@ fn to_owned_cursor_at_depth_holed<
             // half of `checked_key` that is not a delimiter check) on a
             // slimmer member (#2664).
             f.try_for_each_member(|key, member_value, value_cursor| {
-                let key = checked_member_key(&key, &f, map.map(), &mut guard)?;
+                let key = checked_member_key::<S, _, _>(&key, &f, map.map(), &mut guard)?;
                 let child = walk_child::<S, _, B>(
                     &value_cursor,
                     Some(member_value),
@@ -2428,7 +2428,7 @@ fn to_owned_cursor_at_depth_holed<
             // value twice before `walk_member`).
             let key_value = key_cursor.value();
             let key = if B::KEEPS_MEMBERS {
-                checked_cursors_key(
+                checked_cursors_key::<S, _, _>(
                     &key_value,
                     &key_cursor,
                     None,
@@ -2439,7 +2439,7 @@ fn to_owned_cursor_at_depth_holed<
                     is_first,
                 )?
             } else {
-                checked_cursors_key_lazy(
+                checked_cursors_key_lazy::<S, _>(
                     &key_value,
                     &key_cursor,
                     None,
@@ -5285,7 +5285,7 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             // `{"a" 1}` -- closing that latent gap.
             let key_value = key_cursor.value();
             let field_value = value_cursor.value();
-            let key = checked_cursors_key(
+            let key = checked_cursors_key::<S, _, _>(
                 &key_value,
                 &key_cursor,
                 Some(&field_value),
@@ -9566,7 +9566,7 @@ fn comma_stage_array_generic<S: EvalSemantics, V: DocumentValue>(
 /// key (`resolve_display_key`'s own #1642 guard), so "no allocation" only
 /// ever describes the *value* side (no `OwnedValue`/`Vec` payload) -- not
 /// a claim that a container-shaped subtree is free.
-fn push_generic_document_validation_error<C: DocumentCursor>(
+fn push_generic_document_validation_error<S: EvalSemantics, C: DocumentCursor>(
     c: &C,
     depth: usize,
 ) -> Option<Control> {
@@ -9664,43 +9664,61 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
             let key = key_cursor.value();
             let field_value = value_cursor.value();
             if !seen_fallback {
-                // `key_display_string_kind` (decode failures only), not
-                // `display_key_kind`: a YAML complex-key collision is a
-                // map-build problem, and `select(.)`/`if` stream the
-                // container with both entries intact, as yq does (#2519).
-                match key_display_string_kind(&key) {
-                    None => return Some(Control::Error(f.malformed_member_error())),
-                    // Clean key, no fallback seen yet: no collision is
-                    // possible, so nothing is recorded and nothing allocated.
-                    Some((_, false)) => {}
-                    Some((_, true)) => {
-                        seen_fallback = true;
-                        // Re-walk this object's first `index` keys to seed
-                        // the map, then let the guarded path below handle
-                        // this key and every one after it.
-                        if let Some(prefix) = value.as_object() {
-                            let mut p = prefix;
-                            for _ in 0..index {
-                                let Some((earlier_key, _, rest)) = p.uncons_key() else {
-                                    break;
-                                };
-                                match resolve_display_key(&earlier_key, &map, &mut guard) {
-                                    Ok(Some(key)) => {
-                                        map.insert(key, ());
+                if S::RAISE_ON_UNDECODABLE_KEY {
+                    // Under yq semantics (#8511), an undecodable key raises directly; a YAML
+                    // complex key (`Ok(Some(("", true)))`), #4536 invalid-UTF-8 JSON key, and
+                    // #3589 lone-surrogate JSON key are not decode failures and stay allowed here
+                    // (#2519).
+                    match key.display_key_kind_checked() {
+                        Err(reason) => {
+                            return Some(Control::Error(EvalError::decode_failure(reason)))
+                        }
+                        Ok(None) => return Some(Control::Error(f.malformed_member_error())),
+                        Ok(Some(_)) => {}
+                    }
+                } else {
+                    // `key_display_string_kind` (decode failures only), not
+                    // `display_key_kind`: a YAML complex-key collision is a
+                    // map-build problem, and `select(.)`/`if` stream the
+                    // container with both entries intact, as yq does (#2519).
+                    match key_display_string_kind(&key) {
+                        None => return Some(Control::Error(f.malformed_member_error())),
+                        // Clean key, no fallback seen yet: no collision is
+                        // possible, so nothing is recorded and nothing allocated.
+                        Some((_, false)) => {}
+                        Some((_, true)) => {
+                            seen_fallback = true;
+                            // Re-walk this object's first `index` keys to seed
+                            // the map, then let the guarded path below handle
+                            // this key and every one after it.
+                            if let Some(prefix) = value.as_object() {
+                                let mut p = prefix;
+                                for _ in 0..index {
+                                    let Some((earlier_key, _, rest)) = p.uncons_key() else {
+                                        break;
+                                    };
+                                    match resolve_display_key::<S, _, _>(
+                                        &earlier_key,
+                                        &map,
+                                        &mut guard,
+                                    ) {
+                                        Ok(Some(key)) => {
+                                            map.insert(key, ());
+                                        }
+                                        Ok(None) => {
+                                            return Some(Control::Error(p.malformed_member_error()))
+                                        }
+                                        Err(e) => return Some(Control::Error(e)),
                                     }
-                                    Ok(None) => {
-                                        return Some(Control::Error(p.malformed_member_error()))
-                                    }
-                                    Err(e) => return Some(Control::Error(e)),
+                                    p = rest;
                                 }
-                                p = rest;
                             }
                         }
                     }
                 }
             }
             if seen_fallback {
-                match resolve_display_key(&key, &map, &mut guard) {
+                match resolve_display_key::<S, _, _>(&key, &map, &mut guard) {
                     Ok(Some(key)) => {
                         map.insert(key, ());
                     }
@@ -9724,7 +9742,8 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
                 return Some(Control::Error(f.malformed_member_error()));
             }
             index += 1;
-            if let Some(control) = push_generic_document_validation_error(&value_cursor, depth + 1)
+            if let Some(control) =
+                push_generic_document_validation_error::<S, _>(&value_cursor, depth + 1)
             {
                 return Some(control);
             }
@@ -9766,7 +9785,9 @@ fn push_generic_document_validation_error<C: DocumentCursor>(
             if !elem_cursor.element_gap_ok(is_first) {
                 return Some(Control::Error(elem_cursor.malformed_delimiter_error()));
             }
-            if let Some(control) = push_generic_document_validation_error(&elem_cursor, depth + 1) {
+            if let Some(control) =
+                push_generic_document_validation_error::<S, _>(&elem_cursor, depth + 1)
+            {
                 return Some(control);
             }
             last_elem = Some(elem_cursor);
@@ -32455,7 +32476,7 @@ fn project_object_members<C: DocumentCursor, S: EvalSemantics>(
     let mut last_field: Option<C> = None;
     while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
         let key_value = key_cursor.value();
-        checked_cursors_key_lazy(
+        checked_cursors_key_lazy::<S, _>(
             &key_value,
             &key_cursor,
             None,
@@ -38815,7 +38836,7 @@ fn key_elements_generic<S: EvalSemantics, V: DocumentValue>(
                 // still raising on one that cannot be decoded. (Not free: it
                 // still allocates one `String` per object key, per
                 // `resolve_display_key`'s #1642 guard.)
-                if let Some(control) = push_generic_document_validation_error(&cursor, 0) {
+                if let Some(control) = push_generic_document_validation_error::<S, _>(&cursor, 0) {
                     return Err(control);
                 }
                 SortKey::By(sort_key_generic::<S, V>(f, &cursor, optional)?)
@@ -39448,7 +39469,7 @@ fn extremum_by_streaming_generic<S: EvalSemantics, V: DocumentValue>(
     while let Some((cursor, next)) = rest.uncons_cursor() {
         // #1755: an undecodable element raises though only its key is read, as
         // `key_elements_generic` raises it.
-        if let Some(control) = push_generic_document_validation_error(&cursor, 0) {
+        if let Some(control) = push_generic_document_validation_error::<S, _>(&cursor, 0) {
             return sort_family_control(control);
         }
         let key = match sort_key_generic::<S, V>(f, &cursor, optional) {
@@ -39975,7 +39996,7 @@ fn group_by_array_generic<S: EvalSemantics, V: DocumentValue>(
 ) -> GenericResult<V> {
     for cursor in &cursors {
         // Depth 1: the elements sit one level inside the array, as the bridge counted them.
-        if let Some(control) = push_generic_document_validation_error(cursor, 1) {
+        if let Some(control) = push_generic_document_validation_error::<S, _>(cursor, 1) {
             return sort_family_control(control);
         }
     }
