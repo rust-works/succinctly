@@ -9126,7 +9126,7 @@ impl<'a> YamlString<'a> {
                 if line_indent < content_indent
                     || (line_indent == 0
                         && matches!(text.get(pos..pos + 3), Some(b"---" | b"..."))
-                        && crate::yaml::is_seq_indicator_next(text.get(pos + 3).copied()))
+                        && crate::yaml::is_seq_indicator_next_at(text, pos + 3))
                 {
                     pos = line_start;
                     break;
@@ -9265,7 +9265,10 @@ impl<'a> YamlString<'a> {
     pub(crate) fn is_document_start_line(text: &[u8], pos: usize) -> bool {
         // Find start of line
         let mut line_start = pos;
-        while line_start > 0 && !is_line_break(text[line_start - 1]) {
+        while line_start > 0
+            && !is_line_break(text[line_start - 1])
+            && !super::block_unicode::ends_with_unicode_break(text, line_start)
+        {
             line_start -= 1;
         }
 
@@ -9280,7 +9283,7 @@ impl<'a> YamlString<'a> {
         let after_marker = check_pos + 3;
         let between = text.get(after_marker..pos).unwrap_or_default();
         text.get(check_pos..after_marker) == Some(b"---")
-            && crate::yaml::is_seq_indicator_next(text.get(after_marker).copied())
+            && crate::yaml::is_seq_indicator_next_at(text, after_marker)
             && crate::yaml::parser::only_node_properties(between)
             // `only_node_properties` sets a trailing ` #` comment aside; a header after one is
             // inside the comment, not a header.

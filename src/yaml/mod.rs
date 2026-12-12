@@ -100,6 +100,17 @@ pub(crate) fn is_seq_indicator_next(next: Option<u8>) -> bool {
     matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r') | None)
 }
 
+/// Position-aware twin of [`is_seq_indicator_next`] that also recognizes U+0085 (NEL), U+2028
+/// (LS), and U+2029 (PS) as indicator-terminating line breaks (#8817).
+#[inline]
+pub(crate) fn is_seq_indicator_next_at(text: &[u8], pos: usize) -> bool {
+    match text.get(pos) {
+        None | Some(b' ' | b'\t' | b'\n' | b'\r') => true,
+        Some(0xC2 | 0xE2) => block_unicode::unicode_break_len(text, pos) > 0,
+        _ => false,
+    }
+}
+
 pub(crate) use light::is_blank_line;
 pub(crate) use light::reported_tag;
 
@@ -120,7 +131,7 @@ pub(crate) fn is_indented_yq_directive_line(line: &[u8]) -> bool {
 /// a plain scalar instead. A trailing `-` *is* an indicator (see #106).
 #[inline]
 pub(crate) fn starts_seq_entry(text: &[u8], pos: usize) -> bool {
-    text.get(pos) == Some(&b'-') && is_seq_indicator_next(text.get(pos + 1).copied())
+    text.get(pos) == Some(&b'-') && is_seq_indicator_next_at(text, pos + 1)
 }
 
 /// Is the sequence-entry indicator at `pos` followed by content on the *same* line?
@@ -192,6 +203,7 @@ pub(crate) fn line_is_structural(text: &[u8], from: usize) -> bool {
     while let Some(&b) = text.get(i) {
         match b {
             b'\n' | b'\r' => return false,
+            0xC2 | 0xE2 if block_unicode::unicode_break_len(text, i) > 0 => return false,
             // Everything past a comment is comment text, so no indicator follows.
             b'#' if after_separation(text, content_start, i) => return false,
             b'"' | b'\'' if after_separation(text, content_start, i) => {
@@ -204,9 +216,7 @@ pub(crate) fn line_is_structural(text: &[u8], from: usize) -> bool {
                     }
                 }
             }
-            b':' if matches!(text.get(i + 1), None | Some(b' ' | b'\t' | b'\n' | b'\r')) => {
-                return true
-            }
+            b':' if is_seq_indicator_next_at(text, i + 1) => return true,
             _ => i += 1,
         }
     }
@@ -249,12 +259,20 @@ pub(crate) fn quoted_span_end(text: &[u8], pos: usize) -> QuotedSpanEnd {
                 i += line_break::line_break_len(text, i);
                 crossed_line = true;
             }
+            0xC2 | 0xE2 if block_unicode::unicode_break_len(text, i) > 0 => {
+                i += block_unicode::unicode_break_len(text, i);
+                crossed_line = true;
+            }
             // Inside `"…"`, `\` escapes the next byte — and a `\` before the line
             // break is a line continuation: it still folds the scalar onward.
             b'\\' if quote == b'"' => match text.get(i + 1) {
                 None => return QuotedSpanEnd::Unterminated,
                 Some(b'\n' | b'\r') => {
                     i += 1 + line_break::line_break_len(text, i + 1);
+                    crossed_line = true;
+                }
+                Some(0xC2 | 0xE2) if block_unicode::unicode_break_len(text, i + 1) > 0 => {
+                    i += 1 + block_unicode::unicode_break_len(text, i + 1);
                     crossed_line = true;
                 }
                 Some(_) => i += 2,

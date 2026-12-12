@@ -1313,6 +1313,35 @@ fn bytes_contain_yaml_refused_control(text: &[u8]) -> bool {
             .any(|w| matches!(w, [0xEF, 0xBF, 0xBE | 0xBF]))
 }
 
+/// Iterate over lines of `text` separated by `\n` or a YAML Unicode line break
+/// (U+0085 NEL, U+2028 LS, U+2029 PS) (#8817).
+fn split_lf_or_unicode_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(text);
+    core::iter::from_fn(move || {
+        let cur = rest?;
+        let mut i = 0;
+        while i < cur.len() {
+            match cur[i] {
+                b'\n' => {
+                    rest = Some(&cur[i + 1..]);
+                    return Some(&cur[..i]);
+                }
+                0xC2 if cur.get(i + 1) == Some(&0x85) => {
+                    rest = Some(&cur[i + 2..]);
+                    return Some(&cur[..i]);
+                }
+                0xE2 if matches!(cur.get(i + 1..i + 3), Some([0x80, 0xA8 | 0xA9])) => {
+                    rest = Some(&cur[i + 3..]);
+                    return Some(&cur[..i]);
+                }
+                _ => i += 1,
+            }
+        }
+        rest = None;
+        Some(cur)
+    })
+}
+
 /// Whether `text` holds one document and no content: blank lines, `#` comment lines and at most
 /// one `---` marker line (#5357). A tab or a `\r` is not blank here, so those keep the route they
 /// had. A text containing a disallowed control byte is also excluded (#8804) so BOM-prefixed
@@ -1322,7 +1351,7 @@ fn holds_no_content(text: &[u8]) -> bool {
         return false;
     }
     let mut markers = 0;
-    for line in text.split(|&b| b == b'\n') {
+    for line in split_lf_or_unicode_lines(text) {
         let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
         let line = &line[..end];
         let indent = line.iter().position(|&b| b != b' ').unwrap_or(line.len());
@@ -1538,7 +1567,7 @@ fn is_unicode_line_break(c: char) -> bool {
 /// `--header-preprocess=false` yq prints such an input back as it was, where one with a marker in
 /// it is the empty document, as after a byte-order mark.
 fn is_header_only(text: &[u8]) -> bool {
-    text.split(|&b| b == b'\n').all(|line| {
+    split_lf_or_unicode_lines(text).all(|line| {
         let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
         let line = &line[..end];
         let indent = line.iter().position(|&b| b != b' ').unwrap_or(line.len());
@@ -21548,6 +21577,18 @@ mod tests {
             "- x\n",
         ] {
             assert!(!holds_no_content(no.as_bytes()), "{no:?}");
+        }
+        // #8817: Unicode line breaks end comment lines here too, so `# c<BRK>k: 1` has content
+        // while `# c<BRK>\n` and `---<BRK># c\n` remain header-only / content-free.
+        for brk in ["\u{0085}", "\u{2028}", "\u{2029}"] {
+            assert!(holds_no_content(format!("# c{brk}\n").as_bytes()));
+            assert!(holds_no_content(format!("---{brk}# c\n").as_bytes()));
+            assert!(!holds_no_content(format!("# c{brk}k: 1\n").as_bytes()));
+            assert!(!holds_no_content(format!("---\n# c{brk}k: 1\n").as_bytes()));
+            assert!(!holds_no_content(format!("---{brk}---\n").as_bytes()));
+            assert!(is_header_only(format!("# c{brk}\n").as_bytes()));
+            assert!(!is_header_only(format!("# c{brk}k: 1\n").as_bytes()));
+            assert!(!is_header_only(format!("  # c{brk}k: 1\n").as_bytes()));
         }
     }
 
