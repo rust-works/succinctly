@@ -45,6 +45,8 @@ const ROWS: &[(&str, &str, &str)] = &[
     (TWO, "del(.a.x)", "{\"a\":{\"z\":9},\"b\":{\"y\":2,\"z\":8},\"item\":{\"y\":2,\"z\":9,\"k\":0}}\n"),
     (TWO, ".b.z = 1", "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2,\"z\":1},\"item\":{\"y\":2,\"z\":9,\"x\":1,\"k\":0}}\n"),
     (TWO, "del(.a.z)", "{\"a\":{\"x\":1},\"b\":{\"y\":2,\"z\":8},\"item\":{\"y\":2,\"z\":8,\"x\":1,\"k\":0}}\n"),
+    (TWO, "del(.b.z)", "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2},\"item\":{\"y\":2,\"x\":1,\"z\":9,\"k\":0}}\n"),
+    (TWO, "del(.item.z)", "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2},\"item\":{\"y\":2,\"x\":1,\"z\":9,\"k\":0}}\n"),
     (TWO, ".item.x = 5 | .item.x = 6", "{\"a\":{\"x\":6,\"z\":9},\"b\":{\"y\":2,\"z\":8},\"item\":{\"y\":2,\"z\":9,\"x\":6,\"k\":0}}\n"),
     (TWO, ".a.x = 3 | .item.x = 4", "{\"a\":{\"x\":4,\"z\":9},\"b\":{\"y\":2,\"z\":8},\"item\":{\"y\":2,\"z\":9,\"x\":4,\"k\":0}}\n"),
     (TWO, ".item = {\"q\": 1} | .item.x = 5", "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2,\"z\":8},\"item\":{\"q\":1,\"x\":5}}\n"),
@@ -93,9 +95,8 @@ fn test_a_write_through_a_merged_member_reaches_its_source_6785() -> Result<()> 
 fn test_the_writes_that_still_change_only_the_mappings_copy_6785() -> Result<()> {
     // Not yq's answers, recorded in docs/compliance/yq/limitations.md: a source replaced by a
     // mapping with other keys (`.base = {"q": 1}`) drops the members it held, where yq shows the
-    // new keys (`{"q":1,"k":0}`); a member of an inline `<<: {q: 1}` has no node of its own to
-    // write (yq renders the mapping without it, `{"k":0}`); and a key the source loses is placed
-    // where the mapping listed it, where yq re-renders it last.
+    // new keys (`{"q":1,"k":0}`); and a member of an inline `<<: {q: 1}` has no node of its own to
+    // write (yq renders the mapping without it, `{"k":0}`).
     for (document, filter, want) in [
         (
             ONE,
@@ -106,11 +107,6 @@ fn test_the_writes_that_still_change_only_the_mappings_copy_6785() -> Result<()>
             "inl: {<<: {q: 1}, k: 0}\n",
             ".inl.q = 5",
             "{\"inl\":{\"q\":5,\"k\":0}}\n",
-        ),
-        (
-            TWO,
-            "del(.b.z)",
-            "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2},\"item\":{\"y\":2,\"z\":9,\"x\":1,\"k\":0}}\n",
         ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, document, JSON)?;

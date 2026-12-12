@@ -448,11 +448,12 @@ fn deleting_whole_merge_source_mapping_does_not_corrupt_member_or_peer() {
         "del(.s[2]) | .s[1].k = 9",
         "{\"s\":[0,{\"k\":9},{\"k\":9,\"j\":3,\"m\":4}]}\n",
     );
-    // Deleting only the key `k` from surviving `&b` or `&a` still falls back / promotes.
+    // Deleting only the key `k` from surviving `&b` or `&a` still falls back / promotes (with
+    // #8482 reordering `k` after `&b`'s surviving key `j`, matching yq v4.53.3).
     assert_yq_json(
         multi,
         "del(.s[2].k) | .s[3].k = 9",
-        "{\"s\":[0,{\"k\":9},{\"j\":3},{\"k\":9,\"j\":3,\"m\":4}]}\n",
+        "{\"s\":[0,{\"k\":9},{\"j\":3},{\"j\":3,\"k\":9,\"m\":4}]}\n",
     );
     assert_yq_json(
         multi,

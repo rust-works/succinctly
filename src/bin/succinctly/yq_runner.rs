@@ -29,9 +29,10 @@ use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
-    sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey, ObjectMap,
-    OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
+    sync_aliased_paths, sync_merged_mappings, sync_merged_members, ArithOp, AssignOp, Builtin,
+    DefScope, EvalError, Expr, FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr,
+    ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
+    YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -14098,15 +14099,17 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             let Some(pristine) = sink.materialize(DiagStyle::Yq, pristine, &no_location()) else {
                 return Ok(Vec::new());
             };
+            let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
             Some((
                 pristine,
                 collect_alias_groups(cursor),
-                succinctly::yaml::collect_merged_members(cursor),
+                merged,
+                merged_mappings,
             ))
         }
         None => None,
     };
-    let alias_ctx = alias_ctx.filter(|(_, groups, _)| {
+    let alias_ctx = alias_ctx.filter(|(_, groups, _, _)| {
         before_reads.as_ref().map_or(true, |targets| {
             writes_leave_aliases_in_place(targets, groups)
         })
@@ -14246,13 +14249,17 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // an alias (`.b.p = 9` on `b: *x`) lands on the anchor's node and every
     // alias slot follows -- see `jq::alias_identity`. Same gate as the sync
     // context above: nothing is installed for a read or an alias-free document.
-    let mut alias_identity_guard = alias_ctx.as_ref().map(|(pristine, groups, merged)| {
-        alias_identity::enter(
-            alias_identity::AliasTable::from_groups(groups.clone())
-                .with_merged(merged.clone())
-                .with_pristine(pristine.clone()),
-        )
-    });
+    let mut alias_identity_guard =
+        alias_ctx
+            .as_ref()
+            .map(|(pristine, groups, merged, merged_mappings)| {
+                alias_identity::enter(
+                    alias_identity::AliasTable::from_groups(groups.clone())
+                        .with_merged(merged.clone())
+                        .with_merged_mappings(merged_mappings.clone())
+                        .with_pristine(pristine.clone()),
+                )
+            });
     // Which paths this write actually touches (#870), resolved from the
     // AST alone. Computed only when there is a pristine tree to reconcile
     // against at all, so a plain read pays nothing; `None` (a non-static
@@ -14261,7 +14268,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
     // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
     // `"0"`). Asked under the alias table above, as the evaluator asks it.
-    let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _)| groups.as_slice());
+    let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
     let write_targets = presentation_sync_ctx
         .as_ref()
         .and_then(|(pristine, _)| {
@@ -14543,10 +14550,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     };
     let alias_rebased;
+    let alias_wrote;
     let mut docs = match comma_branches {
         None => {
             let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
             alias_rebased = alias_identity::was_rebased();
+            alias_wrote = alias_identity::was_written();
             drop(alias_identity_guard.take());
             convert(sink, result)
         }
@@ -14570,6 +14579,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 }
             }
             alias_rebased = alias_identity::was_rebased();
+            alias_wrote = alias_identity::was_written();
             drop(alias_identity_guard.take());
             Ok(if failed { Vec::new() } else { all })
         }
@@ -14682,10 +14692,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // fallback here would read stale positions and risk overwriting an item that shifted into an
     // anchor's old index.
     if !alias_rebased {
-        if let Some((pristine, groups, merged)) = alias_sync_ctx {
+        if let Some((pristine, groups, merged, merged_mappings)) = alias_sync_ctx {
             if let Ok(docs) = &mut docs {
                 for (value, _comments) in docs.iter_mut() {
                     sync_merged_members(value, pristine, merged);
+                    if !alias_wrote {
+                        sync_merged_mappings(value, pristine, merged_mappings);
+                    }
                     sync_aliased_paths(value, pristine, groups);
                 }
             }
