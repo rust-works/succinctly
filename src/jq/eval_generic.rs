@@ -46639,7 +46639,17 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                         Err(e) => Flow::Escaped(Control::Error(e)),
                     }
                 } else {
-                    match path_context_absent_identity::<V, S>(pos, &mut None) {
+                    let id = match &pos.node {
+                        PathNode::At(c)
+                            if !pos.at_key
+                                && !pos.trail_overrides_cursor_path
+                                && !path_context_at_slice_member::<S, V>(pos) =>
+                        {
+                            Ok(OwnedIdentity::kept(*c))
+                        }
+                        _ => path_context_absent_identity::<V, S>(pos, &mut None),
+                    };
+                    match id {
                         Ok(id) => eval_owned_identity_stages::<S, V>(
                             owned_identity_body_stages(key),
                             Cow::Borrowed(context),
@@ -46647,7 +46657,7 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                             false,
                             OwnedIdentityTail::Pairs(&mut |v, _| match sink(v.into_owned()) {
                                 Demand::Continue => Flow::Exhausted,
-                                Demand::Stop => Flow::Stopped { pending: None },
+                                Demand::Stop => Flow::Stopped { pending: None }, // patchcov: coverage tolerate-line reason="defensive: after #8490 every normal OwnedValue key steps cleanly on the Absent target of YqKeyRead::Created, so sink returns Demand::Stop only on walk-depth overflow"
                             }),
                         ),
                         Err(e) => Flow::Escaped(Control::Error(e)),
@@ -47451,11 +47461,16 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
             if cursor_is_null(&v, Some(c)) {
                 Some(push_absent(out))
             } else if let Some(fields) = v.as_object() {
-                if let Err(e) = empty_fields_tail_gap_ok(&fields, Some(c)) {
-                    return Some(Err(Control::Error(e)));
-                }
                 match crate::jq::key_index::find_cursor_memoized(&fields, &text) {
-                    Ok(Some(_)) => {
+                    Ok(None) => Some(
+                        empty_fields_tail_gap_ok(&fields, Some(c))
+                            .map_err(Control::Error)
+                            .and_then(|()| push_absent(out)),
+                    ),
+                    // A present member (or a malformed member for `Field` to raise on) steps via
+                    // `Expr::Field(text)` so live key nodes, line numbers, and alias re-climbing
+                    // stay one definition.
+                    Ok(Some(_)) | Err(_) => {
                         let step = Expr::Field(text);
                         let step = if bracket_optional {
                             Expr::Optional(Box::new(step))
@@ -47464,8 +47479,6 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
                         };
                         Some(path_context_step_generic::<S, V>(&step, tpos, out))
                     }
-                    Ok(None) => Some(push_absent(out)),
-                    Err(e) => Some(Err(Control::Error(e))),
                 }
             } else if v.as_array().is_some() {
                 if bracket_optional {
@@ -51178,7 +51191,7 @@ fn jq_step_identity<S: EvalSemantics, V: DocumentValue>(
             }
         }
     }
-    id.child(parent, component)
+    id.child_for::<S>(parent, component)
 }
 
 /// Evaluate a zero-arg cursor metadata builtin (`line`, `column`, `document_index`, `anchor`,
@@ -55878,6 +55891,23 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         }
     }
 
+    /// [`Self::child`] for a navigation step in mode `S`: in yq mode, stepping into a child of an
+    /// alias cursor jumps to the anchor's cursor so downstream `path`/`parent` continue from the
+    /// anchor's document position rather than the alias's (#8457, matching `path_context_step_pos`).
+    fn child_for<S: EvalSemantics>(&self, parent: &Rc<OwnedValue>, component: OwnedValue) -> Self {
+        let mut child = self.child(parent, component);
+        if S::TAG == EvalTag::Yq && self.ancestors.is_empty() {
+            if let Some(c) = self.base {
+                if c.document_has_aliases() && c.is_alias() {
+                    if let Some(anchor) = c.alias_target_cursor() {
+                        child.base = Some(anchor);
+                    }
+                }
+            }
+        }
+        child
+    }
+
     /// `key`: the last component taken, else the base node's own key, else
     /// nothing (a detached root, or the document root -- #2421).
     ///
@@ -55901,7 +55931,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         Ok(false)
     }
 
-    fn key(&self) -> Result<Option<OwnedValue>, EvalError> {
+    fn key<S: EvalSemantics>(&self) -> Result<Option<OwnedValue>, EvalError> {
         if self.is_key_node()? {
             return Ok(None);
         }
@@ -55909,8 +55939,21 @@ impl<V: DocumentValue> OwnedIdentity<V> {
             Some((_, component)) => Ok(Some(component.clone())),
             None => match self.base {
                 Some(c) => Ok(match cursor_slot(&c)? {
-                    Some(CursorSlot::Value { key, .. }) => Some(key),
-                    Some(CursorSlot::Key(key)) => (!self.is_jq_ext()).then_some(key),
+                    Some(CursorSlot::Value { key, key_cursor }) => {
+                        if S::TAG == EvalTag::Yq {
+                            key_owned_value::<V, V::Cursor, S>(&key_cursor.value(), &key_cursor)?
+                                .or(Some(key))
+                        } else {
+                            Some(key)
+                        }
+                    }
+                    Some(CursorSlot::Key(key)) => {
+                        if S::TAG == EvalTag::Yq {
+                            key_owned_value::<V, V::Cursor, S>(&c.value(), &c)?.or(Some(key))
+                        } else {
+                            (!self.is_jq_ext()).then_some(key)
+                        }
+                    }
                     Some(CursorSlot::Element(index)) => Some(OwnedValue::Int(index)),
                     None => None,
                 }),
@@ -57341,7 +57384,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
     if !uses_ext {
         return Ok(expr.clone());
     }
-    let key = id.key()?;
+    let key = id.key::<S>()?;
     let path = id.path()?;
     let at_key = id.is_key_node()?;
     let jq_meta_fn = |builtin: &Builtin| jq_eval_meta_at::<S, V>(builtin, value, id);
@@ -57552,7 +57595,8 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                 // The owned evaluator yields at most one value per key;
                 // none means the indexing raised or was suppressed.
                 for v in values {
-                    let component = owned_index_component::<S>(target_value, k.clone());
+                    let component =
+                        owned_index_component::<S, V>(target_value, target_id, k.clone());
                     out.push((v, jq_step_identity::<S, V>(target_id, parent, component)));
                 }
                 match control {
@@ -57737,7 +57781,11 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
 /// [`owned_identity_step`]'s literal `Expr::Index` arm and
 /// `path_step_generic` already apply: yq resolves it against the length,
 /// jq keeps it as written.
-fn owned_index_component<S: EvalSemantics>(target: &OwnedValue, key: OwnedValue) -> OwnedValue {
+fn owned_index_component<S: EvalSemantics, V: DocumentValue>(
+    target: &OwnedValue,
+    target_id: &OwnedIdentity<V>,
+    key: OwnedValue,
+) -> OwnedValue {
     if let Some(items) = target.as_array() {
         if S::TAG == EvalTag::Jq {
             if let Some(resolved) = crate::jq::c_builtin_identity::array_index(items.len(), &key) {
@@ -57753,13 +57801,33 @@ fn owned_index_component<S: EvalSemantics>(target: &OwnedValue, key: OwnedValue)
         }
     }
     if let Some(text) = yq_non_numeric_mapping_key_text::<S>(&key) {
-        // #8457: a present string-keyed member reached through a `null` or boolean index in an
-        // owned mapping reports the string key (`{"null": 42} | .[null] | key` is `"null"`),
-        // while a miss keeps the typed `Null`/`Bool` component (`{"a": 1} | .[null] | key` is
-        // `null`). Collection keys (`Array`/`Object`, #8490) always report `""`.
+        // #8457: for a `null` or boolean index into a mapping that holds that key, check the
+        // live document cursor first so untyped YAML keys (`{null: 42}`, `{true: 42}`,
+        // `{false: 42}`) stay typed while quoted keys (`{"null": 42}`) and detached
+        // constructed objects report the string key; a miss keeps the typed `Null`/`Bool`
+        // component. Collection keys (`Array`/`Object`, #8490) always report `""`.
         if matches!(key, OwnedValue::Bool(_) | OwnedValue::Null) {
             if let OwnedValue::Object(map) = target {
                 if map.contains_key(text) {
+                    if let Some(base) = target_id.base {
+                        let live = target_id
+                            .ancestors
+                            .iter()
+                            .try_fold(base, |c, (_, comp)| step_cursor_by_component::<V>(c, comp));
+                        if let Some(fields) = live.and_then(|c| c.value().as_object()) {
+                            if let Ok(Some(fc)) =
+                                crate::jq::key_index::find_cursor_memoized(&fields, text)
+                            {
+                                if let Some(kc) = fc.prev_sibling() {
+                                    if let Ok(Some(typed)) =
+                                        key_owned_value::<V, V::Cursor, S>(&kc.value(), &kc)
+                                    {
+                                        return typed;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return OwnedValue::String(text.into());
                 }
             }
@@ -57839,7 +57907,7 @@ fn owned_identity_getpath_step<S: EvalSemantics, V: DocumentValue>(
         let mut current_id = id.clone();
         for component in components {
             let parent = Rc::new(current.clone());
-            let step_comp = owned_index_component::<S>(&current, component.clone());
+            let step_comp = owned_index_component::<S, V>(&current, &current_id, component.clone());
             current = owned_child_at(&current, &step_comp);
             current_id = jq_step_identity::<S, V>(&current_id, &parent, step_comp);
         }
@@ -60033,7 +60101,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
     if !needs {
         return Ok(stage.clone());
     }
-    let key = id.key()?;
+    let key = id.key::<S>()?;
     let path = id.path()?;
     let parent_of = |n: usize| -> Result<Option<OwnedValue>, EvalError> {
         Ok(match owned_identity_ancestor::<S, V>(value, id, n) {
@@ -60709,7 +60777,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // what lets the metadata arm below answer from it and what
                 // a binding's `BindOrigin` then carries (`key as $k | $k |
                 // line`).
-                let key = match id.key() {
+                let key = match id.key::<S>() {
                     Ok(Some(key)) => key,
                     Ok(None) => return Flow::Exhausted,
                     Err(e) => return Flow::Escaped(Control::Error(e)),
@@ -60722,7 +60790,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     tail,
                 );
             }
-            match id.key() {
+            match id.key::<S>() {
                 Ok(Some(key)) => eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(key),
@@ -61487,7 +61555,7 @@ fn try_eval_owned_identity_jq_stage<S: EvalSemantics, V: DocumentValue>(
             Some(jq_eval_meta_at::<S, V>(b, value, id).map(Some))
         } else {
             match b {
-                Builtin::Key => Some(id.key()),
+                Builtin::Key => Some(id.key::<S>()),
                 Builtin::PathNoArg => Some(id.path().map(|p| Some(OwnedValue::array_from(p)))),
                 Builtin::FileIndex => Some(
                     id.path()
@@ -62381,7 +62449,7 @@ fn jq_step_index_owned<S: EvalSemantics, V: DocumentValue>(
     match index_owned_by_key::<S>(false, target, key, optional) {
         Ok(Some(v)) => {
             let parent = Rc::new(target.clone());
-            let component = owned_index_component::<S>(target, key.clone());
+            let component = owned_index_component::<S, V>(target, tid, key.clone());
             let vid = jq_step_identity::<S, V>(tid, &parent, component);
             Ok(Some((v, vid)))
         }

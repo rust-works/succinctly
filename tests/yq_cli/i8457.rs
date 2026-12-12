@@ -599,6 +599,198 @@ fn key_computed_index_keys_in_path_context_8457() -> Result<()> {
     Ok(())
 }
 
+/// Review follow-ups (#8457): preserve untyped YAML key nodes through owned-identity routes,
+/// re-climb alias targets in `YqKeyRead::Created` / `OwnedIdentity::child_for`, and cover owned
+/// null/bool steps, `SliceExpr` with `key()` bounds, `getpath` with `key()` paths, and
+/// `Demand::Stop` paths.
+#[test]
+fn review_fixes_and_branch_coverage_8457() -> Result<()> {
+    // 1. Live YAML untyped vs quoted null/bool keys through owned-identity routes (assign RHS,
+    //    `as` binding, nested computed index, and `. + {}`).
+    check_json(
+        "m: {null: 42}\n",
+        &[
+            (
+                ".a = (.m[null] | key)",
+                "{\"m\":{\"null\":42},\"a\":null}\n",
+            ),
+            (".m[null] | key as $k | $k", "null\n"),
+            (
+                ".zz[(.m[null] | key)] | [., key, path]",
+                "[null,null,[\"zz\",\"null\"]]\n",
+            ),
+            (".m[null]? | [., key, path]", "[42,null,[\"m\",\"null\"]]\n"),
+            (".m | . + {} | .[null] | key", "null\n"),
+        ],
+    )?;
+    check_json(
+        "m: {\"null\": 42}\n",
+        &[
+            (
+                ".a = (.m[null] | key)",
+                "{\"m\":{\"null\":42},\"a\":\"null\"}\n",
+            ),
+            (".m[null] | key as $k | $k", "\"null\"\n"),
+            (
+                ".zz[(.m[null] | key)] | [., key, path]",
+                "[null,\"null\",[\"zz\",\"null\"]]\n",
+            ),
+        ],
+    )?;
+    check_json(
+        "m: {true: 42}\n",
+        &[
+            (
+                ".a = (.m[true] | key)",
+                "{\"m\":{\"true\":42},\"a\":true}\n",
+            ),
+            (".m[true] | key as $k | $k", "true\n"),
+            (
+                ".zz[(.m[true] | key)] | [., key, path]",
+                "[null,true,[\"zz\",\"true\"]]\n",
+            ),
+        ],
+    )?;
+    check_json(
+        "m: {\"true\": 42}\n",
+        &[
+            (
+                ".a = (.m[true] | key)",
+                "{\"m\":{\"true\":42},\"a\":\"true\"}\n",
+            ),
+            (".m[true] | key as $k | $k", "\"true\"\n"),
+            (
+                ".zz[(.m[true] | key)] | [., key, path]",
+                "[null,\"true\",[\"zz\",\"true\"]]\n",
+            ),
+        ],
+    )?;
+    check_json(
+        "m: {false: 42}\n",
+        &[
+            (
+                ".a = (.m[false] | key)",
+                "{\"m\":{\"false\":42},\"a\":false}\n",
+            ),
+            (".m[false] | key as $k | $k", "false\n"),
+            (
+                ".zz[(.m[false] | key)] | [., key, path]",
+                "[null,false,[\"zz\",\"false\"]]\n",
+            ),
+        ],
+    )?;
+
+    // 2. Alias target re-climbing through `YqKeyRead::Created` and `OwnedIdentity::child_for`.
+    check_json(
+        "base: &b {a: 1}\ncopy: *b\n",
+        &[
+            (
+                ".copy | .zz[(.a | path | .[0])] | [., key, path]",
+                "[null,\"base\",[\"base\",\"zz\",\"base\"]]\n",
+            ),
+            (
+                ".copy | .zz[(.zz | path | .[0])] | [., key, path]",
+                "[null,\"base\",[\"base\",\"zz\",\"base\"]]\n",
+            ),
+            (
+                ".copy | .zz[key] | [., key, path]",
+                "[null,\"copy\",[\"base\",\"zz\",\"copy\"]]\n",
+            ),
+            (
+                ".copy | .zz[(path | .[0])] | [., key, path]",
+                "[null,\"copy\",[\"base\",\"zz\",\"copy\"]]\n",
+            ),
+            (
+                ".copy | .zz[(key + \"_\" + (.zz | path | .[0]))] | [., key, path]",
+                "[null,\"copy_base\",[\"base\",\"zz\",\"copy_base\"]]\n",
+            ),
+            (
+                ".copy | .zz[(.a | parent | key)] | [., key, path]",
+                "[null,\"base\",[\"base\",\"zz\",\"base\"]]\n",
+            ),
+            (".copy | (. + {}) | .a | path", "[\"base\",\"a\"]\n"),
+        ],
+    )?;
+    check_json(
+        "base: &b {a: 1}\nx: {copy: *b}\n",
+        &[
+            (
+                ".x.copy | .zz[(parent | key)] | [., key, path]",
+                "[null,\"x\",[\"base\",\"zz\",\"x\"]]\n",
+            ),
+            (
+                ".x.copy | .zz[(.a | path | .[0])] | [., key, path]",
+                "[null,\"base\",[\"base\",\"zz\",\"base\"]]\n",
+            ),
+        ],
+    )?;
+
+    // 3. PathNode::Owned arm of `path_context_step_bool_null_key`, owned `YqKeyRead::Created`,
+    //    `path_context_component_flow` `PathNode::Owned`, `SliceExpr` with `key()` bounds, and
+    //    `Demand::Stop` on cursor, created-field, and owned component streams.
+    check_json(
+        "a: 1\n",
+        &[
+            ("({\"a\": 1})[null] | [key, path]", "[null,[\"null\"]]\n"),
+            (
+                "({\"null\": 42})[null] | [key, path]",
+                "[\"null\",[\"null\"]]\n",
+            ),
+            ("(null)[null] | [key, path]", "[null,[\"null\"]]\n"),
+            ("([1, 2])[null]? | key", ""),
+            ("(5)[null] | key", ""),
+            (
+                "{\"a\": 1} | .zz[(.zz | key)] | [key, path]",
+                "[\"zz\",[\"zz\",\"zz\"]]\n",
+            ),
+            ("({\"a\": 1}).zz[(.a | key)] | key", "\"a\"\n"),
+            (
+                "{\"a\": [10, 20, 30, 40]} | .a | .[(.[1] | key):(.[3] | key)] | [., key, path]",
+                "[[20,30],\"a\",[\"a\"]]\n",
+            ),
+        ],
+    )?;
+    check_err(
+        "a: 1\n",
+        &[
+            "([1, 2])[null] | key",
+            "{\"a\": 1, \"s\": [10, 20]} | .s[(.a | key, \"b\")] | key",
+        ],
+    )?;
+    check_err("a: 1\ns: [10, 20]\n", &[".s[(.a | key, \"b\")] | key"])?;
+
+    // 4. `owned_identity_getpath_step` `else` branch (moved path-context read in `getpath`).
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        "{\"a\": {\"b\": 7}} | getpath([(.a | key), (.a.b | key)]) | [., key, path]",
+        "a: 1\n",
+        &["--jq-extensions", "-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[7,\"b\",[\"a\",\"b\"]]\n", "", 0)
+    );
+    for (filter, expected_err) in [
+        (
+            "{\"a\": {\"b\": 7}} | getpath((.a | key)) | path",
+            "Path must be specified as an array",
+        ),
+        (
+            "{\"a\": {\"b\": 7}} | getpath((.a | key | error(\"boom\"))) | path",
+            "boom",
+        ),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, "a: 1\n", &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_ne!(code, 0, "expected error for {filter}");
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.contains(expected_err),
+            "expected {expected_err:?} in stderr for {filter}, got {stderr:?}"
+        );
+    }
+    Ok(())
+}
+
 /// jq mode MUST NOT change: `/usr/bin/jq` 1.7.1 raises on null/boolean index keys in `path(...)`
 /// and suppresses them with `?`.
 #[test]
