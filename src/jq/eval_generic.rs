@@ -59106,24 +59106,13 @@ fn jq_each_pattern_bindings<S: EvalSemantics, V: DocumentValue>(
                     return sink(acc);
                 };
                 let mut step_key = |k: OwnedValue, acc: &mut Vec<JqPatternBinding>| -> Flow {
-                    let OwnedValue::String(ks) = &k else {
-                        return Flow::Escaped(Control::Error(EvalError::cannot_index(
-                            val.type_name(),
-                            &k,
-                        )));
+                    let child_val = match index_owned_by_key::<S>(false, val, &k, false) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => return Flow::Exhausted,
+                        Err(e) => return Flow::Escaped(Control::Error(e)),
                     };
-                    let child_val = match val {
-                        OwnedValue::Object(map) => {
-                            map.get(ks.as_str()).cloned().unwrap_or(OwnedValue::Null)
-                        }
-                        OwnedValue::Null => OwnedValue::Null,
-                        other => {
-                            return Flow::Escaped(Control::Error(
-                                EvalError::cannot_index_with_field(other.type_name(), ks.as_str()),
-                            ));
-                        }
-                    };
-                    let child_id = jq_step_identity::<S, V>(id, parent, k);
+                    let component = owned_index_component::<S>(val, k);
+                    let child_id = jq_step_identity::<S, V>(id, parent, component);
                     let entry_mark = acc.len();
                     if let Some(bind) = &entry.bind {
                         acc.push((

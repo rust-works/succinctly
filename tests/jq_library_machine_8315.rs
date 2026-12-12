@@ -1145,6 +1145,32 @@ fn d2b_review_regressions_8611() {
             r#"def r($n): if $n == 0 then . else r($n - 1) end; .a as {("k"): $v} | r(1) | $v | [., key, path]"#,
             r#"[1,"k",["a","k"]]"#,
         ),
+        // Dynamic numeric key in object pattern `{($k): $v}` over null or an array
+        (
+            "null",
+            "1 as $k | null as {($k): $v} | ($v | path)",
+            "[1]",
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; 1 as $k | null as {($k): $v} | r(1) | ($v | path)",
+            "[1]",
+        ),
+        (
+            "null",
+            "1 as $k | [10, 20] as {($k): $v} | [$v, ($v | path)]",
+            "[20,[1]]",
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; 1 as $k | [10, 20] as {($k): $v} | r(1) | [$v, ($v | path)]",
+            "[20,[1]]",
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; (-1) as $k | [10, 20] as {($k): $v} | r(1) | [$v, ($v | key), ($v | path)]",
+            "[20,1,[1]]",
+        ),
     ] {
         let doc_bytes = doc.as_bytes();
         let doc_index = JsonIndex::build(doc_bytes);
