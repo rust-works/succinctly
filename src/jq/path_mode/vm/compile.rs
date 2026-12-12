@@ -70,6 +70,37 @@ pub(super) enum Tail {
     Keep,
 }
 
+/// One of succinctly's position/metadata extensions executed directly by the call machine
+/// (#8611 Decision D2-b).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExtOp {
+    /// `key`: `[v] -> [k]` or backtrack at root.
+    Key,
+    /// Bare `path` (0-arg): `[v] -> [path_array]`.
+    Path,
+    /// `parent`: `[v] -> [parent]` or backtrack at root.
+    Parent,
+    /// `parent(n)`: `[v, n] -> [ancestor]` or backtrack past root.
+    ParentN,
+    /// `line`: `[v] -> [int]`.
+    Line,
+    /// `column`: `[v] -> [int]`.
+    Column,
+    /// `document_index`: `[v] -> [int]`.
+    DocumentIndex,
+    /// `file_index`: `[v] -> [int]`.
+    FileIndex,
+    /// `filename`: `[v] -> [string]`.
+    Filename,
+    /// YAML/cursor metadata (`anchor`, `alias`, `style`, `line_comment`, `head_comment`,
+    /// `foot_comment`): `[v] -> [string]`.
+    Meta(NodeMeta),
+    /// `at_offset(n)`: `[v, offset_args] -> [node]`.
+    AtOffset,
+    /// `at_position(line; col)`: `[line_args, v, col_args] -> [node]`.
+    AtPosition,
+}
+
 /// One instruction. Stack effects are written `[in] -> [out]`, top last.
 #[derive(Debug)]
 pub(super) enum Insn {
@@ -181,13 +212,12 @@ pub(super) enum Insn {
     Not,
     /// `[v] -> [-v]`.
     Negate,
-    /// `[v] -> [v]`, a node of the document as its value (#8314): emitted only in a program that
-    /// reads one of succinctly's extensions, where the shipped route holds a value as its value
-    /// rather than as the node it came from ([`Compiler::detach`]).
+    /// `[v] -> [v]`, a node or navigated value as a fresh built-value root (#8314, #8611):
+    /// emitted after a value-computing prelude builtin in a program that reads an extension,
+    /// so computed values start a new root under Decision D2-b.
     Own,
-    /// [`Insn::Own`] of the variable in slot `.1` of the frame `.0` levels out, in its slot
-    /// (#8314): a variable read again and again is materialized once, as a leaf's variables are.
-    OwnSlot(u16, u16),
+    /// One of succinctly's position/metadata extensions (#8611 Decision D2-b).
+    Ext(ExtOp),
     /// `[c, k] -> [c[k]]`.
     Index,
     /// `[c] -> [c[k]]`.
@@ -280,7 +310,6 @@ impl Insn {
             | Self::Not
             | Self::Negate
             | Self::Own
-            | Self::OwnSlot(..)
             | Self::Jump(_)
             | Self::JumpF(_)
             | Self::Kill(_) => true,
@@ -328,7 +357,8 @@ impl Insn {
             | Self::Ret
             | Self::PathBegin(_)
             | Self::PathEnd(_)
-            | Self::IndexOpt => false,
+            | Self::IndexOpt
+            | Self::Ext(_) => false,
             // The register's nesting alone: no fork point, binding or call.
             Self::SubexpBegin | Self::SubexpEnd => true,
         }
@@ -385,7 +415,7 @@ pub(super) fn insn_name(insn: &Insn) -> &'static str {
         Insn::ToBool => "ToBool",
         Insn::Not => "Not",
         Insn::Own => "Own",
-        Insn::OwnSlot(..) => "OwnSlot",
+        Insn::Ext(_) => "Ext",
         Insn::Negate => "Negate",
         Insn::Index => "Index",
         Insn::IndexK(_) => "IndexK",
@@ -505,16 +535,6 @@ pub(super) struct LeafCode {
     /// as [`Self::path`] says, and over a value as [`SortLeaf`] says, where the existing evaluator
     /// would write the value out and index it again first (the bridge).
     pub sorts: Option<SortLeaf>,
-    /// Whether it reads one of succinctly's extensions ([`is_extension`], #8314): it runs on the
-    /// shipped evaluator over its input, a node of the document, as the shipped route
-    /// runs it, its variables bound by value. Over a value the run gives the document back
-    /// (`Vm::give_back`): the shipped route gives a value a position (`key`, `path`, `line`) by
-    /// where it was built and how it reached the builtin, which the machine's values do not carry.
-    pub ext: bool,
-    /// For an [`Self::ext`] leaf, per entry of [`Self::vars`]: whether the leaf can read where the
-    /// variable's value stands ([`var_reads_position`]), which gives the document back
-    /// (`Vm::ext_leaf`): the shipped route binds some sources at their position and others at none.
-    pub positional: Vec<bool>,
     /// A leaf whose whole body is one of a few cheap shapes ([`FastLeaf`], #8221): over a value it
     /// runs as the shape says, without `Interp::eval`, and gives the general path anything it
     /// does not answer itself.
@@ -980,10 +1000,6 @@ struct Compiler<'c, 'e> {
     owned_top: bool,
     /// [`Self::owned_top`] after the leaf being emitted.
     leaf_top: bool,
-    /// Whether a leaf that reads an extension is handed a value [`Self::owned_top`] knows is
-    /// one, or reads a variable's position (#8314): a run that reaches it gives its document back
-    /// every time, so the machine declines the program and it goes to the shipped route at once.
-    hands_back: bool,
     /// Whether the mode's operators, generators and consumers follow rules the machine's own code
     /// for them does not ([`Rules::native_operators`], [`Rules::depth_first`]): yq's. Every
     /// call-free subtree is then one leaf the shipped evaluator runs in the mode, and of the
@@ -1049,7 +1065,7 @@ fn compile_with<'e>(
     }
     let extensions = any_subexpr(program, &mut is_extension);
     if extensions {
-        extension_gates(it, program)?;
+        extension_gates(it)?;
     }
     // A mode whose pipes collect a stage before the next one runs (yq) runs an effect at another
     // moment than the machine's depth-first code, and its consumers that stop early drive the
@@ -1095,131 +1111,54 @@ fn compile_with<'e>(
     }
 }
 
-/// Why the machine declines `program`, which holds one of succinctly's extensions (#8314), if it
-/// does. A leaf that reads an extension runs on the shipped evaluator over a node of the document,
-/// and where the shipped route would give the value a position the machine does not carry (a value
-/// the program built, a node the shipped route holds as its value) the run gives the document back
-/// to the shipped route (`Vm::give_back`), which runs it again from the start and skips the outputs
-/// the machine already gave. So the machine takes only a program that run again answers the same:
-/// - not in a mode that collects each stage (yq): its runs hold every output already, and its
-///   extensions read yq's node metadata, which the machine leaves to the shipped route;
-/// - not one with an effect a second run would repeat ([`repeats_effect`]: `input`, `debug`,
-///   `stderr`, `halt`, ...);
-/// - not one that can see jq's label numbering (`LabelHints::observes_label_values`), which the
-///   shipped route counts otherwise than the machine;
-/// - not one that reads both a path-context extension ([`path_context_name`]: `key`, `path`,
-///   `parent`, `file_index`, `filename`) and a cursor-metadata one ([`cursor_metadata_name`]:
-///   `line`, `column`, `document_index`, `at_offset`, `at_position`, the YAML metadata), anywhere
-///   in its text, its definitions and closure arguments included. Where a stage reads the
-///   first kind, the shipped route reads the second for the position its path-context walk gives
-///   the value (`.[] | f(0) | (key, line)` and `(key, [line])` read `line` as `0`, as does a `line`
-///   in a later stage after one that can hand on a value), and no rule narrower than the whole
-///   program was found to follow it exactly.
-fn extension_gates(it: &Interp<'_>, program: &Expr) -> C {
+/// Why the machine declines a program holding one of succinctly's extensions (#8314, #8611).
+///
+/// Under Decision D2-b (#8611), the call machine executes every jq-mode extension directly via
+/// [`Insn::Ext`] over [`DocVal`] (carrying document nodes, navigated built-value positions via
+/// [`DocVal::Pos`], and built-value roots), so jq-mode extension programs never give back to the
+/// shipped route. Only staged/yq modes (which follow yq's own node metadata rules) decline here;
+/// path forms that materialize the document still decline via `code.extensions && code.paths`.
+fn extension_gates(it: &Interp<'_>) -> C {
     if !Rules::of_mode(it.mode).depth_first() || !Rules::of_mode(it.mode).native_operators() {
         return Err(String::from(
             "an extension in a mode that collects each stage",
         ));
     }
-    if any_subexpr(program, &mut repeats_effect) {
-        return Err(String::from("an extension in a program with an effect"));
-    }
-    // The machine numbers labels as jq does, so a computed raise into one (#8271) runs right
-    // here; only the shapes the shipped route answers otherwise than the machine decline.
-    let mut hints = LabelHints::spelled_only();
-    any_subexpr(program, &mut |e| {
-        hints.note(e);
-        false
-    });
-    if hints.observes_label_values(program) {
-        return Err(String::from(
-            "an extension in a program that can see jq's label numbering",
-        ));
-    }
-    let reads = |pick: fn(&Builtin) -> Option<&'static str>| {
-        any_subexpr(
-            program,
-            &mut |e| matches!(e, Expr::Builtin(b) if pick(b).is_some()),
-        )
-    };
-    if reads(path_context_name) && reads(cursor_metadata_name) {
-        return Err(String::from(
-            "an extension that reads a node's parent beside one that reads its text",
-        ));
-    }
     Ok(())
 }
 
-/// Whether the shipped route hands on the outputs of the prelude builtin `b`, called with `args`,
-/// at positions other than the nodes the machine's code for it hands on (#8314), so that a program
-/// with an extension detaches its input ([`Compiler::detach`]): every one but those measured to
-/// hand on the machine's nodes against the shipped route, with call-free arguments,
-/// followed by a leaf that reads an extension both at once and after a call (`select`, `..`,
-/// `recurse` and `recurse(.[]?)`, `first(f)`, `last(f)`, `limit`, `nth(n)`, `map`, `to_entries`,
-/// `reverse`, `flatten`). The type filters (`objects`, `values`, ...), `first`, `last`,
-/// `nth(n; f)`, `recurse(f)`, `recurse(f; cond)` and `abs` hand on a value at its node's position
-/// there (`line` reads `0`), or at a root of its own.
-fn detaches(b: &Builtin, args: &[&Expr]) -> bool {
-    use Builtin as B;
-    let kept = match b {
-        B::Select(_)
-        | B::Recurse
-        | B::FirstStream(_)
-        | B::LastStream(_)
-        | B::Limit(..)
-        | B::Nth(_)
-        | B::Map(_)
-        | B::ToEntries
-        | B::Reverse
-        | B::Flatten
-        | B::FlattenDepth(_) => true,
-        B::RecurseF(f) => matches!(&**f, Expr::Optional(inner) if matches!(**inner, Expr::Iterate)),
-        _ => false,
-    };
-    !kept
-        || args
-            .iter()
-            .any(|arg| any_subexpr(arg, &mut needs_the_machine))
-}
-
-/// Whether the shipped route hands on the outputs of the call-free leaf `e` as the nodes it reads,
-/// as the shipped evaluator over a node answers them, in a pipe after a call too (#8314): navigation,
-/// a slice, `select` and the shapes measured against the shipped route (`if`, `try`, `?`,
-/// a comma, a `label`, an index by a computed key, `first(f)`, `last(f)`, `limit`). After one that is not (`//`, an `as`, a type
-/// filter, `first`, a sort builtin), a program with an extension detaches what it answers.
-fn leaf_keeps_nodes(e: &Expr) -> bool {
-    use Builtin as B;
-    match e {
-        Expr::Identity
-        | Expr::Field(_)
-        | Expr::Index { .. }
-        | Expr::Iterate
-        | Expr::Slice { .. }
-        | Expr::Literal(_) => true,
-        Expr::Paren(inner)
-        | Expr::Optional(inner)
-        | Expr::Label { body: inner, .. }
-        | Expr::FirstExpr(inner)
-        | Expr::LastExpr(inner)
-        | Expr::Limit { expr: inner, .. } => leaf_keeps_nodes(inner),
-        Expr::Pipe(stages) => stages.iter().all(leaf_keeps_nodes),
-        Expr::Comma(items) => items.iter().all(leaf_keeps_nodes),
-        Expr::IndexExpr { target, .. } => leaf_keeps_nodes(target),
-        Expr::If {
-            then_branch,
-            else_branch,
-            ..
-        } => leaf_keeps_nodes(then_branch) && leaf_keeps_nodes(else_branch),
-        Expr::Try { expr, catch } => {
-            leaf_keeps_nodes(expr) && catch.as_deref().map_or(true, leaf_keeps_nodes)
-        }
-        Expr::Builtin(B::Select(_) | B::Recurse) => true,
-        Expr::Builtin(B::RecurseF(f)) => {
-            matches!(&**f, Expr::Optional(inner) if matches!(**inner, Expr::Iterate))
-        }
-        // What it builds is a value, which a following leaf reads as one.
-        e => leaf_outputs_values(e, false),
-    }
+/// Whether the prelude function `name` preserves or extends its input's position under Decision
+/// D2-b (#8611): navigation builtins (`recurse`, `first`/0, `last`/0, `nth`/1) and value-preserving
+/// filters/streams (`select`, type filters, `first`/1, `last`/1, `limit`, `nth`/2, `skip`,
+/// `debug`/1, `while`, `until`, `repeat`). Every other prelude builtin computes a new value, so in
+/// an extension program the machine emits [`Insn::Own`] after calling it to start a new root.
+fn prelude_preserves_position(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("_sp_").unwrap_or(name),
+        "select"
+            | "recurse"
+            | "recurse_down"
+            | "arrays"
+            | "objects"
+            | "iterables"
+            | "booleans"
+            | "numbers"
+            | "normals"
+            | "finites"
+            | "strings"
+            | "nulls"
+            | "values"
+            | "scalars"
+            | "limit"
+            | "first"
+            | "last"
+            | "nth"
+            | "skip"
+            | "debug"
+            | "while"
+            | "until"
+            | "repeat"
+    )
 }
 
 /// Whether the leaf `e` answers values and not nodes of the document, judged by its form, given
@@ -1263,49 +1202,6 @@ fn leaf_outputs_values(e: &Expr, into: bool) -> bool {
         ) => into,
         _ => false,
     }
-}
-
-/// Whether the leaf `e` can read where `$name`'s value stands (#8314): `$name` appears other than
-/// as a value an operator, a constructor, an interpolation, an index or a position builtin's
-/// argument consumes, where only the value counts (`$n + 1`, `[$x]`, `"\($x)"`, `.[$k]`,
-/// `parent($n)`). Anywhere else (`$x | key`, `$x.a | path`, `if c then $x else . end | line`)
-/// the value goes on to be the input of what follows, whose `key` or `path` the shipped route
-/// answers by the position it gives the variable.
-fn var_reads_position(e: &Expr, name: &str) -> bool {
-    let is_var = |e: &Expr| matches!(e, Expr::Var(v) if v == name);
-    let mut all = 0usize;
-    let mut values = 0usize;
-    any_subexpr(e, &mut |n| {
-        all += usize::from(is_var(n));
-        values += match n {
-            Expr::Array(inner) => match &**inner {
-                Expr::Comma(items) => items.iter().filter(|i| is_var(i)).count(),
-                inner => usize::from(is_var(inner)),
-            },
-            Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
-                usize::from(is_var(left)) + usize::from(is_var(right))
-            }
-            Expr::Object(entries) => entries
-                .iter()
-                .map(|entry| {
-                    usize::from(is_var(&entry.value))
-                        + usize::from(matches!(&entry.key, ObjectKey::Expr(k) if is_var(k)))
-                })
-                .sum(),
-            Expr::StringInterpolation(parts) => parts
-                .iter()
-                .filter(|part| matches!(part, StringPart::Expr(p) if is_var(p)))
-                .count(),
-            Expr::IndexExpr { key, .. } => usize::from(is_var(key)),
-            Expr::Builtin(Builtin::ParentN(n) | Builtin::AtOffset(n)) => usize::from(is_var(n)),
-            Expr::Builtin(Builtin::AtPosition(line, column)) => {
-                usize::from(is_var(line)) + usize::from(is_var(column))
-            }
-            _ => 0,
-        };
-        false
-    });
-    all > values
 }
 
 /// One pass of [`compile_moving`]: the code, whether it reaches a path form, and whether it
@@ -1384,7 +1280,6 @@ fn compile_pass<'e>(
         extensions,
         owned_top: false,
         leaf_top: false,
-        hands_back: false,
         staged: {
             let rules = Rules::of_mode(it.mode);
             !rules.native_operators() || !rules.depth_first()
@@ -1407,11 +1302,6 @@ fn compile_pass<'e>(
     }
     c.mark_tails();
     c.code.main = main;
-    if c.extensions && c.hands_back {
-        return Err(String::from(
-            "an extension read over a value the program built, or a variable's position",
-        ));
-    }
     c.code.paths = c.saw_path_forms;
     c.code.effects = c.saw_effects;
     c.code.identities |= c
@@ -1521,6 +1411,10 @@ struct Rule {
     /// Static-chain compound arithmetic and alternative updates (`+=`, `-=`, `*=`, `/=`, `%=`,
     /// `//=`) compile inline via [`Insn::ChainWalk`] instead of entering `Interp` leaves (#8572).
     inline_compound: bool,
+    /// Program reads one of succinctly's extensions (#8611): extensions and non-collected
+    /// navigation/value-preserving forms run on the machine so `DocVal::Node` and `DocVal::Pos`
+    /// positions stay intact.
+    extensions: bool,
 }
 
 /// The path forms (#7977 step 8): `path(f)` and the builtins jq defines over it (`paths`,
@@ -1808,6 +1702,7 @@ fn needs_the_machine(e: &Expr) -> bool {
         Expr::Builtin(Builtin::Input | Builtin::Inputs | Builtin::InputLineNumber) => true,
         _ => {
             declined_anywhere(e)
+                || is_extension(e)
                 || is_effect(e)
                 || is_dynamic_path_target(e)
                 || super::needs_alternation_slots(e)
@@ -2119,6 +2014,24 @@ fn is_leaf(e: &Expr, rule: Rule) -> bool {
 fn blocked_in_leaf(e: &Expr, collected: bool, rule: Rule) -> bool {
     let wide = rule.wide;
     search_subexpr(e, &mut |n| match n {
+        // #8611 Decision D2-b: extensions always run on the call machine (`Insn::Ext`), even
+        // inside a collector or fold; outside a collector, navigation and value-preserving forms
+        // also stay on the machine so `DocVal::Node` and `DocVal::Pos` are never stripped by a
+        // leaf boundary.
+        n if rule.extensions && is_extension(n) => Visit::Found,
+        Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::IndexExpr { .. }
+        | Expr::Slice { .. }
+        | Expr::SliceExpr { .. }
+        | Expr::Optional(_)
+        | Expr::Reduce { .. }
+        | Expr::LastExpr(_)
+        | Expr::Builtin(Builtin::Debug | Builtin::Stderr | Builtin::GetPath(_))
+            if rule.extensions && !collected =>
+        {
+            Visit::Found
+        }
         // Under a pattern but the last of a `?//` chain these store as jq's `STOREVN` does
         // (#8309), which no leaf does.
         Expr::Alternative(..) | Expr::Reduce { .. } | Expr::Foreach { .. } if rule.undo => {
@@ -2477,7 +2390,6 @@ impl<'e> Compiler<'_, 'e> {
             | Insn::Each(_)
             | Insn::Dup
             | Insn::Fork(_)
-            | Insn::OwnSlot(..)
             | Insn::Kill(_)
             | Insn::SubexpBegin
             | Insn::SubexpEnd => self.owned_top,
@@ -2500,6 +2412,7 @@ impl<'e> Compiler<'_, 'e> {
             undo: self.undo,
             shared: self.shared,
             inline_compound: !self.staged && !self.paths && !self.alternatives,
+            extensions: self.extensions,
         }
     }
 
@@ -2880,19 +2793,29 @@ impl<'e> Compiler<'_, 'e> {
         )
     }
 
-    /// In a program that reads one of succinctly's extensions (#8314), and outside the prelude's
-    /// own bodies, [`Insn::Own`]: where the shipped route holds a value as its value, or at a
-    /// position other than its node's, where the machine would hold the node. A leaf that reads an
-    /// extension over a value then gives the document back to the shipped route.
-    fn detach(&mut self) {
-        if self.detaches_here() {
-            self.emit(Insn::Own);
-        }
-    }
-
-    /// Whether [`Self::detach`] emits here: in a program with an extension, outside the prelude.
-    fn detaches_here(&self) -> bool {
-        self.extensions && !self.code.funcs[self.cur as usize].prelude
+    /// Collect `arg`'s outputs as a subexpression into an array on top of the stack (keeping the
+    /// input below it), turning any catchable error in `arg` into an empty array so
+    /// [`ExtOp::AtOffset`] and [`ExtOp::AtPosition`] report their own argument-type error,
+    /// matching `eval_generic::position_arg_integer` (#8611).
+    fn collect_ext_arg(&mut self, arg: &'e Expr) -> C {
+        let acc = self.slot()?;
+        self.emit(Insn::NewAcc(acc));
+        let done = self.emit(Insn::Fork(0));
+        let on_err = self.emit(Insn::TryBegin(Some(0)));
+        self.emit(Insn::Dup);
+        self.subexp(arg)?;
+        self.emit(Insn::Append(acc));
+        self.emit(Insn::TryEnd);
+        self.emit(Insn::Backtrack);
+        self.patch(on_err);
+        self.emit(Insn::Pop);
+        self.emit(Insn::NewAcc(acc));
+        self.emit(Insn::Backtrack);
+        self.code.collects.push(self.here());
+        self.patch(done);
+        self.emit(Insn::Dup);
+        self.emit(Insn::LoadAcc(acc));
+        Ok(())
     }
 
     /// `b`, a type filter ([`type_filter`]): [`Insn::Kinds`] over an owned value, and the
@@ -2974,7 +2897,6 @@ impl<'e> Compiler<'_, 'e> {
         native: bool,
         walks: Option<WalkPaths>,
     ) -> C {
-        let ext = !self.staged && any_subexpr(&e, &mut is_extension);
         // A path form in a leaf counts ([`Code::paths`]) unless the leaf runs it over a node
         // (`path`) or streams paths directly over the node (`walks`, #8363): in a program with an
         // extension every native leaf runs over the node (#8314), as the run never materializes
@@ -3002,7 +2924,6 @@ impl<'e> Compiler<'_, 'e> {
         });
         let single = !native
             && !self.staged
-            && !ext
             && vars.is_empty()
             && matches!(
                 e,
@@ -3010,22 +2931,14 @@ impl<'e> Compiler<'_, 'e> {
                     | Expr::Index { key: None, .. }
                     | Expr::Builtin(Builtin::Type | Builtin::Length)
             );
-        let sorting = if native && !self.staged && !ext {
+        let sorting = if native && !self.staged {
             sort_leaf(&e, self.rule())
         } else {
             None
         };
-        let positional: Vec<bool> = if ext {
-            vars.iter()
-                .map(|var: &(Box<str>, u16, u16)| var_reads_position(&e, &var.0))
-                .collect()
-        } else {
-            Vec::new()
-        };
         // A native leaf has none but the folds (#8336), `transpose` (#8355), and a
         // `reverse | length` chain (#8364): the rest read their operands as values.
         let fast = if self.staged
-            || ext
             || (native
                 && !matches!(
                     e,
@@ -3039,8 +2952,12 @@ impl<'e> Compiler<'_, 'e> {
         } else {
             fast_leaf(&e, &vars, self.code.mode)
         };
-        self.hands_back |= ext && (self.owned_top || positional.iter().any(|p| *p));
-        self.leaf_top = leaf_outputs_values(&e, self.owned_top);
+        let detach_extremum = self.code.extensions
+            && matches!(
+                crate::jq::eval_generic::strip_parens(&e),
+                Expr::Builtin(Builtin::Min | Builtin::Max | Builtin::MinBy(_) | Builtin::MaxBy(_))
+            );
+        self.leaf_top = detach_extremum || leaf_outputs_values(&e, self.owned_top);
         self.code.leaves.push(LeafCode {
             expr: e,
             owned_expr: None,
@@ -3053,16 +2970,13 @@ impl<'e> Compiler<'_, 'e> {
             path,
             lazy_chain: false,
             sorts: sorting,
-            positional,
-            ext,
             fast,
             walks,
         });
         let k = (self.code.leaves.len() - 1) as u32;
-        let keeps = ext || leaf_keeps_nodes(&self.code.leaves[k as usize].expr);
         self.emit(Insn::Leaf(k));
-        if !keeps {
-            self.detach();
+        if detach_extremum {
+            self.emit(Insn::Own);
         }
         Ok(())
     }
@@ -3088,10 +3002,6 @@ impl<'e> Compiler<'_, 'e> {
         let mut bound = Vec::new();
         for (i, operand) in operands[..=innermost].iter().enumerate() {
             self.emit(Insn::Dup);
-            // The shipped route runs an interpolation's slot and a C builtin's argument over the
-            // value of the input, at its root (`.a | "\(.b | f(1) | path)"` is `["b"]` there), in a
-            // program with an extension (#8314).
-            self.detach();
             self.subexp(operand)?;
             let s = self.slot()?;
             self.emit(Insn::Store(s));
@@ -3499,6 +3409,7 @@ impl<'e> Compiler<'_, 'e> {
         // (#8296), and bare `paths`/`leaf_paths` walks the document cursor directly (#8363).
         if is_path_form(e)
             && !matches!(e, Expr::Builtin(b) if self.native_builtin(b))
+            && !(self.extensions && !self.tracks && matches!(e, Expr::Builtin(Builtin::GetPath(_))))
             && !(!self.staged
                 && !self.paths
                 && !self.extensions
@@ -3518,6 +3429,28 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Identity => {}
             Expr::Paren(inner) => self.expr(inner)?,
+            Expr::Field(k) if self.extensions => {
+                let k = self.konst(string(k));
+                self.emit(Insn::IndexK(k));
+            }
+            Expr::Index { idx, key } if self.extensions => {
+                let k = self.konst(index_key(*idx, key.as_ref()));
+                self.emit(Insn::IndexK(k));
+            }
+            Expr::Slice {
+                start,
+                end,
+                start_key,
+                end_key,
+            } if self.extensions => {
+                let k = self.konst(static_slice_key(
+                    *start,
+                    *end,
+                    start_key.as_ref(),
+                    end_key.as_ref(),
+                ));
+                self.emit(Insn::IndexK(k));
+            }
             Expr::TrackedVar(tracked) if self.shared => {
                 let k = self.konst(tracked.value.clone());
                 self.emit(Insn::Const(k));
@@ -3662,8 +3595,6 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::JumpIfSet(found, back_at));
                 self.expr(b)?;
                 self.patch(out);
-                // The shipped route hands on `//`'s outputs as values (#8314).
-                self.detach();
             }
             Expr::If {
                 cond,
@@ -3767,8 +3698,6 @@ impl<'e> Compiler<'_, 'e> {
                 let mark = self.scope.len();
                 self.emit(Insn::Dup);
                 self.expr(init)?;
-                // The shipped route folds a value, not a node (#8314).
-                self.detach();
                 let acc = self.slot()?;
                 self.emit(Insn::Store(acc));
                 let f = self.emit(Insn::Fork(0));
@@ -3800,8 +3729,6 @@ impl<'e> Compiler<'_, 'e> {
                 self.code.collects.push(self.here());
                 self.patch(f);
                 self.emit(Insn::LoadMove(0, acc));
-                // A fold over a value, its state detached, answers a value.
-                self.owned_top = self.detaches_here();
                 self.scope.truncate(mark);
             }
             // `gen_foreach`.
@@ -3815,7 +3742,6 @@ impl<'e> Compiler<'_, 'e> {
                 let mark = self.scope.len();
                 self.emit(Insn::Dup);
                 self.expr(init)?;
-                self.detach();
                 let state = self.slot()?;
                 self.emit(Insn::Store(state));
                 let f = self.emit(Insn::Fork(0));
@@ -3855,11 +3781,6 @@ impl<'e> Compiler<'_, 'e> {
                 let s = self.slot()?;
                 let stops = self.code.funcs[self.cur as usize].prelude;
                 self.emit(Insn::Label(s, stops));
-                // The shipped route runs a program's own `label` body over the value of its input
-                // (#8314); the prelude's own labels (`limit`, `first`) are its native builtins.
-                if !stops {
-                    self.detach();
-                }
                 self.scope.push(Entry::Label(name, self.cur, s));
                 self.expr(body)?;
                 self.scope.pop();
@@ -3930,6 +3851,12 @@ impl<'e> Compiler<'_, 'e> {
                     None => {
                         let args: Vec<&'e Expr> = args.iter().collect();
                         self.prelude_call(name, &args)?;
+                        if self.extensions
+                            && !self.code.funcs[self.cur as usize].prelude
+                            && !prelude_preserves_position(name)
+                        {
+                            self.emit(Insn::Own);
+                        }
                     }
                 },
             },
@@ -3946,17 +3873,11 @@ impl<'e> Compiler<'_, 'e> {
                 let (level, idx) = self
                     .find_var(name)
                     .ok_or_else(|| format!("${name} is not bound"))?;
-                // The shipped route reads a variable as a value, or at a position it gave the
-                // binding by the source's form (#8314).
-                if self.extensions && !self.code.funcs[self.cur as usize].prelude {
-                    self.emit(Insn::OwnSlot(level, idx));
-                }
                 if level == 0 && self.last.contains_key(&(e as *const Expr as usize)) {
                     self.emit(Insn::LoadLast(level, idx));
                 } else {
                     self.emit(Insn::Load(level, idx));
                 }
-                self.owned_top = self.detaches_here();
             }
             Expr::As {
                 expr: source,
@@ -3972,8 +3893,6 @@ impl<'e> Compiler<'_, 'e> {
                 let settled = self.flat;
                 let s = self.slot()?;
                 self.emit(Insn::Store(s));
-                // The shipped route runs an `as` body over the value of its input (#8314).
-                self.detach();
                 self.flat = settled;
                 self.scope.push(Entry::Var(var, self.cur, s));
                 self.last_uses(var, s, body);
@@ -4000,7 +3919,6 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Dup);
                 self.subexp(source)?;
                 self.bind_patterns(patterns)?;
-                self.detach();
                 let bound: Vec<(&str, u16)> = self.scope[mark..]
                     .iter()
                     .filter_map(|entry| match entry {
@@ -4035,29 +3953,19 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Backtrack);
                 self.patch(out);
                 self.emit(Insn::LoadMove(0, last));
-                // The shipped route hands on `last(g)` as a value when `g` calls (#8314).
-                if any_subexpr(g, &mut needs_the_machine) {
-                    self.detach();
-                }
             }
             Expr::NthExpr { n, expr: g } => self.prelude_call("_sp_nth", &[n, g])?,
             Expr::Until { cond, update } => {
-                self.detach();
                 self.prelude_call("_sp_until", &[cond, update])?;
-                self.owned_top = self.detaches_here();
             }
             Expr::While { cond, update } => {
                 // `range/3` runs a `while` of its own, whose cap is `range`'s (#7977).
                 let cur = &self.code.funcs[self.cur as usize];
                 let tag = (cur.prelude && &*cur.name == "_sp_range").then_some("range");
-                self.detach();
                 self.prelude_call_tagged("_sp_while", &[cond, update], tag)?;
-                self.owned_top = self.detaches_here();
             }
             Expr::Repeat(g) => {
-                self.detach();
                 self.prelude_call("_sp_repeat", &[g])?;
-                self.owned_top = self.detaches_here();
             }
             Expr::RecursiveDescent => self.descend()?,
             // `def range($x): range(0; $x)` and the bytecoded `range/2`.
@@ -4101,11 +4009,77 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Swap);
                 self.emit(Insn::SetPath);
             }
-            Expr::Builtin(Builtin::GetPath(path)) if self.shared && !self.tracks => {
+            Expr::Builtin(Builtin::GetPath(path))
+                if (self.shared || self.extensions) && !self.tracks =>
+            {
                 self.emit(Insn::Dup);
                 self.subexp(path)?;
                 self.emit(Insn::Swap);
                 self.emit(Insn::GetPath);
+            }
+            // #8611 Decision D2-b: `debug` and `stderr` preserve their input's position.
+            Expr::Builtin(Builtin::Debug | Builtin::Stderr) if self.extensions => {
+                self.emit(Insn::Dup);
+                self.leaf_code(e, false)?;
+                self.emit(Insn::Pop);
+            }
+            // #8611 Decision D2-b: succinctly's position/metadata extensions executed directly.
+            Expr::Builtin(Builtin::Key) => {
+                self.emit(Insn::Ext(ExtOp::Key));
+            }
+            Expr::Builtin(Builtin::PathNoArg) => {
+                self.emit(Insn::Ext(ExtOp::Path));
+            }
+            Expr::Builtin(Builtin::Parent) => {
+                self.emit(Insn::Ext(ExtOp::Parent));
+            }
+            Expr::Builtin(Builtin::ParentN(n)) => {
+                self.emit(Insn::Dup);
+                self.subexp(n)?;
+                self.emit(Insn::Ext(ExtOp::ParentN));
+            }
+            Expr::Builtin(Builtin::Line) => {
+                self.emit(Insn::Ext(ExtOp::Line));
+            }
+            Expr::Builtin(Builtin::Column) => {
+                self.emit(Insn::Ext(ExtOp::Column));
+            }
+            Expr::Builtin(Builtin::DocumentIndex) => {
+                self.emit(Insn::Ext(ExtOp::DocumentIndex));
+            }
+            Expr::Builtin(Builtin::FileIndex) => {
+                self.emit(Insn::Ext(ExtOp::FileIndex));
+            }
+            Expr::Builtin(Builtin::Filename) => {
+                self.emit(Insn::Ext(ExtOp::Filename));
+            }
+            Expr::Builtin(Builtin::Anchor) => {
+                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::Anchor)));
+            }
+            Expr::Builtin(Builtin::Alias) => {
+                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::Alias)));
+            }
+            Expr::Builtin(Builtin::Style) => {
+                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::Style)));
+            }
+            Expr::Builtin(Builtin::LineComment) => {
+                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::LineComment)));
+            }
+            Expr::Builtin(Builtin::HeadComment) => {
+                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::HeadComment)));
+            }
+            Expr::Builtin(Builtin::FootComment) => {
+                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::FootComment)));
+            }
+            Expr::Builtin(Builtin::AtOffset(n)) => {
+                self.collect_ext_arg(n)?;
+                self.emit(Insn::Ext(ExtOp::AtOffset));
+            }
+            Expr::Builtin(Builtin::AtPosition(line, col)) => {
+                self.collect_ext_arg(line)?;
+                self.emit(Insn::Swap);
+                self.collect_ext_arg(col)?;
+                self.emit(Insn::Ext(ExtOp::AtPosition));
             }
             // `PATH_BEGIN; f; PATH_END`, when `f` is not one leaf (#7977 step 8).
             Expr::Builtin(Builtin::Path(f)) if !is_leaf(e, self.rule()) => {
@@ -4261,24 +4235,20 @@ impl<'e> Compiler<'_, 'e> {
             }
             // A type filter over an owned value, natively (#7946's review); a node of the
             // document still runs the prelude's definition.
-            Expr::Builtin(b)
-                if self.code.mode == EvalTag::Jq
-                    && type_filter(b).is_some()
-                    && !self.detaches_here() =>
-            {
+            Expr::Builtin(b) if self.code.mode == EvalTag::Jq && type_filter(b).is_some() => {
                 self.type_filter(b)?;
             }
             // `recurse`, which is `..` (#7946's review).
             Expr::Builtin(Builtin::Recurse) => self.descend()?,
             Expr::Builtin(b) => match prelude_call(b) {
                 Some((name, args)) => {
-                    let detached = detaches(b, &args) && self.detaches_here();
-                    if detached {
-                        self.detach();
-                    }
                     self.prelude_call(name, &args)?;
-                    // What it answers over a value is a value.
-                    self.owned_top = detached;
+                    if self.extensions
+                        && !self.code.funcs[self.cur as usize].prelude
+                        && !prelude_preserves_position(name)
+                    {
+                        self.emit(Insn::Own);
+                    }
                 }
                 None if constructs(e, self.rule()) => self.c_call(b)?,
                 None => self.leaf(e)?,
@@ -4607,7 +4577,7 @@ impl<'e> Compiler<'_, 'e> {
     /// as one leaf, so the deaths [`LastUse`] put inside them are emitted after it
     /// ([`Self::kills_within`], #8580).
     fn chain_len(&self, head: &Expr, rest: &[Expr]) -> usize {
-        if self.staged {
+        if self.staged || self.extensions {
             return 0;
         }
         let rest = &rest[..self.kill_cut(head, rest)];

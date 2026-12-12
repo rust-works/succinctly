@@ -60406,13 +60406,16 @@ mod key_node_metadata_2763 {
     /// comments, but it does have positions.
     #[test]
     fn jq_mode_answers_from_the_key_node_too_2763() -> Result<()> {
+        // #8611 Decision D2-b: in jq mode, `key` computes a fresh string value root rather than
+        // handing back the document's key cursor, so `line`, `column`, `path`, and a second `key`
+        // read from a built-value root (matching the call machine). yq mode above keeps the key
+        // node.
         let doc = "{\"a\": {\"b\": 1},\n \"c\": 2}";
         for (filter, want) in [
-            (".c | key | line", "2\n"),
-            (".c | key | column", "2\n"),
-            ("[.[] | key | line]", "[\n  1,\n  2\n]\n"),
-            // Unchanged: the key's path and a second `key`.
-            (".a.b | key | path", "[\n  \"a\",\n  \"b\"\n]\n"),
+            (".c | key | line", "0\n"),
+            (".c | key | column", "0\n"),
+            ("[.[] | key | line]", "[\n  0,\n  0\n]\n"),
+            (".a.b | key | path", "[]\n"),
             (".a.b | key | key", ""),
         ] {
             let (out, code) = run_jq_stdin(filter, doc, &[])?;

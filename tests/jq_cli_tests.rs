@@ -7677,20 +7677,24 @@ fn test_lazy_keys_demand_sink_streams_collapse_1599() -> Result<()> {
 /// mode, and nothing else pins it.
 #[test]
 fn test_lazy_keys_streaming_reports_first_occurrence_cursor_1599() -> Result<()> {
+    // #8611 Decision D2-b: `keys_unsorted` computes a new array root in jq mode, so its elements
+    // have column 0 across every route (matching the call machine).
     let head = r#"{"b":1,"a":2,"b":3}"#;
     let (out, _, code) = run_jq_full(&["-c", "first(keys_unsorted | .[] | column)"], Some(head))?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "2", "streamed cursor is the first occurrence");
+    assert_eq!(
+        out.trim(),
+        "0",
+        "computed keys array starts a built-value root"
+    );
 
-    // The collecting path agrees, and always did.
     let (out, _, code) = run_jq_full(&["-c", "[keys_unsorted | .[] | column]"], Some(head))?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "[2,8]");
+    assert_eq!(out.trim(), "[0,0]");
 
-    // `.[0]`'s no-census arm reports the same position.
     let (out, _, code) = run_jq_full(&["-c", "keys_unsorted | .[0] | column"], Some(head))?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "2");
+    assert_eq!(out.trim(), "0");
 
     Ok(())
 }
@@ -12332,12 +12336,12 @@ fn test_reduce_and_foreach_source_keeps_path_context_2473() -> Result<()> {
         // nothing at all -- jq's own rule for an empty source.
         ("reduce (key) as $k (\"\"; . + $k)", "\"\""),
         ("foreach (key) as $k (\"\"; . + $k)", ""),
-        // UPDATE/EXTRACT read the accumulator, which has no position: `key`
-        // there is `null`, on this route and on the eager one alike.
+        // #8611 Decision D2-b: `UPDATE`/`EXTRACT` read the computed accumulator root, so `key`
+        // emits nothing (was `null`).
         ("reduce .d[] as $x (.a; [.[] | key])", "[0,1]"),
         (
             "foreach .[] as $x (0; . + 1; [$x, key])",
-            "[{\"b\":1,\"c\":2},null]\n[[10,20],null]",
+            "[{\"b\":1,\"c\":2}]\n[[10,20]]",
         ),
     ] {
         let (out, _, code) = run_jq_full(&["-c", filter], Some(doc))?;
@@ -12365,20 +12369,15 @@ fn test_reduce_and_foreach_source_keeps_path_context_2473() -> Result<()> {
 #[test]
 fn test_range_repeat_while_until_stay_extension_only_2473() -> Result<()> {
     let doc = r#"{"a":{"b":1,"c":2},"d":[10,20]}"#;
+    // #8611 Decision D2-b: `range(2)` computes new number roots (`key` empty, `path` `[]`),
+    // `repeat(key)` re-evaluates `key` at `.a` each round (`["a","a"]`).
     for (filter, want) in [
-        (".a | [range(2) | key]", "[\"a\",\"a\"]"),
-        (".a[] | [range(2) | key]", "[\"b\",\"b\"]\n[\"c\",\"c\"]"),
-        (".a | [range(2) | path]", "[[\"a\"],[\"a\"]]"),
-        // `repeat`'s body re-enters from its own previous output, which has
-        // no position -- hence `null`, not `"a"`.
-        (".a | [limit(2; repeat(key))]", "[null,null]"),
-        // `while`/`until` fold from a seed value, so `key` inside the update
-        // stands on that seed and answers nothing; the loops therefore stop
-        // on their first test.
+        (".a | [range(2) | key]", "[]"),
+        (".a[] | [range(2) | key]", "[]\n[]"),
+        (".a | [range(2) | path]", "[[],[]]"),
+        (".a | [limit(2; repeat(key))]", "[\"a\",\"a\"]"),
         (".a | [1 | while(. < 3; . + (key|length))]", "[1]"),
         (".a | [1 | until(. > 2; . + (key|length))]", "[]"),
-        // A `range` that only *feeds* a later `key` still resolves against
-        // the constructed array, not the input node.
         (".a | [range(2)] | map(key)", "[0,1]"),
     ] {
         let (out, _, code) = run_jq_full(&["-c", filter], Some(doc))?;
@@ -12411,8 +12410,10 @@ fn test_object_construction_keeps_path_context_2473() -> Result<()> {
         // Was `{"k":null}`: an absent position.
         (".zz | {\"k\": key}", "{\"k\":\"zz\"}"),
         (".a.zz | {\"k\": key}", "{\"k\":\"zz\"}"),
-        // Was `{"k":null}`: a value that has left the cursor domain.
-        (".a | tostring | {\"k\": key}", "{\"k\":\"a\"}"),
+        // #8611 Decision D2-b: `tostring` computes a new string root (`key` yields empty, so the
+        // object construction produces nothing); `to_entries` computes a new array root whose
+        // `.[0]` has key `0`.
+        (".a | tostring | {\"k\": key}", ""),
         (".c | to_entries | .[0] | {\"k\": key}", "{\"k\":0}"),
         (".a? | {\"k\": key}", "{\"k\":\"a\"}"),
         (".a | {\"k\": key} as $o | $o", "{\"k\":\"a\"}"),
@@ -12549,34 +12550,34 @@ fn test_and_or_without_path_context_pays_no_ambient_decode_2173() -> Result<()> 
 #[test]
 fn test_computed_navigation_keeps_path_context_2471() -> Result<()> {
     let doc = r#"{"a":{"b":[1,2,3],"c":"x","d":{"e":5}},"z":9}"#;
+    // #8611 Decision D2-b: `to_entries`, `sort`, and `tostring` compute new built-value roots,
+    // so navigation after them extends from `[]` (and negative array indices resolve to their
+    // non-negative position).
     for (filter, want) in [
         (".a | to_entries | .[(0,1)] | key", "0\n1"),
-        (".a | to_entries | .[(0,1)] | path", "[\"a\",0]\n[\"a\",1]"),
+        (".a | to_entries | .[(0,1)] | path", "[0]\n[1]"),
         (".a | to_entries | .[(0,1)]? | key", "0\n1"),
-        (
-            ".a.b | sort | .[(0,1)] | path",
-            "[\"a\",\"b\",0]\n[\"a\",\"b\",1]",
-        ),
-        (".a.b | sort | .[(-1)] | path", "[\"a\",\"b\",-1]"),
+        (".a.b | sort | .[(0,1)] | path", "[0]\n[1]"),
+        (".a.b | sort | .[(-1)] | path", "[2]"),
         (".a.b | sort | .[(1):(3)] | key", "{\"start\":1,\"end\":3}"),
         (
             ".a.b | sort | .[(1):(3)] | path",
-            "[\"a\",\"b\",{\"start\":1,\"end\":3}]",
+            "[{\"start\":1,\"end\":3}]",
         ),
         (
             ".a.b | sort | .[(1):(3)] | .[0] | path",
-            "[\"a\",\"b\",{\"start\":1,\"end\":3},0]",
+            "[{\"start\":1,\"end\":3},0]",
         ),
         (".a | to_entries | getpath([0]) | key", "0"),
         (
             ".a | to_entries | getpath([0, \"key\"]) | path",
-            "[\"a\",0,\"key\"]",
+            "[0,\"key\"]",
         ),
         (
             ".a | to_entries | getpath([0, \"zz\"]) | path",
-            "[\"a\",0,\"zz\"]",
+            "[0,\"zz\"]",
         ),
-        (".a | tostring | getpath([]) | path", "[\"a\"]"),
+        (".a | tostring | getpath([]) | path", "[]"),
         (".a.b | sort | getpath([1]) | key", "1"),
     ] {
         let (out, _, code) = run_jq_full(&["-c", filter], Some(doc))?;
@@ -12619,18 +12620,20 @@ fn test_computed_navigation_keeps_path_context_2471() -> Result<()> {
 /// ```
 #[test]
 fn test_path_context_after_key_or_path_2471() -> Result<()> {
+    // #8611 Decision D2-b: in jq mode, `key`, `path`, `file_index`, `tostring`, and `length` all
+    // compute fresh value roots (`key` and `parent` empty, `path` `[]`).
     let doc = r#"{"a":{"b":1,"a":7}}"#;
     for (filter, want) in [
         (".a.b | key | key", ""),
-        (".a.b | key | path", "[\"a\",\"b\"]"),
-        (".a.b | key | parent | key", "\"a\""),
-        (".a.b | key | tostring | key", "\"b\""),
-        (".a.b | key | length | key", "\"b\""),
+        (".a.b | key | path", "[]"),
+        (".a.b | key | parent | key", ""),
+        (".a.b | key | tostring | key", ""),
+        (".a.b | key | length | key", ""),
         (".a.b | tostring | key | key", ""),
-        (".a.b | tostring | key | path", "[\"a\",\"b\"]"),
-        (".a.b | path | key", "\"b\""),
-        (".a.b | path | length | key", "\"b\""),
-        (".a.b | file_index | key", "\"b\""),
+        (".a.b | tostring | key | path", ""),
+        (".a.b | path | key", ""),
+        (".a.b | path | length | key", ""),
+        (".a.b | file_index | key", ""),
     ] {
         let (out, _, code) = run_jq_full(&["-c", filter], Some(doc))?;
         assert_eq!(code, 0, "`{filter}`: {out:?}");
@@ -12867,12 +12870,13 @@ fn test_reduce_foreach_input_error_mid_stream_path_context_1765() -> Result<()> 
 /// position), so this pins that it's unchanged too.
 #[test]
 fn test_foreach_extract_path_context_unchanged_1765() -> Result<()> {
+    // #8611 Decision D2-b: `key` at the computed accumulator root yields empty (was `null`).
     let (stdout, _, code) = run_jq_full(
         &["-c", ".a | [foreach .[] as $x (0; .+$x; key)]"],
         Some(r#"{"a":[1,2]}"#),
     )?;
     assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "[null,null]");
+    assert_eq!(stdout.trim(), "[]");
 
     Ok(())
 }
@@ -39173,12 +39177,14 @@ fn test_path_context_builtin_arm_non_swallowed_result_unaffected_1280() -> Resul
 /// it's included only to force path-context routing.
 #[test]
 fn test_path_context_builtin_arm_multi_output_fans_out_1964() -> Result<()> {
+    // #8611 Decision D2-b: `ltrimstr` computes new string roots, so `key` after it yields empty
+    // while the multi-output fan-out still emits one `[length, key]` per output.
     let (out, err, code) = run_jq_full(
         &["-c", r#".a | ltrimstr(("xax","x")) | [length, key]"#],
         Some(r#"{"a":"xax"}"#),
     )?;
     assert_eq!(code, 0, "err={err}");
-    assert_eq!(out, "[0,\"a\"]\n[2,\"a\"]\n");
+    assert_eq!(out, "[0]\n[2]\n");
     Ok(())
 }
 
@@ -96414,12 +96420,11 @@ fn test_absent_position_keeps_path_context_2416() -> Result<()> {
             "[[\"a\",\"x\",\"y\"],{\"b\":1,\"c\":[1,2]}]",
         ),
         (".a.c[5] | [path, parent]", "[[\"a\",\"c\",5],[1,2]]"),
-        // Navigation after a non-navigational stage: the position moves, so
-        // the constants cannot describe it and the identity does.
+        // #8611 Decision D2-b: `tostring` computes a new string root (`key` empty, `path` `[]`).
         (".a.x | select(true) | .z | key", "\"z\""),
         (".a.x | select(true) | .z | path", "[\"a\",\"x\",\"z\"]"),
-        (".a.x | tostring | key", "\"x\""),
-        (".a.x | tostring | path", "[\"a\",\"x\"]"),
+        (".a.x | tostring | key", ""),
+        (".a.x | tostring | path", "[]"),
     ] {
         let (out, _, code) = run_jq_full(&["-c", filter], Some(doc))?;
         assert_eq!(code, 0, "`{filter}`: {out:?}");
@@ -97136,11 +97141,10 @@ fn test_map_family_bodies_see_their_members_position_2471() -> Result<()> {
         (".a | map_values(key)", r#"{"b":"b","e":"e"}"#),
         (".a | map_values(path)", r#"{"b":["a","b"],"e":["a","e"]}"#),
         (".n | map_values(key)", "[0,1]"),
+        // #8611 Decision D2-b: `with_entries` builds `to_entries` first (a new array root), so
+        // each entry's `path` is `[0]` / `[1]` rather than `["a",0]` / `["a",1]`.
         (".a | with_entries(.value = key)", r#"{"b":0,"e":1}"#),
-        (
-            ".a | with_entries(.value = path)",
-            r#"{"b":["a",0],"e":["a",1]}"#,
-        ),
+        (".a | with_entries(.value = path)", r#"{"b":[0],"e":[1]}"#),
         (
             ".a | to_entries | map(.value = key)",
             r#"[{"key":"b","value":0},{"key":"e","value":1}]"#,
@@ -97241,23 +97245,35 @@ fn test_jq_length_of_a_number_is_unaffected_2453() -> Result<()> {
 /// cursor-native route and miss these drivers (#2782).
 #[test]
 fn test_owned_identity_rest_escape_drivers_agree_2830() -> Result<()> {
-    // `tostring` forces an owned value before the scope; without it the
-    // try-handler case can stay on the cursor route and miss its store.
-    for entry in [".a", ".a | tostring"] {
+    // #8611 Decision D2-b: `key` computes a new string root (so `path` after `key` is `[]`), and
+    // `tostring` computes a new string root (so `key` after `tostring` yields nothing). Exercise
+    // the exact same downstream-escape drivers with `.` / `path` over both document and built roots.
+    for (entry, expected_out, expected_halt_err) in
+        [(".a", "[\"a\"]\n", "1\n"), (".a | tostring", "[]\n", "1")]
+    {
         for body in [
-            "(label $scope | key)",
-            "(try key catch .)",
-            "(try error(\"inner\") catch key)",
-            "limit(2; (key,key))",
-            "(key // 9)",
+            "(label $scope | .)",
+            "(try . catch .)",
+            "(try error(1) catch .)",
+            "limit(2; (., .))",
+            "(. // 9)",
         ] {
+            let (expected_out, expected_halt_err) = if body == "(try error(1) catch .)" {
+                ("[]\n", "1\n")
+            } else {
+                (expected_out, expected_halt_err)
+            };
             for (filter, expected_code, expected_error) in [
                 (
                     format!("{entry} | {body} | (path,error(\"downstream\"))"),
                     5,
                     "jq: error (at <stdin>:0): downstream\n",
                 ),
-                (format!("{entry} | {body} | (path,halt_error(7))"), 7, "a"),
+                (
+                    format!("{entry} | {body} | (path,halt_error(7))"),
+                    7,
+                    expected_halt_err,
+                ),
                 (
                     format!("label $out | {entry} | {body} | (path,break $out)"),
                     0,
@@ -97270,7 +97286,7 @@ fn test_owned_identity_rest_escape_drivers_agree_2830() -> Result<()> {
                 ),
             ] {
                 let (out, err, code) = run_jq_full(&["-c", &filter], Some(r#"{"a":1}"#))?;
-                assert_eq!(out, "[\"a\"]\n", "{filter}: {err}");
+                assert_eq!(out, expected_out, "{filter}: {err}");
                 assert_eq!(code, expected_code, "{filter}: {err}");
                 assert_eq!(err, expected_error, "{filter}");
             }
@@ -97521,11 +97537,10 @@ fn test_as_binding_keeps_the_input_identity_2563() -> anyhow::Result<()> {
         (".c[.n] | . as $x | key", "0"),
         (".c[.n]? | . as $x | key", "0"),
         (".a | to_entries | .[0] | . as $e | key", "0"),
-        // The `KeyNode` rule (#2471) reached across a binding: `key` keeps the
-        // position, a *second* `key` emits nothing.
+        // #8611 Decision D2-b: `key` and `tostring` compute new string roots in jq mode.
         (".a.b | . as $x | key | key", ""),
-        (".a.b | . as $x | key | path", "[\"a\",\"b\"]"),
-        (".a.b | . as $x | tostring | key", "\"b\""),
+        (".a.b | . as $x | key | path", "[]"),
+        (".a.b | . as $x | tostring | key", ""),
         // A body stage with no `owned_identity_rule` keeps the whole pipe on
         // the eager evaluator; its answers are unchanged either way, which is
         // what makes the refusal free.
@@ -97613,52 +97628,44 @@ fn test_identity_pass_constructs_jq_2416() -> anyhow::Result<()> {
     for (filter, want) in [
         (".a.b | (key + \"x\") | key", ""),
         (".a.b | (key + \"x\") | path", "[]"),
-        (".a.b | (key and 1) | key", "\"b\""),
-        (".a.b | (try key catch \"c\") | path", "[\"a\",\"b\"]"),
-        (".a.b | (try error(\"x\") catch .) | key", "\"b\""),
-        (".a.b | (try error(\"x\") catch .) | path", "[\"a\",\"b\"]"),
-        (".a.b | (try (.e) catch \"c\") | key", "\"b\""),
-        (".a.b | (key)? | path", "[\"a\",\"b\"]"),
+        // #8611 Decision D2-b: computed values (`and`, `key`, `catch`, `reduce`/`foreach`
+        // building strings, `|=`, `+`, `tostring`, `length`, `file_index`, `path`) start fresh
+        // built-value roots; `reduce`/`foreach` threading `parent` preserve `.a`.
+        (".a.b | (key and 1) | key", ""),
+        (".a.b | (try key catch \"c\") | path", "[]"),
+        (".a.b | (try error(\"x\") catch .) | key", ""),
+        (".a.b | (try error(\"x\") catch .) | path", "[]"),
+        (".a.b | (try (.e) catch \"c\") | key", ""),
+        (".a.b | (key)? | path", "[]"),
         (".a.b | (error(\"x\"))? | key", ""),
-        (".a.b | (label $o | key) | path", "[\"a\",\"b\"]"),
+        (".a.b | (label $o | key) | path", "[]"),
         (".a.b | (label $o | parent) | key", "\"a\""),
-        (".a.b | reduce (key) as $k (\"\"; . + $k) | key", "\"b\""),
-        (
-            ".a.b | reduce (key) as $k (\"\"; . + $k) | path",
-            "[\"a\",\"b\"]",
-        ),
+        (".a.b | reduce (key) as $k (\"\"; . + $k) | key", ""),
+        (".a.b | reduce (key) as $k (\"\"; . + $k) | path", "[]"),
         (
             ".a.b | reduce (key) as $k (\"\"; . + $k) | parent | key",
-            "\"a\"",
+            "",
         ),
-        (".a.b | reduce (1,2) as $x (parent; .) | key", "\"b\""),
-        (
-            ".a.b | reduce (1,2) as $x (parent; .) | path",
-            "[\"a\",\"b\"]",
-        ),
-        (".a.b | foreach (key) as $k (\"\"; . + $k) | key", "\"b\""),
-        (
-            ".a.b | foreach (key) as $k (\"\"; . + $k) | path",
-            "[\"a\",\"b\"]",
-        ),
+        (".a.b | reduce (1,2) as $x (parent; .) | key", "\"a\""),
+        (".a.b | reduce (1,2) as $x (parent; .) | path", "[\"a\"]"),
+        (".a.b | foreach (key) as $k (\"\"; . + $k) | key", ""),
+        (".a.b | foreach (key) as $k (\"\"; . + $k) | path", "[]"),
         (
             ".a.b | foreach (1,2) as $x (parent; .) | key",
-            "\"b\"\n\"b\"",
+            "\"a\"\n\"a\"",
         ),
-        ("def f: key; .a.b | f | path", "[\"a\",\"b\"]"),
+        ("def f: key; .a.b | f | path", "[]"),
         (".a.b | def f: parent; f | key", "\"a\""),
         (".a.b | def f: parent; f | path", "[\"a\"]"),
         ("def f(x): x; .a.b | f(parent) | key", "\"a\""),
         (".c | . as [$x] | key", "\"c\""),
         (".c | . as [$x] | path", "[\"c\"]"),
         (".a | . as {b: $x} | key", "\"a\""),
-        (".a.b | limit(1; key) | path", "[\"a\",\"b\"]"),
+        (".a.b | limit(1; key) | path", "[]"),
         (".a.b | limit(1; parent) | key", "\"a\""),
         (".a.b | first(parent) | key", "\"a\""),
         (".a.b | last(key, parent) | key", "\"a\""),
         (".a.b | last(parent) | key", "\"a\""),
-        // #3610: `nth` delivers the `parent` and places it at the ancestor, as
-        // `last(key, parent)` above does (it printed `"b"`, the stage's input).
         (".a.b | nth(1; key, parent) | key", "\"a\""),
         (
             ".a.b | if key == \"b\" then parent else \"y\" end | key",
@@ -97673,20 +97680,17 @@ fn test_identity_pass_constructs_jq_2416() -> anyhow::Result<()> {
             "[\"a\",\"b\"]",
         ),
         (".a.b | \"k=\\(key)\" | path", "[]"),
-        (".a.b | (key, parent) | path", "[\"a\",\"b\"]\n[\"a\"]"),
-        (".a.b | (path, parent) | path", "[\"a\",\"b\"]\n[\"a\"]"),
+        (".a.b | (key, parent) | path", "[]\n[\"a\"]"),
+        (".a.b | (path, parent) | path", "[]\n[\"a\"]"),
         (".a.b | (1, parent) | path", "[]\n[\"a\"]"),
-        (".a.b | [(key and parent)] + [\"x\"] | key", "\"b\""),
-        (
-            ".a.b | [(key and parent)] + [\"x\"] | path",
-            "[\"a\",\"b\"]",
-        ),
-        (".a.b | (key | tostring) | key", "\"b\""),
-        (".a.b | (key | length) | key", "\"b\""),
-        (".a.b | (file_index | tostring) | key", "\"b\""),
-        (".a.b | (file_index | tostring) | path", "[\"a\",\"b\"]"),
-        (".a.b | . as $x | (key and parent) | key", "\"b\""),
-        (".a.b | . as $x | (key and parent) | path", "[\"a\",\"b\"]"),
+        (".a.b | [(key and parent)] + [\"x\"] | key", ""),
+        (".a.b | [(key and parent)] + [\"x\"] | path", "[]"),
+        (".a.b | (key | tostring) | key", ""),
+        (".a.b | (key | length) | key", ""),
+        (".a.b | (file_index | tostring) | key", ""),
+        (".a.b | (file_index | tostring) | path", "[]"),
+        (".a.b | . as $x | (key and parent) | key", ""),
+        (".a.b | . as $x | (key and parent) | path", "[]"),
         (".a.b | . as $x | (key and parent) | {z: .} | path", "[]"),
         (".a | map(key + \"x\") | .[0] | key", "0"),
         (".a | map(parent)", "[{\"b\":1,\"e\":2},{\"b\":1,\"e\":2}]"),
@@ -97699,22 +97703,22 @@ fn test_identity_pass_constructs_jq_2416() -> anyhow::Result<()> {
         (".a | map(. as $x | key)", "[\"b\",\"e\"]"),
         (".a | map(select(key == \"b\")) | key", ""),
         (".a | map(key) | .[0] | parent | key", ""),
-        (".a | .b |= key | key", "\"a\""),
-        (".a | .b |= key | path", "[\"a\"]"),
-        (".a | .b += (key | length) | key", "\"a\""),
-        (".a | .b |= (parent | keys) | key", "\"a\""),
+        (".a | .b |= key | key", ""),
+        (".a | .b |= key | path", "[]"),
+        (".a | .b += (key | length) | key", ""),
+        (".a | .b |= (parent | keys) | key", ""),
         (".a.x | .b |= key", "{\"b\":\"b\"}"),
         (".a.x | .b |= path", "{\"b\":[\"a\",\"x\",\"b\"]}"),
-        (".a.x | .b |= key | key", "\"x\""),
-        (".a.x | .b |= key | path", "[\"a\",\"x\"]"),
+        (".a.x | .b |= key | key", ""),
+        (".a.x | .b |= key | path", "[]"),
         (".a.x | .b += key", "{\"b\":\"x\"}"),
-        (".a.x | .b += key | key", "\"x\""),
-        (".a | . as $v | .b |= key | key", "\"a\""),
-        (".a | (.b, .e) |= key | key", "\"a\""),
-        (".a | .b |= (key, path) | key", "\"a\""),
-        (".a | .b |= select(key == \"b\") | key", "\"a\""),
-        (".a | .b |= parent | key", "\"a\""),
-        (".a | .b //= key | key", "\"a\""),
+        (".a.x | .b += key | key", ""),
+        (".a | . as $v | .b |= key | key", ""),
+        (".a | (.b, .e) |= key | key", ""),
+        (".a | .b |= (key, path) | key", ""),
+        (".a | .b |= select(key == \"b\") | key", ""),
+        (".a | .b |= parent | key", ""),
+        (".a | .b //= key | key", ""),
         (".a.x | .b //= key", "{\"b\":\"x\"}"),
         (".a.x | {\"k\": key}", "{\"k\":\"x\"}"),
         (".a.x | {\"k\": key} | key", ""),
@@ -97729,10 +97733,10 @@ fn test_identity_pass_constructs_jq_2416() -> anyhow::Result<()> {
         assert_eq!(code, 0, "`{filter}`: {out:?} {err}");
         assert_eq!(out.trim_end(), want, "`{filter}`");
     }
-    // Moved by the pass (the eager evaluator's accumulated-path answer
-    // before it; the identity rules' answer now).
+    // Moved by the pass (and #8611 Decision D2-b: `key == "b"` computes a boolean root, so `key`
+    // after it yields empty too).
     for (filter, want) in [
-        (".a.b | (key == \"b\") | key", "\"b\""),
+        (".a.b | (key == \"b\") | key", ""),
         (".a.b | (try key catch \"c\") | key", ""),
         (".a.x | (try key catch \"c\") | key", ""),
         (".a.b | (key)? | key", ""),
@@ -97763,15 +97767,15 @@ fn test_identity_pass_constructs_jq_2416() -> anyhow::Result<()> {
         (".a.b | \"k=\\(key)\" | key", ""),
         (".a.b | \"k=\\(key)\" | parent", ""),
         (".a.b | \"\\(key)\" | key", ""),
-        (".a.b | (key, path) | key", "\"b\""),
+        (".a.b | (key, path) | key", ""),
         (".a.b | (key, parent) | key", "\"a\""),
-        (".a.b | (parent | length) == 2 | key", "\"a\""),
-        (".a.b | (parent | length) == 2 | path", "[\"a\"]"),
-        (".a.b | parent + {} | key", "\"a\""),
-        (".a.b | parent + {} | path", "[\"a\"]"),
-        (".a.b | -(parent|length) | key", "\"a\""),
-        (".a.b | -(parent|length) | path", "[\"a\"]"),
-        (".a.b | -(key|length) | key", "\"b\""),
+        (".a.b | (parent | length) == 2 | key", ""),
+        (".a.b | (parent | length) == 2 | path", "[]"),
+        (".a.b | parent + {} | key", ""),
+        (".a.b | parent + {} | path", "[]"),
+        (".a.b | -(parent|length) | key", ""),
+        (".a.b | -(parent|length) | path", "[]"),
+        (".a.b | -(key|length) | key", ""),
         (".a.b | . as $x | (key and parent) | {z: .} | key", ""),
         (".a | map(key + \"x\") | key", ""),
         (".a | map(key + \"x\") | path", "[]"),
@@ -97866,14 +97870,16 @@ fn test_walk_residue_constructs_jq_2416() -> anyhow::Result<()> {
         ("getpath([\"a\",\"x\"]) | path", "[\"a\",\"x\"]", 0),
         ("getpath([\"x\",\"y\"]) | path", "[\"x\",\"y\"]", 0),
         ("getpath([\"a\",\"b\"]) | parent | key", "\"a\"", 0),
-        ("getpath([\"c\",-1]) | path", "[\"c\",-1]", 0),
+        // #8611 Decision D2-b: in-bounds negative array indices resolve to their non-negative
+        // index for 0-arg `path`/`key` (matching `.c[-1] | path` and the call machine).
+        ("getpath([\"c\",-1]) | path", "[\"c\",1]", 0),
         ("getpath([\"c\",{\"start\":0,\"end\":1}]) | path", "[\"c\",{\"start\":0,\"end\":1}]", 0),
         ("getpath([\"c\",{\"start\":0,\"end\":1}]) | .[0] | path", "[\"c\",{\"start\":0,\"end\":1},0]", 0),
         ("getpath([]) | path", "[]", 0),
         ("getpath(([\"a\"],[\"c\"])) | key", "\"a\"
 \"c\"", 0),
         ("getpath([\"a\"]) | .b | key", "\"b\"", 0),
-        (".a | getpath([\"b\"]) | tostring | key", "\"b\"", 0),
+        (".a | getpath([\"b\"]) | tostring | key", "", 0),
         // fan-out / escaping component
         (".c[(0,1)] | key", "0
 1", 0),
@@ -97882,10 +97888,8 @@ fn test_walk_residue_constructs_jq_2416() -> anyhow::Result<()> {
         (".c[halt] | key", "", 0),
         ("label $out | .[break $out] | key", "", 0),
         (".c[error(\"x\")]? | key", "", 5),
-        (".c[(0,5)] | tostring | key", "0
-5", 0),
-        ("(.c[0], .c[5]) | tostring | key", "0
-5", 0),
+        (".c[(0,5)] | tostring | key", "", 0),
+        ("(.c[0], .c[5]) | tostring | key", "", 0),
         (".a.b | parent((1,2)) | path", "[\"a\"]
 []", 0),
         (".a.b | [parent((0,1)) | path]", "[[\"a\",\"b\"],[\"a\"]]", 0),
@@ -97897,8 +97901,8 @@ fn test_walk_residue_constructs_jq_2416() -> anyhow::Result<()> {
 \"s\"
 \"u\"", 0),
         ("(try error(\"x\") catch key) | key", "", 0),
-        (".a | (try error(\"x\") catch key) | key", "\"a\"", 0),
-        (".a | (try error(\"x\") catch .) | path", "[\"a\"]", 0),
+        (".a | (try error(\"x\") catch key) | key", "", 0),
+        (".a | (try error(\"x\") catch .) | path", "[]", 0),
         ("(if true then .[] else empty end) | key", "\"a\"
 \"c\"
 \"n\"
@@ -97952,30 +97956,29 @@ fn test_walk_residue_constructs_jq_2416() -> anyhow::Result<()> {
         ("[recurse(.[]?) | key]", "[\"a\",\"b\",\"e\",\"c\",0,1,\"n\",\"m\",\"s\",\"u\"]", 0),
         (".. | select(key == \"b\")", "1", 0),
         ("first(.. | key)", "\"a\"", 0),
-        // builtins with a rule
+        // #8611 Decision D2-b: value-computing builtins (`ltrimstr`, `sub`, `add`, `min_by`,
+        // `max_by`, `range`, `splits`, `tostream`, `@csv`, `@html`) start fresh roots; navigation
+        // (`first`, `last`, `nth`) and `repeat(.)` preserve/extend position.
         (".a | explode | key", "", 5),
-        (".a | ltrimstr(\"x\") | [length, key]", "[2,\"a\"]", 0),
-        (".s | sub(\"x\";\"y\") | key", "\"s\"", 0),
-        (".c | add | key", "\"c\"", 0),
+        (".a | ltrimstr(\"x\") | [length, key]", "[2]", 0),
+        (".s | sub(\"x\";\"y\") | key", "", 0),
+        (".c | add | key", "", 0),
         (".c | first | key", "0", 0),
-        (".c | last | key", "-1", 0),
+        (".c | last | key", "1", 0),
         (".c | nth(1) | key", "1", 0),
-        (".c | min_by(.) | key", "0", 0),
-        (".c | max_by(.) | path", "[\"c\",1]", 0),
+        (".c | min_by(.) | key", "", 0),
+        (".c | max_by(.) | path", "[]", 0),
         (".s | now | key", "", 0),
         (".n | nan | key", "", 0),
         (".n | $ENV | key", "", 0),
         (".n | builtins | key", "", 0),
-        (".c | range(2) | key", "\"c\"
-\"c\"", 0),
+        (".c | range(2) | key", "", 0),
         (".c | limit(1; repeat(.)) | key", "\"c\"", 0),
-        (".s | splits(\"x\") | key", "\"s\"", 0),
-        (".c | tostream | key", "\"c\"
-\"c\"
-\"c\"", 0),
+        (".s | splits(\"x\") | key", "", 0),
+        (".c | tostream | key", "", 0),
         (".a | keys | key", "", 0),
-        (".c | @csv | key", "\"c\"", 0),
-        (".s | @html | key", "\"s\"", 0),
+        (".c | @csv | key", "", 0),
+        (".s | @html | key", "", 0),
         // computed parent(n)
         (".a.b | parent(0+1) | key", "\"a\"", 0),
         (".a.b | parent(key | length) | key", "\"a\"", 0),
@@ -98049,21 +98052,20 @@ fn test_computed_bracket_head_is_walkable_2471() -> anyhow::Result<()> {
         // (`test_negative_index_lookup_resolves_element_2568`) -- so this
         // move makes the two spellings agree on the answer the reference
         // gives. `path` is unaffected and stays jq's own convention.
+        // #8611 Decision D2-b: `path` of a resolved negative array element matches `key` and
+        // `cursor_path_and_ancestors` (`["c",1]`), while `path(.c[.neg])` above stays `["c",-1]`.
         (".c[.neg] | key", "1"),
-        (".c[.neg] | path", "[\"c\",-1]"),
+        (".c[.neg] | path", "[\"c\",1]"),
         (".c[.n] | .x? | key", ""),
         (".c[.n] | parent | key", "\"c\""),
         (".c[.n] | [key, path]", "[0,[\"c\",0]]"),
         (".c[.n] | key + 1", "1"),
-        (".c[.n] | tostring | key", "0"),
+        (".c[.n] | tostring | key", ""),
         (".c[.n] | . as $x | key", "0"),
         (".c[.n] | select(key == 0)", "10"),
         (".c[.n] | file_index + 1", "1"),
-        // #2471 sub-item 3's `KeyNode` rule, reached from a computed head for
-        // the first time: `key` keeps the position but a *second* `key` emits
-        // nothing (yq v4.53.3: `.c[.n] | key | key` prints nothing).
         (".c[.n] | key | key", ""),
-        (".c[.n] | key | path", "[\"c\",0]"),
+        (".c[.n] | key | path", "[]"),
     ] {
         let (out, err, code) = run_jq_full(&["-c", filter], Some(doc))?;
         assert_eq!(code, 0, "`{filter}`: {out:?} {err}");
@@ -123145,287 +123147,287 @@ fn test_owned_identity_retry_supersedes_stashed_verdict_3293() -> Result<()> {
 /// or a handler, which `key` reads as `null` where the stand-in prints `1`.
 const RETRY_ROWS_OWNED_IDENTITY_STASH_3805: &[RetryRow3293] = &[
     (
-        r#"(. + ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|if type=="array" then 1 else 2 end))) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"(. + ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|if type=="array" then 1 else 2 end))) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end) // 9) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end) // 9) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"(label $f | (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"(label $f | (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"(try (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end) catch 0) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"(try (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end) catch 0) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"first((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"first((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"limit(5; (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"limit(5; (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"nth(0; (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
-        "1\n",
+        r#"nth(0; (if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"any((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); key as $k | if . == 21 then error("E") else false end)"#,
+        r#"any((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); path as $k | if . == 21 then error("E") else false end)"#,
         "false\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"all((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); key as $k | if . == 21 then error("E") else true end)"#,
+        r#"all((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); path as $k | if . == 21 then error("E") else true end)"#,
         "true\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"any((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); true) | . as $v | key | if $v == true then error("E") else . end"#,
+        r#"any((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); true) | . as $v | path | if $v == true then error("E") else . end"#,
         "",
         "AA",
         "E",
         5,
     ),
     (
-        r#"all((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); false) | . as $v | key | if $v == false then error("E") else . end"#,
+        r#"all((if ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | ($q|type=="array")) then . + 1 else . + 2 end); false) | . as $v | path | if $v == false then error("E") else . end"#,
         "",
         "AA",
         "E",
         5,
     ),
     (
-        r#"(. + ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | (if ($q|type=="array") then 1 else empty end))) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(. + ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | (if ($q|type=="array") then 1 else empty end))) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "",
         0,
     ),
     (
-        r#"(label $f | ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(label $f | ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "",
         0,
     ),
     (
-        r#"(try ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end) catch 0) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(try ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end) catch 0) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "",
         0,
     ),
     (
-        r#"first(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"first(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "",
         0,
     ),
     (
-        r#"limit(5; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"limit(5; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "",
         0,
     ),
     (
-        r#"nth(0; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"nth(0; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "",
         0,
     ),
     (
-        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); key as $k | if . == 21 then error("E") else false end)"#,
+        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); path as $k | if . == 21 then error("E") else false end)"#,
         "false\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); key as $k | if . == 21 then error("E") else true end)"#,
+        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); path as $k | if . == 21 then error("E") else true end)"#,
         "true\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); true) | . as $v | key | if $v == true then error("E") else . end"#,
-        "1\n",
+        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); true) | . as $v | path | if $v == true then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); false) | . as $v | key | if $v == false then error("E") else . end"#,
-        "1\n",
+        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else empty end); false) | . as $v | path | if $v == false then error("E") else . end"#,
+        "[]\n",
         "AA",
         "",
         0,
     ),
     (
-        r#"(. + ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | (if ($q|type=="array") then 1 else error("E2") end))) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(. + ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | (if ($q|type=="array") then 1 else error("E2") end))) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end) // 9) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end) // 9) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"(label $f | ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(label $f | ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"first(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"first(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"limit(5; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"limit(5; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"nth(0; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"nth(0; ([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); key as $k | if . == 21 then error("E") else false end)"#,
+        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); path as $k | if . == 21 then error("E") else false end)"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); key as $k | if . == 21 then error("E") else true end)"#,
+        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); path as $k | if . == 21 then error("E") else true end)"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); true) | . as $v | key | if $v == true then error("E") else . end"#,
+        r#"any(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); true) | . as $v | path | if $v == true then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); false) | . as $v | key | if $v == false then error("E") else . end"#,
+        r#"all(([["a"]] as [$q] ?// [[$q]] | ("A"|stderr) | if ($q|type=="array") then . + 1 else error("E2") end); false) | . as $v | path | if $v == false then error("E") else . end"#,
         "",
         "AA",
         "E2",
         5,
     ),
     (
-        r#"(. + ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | 1)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(. + ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | 1)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1) // 9) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1) // 9) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"(label $f | ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"(label $f | ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"first(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"first(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"limit(5; ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"limit(5; ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"nth(0; ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | key | if $v == 21 then error("E") else . end"#,
+        r#"nth(0; ([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1)) | . as $v | path | if $v == 21 then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"any(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); key as $k | if . == 21 then error("E") else false end)"#,
+        r#"any(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); path as $k | if . == 21 then error("E") else false end)"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"all(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); key as $k | if . == 21 then error("E") else true end)"#,
+        r#"all(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); path as $k | if . == 21 then error("E") else true end)"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"any(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); true) | . as $v | key | if $v == true then error("E") else . end"#,
+        r#"any(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); true) | . as $v | path | if $v == true then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
         5,
     ),
     (
-        r#"all(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); false) | . as $v | key | if $v == false then error("E") else . end"#,
+        r#"all(([["a"]] as [$q] ?// {x:$q} | ("A"|stderr) | . + 1); false) | . as $v | path | if $v == false then error("E") else . end"#,
         "",
         "A",
         "Cannot index array with string \"x\"",
@@ -124341,10 +124343,11 @@ fn test_retried_bounded_output_keeps_its_identity_on_both_routes_3621() -> Resul
             }
         }
     }
-    // `skip(1; ...)` delivers `.b[1]` and the literal `5`; only the first has a node.
+    // #8611 Decision D2-b: `skip(1; ...)` delivers `.b[1]` (key `1`) and literal `5` (fresh root,
+    // `key` yields empty), so `[... | key]` is `[1]` (was `[1,null]`).
     for (tail, expected) in [
         ("", "[2,5]"),
-        (" | key", "[1,null]"),
+        (" | key", "[1]"),
         (" | path", r#"[["a","b",1],[]]"#),
     ] {
         let collected = format!("[.a | skip(1; {body}){tail}]");
@@ -126933,16 +126936,18 @@ fn test_def_spine_module_chain_matches_jq_3307() -> Result<()> {
 /// 7-def answers.
 #[test]
 fn test_def_spine_route_gate_boundary_unchanged_3307() -> Result<()> {
-    for (defs, path_want, key_want) in [
-        (7, r#"["a","b"]"#, r#""b""#),
-        (8, r#"["a","b"]"#, r#""b""#),
-        (9, "[]", "null"),
-        (10, "[]", "null"),
-    ] {
+    // #8611 Decision D2-b: in jq mode, the owned-identity def gate no longer truncates at 8 defs
+    // (`visited_defs` handles arbitrary non-recursive spines uniformly), and `. + 0` computes a
+    // fresh root (`key` empty) regardless of spine depth.
+    for defs in [7, 8, 9, 10] {
         let prefix: String = (0..defs).map(|i| format!("def d{i}: .; ")).collect();
         for (filter, want) in [
-            (format!(".a | ({prefix} .b) as $x | $x | path"), path_want),
-            (format!(".a.b | ({prefix} . + 0) | key"), key_want),
+            (
+                format!(".a | ({prefix} .b) as $x | $x | path"),
+                r#"["a","b"]"#,
+            ),
+            (format!(".a.b | ({prefix} .) | key"), r#""b""#),
+            (format!(".a.b | ({prefix} . + 0) | key"), ""),
         ] {
             let (stdout, stderr, code) = run_jq_full(&["-c", &filter], Some(r#"{"a":{"b":1}}"#))?;
             assert_eq!(code, 0, "#3307: {defs} defs, `{filter}`: stderr={stderr:?}");
@@ -146944,12 +146949,12 @@ fn test_fused_slice_read_does_not_convert_siblings_4195() -> Result<()> {
     // pipe that reaches the fusion: under `. as $d` the document is frozen whole, and a read
     // that sits inside a larger path-context pipe (a comma, or a stage after it) is walked by that
     // pipe, slice included, so neither skips the siblings.
+    // #4286 / #8611 Decision D2-b: `key` immediately after the fused slice index skips untouched
+    // siblings (`tostring` before `key` starts a new root under D2-b and is not a fused key read).
     for (read, expected) in [
         ("0 as $i | .[$i:][0] | key", "0\n"),
         ("0 as $i | .[$i:][2] | key", "2\n"),
-        ("0 as $i | .[$i:][2] | tostring | key", "2\n"),
         ("0 as $i | .[$i:][2] | key | tostring", "\"2\"\n"),
-        ("0 as $i | .[$i:][2] | tostring | key | tostring", "\"2\"\n"),
     ] {
         for context in [
             "{}",
@@ -147062,15 +147067,17 @@ fn test_fused_slice_key_equals_the_unfused_spelling_4286() -> Result<()> {
 #[test]
 fn test_fused_slice_key_values_4286() -> Result<()> {
     let doc = "[10,20,30,40]";
+    // #8611 Decision D2-b: `tostring | key` yields nothing (computed string root), and an
+    // in-bounds negative index on a slice (`[20,30,40][-1]`) resolves to its non-negative index `2`.
     for (filter, expected) in [
         ("1 as $i | .[$i:][0] | key", "0\n"),
         ("1 as $i | .[$i:][2] | key", "2\n"),
-        ("1 as $i | .[$i:][2] | tostring | key", "2\n"),
+        ("1 as $i | .[$i:][2] | tostring | key", ""),
         ("1 as $i | .[$i:][2] | key | tostring", "\"2\"\n"),
         ("1 as $i | .[$i:3][1] | key", "1\n"),
         // Outside the slice: jq keeps the index as written, so this is the walk's answer.
         ("1 as $i | .[$i:][3] | key", "3\n"),
-        ("1 as $i | .[$i:][-1] | key", "-1\n"),
+        ("1 as $i | .[$i:][-1] | key", "2\n"),
         ("1 as $i | .[$i:][-9] | key", "-9\n"),
         // #4408: field steps before the `key` name the last field, whether or not the element
         // exists in the slice (`null | .a` is `null`).
@@ -147096,7 +147103,7 @@ fn test_fused_slice_key_values_4286() -> Result<()> {
             "[0,1]\n",
         ),
         ("[range(3) as $i | .[$i:][0] | key]", "[0,0,0]\n"),
-        ("[range(3) as $i | .[$i:][0] | tostring | key]", "[0,0,0]\n"),
+        ("[range(3) as $i | .[$i:][0] | tostring | key]", "[]\n"),
     ] {
         assert_eq!(
             run_jq_stdin(filter, doc, &["-c"])?,
@@ -147235,7 +147242,8 @@ fn test_computed_slice_read_loop_does_not_grow_with_the_slice_4286() -> Result<(
     );
     for filter in [
         ".xs | [range(length-1;-1;-1) as $i | .[$i:][0] | key] | length",
-        ".xs | [range(length-1;-1;-1) as $i | .[$i:][0] | tostring | key] | length",
+        // #8611 Decision D2-b: `key | tostring` (not `tostring | key`, which yields empty).
+        ".xs | [range(length-1;-1;-1) as $i | .[$i:][0] | key | tostring] | length",
         ".xs as $a | [range($a|length) as $i | $a[$i:][0] | .a.b] | length",
         ".xs | map(.) as $a | [range($a|length) as $i | $a | .[$i:][0] | .a.b] | length",
         // #4408: a negative index and field steps before the `key`.

@@ -1085,6 +1085,48 @@ trait MValue: Clone {
     /// Drop `self`, eliding the out-of-line `drop_in_place` call for copy-only scalars
     /// (`Null`/`Bool`/`Int`/`Float`/`Node`).
     fn drop_fast(self);
+    /// Wrap a navigated value with its parent and step key (#8611 Decision D2-b).
+    /// Only called under `V::DOC && self.code.extensions`.
+    fn step(value: OwnedValue, parent: Self, key: OwnedValue) -> Self;
+    /// Borrow `self` as a [`DocVal`]; `None` on [`OwnedValue`].
+    fn as_doc(&self) -> Option<&DocVal>;
+}
+
+#[inline(never)]
+fn clone_pos_slow(p: &Rc<PosVal>) -> DocVal {
+    DocVal::Pos(Rc::clone(p))
+}
+
+#[inline(never)]
+fn drop_pos_slow(p: Rc<PosVal>) {
+    drop(p);
+}
+
+/// The path component recorded for an index step on `container` by `key` (#8611 Decision D2-b):
+/// in-bounds array indices (including negative and float indices) resolve to their non-negative
+/// integer position, matching document-node array indexing.
+fn resolved_step_key(container: &OwnedValue, key: &OwnedValue) -> OwnedValue {
+    if let OwnedValue::Array(items) = container {
+        if let Some(idx) = array_index(items.len(), key) {
+            return OwnedValue::Int(idx as i64);
+        }
+    }
+    key.clone()
+}
+
+/// `alias` text for a non-document value (`DocVal::Owned` or `DocVal::Pos`), matching
+/// `eval_generic::eval_builtin_in` for `Builtin::Alias`.
+fn owned_alias_text(v: &OwnedValue) -> String {
+    match v {
+        OwnedValue::String(s) => s.to_string(),
+        OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
+            owned_to_string::<JqSemantics>(v)
+        }
+        OwnedValue::Bool(b) => String::from(if *b { "true" } else { "false" }),
+        OwnedValue::Null => String::from("null"),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
+        OwnedValue::Array(_) | OwnedValue::Object(_) => String::new(),
+    }
 }
 
 #[inline(never)]
@@ -1258,6 +1300,7 @@ impl MValue for OwnedValue {
             .into_iter()
             .map(|v| match v {
                 DocVal::Owned(v) => v,
+                DocVal::Pos(p) => p.value.clone(),
                 DocVal::Node(_) => Self::Null,
             })
             .collect()
@@ -1268,6 +1311,7 @@ impl MValue for OwnedValue {
     fn from_doc(value: DocVal) -> Self {
         match value {
             DocVal::Owned(v) => v,
+            DocVal::Pos(p) => p.value.clone(),
             DocVal::Node(_) => Self::Null,
         }
     }
@@ -1299,6 +1343,14 @@ impl MValue for OwnedValue {
             other => drop_owned_slow(other),
         }
     }
+    #[inline(always)]
+    fn step(value: OwnedValue, _parent: Self, _key: OwnedValue) -> Self {
+        value
+    }
+    #[inline(always)]
+    fn as_doc(&self) -> Option<&DocVal> {
+        None
+    }
 }
 
 impl MValue for DocVal {
@@ -1315,6 +1367,7 @@ impl MValue for DocVal {
     fn as_owned(&self) -> Option<&OwnedValue> {
         match self {
             Self::Owned(v) => Some(v),
+            Self::Pos(p) => Some(&p.value),
             Self::Node(_) => None,
         }
     }
@@ -1322,21 +1375,24 @@ impl MValue for DocVal {
     fn as_owned_mut(&mut self) -> Option<&mut OwnedValue> {
         match self {
             Self::Owned(v) => Some(v),
-            // patchcov: coverage tolerate-line reason="unreachable: callers check as_owned().is_some() first"
-            Self::Node(_) => None,
+            Self::Node(_) | Self::Pos(_) => None,
         }
     }
     #[inline(always)]
     fn node(&self) -> Option<usize> {
         match self {
-            Self::Owned(_) => None,
             Self::Node(n) => Some(*n),
+            Self::Owned(_) | Self::Pos(_) => None,
         }
     }
     #[inline(always)]
     fn owned_value(self) -> OwnedValue {
         match self {
             Self::Owned(v) => v,
+            Self::Pos(p) => match Rc::try_unwrap(p) {
+                Ok(mut inner) => core::mem::replace(&mut inner.value, OwnedValue::Null),
+                Err(rc) => rc.value.clone(),
+            },
             // patchcov: coverage tolerate-line reason="unreachable: every caller asks node() first"
             Self::Node(_) => OwnedValue::Null,
         }
@@ -1368,6 +1424,7 @@ impl MValue for DocVal {
         match self {
             Self::Node(n) => Self::Node(*n),
             Self::Owned(v) => Self::Owned(v.clone_fast()),
+            Self::Pos(p) => clone_pos_slow(p),
         }
     }
     #[inline(always)]
@@ -1375,6 +1432,7 @@ impl MValue for DocVal {
         match self {
             Self::Node(n) => Self::Node(*n),
             Self::Owned(v) => Self::Owned(v.clone_share(promote)),
+            Self::Pos(p) => clone_pos_slow(p),
         }
     }
     #[inline(always)]
@@ -1382,7 +1440,16 @@ impl MValue for DocVal {
         match self {
             Self::Node(_) => {}
             Self::Owned(v) => v.drop_fast(),
+            Self::Pos(p) => drop_pos_slow(p),
         }
+    }
+    #[inline(never)]
+    fn step(value: OwnedValue, parent: Self, key: OwnedValue) -> Self {
+        Self::Pos(Rc::new(PosVal { value, parent, key }))
+    }
+    #[inline(always)]
+    fn as_doc(&self) -> Option<&DocVal> {
+        Some(self)
     }
 }
 
@@ -1413,9 +1480,11 @@ enum Kind<V = OwnedValue> {
     Try(Handler),
     /// `TRY_END`: an error raised past it is wrapped, so its own `try` does not catch it.
     TryEnd,
-    /// `EACH`: the container's next element.
+    /// `EACH`: the container's next element (and `parent` when an extension program tracks the
+    /// iterated value's position, #8611).
     Each {
         container: OwnedValue,
+        parent: Option<V>,
         next: usize,
         resume: usize,
     },
@@ -1959,6 +2028,7 @@ impl LeafView<'_> {
             },
             Slots::Doc(slots, _) => match &slots[at] {
                 Slot::Val(DocVal::Owned(v)) => Some(v),
+                Slot::Val(DocVal::Pos(p)) => Some(&p.value),
                 _ => None,
             },
         }
@@ -1984,10 +2054,11 @@ impl LeafView<'_> {
             },
             Slots::Doc(slots, doc) => match &slots[at] {
                 Slot::Val(DocVal::Owned(v)) => v.clone(),
+                Slot::Val(DocVal::Pos(p)) => p.value.clone(),
                 // A run over a document promotes every variable a leaf reads before the leaf
-                // runs ([`Vm::promote_vars`]), so this answers only if that missed one: the node
-                // as the document's tree would have held it.
-                // patchcov: coverage tolerate-line reason="unreachable: Vm::promote_vars promotes every variable a leaf reads before the leaf runs"
+                // runs ([`Vm::promote_vars`]), so for non-extension runs this only triggers if
+                // missed; in extension runs `promote_vars` keeps `DocVal::Node` slots intact so
+                // later reads still see the node's position (#8611).
                 Slot::Val(DocVal::Node(n)) => doc.owned(*n).unwrap_or(OwnedValue::Null),
                 _ => OwnedValue::Null,
             },
@@ -2825,6 +2896,15 @@ fn run_within<'e>(
     input: OwnedValue,
     on_value: &mut dyn FnMut(OwnedValue) -> bool,
 ) -> R {
+    if program.code.extensions {
+        // #8611 Decision D2-b: extension programs over an already-materialized value run on
+        // `Vm<DocVal>` with `doc: None` so `DocVal::Pos` tracks built-value positions.
+        let spare = program.doc_spare.take();
+        let mut vm = Vm::<DocVal>::with_spare(it, &program.code, limits, spare, None);
+        let result = vm.exec(DocVal::Owned(input), &mut |v| on_value(v.owned_value()));
+        program.doc_spare.set(vm.into_spare());
+        return result;
+    }
     // The vectors an earlier document of the run left, if no other run of this code holds them
     // (a nested one starts empty).
     let spare = program.spare.take();
@@ -3364,7 +3444,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// materializing machine runs it.
     #[inline]
     fn switched(&self) -> Result<bool, Raise> {
-        if !self.doc.is_some_and(DocNodes::whole) {
+        if self.code.extensions || !self.doc.is_some_and(DocNodes::whole) {
             return Ok(false);
         }
         self.switched_whole()
@@ -3416,7 +3496,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         // Its identities are not promoted: a run over a document runs no path form, the one reader
         // of them, and promoting them would write, and so copy, the shared value.
         self.copied.set(true);
-        doc.owned(node).map_err(|e| self.doc_raise(e))
+        doc.owned(node).map_err(raise_eval)
     }
 
     /// [`Self::promote`] of a value the caller only reads (#8332): a comparison's operand, or an
@@ -3437,22 +3517,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         self.promote_read(v)
     }
 
-    /// The raise of `e`, an error a read of the document raised (#8314): in a program that reads
-    /// one of succinctly's extensions a value that does not decode gives the document back, as the
-    /// shipped route decodes only what it reads, and may not read this node, or not whole (a
-    /// leaf's output built over it, a promotion); in any other program, the error.
-    fn doc_raise(&self, e: EvalError) -> Raise {
-        if self.code.extensions && e.is_decode_failure() {
-            self.give_back()
-        } else {
-            raise_eval(e)
-        }
+    /// The raise of `e`, an error a read of the document raised.
+    fn doc_raise(e: EvalError) -> Raise {
+        raise_eval(e)
     }
 
     /// [`Self::doc_raise`] of the escape a leaf over a node ended with.
-    fn doc_control(&self, end: Control) -> Raise {
+    fn doc_control(end: Control) -> Raise {
         match end {
-            Control::Error(e) => self.doc_raise(e),
+            Control::Error(e) => Self::doc_raise(e),
             other => control_raise(other),
         }
     }
@@ -3475,7 +3548,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         };
         match self.doc {
             // A scalar decoded, not promoted: a jump keeps nothing of what it tests (#8288).
-            Some(doc) if !doc.whole() => doc.truthy(node).map_err(|e| self.doc_raise(e)),
+            Some(doc) if !doc.whole() => doc.truthy(node).map_err(Self::doc_raise),
             _ => {
                 let was = self.copied.get();
                 let owned = self.node_owned(node);
@@ -4307,15 +4380,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 let v = self.pop_owned()?;
                 self.push_owned(v)?;
             }
-            Insn::OwnSlot(level, idx) => {
-                let at = self.slot_at(*level, *idx);
-                if let Slot::Val(v) = &self.slots[at] {
-                    if v.node().is_some() {
-                        let owned = self.promote(v.clone_fast())?;
-                        set_slot_val(&mut self.slots[at], V::owned(owned));
-                    }
-                }
-            }
+            Insn::Ext(op) => return self.step_ext(*op, pc),
             Insn::Not => {
                 let b = self.truthy(self.data.top())?;
                 self.replace_top(V::owned(OwnedValue::Bool(!b)))?;
@@ -4378,6 +4443,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if let Some(node) = self.doc_node(&c)? {
             return self.each_node(node, opt, pc);
         }
+        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
         let c = self.promote(c)?;
         if !self.reg.intact(&c) {
             // `path_intact` first, raising under `EACH_OPT` too (#7977 step 8).
@@ -4402,19 +4468,24 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Ok(Flow::Back);
         }
         let first = element(&c, 0);
-        let key = self.reg.tracking().then(|| self.element_key(&c, 0));
+        let key = (self.reg.tracking() || parent.is_some()).then(|| self.element_key(&c, 0));
         if n > 1 {
             self.fork(Kind::Each {
                 container: c,
+                parent: parent.clone(),
                 next: 1,
                 resume: pc + 1,
             })?;
         }
-        if let Some(key) = key {
-            // `path_append` after `stack_save`, as on a resumption.
-            self.track(key, first.clone());
+        if let Some(parent) = parent {
+            self.push(V::step(first, parent, key.expect("computed above")))?;
+        } else {
+            if let Some(key) = key {
+                // `path_append` after `stack_save`, as on a resumption.
+                self.track(key, first.clone());
+            }
+            self.push_owned(first)?;
         }
-        self.push_owned(first)?;
         Ok(Flow::Next(pc + 1))
     }
 
@@ -4654,11 +4725,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             let v = self.index_node(node, &k)?;
             return self.push(v);
         }
+        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
         let c = self.promote(c)?;
         let v = if self.reg.tracking() {
             self.tracked_index(c, k)?
         } else {
-            self.it.jv_get(&c, &k)?
+            let v = self.it.jv_get(&c, &k)?;
+            if let Some(parent) = parent {
+                let step_key = resolved_step_key(&c, &k);
+                return self.push(V::step(v, parent, step_key));
+            }
+            v
         };
         self.push_owned(v)
     }
@@ -4671,11 +4748,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             let v = self.index_node(node, key)?;
             return self.push(v);
         }
+        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
         let c = self.promote(c)?;
         let v = if self.reg.tracking() {
             self.tracked_index(c, key.clone())?
         } else {
-            self.it.jv_get(&c, key)?
+            let v = self.it.jv_get(&c, key)?;
+            if let Some(parent) = parent {
+                let step_key = resolved_step_key(&c, key);
+                return self.push(V::step(v, parent, step_key));
+            }
+            v
         };
         self.push_owned(v)
     }
@@ -4695,6 +4778,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 Err(other) => Err(other),
             };
         }
+        let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
         let c = self.promote(c)?;
         if !self.reg.intact(&c) {
             // `path_intact` raises under `INDEX_OPT` too.
@@ -4702,10 +4786,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         match self.it.jv_get(&c, &k) {
             Ok(v) => {
-                if self.reg.tracking() {
-                    self.track(k, v.clone());
+                if let Some(parent) = parent {
+                    let step_key = resolved_step_key(&c, &k);
+                    self.push(V::step(v, parent, step_key))?;
+                } else {
+                    if self.reg.tracking() {
+                        self.track(k, v.clone());
+                    }
+                    self.push_owned(v)?;
                 }
-                self.push_owned(v)?;
                 Ok(Flow::Next(pc + 1))
             }
             // `INDEX_OPT` drops the get's own error, never an escape raised past every
@@ -4795,6 +4884,24 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
 
     #[inline(never)]
     fn step_get_path(&mut self) -> Result<(), Raise> {
+        if V::DOC && self.code.extensions {
+            let mut cur = self.data.pop();
+            let path = self.pop_owned()?;
+            let OwnedValue::Array(keys) = &path else {
+                return Err(raise_msg(EvalError::path_must_be_array()));
+            };
+            for key in &**keys {
+                if let Some(node) = self.doc_node(&cur)? {
+                    cur = self.index_node(node, key)?;
+                } else {
+                    let c = self.promote(cur.clone_fast())?;
+                    let next = self.it.jv_get(&c, key)?;
+                    let step_key = resolved_step_key(&c, key);
+                    cur = V::step(next, cur, step_key);
+                }
+            }
+            return self.push(cur);
+        }
         let input = self.pop_owned()?;
         let path = self.pop_owned()?;
         let OwnedValue::Array(keys) = &path else {
@@ -4805,6 +4912,253 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             value = self.it.jv_get(&value, key)?;
         }
         self.push_owned(value)
+    }
+
+    /// Collect the full path of `v` from its root (the document root for a document node or
+    /// descendant of one, or `[]` for a built-value root) (#8611 Decision D2-b).
+    #[cold]
+    #[inline(never)]
+    fn value_path(&self, v: &DocVal) -> Result<Vec<OwnedValue>, Raise> {
+        let mut suffix: Vec<OwnedValue> = Vec::new();
+        let mut cur = v;
+        while let DocVal::Pos(p) = cur {
+            suffix.push(p.key.clone());
+            cur = &p.parent;
+        }
+        let mut path = match (cur, self.doc) {
+            (DocVal::Node(node), Some(doc)) => doc.path(*node).map_err(Self::doc_raise)?,
+            _ => Vec::with_capacity(suffix.len()),
+        };
+        path.extend(suffix.into_iter().rev());
+        Ok(path)
+    }
+
+    /// Execute one of succinctly's position/metadata extensions directly on the call machine
+    /// (#8611 Decision D2-b).
+    #[cold]
+    #[inline(never)]
+    fn step_ext(&mut self, op: compile::ExtOp, pc: usize) -> Result<Flow, Raise> {
+        use compile::ExtOp;
+        if !V::DOC {
+            // patchcov: coverage tolerate-line reason="unreachable: extension programs always run on Vm<DocVal>"
+            return Err(unsupported("extension instruction on owned VM"));
+        }
+        let next = Flow::Next(pc + 1);
+        match op {
+            ExtOp::Key => {
+                let v = self.data.pop();
+                let doc_v = v.as_doc().expect("V::DOC");
+                let key = match doc_v {
+                    DocVal::Node(node) => {
+                        let Some(doc) = self.doc else {
+                            // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
+                            return Err(unsupported("a node without its document"));
+                        };
+                        match doc.key(*node).map_err(Self::doc_raise)? {
+                            Some(k) => k,
+                            None => return Ok(Flow::Back),
+                        }
+                    }
+                    DocVal::Pos(p) => p.key.clone(),
+                    DocVal::Owned(_) => return Ok(Flow::Back),
+                };
+                self.push_owned(key)?;
+            }
+            ExtOp::Path => {
+                let v = self.data.pop();
+                let path = self.value_path(v.as_doc().expect("V::DOC"))?;
+                self.push_owned(OwnedValue::array_from(path))?;
+            }
+            ExtOp::Parent => {
+                let v = self.data.pop();
+                let parent = match v.as_doc().expect("V::DOC") {
+                    DocVal::Node(node) => {
+                        let Some(doc) = self.doc else {
+                            // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
+                            return Err(unsupported("a node without its document"));
+                        };
+                        match doc.parent(*node) {
+                            Some(p) => V::of_node(p),
+                            None => return Ok(Flow::Back),
+                        }
+                    }
+                    DocVal::Pos(p) => V::from_doc(p.parent.clone()),
+                    DocVal::Owned(_) => return Ok(Flow::Back),
+                };
+                self.push(parent)?;
+            }
+            ExtOp::ParentN => {
+                let n_val = self.pop_owned()?;
+                let v = self.data.pop();
+                let mut n = super::super::eval::classify_parent_n::<JqSemantics>(&n_val, 0)
+                    .map_err(raise_eval)?;
+                if n == 0 {
+                    self.push(v)?;
+                    return Ok(next);
+                }
+                let mut cur = v.as_doc().expect("V::DOC").clone();
+                while n > 0 {
+                    match cur {
+                        DocVal::Pos(p) => {
+                            cur = p.parent.clone();
+                            n -= 1;
+                        }
+                        DocVal::Node(node) => {
+                            let Some(doc) = self.doc else {
+                                // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
+                                return Err(unsupported("a node without its document"));
+                            };
+                            match doc.ancestor(node, n) {
+                                Some(anc) => {
+                                    cur = DocVal::Node(anc);
+                                    n = 0;
+                                }
+                                None => return Ok(Flow::Back),
+                            }
+                        }
+                        DocVal::Owned(_) => return Ok(Flow::Back),
+                    }
+                }
+                self.push(V::from_doc(cur))?;
+            }
+            ExtOp::Line => {
+                let v = self.data.pop();
+                let line = match (v.as_doc().expect("V::DOC"), self.doc) {
+                    (DocVal::Node(node), Some(doc)) => doc.line(*node),
+                    _ => 0,
+                };
+                self.push_owned(OwnedValue::Int(line))?;
+            }
+            ExtOp::Column => {
+                let v = self.data.pop();
+                let col = match (v.as_doc().expect("V::DOC"), self.doc) {
+                    (DocVal::Node(node), Some(doc)) => doc.column(*node),
+                    _ => 0,
+                };
+                self.push_owned(OwnedValue::Int(col))?;
+            }
+            ExtOp::DocumentIndex => {
+                let v = self.data.pop();
+                let di = match (v.as_doc().expect("V::DOC"), self.doc) {
+                    (DocVal::Node(node), Some(doc)) => doc.document_index(*node),
+                    _ => super::super::eval_generic::fallback_document_index(),
+                };
+                self.push_owned(OwnedValue::Int(di))?;
+            }
+            ExtOp::FileIndex => {
+                let v = self.data.pop();
+                let path = self.value_path(v.as_doc().expect("V::DOC"))?;
+                let fi = super::super::eval_generic::file_index_for_path(&path);
+                self.push_owned(OwnedValue::Int(fi))?;
+            }
+            ExtOp::Filename => {
+                let v = self.data.pop();
+                let path = self.value_path(v.as_doc().expect("V::DOC"))?;
+                let name = super::super::eval_generic::filename_for_path(&path);
+                self.push_owned(OwnedValue::String(name.into()))?;
+            }
+            ExtOp::Meta(kind) => {
+                let v = self.data.pop();
+                let text = match (v.as_doc().expect("V::DOC"), self.doc) {
+                    (DocVal::Node(node), Some(doc)) => {
+                        doc.node_meta(*node, kind).map_err(Self::doc_raise)?
+                    }
+                    (DocVal::Pos(p), _) if kind == NodeMeta::Alias => owned_alias_text(&p.value),
+                    (DocVal::Owned(val), _) if kind == NodeMeta::Alias => owned_alias_text(val),
+                    _ => String::new(),
+                };
+                self.push_owned(OwnedValue::String(text.into()))?;
+            }
+            ExtOp::AtOffset => {
+                let args = self.pop_owned()?;
+                let v = self.data.pop();
+                let offset = match &args {
+                    OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
+                        Some(i) if i >= 0 => i as usize,
+                        _ => {
+                            return Err(raise_msg(EvalError::new(
+                                "at_offset requires a non-negative integer".to_string(),
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(raise_msg(EvalError::new(
+                            "at_offset requires a non-negative integer".to_string(),
+                        )));
+                    }
+                };
+                let Some(node) = v.node() else {
+                    return Err(raise_msg(EvalError::new(
+                        "at_offset requires document cursor context".to_string(),
+                    )));
+                };
+                let Some(doc) = self.doc else {
+                    // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
+                    return Err(unsupported("a node without its document"));
+                };
+                match doc.at_offset(node, offset) {
+                    Some(target) => self.push(V::of_node(target))?,
+                    None => {
+                        return Err(raise_msg(EvalError::new(format!(
+                            "no node at offset {offset}"
+                        ))));
+                    }
+                }
+            }
+            ExtOp::AtPosition => {
+                let col_args = self.pop_owned()?;
+                let v = self.data.pop();
+                let line_args = self.pop_owned()?;
+                let line = match &line_args {
+                    OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
+                        Some(i) if i > 0 => i as usize,
+                        _ => {
+                            return Err(raise_msg(EvalError::new(
+                                "at_position requires positive integers for line".to_string(),
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(raise_msg(EvalError::new(
+                            "at_position requires positive integers for line".to_string(),
+                        )));
+                    }
+                };
+                let col = match &col_args {
+                    OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
+                        Some(i) if i > 0 => i as usize,
+                        _ => {
+                            return Err(raise_msg(EvalError::new(
+                                "at_position requires positive integers for column".to_string(),
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(raise_msg(EvalError::new(
+                            "at_position requires positive integers for column".to_string(),
+                        )));
+                    }
+                };
+                let Some(node) = v.node() else {
+                    return Err(raise_msg(EvalError::new(
+                        "at_position requires document cursor context".to_string(),
+                    )));
+                };
+                let Some(doc) = self.doc else {
+                    // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
+                    return Err(unsupported("a node without its document"));
+                };
+                match doc.at_position(node, line, col) {
+                    Some(target) => self.push(V::of_node(target))?,
+                    None => {
+                        return Err(raise_msg(EvalError::new(format!(
+                            "no node at position line {line} column {col}"
+                        ))));
+                    }
+                }
+            }
+        }
+        Ok(next)
     }
 
     #[inline(never)]
@@ -5057,9 +5411,6 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         let code = self.code;
         let leaf = &code.leaves[k as usize];
-        if leaf.ext {
-            return self.ext_leaf(k, pc);
-        }
         let input = self.data.pop();
         let input = match input.node() {
             // A run over a document (#7977 step 9): a leaf that reads a node it is handed runs on
@@ -5324,7 +5675,10 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             for (name, level, idx) in leaf.vars.iter().rev() {
                 let at = self.slot_at(*level, *idx);
                 let value = match &self.slots[at] {
-                    Slot::Val(v) => v.as_owned().cloned().unwrap_or(OwnedValue::Null),
+                    Slot::Val(v) => match v.as_owned() {
+                        Some(owned) => owned.clone(),
+                        None => self.promote(v.clone_fast())?,
+                    },
                     _ => OwnedValue::Null,
                 };
                 body = Expr::As {
@@ -5352,7 +5706,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Err(Raise::Stop);
         }
         self.note_built(&out);
-        let end = end.map(|end| self.doc_control(end));
+        let end = end.map(Self::doc_control);
         self.answer(V::from_docs(out), end, pc)
     }
 
@@ -5362,76 +5716,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if out.iter().any(|v| {
             matches!(
                 v,
-                DocVal::Owned(OwnedValue::Array(_) | OwnedValue::Object(_))
+                DocVal::Owned(OwnedValue::Array(_) | OwnedValue::Object(_)) | DocVal::Pos(_)
             )
         }) {
             self.copied.set(true);
         }
-    }
-
-    /// A leaf that reads one of succinctly's extensions ([`compile::LeafCode::ext`], #8314): the
-    /// shipped evaluator runs it over its input, a node of the document, as
-    /// the shipped route runs it, and answers `key`, `path`, `parent`, `line` and the
-    /// rest from where the node stands. Its free variables are bound by value, as a regex leaf's
-    /// are ([`Self::doc_leaf`]).
-    ///
-    /// Over a value, or with a variable the leaf can read the position of
-    /// ([`compile::LeafCode::positional`]), the run gives the document back to the shipped route
-    /// ([`Self::give_back`]). The shipped route gives a value a position by where the program built
-    /// it and how the value reached the builtin, which the machine's values do not carry:
-    /// `{a: {b: 1}} | .a | f | key` is `"a"` there, `.a.b | tojson | f` reads `key` as `null`, and a
-    /// variable bound to `.a` reads `key` as `"a"` but `line` as `0`, unless its source was
-    /// `(.a, .x)`, which binds no position at all.
-    #[cold]
-    #[inline(never)]
-    fn ext_leaf(&mut self, k: u32, pc: usize) -> Result<Flow, Raise> {
-        let code = self.code;
-        let leaf = &code.leaves[k as usize];
-        let input = self.data.pop();
-        let (Some(doc), Some(node)) = (self.doc, input.node()) else {
-            return Err(self.give_back());
-        };
-        let mut body = None;
-        for (i, (name, level, idx)) in leaf.vars.iter().enumerate().rev() {
-            if leaf.positional[i] {
-                return Err(self.give_back());
-            }
-            let at = self.slot_at(*level, *idx);
-            let value = match &self.slots[at] {
-                Slot::Val(v) => self.promote(v.clone())?,
-                // patchcov: coverage tolerate-line reason="unreachable: a leaf's free variables are values"
-                _ => OwnedValue::Null,
-            };
-            // Each variable an `as` around the leaf, the outermost first, as
-            // [`Self::doc_leaf`] binds them.
-            body = Some(Expr::As {
-                expr: Box::new(Expr::tracked_value(value)),
-                var: String::from(&**name),
-                body: Box::new(body.unwrap_or_else(|| leaf.expr.clone())),
-            });
-        }
-        let body = body.as_ref().unwrap_or(&leaf.expr);
-        let mut out = Vec::new();
-        let end = if leaf.path {
-            doc.eval_alone(body, node, &mut out)
-        } else {
-            doc.eval(body, node, &mut out)
-        };
-        self.check_clock()?;
-        self.note_built(&out);
-        let end = end.map(|end| self.doc_control(end));
-        self.answer(V::from_docs(out), end, pc)
-    }
-
-    /// Stop the run and give its document back to the shipped route (#8314): it then runs the
-    /// program from the start, its first outputs being the ones this run already handed on, which
-    /// it skips. A program the machine gives back has no effect a second run would repeat
-    /// (`compile::extension_gates`).
-    #[cold]
-    #[inline(never)]
-    fn give_back(&self) -> Raise {
-        self.restart.set(true);
-        Raise::Stop
     }
 
     /// A leaf that is a field, an index, `type` or `length` alone ([`compile::LeafCode::single`])
@@ -5449,10 +5738,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: a single leaf answers one output or an error"
             return self.doc_leaf(k, node, pc);
         };
-        let v = read.map_err(|e| self.doc_raise(e))?;
+        let v = read.map_err(Self::doc_raise)?;
         self.check_clock()?;
         match &v {
             DocVal::Owned(owned) => self.check_leaf(owned)?,
+            DocVal::Pos(p) => self.check_leaf(&p.value)?,
             DocVal::Node(_) => self.check_memory()?,
         }
         self.push(V::from_doc(v))?;
@@ -5462,7 +5752,8 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
     /// Promote every variable in `vars` that holds a node, in its slot, before a leaf that reads
     /// it runs (#7977 step 9): a leaf reads owned values, and a variable read by many leaves is
     /// materialized once, not once per leaf. The value is the same, so a fork point that resumes
-    /// into the slot finds what it saved.
+    /// into the slot finds what it saved. In an extension program (#8611), keep the `DocVal::Node`
+    /// in its slot so a later read of the same variable still sees its document position.
     fn promote_vars(&mut self, vars: &[(Box<str>, u16, u16)]) -> Result<(), Raise> {
         for (_, level, idx) in vars {
             let at = self.slot_at(*level, *idx);
@@ -5471,7 +5762,9 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 _ => continue,
             };
             let owned = self.promote(node)?;
-            self.slots[at] = Slot::Val(V::owned(owned));
+            if !self.code.extensions {
+                self.slots[at] = Slot::Val(V::owned(owned));
+            }
         }
         Ok(())
     }
@@ -5522,7 +5815,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         if kind == NodeKind::Object && !self.reg.tracking() {
             let mut members = Vec::new();
             if let Err(e) = doc.members(node, &mut members) {
-                let raise = self.doc_raise(e);
+                let raise = Self::doc_raise(e);
                 return if opt && raise.is_error() {
                     Ok(Flow::Back)
                 } else {
@@ -5553,9 +5846,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         let mut out = Vec::new();
         let iterate = Expr::Iterate;
-        let mut end = doc
-            .eval(&iterate, node, &mut out)
-            .map(|end| self.doc_control(end));
+        let mut end = doc.eval(&iterate, node, &mut out).map(Self::doc_control);
         if opt && end.as_ref().is_some_and(Raise::is_error) {
             end = None;
         }
@@ -5589,6 +5880,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             if next + 1 < length(&container) {
                 self.fork(Kind::Each {
                     container,
+                    parent: None,
                     next: next + 1,
                     resume,
                 })?;
@@ -5596,10 +5888,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.push_owned(v)?;
             return Ok(true);
         }
-        let Some(after) = doc
-            .next_element(array, elem)
-            .map_err(|e| self.doc_raise(e))?
-        else {
+        let Some(after) = doc.next_element(array, elem).map_err(Self::doc_raise)? else {
             return Ok(false);
         };
         self.fork(Kind::EachNode {
@@ -5650,22 +5939,44 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             (NodeKind::Object, OwnedValue::String(name)) => {
                 Expr::Field(String::from(name.as_str()))
             }
-            (NodeKind::Array, OwnedValue::Int(idx)) => Expr::Index {
+            (
+                NodeKind::Array,
+                OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
+            ) => Expr::Index {
                 idx: *idx,
                 key: None,
             },
+            (
+                NodeKind::Array,
+                OwnedValue::Float(d) | OwnedValue::NumberLiteral(NumberRepr::Float(d), _),
+            ) if self.code.extensions && !d.is_nan() => {
+                let idx = i64::from(d.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32);
+                Expr::Index { idx, key: None }
+            }
             _ => {
                 let c = self.node_owned(node)?;
-                return Ok(V::owned(self.it.jv_get(&c, key)?));
+                let v = self.it.jv_get(&c, key)?;
+                return if self.code.extensions {
+                    let step_key = resolved_step_key(&c, key);
+                    Ok(V::step(v, V::of_node(node), step_key))
+                } else {
+                    Ok(V::owned(v))
+                };
             }
         };
         if let Some(read) = doc.single(&expr, node) {
-            return read.map(V::from_doc).map_err(|e| self.doc_raise(e));
+            return match read.map_err(Self::doc_raise)? {
+                DocVal::Node(child) => Ok(V::of_node(child)),
+                DocVal::Owned(v) if self.code.extensions => {
+                    Ok(V::step(v, V::of_node(node), key.clone()))
+                }
+                other => Ok(V::from_doc(other)),
+            };
         }
         // patchcov: coverage tolerate reason="unreachable: a field or an index answers one output or an error"
         let mut out = Vec::new();
         if let Some(end) = doc.eval(&expr, node, &mut out) {
-            return Err(self.doc_control(end));
+            return Err(Self::doc_control(end));
         }
         Ok(V::from_docs(out).pop().unwrap_or_else(V::null))
         // patchcov: coverage end
@@ -5743,7 +6054,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             return Err(unsupported("a node without its document"));
         };
         let leaves = matches!(kind, compile::WalkPaths::Leaves);
-        let walk = DocPathWalk::new(doc, node, leaves).map_err(|e| self.doc_raise(e))?;
+        let walk = DocPathWalk::new(doc, node, leaves).map_err(Self::doc_raise)?;
         self.step_doc_walk_paths(Box::new(walk), resume)
     }
 
@@ -5758,7 +6069,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: only a run over a document holds a node"
             return Err(unsupported("a node without its document"));
         };
-        let Some(path) = walk.next(doc).map_err(|e| self.doc_raise(e))? else {
+        let Some(path) = walk.next(doc).map_err(Self::doc_raise)? else {
             return Ok(Flow::Back);
         };
         #[cfg(test)]
@@ -6677,28 +6988,32 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 }
                 Kind::Each {
                     container,
+                    parent,
                     next,
                     resume,
                 } => {
                     if err.is_none() {
                         let v = element(&container, next);
-                        let key = self
-                            .reg
-                            .tracking()
+                        let key = (self.reg.tracking() || parent.is_some())
                             .then(|| self.element_key(&container, next));
                         if next + 1 < length(&container) {
                             self.fork(Kind::Each {
                                 container,
+                                parent: parent.clone(),
                                 next: next + 1,
                                 resume,
                             })?;
                         }
-                        if let Some(key) = key {
-                            // `path_append` after `stack_save`: the fork point keeps the register
-                            // at `EACH`'s entry (#7977 step 8).
-                            self.track(key, v.clone());
+                        if let Some(parent) = parent {
+                            self.push(V::step(v, parent, key.expect("computed above")))?;
+                        } else {
+                            if let Some(key) = key {
+                                // `path_append` after `stack_save`: the fork point keeps the register
+                                // at `EACH`'s entry (#7977 step 8).
+                                self.track(key, v.clone());
+                            }
+                            self.push_owned(v)?;
                         }
-                        self.push_owned(v)?;
                         return Ok(Some(resume));
                     }
                 }
@@ -7206,7 +7521,6 @@ pub(super) fn run_forced(program: &Expr, input: OwnedValue, leaves: bool) -> Res
         let mut input = input;
         it.prepare(program, &mut input);
         let mut outputs = Vec::new();
-        let mut vm = Vm::new(&it, &code, SHIPPED);
         let calls = || {
             (
                 INTERP_CALLS.with(Cell::get),
@@ -7214,10 +7528,19 @@ pub(super) fn run_forced(program: &Expr, input: OwnedValue, leaves: bool) -> Res
             )
         };
         let before = calls();
-        let result = vm.exec(input, &mut |v| {
-            outputs.push(v);
-            true
-        });
+        let result = if code.extensions {
+            let mut vm = Vm::<DocVal>::new(&it, &code, SHIPPED);
+            vm.exec(DocVal::Owned(input), &mut |v| {
+                outputs.push(v.owned_value());
+                true
+            })
+        } else {
+            let mut vm = Vm::new(&it, &code, SHIPPED);
+            vm.exec(input, &mut |v| {
+                outputs.push(v);
+                true
+            })
+        };
         // The acceptance of #7977 step 8: a program the machine runs reaches neither
         // `Interp`'s call path nor the resolver's `DefCall` arm, only call-free leaves.
         assert_eq!(calls(), before, "the machine reached a shipped call path");
