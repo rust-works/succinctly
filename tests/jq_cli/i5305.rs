@@ -170,8 +170,12 @@ fn test_interpolation_with_a_call_slot_keeps_the_copy_5305() -> Result<()> {
         assert_jq_raises("5305", filter, &["-c"], filter, doc, 5, "invalid boolean");
     }
     for (filter, want) in [
-        // Captured from the pre-#5305 binary: the `key` stubs are unchanged.
-        (r#".a | "\(map_values(key))""#, "\"{\\\"b\\\":null}\"\n"),
+        // #8611 Decision D2-b: interpolation slots keep the ambient document cursor in jq mode,
+        // so `map_values(key)` sees `"b"` (was `null`).
+        (
+            r#".a | "\(map_values(key))""#,
+            "\"{\\\"b\\\":\\\"b\\\"}\"\n",
+        ),
         (r#""\(.a | map(key))""#, "\"[\\\"b\\\"]\"\n"),
     ] {
         let (out, code) = run_jq_stdin(filter, r#"{"a":{"b":1}}"#, &["-c"])?;

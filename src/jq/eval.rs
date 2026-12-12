@@ -463,7 +463,10 @@ impl EvalSemantics for JqSemantics {
     const MAX_STRING_REPEAT_BYTES: Option<u128> = None;
     const SELECT_EMITS_ONCE_IF_ANY_TRUTHY: bool = false;
     const UTF8_LOSSY_USES_JQ_MAXIMAL_SUBPART_RULE: bool = true;
-    const ROOT_PATH_CONTEXT_YIELDS_NOTHING: bool = false;
+    // #8611 Decision D2-b: at any root (document root or built-value root), `key` and
+    // `parent` yield nothing rather than placeholders, matching cursor evaluation and the call
+    // machine.
+    const ROOT_PATH_CONTEXT_YIELDS_NOTHING: bool = true;
     const UNBOUND_VARIABLE_YIELDS_NOTHING: bool = false;
     const STRING_LENGTH_IS_BYTES: bool = false;
     const ERROR_DISCARDS_THE_OUTPUTS_BEFORE_IT: bool = false;
@@ -3990,6 +3993,23 @@ fn root_path_context_placeholder<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         QueryResult::Owned(placeholder)
     }
+}
+
+/// `parent(n)` at a root (no ancestors) in jq mode under Decision D2-b (#8611): `0` yields
+/// self, `>0` yields nothing, and any non-integer / negative argument raises.
+#[inline(never)]
+fn eval_jq_root_parent_n<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    n_expr: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    fanout_arg::<W, S, _>(n_expr, value.clone(), optional, ArgFanout::All, |n_val| {
+        match classify_parent_n::<S>(&n_val, 0) {
+            Ok(0) => QueryResult::One(value.clone()),
+            Ok(_) => QueryResult::None,
+            Err(e) => suppress_or_raise(e, optional),
+        }
+    })
 }
 
 /// The jq-mode placeholder for `parent`/`parent(n)` past the document root.
@@ -26805,6 +26825,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // arm -- real yq answers with zero outputs, jq mode keeps the `{}`
         // placeholder these arms have always returned.
         Builtin::Parent => root_path_context_placeholder::<W, S>(no_parent_placeholder()),
+        Builtin::ParentN(n_expr) if S::TAG == EvalTag::Jq => {
+            eval_jq_root_parent_n::<W, S>(n_expr, value, optional)
+        }
         Builtin::ParentN(n_expr) => {
             let _ = n_expr; // Unused here, but evaluated in context version
             root_path_context_placeholder::<W, S>(no_parent_placeholder())
@@ -119969,7 +119992,7 @@ fn builtin_isfinite<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// `assert_value_tree_depth`'s nesting-depth guard): a panic during
 /// `owned_value_to_json` now leaves stderr untouched rather than a
 /// truncated `["DEBUG:",` fragment with no closing bracket.
-fn write_debug_line<S: EvalSemantics>(value: &OwnedValue) {
+pub(crate) fn write_debug_line<S: EvalSemantics>(value: &OwnedValue) {
     // jq writes the line as one value, so `value` is a level down in it and meets jq's print
     // depth a level sooner (#5497). yq's writer has no print depth, and the wrapper would only
     // bring its value-tree ceiling a level closer.
@@ -173084,17 +173107,14 @@ mod tests {
     fn test_key_object() {
         // Test key on object iteration.
         //
-        // `Many`, not `ManyOwned`: a string key is emitted as its own
-        // document node since #2763 (so the metadata getters after it read
-        // the key's line/column/comments), and `generic_to_query_result`
-        // renders a batch of cursors as their borrowed values. Unchanged
-        // keys.
+        // #8611 Decision D2-b: in jq mode, `key` computes a fresh owned string
+        // root rather than handing back a borrowed key cursor (yq mode still
+        // emits the key node, #2763).
         query_entry!(br#"{"a": 1, "b": 2, "c": 3}"#, ".[] | key",
-            QueryResult::Many(results) => {
+            QueryResult::ManyOwned(results) => {
                 assert_eq!(results.len(), 3);
-                // Check that all results are string keys
-                let keys: Vec<String> = results.iter().filter_map(|v| {
-                    match to_owned_lossy::<JqSemantics, _>(v) {
+                let keys: Vec<String> = results.into_iter().filter_map(|v| {
+                    match v {
                         OwnedValue::String(s) => Some(s.into_string()),
                         _ => None,
                     }
@@ -173140,15 +173160,11 @@ mod tests {
 
     #[test]
     fn test_key_nested() {
-        // Test key on nested access. A node the document holds (`One`), not
-        // `Owned`: see `test_key_object` above (#2763). `eval` presents the
-        // cursor the generic evaluator produced as its borrowed view.
+        // Test key on nested access. #8611 Decision D2-b: in jq mode, `key`
+        // computes a fresh owned string root (`Owned`).
         query_entry!(br#"{"outer": {"inner": 42}}"#, ".outer | .[] | key",
-            QueryResult::One(v) => {
-                assert_eq!(
-                    crate::jq::eval_generic::to_owned::<JqSemantics, _>(&v).expect("decodes"),
-                    OwnedValue::String("inner".to_string().into())
-                );
+            QueryResult::Owned(v) => {
+                assert_eq!(v, OwnedValue::String("inner".to_string().into()));
             }
         );
     }
@@ -173165,21 +173181,20 @@ mod tests {
     // which evaluates via the *plain* (non-path-context) evaluator, losing
     // `key`/`file_index` for anything nested inside.
 
-    // Spine 2416 step 3 re-pinned these three to the reference: a comparison
-    // or arithmetic result stands where its *left operand* stood, and a
-    // literal has no position, so real yq prints nothing for each of them
-    // (captured live from v4.53.3 on `- 10\n- 20`: `.[] | (1==1) | key`,
-    // `.[] | (1+1) | key` and `.[] | (-1) | key` all print nothing, exit 0,
-    // while `.[] | (. == 10) | key` prints `0 1`). `key` is a yq builtin,
-    // so the yq capture is the reference in jq mode too. The `0 1` these
-    // used to pin was this evaluator's own answer.
+    // #8611 Decision D2-b: in jq mode, any stage that computes a new value
+    // (comparison, arithmetic, unary negation) starts a fresh built-value root
+    // with no key, whether its operand is `.` or a literal (matching the call
+    // machine). yq mode retains yq v4.53.3's left-operand position rule.
     #[test]
     fn test_key_survives_comparison_mid_pipe() {
         assert_eq!(
             outputs(b"[10,20]", ".[] | (1==1) | key"),
             Vec::<String>::new()
         );
-        assert_eq!(outputs(b"[10,20]", ".[] | (. == 10) | key"), vec!["0", "1"]);
+        assert_eq!(
+            outputs(b"[10,20]", ".[] | (. == 10) | key"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -173188,20 +173203,24 @@ mod tests {
             outputs(b"[10,20]", ".[] | (1+1) | key"),
             Vec::<String>::new()
         );
-        assert_eq!(outputs(b"[10,20]", ".[] | (. + 1) | key"), vec!["0", "1"]);
+        assert_eq!(
+            outputs(b"[10,20]", ".[] | (. + 1) | key"),
+            Vec::<String>::new()
+        );
     }
 
-    /// #1056: the deleted eager path-context evaluator's own `Expr::Arithmetic`
-    /// arm (separate from `eval_arithmetic`'s) needs the same
-    /// `ArithOp::Negate` handling `key`/`file_index` mid-pipe after a unary
-    /// minus.
+    /// #1056 / #8611 Decision D2-b: unary negation computes a new number root
+    /// in jq mode, so `key` after `-(.)` or `-(1)` yields nothing.
     #[test]
     fn test_key_survives_unary_minus_mid_pipe_1056() {
         assert_eq!(
             outputs(b"[10,20]", ".[] | -(1) | key"),
             Vec::<String>::new()
         );
-        assert_eq!(outputs(b"[10,20]", ".[] | -(.) | key"), vec!["0", "1"]);
+        assert_eq!(
+            outputs(b"[10,20]", ".[] | -(.) | key"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -173349,14 +173368,16 @@ mod tests {
     /// own gate for the bare-slot case (#2421).
     #[test]
     fn test_path_context_pipe_owned_key_placeholder_gate_3362() {
+        // #8611 Decision D2-b: `ROOT_PATH_CONTEXT_YIELDS_NOTHING` is true in both jq and yq mode,
+        // so `key`/`parent` at a root yield `QueryResult::None` rather than `null`/`{}`.
         let input = OwnedValue::Object(IndexMap::new().into());
         match eval_path_context_pipe_owned::<Vec<u64>, JqSemantics>(
             &[Expr::Builtin(Builtin::Key)],
             &input,
             false,
         ) {
-            QueryResult::Owned(OwnedValue::Null) => {}
-            other => panic!("expected Owned(Null), got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
+            QueryResult::None => {}
+            other => panic!("expected None, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
         }
         match eval_path_context_pipe_owned::<Vec<u64>, YqSemantics>(
             &[
@@ -173369,11 +173390,6 @@ mod tests {
             QueryResult::None => {}
             other => panic!("expected None, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
         }
-        // #3362 review: a `Paren`-wrapped `key` as the pipe's own first
-        // stage must be recognized too, not only the bare builtin -- the
-        // gap the CLI-level test above pins through `path()`; this pins
-        // the same property one layer down, directly on the function the
-        // gap was actually in.
         match eval_path_context_pipe_owned::<Vec<u64>, JqSemantics>(
             &[
                 Expr::Paren(Box::new(Expr::Builtin(Builtin::Key))),
@@ -173382,18 +173398,9 @@ mod tests {
             &input,
             false,
         ) {
-            QueryResult::ManyOwned(values)
-                if values == [OwnedValue::String("null".to_string().into())] => {}
-            other => panic!("expected ManyOwned([\"null\"]), got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
+            QueryResult::None => {}
+            other => panic!("expected None, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
         }
-        // Two more of this same gate's arms the CLI-level tests above don't
-        // reach: a `Comma` of two key/parent constructs with nothing else in
-        // the pipe (`rest.is_empty()` but `placeholders.len() > 1`, so the
-        // `ManyOwned` fan-out branch runs instead of the single-value one
-        // just above), and a first stage that is *not* a key/parent
-        // construct at all -- `key_or_parent_root_construct` answers `false`,
-        // so this falls through to the pre-existing reindex-bridge route
-        // instead (`length` on an empty object, well past this gate).
         match eval_path_context_pipe_owned::<Vec<u64>, JqSemantics>(
             &[Expr::Comma(vec![
                 Expr::Builtin(Builtin::Key),
@@ -173402,9 +173409,8 @@ mod tests {
             &input,
             false,
         ) {
-            QueryResult::ManyOwned(values)
-                if values == [OwnedValue::Null, no_parent_placeholder()] => {}
-            other => panic!("expected ManyOwned([null, {{}}]), got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
+            QueryResult::None => {}
+            other => panic!("expected None, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design -- this is the failure message for the assertion this test exists to make"
         }
         match eval_path_context_pipe_owned::<Vec<u64>, JqSemantics>(
             &[Expr::Builtin(Builtin::Length)],
@@ -174158,13 +174164,15 @@ mod tests {
 
     #[test]
     fn test_try_catches_error_with_path_context() {
+        // #8611 Decision D2-b: in jq mode `catch` runs on the error payload as a fresh root
+        // (path `[]`), so `file_index` reads root `0` rather than the element's file origin.
         assert_eq!(
             eval_all_outputs(
                 b"[10,20]",
                 &[7, 8],
                 r#".[] | try error("boom") catch file_index"#
             ),
-            vec!["7", "8"]
+            vec!["0", "0"]
         );
     }
 
@@ -174182,13 +174190,14 @@ mod tests {
 
     #[test]
     fn test_try_catches_break_with_path_context() {
+        // #8611 Decision D2-b: in jq mode `catch` runs on `null` as a fresh root (path `[]`).
         assert_eq!(
             eval_all_outputs(
                 b"[10,20]",
                 &[7, 8],
                 ".[] | try (break $out) catch file_index"
             ),
-            vec!["7", "8"]
+            vec!["0", "0"]
         );
     }
 
@@ -174202,13 +174211,16 @@ mod tests {
 
     #[test]
     fn test_try_catches_partial_error_with_path_context() {
+        // #8611 Decision D2-b: in jq mode, `catch` receives the error payload as
+        // a fresh built-value root (path `[]`), so `file_index` answers `0`
+        // rather than inheriting the failing element's file index.
         assert_eq!(
             eval_all_outputs(
                 b"[10,20]",
                 &[7, 8],
                 r#".[] | try (1, error("boom")) catch file_index"#
             ),
-            vec!["1", "7", "1", "8"]
+            vec!["1", "0", "1", "0"]
         );
     }
 
@@ -174232,13 +174244,14 @@ mod tests {
 
     #[test]
     fn test_try_catches_partial_break_with_path_context() {
+        // #8611 Decision D2-b: same fresh built-value root rule in `catch`.
         assert_eq!(
             eval_all_outputs(
                 b"[10,20]",
                 &[7, 8],
                 ".[] | try (1, break $out) catch file_index"
             ),
-            vec!["1", "7", "1", "8"]
+            vec!["1", "0", "1", "0"]
         );
     }
 
@@ -174469,15 +174482,15 @@ mod tests {
             eval_all_outputs(b"[10,20]", &[7, 8], ".[] | (1 as $x | $x) | file_index"),
             vec!["0", "0"]
         );
-        // The two shapes yq keeps, as the control that says the `0`s above
-        // are the binding's rule and not a lost table.
+        // `. as $x | $x` preserves the input's position (value-preserving),
+        // while `tostring` computes a new string root under #8611 Decision D2-b.
         assert_eq!(
             eval_all_outputs(b"[10,20]", &[7, 8], ".[] | (. as $x | $x) | file_index"),
             vec!["7", "8"]
         );
         assert_eq!(
             eval_all_outputs(b"[10,20]", &[7, 8], ".[] | tostring | file_index"),
-            vec!["7", "8"]
+            vec!["0", "0"]
         );
     }
 
@@ -190321,18 +190334,17 @@ mod tests {
     /// yields nothing at all.
     #[test]
     fn parent_past_the_root_placeholder_is_an_empty_object_3000() {
+        // #8611 Decision D2-b: `ROOT_PATH_CONTEXT_YIELDS_NOTHING` is true in both
+        // jq and yq mode, so `root_path_context_placeholder` yields `None` in both.
         assert_eq!(
             no_parent_placeholder(),
             OwnedValue::Object(IndexMap::new().into())
         );
         let jq: QueryResult<'_, Vec<u64>> =
             root_path_context_placeholder::<Vec<u64>, JqSemantics>(no_parent_placeholder());
-        // `matches!` rather than a `match` with a `panic!` arm: that arm is
-        // unreachable in a passing suite, and a 0-hit line in a diff is worth
-        // avoiding when the assertion reads just as well without one.
         assert!(
-            matches!(&jq, QueryResult::Owned(OwnedValue::Object(map)) if map.is_empty()),
-            "jq mode should hand back the empty object, got {jq:?}"
+            matches!(jq, QueryResult::None),
+            "jq mode yields nothing past the root under Decision D2-b, got {jq:?}"
         );
         let yq: QueryResult<'_, Vec<u64>> =
             root_path_context_placeholder::<Vec<u64>, YqSemantics>(no_parent_placeholder());

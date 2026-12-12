@@ -546,43 +546,40 @@ Pinned in `tests/jq_cli/i6662.rs`.
 
 ---
 
-### Where a value built by a jq-only construct stands (spine 2416)
+### Where a value stands for position extensions (`#8611`, Decision D2-b)
 
-`key`, `parent`, `parent(n)`, `path` and `file_index` are yq builtins that `succinctly jq`
-accepts as an extension, and real yq's lexer rejects `if`/`then`/`else`, `try`/`catch`, a
-postfix `?`, `label`/`break`, `def`, `reduce`, `foreach`, `limit`, `last` and destructuring
-`as` outright (each confirmed live against v4.53.3, 2026-09-07). So a path-context read
-*after* one of those constructs has no oracle in either mode, and succinctly answers it from
-the same tree-structural model ADR-0021 decision 7 gives every other stage
-(`owned_identity_rule` and the owned identity pipe in `src/jq/eval_generic.rs`):
+`key`, `parent`, `parent(n)`, `path`, `file_index`, `filename`, `line`, `column`, `document_index`,
+`at_offset`, `at_position`, and the YAML metadata getters (`anchor`, `alias`, `style`,
+`line_comment`, `head_comment`, `foot_comment`) are succinctly extensions that jq 1.7.1 rejects at
+compile time.
 
-| Construct                                                   | Where its output stands                                                                                     |
-|-------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------|
-| `if c then A else B end`, `(A, B)`, `try A catch B`, `A?`, `label $l \| A`, `def f: ..; A`, `f` (a bound call), `limit(n; A)`, `first(A)`, `last(A)`, `E as [$x] \| A` | Transparent: each output stands exactly where the same output of `A` (or `B`) stands on its own — `.a.b \| if key == "b" then key + "x" else "y" end \| key` prints nothing because `.a.b \| (key + "x") \| key` does; `.a.b \| (label $o \| parent) \| key` is `"a"` because `parent \| key` is |
-| `try A catch B` (handler ran)                                | The handler's outputs stand at the stage's own input                                                        |
-| `reduce`/`foreach`                                          | The fold's output stands at the stage's own input, like `tostring` (`.a.b \| reduce (key) as $k (""; . + $k) \| path` is `["a","b"]`) |
-| `"..\\(..).."` string interpolation                          | Detached, like a literal: `.a.b \| "k=\\(key)" \| key` prints nothing (this one *is* captured from yq v4.53.3) |
-| `A and B`, `A or B`                                         | Where the left operand stood, like a comparison (captured from yq v4.53.3: `.a.b \| (parent and key) \| key` is `"a"`) |
-| `first`, `last`, `nth(n)` (nullary)                          | The navigation jq defines them as: `.[0]`, `.[-1]`, `.[n]` -- `path(.c \| first)` is `["c",0]`, `path(.c \| last)` is `["c",-1]`, `path(.c \| nth(1))` is `["c",1]` in jq 1.7.1, so `.c \| first \| key` is `0` |
-| `min_by(f)`, `max_by(f)`                                    | The child picked, at its own position, like `min`/`max` (captured from yq v4.53.3: `.c \| min \| key` is `0`) |
-| `getpath(p)`                                                | Navigation by every component of `p`: `path(getpath(["a","b"]))` is `["a","b"]` and `path(getpath(["x","y"]))` is `["x","y"]` in jq 1.7.1; a `{"start":s,"end":e}` segment is jq's own slice, with the descriptor as the component |
-| `..`, `recurse`                                             | Every node at its own position, in document order (`[path(..)]` in jq 1.7.1; `[.. \| key]` is `["a","b","e","c",0,1,...]` in yq v4.53.3, #2428) |
-| `parent(n)` with a computed `n`                             | `n` is evaluated at the position, one hop per output (`.a.b \| parent((1,2)) \| path` is `["a"]`, `[]`); real yq accepts only a literal `n` |
-| `E[S:T]` with computed bounds, `.[s:e]`                     | jq mode: the `{"start":s,"end":e}` component jq's own `path(.c[0:1])` names; yq mode: the container's position (`.c[0:1] \| .[0] \| path` is `["c",0]` in v4.53.3) |
-| `$x` (a bare bound variable as a stage)                     | Keeps the input's position when the bound value *is* the input (`.a \| . as $x \| $x \| key` is `"a"` in v4.53.3), detached otherwise -- see `docs/compliance/yq/limitations.md` for the rows real yq's node-valued variables answer differently |
-| `now`, `env`/`$ENV`/`strenv`, `input`/`inputs`, `load`, `pivot`, `nan`/`infinite`/`null`, `builtins`, `$__loc__`, `input_line_number` | Detached, like a literal (captured from yq v4.53.3 where it accepts the builtin: `.s \| now \| key`, `.n \| strenv(HOME) \| key`, `.n \| load("f.yaml") \| key` and `.p \| pivot \| key` all print nothing) |
-| Every other builtin                                         | Where the input stood, like `tostring` (captured from yq v4.53.3 for every builtin its lexer accepts -- `all`, `anchor`, `document_index`, `line_comment`, `split_doc`, `shuffle`, `trim`, `tonumber`, `to_unix`, `match`, `capture`, `sub`, `unique_by`, `omit`, `pick`, every `@format`, ...; the jq-only rest follow) |
+Since `#8611` (Decision D2-b, [ADR-0032](../adrs/adr-0032.md)), `succinctly jq` uses one unified
+position rule across both the call machine and the shipped evaluators:
 
-Since spine 2416's walk residue the transparent constructs are also *walked* when they
-head a pipe (`(try .[] catch "C") | key`, `first((.[], error("x"))) | key`, `(def f: .[];
-f) | key`), each output at the position its body reached, and a `catch` handler's outputs
-stand at the `try`'s own input.
+- **A position follows navigation from a root**, and a root is either the document or a value the
+  program built:
+  - A **document node** answers its own `key`, `path`, `parent`, `parent(n)`, `line`, `column`,
+    `document_index`, `file_index`, YAML metadata, `at_offset`, and `at_position`.
+  - A **navigation step** (`.k`, `.[i]`, `.[k]`, `.[]`, `.[s:e]`, `getpath(p)`, `first`, `last`,
+    `nth(n)`, `..`, `recurse`, and static destructuring `as [$x]` / `as {k: $x}`) extends its
+    input's position. In-bounds negative and whole-float array indices resolve to their
+    non-negative integer index for 0-arg `key`/`path` (while `path(f)` keeps `-1`, matching jq
+    1.7.1).
+  - A **value-preserving stage** (`select`, type filters, `debug`, `stderr`, `if`, `try` body, `?`,
+    `,`, `//`, `first(f)`, `last(f)`, `limit`, `nth(n; f)`, `skip(n; f)`, `label`, `as`/`as pat`,
+    `$v` reads, `def` calls, and `reduce`/`foreach`/`while`/`until`/`repeat`/`recurse(f)`/
+    `recurse(f; cond)` threading values) hands its input and position on unchanged.
+  - **Anything that computes a value** (literals, array/object constructors, arithmetic,
+    comparisons, `and`/`or`, `not`, unary `-`, `tostring`, `tojson`, `keys`, `keys_unsorted`,
+    `to_entries`, `sort`, `min`/`max`/`min_by`/`max_by`, `range`, `key`, `path`, `file_index`,
+    `try ... catch` payload, updates/assignments, string interpolation) starts a fresh built-value
+    root: `key`, `parent`, and `parent(n)` for `n > 0` yield empty; `parent(0)` yields the value
+    itself; `path` is `[]`; `line` and `column` are `0`; `at_offset` and `at_position` raise
+    `requires document cursor context`.
 
-Before spine 2416's identity pass these constructs kept their whole pipe on the eager
-path-context evaluator, whose accumulated-path model answered `.a.b | (try key catch "c") |
-key` with `"b"` where the un-wrapped `.a.b | key | key` already printed nothing; the rows
-that moved are pinned in `test_identity_pass_constructs_jq_2416` (`tests/jq_cli_tests.rs`)
-and the yq-mode captures in `test_owned_identity_rules_match_yq_2416` (`tests/yq_cli_tests.rs`).
+**yq mode is unchanged:** `succinctly yq` continues to follow yq v4.53.3's tree-structural model
+(recorded in `tests/yq_cli_tests.rs::test_owned_identity_rules_match_yq_2416` and
+`docs/compliance/yq/limitations.md`).
 
 ## Operator Precedence
 

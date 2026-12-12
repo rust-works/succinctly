@@ -2117,6 +2117,7 @@ impl PipeFlags {
     const HOLDS_RETRYING_PATTERN_BIND: u32 = 6;
     const REST_STREAMS_BEFORE_LAST: u32 = 7;
     const REST_STREAMS: u32 = 8;
+    const JQ_POSITION_EXT: u32 = 9;
 
     /// Known-bit mask of every flag whose settled `false` holds for any contiguous sub-slice
     /// (and for [`PipeStages::split_state_tail`]'s `[Shared(prefix), ...]` split).
@@ -2128,7 +2129,8 @@ impl PipeFlags {
         | Self::known_bit(Self::HOLDS_VAR)
         | Self::known_bit(Self::HOLDS_RETRYING_PATTERN_BIND)
         | Self::known_bit(Self::REST_STREAMS_BEFORE_LAST)
-        | Self::known_bit(Self::REST_STREAMS);
+        | Self::known_bit(Self::REST_STREAMS)
+        | Self::known_bit(Self::JQ_POSITION_EXT);
 
     #[inline(always)]
     const fn known_bit(slot: u32) -> u32 {
@@ -3070,6 +3072,16 @@ impl PipeStages {
     ) -> bool {
         self.flags
             .get_or_init(PipeFlags::NEEDS_PATH_CONTEXT, || classify(self))
+    }
+
+    /// Whether any stage of this pipe reads a jq-mode position or metadata extension (#8611),
+    /// computing it with `classify` on the first call.
+    pub(crate) fn uses_jq_position_ext_or_init(
+        &self,
+        classify: impl FnOnce(&[Expr]) -> bool,
+    ) -> bool {
+        self.flags
+            .get_or_init(PipeFlags::JQ_POSITION_EXT, || classify(self))
     }
 
     /// Whether a stage before the last may have an effect, computing it with

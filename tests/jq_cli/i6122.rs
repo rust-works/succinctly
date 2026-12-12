@@ -79,16 +79,19 @@ fn a_path_free_update_answers_as_jq_does_6122() -> Result<()> {
 /// reads is the document's, not the earlier update's input path prepended to it.
 #[test]
 fn an_earlier_update_leaves_no_path_prefix_6122() -> Result<()> {
+    // #8611 Decision D2-b: an update (`|=`) computes a new built-value root, so navigation after
+    // it starts from `[]` (`.c | (.d |= path)` is `["c","d"]`, `(.b |= path)` is `["b"]`), while
+    // `(.x | (.a |= 1)) as $u | (.b |= path)` still runs against the untouched root (`["b"]`).
     for (doc, program, want) in [
         (
             r#"{"a":{"b":1,"c":{"d":2}}}"#,
             ".a | (.b |= 5) | .c | (.d |= path)",
-            "{\"d\":[\"a\",\"c\",\"d\"]}\n",
+            "{\"d\":[\"c\",\"d\"]}\n",
         ),
         (
             r#"{"arr":[{"x":0,"b":0}]}"#,
             ".arr[] | (.x |= 1) | (.b |= path)",
-            "{\"x\":1,\"b\":[\"arr\",0,\"b\"]}\n",
+            "{\"x\":1,\"b\":[\"b\"]}\n",
         ),
         (
             r#"{"x":{"a":0},"b":1}"#,
