@@ -18,9 +18,10 @@
 //! - **a pipe led by an assignment** writes in place and runs the rest of the pipe over the answer;
 //! - **a pipe led by a call that answers once**
 //!   ([`call_answers_once`](crate::jq::tail_call::call_answers_once)) runs the call to its outputs
-//!   and then the rest of the pipe over each, as [`eval_each_pipe`]'s settled route does, the rest
-//!   through the same [`RestPipe`] that route's driver builds (that route settles only a call that
-//!   may recurse, #7787; the door settles a helper's too, which is what writes in place);
+//!   and then the rest of the pipe over each, the rest through the same [`RestPipe`] that
+//!   [`eval_each_pipe`]'s driver builds (that route settled a call that may recurse from #7460
+//!   until #8332, which left recursion to the call machine; the door settles a helper's call,
+//!   which is what writes in place);
 //! - **an `if`** whose condition the tree answers ([`owned_cond_verdict`]) runs the branch it picks;
 //! - **an `as` whose source never reads `.`**, the binding of a `$` parameter, binds its one value
 //!   as [`each_as`] binds a value with no node behind it;
@@ -252,7 +253,7 @@ fn door_shape(expr: &Expr) -> bool {
         Expr::Pipe(stages) => match stages.as_slice() {
             [only] => door_shape(only),
             [first, .., last] => {
-                crate::jq::tail_call::call_answers_once(first, true)
+                crate::jq::tail_call::call_answers_once(first)
                     || is_owned_assign(unwrap_paren(first))
                     || (!matches!(unwrap_paren(first), Expr::DefCall { .. })
                         && ends_in_a_recursion(last))
@@ -567,8 +568,9 @@ fn peel_shared(mut expr: &Expr) -> &Expr {
     expr
 }
 
-/// [`eval_each_pipe`]'s settled route over an owned `input`, for a pipe of two or more stages a
-/// call leads: the call runs to its outputs before the rest of the pipe runs on any (#7460), and
+/// A pipe of two or more stages a call leads, over an owned `input`, as [`eval_each_pipe`]'s
+/// settled route ran it from #7460 until #8332: the call runs to its outputs before the rest of
+/// the pipe runs on any, and
 /// the rest runs over each, handed down, through the [`RestPipe`] the document route's driver
 /// builds. A call that declines hands `input` back, nothing evaluated.
 #[inline(never)]
@@ -884,14 +886,52 @@ pub(super) mod tests {
                 reindexed,
                 "{program}: a call re-indexed the state"
             );
-            // The discriminator: with the door closed the call bridges the state, as before.
-            CLOSED.with(|c| c.set(true));
-            let reindexed = crate::jq::value::reindex_count::get();
-            let _ = eval_moved::<JqSemantics>(&expr, state(), false, &mut |_| Demand::Continue);
-            CLOSED.with(|c| c.set(false));
+            // The discriminator: with the door closed the call bridges the state, as before. On
+            // a thread with a stack of its own, registered as the CLI registers its evaluation
+            // stack (`with_stack_budget`): the document route no longer settles a call at a pipe's
+            // head (#8332), so `f($n - 1) | f($n - 1)` nests every call there, which overflowed
+            // the test runner's default thread at depth 6 instead of reaching its floor.
+            const STACK: usize = 64 * 1024 * 1024;
+            let (bridged, exhausted, answers) = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, || {
+                        crate::jq::eval::with_stack_budget(STACK, || {
+                            let expr = crate::jq::parse(program).unwrap();
+                            CLOSED.with(|c| c.set(true));
+                            let reindexed = crate::jq::value::reindex_count::get();
+                            let mut answers = Vec::new();
+                            let flow = eval_moved::<JqSemantics>(&expr, state(), false, &mut |v| {
+                                answers.push(match &v {
+                                    OwnedValue::Object(map) => {
+                                        map.get(read).map(OwnedValue::to_json)
+                                    }
+                                    _ => None,
+                                });
+                                Demand::Continue
+                            });
+                            CLOSED.with(|c| c.set(false));
+                            (
+                                crate::jq::value::reindex_count::get() > reindexed,
+                                matches!(flow, Flow::Exhausted),
+                                answers,
+                            )
+                        })
+                    })
+                    .expect("spawns")
+                    .join()
+                    .expect("the closed door's run does not panic")
+            });
+            assert!(bridged, "{program}: the closed door did not bridge");
+            // And it ran to its end with the door's answer: the bridge at every call, as deep.
             assert!(
-                crate::jq::value::reindex_count::get() > reindexed,
-                "{program}: the closed door did not bridge"
+                exhausted,
+                "{program}: the closed door's run did not run to its end"
+            );
+            assert_eq!(
+                answers,
+                [Some(want.to_string())],
+                "{program}: the closed door's answer"
             );
         }
     }

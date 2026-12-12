@@ -7,9 +7,9 @@
 //! 1.7.1's (`/usr/bin/jq`), and jq 1.8.2's are the same.
 //!
 //! These rows pin the issue's answers; they sit at the release build's margin, and a debug build's
-//! frames leave more room, so they pass there with the extra frame too. What the frame was is
-//! pinned by `settling_part_tests_7846` in `src/jq/eval.rs` and `src/jq/eval_generic.rs`: a part
-//! that streams reaches its consumer at the stack depth the plain evaluation does.
+//! frames leave more room, so they pass there with the extra frame too. Since #8332 the shipped
+//! evaluators ask a part no settle question at all (the call machine runs these recursions), so
+//! the frame is gone with the question, and with it the `settling_part_tests_7846` that pinned it.
 
 use anyhow::Result;
 

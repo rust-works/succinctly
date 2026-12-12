@@ -2267,6 +2267,19 @@ pub fn alternation_slot_names(program: &Expr) -> Vec<String> {
 /// the thread's stack. `succinctly jq` turned it off for `SUCCINCTLY_CALL_MACHINE=0` until #7977
 /// step 11 retired that switch in jq mode; the library reads no environment.
 ///
+/// **Depth floor (#8332).** Off, a recursion holds as many native frames as the shipped
+/// evaluators keep live, and since #8332 they no longer run a call to its value before its
+/// consumer except where it is an `as` source (`Q($n - 1) as $q1 | ...`). A tree recursion that
+/// combines two calls through an operator, `and`, a bare-parameter pipe (`f(n - 1) | f(n - 1)`; the
+/// `$n` pipe keeps its depth, as the tail-call loop runs its second call in place), an object or a
+/// string interpolation (`t($n - 1) + t($n - 1)`) answers to depth 12 (4,096 leaves) and is
+/// refused at 13 in an unoptimised or a release build (15 and 16 at `opt-level=1`), where jq
+/// answers 16 and deeper: the floor is native stack bytes, so it moves with the build's frame
+/// sizes. ADR-0032's #8332 amendment has the measured floors. The same floor
+/// applies where the shipped evaluators run with the machine on: a program that reads one of
+/// succinctly's extensions and that the machine declines or gives back, `eval_lenient`'s second
+/// run, and the value entry over a value with no node.
+///
 /// The switch is process-wide and is read at each evaluation, so set it before evaluating rather
 /// than while another thread does. The library pins no route, so each call decides it: a program
 /// without a `def` is declined in the walk the route already makes, and one the machine runs is

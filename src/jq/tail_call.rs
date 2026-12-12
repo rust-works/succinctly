@@ -124,10 +124,10 @@ pub(crate) const SETTLE_BUDGET: u32 = 1024;
 struct Ctx<'a> {
     jq: bool,
     locals: &'a [&'a str],
-    /// The definition whose body is being walked for [`call_head_settles`] (#7460): a call to
+    /// The definition whose body is being walked for [`answers_once`] (#7460): a call to
     /// itself with its arity, and a read of one of its bare parameters, are taken to settle.
     own: Option<&'a FuncDefData>,
-    /// Whether this is [`call_head_settles`]'s question (#7713), which also reads the shapes that
+    /// Whether this is [`answers_once`]'s question (#7713), which also reads the shapes that
     /// answer at most once without being a stage a tail loop runs ahead of its call: `try`, `?`, a
     /// `label`, a `reduce`, an object, `first`/`last`, a call to another def with arguments, and
     /// a def declared in the body. The tail loop's own question (`wide: false`) is unchanged.
@@ -310,7 +310,7 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         }
         // `first`, `last` and `nth(n; f)` answer at most once whatever they read; `limit(n; f)`
         // does for a literal count of 0 or 1, or for a source that does. (A `?//` that a later
-        // failure retries through them is refused at the question's entry, `call_head_settles`.)
+        // failure retries through them is refused at the question's entry, `answers_once`.)
         Expr::NthExpr { n, .. } if cx.wide => settles(n, budget, cx),
         Expr::Limit { n, expr } if cx.wide => {
             limit_settles(n) || (settles(n, budget, cx) && settles(expr, budget, cx))
@@ -345,10 +345,10 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
             StringPart::Literal(_) => true,
             StringPart::Expr(inner) => settles(inner, budget, cx),
         }),
-        Expr::IndexExpr { target, key } if cx.wide && cx.jq => {
+        Expr::IndexExpr { target, key } if cx.wide => {
             settles(target, budget, cx) && settles(key, budget, cx)
         }
-        Expr::SliceExpr { target, start, end } if cx.wide && cx.jq => {
+        Expr::SliceExpr { target, start, end } if cx.wide => {
             settles(target, budget, cx)
                 && start.as_deref().map_or(true, |e| settles(e, budget, cx))
                 && end.as_deref().map_or(true, |e| settles(e, budget, cx))
@@ -359,9 +359,9 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         // remembered on it), so a closure passed down a recursion is not re-walked at each level.
         Expr::Shared(arg) if cx.wide => arg.settles_or_init(|inner| {
             let mut fresh = SETTLE_BUDGET;
-            settles(inner, &mut fresh, &Ctx::wide(cx.jq))
+            settles(inner, &mut fresh, &Ctx::wide())
         }),
-        Expr::DefCall { .. } if cx.wide => call_head_settles_in(expr, cx.jq, budget),
+        Expr::DefCall { .. } if cx.wide => def_call_settles(expr, budget),
         // A def declared in the body: its calls settle when its body does, which is walked with
         // its own calls taken to settle (induction, as for the definition being asked about) and,
         // in the wide question, its bare parameters too. In both questions for a def with no
@@ -754,187 +754,42 @@ fn builtin_settles_wide(builtin: &Builtin, budget: &mut u32, cx: &Ctx<'_>) -> bo
     }
 }
 
-/// How many nodes [`call_head_settles`] walks of a call's arguments. Small: they are walked on
-/// every evaluation of the pipe the call leads, and a long one (a lazy argument chain) only keeps the
-/// route the pipe took before.
+/// How many nodes [`answers_once`] walks of a call's arguments. Small: they are walked each time
+/// the question is asked, and a long one (a lazy argument chain) only keeps the route taken before.
 const CALL_ARGS_BUDGET: u32 = 128;
-
-/// Whether `expr` may be run to its one value before its consumer runs (#7460, #7713, #7787): a
-/// call to a def that may recurse sits on its spine ([`may_hold_call`], a shape test), and it
-/// answers at most once ([`answers_once`]: every form of the language read by what it yields; a
-/// definition's body is asked once, with its own recursive calls and bare parameters taken to
-/// settle, and remembered on the definition). Asked at a pipe's head, of an `as` source or
-/// argument, of an object's key or value, of a string interpolation's part, and of an operator's
-/// operands.
-///
-/// A tree recursion that pipes one call into the next, `def f($n): if $n == 0 then . + 1 else
-/// f($n - 1) | f($n - 1) end`, ran the second call inside the first call's output sink, so every
-/// call ever made stayed on the native stack until the outermost one returned: 8,192 calls at
-/// depth 13 spent it, where jq's stack holds only the live calls. Settled, the first call returns
-/// before the second runs, and the stack holds the recursion's depth.
-#[inline(always)]
-pub(crate) fn call_head_settles(expr: &Expr, jq: bool) -> bool {
-    may_hold_call(expr, SPINE_DEPTH) && answers_once(expr, jq)
-}
 
 /// Whether `expr` is a call to a def (inside parentheses or not) that answers at most once, whether
 /// or not the def may recurse: the owned-call door's question for a pipe a call leads (#7483,
 /// #7702), which runs the call to its outputs and the rest of the pipe over each with the value
-/// handed down. [`call_head_settles`] also asks that the call may recurse (#7787), which is a
-/// question of native stack depth: a door that settles a helper's call writes in place where the
-/// re-index bridge would copy, whatever the helper's depth. Asked only by the door
-/// (`eval::owned_call`), which asked `call_head_settles` the same question before #7787.
-pub(crate) fn call_answers_once(expr: &Expr, jq: bool) -> bool {
-    matches!(super::eval::unwrap_paren(expr), Expr::DefCall { .. }) && answers_once(expr, jq)
+/// handed down. A door that settles a helper's call writes in place where the re-index bridge
+/// would copy, whatever the helper's depth. Asked only by the door (`eval::owned_call`).
+pub(crate) fn call_answers_once(expr: &Expr) -> bool {
+    matches!(super::eval::unwrap_paren(expr), Expr::DefCall { .. }) && answers_once(expr)
 }
 
 /// Whether `expr` answers at most once and leaves nothing observable to run after its output
-/// (#7787): the call-head question without its requirement that a def be called, for the other
-/// operand of an operator whose one operand is such a call (`eval::operand_pair_settles`).
-pub(crate) fn answers_once(expr: &Expr, jq: bool) -> bool {
+/// (#7460, #7713, #7787): every form of the language read by what it yields; a definition's body
+/// is asked once, with its own recursive calls and bare parameters taken to settle, and
+/// remembered on the definition. Asked by the owned-call door ([`call_answers_once`]), the fold
+/// hand-off of #8305 and the shipped evaluators' `as`-source check
+/// ([`recursive_call_answers_once`]); their other jq-mode settle sites went with #8332 (the call
+/// machine runs those recursions).
+pub(crate) fn answers_once(expr: &Expr) -> bool {
     let mut budget = CALL_ARGS_BUDGET;
-    !super::eval::contains_retrying_pattern_bind(expr) && settles(expr, &mut budget, &Ctx::wide(jq))
+    !super::eval::contains_retrying_pattern_bind(expr) && settles(expr, &mut budget, &Ctx::wide())
 }
 
-/// How deep [`may_hold_call`] looks along an expression's spine.
-pub(crate) const SPINE_DEPTH: u32 = 4;
-
-/// Whether a call to a `def` sits on `expr`'s spine (#7787): the expression itself, or what a
-/// parenthesis, a pipe, `//`, `first`/`last`/`limit`/`nth`, `try`/`?`, a `label`, an `if`, an
-/// `as`, a `reduce`/`foreach`/`until`, a `,`, an object or a string interpolation holds, to
-/// `depth` levels. The only shapes worth running to their value first: a call there is what
-/// would still hold deep native frames when the expression's output reaches its consumer.
+/// Whether `expr` (in parentheses or not) is a call to a def that may recurse and answers at most
+/// once ([`def_may_recurse`], [`answers_once`]): the shipped evaluators run such a call to its
+/// value before its consumer in jq mode (an `as` source, #7460, #7803), so the consumer does not
+/// run on top of the recursion's frames.
 ///
-/// A shape test, not a walk: a leaf, an operator, a builtin or anything else answers no at once,
-/// so the operands of `.age > 30` or `.score + .id` cost one match each, on every evaluation. A
-/// call further down (inside an operator or a builtin's closure) keeps the route it took before;
-/// the operator around it is its own site and settles its operands itself.
-#[inline(always)]
-pub(crate) fn may_hold_call(expr: &Expr, depth: u32) -> bool {
-    // The answer for every leaf, operator and builtin, inline: one discriminant test, so a site
-    // whose operands are `.age` and `30` pays nothing more than that (#7787).
-    could_hold_call(expr) && may_hold_call_on_spine(expr, depth)
-}
-
-/// Whether `expr` is a call or one of the forms [`may_hold_call`] looks through.
-#[inline(always)]
-pub(crate) fn could_hold_call(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::DefCall { .. }
-            | Expr::FuncCall { .. }
-            | Expr::NamespacedCall { .. }
-            | Expr::Paren(_)
-            | Expr::Optional(_)
-            | Expr::FirstExpr(_)
-            | Expr::LastExpr(_)
-            | Expr::Label { .. }
-            | Expr::Try { .. }
-            | Expr::Limit { .. }
-            | Expr::NthExpr { .. }
-            | Expr::Pipe(_)
-            | Expr::Comma(_)
-            | Expr::Alternative(..)
-            | Expr::If { .. }
-            | Expr::As { .. }
-            | Expr::AsPattern { .. }
-            | Expr::Reduce { .. }
-            | Expr::Foreach { .. }
-            | Expr::Until { .. }
-            | Expr::Object(_)
-            | Expr::StringInterpolation(_)
-    )
-}
-
-/// Whether any of `items` holds a call on its spine: a plain loop, so a pipe's stages cost one
-/// inline test each (`(.tags | length)`), with no iterator adapter between them.
-fn any_on(items: &[Expr], depth: u32) -> bool {
-    for item in items {
-        if may_hold_call(item, depth) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a call's arguments hold a call that may recurse (a closure passed down to it).
-#[inline(never)]
-fn args_may_recurse(args: &[Expr]) -> bool {
-    let mut budget = CALL_ARGS_BUDGET;
-    for arg in args {
-        if holds_recursion(arg, &mut budget) {
-            return true;
-        }
-    }
-    false
-}
-
-/// [`may_hold_call`] past its inline test. A call is answered here, in a small frame; the wrappers
-/// out of line.
-fn may_hold_call_on_spine(mut expr: &Expr, mut depth: u32) -> bool {
-    loop {
-        match expr {
-            // A call to a definition that cannot recurse returns before its output reaches the
-            // consumer with nothing deep left on the stack: it is not worth running first.
-            Expr::DefCall { def, args, .. } => {
-                return def_may_recurse(def) || (!args.is_empty() && args_may_recurse(args));
-            }
-            Expr::FuncCall { .. } | Expr::NamespacedCall { .. } => return true,
-            // The two wrappers an operand is most often written with, stepped through here.
-            Expr::Paren(inner) => {
-                let Some(next) = depth.checked_sub(1) else {
-                    return false;
-                };
-                depth = next;
-                expr = inner;
-            }
-            Expr::Pipe(stages) => {
-                let Some(next) = depth.checked_sub(1) else {
-                    return false;
-                };
-                return any_on(stages, next);
-            }
-            _ => return may_hold_call_in_wrapper(expr, depth),
-        }
-    }
-}
-
-/// [`may_hold_call_on_spine`] for a form that holds other expressions.
-#[inline(never)]
-fn may_hold_call_in_wrapper(expr: &Expr, depth: u32) -> bool {
-    let Some(depth) = depth.checked_sub(1) else {
-        return false;
-    };
-    let on = |e: &Expr| may_hold_call(e, depth);
-    match expr {
-        Expr::Paren(inner)
-        | Expr::Optional(inner)
-        | Expr::FirstExpr(inner)
-        | Expr::LastExpr(inner)
-        | Expr::Label { body: inner, .. }
-        | Expr::Try { expr: inner, .. }
-        | Expr::Limit { expr: inner, .. }
-        | Expr::NthExpr { expr: inner, .. } => on(inner),
-        Expr::Pipe(stages) => any_on(stages, depth),
-        Expr::Comma(items) => any_on(items, depth),
-        Expr::Alternative(left, right) => on(left) || on(right),
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => on(cond) || on(then_branch) || on(else_branch),
-        Expr::As { expr, body, .. } | Expr::AsPattern { expr, body, .. } => on(expr) || on(body),
-        Expr::Reduce { input, init, .. } => on(input) || on(init),
-        Expr::Foreach { input, update, .. } => on(input) || on(update),
-        Expr::Until { cond, update } => on(cond) || on(update),
-        Expr::Object(entries) => entries
-            .iter()
-            .any(|entry| on(&entry.value) || matches!(&entry.key, ObjectKey::Expr(key) if on(key))),
-        Expr::StringInterpolation(parts) => parts
-            .iter()
-            .any(|part| matches!(part, StringPart::Expr(inner) if on(inner))),
-        _ => false,
-    }
+/// It looks through any number of parentheses, where the `may_hold_call` walk it replaces (#8332)
+/// stopped at four levels of spine. That is harmless: the call must still answer once, and a
+/// settled call holds at most `SETTLED_OUTPUT_CAP` outputs before it streams the rest (#8331).
+pub(crate) fn recursive_call_answers_once(expr: &Expr) -> bool {
+    matches!(super::eval::unwrap_paren(expr), Expr::DefCall { def, .. } if def_may_recurse(def))
+        && answers_once(expr)
 }
 
 /// Whether a call to `def` may recurse (#7787), remembered on the definition: its body calls a def
@@ -978,34 +833,35 @@ fn holds_recursion(expr: &Expr, budget: &mut u32) -> bool {
 /// [`settles`] for a call to `def` with `args` (#7460): the definition's body, taking its own
 /// recursive calls and its bare parameters to settle (remembered on the definition), then the
 /// arguments, out of `budget`.
-fn call_settles(def: &FuncDefData, args: &[Expr], jq: bool, budget: &mut u32) -> bool {
-    let body_settles = def.call_settles_or_init(jq, |body| {
+fn call_settles(def: &FuncDefData, args: &[Expr], budget: &mut u32) -> bool {
+    let body_settles = def.call_settles_or_init(|body| {
         let mut fresh = SETTLE_BUDGET;
         settles(
             body,
             &mut fresh,
             &Ctx {
                 own: Some(def),
-                ..Ctx::wide(jq)
+                ..Ctx::wide()
             },
         )
     });
-    body_settles && args.iter().all(|arg| settles(arg, budget, &Ctx::wide(jq)))
+    body_settles && args.iter().all(|arg| settles(arg, budget, &Ctx::wide()))
 }
 
 /// The arm of [`settles`] for a bound call (wide question).
-fn call_head_settles_in(expr: &Expr, jq: bool, budget: &mut u32) -> bool {
+fn def_call_settles(expr: &Expr, budget: &mut u32) -> bool {
     match expr {
-        Expr::DefCall { def, args, .. } => call_settles(def, args, jq, budget),
+        Expr::DefCall { def, args, .. } => call_settles(def, args, budget),
         _ => false,
     }
 }
 
 impl Ctx<'static> {
-    /// The call-head question's context with nothing in scope.
-    const fn wide(jq: bool) -> Self {
+    /// The wide question's context with nothing in scope ([`answers_once`]), which only jq mode
+    /// asks.
+    const fn wide() -> Self {
         Self {
-            jq,
+            jq: true,
             locals: &[],
             own: None,
             wide: true,
@@ -1580,11 +1436,11 @@ mod tests {
         }
     }
 
-    /// #7460: a call at a pipe's head settles when its arguments do and its definition's body
-    /// does, the definition's own calls and bare parameters taken to settle; asked again, the
-    /// body's answer is read back.
+    /// #7460: a call answers once when its arguments do and its definition's body does, the
+    /// definition's own calls and bare parameters taken to settle; asked again, the body's answer
+    /// is read back.
     #[test]
-    fn a_call_at_a_pipes_head_settles_when_its_body_does_7460() {
+    fn a_call_answers_once_when_its_body_does_7460() {
         for (def_src, want) in [
             (
                 "def f($n): if $n == 0 then . + 1 else f($n - 1) | f($n - 1) end; f(3)",
@@ -1631,15 +1487,52 @@ mod tests {
             };
             let def = Rc::new(FuncDefData::new(name, params, *body));
             let call = install_def_calls(&then, &def, 0, false);
-            assert_eq!(call_head_settles(&call, true), want, "`{def_src}`");
-            assert_eq!(
-                call_head_settles(&call, true),
-                want,
-                "`{def_src}`, remembered"
-            );
+            assert_eq!(answers_once(&call), want, "`{def_src}`");
+            assert_eq!(answers_once(&call), want, "`{def_src}`, remembered");
         }
-        // Only a call: anything else at a pipe's head keeps its route.
-        assert!(!call_head_settles(&parse(". + 1").expect("parses"), true));
+    }
+
+    /// #8332: the one jq-mode settle the shipped evaluators keep, at an `as` source: a call (in
+    /// parentheses or not) to a def that may recurse, which answers once. A call to a def that
+    /// cannot recurse, one that yields more than once, and anything that is not a call answer no.
+    #[test]
+    fn an_as_source_settles_only_a_recursive_call_that_answers_once_8332() {
+        for (def_src, want) in [
+            (
+                "def f($n): if $n == 0 then 1 else f($n - 1) end; f(3)",
+                true,
+            ),
+            (
+                "def f($n): if $n == 0 then 1 else f($n - 1) end; (f(3))",
+                true,
+            ),
+            (
+                "def f($n): if $n == 0 then 1 else f($n - 1) end; f(3) + 1",
+                false,
+            ),
+            (
+                "def f($n): if $n == 0 then (1, 2) else f($n - 1) end; f(3)",
+                false,
+            ),
+            ("def f($n): $n + 1; f(3)", false),
+        ] {
+            let Expr::FuncDef {
+                name,
+                params,
+                body,
+                then,
+                ..
+            } = parse(def_src).expect("parses")
+            else {
+                panic!("a def");
+            };
+            let def = Rc::new(FuncDefData::new(name, params, *body));
+            let call = install_def_calls(&then, &def, 0, false);
+            assert_eq!(recursive_call_answers_once(&call), want, "`{def_src}`");
+        }
+        assert!(!recursive_call_answers_once(
+            &parse("1 + 2").expect("parses")
+        ));
     }
 
     /// #7795: `first(f)` settles unless `f` holds a `?//`, which a failure after the call retries.
@@ -1664,70 +1557,7 @@ mod tests {
             };
             let def = Rc::new(FuncDefData::new(name, params, *body));
             let call = install_def_calls(&then, &def, 0, false);
-            assert_eq!(answers_once(&call, true), want, "`{def_src}`");
-        }
-    }
-
-    /// #7787: the shape test a site asks first: a call to a definition that may recurse on the
-    /// spine; a call to one that cannot, or anything off the spine, answers no without a walk.
-    #[test]
-    fn only_a_call_that_may_recurse_on_the_spine_is_worth_settling_7787() {
-        for (src, want) in [
-            (
-                "def t($n): if $n == 0 then 1 else t($n - 1) + t($n - 1) end; t(3)",
-                true,
-            ),
-            (
-                "def t($n): if $n == 0 then 1 else t($n - 1) end; (t(3) // 0)",
-                true,
-            ),
-            (
-                "def t($n): if $n == 0 then 1 else t($n - 1) end; first(t(3))",
-                true,
-            ),
-            (
-                "def t($n): if $n == 0 then 1 else t($n - 1) end; {a: t(3)}",
-                true,
-            ),
-            (
-                "def t($n): if $n == 0 then 1 else t($n - 1) end; t(3) + 1",
-                false,
-            ),
-            ("def nm: .name; nm", false),
-            ("def old: .age > 30; old", false),
-            ("def k($x): $x * 2; k(.id)", false),
-            ("def k(f): f; k(.id)", true),
-            ("def g: 1; def h: g; h", false),
-            ("def f: def g: f; g; f", true),
-        ] {
-            let mut program = parse(src).expect("parses");
-            // Bind each def over what follows it, as the evaluator does, down to the last one.
-            let mut defs = Vec::new();
-            while let Expr::FuncDef {
-                name,
-                params,
-                body,
-                then,
-                ..
-            } = program
-            {
-                let body = defs
-                    .iter()
-                    .fold(*body, |e, d| install_def_calls(&e, d, 0, false));
-                defs.push(Rc::new(FuncDefData::new(name, params, body)));
-                program = *then;
-            }
-            let call = defs
-                .iter()
-                .fold(program, |e, d| install_def_calls(&e, d, 0, false));
-            assert_eq!(may_hold_call(&call, SPINE_DEPTH), want, "`{src}`");
-        }
-        // Leaves and operators off the spine answer at once.
-        for src in [".age > 30", ".score + .id", "$n - 1", ".a", "length"] {
-            assert!(
-                !may_hold_call(&parse(src).expect("parses"), SPINE_DEPTH),
-                "`{src}`"
-            );
+            assert_eq!(answers_once(&call), want, "`{def_src}`");
         }
     }
 
@@ -1810,7 +1640,7 @@ mod tests {
             };
             let def = Rc::new(FuncDefData::new(name, params, *body));
             let call = install_def_calls(&then, &def, 0, false);
-            assert_eq!(answers_once(&call, true), want, "`{def_src}`");
+            assert_eq!(answers_once(&call), want, "`{def_src}`");
         }
         // `first` around a `?//`: a failure after the call retries it, so it is not run first.
         let Expr::FuncDef {
@@ -1825,15 +1655,10 @@ mod tests {
         };
         let def = Rc::new(FuncDefData::new(name, params, *body));
         crate::jq::eval::note_alternative_bind_parsed();
-        assert!(!call_head_settles(
-            &install_def_calls(&then, &def, 0, false),
-            true
-        ));
-        // Only an expression that calls a def is run first; one that calls nothing answers once
-        // all the same.
-        assert!(!call_head_settles(&parse("1 + 2").expect("parses"), true));
-        assert!(answers_once(&parse("1 + 2").expect("parses"), true));
-        assert!(!answers_once(&parse(".[] + 2").expect("parses"), true));
+        assert!(!answers_once(&install_def_calls(&then, &def, 0, false)));
+        // An expression that calls nothing is asked the same question.
+        assert!(answers_once(&parse("1 + 2").expect("parses")));
+        assert!(!answers_once(&parse(".[] + 2").expect("parses")));
     }
 
     /// #7713: the shapes a body answers at most once with beyond the tail loop's -- `try`, `?`,
@@ -1878,7 +1703,7 @@ mod tests {
             };
             let def = Rc::new(FuncDefData::new(name, params, *body));
             let call = install_def_calls(&then, &def, 0, false);
-            assert_eq!(answers_once(&call, true), want, "`{def_src}`");
+            assert_eq!(answers_once(&call), want, "`{def_src}`");
         }
         // A call with arguments to another def is asked the same question.
         let Expr::FuncDef {
@@ -1903,7 +1728,7 @@ mod tests {
             panic!("an inner def");
         };
         let f = Rc::new(FuncDefData::new(name, params, *body));
-        assert!(answers_once(&install_def_calls(&then, &f, 0, false), true));
+        assert!(answers_once(&install_def_calls(&then, &f, 0, false)));
         // The tail loop's own question reads a def declared in the body too (a module's
         // forwarding stub), and none of the rest.
         assert!(stage_settles(
