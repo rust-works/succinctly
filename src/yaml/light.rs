@@ -1159,6 +1159,20 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         Some(child)
     }
 
+    /// If `self` is the inner flow container of a TY-less mapping-key wrapper node
+    /// (`{? &k {q: 1}: x}`, `? !t [1]\n: x\n`), return the wrapper cursor (#8585).
+    #[inline]
+    fn key_wrapper_parent(&self) -> Option<Self> {
+        if !self.is_container() {
+            return None;
+        }
+        let parent = YamlCursor::parent(self)?;
+        parent
+            .collection_key_container()
+            .is_some_and(|inner| inner.bp_pos == self.bp_pos)
+            .then_some(parent)
+    }
+
     /// The item wrapper this cursor is the content of, when it is an element of a
     /// sequence (#6736): `- a` / `# c` / `- b` has the `# c` on `b`'s content node, which is where a
     /// cursor handed out by `.[]`, `map(.)` or `sort` stands, so the comments between items are
@@ -3671,10 +3685,21 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// impl and `resolve_bare_seq_item`'s doc comment for the full list.
     #[inline]
     pub fn anchor(&self) -> Option<&str> {
-        let anchor = self.index.get_anchor_name(self.bp_pos)?;
-        // #8492: a node streamed from outside the result is a copy written in place of an
-        // alias, and carries no anchor of its own ([`alias_floor`]).
-        alias_floor::part(self.bp_pos).then_some(anchor)
+        if let Some(anchor) = self.index.get_anchor_name(self.bp_pos) {
+            // #8492: a node streamed from outside the result is a copy written in place of an
+            // alias, and carries no anchor of its own ([`alias_floor`]).
+            return alias_floor::part(self.bp_pos).then_some(anchor);
+        }
+        // #8585: an anchor on a flow collection mapping key (`{? &k {q: 1}: x}`) lives on the
+        // TY-less key-wrapper node, so expose it when positioned on the inner container too.
+        if self.index.has_anchors() {
+            if let Some(wrapper) = self.key_wrapper_parent() {
+                if let Some(anchor) = wrapper.index.get_anchor_name(wrapper.bp_pos) {
+                    return alias_floor::part(wrapper.bp_pos).then_some(anchor);
+                }
+            }
+        }
+        None
     }
 
     /// Get the explicit YAML tag written on this node in the source
@@ -3758,6 +3783,18 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         self.index
             .get_tag(self.bp_pos)
             .filter(|tag| !is_non_specific_tag(tag))
+            .or_else(|| {
+                // #8585: a tag on a flow collection mapping key (`{? !t {q: 1}: x}`) lives on the
+                // TY-less key-wrapper node, so expose it when positioned on the inner container too.
+                self.index
+                    .has_explicit_tags()
+                    .then(|| {
+                        self.key_wrapper_parent()
+                            .and_then(|w| w.index.get_tag(w.bp_pos))
+                            .filter(|tag| !is_non_specific_tag(tag))
+                    })
+                    .flatten()
+            })
     }
 
     /// Get the raw byte range of this node's *first* trailing same-line
@@ -3779,7 +3816,24 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// performance reason.
     #[inline]
     fn line_comment_raw_checked(&self) -> Result<Option<&str>, core::str::Utf8Error> {
-        let Some(&(start, end)) = self.index.get_line_comments(self.bp_pos).first() else {
+        let span = self
+            .index
+            .get_line_comments(self.bp_pos)
+            .first()
+            .copied()
+            .or_else(|| {
+                // #8585: a trailing comment on a flow collection mapping key (`? {q: 1} # cmt`)
+                // lives on the inner flow container, so expose it on the key-wrapper cursor too.
+                self.index
+                    .has_line_comments()
+                    .then(|| {
+                        self.collection_key_container().and_then(|inner| {
+                            inner.index.get_line_comments(inner.bp_pos).first().copied()
+                        })
+                    })
+                    .flatten()
+            });
+        let Some((start, end)) = span else {
             return Ok(None);
         };
         core::str::from_utf8(&self.text[start as usize..end as usize]).map(Some)
@@ -10948,12 +11002,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn line(&self) -> usize {
-        self.yq_line()
+        self.key_wrapper_parent().unwrap_or(*self).yq_line()
     }
 
     #[inline]
     fn column(&self) -> usize {
-        self.yq_column()
+        self.key_wrapper_parent().unwrap_or(*self).yq_column()
     }
 
     #[inline]

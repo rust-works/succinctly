@@ -2555,12 +2555,12 @@ Three shapes still differ:
 - **A comma over `null` or an empty sequence**: `(first, .[1]) = 7` on `null` or `[]` is
   `[7,7]` in yq, because the sibling path creates the sequence `first` then lands on; here it is
   `[null,7]`.
-- **Reading `first`** follows yq's operator since #8464 and answers a mapping's first key as a live key node since [#8585](https://github.com/rust-works/succinctly/issues/8585): a non-empty sequence answers its element 0, a mapping its first key node (preserving collection keys `{? {q: 1}: x}` / `{? [1]: x}`, typed/tagged/anchored/quoted keys, `path`, `[key]` -> `[]`, `is_key` -> `true`, `parent`, `line`/`column`/comments), and a scalar, `null`, `[]`, `{}` and an alias node answer nothing, exit 0 (`map(first)` over `["x"]` is `[]`).
+- **Reading `first`** follows yq's operator since #8464 and answers a mapping's first key as a live key node since [#8585](https://github.com/rust-works/succinctly/issues/8585): a non-empty sequence answers its element 0, a mapping its first key node (preserving collection keys `{? {q: 1}: x}` / `{? [1]: x}`, typed/tagged/anchored/quoted keys, internal `<<` merges on YAML output, `path`, `[key]` -> `[]`, `is_key` -> `true`, `parent`, `line`/`column`/comments), and a scalar, `null`, `[]`, `{}` and an alias node answer nothing, exit 0 (`map(first)` over `["x"]` is `[]`).
   It used to read as jq's `.[0]`: `Cannot index string with number` on a string and `null` on `null` or `[]`.
   Three differences remain around it.
   The wording of `first | keys` and `first | to_entries` over a mapping differs (`string ("a") has no keys`, where yq says `cannot get keys of !!str, keys only works for maps and arrays`).
   Over several documents, the `---` before a result that a later `first` computes follows the per-run rule of the section above.
-  On the owned-value route (`--eval-all` on `{? {q: 1}: x}`), `OwnedValue::Object` holds only string keys, so a collection key still collapses to `""` there where yq answers `{"q":1}`.
+  Where a mapping is materialized into an `OwnedValue::Object` (`--eval-all` on `{? {q: 1}: x}`, or `map_values(first)` over a duplicate-key mapping whose values have collection keys), `OwnedValue::Object` holds only string keys, so a collection key collapses to `""` there where yq answers `{"q":1}`.
 
 Under `--jq-extensions`, `path(first)` on an empty sequence or `null` yields no path (yq has no
 `path`), where `path(nth(0))` yields `[0]`: bare `first` follows yq's operator there, not jq's
@@ -8624,7 +8624,7 @@ These differ:
 - **The text of the error for an expression that does not parse differs.**
   yq says `bad expression - probably missing close bracket on (` or reports the lexer's message; both fail with exit 1.
 - **`is_key` is evaluated at runtime since [#8585](https://github.com/rust-works/succinctly/issues/8585).**
-  `key` and bare `first` over a mapping hand on a key node (on both the cursor and owned-identity routes), so `is_key` / `iskey` answers `true` wherever that node travels — including `first | is_key`, `.a | key | select(is_key)`, `.a | key as $k | $k | is_key`, `.a | key | [is_key]`, and `.a | key | is_key as $x | $x` — and `false` for non-key nodes and after `tostring` or `path`.
+  `key` and bare `first` over a mapping hand on a key node (on both the cursor and owned-identity routes, and across positioned update/assignment pipes such as `.a |= (key | is_key)`), so `is_key` / `iskey` answers `true` wherever that node travels — including `first | is_key`, `.a | key | select(is_key)`, `.a | key as $k | $k | is_key`, `.a | key | [is_key]`, and `.a | key | is_key as $x | $x` — and `false` for non-key nodes and after `tostring` or `path`.
   Two narrow residuals remain: arithmetic on a key node (`first | . + "!" | is_key`) clears the key flag (`false` here, `true` in yq), and `... | select(is_key)` still needs the `...` operator, which is only a metadata-assignment target here.
 - **The wording of the refusal of a block scalar header left of its owner can differ (#6543).**
   yq words it by the container it stops in (`did not find expected '-' indicator`, or `did not find expected key`).

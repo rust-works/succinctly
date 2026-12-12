@@ -895,6 +895,12 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         self.anchors.get(anchor_name).copied()
     }
 
+    /// Whether the document defines any YAML anchors (`&name`).
+    #[inline]
+    pub fn has_anchors(&self) -> bool {
+        !self.bp_to_anchor.is_empty()
+    }
+
     /// Get the anchor name for a BP position.
     ///
     /// Returns `None` if the position does not have an anchor.

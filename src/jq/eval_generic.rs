@@ -47402,52 +47402,43 @@ fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSl
     slot_memo::note_parent_valued();
     let parent_value = parent.value();
     if let Some(fields) = parent_value.as_object() {
-        let found = if C::RESUMABLE_ELEMENT_SCAN {
-            member_slot_resumable(c, parent, &fields)?
-        } else {
-            let mut found = None;
-            let mut f = fields.clone();
-            while let Some((field, rest)) = f.uncons() {
-                let is_value = field.value_cursor.same_node(c);
-                if is_value
-                    || field.key_cursor.same_node(c)
-                    || field.key_cursor.is_key_wrapper_of(c)
-                {
-                    let Some(key) = key_display_string(&field.key) else {
-                        return Err(fields.malformed_member_error());
-                    };
-                    let key = OwnedValue::String(key.into_owned().into());
-                    found = Some(if is_value {
-                        CursorSlot::Value {
-                            key,
-                            key_cursor: field.key_cursor,
+        if C::RESUMABLE_ELEMENT_SCAN {
+            if let Some(slot) = member_slot_resumable(c, parent, &fields)? {
+                return Ok(Some(slot));
+            }
+            // #8585: a raw `<<` merge key (reached via bare `first`) is omitted by merge-resolved
+            // `as_object()`, so check the first entry of `as_object_listed()` only on a miss.
+            if let Some(listed) = parent_value.as_object_listed() {
+                if let Some((field, _)) = listed.uncons() {
+                    if field.key_cursor.same_node(c) {
+                        if let Some(key) = key_display_string(&field.key) {
+                            return Ok(Some(CursorSlot::Key(OwnedValue::String(
+                                key.into_owned().into(),
+                            ))));
                         }
-                    } else {
-                        CursorSlot::Key(key)
-                    });
-                    break;
+                    }
                 }
-                f = rest;
             }
-            found
-        };
-        if found.is_some() {
-            return Ok(found);
+            return Ok(None);
         }
-        // #8585: a raw `<<` merge key (reached via bare `first`) is omitted by merge-resolved
-        // `as_object()`, so check `as_object_listed()` only on a miss.
-        if let Some(mut listed) = parent_value.as_object_listed() {
-            while let Some((field, rest)) = listed.uncons() {
-                if field.key_cursor.same_node(c) || field.key_cursor.is_key_wrapper_of(c) {
-                    let Some(key) = key_display_string(&field.key) else {
-                        return Err(listed.malformed_member_error());
-                    };
-                    return Ok(Some(CursorSlot::Key(OwnedValue::String(
-                        key.into_owned().into(),
-                    ))));
-                }
-                listed = rest;
+        let mut f = fields.clone();
+        while let Some((field, rest)) = f.uncons() {
+            let is_value = field.value_cursor.same_node(c);
+            if is_value || field.key_cursor.same_node(c) {
+                let Some(key) = key_display_string(&field.key) else {
+                    return Err(fields.malformed_member_error());
+                };
+                let key = OwnedValue::String(key.into_owned().into());
+                return Ok(Some(if is_value {
+                    CursorSlot::Value {
+                        key,
+                        key_cursor: field.key_cursor,
+                    }
+                } else {
+                    CursorSlot::Key(key)
+                }));
             }
+            f = rest;
         }
         Ok(None)
     } else if let Some(elements) = parent_value.as_array() {
@@ -49158,7 +49149,14 @@ fn path_context_stages_resolvable(stages: &[Expr], admits: ResolveAdmits) -> boo
         if needs_path_context(stage) && (moved || !path_context_resolvable(stage, admits)) {
             return false;
         }
-        moved = moved || !path_context_absent_keeps_position(stage);
+        // #8585: `key` and `is_key` keep the same path while toggling key-node status
+        // (`path_context_resolve_constants`'s `Pipe` arm updates `(key, at_key)` across them).
+        moved = moved
+            || !(path_context_absent_keeps_position(stage)
+                || matches!(
+                    strip_parens(stage),
+                    Expr::Builtin(Builtin::Key | Builtin::IsKey)
+                ));
     }
     true
 }
@@ -49732,13 +49730,31 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             // declines the term as it did before (`.c | map(. = (select(false) | {"k": key}[0]))`
             // is `[2,7]` in yq).
             let mut after_read = false;
+            let mut cur_key = at.key;
+            let mut cur_at_key = at.at_key;
             let mut rewritten = vec_with_capacity(exprs.len());
             for e in &exprs[..] {
                 match e.yq_dotless_bracket() {
                     Some(bracket) if after_read => rewritten.push(bracket.clone()),
                     _ => {
                         after_read = super::eval::needs_path_context_outside_errors(e);
-                        rewritten.push(path_context_resolve_constants::<S>(e, at)?);
+                        let stage_at = PathContextAt {
+                            key: cur_key,
+                            at_key: cur_at_key,
+                            ..*at
+                        };
+                        rewritten.push(path_context_resolve_constants::<S>(e, &stage_at)?);
+                        match strip_parens(e) {
+                            Expr::Builtin(Builtin::Key) => {
+                                cur_key = None;
+                                cur_at_key = true;
+                            }
+                            Expr::Builtin(Builtin::IsKey) => {
+                                cur_key = at.key;
+                                cur_at_key = false;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -50605,66 +50621,76 @@ fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
     GenericResult::Owned(OwnedValue::Object(result_map.into()))
 }
 
-/// #8585: yq's `map_values(first)` over a document mapping or sequence, evaluated on each member's
-/// live cursor so collection keys (`{? {q: 1}: x}`) are preserved as their collection value rather
-/// than stringified to `""` by an eager container materialization. Declines on duplicate keys or
-/// non-containers so the general path handles shadow preservation and yq's scalar no-op.
+/// #8585: yq's `map_values(f)` when `f` mentions bare `first`, evaluated on each member's live
+/// cursor so `first` sees the real key node (`{? {q: 1}: x}`, `first | .q`, `first | line`,
+/// `first | path`, `map(first)`, nested `map_values(first)`). Declines on duplicate keys,
+/// malformed/colliding keys, or non-containers so the general path handles them identically.
 #[inline(never)]
-fn yq_map_values_first_of_document<S: EvalSemantics, V: DocumentValue>(
+fn yq_map_values_of_document<S: EvalSemantics, V: DocumentValue>(
+    f: &Expr,
     value: &V,
-    cursor: Option<V::Cursor>,
+    optional: bool,
 ) -> Option<GenericResult<V>> {
-    let cursor = cursor?;
-    let first_of = |member: V, member_cursor: V::Cursor| -> Result<Option<OwnedValue>, EvalError> {
-        match eval_builtin::<S, V>(&Builtin::First, member, false, Some(member_cursor)) {
-            GenericResult::OneCursor(kc) => Ok(Some(to_owned_cursor::<S, _>(&kc)?)),
-            GenericResult::Owned(o) => Ok(Some(o)),
-            GenericResult::None => Ok(Some(to_owned_cursor::<S, _>(&member_cursor)?)),
-            GenericResult::Error(e) => Err(e),
-            _ => Ok(None),
+    let mut updated_anchors: alloc::collections::BTreeMap<usize, OwnedValue> =
+        alloc::collections::BTreeMap::new();
+    let mut eval_member = |member: V, member_cursor: V::Cursor| -> Result<OwnedValue, Control> {
+        let (outputs, escape) = eval_single::<S, V>(f, member, false, Some(member_cursor))
+            .collect_owned_with_escape::<S>()
+            .map_err(Control::Error)?;
+        if let Some(escape) = escape {
+            return Err(escape);
+        }
+        if let Some(val) = outputs.into_iter().next() {
+            if member_cursor.anchor().is_some() {
+                updated_anchors.insert(member_cursor.node_id(), val.clone());
+            }
+            return Ok(val);
+        }
+        // Empty `f` leaves the member unchanged in yq; if it is an alias whose target anchor was
+        // already mutated earlier in this container, reflect that mutation (`a: {x: 1}\nb: &m {y: 2}\nc: *m`).
+        if let Some(val) = member_cursor
+            .alias_target_cursor()
+            .and_then(|target| updated_anchors.get(&target.node_id()).cloned())
+        {
+            return Ok(val);
+        }
+        to_owned_cursor::<S, _>(&member_cursor).map_err(Control::Error)
+    };
+    let finish_escape = |escape: Control| -> GenericResult<V> {
+        match escape {
+            Control::Error(e) if suppresses(&e, optional) => GenericResult::None,
+            other => sort_family_control(other),
         }
     };
     if let Some(fields) = value.as_object() {
-        if let Err(e) = validate_cursor::<S, _>(&cursor) {
-            return Some(GenericResult::Error(e));
-        }
-        let walk = match effective_fields_checked_iter(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
-            Ok(walk) => walk,
-            Err(e) => return Some(GenericResult::Error(e)),
+        // STYLE-0012: declining here hands the stage to the ordinary evaluation below, which
+        // reports (or suppresses, per its own `optional`) the identical failure.
+        let Ok(walk) = effective_fields_checked_iter(&fields, S::COLLAPSE_DUPLICATE_KEYS) else {
+            return None;
         };
         let mut result_map = FieldMap::with_capacity(walk.len());
         let mut guard = DisplayKeyGuard::default();
         for field in walk {
-            let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
-                return Some(GenericResult::Error(fields.malformed_member_error()));
-            };
+            let (key, is_fallback) = key_display_string_kind(&field.key)?;
             let key = key.into_owned();
-            if result_map.contains_key(&key) {
+            if result_map.contains_key(&key) || !guard.check(&result_map, &key, is_fallback) {
                 return None;
             }
-            let val = match first_of(field.value, field.value_cursor) {
-                Ok(Some(v)) => v,
-                Ok(None) => return None,
-                Err(e) => return Some(GenericResult::Error(e)),
+            let val = match eval_member(field.value, field.value_cursor) {
+                Ok(v) => v,
+                Err(escape) => return Some(finish_escape(escape)),
             };
-            if !guard.check(&result_map, &key, is_fallback) {
-                return Some(GenericResult::Error(EvalError::colliding_display_key(&key)));
-            }
             result_map.insert(key, val);
         }
         return Some(GenericResult::Owned(OwnedValue::Object(result_map.into())));
     }
     if let Some(elements) = value.as_array() {
-        if let Err(e) = validate_cursor::<S, _>(&cursor) {
-            return Some(GenericResult::Error(e));
-        }
         let mut items = Vec::new();
         let mut rest = elements;
         while let Some((elem_cursor, next)) = rest.uncons_cursor() {
-            let val = match first_of(elem_cursor.value(), elem_cursor) {
-                Ok(Some(v)) => v,
-                Ok(None) => return None,
-                Err(e) => return Some(GenericResult::Error(e)),
+            let val = match eval_member(elem_cursor.value(), elem_cursor) {
+                Ok(v) => v,
+                Err(escape) => return Some(finish_escape(escape)),
             };
             items.push(val);
             rest = next;
@@ -51052,15 +51078,15 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             let collected = Expr::array(Expr::pipe(stages));
             return eval_single::<S, V>(&collected, value, optional, cursor);
         }
-        // #8585: yq's `map_values(first)` over a live container runs bare `first` on each member
-        // cursor so collection keys (`{? {q: 1}: x}`) are preserved instead of stringified to `""`
-        // by an eager container materialization.
+        // #8585: yq's `map_values(f)` when `f` mentions bare `first` runs on each member's live
+        // cursor so `first` sees the real key node (`{? {q: 1}: x}`, `first | .q`, `first | line`,
+        // `first | path`, `map(first)`, nested `map_values(first)`).
         if S::TAG == EvalTag::Yq
             && matches!(family, MapFamily::MapValues)
-            && matches!(strip_parens(f), Expr::Builtin(Builtin::First))
             && cursor.is_some()
+            && crate::jq::walk::contains_builtin(f, |b| matches!(b, Builtin::First))
         {
-            if let Some(answer) = yq_map_values_first_of_document::<S, V>(&value, cursor) {
+            if let Some(answer) = yq_map_values_of_document::<S, V>(f, &value, optional) {
                 return answer;
             }
         }
