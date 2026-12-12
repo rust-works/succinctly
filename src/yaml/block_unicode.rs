@@ -48,6 +48,75 @@ pub(super) fn any_break_len(bytes: &[u8], pos: usize) -> usize {
     }
 }
 
+/// Whether `bytes[..pos]` ends immediately after U+0085 (NEL), U+2028 (LS), or U+2029 (PS)
+/// (#8817). Unambiguous in valid UTF-8 because `0xC2` and `0xE2` are lead bytes, never
+/// continuation bytes.
+#[inline]
+pub(super) fn ends_with_unicode_break(bytes: &[u8], pos: usize) -> bool {
+    match bytes.get(pos.wrapping_sub(1)) {
+        Some(0x85) => pos >= 2 && bytes[pos - 2] == 0xC2,
+        Some(0xA8 | 0xA9) => pos >= 3 && bytes[pos - 3] == 0xE2 && bytes[pos - 2] == 0x80,
+        _ => false,
+    }
+}
+
+/// Width of the line break ending immediately before `pos` (`\r\n`, `\n`, `\r`, NEL, LS, or PS),
+/// or 0 if `bytes[..pos]` does not end in a line break (#8817).
+#[inline]
+pub(super) fn prev_break_len(bytes: &[u8], pos: usize) -> usize {
+    match bytes.get(pos.wrapping_sub(1)) {
+        Some(b'\n') => {
+            if pos >= 2 && bytes[pos - 2] == b'\r' {
+                2
+            } else {
+                1
+            }
+        }
+        Some(b'\r') => 1,
+        Some(0x85) if pos >= 2 && bytes[pos - 2] == 0xC2 => 2,
+        Some(0xA8 | 0xA9) if pos >= 3 && bytes[pos - 3] == 0xE2 && bytes[pos - 2] == 0x80 => 3,
+        _ => 0,
+    }
+}
+
+/// Whether `bytes` contains U+0085 (NEL), U+2028 (LS), or U+2029 (PS) (#8817).
+///
+/// Called only when the single-pass pre-scan saw a non-ASCII byte, so ASCII inputs never enter it.
+/// Scans eight bytes at a time for lead bytes `0xC2`/`0xE2` (which differ only in bit 5) and checks
+/// the full sequence only at those offsets.
+#[cold]
+pub(super) fn contains_unicode_break(bytes: &[u8]) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const BIT5: u64 = 0x2020_2020_2020_2020;
+    const LEAD: u64 = 0xE2E2_E2E2_E2E2_E2E2;
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[at..at + 8]);
+        let w = u64::from_le_bytes(word);
+        if w & HIGH != 0 {
+            let x = (w | BIT5) ^ LEAD;
+            let mut leads = !(((x & LOW7) + LOW7) | x | LOW7);
+            while leads != 0 {
+                let i = (leads.trailing_zeros() / 8) as usize;
+                if unicode_break_len(bytes, at + i) > 0 {
+                    return true;
+                }
+                leads &= leads - 1;
+            }
+        }
+        at += 8;
+    }
+    while at < bytes.len() {
+        if matches!(bytes[at], 0xC2 | 0xE2) && unicode_break_len(bytes, at) > 0 {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
 /// Where a block scalar of `indent` spaces that begins at `start` (the first byte of the first
 /// line below its header) ends: the start of the first line whose text sits left of `indent`, or
 /// `bytes.len()`. A tab right after the spaces of a line that is not yet at `indent` is go-yaml's
@@ -323,6 +392,82 @@ mod tests {
         ] {
             let got = decode_block_unicode(text.as_bytes(), 0, 2, chomping, folded).unwrap();
             assert_eq!(got, want, "{what}");
+        }
+    }
+
+    #[test]
+    fn ends_with_and_prev_break_len_match_every_spelling_8817() {
+        for (bytes, want_unicode, want_prev) in [
+            (b"".as_slice(), false, 0),
+            (b"a", false, 0),
+            (b"\n", false, 1),
+            (b"\r", false, 1),
+            (b"\r\n", false, 2),
+            (b"a\n", false, 1),
+            (b"a\r\n", false, 2),
+            (NEL.as_bytes(), true, 2),
+            (LS.as_bytes(), true, 3),
+            (PS.as_bytes(), true, 3),
+            ("x\u{0085}".as_bytes(), true, 2),
+            ("x\u{2028}".as_bytes(), true, 3),
+            ("x\u{2029}".as_bytes(), true, 3),
+            // Non-break UTF-8 sharing lead or trailing bytes.
+            ("\u{00A9}".as_bytes(), false, 0),
+            ("\u{2014}".as_bytes(), false, 0),
+            (&[0x85], false, 0),
+            (&[0xC3, 0x85], false, 0),
+            (&[0x80, 0xA8], false, 0),
+            (&[0xE2, 0x81, 0xA8], false, 0),
+            (&[0xE3, 0x80, 0xA9], false, 0),
+        ] {
+            assert_eq!(
+                ends_with_unicode_break(bytes, bytes.len()),
+                want_unicode,
+                "ends_with_unicode_break({bytes:?})"
+            );
+            assert_eq!(
+                prev_break_len(bytes, bytes.len()),
+                want_prev,
+                "prev_break_len({bytes:?})"
+            );
+        }
+        // Prefix slicing at an interior offset.
+        let s = format!("a{LS}b{NEL}c{PS}d");
+        assert!(ends_with_unicode_break(s.as_bytes(), 4));
+        assert_eq!(prev_break_len(s.as_bytes(), 4), 3);
+        assert!(!ends_with_unicode_break(s.as_bytes(), 5));
+        assert!(ends_with_unicode_break(s.as_bytes(), 7));
+        assert_eq!(prev_break_len(s.as_bytes(), 7), 2);
+        assert!(ends_with_unicode_break(s.as_bytes(), 11));
+        assert_eq!(prev_break_len(s.as_bytes(), 11), 3);
+    }
+
+    #[test]
+    fn contains_unicode_break_handles_word_and_tail_boundaries_8817() {
+        assert!(!contains_unicode_break(b""));
+        assert!(!contains_unicode_break(
+            b"plain ascii text longer than 16 bytes\n"
+        ));
+        // Non-break UTF-8 with 0xC2 and 0xE2 inside both 8-byte words and tail.
+        let non_break = "01234567\u{00A9}abcdef\u{2014}gh\u{00A0}\u{2013}";
+        assert!(!contains_unicode_break(non_break.as_bytes()));
+        assert!(!contains_unicode_break(&[0xC2]));
+        assert!(!contains_unicode_break(&[0xE2, 0x80]));
+        // Every break positioned at every alignment 0..=16 (covers word start, cross-word
+        // boundary, and tail < 8 bytes) as well as preceded by non-break 0xC2/0xE2 bytes.
+        for brk in [NEL, LS, PS] {
+            for pad in 0..=16 {
+                let s = format!("{}{brk}z", "a".repeat(pad));
+                assert!(
+                    contains_unicode_break(s.as_bytes()),
+                    "pad={pad}, brk={brk:?}"
+                );
+                let after_other = format!("{}\u{00A9}\u{2014}{brk}", "b".repeat(pad));
+                assert!(
+                    contains_unicode_break(after_other.as_bytes()),
+                    "after_other pad={pad}, brk={brk:?}"
+                );
+            }
         }
     }
 }

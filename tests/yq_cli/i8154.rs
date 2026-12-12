@@ -205,18 +205,15 @@ fn inplace_writes_a_later_marker_document_as_null_8154() -> Result<()> {
 /// not taken for a lone marker.
 #[test]
 fn content_after_another_line_break_is_still_read_8154() -> Result<()> {
-    // yq's answers.
+    // yq's answers (since #8817 `---\n# c\u{2028}b: 2\n` also matches yq v4.53.3).
     let hidden = "--- #c\r---\ra: 1\n";
     check(&["ea", "-o=xml"], ".", &[A, hidden], "<a>1</a>\n<a>1</a>\n")?;
-    check(
-        &["ea"],
-        ".",
-        &[A, "---\n# c\rb: 2\n"],
-        "a: 1\n---\n# c\nb: 2\n",
-    )?;
+    for later in ["---\n# c\rb: 2\n", "---\n# c\u{2028}b: 2\n"] {
+        check(&["ea"], ".", &[A, later], "a: 1\n---\n# c\nb: 2\n")?;
+    }
     // Known differences, each answered as before #8154. yq reads an empty document ahead of
-    // `a: 1` in the first, reads `# c` / `b: 2` in the second, and prints empty lines for the
-    // third.
+    // `a: 1` in the first, prints empty lines for `---\n# c\r---\n`, and keeps `# c` ahead of
+    // `b: 2` on `--- # c\u{85}b: 2\n` (since #8817 `b: 2` is now read instead of dropped).
     check(&["ea"], ".", &[A, hidden], "a: 1\n---\na: 1\n")?;
     check_inplace(&["ea", "-i"], ".", &[A, hidden], "a: 1\n---\na: 1\n")?;
     check_inplace(&["ea", "-i"], "select(fi == 1)", &[A, hidden], "a: 1\n")?;
@@ -226,15 +223,18 @@ fn content_after_another_line_break_is_still_read_8154() -> Result<()> {
         &[A, hidden],
         "a: 1\n",
     )?;
-    for later in ["---\n# c\u{2028}b: 2\n", "---\n# c\r---\n"] {
-        check(
-            &["ea"],
-            ".",
-            &[A, later],
-            &format!("a: 1\n---\n{}", &later[4..]),
-        )?;
-    }
-    check(&["ea"], ".", &[A, "--- # c\u{85}b: 2\n"], "a: 1\n---\n\n")
+    check(
+        &["ea"],
+        ".",
+        &[A, "---\n# c\r---\n"],
+        "a: 1\n---\n# c\r---\n",
+    )?;
+    check(
+        &["ea"],
+        ".",
+        &[A, "--- # c\u{85}b: 2\n"],
+        "a: 1\n---\nb: 2\n",
+    )
 }
 
 /// yq fails to read a control character or U+FFFE, even in a comment. Since #8804 `succinctly yq`

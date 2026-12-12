@@ -605,9 +605,12 @@ struct Parser<'a, const HAS_CR: bool> {
     pending_explicit_key: Option<usize>,
     /// Where the plain scalar scanned last ended before its trailing blanks were trimmed (#6214).
     last_plain_content_end: usize,
-    /// Whether the input holds a tab and a byte that starts U+2028, U+2029 or U+0085 (#6214), so a
-    /// plain scalar is searched for one of them only in a document that can be refused for it: the
-    /// refusal needs the tab. The tab test goes first, as a SIMD pass, and most inputs have none.
+    /// Whether the input contains any Unicode line break (U+0085 NEL, U+2028 LS, or U+2029 PS)
+    /// (#8817). Always `false` under `HAS_CR == false`; used inside `HAS_CR == true` so CRLF-only
+    /// inputs keep their SIMD fast paths while Unicode-break inputs never skip over `0xC2`/`0xE2`.
+    has_unicode_break: bool,
+    /// Whether the input holds both a tab and a Unicode line break (#6214, #8817), so a plain
+    /// scalar is searched for a tab-after-Unicode-break violation only when both are present.
     may_hold_unicode_break: bool,
 
     /// Where the plain scalar scanned last began and ended, and the indent of the innermost open
@@ -795,6 +798,12 @@ struct Parser<'a, const HAS_CR: bool> {
     /// "more of the head" (`only_yq_header_lines_since` is never true). `---` / `---` / `x` is then
     /// a null document and `x`, as in the spec.
     yq_no_head: bool,
+    /// Whether yq's `--header-preprocess` slurped leading `#` comment lines before go-yaml saw
+    /// them (`yq_mode && !yq_no_head && !yq_controls_no_head`, #8817). When `true`, standalone `#`
+    /// comment lines inside the slurped header run to ASCII `\n` (matching Go's `ReadString('\n')`);
+    /// when `false` (`--header-preprocess=false`, after BOM, later `--eval-all` files, `load()`),
+    /// go-yaml ends comments at CR and Unicode line breaks too.
+    yq_header_slurped: bool,
     /// The text is a front matter yq reads as text from its first line on (after two byte-order
     /// marks, #8253), so the first document's yq-only refusals of #8253 stay off, as on main.
     first_marker_line_is_text: bool,
@@ -809,24 +818,31 @@ struct Parser<'a, const HAS_CR: bool> {
 impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     #[cfg(test)]
     fn new(input: &'a [u8]) -> Self {
-        let may_hold_unicode_break = crate::util::simd::escape::contains_byte(input, b'\t')
-            && (crate::util::simd::escape::contains_byte(input, 0xC2)
-                || crate::util::simd::escape::contains_byte(input, 0xE2));
-        Self::new_with_unicode_break(input, may_hold_unicode_break)
+        let has_unicode_break = super::block_unicode::contains_unicode_break(input);
+        let may_hold_unicode_break =
+            has_unicode_break && crate::util::simd::escape::contains_byte(input, b'\t');
+        Self::new_with_unicode_break(input, has_unicode_break, may_hold_unicode_break)
     }
 
-    fn new_with_unicode_break(input: &'a [u8], may_hold_unicode_break: bool) -> Self {
+    fn new_with_unicode_break(
+        input: &'a [u8],
+        has_unicode_break: bool,
+        may_hold_unicode_break: bool,
+    ) -> Self {
         debug_assert!(
             HAS_CR || !crate::util::simd::escape::contains_cr(input),
             "Parser::<false> built for input containing a carriage return: the \
              LF-only specialization would silently mis-parse it (#340)"
         );
+        debug_assert!(
+            HAS_CR || !has_unicode_break,
+            "Parser::<false> built for input containing a Unicode line break: the \
+             LF-only specialization would silently mis-parse it (#8817)"
+        );
         debug_assert_eq!(
             may_hold_unicode_break,
-            crate::util::simd::escape::contains_byte(input, b'\t')
-                && (crate::util::simd::escape::contains_byte(input, 0xC2)
-                    || crate::util::simd::escape::contains_byte(input, 0xE2)),
-            "may_hold_unicode_break pre-scan disagreed with byte scan (#6214, #8804)"
+            has_unicode_break && crate::util::simd::escape::contains_byte(input, b'\t'),
+            "may_hold_unicode_break pre-scan disagreed with byte scan (#6214, #8804, #8817)"
         );
         let ib_words = vec![0u64; input.len().div_ceil(64).max(1)];
         let bp_words = vec![0u64; input.len().div_ceil(32).max(1)]; // ~2x IB for BP
@@ -888,6 +904,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             document_start_bp_pos: 0,
             pending_explicit_key: None,
             last_plain_content_end: 0,
+            has_unicode_break,
             may_hold_unicode_break,
             last_plain_scalar: None,
             explicit_key_scalar_start: None,
@@ -907,6 +924,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             documents_started: 0,
             leading_run_from: 0,
             yq_no_head: false,
+            yq_header_slurped: false,
             first_marker_line_is_text: false,
             first_document_marker: core::cell::OnceCell::new(),
             first_marker_comment: false,
@@ -1097,7 +1115,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         if p < self.input.len() && self.input[p] == b'#' {
             let start = p;
-            while p < self.input.len() && !Self::is_break(self.input[p]) {
+            while p < self.input.len() && !self.is_break_at(p) {
                 p += 1;
             }
             Some((start as u32, p as u32))
@@ -1227,10 +1245,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.peek() != Some(b'#') {
             return;
         }
-        let ends_in_cr = self.input[self.pos..]
-            .iter()
-            .find(|&&b| Self::is_break(b))
-            .is_some_and(|&b| b == b'\r');
+        let mut p = self.pos;
+        while p < self.input.len() && !self.is_break_at(p) {
+            p += 1;
+        }
+        let ends_in_cr = self.input.get(p) == Some(&b'\r');
         if ends_in_cr {
             return;
         }
@@ -1970,9 +1989,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         };
         let value_pos = value_pos as usize;
         let same_line = value_pos >= self.first_node_pos
-            && !self.input[self.first_node_pos..value_pos]
-                .iter()
-                .any(|&b| is_line_break(b));
+            && !(self.first_node_pos..value_pos).any(|p| self.is_break_at(p));
         same_line && matches!(self.input[value_pos], b'"' | b'\'' | b'[' | b'{')
     }
 
@@ -2256,17 +2273,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             .pending_head_lines
             .first()
             .map_or(0, |&(first, _)| first) as usize;
-        while line_start > 0 && !is_line_break(text[line_start - 1]) {
+        while line_start > 0 && !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
         // The line above, without its break.
-        let above = &text[..line_start];
-        let above = above
-            .strip_suffix(b"\r\n")
-            .or_else(|| above.strip_suffix(b"\n"))
-            .or_else(|| above.strip_suffix(b"\r"))
-            .unwrap_or(above);
-        let line = above.rsplit(|&b| is_line_break(b)).next().unwrap_or(&[]);
+        let prev_end = line_start.saturating_sub(self.prev_break_len_at(line_start));
+        let mut prev_start = prev_end;
+        while prev_start > 0 && !self.is_line_start_at(prev_start) {
+            prev_start -= 1;
+        }
+        let line = &text[prev_start..prev_end];
         let line = String::from_utf8_lossy(line);
         // The last token that is not a property or a trailing comment must end the key.
         let mut last = None;
@@ -2376,10 +2392,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         *self.first_document_marker.get_or_init(|| {
             let mut at = 0;
             while at < self.input.len() {
-                let line_end = self.input[at..]
-                    .iter()
-                    .position(|&b| Self::is_break(b))
-                    .map_or(self.input.len(), |n| at + n);
+                let mut line_end = at;
+                while line_end < self.input.len() && !self.is_break_at(line_end) {
+                    line_end += 1;
+                }
                 let line = &self.input[at..line_end];
                 let content = line
                     .iter()
@@ -2393,7 +2409,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             .then_some(at);
                     }
                 }
-                at = line_end + 1;
+                let blen = self.break_len_at(line_end);
+                if blen == 0 {
+                    break;
+                }
+                at = line_end + blen;
             }
             None
         })
@@ -2703,7 +2723,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 .count();
             match rest.get(indent) {
                 None => return false,
-                Some(&b) if is_line_break(b) => {}
+                Some(_) if self.is_break_at(pos + indent) => {}
                 Some(b'#') => {}
                 Some(_) => {
                     return indent != 0
@@ -2711,10 +2731,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             || Self::marker_prefix(rest, b"..."));
                 }
             }
-            pos += rest
-                .iter()
-                .position(|&b| is_line_break(b))
-                .map_or(rest.len(), |at| at + line_break_len(rest, at));
+            let mut next = pos + indent;
+            while next < self.input.len() && !self.is_break_at(next) {
+                next += 1;
+            }
+            pos = next + self.break_len_at(next);
         }
         false
     }
@@ -2735,7 +2756,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while p > 0 && Self::is_inline_whitespace(self.input[p - 1]) {
             p -= 1;
         }
-        (p == 0 || is_line_break(self.input[p - 1])).then_some(pos - p)
+        self.is_line_start_at(p).then_some(pos - p)
     }
 
     /// Whether the line before the one containing `pos` is blank (empty or
@@ -2751,25 +2772,21 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while p > 0 && Self::is_inline_whitespace(self.input[p - 1]) {
             p -= 1;
         }
-        if p == 0 {
+        let break_len = self.prev_break_len_at(p);
+        if break_len == 0 {
             return false;
         }
-        // `p - 1` is the break that ended the previous line. A CRLF counts
-        // once: step back over the `\n` and then over a `\r` if it precedes.
-        let mut q = p - 1;
-        if self.input[q] == b'\n' && q > 0 && self.input[q - 1] == b'\r' {
-            q -= 1;
-        }
+        let q = p - break_len;
         if q == 0 {
             return false;
         }
         // A CRLF after a standalone comment line is a blank line of its own to go-yaml (#5053). The line
         // must be a comment the parser recorded: a `#` line inside a block scalar is its content.
         if q == previous_comment_end {
-            let prev_line_start = self.input[..q]
-                .iter()
-                .rposition(|&b| is_line_break(b))
-                .map_or(0, |i| i + 1);
+            let mut prev_line_start = q;
+            while !self.is_line_start_at(prev_line_start) {
+                prev_line_start -= 1;
+            }
             if crlf_comment_blank_between(self.input, prev_line_start, p) {
                 return true;
             }
@@ -2777,7 +2794,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Walk the previous line backwards; blank iff we reach another break
         // (or the start of input) without meeting content.
         let mut r = q;
-        while r > 0 && !is_line_break(self.input[r - 1]) {
+        while !self.is_line_start_at(r) {
             if !Self::is_inline_whitespace(self.input[r - 1]) {
                 return false;
             }
@@ -3086,16 +3103,34 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     fn start_of_line(&self, at: usize) -> usize {
-        self.input[..at]
-            .iter()
-            .rposition(|&b| matches!(b, b'\n' | b'\r'))
-            .map_or(0, |newline| newline + 1)
+        if !HAS_CR || !self.has_unicode_break {
+            return self.input[..at]
+                .iter()
+                .rposition(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(0, |newline| newline + 1);
+        }
+        let mut p = at;
+        while p > 0 && !self.is_line_start_at(p) {
+            p -= 1;
+        }
+        p
     }
 
     /// `at`, moved back over the blanks and line breaks before it.
     fn trim_blank_end(&self, mut at: usize) -> usize {
-        while at > 0 && self.input[at - 1].is_ascii_whitespace() {
-            at -= 1;
+        while at > 0 {
+            if self.input[at - 1].is_ascii_whitespace() {
+                at -= 1;
+            } else if HAS_CR && self.has_unicode_break {
+                let len = self.prev_break_len_at(at);
+                if len > 0 {
+                    at -= len;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
         at
     }
@@ -3136,14 +3171,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// after comments that none precedes takes this back (#8709).
     fn foot_comment_line(&self, end: usize, at: usize, indent: usize) -> Option<usize> {
         let next_line = |from: usize| {
-            let line_break = self.input[from..at]
-                .iter()
-                .position(|&b| matches!(b, b'\n' | b'\r'))?;
-            let mut next = from + line_break + 1;
-            if self.input[next - 1] == b'\r' && self.input.get(next) == Some(&b'\n') {
-                next += 1;
+            let mut p = from;
+            while p < at && !self.is_break_at(p) {
+                p += 1;
             }
-            Some(next)
+            (p < at).then(|| p + self.break_len_at(p))
         };
         let first_byte = |mut from: usize| {
             while from < at && matches!(self.input[from], b' ' | b'\t') {
@@ -3155,7 +3187,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut line = first;
         let hash = loop {
             match first_byte(line)? {
-                (_, b'\n' | b'\r') => line = next_line(line)?,
+                (pos, _) if self.is_break_at(pos) => line = next_line(line)?,
                 (hash, b'#') => break hash,
                 _ => return None,
             }
@@ -3166,7 +3198,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if line == first && indent == 0 && at == self.input.len() {
             let mut after = next_line(hash);
             while let Some(start) = after {
-                if matches!(first_byte(start), Some((_, b'\n' | b'\r'))) {
+                if matches!(first_byte(start), Some((pos, _)) if self.is_break_at(pos)) {
                     return None;
                 }
                 after = next_line(start);
@@ -3277,14 +3309,66 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// Width in bytes of the line break at `pos`, under this parser's `HAS_CR`
-    /// specialization: [`line_break_len`] when a `\r` may be present, and
-    /// otherwise the one-byte LF answer it collapses to.
+    /// specialization: `0` or `1` (`\n`) when `false`; `1` (`\n`, lone `\r`), `2` (`\r\n`,
+    /// U+0085 NEL), `3` (U+2028 LS, U+2029 PS), or `0` when `true` (#340, #8817).
     #[inline]
     fn break_len_at(&self, pos: usize) -> usize {
-        if HAS_CR {
-            line_break_len(self.input, pos)
-        } else {
+        if !HAS_CR {
             usize::from(self.input.get(pos) == Some(&b'\n'))
+        } else if self.has_unicode_break {
+            super::block_unicode::any_break_len(self.input, pos)
+        } else {
+            line_break_len(self.input, pos)
+        }
+    }
+
+    /// Whether `pos` starts a line break under this parser's `HAS_CR` specialization: `\n` when
+    /// `false`; `\n`, `\r`, and (when `has_unicode_break`) U+0085 (NEL), U+2028 (LS), or U+2029
+    /// (PS) when `true` (#8817).
+    #[inline]
+    fn is_break_at(&self, pos: usize) -> bool {
+        if !HAS_CR {
+            self.input.get(pos) == Some(&b'\n')
+        } else {
+            match self.input.get(pos) {
+                Some(b'\n' | b'\r') => true,
+                Some(0xC2 | 0xE2) if self.has_unicode_break => self.unicode_break_len_at(pos) > 0,
+                _ => false,
+            }
+        }
+    }
+
+    /// Whether `pos` is at the start of a line: `0`, or immediately after a line break (#8817).
+    #[inline]
+    fn is_line_start_at(&self, pos: usize) -> bool {
+        if pos == 0 {
+            return true;
+        }
+        if !HAS_CR {
+            self.input[pos - 1] == b'\n'
+        } else {
+            is_line_break(self.input[pos - 1])
+                || (self.has_unicode_break
+                    && super::block_unicode::ends_with_unicode_break(self.input, pos))
+        }
+    }
+
+    /// Width of the line break ending immediately before `pos`, or 0 (#8817).
+    #[inline]
+    fn prev_break_len_at(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        if !HAS_CR {
+            usize::from(self.input[pos - 1] == b'\n')
+        } else if self.has_unicode_break {
+            super::block_unicode::prev_break_len(self.input, pos)
+        } else {
+            match self.input[pos - 1] {
+                b'\n' if pos >= 2 && self.input[pos - 2] == b'\r' => 2,
+                b'\n' | b'\r' => 1,
+                _ => 0,
+            }
         }
     }
 
@@ -3295,33 +3379,17 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         super::block_unicode::unicode_break_len(self.input, pos)
     }
 
-    /// A Unicode break inside a flow plain scalar (#6214): the tab rule of #6059 reads the lines after
-    /// it, then the break is passed as the content it stays for the fold (#4913). One definition for
-    /// the three flow scanners.
-    fn pass_unicode_break_in_flow_plain(&mut self) -> Result<(), YamlError> {
-        self.reject_tab_in_flow_plain_continuation(self.pos)?;
-        self.advance_by(self.unicode_break_len_at(self.pos));
-        Ok(())
-    }
-
     /// Width of the line break at `pos`, ASCII or Unicode, or 0 (#6214).
     #[inline]
     fn any_break_len_at(&self, pos: usize) -> usize {
-        match self.input.get(pos) {
-            Some(b'\n' | b'\r') => self.break_len_at(pos).max(1),
-            _ => self.unicode_break_len_at(pos),
-        }
+        super::block_unicode::any_break_len(self.input, pos)
     }
 
     /// Whether `pos` starts any line break in go-yaml's sense (`\n`, `\r`, NEL, LS, or PS),
     /// respecting this parser's `HAS_CR` specialization on the ASCII fast path (#8803).
     #[inline]
     fn is_any_break_at(&self, pos: usize) -> bool {
-        match self.input.get(pos) {
-            Some(&b) if Self::is_break(b) => true,
-            Some(0xC2 | 0xE2) => self.unicode_break_len_at(pos) > 0,
-            _ => false,
-        }
+        self.is_break_at(pos)
     }
 
     /// Whether `self.input[start..end]` contains any line break in go-yaml's sense (`\n`, `\r`,
@@ -3329,8 +3397,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     #[inline]
     fn slice_contains_any_break(&self, start: usize, end: usize) -> bool {
         let bytes = &self.input[start..end];
+        if !HAS_CR {
+            return bytes.contains(&b'\n');
+        }
         for (offset, &b) in bytes.iter().enumerate() {
-            if Self::is_break(b)
+            if is_line_break(b)
                 || (matches!(b, 0xC2 | 0xE2) && self.unicode_break_len_at(start + offset) > 0)
             {
                 return true;
@@ -3342,11 +3413,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Is the current position at a line break?
     #[inline]
     fn at_break(&self) -> bool {
-        self.peek().is_some_and(is_line_break)
+        self.is_break_at(self.pos)
     }
 
     /// Is `b` whitespace or a line break?
     #[inline]
+    #[cfg(test)]
     fn is_ws_or_break(b: u8) -> bool {
         matches!(b, b' ' | b'\t') || Self::is_break(b)
     }
@@ -3354,20 +3426,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Does `next` terminate an indicator character — whitespace, a line break,
     /// or end of input?
     ///
-    /// This is the lookahead that separates a *structural* `-`/`?`/`:` from the
-    /// first byte of a plain scalar. It had seventeen inline `matches!` copies
-    /// before #340; one definition means the `HAS_CR` gate has a single place to
-    /// live and the copies cannot drift apart (#106). It also keeps the test off
-    /// its own source line, which a multi-line `matches!` in a match guard turns
-    /// into a coverage region that never reports as executed.
-    ///
-    /// This is the parser's spelling of the terminator set [`super::is_seq_indicator_next`]
-    /// gives the *reader* (#332). It cannot simply call it: the whole point of #340 is that
-    /// the `\r` arm here becomes compile-time gated, and the reader — which indexes into
-    /// text rather than scanning it under a `HAS_CR` specialization — has no such gate. The
-    /// two are therefore pinned by `is_ws_break_or_eoi_agrees_with_is_seq_indicator_next`
-    /// rather than by the compiler; change one acceptance set and that test fails.
+    /// Kept under `#[cfg(test)]` for `is_ws_break_or_eoi_agrees_with_is_seq_indicator_next`;
+    /// parser sites call [`Self::is_ws_break_or_eoi_at`] so U+0085/U+2028/U+2029 line breaks
+    /// terminate indicators as well (#8817).
     #[inline]
+    #[cfg(test)]
     fn is_ws_break_or_eoi(next: Option<u8>) -> bool {
         match next {
             Some(b) => Self::is_ws_or_break(b),
@@ -3375,17 +3438,29 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
     }
 
+    /// Does the byte (or multi-byte sequence) at `pos` terminate an indicator character — inline
+    /// whitespace, a line break (ASCII or Unicode), or end of input (#340, #8817)?
+    #[inline]
+    fn is_ws_break_or_eoi_at(&self, pos: usize) -> bool {
+        match self.input.get(pos) {
+            None | Some(b' ' | b'\t' | b'\n') => true,
+            Some(b'\r') if HAS_CR => true,
+            Some(0xC2 | 0xE2) if HAS_CR && self.has_unicode_break => {
+                self.unicode_break_len_at(pos) > 0
+            }
+            _ => false,
+        }
+    }
+
     /// Consume the line break at the current position, if any.
     ///
-    /// The one deliberate restatement of [`line_break_len`]. Dispatching on the
+    /// The one deliberate restatement of [`Self::break_len_at`]. Dispatching on the
     /// byte keeps the overwhelmingly common LF case at one bounds-checked load
     /// and an increment — exactly what the `if peek() == Some(b'\n') { advance() }`
-    /// it replaced cost. Routing it through `advance_by(line_break_len(..))`
-    /// instead doubled the bounds checks on a per-line path.
+    /// it replaced cost.
     ///
-    /// Because it is a copy, it is pinned to the shared definition by
-    /// `skip_line_break_agrees_with_line_break_len` rather than by the compiler
-    /// (#341). Change one and that test fails.
+    /// Pinned to [`Self::break_len_at`] by `skip_line_break_agrees_with_line_break_len`
+    /// (#341, #8817).
     #[inline]
     fn skip_line_break(&mut self) {
         if !HAS_CR {
@@ -3402,6 +3477,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 if self.input.get(self.pos) == Some(&b'\n') {
                     self.pos += 1;
                 }
+            }
+            Some(0xC2 | 0xE2) if self.has_unicode_break => {
+                self.pos += self.unicode_break_len_at(self.pos);
             }
             _ => {}
         }
@@ -3538,7 +3616,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// closing delimiter, so the main loop can be entered mid-line (#6937).
     #[inline]
     fn at_line_start(&self) -> bool {
-        self.pos == 0 || Self::is_break(self.input[self.pos - 1])
+        self.is_line_start_at(self.pos)
     }
 
     /// Count leading spaces (indentation) at start of a line.
@@ -3587,7 +3665,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     #[inline]
     fn tab_indents_block_structure(&self, line_start: usize) -> bool {
         self.peek() == Some(b'\t')
-            && (line_start == 0 || is_line_break(self.input[line_start - 1]))
+            && self.is_line_start_at(line_start)
             && super::line_is_structural(self.input, self.pos)
     }
 
@@ -3595,7 +3673,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// and nothing else but blanks (#6286, #6295), `None` for any other line.
     fn tab_only_line_indent(&self, line_start: usize) -> Option<usize> {
         let (indent, at) = self.tab_led_blank_prefix(line_start)?;
-        (at >= self.input.len() || is_line_break(self.input[at])).then_some(indent)
+        (at >= self.input.len() || self.is_break_at(at)).then_some(indent)
     }
 
     /// [`Self::tab_only_line_indent`] for a line that goes on to a `#` comment after its blanks (#6342):
@@ -3625,10 +3703,22 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Whether the last plain scalar ends at or before `line_start` with only blank lines between.
     fn plain_scalar_directly_before(&self, line_start: usize) -> bool {
         self.last_plain_scalar.is_some_and(|span| {
-            span.end <= line_start
-                && self.input[span.end..line_start]
-                    .iter()
-                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            if span.end > line_start {
+                return false;
+            }
+            let mut i = span.end;
+            while i < line_start {
+                if Self::is_inline_whitespace(self.input[i]) {
+                    i += 1;
+                } else {
+                    let blen = self.break_len_at(i);
+                    if blen == 0 {
+                        return false;
+                    }
+                    i += blen;
+                }
+            }
+            true
         })
     }
 
@@ -3699,7 +3789,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     fn current_column(&self) -> usize {
         // Find the start of the current line
         let mut line_start = self.pos;
-        while line_start > 0 && !Self::is_break(self.input[line_start - 1]) {
+        while !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
         self.pos - line_start
@@ -3740,7 +3830,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `did not find expected key` (#6288, #6325).
     #[inline]
     fn at_bare_colon(&self) -> bool {
-        self.peek() == Some(b':') && Self::is_ws_break_or_eoi(self.peek_at(1))
+        self.peek() == Some(b':') && self.is_ws_break_or_eoi_at(self.pos + 1)
     }
 
     /// Whether a run of block sequence indicators opens at the cursor and ends at a bare `:`
@@ -3749,14 +3839,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut at = self.pos;
         loop {
             match self.input.get(at) {
-                Some(b'-') if Self::is_ws_break_or_eoi(self.input.get(at + 1).copied()) => {
+                Some(b'-') if self.is_ws_break_or_eoi_at(at + 1) => {
                     at += 1;
                     while matches!(self.input.get(at), Some(b' ' | b'\t')) {
                         at += 1;
                     }
                 }
                 Some(b':') => {
-                    return Self::is_ws_break_or_eoi(self.input.get(at + 1).copied());
+                    return self.is_ws_break_or_eoi_at(at + 1);
                 }
                 _ => return false,
             }
@@ -3801,7 +3891,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             match self.input[i] {
                 b'#' => return true, // Comment starts
                 b' ' => i += 1,
-                b if Self::is_break(b) => return true,
+                _ if self.is_break_at(i) => return true,
                 _ => return false,
             }
         }
@@ -3903,7 +3993,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while input.get(i).is_some_and(|&c| Self::is_inline_whitespace(c)) {
             i += 1;
         }
-        input.get(i) == Some(&b':') && Self::is_ws_break_or_eoi(input.get(i + 1).copied())
+        input.get(i) == Some(&b':') && self.is_ws_break_or_eoi_at(i + 1)
     }
 
     /// Parse the flow collection that is an implicit mapping key (see
@@ -3929,13 +4019,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         match self.peek() {
             Some(b'{' | b'[') => return false,
             // Empty key: `:` at start followed by whitespace/newline/EOF
-            Some(b':') => {
-                let next = self.peek_at(1);
-                if Self::is_ws_break_or_eoi(next) {
-                    return true;
-                }
-                // Colon not followed by whitespace - continue checking
-            }
+            Some(b':') if self.is_ws_break_or_eoi_at(self.pos + 1) => return true,
             _ => {}
         }
 
@@ -3974,24 +4058,17 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 i += 1;
             }
             if i < self.input.len() && self.input[i] == b':' {
-                let next = if i + 1 < self.input.len() {
-                    Some(self.input[i + 1])
-                } else {
-                    None
-                };
-                return Self::is_ws_break_or_eoi(next);
+                return self.is_ws_break_or_eoi_at(i + 1);
             }
             return false;
         }
 
         // Scan for `: ` pattern in unquoted key.
         // Skip any leading Unicode line breaks (U+0085 NEL, U+2028 LS, U+2029 PS) and
-        // leading spaces after them: go-yaml treats a leading NEL before a key as a break
-        // before the entry (`\u{0085}k: 1` is `{"k":1}`, #8703), whereas an internal
-        // Unicode line break inside the key (`a\u{2028}b: 1`, `a\u{0085}b: 1`,
-        // `a\u{2029}b: 1`, `a\u{2028}: 1`) spans lines and cannot be an implicit key
-        // (#8809).
-        while i < self.input.len() && matches!(self.input[i], 0xC2 | 0xE2) {
+        // leading spaces after them when called directly without pre-skipping newlines, while
+        // refusing non-plain token starts (`#`, quotes, flow openers), leading `:` with no key,
+        // and tab indentation after a leading break (#8809, #8817).
+        while HAS_CR && i < self.input.len() && matches!(self.input[i], 0xC2 | 0xE2) {
             let len = self.unicode_break_len_at(i);
             if len == 0 {
                 break;
@@ -4004,18 +4081,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 return false;
             }
         }
+        if i > self.pos && matches!(self.input.get(i), Some(b'#' | b'"' | b'\'' | b'{' | b'[')) {
+            return false;
+        }
         let key_start = i;
 
         while i < self.input.len() {
             match self.input[i] {
                 b':' => {
                     // Check what follows the colon
-                    let next = if i + 1 < self.input.len() {
-                        Some(self.input[i + 1])
-                    } else {
-                        None
-                    };
-                    if Self::is_ws_break_or_eoi(next) {
+                    if self.is_ws_break_or_eoi_at(i + 1) {
                         // A `:` immediately after leading Unicode breaks (`\u{0085}: 1`) has
                         // no key before it; yq refuses it as `did not find expected key`.
                         // (An unprefixed leading `:` was already handled at the top.)
@@ -4023,15 +4098,12 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     i += 1; // Colon not followed by whitespace, continue
                 }
-                // Line ended without finding `: `
-                b if Self::is_break(b) => return false,
-                // #8809: an internal Unicode line break (U+0085 NEL, U+2028 LS, U+2029 PS)
-                // ends the line in go-yaml's sense, so an unquoted implicit key cannot cross it.
-                0xC2 | 0xE2 if self.unicode_break_len_at(i) > 0 => return false,
+                // Line ended without finding `: ` (ASCII or Unicode break, #8809, #8817)
+                _ if self.is_break_at(i) => return false,
                 // #5062: a `#` after a space or tab starts a comment (the s-separate-in-line rule
                 // `parse_unquoted_key` applies, #370/#410), so a `: ` after it is the comment's
                 // (`- a # TODO: x` is the scalar `a`, not a key).
-                b'#' if i > self.pos && matches!(self.input[i - 1], b' ' | b'\t') => return false,
+                b'#' if i > key_start && matches!(self.input[i - 1], b' ' | b'\t') => return false,
                 // Note: " and ' in the middle of a key are allowed (e.g., bla"keks: foo)
                 // Continue scanning past them.
                 _ => i += 1,
@@ -4050,7 +4122,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // scanner rather than `parse_anchor_name`, which errors on
                     // an empty name and would turn this speculative lookahead
                     // into a hard parse failure on `- & x: y`.
-                    self.pos = super::simd::parse_anchor_name(self.input, self.pos + 1);
+                    self.pos = self.scan_anchor_name_end(self.pos + 1);
                     self.skip_inline_whitespace();
                 }
                 Some(b'!') => {
@@ -4078,7 +4150,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let saved_pos = self.pos;
         self.skip_properties_lookahead();
         let other_node = match self.peek() {
-            Some(b'-' | b'?') => Self::is_ws_break_or_eoi(self.peek_at(1)),
+            Some(b'-' | b'?') => self.is_ws_break_or_eoi_at(self.pos + 1),
             Some(b'|' | b'>') => true,
             _ => false,
         };
@@ -4122,13 +4194,34 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Skip to end of line (handles comments).
     ///
-    /// Stops *before* the line break, whichever of the three forms it is, so
-    /// callers can consume it with `skip_line_break` (#324).
+    /// Stops *before* the line break (ASCII or Unicode under `HAS_CR`), so callers can consume it
+    /// with `skip_line_break` (#324, #8817).
     #[inline]
     fn skip_to_eol(&mut self) {
-        while self.pos < self.input.len() && !Self::is_break(self.input[self.pos]) {
+        while self.pos < self.input.len() && !self.is_break_at(self.pos) {
             self.pos += 1;
         }
+    }
+
+    /// Skip a standalone `#` comment line to its end. Inside yq's slurped header
+    /// (`--header-preprocess`), yq splits lines on ASCII `\n` alone (`ReadString('\n')`), so a
+    /// header comment runs past U+0085/U+2028/U+2029 to the next ASCII line break (#8703, #8817)
+    /// while still stopping at a lone `\r` so `# c\rk: 1` never discards data (#4548). Elsewhere,
+    /// stops at any break via [`Self::skip_to_eol`].
+    #[inline]
+    fn skip_comment_to_eol(&mut self) {
+        if HAS_CR
+            && self.yq_header_slurped
+            && (self.documents_started == 0
+                || (self.documents_started == 1 && self.bp_pos == self.document_start_bp_pos))
+            && self.pos < super::yq_header::slurped_header_end(self.input)
+        {
+            while self.pos < self.input.len() && !is_line_break(self.input[self.pos]) {
+                self.pos += 1;
+            }
+            return;
+        }
+        self.skip_to_eol();
     }
 
     /// [`Self::skip_to_eol`] eight bytes at a time, and whether the line it passed held a NEL, LS or PS
@@ -4190,17 +4283,17 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Skip newline and empty/comment lines.
     fn skip_newlines(&mut self) {
         while let Some(b) = self.peek() {
-            if Self::is_break(b) {
+            if self.is_break_at(self.pos) {
                 self.skip_line_break();
             } else if b == b'#' {
                 // Comment line
                 let comment_start = self.pos;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.record_standalone_comment(comment_start, self.pos);
             } else if let Some(at) = self.yq_indented_head_directive() {
                 // #6408: an indented `%YAML` line after the head's `---` is yq's header too.
                 self.pos = at;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.record_standalone_comment(at, self.pos);
             } else if let Some(at) = self.yq_indented_head_marker() {
                 // #6859: an indented `---` in the head is yq's marker, read from the `---` on; the line
@@ -4208,7 +4301,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.pos = at;
                 break;
             } else if b == b'\t'
-                && (self.pos == 0 || Self::is_break(self.input[self.pos - 1]))
+                && self.at_line_start()
                 && self.documents_started <= 1
                 && self.bp_pos == self.document_start_bp_pos
                 && (self.tab_only_line_indent(self.pos).is_some()
@@ -4225,22 +4318,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // aside up to the first content line (`---` / `%YAML 1.2` / `a: 1`), and prints back
                 // as it was written, as a comment does.
                 let start = self.pos;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.record_standalone_comment(start, self.pos);
             } else if b == b' ' {
                 // Check if rest of line is whitespace or comment
                 let start = self.pos;
                 // #6286: a tab-only line go-yaml refuses is left for the line dispatcher to reject.
-                if (start == 0 || Self::is_break(self.input[start - 1]))
-                    && self.tab_only_line_is_refused(start)
-                {
+                if self.is_line_start_at(start) && self.tab_only_line_is_refused(start) {
                     break;
                 }
                 self.skip_inline_whitespace();
                 if self.at_break() || self.peek() == Some(b'#') || self.peek().is_none() {
                     if self.peek() == Some(b'#') {
                         let comment_start = self.pos;
-                        self.skip_to_eol();
+                        self.skip_comment_to_eol();
                         self.record_standalone_comment(comment_start, self.pos);
                     }
                     continue;
@@ -4260,13 +4351,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     }
 
     /// Whether `text` starts with `marker` (`---` or `...`) as a document marker: followed by white space
-    /// (space or tab), a line break, or EOF, and with the three bytes present. The tab is not optional:
-    /// `doc_marker_char` (validate.rs), the strict validator's copy of this same check, already includes
-    /// it, and dropping it meant `---\tfoo` was silently parsed as content instead of a document boundary
-    /// (#434). One rule for [`Self::is_document_start`], [`Self::is_document_end`] and
-    /// [`Self::next_document_has_content`].
+    /// (space or tab), a line break (ASCII or Unicode), or EOF, and with the three bytes present (#434, #8817).
     fn marker_prefix(text: &[u8], marker: &[u8; 3]) -> bool {
-        text.len() >= 3 && text[..3] == marker[..] && Self::is_ws_break_or_eoi(text.get(3).copied())
+        text.len() >= 3
+            && text[..3] == marker[..]
+            && if HAS_CR {
+                super::is_seq_indicator_next_at(text, 3)
+            } else {
+                matches!(text.get(3), None | Some(b' ' | b'\t' | b'\n'))
+            }
     }
 
     /// Check if we're at a document end marker (`...`).
@@ -4291,14 +4384,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Check if there's parseable content on the current line (not just whitespace/comment).
     fn has_content_on_line(&self) -> bool {
-        let mut i = 0;
-        loop {
-            match self.peek_at(i) {
-                Some(b' ' | b'\t') => i += 1,
-                Some(b'\n' | b'\r' | b'#') | None => return false,
+        let mut i = self.pos;
+        while i < self.input.len() {
+            match self.input[i] {
+                b' ' | b'\t' => i += 1,
+                b'#' => return false,
+                _ if self.is_break_at(i) => return false,
                 _ => return true,
             }
         }
+        false
     }
 
     /// Parse content after a document marker on the same line (e.g., `--- >` or `--- value`).
@@ -4368,7 +4463,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if !self.yq_mode || slurped {
             return Ok(());
         }
-        let indicator = Self::is_ws_break_or_eoi(self.peek_at(1));
+        let indicator = self.is_ws_break_or_eoi_at(self.pos + 1);
         let context = match self.peek() {
             Some(b'-') if indicator => "block sequence entries are not allowed in this context",
             Some(b'?') if indicator => "mapping keys are not allowed in this context",
@@ -4560,7 +4655,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // #6408: an indented `%YAML` in the head is yq's header too.
             if let Some(at) = self.yq_indented_head_directive() {
                 self.pos = at;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.skip_line_break();
                 continue;
             }
@@ -4568,7 +4663,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 break;
             }
             skipped = true;
-            if !self.input[self.pos..].starts_with(b"%YAML") {
+            let is_yaml_directive = self.input[self.pos..].starts_with(b"%YAML");
+            if !is_yaml_directive {
                 self.saw_non_header_directive = true;
             }
             if self.yq_mode {
@@ -4583,7 +4679,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.pending_tag_prefixes.push(declared);
                 }
             }
-            self.skip_to_eol();
+            if is_yaml_directive {
+                self.skip_comment_to_eol();
+            } else {
+                self.skip_to_eol();
+            }
             self.skip_line_break();
         }
         Ok(skipped)
@@ -4632,13 +4732,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.input[start..].starts_with(b"%YAML")
             && self.documents_started == 0
             && !self.saw_non_header_directive
+            && self.yq_header_slurped
         {
             return Ok(());
         }
-        let line_end = self.input[start..]
-            .iter()
-            .position(|&b| Self::is_break(b))
-            .map_or(self.input.len(), |n| start + n);
+        let mut line_end = start;
+        while line_end < self.input.len() && !self.is_break_at(line_end) {
+            line_end += 1;
+        }
         let line = &self.input[start..line_end];
         let refuse = |at: usize, why: &'static str| Err(self.err_unexpected_char(start + at, why));
         let is_blank = |b: u8| b == b' ' || b == b'\t';
@@ -4781,21 +4882,21 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// rejecting that case (`Y79Y/000`).
     fn skip_directive_gap_whitespace(&mut self) -> Result<(), YamlError> {
         while let Some(b) = self.peek() {
-            if is_line_break(b) {
+            if self.is_break_at(self.pos) {
                 self.skip_line_break();
             } else if b == b'#' {
                 // The second whole-line-comment funnel (#798): a comment
                 // before the first `---` of a document *with* directives is
                 // consumed here and never reaches `skip_newlines`.
                 let comment_start = self.pos;
-                self.skip_to_eol();
+                self.skip_comment_to_eol();
                 self.record_standalone_comment(comment_start, self.pos);
             } else if b == b' ' || b == b'\t' {
                 let start = self.pos;
                 // #6295: after a `...` the gap is not yq's header (its slurp only takes the head of the
                 // input), so a tab-only line there is go-yaml's refused one, not an empty line.
                 if self.documents_started >= 1
-                    && (start == 0 || Self::is_break(self.input[start - 1]))
+                    && self.is_line_start_at(start)
                     && self.tab_only_line_indent(start).is_some()
                 {
                     return Err(YamlError::TabIndentation {
@@ -4807,7 +4908,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 if self.at_break() || self.peek() == Some(b'#') || self.peek().is_none() {
                     if self.peek() == Some(b'#') {
                         let comment_start = self.pos;
-                        self.skip_to_eol();
+                        self.skip_comment_to_eol();
                         self.record_standalone_comment(comment_start, self.pos);
                     }
                     continue;
@@ -4977,17 +5078,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // of this same boundary) already stopped there - eval and
                         // locate disagreed on the same node (#434, same shape as
                         // #370).
-                        if Self::is_ws_break_or_eoi(self.peek_at(1)) {
+                        if self.is_ws_break_or_eoi_at(self.pos + 1) {
                             break;
                         }
                         self.advance();
                     }
-                    b if Self::is_break(b) => break,
+                    _ if self.is_break_at(self.pos) => break,
                     _ => {
                         // SIMD/broadword fast-path: skip long runs of regular characters
                         // Only use SIMD if we have enough remaining bytes to justify overhead
+                        // (and never when the input holds a Unicode line break, #8817).
                         #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
-                        if self.input.len() - self.pos >= 32 {
+                        if (!HAS_CR || !self.has_unicode_break) && self.input.len() - self.pos >= 32
+                        {
                             if let Some(skip) = self.skip_unquoted_simd(start) {
                                 self.advance_by(skip);
                                 continue;
@@ -5037,14 +5140,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
             // If empty line (just whitespace then newline), skip it and continue
             // This includes lines with only spaces, tabs, or a mix
-            if Self::is_break(next_char) || next_char == b'\t' {
+            if self.is_break_at(lookahead) || next_char == b'\t' {
                 // Check if rest of line is whitespace
                 let mut check_pos = lookahead;
                 while check_pos < self.input.len() && matches!(self.input[check_pos], b' ' | b'\t')
                 {
                     check_pos += 1;
                 }
-                if check_pos >= self.input.len() || Self::is_break(self.input[check_pos]) {
+                if check_pos >= self.input.len() || self.is_break_at(check_pos) {
                     // #6286: a line holding a tab, at a column no deeper than the block that owns
                     // this scalar, is not an empty line to go-yaml: it stops the scalar and the
                     // line is refused (`found a tab character that violates indentation`).
@@ -5131,10 +5234,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && next_indent == 0
                 && lookahead + 2 < self.input.len()
                 && matches!(&self.input[lookahead..lookahead + 3], b"---" | b"...")
-                && matches!(
-                    self.input.get(lookahead + 3),
-                    Some(b' ' | b'\t' | b'\n' | b'\r') | None
-                );
+                && self.is_ws_break_or_eoi_at(lookahead + 3);
 
             // At document root, same-indent continues the scalar (YAML spec 7.4).
             // Inside containers, must be more indented than start.
@@ -5144,8 +5244,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 && next_char != b'#'
                 && !sequence_indicator_is_block_structure
                 && !is_document_marker
-                && !(next_char == b':'
-                    && Self::is_ws_break_or_eoi(self.input.get(lookahead + 1).copied()))
+                && !(next_char == b':' && self.is_ws_break_or_eoi_at(lookahead + 1))
             {
                 // Continue to next line
                 self.skip_line_break();
@@ -5205,7 +5304,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             match b {
                 b':' => {
                     // Check for colon + whitespace or colon + line break
-                    if Self::is_ws_break_or_eoi(self.peek_at(1)) {
+                    if self.is_ws_break_or_eoi_at(self.pos + 1) {
                         break;
                     }
                     // Colon not followed by whitespace is part of the key
@@ -5225,7 +5324,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     self.advance();
                 }
-                b if Self::is_break(b) => {
+                _ if self.is_break_at(self.pos) => {
                     // Key without colon
                     return Err(YamlError::KeyWithoutValue {
                         offset: start,
@@ -5235,7 +5334,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 _ => {
                     // SIMD/broadword fast-path: skip long runs of regular characters
                     #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
-                    if self.input.len() - self.pos >= 32 {
+                    if (!HAS_CR || !self.has_unicode_break) && self.input.len() - self.pos >= 32 {
                         if let Some(skip) = self.skip_unquoted_simd(start) {
                             self.advance_by(skip);
                             continue;
@@ -5605,7 +5704,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
 
         // Check for nested sequence: `- - item` (sequence item containing a sequence)
-        if self.peek() == Some(b'-') && Self::is_ws_break_or_eoi(self.peek_at(1)) {
+        if self.peek() == Some(b'-') && self.is_ws_break_or_eoi_at(self.pos + 1) {
             // Nested sequence - the item value is another sequence.
             // Use the actual column position of the nested `-` as the indent.
             // This ensures that subsequent items at the same column (like `- d` after `- c`)
@@ -5620,13 +5719,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.parse_sequence_item(nested_indent)?;
             // Don't close the outer item - it will be closed when we return
             // to a lower indent level.
-        } else if self.peek() == Some(b'?')
-            // Tab included: the sibling `-` check just above uses the same
-            // 4-way terminator set; this one dropped the tab, so `?\tkey`
-            // fell through to being parsed as a plain scalar instead of an
-            // explicit key (#434).
-            && matches!(self.peek_at(1), Some(b' ' | b'\t' | b'\n' | b'\r') | None)
-        {
+        } else if self.peek() == Some(b'?') && self.is_ws_break_or_eoi_at(self.pos + 1) {
             // Explicit key as the item's value: `- ? k` / `  : v` (#339).
             //
             // Routed through the same `parse_explicit_key` the mapping-level
@@ -5955,7 +6048,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let line_start = self.pos;
             self.advance_by(next_indent);
             let is_sequence =
-                matches!(self.peek(), Some(b'-')) && Self::is_ws_break_or_eoi(self.peek_at(1));
+                matches!(self.peek(), Some(b'-')) && self.is_ws_break_or_eoi_at(self.pos + 1);
             self.pos = line_start;
             next_indent < indent
                 || (next_indent == indent && !is_sequence && !self.header_at_indent(next_indent))
@@ -5977,20 +6070,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     #[inline]
     fn next_line_settles_value_is_null(&self, indent: usize) -> Option<bool> {
         let mut p = self.pos;
-        let Some(&b) = self.input.get(p) else {
+        if p >= self.input.len() {
             return Some(true);
-        };
-        if !Self::is_break(b) {
+        }
+        let blen = self.break_len_at(p);
+        if blen == 0 {
             return None;
         }
-        p += 1;
-        if b == b'\r' && self.input.get(p) == Some(&b'\n') {
-            p += 1;
-        }
+        p += blen;
         let spaces = super::simd::count_leading_spaces(self.input, p);
         match self.input.get(p + spaces) {
             // A block scalar header at the indent is the value, as `following_value_is_null` has it.
-            Some(&b) if !Self::is_break(b) && b != b'#' && b != b'\t' => {
+            Some(&b) if !self.is_break_at(p + spaces) && b != b'#' && b != b'\t' => {
                 Some(spaces < indent || (spaces == indent && !Self::opens_block_scalar(b)))
             }
             None if spaces == 0 => Some(true),
@@ -6071,27 +6162,27 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut p = self.pos;
         // The first line below that is neither blank nor a comment.
         let (line_start, spaces) = loop {
-            while self.input.get(p).is_some_and(|&b| !Self::is_break(b)) {
+            while p < self.input.len() && !self.is_break_at(p) {
                 p += 1;
             }
-            if self.input.get(p).is_none() {
+            if p >= self.input.len() {
                 return false;
             }
-            p += line_break_len(self.input, p);
+            p += self.break_len_at(p);
             let spaces = super::simd::count_leading_spaces(self.input, p);
             match self.input.get(p + spaces) {
                 Some(b'#') => p += spaces,
-                Some(&b) if Self::is_break(b) => p += spaces,
+                Some(_) if self.is_break_at(p + spaces) => p += spaces,
                 _ => break (p + spaces, spaces),
             }
         };
         if spaces <= indent || !matches!(self.input.get(line_start), Some(b'&' | b'!')) {
             return false;
         }
-        let line_end = self.input[line_start..]
-            .iter()
-            .position(|&b| Self::is_break(b))
-            .map_or(self.input.len(), |at| line_start + at);
+        let mut line_end = line_start;
+        while line_end < self.input.len() && !self.is_break_at(line_end) {
+            line_end += 1;
+        }
         if !only_node_properties(&self.input[line_start..line_end]) {
             return false;
         }
@@ -6251,7 +6342,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let saved_pos = self.pos;
                 self.advance_by(next_indent);
                 let is_sequence_indicator =
-                    matches!(self.peek(), Some(b'-')) && Self::is_ws_break_or_eoi(self.peek_at(1));
+                    matches!(self.peek(), Some(b'-')) && self.is_ws_break_or_eoi_at(self.pos + 1);
                 // A block scalar header at the key's own indent is the key's value (see
                 // `parse_mapping_entry`): `- a:` / `  |` / `    t` is `[{"a": "t\n"}]`.
                 let is_block_scalar_header = self.peek().is_some_and(Self::opens_block_scalar);
@@ -6301,7 +6392,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // into the plain scalar below.
                     self.parse_alias()?;
                 }
-                Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+                Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Block sequence indicator inline with a compact mapping's own
                     // value (`- a: - x`): the same invalid-but-common shape #325
                     // fixed for a top-level mapping value, one level deeper. This
@@ -6403,8 +6494,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.pos
         } else if self.peek() == Some(b':') {
             // Empty key - check that it's followed by proper terminator
-            let next = self.peek_at(1);
-            if Self::is_ws_break_or_eoi(next) {
+            if self.is_ws_break_or_eoi_at(self.pos + 1) {
                 // Empty key case - key length is 0, don't advance yet
                 self.pos
             } else {
@@ -6490,7 +6580,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.advance_by(next_indent);
             let next_char = self.peek();
             let is_sequence_indicator =
-                matches!(next_char, Some(b'-')) && Self::is_ws_break_or_eoi(self.peek_at(1));
+                matches!(next_char, Some(b'-')) && self.is_ws_break_or_eoi_at(self.pos + 1);
             // A line that starts with `|` or `>` is a block scalar header: it cannot be a key, so at the
             // key's own indent it is the key's value, as a sequence is (`a:` / `|` / `  x` is
             // `{"a": "x\n"}` in yq). It used to read only because the null written for it sat on the
@@ -6533,14 +6623,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
             // Check if this is a nested structure or a plain scalar value
             match self.peek() {
-                Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+                Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Sequence - will be handled by main loop
                     self.pos = saved_pos;
                     return Ok(());
                 }
                 // Tab included: the sibling `-` check just above uses the
                 // same 4-way terminator set (#434).
-                Some(b'?') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+                Some(b'?') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Explicit key - will be handled by main loop
                     self.pos = saved_pos;
                     return Ok(());
@@ -6666,7 +6756,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let is_sequence_at_same_indent = {
                     // Skip past indent spaces to check what follows (SIMD accelerated)
                     self.skip_spaces_simd();
-                    matches!(self.peek(), Some(b'-')) && Self::is_ws_break_or_eoi(self.peek_at(1))
+                    matches!(self.peek(), Some(b'-')) && self.is_ws_break_or_eoi_at(self.pos + 1)
                 };
                 // Restore position after checking
                 self.pos = pos_before_check;
@@ -6711,7 +6801,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 return Ok(());
             }
             match self.peek() {
-                Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+                Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Block sequence indicator inline with the mapping key (`a: - x`).
                     // This is invalid YAML (test-suite case 5U3A: a block sequence may
                     // not begin on the same line as its parent mapping key), and the
@@ -6878,7 +6968,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // the value `v`, #6370), not a sibling of the `?`: a `-` cannot be one.
             let key_sequence_at_indicator_column = next_indent == indent
                 && next_char == Some(b'-')
-                && Self::is_ws_break_or_eoi(self.input.get(saved_pos + next_indent + 1).copied());
+                && self.is_ws_break_or_eoi_at(saved_pos + next_indent + 1);
 
             // A block scalar header at the `?`'s own column is the key's content too (`?⏎|⏎  t` is
             // the key `t⏎` in yq, #6553), where any other scalar there is the next entry.
@@ -6892,9 +6982,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // Next content is at same or lower indent
                 if next_char == Some(b':')
                     && (next_indent == indent)
-                    && Self::is_ws_break_or_eoi(
-                        self.input.get(saved_pos + next_indent + 1).copied(),
-                    )
+                    && self.is_ws_break_or_eoi_at(saved_pos + next_indent + 1)
                 {
                     // `: value` at same indent - empty key (null), value follows
                     // Emit empty key node using the position after `?`
@@ -6953,7 +7041,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // site still hand-rolled a 3-way match missing the tab, so
             // `? -\ta\n  -\tb\n: value` fell through to being parsed as a plain
             // scalar key `-\ta` instead of a sequence key (#434).
-            Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 // `? &t - x`, `? -⇥x`: refused as everywhere else (#6414).
                 self.reject_misplaced_sequence_indicator()?;
                 // Sequence as key - open key node and let sequence parsing continue
@@ -7045,7 +7133,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         ));
                     }
                     // Parse item value
-                    if self.peek() == Some(b'?') && Self::is_ws_break_or_eoi(self.peek_at(1)) {
+                    if self.peek() == Some(b'?') && self.is_ws_break_or_eoi_at(self.pos + 1) {
                         // `? - ? x`: the first item is a compact mapping whose first entry is an
                         // explicit key of its own (#6340), as the node after `? ` is (#6322): the
                         // outer key waits behind the inner one's. A later item is dispatched by
@@ -7077,7 +7165,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // `{"": "c"}`, where this used to read the plain scalar `? a`). The inner `?` is the
             // key now waiting for a value; the outer one waits behind it until the inner mapping
             // closes ([`Self::pending_explicit_key_below`]).
-            Some(b'?') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'?') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 self.parse_nested_explicit_key(key_has_properties, Some(owner_depth))?;
                 return Ok(());
             }
@@ -7282,7 +7370,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut found = false;
         while matches!(self.peek(), Some(b'&' | b'!')) {
             let end = if self.peek() == Some(b'&') {
-                super::simd::parse_anchor_name(self.input, self.pos + 1)
+                self.scan_anchor_name_end(self.pos + 1)
             } else {
                 scan_tag_extent(self.input, self.pos).0
             };
@@ -7291,7 +7379,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             self.pos = end;
             self.skip_inline_whitespace();
-            found = self.peek() == Some(b'?') && Self::is_ws_break_or_eoi(self.peek_at(1));
+            found = self.peek() == Some(b'?') && self.is_ws_break_or_eoi_at(self.pos + 1);
         }
         self.pos = saved;
         found
@@ -7303,7 +7391,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// `? x` (#6379). A property between the two (`key: &a ? x`) does not change it, and `?x` and `?? x`
     /// stay plain scalars.
     fn reject_explicit_key_after_implicit_key(&self) -> Result<(), YamlError> {
-        if self.peek() == Some(b'?') && Self::is_ws_break_or_eoi(self.peek_at(1)) {
+        if self.peek() == Some(b'?') && self.is_ws_break_or_eoi_at(self.pos + 1) {
             return Err(
                 self.err_unexpected_char(self.pos, "mapping keys are not allowed in this context")
             );
@@ -7470,7 +7558,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             return Ok(());
         }
         match self.peek() {
-            Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 // Sequence as value. Routed through the shared sequence-item
                 // parser rather than an inlined copy of its dispatch, so anchor
                 // handling (#328) and every future fix land here too — this was
@@ -7485,7 +7573,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // Properties on the line before it (`: &t ? x`) are refused by yq (`mapping key is not
             // allowed in this context`), which a property on a compact mapping's own first entry
             // is not.
-            Some(b'?') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'?') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 self.parse_nested_explicit_key(had_property, None)?;
             }
             _ if self.looks_like_mapping_entry() => {
@@ -7608,10 +7696,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// comment; a plain scalar's own bytes run to the cursor, and a `#` it touches is content.
     fn reject_content_after_scalar(&self, quoted: bool) -> Result<(), YamlError> {
         // The common case: the scalar ends the line.
-        match self.peek() {
-            None => return Ok(()),
-            Some(b) if Self::is_break(b) => return Ok(()),
-            Some(_) => {}
+        if self.pos >= self.input.len() || self.is_break_at(self.pos) {
+            return Ok(());
         }
         let mut i = self.pos;
         while self
@@ -7623,7 +7709,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         match self.input.get(i) {
             None => Ok(()),
-            Some(&b) if Self::is_break(b) => Ok(()),
+            Some(_) if self.is_break_at(i) => Ok(()),
             // A comment, which only counts after a blank, or straight after a closing quote.
             Some(b'#')
                 if quoted
@@ -7687,7 +7773,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.set_bp_text_end(self.pos);
                 self.write_bp_close();
             }
-            Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 // Inline sequence item - this creates a nested sequence.
                 //
                 // This arm used to be a no-op on the theory that "the caller already
@@ -7742,6 +7828,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // Skip comment to end of line
                     self.skip_to_eol();
                 }
+                0xC2 | 0xE2 if HAS_CR && self.has_unicode_break => {
+                    let len = self.unicode_break_len_at(self.pos);
+                    if len == 0 {
+                        break;
+                    }
+                    self.pos += len;
+                }
                 _ => break,
             }
         }
@@ -7765,6 +7858,14 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 b'\n' | b'\r' => {
                     same_line = false;
                     self.advance();
+                }
+                0xC2 | 0xE2 if HAS_CR && self.has_unicode_break => {
+                    let len = self.unicode_break_len_at(self.pos);
+                    if len == 0 {
+                        break;
+                    }
+                    same_line = false;
+                    self.pos += len;
                 }
                 b'#' => {
                     let start = self.pos;
@@ -7797,9 +7898,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if !self.flow_own_comments.is_empty() {
             return CommaLine::Drop;
         }
-        let starts_line = self.input[element_end.min(comma_pos)..comma_pos]
-            .iter()
-            .any(|&b| Self::is_break(b));
+        let starts_line = self.slice_contains_any_break(element_end.min(comma_pos), comma_pos);
         // Looked up for a comma that starts a line only, which keeps the map off the common path.
         if starts_line
             && owner.is_some_and(|bp| self.comments.get(&bp).is_some_and(|c| !c.line.is_empty()))
@@ -7869,7 +7968,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 let name_end = if is_alias {
                     self.alias_name_end(name_start)
                 } else {
-                    simd::parse_anchor_name(self.input, name_start)
+                    self.scan_anchor_name_end(name_start)
                 };
                 if name_end == name_start {
                     // Empty name - not a valid anchor/alias; let the real parse
@@ -7981,23 +8080,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while i < self.input.len() {
             match self.input[i] {
                 b',' | b']' | b'}' | b'\n' | b'\r' => return false,
+                0xC2 | 0xE2 if HAS_CR && self.unicode_break_len_at(i) > 0 => return false,
                 b':' => {
-                    let next = if i + 1 < self.input.len() {
-                        Some(self.input[i + 1])
-                    } else {
-                        None
-                    };
                     // In flow context, colon must be followed by a blank, a line break,
                     // end-of-input or a flow indicator to be the pair's colon. The break
                     // is the same stop `parse_flow_unquoted_value` makes (#1960), so the
                     // two agree on `[a:\n 1]`; any other `:` is key content (`[x:y: 1]`).
-                    if Self::is_ws_break_or_eoi(next) {
+                    if self.is_ws_break_or_eoi_at(i + 1) {
                         return true;
                     }
                     // #4558: a `:` straight before a flow indicator is key content in yq, not
                     // the pair's colon (`[a:]` is the one item `a:`, `{a:}` the key `a:`), so
                     // the item is not a pair.
-                    if matches!(next, Some(b',' | b']' | b'}')) {
+                    if matches!(self.input.get(i + 1), Some(b',' | b']' | b'}')) {
                         return false;
                     }
                     i += 1;
@@ -8010,7 +8105,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
     /// Check if we're looking at an explicit key indicator `?` in flow context
     fn looks_like_explicit_flow_key(&self) -> bool {
-        self.peek() == Some(b'?') && Self::is_ws_break_or_eoi(self.peek_at(1))
+        self.peek() == Some(b'?') && self.is_ws_break_or_eoi_at(self.pos + 1)
     }
 
     /// Parse the key node of an explicit flow entry, with the `? ` indicator and the
@@ -8345,13 +8440,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     return Ok(());
                 }
                 b if Self::is_inline_whitespace(b) => i += 1,
-                b if Self::is_break(b) => {
+                _ if self.is_break_at(i) => {
                     self.pos = i;
                     return Ok(());
                 }
-                b':' if permit_colon_terminator
-                    && Self::is_ws_break_or_eoi(self.input.get(i + 1).copied()) =>
-                {
+                b':' if permit_colon_terminator && self.is_ws_break_or_eoi_at(i + 1) => {
                     return Ok(());
                 }
                 _ => break,
@@ -8462,7 +8555,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // #4558: an item that opens with a `:` and a blank (`[: x]`, `[a, : x]`) is an empty
             // key yq rejects ("did not find expected node content"); a `:` straight before
             // anything else is item text (`[:]`, `[:x]`).
-            if self.peek() == Some(b':') && Self::is_ws_break_or_eoi(self.peek_at(1)) {
+            if self.peek() == Some(b':') && self.is_ws_break_or_eoi_at(self.pos + 1) {
                 return Err(self.err_unexpected_char(self.pos, "expected value in flow sequence"));
             }
 
@@ -8825,7 +8918,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.skip_flow_whitespace();
                 self.parse_flow_node_properties()?;
             } else if self.peek() == Some(b':')
-                && (first_entry || Self::is_ws_break_or_eoi(self.peek_at(1)))
+                && (first_entry || self.is_ws_break_or_eoi_at(self.pos + 1))
             {
                 // #4558: yq rejects an empty key -- the first entry opening with `:` (`{: x}`,
                 // `{:x}`, `{:}`), or any entry opening with `:` and a blank (`{a: 1, : x}`). A
@@ -8989,7 +9082,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while let Some(b) = self.peek() {
             match b {
                 b',' | b'}' | b']' => break,
-                b':' if Self::is_ws_break_or_eoi(self.peek_at(1)) => break,
+                b':' if self.is_ws_break_or_eoi_at(self.pos + 1) => break,
                 // #4558: a `:` straight before a flow indicator is part of the key, as in
                 // yq (`{a:}` is the key `a:` with no value), like any other `:` that is not
                 // followed by a blank.
@@ -9008,15 +9101,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     self.advance();
                 }
-                // #6214: a Unicode break (NEL, LS, PS) ends a line for go-yaml as `\n` does, so the tab
-                // rule reads the lines after it. It stays content for the fold (#4913).
-                0xC2 | 0xE2 if self.unicode_break_len_at(self.pos) > 0 => {
-                    self.pass_unicode_break_in_flow_plain()?;
-                }
-                b'\n' | b'\r' => {
+                _ if self.is_break_at(self.pos) => {
                     self.reject_tab_in_flow_plain_continuation(self.pos)?;
                     // Multiline key - check if next line continues the key
-                    // Skip the line break (CRLF counts as the one break it is)
+                    // Skip the line break (CRLF, NEL, LS, PS each count as one break)
                     let mut lookahead = self.pos + self.break_len_at(self.pos);
                     // Skip leading whitespace on next line
                     while lookahead < self.input.len()
@@ -9026,16 +9114,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     // Check what follows
                     if lookahead >= self.input.len()
-                        || matches!(self.input[lookahead], b':' | b',' | b'}' | b']')
+                        || matches!(self.input[lookahead], b':' | b',' | b'}' | b']' | b'#')
                     {
-                        // Delimiter or EOF - stop key here
+                        // Delimiter, comment, or EOF - stop key here
                         break;
                     }
                     // Continue parsing on next line
-                    self.advance(); // Skip newline char(s)
-                    if self.peek() == Some(b'\n') {
-                        self.advance();
-                    }
+                    self.skip_line_break();
                     // Skip leading whitespace
                     while matches!(self.peek(), Some(b' ' | b'\t')) {
                         self.advance();
@@ -9044,19 +9129,15 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 b' ' | b'\t' => {
                     // Check if whitespace is followed by a delimiter
                     let mut lookahead = self.pos + 1;
-                    // #4558: a `:` is the pair's indicator only when a blank, a break or the end
-                    // follows it; before a flow indicator it is key content (`{a :}` is `a :`).
-                    let colon_ends_key = |at: usize| {
-                        self.input[at] == b':'
-                            && Self::is_ws_break_or_eoi(self.input.get(at + 1).copied())
-                    };
                     // Each continuing arm below moves to the end of the blank run in one step: the
                     // arm then re-entered at every blank of it and scanned the rest of the run again,
                     // so a long run of blanks cost the square of its length.
                     while lookahead < self.input.len() {
                         match self.input[lookahead] {
                             b' ' | b'\t' => lookahead += 1,
-                            b':' if !colon_ends_key(lookahead) => {
+                            // #4558: a `:` is the pair's indicator only when a blank, a break or the end
+                            // follows it; before a flow indicator it is key content (`{a :}` is `a :`).
+                            b':' if !self.is_ws_break_or_eoi_at(lookahead + 1) => {
                                 self.pos = lookahead;
                                 break;
                             }
@@ -9064,9 +9145,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                                 // Whitespace before delimiter - stop here
                                 break;
                             }
-                            b'\n' | b'\r' => {
+                            _ if self.is_break_at(lookahead) => {
                                 // A line break after the blanks: whether the next line continues
-                                // the key is the `\n`/`\r` arm's to say, so walk on to it. Ending
+                                // the key is the break arm's to say, so walk on to it. Ending
                                 // the key here refused `{a ` / ` b}` where yq reads `"a b"` (#6949);
                                 // the explicit-key scanner does the same (#402).
                                 self.pos = lookahead;
@@ -9080,7 +9161,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         }
                     }
                     if lookahead == self.input.len()
-                        || (self.input[lookahead] == b':' && colon_ends_key(lookahead))
+                        || (self.input[lookahead] == b':'
+                            && self.is_ws_break_or_eoi_at(lookahead + 1))
                         || matches!(self.input[lookahead], b',' | b'}' | b']')
                     {
                         break;
@@ -9138,7 +9220,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while let Some(b) = self.peek() {
             match b {
                 b',' | b'}' | b']' => break,
-                b':' if Self::is_ws_break_or_eoi(self.peek_at(1)) => break,
+                b':' if self.is_ws_break_or_eoi_at(self.pos + 1) => break,
                 b'#' => {
                     // # is a comment if preceded by whitespace, or by a line break: the scan steps over a
                     // blank line's two breaks at once, so a `#` that opens the line after one has the
@@ -9148,15 +9230,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     self.advance();
                 }
-                // #6214: a Unicode break (NEL, LS, PS) ends a line for go-yaml as `\n` does, so the tab
-                // rule reads the lines after it. It stays content for the fold (#4913).
-                0xC2 | 0xE2 if self.unicode_break_len_at(self.pos) > 0 => {
-                    self.pass_unicode_break_in_flow_plain()?;
-                }
-                b'\n' | b'\r' => {
+                _ if self.is_break_at(self.pos) => {
                     self.reject_tab_in_flow_plain_continuation(self.pos)?;
                     // Multiline value - check if next line continues the value
-                    // Skip the line break (CRLF counts as the one break it is)
+                    // Skip the line break (CRLF, NEL, LS, PS each count as one break)
                     let mut lookahead = self.pos + self.break_len_at(self.pos);
                     // Skip leading whitespace on next line
                     while lookahead < self.input.len()
@@ -9173,16 +9250,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     // A continuation line opening with `: ` is a value indicator, not
                     // scalar content (#1960): `{a: 1\n b\n : 2}` is an error in yq.
-                    if self.input[lookahead] == b':'
-                        && Self::is_ws_break_or_eoi(self.input.get(lookahead + 1).copied())
-                    {
+                    if self.input[lookahead] == b':' && self.is_ws_break_or_eoi_at(lookahead + 1) {
                         break;
                     }
                     // Continue parsing on next line
-                    self.advance(); // Skip \r if present
-                    if self.peek() == Some(b'\n') {
-                        self.advance();
-                    }
+                    self.skip_line_break();
                     // Skip leading whitespace
                     while matches!(self.peek(), Some(b' ' | b'\t')) {
                         self.advance();
@@ -9201,7 +9273,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// definition for a flow value, a key and an explicit key (#6941); any other `#` is content.
     #[inline]
     fn flow_hash_starts_comment(&self, start: usize) -> bool {
-        self.pos > start && matches!(self.input[self.pos - 1], b' ' | b'\t' | b'\n' | b'\r')
+        self.pos > start
+            && (matches!(self.input[self.pos - 1], b' ' | b'\t')
+                || self.prev_break_len_at(self.pos) > 0)
     }
 
     /// Where a flow plain scalar that began at `start` and was scanned up to the cursor ends: the
@@ -9295,9 +9369,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// where this read `- x` as the text (#6413).
     fn reject_unstartable_flow_plain_at(&self, at: usize) -> Result<(), YamlError> {
         self.reject_unstartable_plain_at(at)?;
-        if self.input.get(at) == Some(&b'-')
-            && Self::is_ws_break_or_eoi(self.input.get(at + 1).copied())
-        {
+        if self.input.get(at) == Some(&b'-') && self.is_ws_break_or_eoi_at(at + 1) {
             return Err(self.err_unexpected_char(
                 at,
                 "block sequence entries are not allowed in this context",
@@ -9412,21 +9484,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // Only stop at `: ` or `:\n` or `:` at end. A flow indicator after
                     // the colon does *not* stop the key (#402) — `,`/`}`/`]` end it on
                     // their own arm, one byte later, with the colon kept.
-                    if Self::is_ws_break_or_eoi(self.peek_at(1)) {
+                    if self.is_ws_break_or_eoi_at(self.pos + 1) {
                         break;
                     }
                     // Colon not followed by space - include it in the key
                     self.advance();
                 }
-                // #6214: a Unicode break (NEL, LS, PS) ends a line for go-yaml as `\n` does, so the tab
-                // rule reads the lines after it. It stays content for the fold (#4913).
-                0xC2 | 0xE2 if self.unicode_break_len_at(self.pos) > 0 => {
-                    self.pass_unicode_break_in_flow_plain()?;
-                }
-                b'\n' | b'\r' => {
+                _ if self.is_break_at(self.pos) => {
                     self.reject_tab_in_flow_plain_continuation(self.pos)?;
                     // Multiline key - check if next line continues the key
-                    // Skip the line break (CRLF counts as the one break it is)
+                    // Skip the line break (CRLF, NEL, LS, PS each count as one break)
                     let mut lookahead = self.pos + self.break_len_at(self.pos);
                     // Skip leading whitespace on next line
                     while lookahead < self.input.len()
@@ -9436,16 +9503,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     }
                     // Check what follows
                     if lookahead >= self.input.len()
-                        || matches!(self.input[lookahead], b',' | b'}' | b']')
+                        || matches!(self.input[lookahead], b',' | b'}' | b']' | b'#')
                     {
-                        // Delimiter or EOF - stop key here
+                        // Delimiter, comment, or EOF - stop key here
                         break;
                     }
                     // Check for `: ` on next line (explicit value indicator)
-                    if lookahead + 1 < self.input.len()
-                        && self.input[lookahead] == b':'
-                        && Self::is_ws_or_break(self.input[lookahead + 1])
-                    {
+                    if self.input[lookahead] == b':' && self.is_ws_break_or_eoi_at(lookahead + 1) {
                         // Explicit value indicator - stop key here
                         break;
                     }
@@ -9453,10 +9517,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // indicator — the key continues onto that line and keeps the colon,
                     // so `[? k\n  :, x]` keys on `k :` (#402).
                     // Continue parsing on next line
-                    self.advance(); // Skip newline char(s)
-                    if self.peek() == Some(b'\n') {
-                        self.advance();
-                    }
+                    self.skip_line_break();
                     // Skip leading whitespace
                     while matches!(self.peek(), Some(b' ' | b'\t')) {
                         self.advance();
@@ -9475,12 +9536,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             b':' => {
                                 // Check if colon is followed by space/end. A flow
                                 // indicator after it keeps the key going (#402).
-                                let after_colon = if lookahead + 1 < self.input.len() {
-                                    Some(self.input[lookahead + 1])
-                                } else {
-                                    None
-                                };
-                                if Self::is_ws_break_or_eoi(after_colon) {
+                                if self.is_ws_break_or_eoi_at(lookahead + 1) {
                                     // Whitespace before `: ` - stop here
                                     break;
                                 }
@@ -9619,14 +9675,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while matches!(self.input.get(i), Some(b' ' | b'\t')) {
             i += 1;
         }
-        if matches!(self.input.get(i), Some(b'\n' | b'\r')) {
-            let mut j = i + self.break_len_at(i).max(1);
+        let blen = self.break_len_at(i);
+        if blen > 0 {
+            let mut j = i + blen;
             let line = j;
             while self.input.get(j) == Some(&b' ') {
                 j += 1;
             }
             if let Some(&c) = self.input.get(j) {
-                if !matches!(c, b'\n' | b'\r' | b'\t' | b'#')
+                if !self.is_break_at(j)
+                    && !matches!(c, b'\t' | b'#')
                     && j - line <= self.innermost_block_indent()
                 {
                     return Ok(());
@@ -9660,7 +9718,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             let indent = self.skip_spaces_simd();
             match self.peek() {
                 None => break Ok(()),
-                Some(b'\n' | b'\r') => self.skip_line_break(),
+                Some(_) if self.is_break_at(self.pos) => self.skip_line_break(),
                 Some(b'#') => {
                     self.skip_to_eol();
                     self.skip_line_break();
@@ -9671,7 +9729,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     let blank = loop {
                         match self.peek() {
                             Some(b' ' | b'\t') => self.advance(),
-                            None | Some(b'\n' | b'\r') => break true,
+                            None => break true,
+                            Some(_) if self.is_break_at(self.pos) => break true,
                             Some(_) => break false,
                         }
                     };
@@ -10163,21 +10222,54 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     // Anchor and alias parsing (Phase 4)
     // =========================================================================
 
+    /// Truncate an anchor/alias extent `start..end` at the first Unicode line break (and any
+    /// trailing `:` immediately before it, matching `parse_anchor_name_scalar`'s colon-before-break
+    /// rule) (#8817). Cold: only invoked when `HAS_CR && self.has_unicode_break`.
+    #[cold]
+    fn truncate_name_at_unicode_break(&self, start: usize, end: usize) -> usize {
+        for i in start..end {
+            if matches!(self.input[i], 0xC2 | 0xE2) && self.unicode_break_len_at(i) > 0 {
+                if i > start && self.input[i - 1] == b':' {
+                    return i - 1;
+                }
+                return i;
+            }
+        }
+        end
+    }
+
+    /// Scan the end offset of an anchor name starting at `start`, stopping at Unicode line breaks
+    /// when present (#8817) while keeping the SIMD fast path untouched otherwise.
+    #[inline]
+    fn scan_anchor_name_end(&self, start: usize) -> usize {
+        let end = simd::parse_anchor_name(self.input, start);
+        if HAS_CR && self.has_unicode_break {
+            self.truncate_name_at_unicode_break(start, end)
+        } else {
+            end
+        }
+    }
+
     /// Parse an anchor name (characters after `&` or `*`).
     /// Valid anchor names: `[a-zA-Z0-9_-]+` (YAML 1.2 compliant)
     fn parse_anchor_name(&mut self) -> Result<String, YamlError> {
         // Use SIMD to find the end of the anchor name (P4 optimization)
-        self.take_name(simd::parse_anchor_name(self.input, self.pos))
+        self.take_name(self.scan_anchor_name_end(self.pos))
     }
 
     /// Where the alias name at `start` ends, in the context the parser is in.
     fn alias_name_end(&self, start: usize) -> usize {
         if self.flow_depth == 0 {
-            return simd::parse_anchor_name(self.input, start);
+            return self.scan_anchor_name_end(start);
         }
-        simd::parse_flow_alias_name(self.input, start, |name| {
+        let end = simd::parse_flow_alias_name(self.input, start, |name| {
             core::str::from_utf8(name).is_ok_and(|name| self.anchors.contains_key(name))
-        })
+        });
+        if HAS_CR && self.has_unicode_break {
+            self.truncate_name_at_unicode_break(start, end)
+        } else {
+            end
+        }
     }
 
     /// Consume the name running from the cursor to `end`.
@@ -10406,7 +10498,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // line break or the end of the input right after it (`a: !<tag:x>x`, `!<tag:x>"q"`,
         // `!<tag:x>#c`: `did not find expected whitespace or line break`).
         if is_verbatim_tag(self.input, start)
-            && self.input.get(end).is_some_and(|&b| !is_tag_blank(b))
+            && end < self.input.len()
+            && !is_tag_blank_at(self.input, end)
         {
             return Err(YamlError::InvalidTag {
                 offset: end,
@@ -10595,7 +10688,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.properties_end = self.pos;
             // `&t - a: b`: what the property stands before is a block sequence entry, not a key, which yq
             // refuses (#6414); the key would read as the plain text `- a`.
-            if self.peek() == Some(b'-') && Self::is_ws_break_or_eoi(self.peek_at(1)) {
+            if self.peek() == Some(b'-') && self.is_ws_break_or_eoi_at(self.pos + 1) {
                 self.reject_misplaced_sequence_indicator()?;
             }
         }
@@ -10874,10 +10967,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
 
             // #6419: a directive met inside a document ends it.
-            if self.yq_mode
-                && self.in_document
-                && self.peek() == Some(b'%')
-                && (self.pos == 0 || Self::is_break(self.input[self.pos - 1]))
+            if self.yq_mode && self.in_document && self.peek() == Some(b'%') && self.at_line_start()
             {
                 self.directive_ends_document()?;
                 continue;
@@ -10911,7 +11001,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             && self.documents_started == 1
             && self.in_document
             && self.bp_pos == self.document_start_bp_pos
-            && (self.pos == 0 || Self::is_break(self.input[self.pos - 1]))
+            && self.at_line_start()
             && starts_yq_yaml_directive(&self.input[self.pos..])
             && self.only_yq_header_lines_before_cursor()
     }
@@ -10990,7 +11080,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while start > 0 && matches!(self.input[start - 1], b' ' | b'\t') {
             start -= 1;
         }
-        start == 0 || Self::is_break(self.input[start - 1])
+        self.is_line_start_at(start)
     }
 
     /// The offset of the `%` of an indented `%YAML` line (a space or tab before it) that the cursor, at
@@ -10999,7 +11089,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// a comment (`# ` and the line, indent included). The head is the lines before the first
     /// `---` or content, or between a leading `---` and the first content line.
     fn yq_indented_head_directive(&self) -> Option<usize> {
-        if !self.yq_mode || !(self.pos == 0 || Self::is_break(self.input[self.pos - 1])) {
+        if !self.yq_mode || !self.at_line_start() {
             return None;
         }
         let mut at = self.pos;
@@ -11023,7 +11113,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// lines of the head, so `  ---` is its `---` as `  %YAML` is its `%YAML` (#6408), and what follows is
     /// the document. The head is the same as for [`Self::yq_indented_head_directive`].
     fn yq_indented_head_marker(&self) -> Option<usize> {
-        if !self.yq_mode || !(self.pos == 0 || Self::is_break(self.input[self.pos - 1])) {
+        if !self.yq_mode || !self.at_line_start() {
             return None;
         }
         // The head test is two comparisons; the indent walk and the line walk come after it, so a line
@@ -11041,7 +11131,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             at += 1;
         }
         (at > self.pos
-            && Self::marker_prefix(&self.input[at..], b"---")
+            && self.input[at..].starts_with(b"---")
+            && matches!(
+                self.input.get(at + 3),
+                None | Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+            )
             && self.only_yq_header_lines_before_cursor())
         .then_some(at)
     }
@@ -11059,6 +11153,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while i < end {
             match self.input[i] {
                 b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+                0xC2 | 0xE2 if self.has_unicode_break && self.is_break_at(i) => {
+                    i += self.break_len_at(i);
+                }
                 b'#' => {
                     while i < end && !matches!(self.input[i], b'\n' | b'\r') {
                         i += 1;
@@ -11280,17 +11377,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// input.
     fn previous_content_line(&self) -> Option<(usize, &[u8])> {
         let mut line_start = self.pos;
-        while line_start > 0 && !is_line_break(self.input[line_start - 1]) {
+        while !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
         let mut end = line_start;
         while end > 0 {
-            let mut prev_end = end - 1;
-            if prev_end > 0 && self.input[prev_end] == b'\n' && self.input[prev_end - 1] == b'\r' {
-                prev_end -= 1;
+            let blen = self.prev_break_len_at(end);
+            if blen == 0 {
+                break;
             }
+            let prev_end = end - blen;
             let mut prev_start = prev_end;
-            while prev_start > 0 && !is_line_break(self.input[prev_start - 1]) {
+            while !self.is_line_start_at(prev_start) {
                 prev_start -= 1;
             }
             end = prev_start;
@@ -11396,10 +11494,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let Some(comment) = self.only_comments_between(scalar.end) else {
             return false; // patchcov: coverage tolerate-line reason="defensive: the scalar is taken at the first line start after it, so only a comment or blank line lies between it and the line (flow, quoted and block-scalar neighbours probed, #5068)"
         };
-        let line_start = self.input[..scalar.start]
-            .iter()
-            .rposition(|&b| is_line_break(b))
-            .map_or(0, |at| at + 1);
+        let mut line_start = scalar.start;
+        while !self.is_line_start_at(line_start) {
+            line_start -= 1;
+        }
         // Node properties before the scalar (`&a v`) leave it on a line of its own.
         let on_its_own_line = only_node_properties(&self.input[line_start..scalar.start]);
         let stray = if on_its_own_line {
@@ -11440,9 +11538,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let Some(owner_depth) = self.pending_explicit_key else {
             return false;
         };
-        let value_indicator =
-            self.peek() == Some(b':') && Self::is_ws_break_or_eoi(self.peek_at(1));
-        !matches!(self.peek(), Some(b'#' | b'\n' | b'\r') | None)
+        let value_indicator = self.peek() == Some(b':') && self.is_ws_break_or_eoi_at(self.pos + 1);
+        self.peek().is_some_and(|b| b != b'#')
+            && !self.is_break_at(self.pos)
             && !value_indicator
             && self
                 .indent_stack
@@ -11454,7 +11552,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// line the cursor is on, and if so whether a comment does.
     fn only_comments_between(&self, from: usize) -> Option<bool> {
         let mut line_start = self.pos;
-        while line_start > 0 && !is_line_break(self.input[line_start - 1]) {
+        while !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
         let mut comment = false;
@@ -11465,17 +11563,17 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         if self.input.get(i) == Some(&b'#') {
             comment = true;
-            while self.input.get(i).is_some_and(|&b| !is_line_break(b)) {
+            while i < self.input.len() && !self.is_break_at(i) {
                 i += 1;
             }
         }
         while i < line_start {
             match self.input.get(i) {
-                Some(b'\n' | b'\r') => i += 1,
                 Some(b' ' | b'\t') => i += 1,
+                Some(_) if self.is_break_at(i) => i += self.break_len_at(i),
                 Some(b'#') => {
                     comment = true;
-                    while self.input.get(i).is_some_and(|&b| !is_line_break(b)) {
+                    while i < self.input.len() && !self.is_break_at(i) {
                         i += 1;
                     }
                 }
@@ -11492,18 +11590,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// judged as container content.
     fn document_root_is_a_bare_plain_scalar(&self) -> bool {
         let mut line_start = self.pos;
-        while line_start > 0 && !is_line_break(self.input[line_start - 1]) {
+        while !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
         let mut first_content: Option<&[u8]> = None;
         let mut end = line_start;
         while end > 0 {
-            let mut prev_end = end - 1;
-            if prev_end > 0 && self.input[prev_end] == b'\n' && self.input[prev_end - 1] == b'\r' {
-                prev_end -= 1;
+            let blen = self.prev_break_len_at(end);
+            if blen == 0 {
+                break;
             }
+            let prev_end = end - blen;
             let mut prev_start = prev_end;
-            while prev_start > 0 && !is_line_break(self.input[prev_start - 1]) {
+            while !self.is_line_start_at(prev_start) {
                 prev_start -= 1;
             }
             end = prev_start;
@@ -11573,12 +11672,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             end -= 1;
         }
         while end > 0 {
-            let mut prev_end = end - 1;
-            if prev_end > 0 && self.input[prev_end] == b'\n' && self.input[prev_end - 1] == b'\r' {
-                prev_end -= 1;
+            let break_len = self.prev_break_len_at(end);
+            if break_len == 0 {
+                break;
             }
+            let prev_end = end - break_len;
             let mut prev_start = prev_end;
-            while prev_start > 0 && !is_line_break(self.input[prev_start - 1]) {
+            while prev_start > 0 && !self.is_line_start_at(prev_start) {
                 prev_start -= 1;
             }
             end = prev_start;
@@ -11607,7 +11707,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// the node properties parsed from `start` open the line (#4271).
     fn line_opens_with_properties_only(&self, start: usize) -> bool {
         let mut line_start = start;
-        while line_start > 0 && !is_line_break(self.input[line_start - 1]) {
+        while line_start > 0 && !self.is_line_start_at(line_start) {
             line_start -= 1;
         }
         self.input[line_start..start].iter().all(|&b| b == b' ')
@@ -11706,7 +11806,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Check what kind of content this is
         match self.peek() {
-            Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 // #2778: a JSON value never starts with `- ` (a block
                 // sequence dash followed by whitespace/break/EOF) -- real
                 // yq's token scanner only accepts `{ [ " t f n -` or a
@@ -11747,11 +11847,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // tab meant `?\tkey` / `:\tvalue` fell through to
             // `looks_like_mapping_entry()` instead of being recognized here
             // (#434).
-            Some(b'?') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b'?') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 // Explicit key indicator
                 self.parse_explicit_key(indent)?;
             }
-            Some(b':') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+            Some(b':') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                 // #6288: yq reads a `:` line only as the value of a `?` key that is waiting for one;
                 // with none waiting (`: a`, `a: 1⏎: b`, a second `:` after the value) it stops with
                 // `did not find expected key`, where this used to drop or keep the value.
@@ -11770,7 +11870,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // Comment line - skip
                 self.skip_to_eol();
             }
-            Some(b'\n' | b'\r') => {
+            Some(_) if self.is_break_at(self.pos) => {
                 // Empty line
                 self.skip_line_break();
             }
@@ -11833,13 +11933,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     match self.peek() {
                         // #6379: `&t ? x`: the properties are this node's, and a `?` after them opens
                         // no key.
-                        Some(b'?') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+                        Some(b'?') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                             return Err(self.err_unexpected_char(
                                 self.pos,
                                 "mapping keys are not allowed in this context",
                             ));
                         }
-                        Some(b'\n' | b'\r' | b'#') | None => {
+                        opt if opt.is_none() || opt == Some(b'#') || self.is_break_at(self.pos) => {
                             // A comment after the properties is deferred past them (#4851), as
                             // it is for a property-prefixed item on the dash's own line (#784):
                             // the properties end the line and the node they name is below.
@@ -11881,7 +11981,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // `matches!` across lines gives the opening line its own
                         // coverage region that never reports as executed, even
                         // though the arm body does.
-                        Some(b'-') if Self::is_ws_break_or_eoi(self.peek_at(1)) => {
+                        Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                             // Property before block sequence on same line
                             self.parse_sequence_item(indent)?;
                         }
@@ -12281,10 +12381,10 @@ fn tag_directive_handle(line: &[u8]) -> Option<(String, String)> {
             .take_while(|&&b| matches!(b, b' ' | b'\t'))
             .count()
     };
-    let line = &line[..line
-        .iter()
-        .position(|&b| is_line_break(b))
-        .unwrap_or(line.len())];
+    let line_end = (0..line.len())
+        .find(|&i| block_unicode::any_break_len(line, i) > 0)
+        .unwrap_or(line.len());
+    let line = &line[..line_end];
     let rest = line.strip_prefix(b"%TAG")?;
     if blanks(rest) == 0 {
         return None;
@@ -12351,11 +12451,16 @@ fn line_opens_a_bare_plain_scalar(line: &[u8]) -> bool {
             .any(|w| w[0] == b':' && matches!(w[1], b' ' | b'\t')))
 }
 
-/// A byte that ends a tag's run of characters: a blank or a line break. One definition for
-/// [`scan_tag_extent`] and for [`Parser::parse_tag`]'s check of what follows a tag (#6298).
+/// Whether `bytes[pos..]` starts a blank or line break (ASCII or Unicode) that ends a tag's run
+/// of characters. One definition for [`scan_tag_extent`] and [`Parser::parse_tag`]'s check of what
+/// follows a verbatim tag (#6298, #8817).
 #[inline]
-fn is_tag_blank(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+fn is_tag_blank_at(bytes: &[u8], pos: usize) -> bool {
+    match bytes.get(pos) {
+        Some(b' ' | b'\t' | b'\n' | b'\r') => true,
+        Some(0xC2 | 0xE2) => super::block_unicode::unicode_break_len(bytes, pos) > 0,
+        _ => false,
+    }
 }
 
 /// Whether the tag at `start` (a `!`) is written verbatim, `!<...>`.
@@ -12506,7 +12611,7 @@ pub(crate) fn scan_tag_extent(bytes: &[u8], start: usize) -> (usize, bool) {
         loop {
             match bytes.get(i) {
                 Some(b'>') => return (i + 1, true),
-                Some(&b) if !is_tag_blank(b) => i += 1,
+                Some(_) if !is_tag_blank_at(bytes, i) => i += 1,
                 _ => return (i, false), // whitespace/break/EOF before `>`
             }
         }
@@ -12524,10 +12629,10 @@ pub(crate) fn scan_tag_extent(bytes: &[u8], start: usize) -> (usize, bool) {
         }
     }
 
-    while matches!(
-        bytes.get(i),
-        Some(&b) if !is_tag_blank(b) && !matches!(b, b',' | b'[' | b']' | b'{' | b'}')
-    ) {
+    while let Some(&b) = bytes.get(i) {
+        if is_tag_blank_at(bytes, i) || matches!(b, b',' | b'[' | b']' | b'{' | b'}') {
+            break;
+        }
         i += 1;
     }
 
@@ -12844,31 +12949,40 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
     // modes (`YamlIndex::build`, `-p json`, `yq-locate`, transcoded inputs) run the 4-op/chunk
     // `prescan_yaml_cr_tab`; yq YAML mode runs `prescan_yaml_controls` (4 ops/16B NEON, 7 ops/32B
     // AVX2) and only enters the cold offset search when a disallowed C0 byte or `0xEF` is present.
-    let (has_cr, has_tab) = if mode.yq_check_controls {
+    let (has_cr, has_tab, has_non_ascii) = if mode.yq_check_controls {
         let scan = crate::util::simd::escape::prescan_yaml_controls(input);
         if scan.has_disallowed_c0 || scan.may_have_fffe_ffff {
             check_yq_disallowed_controls(input, scan, mode.yq_no_head || mode.yq_controls_no_head)?;
         }
-        (scan.has_cr, scan.has_tab)
+        (scan.has_cr, scan.has_tab, scan.has_non_ascii)
     } else {
         crate::util::simd::escape::prescan_yaml_cr_tab(input)
     };
-    let may_hold_unicode_break = has_tab
-        && (crate::util::simd::escape::contains_byte(input, 0xC2)
-            || crate::util::simd::escape::contains_byte(input, 0xE2));
-    if has_cr {
-        let mut p = Parser::<true>::new_with_unicode_break(input, may_hold_unicode_break);
+    // In JSON-strict mode (`-p json` / `.json`), RFC 8259 whitespace is ASCII only, so
+    // U+0085/U+2028/U+2029 are never treated as line-break whitespace (#8817).
+    let has_unicode_break =
+        !mode.json_strict && has_non_ascii && block_unicode::contains_unicode_break(input);
+    let may_hold_unicode_break = has_tab && has_unicode_break;
+    let yq_header_slurped = mode.yq_mode && !mode.yq_no_head && !mode.yq_controls_no_head;
+    if has_cr || has_unicode_break {
+        let mut p = Parser::<true>::new_with_unicode_break(
+            input,
+            has_unicode_break,
+            may_hold_unicode_break,
+        );
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.yq_header_slurped = yq_header_slurped;
         p.yq_check_escapes = mode.yq_check_escapes;
         p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     } else {
-        let mut p = Parser::<false>::new_with_unicode_break(input, may_hold_unicode_break);
+        let mut p = Parser::<false>::new_with_unicode_break(input, false, false);
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.yq_header_slurped = yq_header_slurped;
         p.yq_check_escapes = mode.yq_check_escapes;
         p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
@@ -12974,18 +13088,19 @@ mod tests {
     #[test]
     fn skip_to_eol_noting_unicode_break_agrees_with_the_plain_skip_6369() {
         fn check<const HAS_CR: bool>(bytes: &[u8], from: usize) {
-            let mut plain = Parser::<HAS_CR>::new(bytes);
-            plain.pos = from;
-            plain.skip_to_eol();
+            let mut plain_pos = from;
+            while plain_pos < bytes.len() && !Parser::<HAS_CR>::is_break(bytes[plain_pos]) {
+                plain_pos += 1;
+            }
             let mut fast = Parser::<HAS_CR>::new(bytes);
             fast.pos = from;
             let mut saw = false;
             fast.skip_to_eol_noting_unicode_break(&mut saw);
             assert_eq!(
-                fast.pos, plain.pos,
+                fast.pos, plain_pos,
                 "{bytes:?} from {from} (HAS_CR {HAS_CR})"
             );
-            let want = (from..plain.pos).any(|i| block_unicode::unicode_break_len(bytes, i) > 0);
+            let want = (from..plain_pos).any(|i| block_unicode::unicode_break_len(bytes, i) > 0);
             assert_eq!(saw, want, "{bytes:?} from {from} (HAS_CR {HAS_CR})");
         }
         let pieces: [&[u8]; 14] = [
@@ -13024,8 +13139,8 @@ mod tests {
             }
             for from in 0..=bytes.len() {
                 check::<true>(&bytes, from);
-                // `Parser::<false>` is built for input without a CR only
-                if !bytes.contains(&b'\r') {
+                // `Parser::<false>` is built for input without a CR or Unicode line break only.
+                if !bytes.contains(&b'\r') && !block_unicode::contains_unicode_break(&bytes) {
                     check::<false>(&bytes, from);
                 }
             }
@@ -14458,8 +14573,8 @@ mod tests {
     /// widths must agree byte for byte.
     #[test]
     fn skip_line_break_agrees_with_line_break_len() {
-        // CR-bearing inputs only reach the `HAS_CR == true` parser, which is what
-        // `build_semi_index`'s precheck guarantees.
+        // CR- and Unicode-break-bearing inputs only reach the `HAS_CR == true` parser, which is
+        // what `build_semi_index`'s precheck guarantees.
         skip_line_break_agrees::<true>(&[
             b"a\r\nb\rc\nd",
             b"\r\n",
@@ -14468,18 +14583,29 @@ mod tests {
             b"\n\n",
             b"a\r",
             b"a\n",
+            "a\u{0085}b\u{2028}c\u{2029}d".as_bytes(),
+            "\u{0085}\u{2028}\u{2029}".as_bytes(),
+            "a\u{00A9}b\u{2014}c".as_bytes(),
             b"x",
             b"",
         ]);
         // The #340 specialization has to hold the same property against its own
         // narrowed `break_len_at`, or its `skip_line_break` fast path would be a
         // third spelling rather than a second one.
-        skip_line_break_agrees::<false>(&[b"a\nb\nc", b"\n\n", b"a\n", b"\n", b"x", b""]);
+        skip_line_break_agrees::<false>(&[
+            b"a\nb\nc",
+            b"\n\n",
+            b"a\n",
+            b"\n",
+            "a\u{00A9}b\u{2014}c\n".as_bytes(),
+            b"x",
+            b"",
+        ]);
     }
 
     /// Shared body of the #106 guard, over both `HAS_CR` monomorphizations.
     ///
-    /// Under `HAS_CR` the expected width is tied to [`line_break_len`] itself, so
+    /// Under `HAS_CR` the expected width is tied to [`block_unicode::any_break_len`] itself, so
     /// the hand-rolled `skip_line_break`, the `break_len_at` dispatcher, and the
     /// shared definition are all pinned to each other.
     fn skip_line_break_agrees<const HAS_CR: bool>(inputs: &[&[u8]]) {
@@ -14489,8 +14615,8 @@ mod tests {
                 if HAS_CR {
                     assert_eq!(
                         want,
-                        line_break_len(input, pos),
-                        "{input:?} @ {pos}: break_len_at and line_break_len disagree"
+                        block_unicode::any_break_len(input, pos),
+                        "{input:?} @ {pos}: break_len_at and any_break_len disagree"
                     );
                 }
                 let mut parser = Parser::<HAS_CR>::new(input);
@@ -14586,6 +14712,7 @@ mod tests {
             "no trailing newline: here",
             "plain\nmultiline\nscalar\n",
             "outer:\n- a\n- b\n",
+            "utf8: \u{00A9}\u{00A0}\u{2014}\u{2026}\n\u{00A9}k: 1\n\u{2014}m: 2\n",
             &long_scalar,
         ];
 
@@ -15092,7 +15219,7 @@ mod tests {
                 !Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
                 "HAS_CR=true looks_like_mapping_entry({input:?})"
             );
-            if !input.contains('\r') {
+            if !input.contains('\r') && !block_unicode::contains_unicode_break(input.as_bytes()) {
                 assert!(
                     !Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
                     "HAS_CR=false looks_like_mapping_entry({input:?})"
@@ -15125,10 +15252,12 @@ mod tests {
             "[a\u{2028}  z]: 1\n",
             "{\"a\\\n  z\"}: 1\n",
         ] {
-            assert!(
-                !Parser::<false>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
-                "looks_like_flow_keyed_mapping_entry({input:?})"
-            );
+            if !block_unicode::contains_unicode_break(input.as_bytes()) {
+                assert!(
+                    !Parser::<false>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
+                    "looks_like_flow_keyed_mapping_entry({input:?})"
+                );
+            }
             assert!(
                 !Parser::<true>::new(input.as_bytes()).looks_like_flow_keyed_mapping_entry(),
                 "HAS_CR=true looks_like_flow_keyed_mapping_entry({input:?})"
@@ -15413,10 +15542,6 @@ mod tests {
             "\u{0085}  a\u{2028}  b: 1\n",
         ] {
             assert!(
-                !Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
-                "HAS_CR=false looks_like_mapping_entry({input:?})"
-            );
-            assert!(
                 !Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
                 "HAS_CR=true looks_like_mapping_entry({input:?})"
             );
@@ -15432,10 +15557,12 @@ mod tests {
             "\u{2014}k: 1\n",
             ":foo: 1\n",
         ] {
-            assert!(
-                Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
-                "HAS_CR=false looks_like_mapping_entry({input:?})"
-            );
+            if !block_unicode::contains_unicode_break(input.as_bytes()) {
+                assert!(
+                    Parser::<false>::new(input.as_bytes()).looks_like_mapping_entry(),
+                    "HAS_CR=false looks_like_mapping_entry({input:?})"
+                );
+            }
             assert!(
                 Parser::<true>::new(input.as_bytes()).looks_like_mapping_entry(),
                 "HAS_CR=true looks_like_mapping_entry({input:?})"
@@ -15477,5 +15604,95 @@ mod tests {
                 "expected ok for {doc:?}"
             );
         }
+    }
+
+    /// #8817: block-level and flow-level Unicode line breaks (U+0085 NEL, U+2028 LS, U+2029 PS)
+    /// are treated uniformly as physical line breaks in YAML while remaining rejected in strict
+    /// JSON mode (`build_json_sourced`).
+    #[test]
+    fn block_unicode_line_breaks_parser_invariants_8817() {
+        use crate::yaml::YamlIndex;
+
+        for brk in ["\u{0085}", "\u{2028}", "\u{2029}"] {
+            for doc in [
+                format!("{brk}k: 1\n"),
+                format!("{brk}{brk}k: 1\n"),
+                format!("{brk}# comment: 1\n"),
+                format!("{brk}\"a: b\"\n"),
+                format!("{brk}{{a: 1}}\n"),
+                format!("{brk}\nk: 1\n"),
+                format!("a: 1\n{brk}\nb: 2\n"),
+                format!("a: 1\n--- {brk}k: 1\n"),
+                format!("a: 1{brk}b: 2\n"),
+                format!("outer:\n  a: 1{brk}b: 2\n"),
+                format!("a:{brk}b: 1\n"),
+                format!("? k\n: a{brk}b: 1\n"),
+                format!("!!str{brk}k: 1\n"),
+                format!("&a{brk}k: 1\n"),
+                format!("{{{brk}k: 1}}\n"),
+                format!("[{brk}k: 1]\n"),
+                format!("- 1{brk}- 2\n"),
+                format!("k: &a 1{brk}m: *a{brk}n: 2\n"),
+                format!("%TAG !e! tag:example.com,2000:{brk}---{brk}!e!foo{brk}a: 1\n"),
+                format!("---\n{brk}---\na: 1\n"),
+            ] {
+                assert!(
+                    YamlIndex::build_yq(doc.as_bytes()).is_ok(),
+                    "expected ok for {doc:?}"
+                );
+            }
+            assert!(
+                build_semi_index_yq_no_head(format!("%YAML 1.1{brk}---{brk}a: 1\n").as_bytes())
+                    .is_ok(),
+                "no-head %YAML 1.1 with {brk:?}"
+            );
+            assert!(
+                build_semi_index_yq_no_head(format!("%YAML 1.2{brk}---{brk}a: 1\n").as_bytes())
+                    .is_err(),
+                "no-head %YAML 1.2 must be rejected with {brk:?}"
+            );
+
+            // Duplicate properties across a Unicode line break are refused just like across `\n`.
+            assert!(
+                YamlIndex::build_yq(format!("k: !!str{brk}  !!str x\n").as_bytes()).is_err(),
+                "duplicate tag across {brk:?}"
+            );
+            assert!(
+                YamlIndex::build_yq(format!("k: &a{brk}  &b x\n").as_bytes()).is_err(),
+                "duplicate anchor across {brk:?}"
+            );
+
+            // Strict JSON mode rejects raw Unicode line breaks outside strings, both with and
+            // without CRLF (`HAS_CR == true` with `has_unicode_break == false`).
+            for json_doc in [
+                format!("{{{brk}\"a\": 1}}\n"),
+                format!("{brk}{{\"a\": 1}}\n"),
+                format!("{{\r\n{brk}\"a\": 1}}\r\n"),
+            ] {
+                assert!(
+                    YamlIndex::build_json_sourced(json_doc.as_bytes()).is_err(),
+                    "json_strict must reject {json_doc:?}"
+                );
+            }
+        }
+
+        // `truncate_name_at_unicode_break` trims at the first Unicode break and also strips any
+        // trailing `:` left immediately before the break (matching `scan_anchor_name_end`).
+        let mut p = Parser::<true>::new("foo:\u{2028}bar".as_bytes());
+        assert_eq!(p.truncate_name_at_unicode_break(0, 10), 3);
+        p = Parser::<true>::new("foo\u{0085}bar".as_bytes());
+        assert_eq!(p.truncate_name_at_unicode_break(0, 8), 3);
+        p = Parser::<true>::new("foo\u{00A9}bar".as_bytes());
+        assert_eq!(p.truncate_name_at_unicode_break(0, 8), 8);
+
+        // `Parser::<false>` (no CR, no Unicode break) and `Parser::<true>` agree on Unicode-break
+        // free UTF-8 input carrying 0xC2/0xE2 lead bytes.
+        let utf8_no_break = "a\u{00A9}: x\u{2014}y\nb: [1, 2]\n".as_bytes();
+        let idx_yq = build_semi_index(utf8_no_break).unwrap();
+        let mut p_true = Parser::<true>::new(utf8_no_break);
+        p_true.has_unicode_break = true;
+        let idx_slow = p_true.parse().unwrap();
+        assert_eq!(idx_yq.ib, idx_slow.ib);
+        assert_eq!(idx_yq.bp, idx_slow.bp);
     }
 }
