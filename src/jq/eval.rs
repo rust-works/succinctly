@@ -91574,9 +91574,9 @@ fn yq_del_target_has_side_effect(target: &Expr) -> bool {
 /// raise or yield nothing over an empty context and is checked via [`yq_del_target_answers`].
 fn yq_constant_cannot_raise(expr: &Expr) -> bool {
     match unwrap_paren(expr) {
-        Expr::Literal(_) | Expr::Array(_) | Expr::Builtin(Builtin::StrEnv(_) | Builtin::Now) => {
-            true
-        }
+        Expr::Literal(_)
+        | Expr::Array(_)
+        | Expr::Builtin(Builtin::StrEnv(_) | Builtin::Now | Builtin::ArrayToMap) => true,
         Expr::Object(entries) => entries.iter().all(|entry| {
             let key_inert = match &entry.key {
                 ObjectKey::Literal(_) => true,
@@ -92282,10 +92282,12 @@ fn del_target_shape(expr: &Expr) -> DelTargetShape {
         // `select(cond)` hands its input on, with its path: it only filters (#4476).
         Expr::Builtin(Builtin::Select(_)) => Navigation,
         Expr::Literal(_) | Expr::Array(_) | Expr::Object(_) => Parentless,
-        // yq's `env(NAME)`, `strenv(NAME)` and `now` build a node of their own whatever their
-        // input, as a literal does (#8008): `del(.[] | env(X))` deletes nothing and
-        // `del(env(X), .a)` deletes `.a`.
-        Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now) => Parentless,
+        // yq's `env(NAME)`, `strenv(NAME)`, `now` and `array_to_map` build a node of their own
+        // whatever their input, as a literal does (#8008, #8287): `del(.[] | env(X))` deletes
+        // nothing and `del(env(X), .a)` deletes `.a`.
+        Expr::Builtin(
+            Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now | Builtin::ArrayToMap,
+        ) => Parentless,
         Expr::Optional(inner) | Expr::Paren(inner) => del_target_shape(inner),
         Expr::Pipe(stages) => {
             // A trailing `select` hands its input on (#8020): `1 | select(true)` and
@@ -123959,14 +123961,14 @@ fn builtin_array_to_map<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Ok(v) => v,
                     Err(e) => return suppress_or_raise(e, optional),
                 };
-                if !matches!(val, OwnedValue::Null) {
+                if apply_compare_op::<S>(CompareOp::Ne, &val, &OwnedValue::Null) {
                     map.insert(i.to_string(), val);
                 }
             }
             QueryResult::Owned(OwnedValue::Object(ObjectMapOf::from(map)))
         }
         StandardJson::Object(fields) => {
-            let checked = match effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+            let checked = match effective_fields_checked(&fields, true) {
                 Ok(f) => f,
                 Err(e) => return QueryResult::Error(e),
             };
@@ -123979,7 +123981,7 @@ fn builtin_array_to_map<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Ok(val) => val,
                     Err(e) => return suppress_or_raise(e, optional),
                 };
-                if !matches!(val, OwnedValue::Null) {
+                if apply_compare_op::<S>(CompareOp::Ne, &val, &OwnedValue::Null) {
                     map.insert(key.into_owned(), val);
                 }
             }

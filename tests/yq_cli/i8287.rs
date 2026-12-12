@@ -306,3 +306,91 @@ fn yaml_multidoc_eval_all_and_inplace_8287() -> Result<()> {
     assert_ne!(code, 0, "array_to_map must stay undefined in jq mode");
     Ok(())
 }
+
+/// Review regression rows (#8287): string `"null"` / `!!str null` filtering, duplicate-key
+/// shadowing by `null`, `del()` parentless stop, multi-doc `fresh_regardless` separator handling,
+/// and owned-object / owned-scalar coverage.
+#[test]
+fn null_equality_duplicates_del_and_separator_edge_cases_8287() -> Result<()> {
+    // String `"null"` drops via yq's `!= null` comparison; other spellings stay.
+    json_rows("[1,\"null\",2]", &[("array_to_map", "{\"0\":1,\"2\":2}\n")])?;
+    json_rows(
+        "[1,\"Null\",\"NULL\",\"~\",\"\",2]",
+        &[(
+            "array_to_map",
+            "{\"0\":1,\"1\":\"Null\",\"2\":\"NULL\",\"3\":\"~\",\"4\":\"\",\"5\":2}\n",
+        )],
+    )?;
+    for (input, filter, expected) in [
+        (
+            "[1, !!str null, 2]\n",
+            "array_to_map",
+            "{\"0\":1,\"2\":2}\n",
+        ),
+        ("a: !!str null\nb: 1\n", "array_to_map", "{\"b\":1}\n"),
+        (
+            "m: [1, \"null\", 2]\n",
+            "with(.m; . |= array_to_map)",
+            "{\"m\":{\"0\":1,\"2\":2}}\n",
+        ),
+        // Duplicate mapping keys shadowed by `null` are collapsed before filtering.
+        ("a: 1\na: null\n", "array_to_map", "{}\n"),
+        (
+            "a: 1\nb: 2\na: null\nc: 3\n",
+            "array_to_map",
+            "{\"b\":2,\"c\":3}\n",
+        ),
+        (
+            "m:\n  a: 1\n  a: null\n",
+            "with(.m; . |= array_to_map)",
+            "{\"m\":{}}\n",
+        ),
+        // Non-string YAML keys stringify directly.
+        (
+            "1: a\ntrue: b\nnull: c\n",
+            "array_to_map",
+            "{\"1\":\"a\",\"true\":\"b\",\"null\":\"c\"}\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, input, &["-o=json", "-I0"])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "`{filter}`");
+    }
+    json_rows("{\"a\":1,\"a\":null}", &[("array_to_map", "{}\n")])?;
+
+    // Owned-object and owned-scalar paths through `builtin_array_to_map`.
+    json_rows(
+        "{\"c\":{\"k\":1,\"n\":null,\"s\":\"null\"},\"z\":5}",
+        &[
+            ("with(.c; . |= array_to_map)", "{\"c\":{\"k\":1},\"z\":5}\n"),
+            (
+                "with(.z; . |= array_to_map)",
+                "{\"c\":{\"k\":1,\"n\":null,\"s\":\"null\"},\"z\":{}}\n",
+            ),
+        ],
+    )?;
+
+    // `del()` treats `array_to_map` as a parentless stop (matches yq, never deletes `.a` silently
+    // or raises `Invalid path expression`).
+    json_rows(
+        "{\"a\":1,\"e\":[]}",
+        &[("del(.a, (.e[] | array_to_map))", "{\"a\":1,\"e\":[]}\n")],
+    )?;
+    json_rows(
+        "{\"a\":1}",
+        &[
+            ("del(.a, (select(false) | array_to_map))", "{\"a\":1}\n"),
+            ("del(array_to_map)", "{\"a\":1}\n"),
+            ("del(array_to_map, .a)", "{}\n"),
+            ("del(.a, array_to_map)", "{\"a\":1}\n"),
+        ],
+    )?;
+
+    // Multi-doc `fresh_regardless`: `.a | sort | array_to_map` drops document separators (`---`).
+    let (stdout, code) = run_yq_stdin(
+        ".a | sort | array_to_map",
+        "---\n# hdr\na: [1, 2]\n---\n# hdr2\na: [3, 4]\n",
+        &[],
+    )?;
+    assert_eq!((stdout.as_str(), code), ("0: 1\n1: 2\n0: 3\n1: 4\n", 0));
+    Ok(())
+}

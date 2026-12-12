@@ -53359,7 +53359,7 @@ fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
         let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(cursors.len());
         for (i, elem_cursor) in cursors.into_iter().enumerate() {
             let val = owned_or_suppress!(to_owned_cursor::<S, _>(&elem_cursor), optional);
-            if !matches!(val, OwnedValue::Null) {
+            if apply_compare_op::<S>(CompareOp::Ne, &val, &OwnedValue::Null) {
                 map.insert(i.to_string(), val);
             }
         }
@@ -53371,43 +53371,28 @@ fn builtin_array_to_map_generic<S: EvalSemantics, V: DocumentValue>(
         if let Err(err) = empty_fields_tail_gap_ok(&fields, cursor.as_ref()) {
             return GenericResult::Error(err);
         }
-        let (effective, mut last_value_cursor) = if !S::COLLAPSE_DUPLICATE_KEYS {
-            (EffectiveFields::walk(&fields, raw_walk_len(&fields)), None)
-        } else {
-            match stream_len(&fields, true) {
-                Some(len) => (EffectiveFields::walk(&fields, len), None),
-                None => match effective_fields_with_raw_last(&fields, true) {
-                    Ok((list, last)) => (EffectiveFields::listed(list), last),
-                    Err(err) => return GenericResult::Error(err),
-                },
-            }
+        let (effective, mut last_value_cursor) = match stream_len(&fields, true) {
+            Some(len) => (EffectiveFields::walk(&fields, len), None),
+            None => match effective_fields_with_raw_last(&fields, true) {
+                Ok((list, last)) => (EffectiveFields::listed(list), last),
+                Err(err) => return GenericResult::Error(err),
+            },
         };
-        let raw_last = !S::COLLAPSE_DUPLICATE_KEYS && V::Cursor::HAS_DELIMITER_CHECKS;
+        let track_raw_last = last_value_cursor.is_none() && V::Cursor::HAS_DELIMITER_CHECKS;
         let mut map: FieldMap<OwnedValue> = FieldMap::with_capacity(effective.len());
         for field in effective {
-            let key = match key_owned_value::<_, _, S>(&field.key, &field.key_cursor)
-                .transpose()
-                .unwrap_or_else(|| Err(fields.malformed_member_error()))
-            {
-                Ok(key) => key,
-                Err(e) => return GenericResult::Error(e), // patchcov: coverage tolerate-line reason="unreachable: `malformed_object_member` above already proved every key stringifies (the `None` half), and `to_owned_cursor` on an untagged key `decoded_key_str` decoded cannot fail (the `Err` half)"
+            let Some(key) = key_display_string(&field.key) else {
+                return GenericResult::Error(fields.malformed_member_error()); // patchcov: coverage tolerate-line reason="unreachable: `malformed_object_member` above already proved every key stringifies"
             };
             if !value_delimiter_ok::<V::Fields>(Some(&field.value), &field.value_cursor) {
                 return GenericResult::Error(fields.malformed_member_error());
             }
             let val = owned_or_suppress!(to_owned_cursor::<S, _>(&field.value_cursor), optional);
-            if raw_last {
+            if track_raw_last {
                 last_value_cursor = Some(field.value_cursor);
             }
-            if !matches!(val, OwnedValue::Null) {
-                let k = match key {
-                    OwnedValue::String(s) => s.into_string(),
-                    other => match super::eval::yq_object_key_stringify::<S>(&other) {
-                        Some(s) => s,
-                        None => return GenericResult::Owned(OwnedValue::object()),
-                    },
-                };
-                map.insert(k, val);
+            if apply_compare_op::<S>(CompareOp::Ne, &val, &OwnedValue::Null) {
+                map.insert(key.into_owned(), val);
             }
         }
         if let Some(last) = last_value_cursor {

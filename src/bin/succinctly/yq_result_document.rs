@@ -156,7 +156,9 @@ fn fresh_regardless(stage: &Expr, cx: Cx<'_>) -> bool {
     match stage {
         Expr::Literal(_) | Expr::StringInterpolation(_) => true,
         Expr::Object(entries) => entries.is_empty(),
-        Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_)) => true,
+        Expr::Builtin(
+            Builtin::Keys | Builtin::KeysUnsorted | Builtin::WithEntries(_) | Builtin::ArrayToMap,
+        ) => true,
         // `env(NAME)` and `strenv(NAME)` read no node: `envOperator` returns one new node (#7996),
         // and so does `nowOp` (#8007).
         Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now) => true,
