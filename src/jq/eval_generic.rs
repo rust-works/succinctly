@@ -31056,6 +31056,20 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     true,
                 );
             }
+            Some((at, _)) if stages[at + 1..].iter().any(stage_builds_a_slice) => {
+                // Non-union list stage (`Collect`, `Binary`, `Alternative`, `Boolean`, `Fold`,
+                // `Scope`, ...) followed by a slice-bearing suffix (e.g. `([1, 2, 3] | .[1:][],
+                // .b[2:][]) | parent` under `--eval-all`): run up through `at` via the context
+                // list walk, then continue collecting with `keep_positions` (#8460).
+                let mid = collect_yq_context::<S, V>(&stages[..=at], inputs, optional, cur)?;
+                return collect_yq_context_with_positions::<S, V>(
+                    &stages[at + 1..],
+                    &mid,
+                    optional,
+                    cur,
+                    true,
+                );
+            }
             _ => {}
         }
     }
@@ -31501,7 +31515,7 @@ fn yq_list_stage_over(
     });
     if needs_absent_path
         && head_can_yield_absent(&stages[..at])
-        && !(matches!(kind, YqListStage::Union)
+        && !(matches!(kind, YqListStage::Union | YqListStage::Scope(..))
             && (has_positioned || stages[..at].iter().any(stage_builds_a_slice))
             && stages[..at].iter().all(yq_stage_steps_position))
     {
@@ -31654,7 +31668,8 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let context = if at == 0 {
         inputs.to_vec()
     } else {
-        let keep_prefix_positions = stages[at..].iter().any(needs_path_context);
+        let keep_prefix_positions = stages[at..].iter().any(needs_path_context)
+            || matches!(kind, YqListStage::Scope(_, body) if needs_path_context(body));
         match collect_yq_context_with_positions::<S, V>(
             &stages[..at],
             inputs,

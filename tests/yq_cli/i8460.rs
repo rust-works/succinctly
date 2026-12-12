@@ -45,6 +45,10 @@ fn check(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
 }
 
 fn check_ea(docs: &[&str], rows: &[(&str, &str)]) -> Result<()> {
+    check_ea_args(docs, &[], rows)
+}
+
+fn check_ea_args(docs: &[&str], extra_args: &[&str], rows: &[(&str, &str)]) -> Result<()> {
     let mut files = Vec::with_capacity(docs.len());
     for doc in docs {
         let mut f = NamedTempFile::new()?;
@@ -52,13 +56,14 @@ fn check_ea(docs: &[&str], rows: &[(&str, &str)]) -> Result<()> {
         files.push(f);
     }
     let paths: Vec<&std::path::Path> = files.iter().map(NamedTempFile::path).collect();
+    let mut args = vec!["--eval-all", "-o=json", "-I=0"];
+    args.extend_from_slice(extra_args);
     for (filter, out) in rows {
-        let (stdout, stderr, code) =
-            run_yq_files(filter, &paths, &["--eval-all", "-o=json", "-I=0"])?;
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &args)?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (*out, "", 0),
-            "ea {filter}"
+            "ea {extra_args:?} {filter}"
         );
     }
     Ok(())
@@ -307,6 +312,19 @@ fn union_after_slice_is_branch_major_and_keeps_slice_parent_8460() -> Result<()>
                 ".b[].x | (., parent)",
                 "1\n2\n3\n{\"x\":1}\n{\"x\":2}\n{\"x\":3}\n",
             ),
+            // `with_dtf` scope wrapping a union after a slice preserves the slice position.
+            (
+                ".a[1:][] | with_dtf(\"2006\"; (., parent))",
+                "2\n3\n[2,3]\n[2,3]\n",
+            ),
+            (
+                ".b[1:][].x | with_dtf(\"2006\"; (., parent))",
+                "2\n3\n{\"x\":2}\n{\"x\":3}\n",
+            ),
+            (
+                ".a[1:][] | with_dtf(\"2006\"; .) | parent",
+                "[2,3]\n[2,3]\n",
+            ),
         ],
     )?;
     check(
@@ -481,6 +499,100 @@ fn eval_all_slice_unions_and_aliases_8460() -> Result<()> {
             ),
         ],
     )
+}
+
+/// Multi-file `--eval-all`: ancestor `base_cache` must distinguish cursors from different files
+/// sharing a `bp_pos`, and non-`Union` list stages (`Collect`, `Binary`, `Alternative`, ...)
+/// preceding a trailing slice run must preserve slice positions.
+#[test]
+fn eval_all_cross_file_base_cache_and_list_stages_8460() -> Result<()> {
+    let f1 = "a: [1, 2, 3]\nb: [10, 20, 30, 40]\nx: 100\n";
+    let f2 = "a: [4, 5, 6]\nb: [50, 60, 70, 80]\nx: 200\n";
+    let j1 = "{\"a\":[1,2,3],\"b\":[10,20,30,40],\"x\":100}\n";
+    let j2 = "{\"a\":[4,5,6],\"b\":[50,60,70,80],\"x\":200}\n";
+
+    let binary_parent_out = format!(
+        "{}{}{}{}{}",
+        "[2,3,10,20,30,40]\n".repeat(6),
+        "[2,3,50,60,70,80]\n".repeat(6),
+        "[5,6,10,20,30,40]\n".repeat(6),
+        "[5,6,50,60,70,80]\n".repeat(6),
+        "[30,40]\n[30,40]\n[70,80]\n[70,80]\n",
+    );
+    let binary_nested_union_out = format!(
+        "{}{}{}{}{}{}{}{}{}",
+        "[2,3,10,20,30,40]\n".repeat(6),
+        "[2,3,50,60,70,80]\n".repeat(6),
+        "[5,6,10,20,30,40]\n".repeat(6),
+        "[5,6,50,60,70,80]\n".repeat(6),
+        "[3,10,20,30,40]\n".repeat(5),
+        "[3,50,60,70,80]\n".repeat(5),
+        "[6,10,20,30,40]\n".repeat(5),
+        "[6,50,60,70,80]\n".repeat(5),
+        "[30,40]\n[30,40]\n[70,80]\n[70,80]\n",
+    );
+    let rows: &[(&str, &str)] = &[
+        (
+            "(.a[1:][], .a[2:][]) | (parent(2).x + 1)",
+            "101\n101\n201\n201\n101\n201\n",
+        ),
+        (
+            "(.a[1:][], .b[2:][]) | (. + parent(2).x)",
+            "102\n103\n205\n206\n130\n140\n270\n280\n",
+        ),
+        (
+            "(.a[1:][], .a[2:][]) | select(parent(2).x == 200) | parent",
+            "[5,6]\n[5,6]\n[6]\n",
+        ),
+        (
+            "(.a[1:][], .a[2:][]) | select(parent(2).x == 100) | parent",
+            "[2,3]\n[2,3]\n[3]\n",
+        ),
+        (
+            "([1, 2, 3] | .[1:][], .b[2:][]) | parent",
+            "[2,3,1,2,3]\n[2,3,1,2,3]\n[2,3,1,2,3]\n[2,3,1,2,3]\n[2,3,1,2,3]\n[30,40]\n[30,40]\n[70,80]\n[70,80]\n",
+        ),
+        (
+            "([1, 2, 3] | .[1:][], .b[2:][]) | (., parent)",
+            "2\n3\n1\n2\n3\n30\n40\n70\n80\n[2,3,1,2,3]\n[2,3,1,2,3]\n[2,3,1,2,3]\n[2,3,1,2,3]\n[2,3,1,2,3]\n[30,40]\n[30,40]\n[70,80]\n[70,80]\n",
+        ),
+        (
+            "([.a] | .[0][1:][], .b[2:][]) | parent",
+            "[2,3]\n[2,3]\n[30,40]\n[30,40]\n[70,80]\n[70,80]\n",
+        ),
+        (
+            "((.a + .b) | .[1:][], .b[2:][]) | parent",
+            &binary_parent_out,
+        ),
+        (
+            "((.missing // .a) | .[1:][], .b[2:][]) | parent",
+            "[2,3]\n[2,3]\n[5,6]\n[5,6]\n[2,3]\n[2,3]\n[5,6]\n[5,6]\n[30,40]\n[30,40]\n[70,80]\n[70,80]\n",
+        ),
+        (
+            "((.a + .b) | (.[1:][], .[2:][]), .b[2:][]) | parent",
+            &binary_nested_union_out,
+        ),
+    ];
+
+    check_ea(&[f1, f2], rows)?;
+    check_ea_args(&[j1, j2], &["-p=json"], rows)?;
+
+    // Direct `DocumentCursor::same_node` check across separate YAML and JSON indices.
+    use succinctly::jq::document::DocumentCursor;
+    let yi1 = succinctly::yaml::YamlIndex::build(f1.as_bytes())?;
+    let yi2 = succinctly::yaml::YamlIndex::build(f2.as_bytes())?;
+    let yc1 = yi1.root(f1.as_bytes());
+    let yc2 = yi2.root(f2.as_bytes());
+    assert!(yc1.same_node(&yc1));
+    assert!(!yc1.same_node(&yc2));
+
+    let ji1 = succinctly::json::JsonIndex::build(j1.as_bytes());
+    let ji2 = succinctly::json::JsonIndex::build(j2.as_bytes());
+    let jc1 = ji1.root(j1.as_bytes());
+    let jc2 = ji2.root(j2.as_bytes());
+    assert!(jc1.same_node(&jc1));
+    assert!(!jc1.same_node(&jc2));
+    Ok(())
 }
 
 /// 5. Errors inside slice unions / `select` propagate cleanly and discard earlier branch outputs.

@@ -10942,7 +10942,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn same_node(&self, other: &Self) -> bool {
-        self.bp_pos == other.bp_pos
+        core::ptr::eq(self.index, other.index) && self.bp_pos == other.bp_pos
     }
 
     #[inline]
