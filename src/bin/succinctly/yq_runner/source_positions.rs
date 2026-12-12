@@ -89,6 +89,19 @@ impl SourceResolver for Sources {
             .find(|source| source.file == file)
             .is_some_and(|source| source.is_alias(document, path, at_key))
     }
+
+    fn alias_target_path(
+        &self,
+        file: usize,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<Vec<SourcePathStep>> {
+        self.0
+            .iter()
+            .find(|source| source.file == file)?
+            .alias_target_path(document, path, at_key)
+    }
 }
 
 /// One YAML input file: its bytes and, once a position or alias is asked of it, its index.
@@ -207,6 +220,68 @@ impl Source {
                     .is_some_and(|node| node.is_alias())
         })
     }
+
+    /// Path steps from the document root to the resolved anchor target when the node `path` leads
+    /// to in document `document` is an alias (#8489).
+    fn alias_target_path(
+        &self,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<Vec<SourcePathStep>> {
+        let loaded = self.loaded()?;
+        if !loaded.index.has_aliases() {
+            return None;
+        }
+        let node = self.resolve_node(loaded, document, path, at_key)?;
+        if !node.is_alias() {
+            return None;
+        }
+        let target = node.alias_target_cursor()?;
+        source_cursor_path_steps(&target)
+    }
+}
+
+/// Climb `target` back to its document root, returning the `SourcePathStep`s from root to `target`
+/// (#8489).
+fn source_cursor_path_steps(target: &Cursor<'_>) -> Option<Vec<SourcePathStep>> {
+    let mut steps = Vec::new();
+    let mut cur = *target;
+    while let Some(parent) = cur.document_parent() {
+        let pv = parent.value();
+        if let Some(mut fields) = pv.as_object() {
+            let mut found = None;
+            while let Some((key_cursor, value_cursor, next)) =
+                DocumentFields::uncons_cursors(&fields)
+            {
+                if value_cursor.node_id() == cur.node_id() {
+                    found = key_cursor
+                        .value()
+                        .as_str()
+                        .map(|s| SourcePathStep::Member(s.into_owned()));
+                    break;
+                }
+                fields = next;
+            }
+            steps.push(found?);
+        } else {
+            let mut elements = pv.as_array()?;
+            let mut index = 0usize;
+            let mut found = None;
+            while let Some((element, next)) = DocumentElements::uncons_cursor(&elements) {
+                if element.node_id() == cur.node_id() {
+                    found = Some(SourcePathStep::Element(index));
+                    break;
+                }
+                index += 1;
+                elements = next;
+            }
+            steps.push(found?);
+        }
+        cur = parent;
+    }
+    steps.reverse();
+    Some(steps)
 }
 
 impl Loaded {
