@@ -88365,8 +88365,8 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                 return Demand::Continue;
             }
             let PathBranch { path, value, .. } = branch;
-            match value {
-                Cow::Borrowed(OwnedValue::Array(items)) => {
+            match value.as_ref() {
+                OwnedValue::Array(items) => {
                     for (i, item) in items.iter().enumerate() {
                         let child = PathBranch::new(
                             PathPrefix::extend(
@@ -88376,7 +88376,7 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                                     key: None,
                                 },
                             ),
-                            Cow::Borrowed(item),
+                            Cow::Owned(item.clone()),
                             true,
                         );
                         if sink(child) == Demand::Stop {
@@ -88385,30 +88385,11 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                     }
                     Demand::Continue
                 }
-                Cow::Owned(OwnedValue::Array(items)) => {
-                    for (i, item) in items.into_iter().enumerate() {
-                        let child = PathBranch::new(
-                            PathPrefix::extend(
-                                &path,
-                                Expr::Index {
-                                    idx: i as i64,
-                                    key: None,
-                                },
-                            ),
-                            Cow::Owned(item),
-                            true,
-                        );
-                        if sink(child) == Demand::Stop {
-                            return Demand::Stop;
-                        }
-                    }
-                    Demand::Continue
-                }
-                Cow::Borrowed(OwnedValue::Object(map)) => {
+                OwnedValue::Object(map) => {
                     for (k, v) in map {
                         let child = PathBranch::new(
                             PathPrefix::extend(&path, Expr::Field(k.clone())),
-                            Cow::Borrowed(v),
+                            Cow::Owned(v.clone()),
                             true,
                         );
                         if sink(child) == Demand::Stop {
@@ -88417,22 +88398,10 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                     }
                     Demand::Continue
                 }
-                Cow::Owned(OwnedValue::Object(map)) => {
-                    for (k, v) in map {
-                        let child = PathBranch::new(
-                            PathPrefix::extend(&path, Expr::Field(k)),
-                            Cow::Owned(v),
-                            true,
-                        );
-                        if sink(child) == Demand::Stop {
-                            return Demand::Stop;
-                        }
-                    }
-                    Demand::Continue
-                }
-                Cow::Borrowed(OwnedValue::Null) | Cow::Owned(OwnedValue::Null) => sink(
-                    PathBranch::vivify_empty(PathPrefix::extend(&path, Expr::Iterate)),
-                ),
+                OwnedValue::Null => sink(PathBranch::vivify_empty(PathPrefix::extend(
+                    &path,
+                    Expr::Iterate,
+                ))),
                 // Non-null scalar: children are none, no-op.
                 _ => Demand::Continue,
             }
@@ -88679,17 +88648,10 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             path: components,
             value: target_value,
             trackable: branch_trackable,
-            vivify_empty: branch_vivify_empty,
             snapshot: branch_snapshot,
             ..
         } in &branches
         {
-            if *branch_vivify_empty {
-                if sink(PathBranch::vivify_empty(Rc::clone(components))) == Demand::Stop {
-                    return Ok(Demand::Stop);
-                }
-                continue;
-            }
             // #843/#986 (#2248 review): checked per branch, right
             // before that branch is sliced, not as an upfront
             // `.find()` scan before this loop starts. An upfront scan
@@ -90316,6 +90278,41 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
     resolve_seq_stage::<S>(&flat, last_dynamic, 0, seed, frame, keep, input, sink)
 }
 
+/// Out-of-line empty-context tail evaluation for [`resolve_seq_stage`] (#8458),
+/// kept separate so `resolve_seq_stage`'s stack frame stays flat (ADR-0025).
+///
+/// An earlier yq empty-key index vivified an absent or `null` container to `[]`
+/// with zero children. Walk the remaining stages over an empty context,
+/// re-emitting any stage yq evaluates over empty input (`error(...)`, compound
+/// stages holding `error(...)`, `1 | error(.)`, `1 | select(false) | error("s")`),
+/// and return the first escape if one raises.
+#[inline(never)]
+fn resolve_vivify_empty_tail<S: EvalSemantics>(stages: &[Expr]) -> Option<EvalEscape> {
+    let mut live: Vec<OwnedValue> = Vec::new();
+    for stage in stages {
+        let mut next = Vec::new();
+        if live.is_empty() {
+            if let Some(reemitted) = yq_empty_input_reemit_with_once(stage) {
+                let (vals, esc) = eval_owned_multi_keep_partial::<S>(&reemitted, &OwnedValue::Null);
+                if esc.is_some() {
+                    return esc;
+                }
+                next.extend(vals);
+            }
+        } else {
+            for v in &live {
+                let (vals, esc) = eval_owned_multi_keep_partial::<S>(stage, v);
+                if esc.is_some() {
+                    return esc;
+                }
+                next.extend(vals);
+            }
+        }
+        live = next;
+    }
+    None
+}
+
 /// Thread one branch through `flat[stage_index..]` and the static tail,
 /// depth-first — [`resolve_seq_sink`]'s recursion, one frame per pipe stage.
 ///
@@ -90335,24 +90332,8 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     if branch.vivify_empty {
-        // #8458: an earlier yq empty-key index vivified an absent or `null`
-        // container to `[]` with zero children. Downstream navigation and
-        // filters receive nothing; only an unconditional `error(...)` stage
-        // still raises on an empty stream in yq.
-        for stage in &flat[stage_index..] {
-            let inner = unwrap_paren(stage);
-            if matches!(inner, Expr::Error(_)) {
-                let flow = eval_each_owned::<S>(
-                    inner,
-                    &OwnedValue::Null,
-                    false,
-                    Reentry::Proven,
-                    &mut |_| Demand::Continue,
-                );
-                if let Flow::Escaped(control) = flow {
-                    return ResolveFlow::Escaped(EvalEscape::from(control));
-                }
-            }
+        if let Some(escape) = resolve_vivify_empty_tail::<S>(&flat[stage_index..]) {
+            return ResolveFlow::Escaped(escape);
         }
         return match sink(branch) {
             Demand::Continue => ResolveFlow::Exhausted,

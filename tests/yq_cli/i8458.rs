@@ -166,6 +166,22 @@ fn existing_non_null_containers_and_scalars_are_preserved_8458() -> Result<()> {
         ("m: {}\n", ".m[select(false)].x = 1", "m: {}\n"),
         ("s: [null]\n", ".s[select(false)].x = 1", "s: [{x: 1}]\n"),
         ("s: []\n", ".s[select(false)].x = 1", "s: []\n"),
+        // Chained dynamic index producing an owned array or mapping target.
+        (
+            "m: [[1, 2]]\nk: 0\n",
+            ".m[.k][.zz] = 9",
+            "m: [[9, 9]]\nk: 0\n",
+        ),
+        (
+            "m: {a: {x: 1}}\nk: \"a\"\n",
+            ".m[.k][.zz] = 9",
+            "m: {a: {x: 9}}\nk: \"a\"\n",
+        ),
+        // Untracked literal/constructed target with an empty index key is a no-op.
+        ("a: 1\n", "(null)[select(false)] = 1", "a: 1\n"),
+        ("a: 1\n", "([1, 2])[select(false)] = 1", "a: 1\n"),
+        // Non-raising re-emitted stage after empty index still creates `q: []`.
+        ("a: 1\n", "(.q[.zz] | .x | 1) = 1", "a: 1\nq: []\n"),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!(
@@ -312,18 +328,66 @@ fn unread_rhs_errors_and_mixed_keys_8458() -> Result<()> {
         );
     }
 
-    // Errors that yq still raises: key error, error stage after empty index, non-empty target RHS.
+    // Errors that yq still raises: key error, error stage (simple or compound) after empty index,
+    // empty-context `error(expr)` -> `aborted`, and non-empty target RHS.
     for (input, filter, needle) in [
         ("a: 1\n", ".q[error(\"k\")] = 1", "k"),
+        ("a: 1\n", ".q[error(\"k\")] = (.a | key)", "k"),
         ("a: 1\n", ".q[.zz][error(\"k2\")] = 9", "k2"),
         ("a: 1\n", ".q[.zz][(0, error(\"k2\"))] = 9", "k2"),
         ("a: 1\n", "(.q[.zz] | error(\"stage\")) = 9", "stage"),
+        ("a: 1\n", "(.q[.zz][0] | error(\"stage\")) = 1", "stage"),
         ("a: 1\n", "(.q[.zz] | .a | error(\"stage\")) = 9", "stage"),
+        ("a: 1\n", "(.q[.zz] | (error(\"s1\"), .x)) = 1", "s1"),
+        ("a: 1\n", "(.q[.zz] | (.x, error(\"s1\"))) = 1", "s1"),
+        ("a: 1\n", "(.q[.zz] | error(\"s1\") // .x) = 1", "s1"),
+        ("a: 1\n", "(.q[.zz] | error(\"s1\") + 1) = 1", "s1"),
+        ("a: 1\n", "(.q[.zz] | \"hi\" as $v | error($v)) = 1", "hi"),
+        (
+            "a: 1\n",
+            "(.q[.zz] | .x | \"hi\" as $v | error($v)) = 1",
+            "hi",
+        ),
+        ("a: 1\n", "(.q[.zz] | 1 | error(.)) = 1", "1"),
+        (
+            "a: 1\n",
+            "(.q[.zz] | 1 | select(false) | error(\"s\")) = 1",
+            "s",
+        ),
+        (
+            "a: 1\n",
+            "(.q[.zz] | (1 | select(false)) | error(\"s\")) = 1",
+            "s",
+        ),
+        ("a: 1\n", "(.q[.zz] | error(.)) = 1", "aborted"),
+        ("a: 1\n", "(.q[.zz] | error(type)) = 1", "aborted"),
+        ("a: 1\n", "(.q[.zz] | error(. == null)) = 1", "aborted"),
+        ("a: 1\n", "(.q[.zz] | [1, 2] | .x) = 1", "array"),
         ("m: {k: 1}\n", ".m[select(false)] = error(\"x\")", "x"),
     ] {
         let (_out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
         assert_eq!(code, 1, "{filter:?}");
         assert!(err.contains(needle), "{filter:?}: {err:?}");
+    }
+
+    // Bounded path consumers (`limit(1; ...)` under `--jq-extensions`) stop cleanly after one
+    // emitted branch for array/object splats and vivify-only branches alike.
+    for (input, filter, expected) in [
+        ("s: [10, 20]\n", "limit(1; .s[.zz]) = 9", "s: [9, 20]\n"),
+        (
+            "m: {k: 1, j: 2}\n",
+            "limit(1; .m[.zz]) = 9",
+            "m: {k: 9, j: 2}\n",
+        ),
+        ("a: 1\n", "limit(1; .q[.zz].x) = 1", "a: 1\nq: []\n"),
+        ("a: 1\n", "limit(1; .q[.zz][.a]) = 1", "a: 1\nq: []\n"),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &["--jq-extensions"])?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (expected, "", 0),
+            "--jq-extensions {filter:?} over {input:?}"
+        );
     }
     Ok(())
 }
