@@ -32486,13 +32486,16 @@ fn test_yq_del_after_untracked_branch_navigation_1868() -> Result<()> {
 /// so only `.a` is written, as yq does (rows captured from yq v4.53.3).
 #[test]
 fn test_yq_untracked_branch_navigation_still_refuses_what_is_not_a_constant_1868() -> Result<()> {
-    for filter in ["del(.a, [1] | .[])", "(.a, 1 | ..) = 5"] {
-        let (_out, err, code) =
-            run_yq_stdin_with_stderr(filter, "a:\n  b: 1\n", &["-o=json", "-I=0"])?;
-        assert_ne!(code, 0, "{filter}");
-        assert!(err.contains("Invalid path expression"), "{filter}: {err}");
-    }
+    let (_out, err, code) =
+        run_yq_stdin_with_stderr("(.a, 1 | ..) = 5", "a:\n  b: 1\n", &["-o=json", "-I=0"])?;
+    assert_ne!(code, 0, "(.a, 1 | ..) = 5");
+    assert!(
+        err.contains("Invalid path expression"),
+        "(.a, 1 | ..) = 5: {err}"
+    );
     for (filter, expected) in [
+        // #8728: `[1] | .[]` is detached from the document, so `.a` is deleted as in yq v4.53.3.
+        ("del(.a, [1] | .[])", "{}\n"),
         ("(.a, (1 | tostring) | .[0]) = 5", "{\"a\":5}\n"),
         ("(.a, [1] | .[0]) = 5", "{\"a\":5}\n"),
         // A computed key is answered since #8012.
@@ -45445,70 +45448,31 @@ fn test_plain_iterate_over_null_read_unaffected_by_2324() -> Result<()> {
     Ok(())
 }
 
-/// #2324 review, regression 1: a `remaining` (non-vivify-matched) sibling
-/// containing a negative index resolves against a *different* array length
-/// depending on whether it sits before or after a vivify-matched sibling in
-/// the comma group -- the pre-pass's own mutate-eagerly ordering ignored
-/// that, giving the same (wrong for one of the two orderings) answer either
-/// way. Confirmed live against yq v4.53.3: `del(.[-1], .[4][])` on `[1,2]`
-/// is `[1, null, null, []]`, but `del(.[4][], .[-1])` is `[1, 2, null,
-/// null]` -- genuinely different answers depending on textual order. The
-/// fix declines the whole pre-pass whenever any sibling contains a negative
-/// index anywhere (`contains_length_dependent_index`), falling through to
-/// the unmodified `resolve_del_path_branches` path, which raises "Cannot
-/// iterate over null" for both orderings here -- a coverage gap, not a
-/// wrong answer (this exact shape was never in #2324's own scope, which
-/// only ever paired a vivify-eligible branch with a *positive* fixed
-/// index).
+/// #2324 / #8728: negative-index siblings paired with a vivifying `.[]` now resolve in order
+/// over the document as earlier targets pad it, matching yq v4.53.3: `del(.[-1], .[4][])` is
+/// `[1,null,null,[]]` while `del(.[4][], .[-1])` is `[1,2,null,null]`.
 #[test]
 fn test_del_comma_fanout_negative_index_sibling_declines_prepass_2324() -> Result<()> {
-    let (_, stderr, code) =
-        run_yq_stdin_with_stderr("del(.[-1], .[4][])", "[1, 2]\n", &["-o=json"])?;
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("Cannot iterate over null"),
-        "stderr={stderr}"
-    );
+    let (out, code) = run_yq_stdin("del(.[-1], .[4][])", "[1, 2]\n", &["-o=json", "-I=0"])?;
+    assert_eq!((code, out.as_str()), (0, "[1,null,null,[]]\n"));
 
-    let (_, stderr, code) =
-        run_yq_stdin_with_stderr("del(.[4][], .[-1])", "[1, 2]\n", &["-o=json"])?;
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("Cannot iterate over null"),
-        "stderr={stderr}"
-    );
+    let (out, code) = run_yq_stdin("del(.[4][], .[-1])", "[1, 2]\n", &["-o=json", "-I=0"])?;
+    assert_eq!((code, out.as_str()), (0, "[1,2,null,null]\n"));
 
     Ok(())
 }
 
-/// #2324 review, regression 1 (second finder's repro): a negative index can
-/// also appear *inside* a sibling that itself matches
-/// `trailing_bare_iterate_prefix`'s own vivify shape (`.[-3][]` matches
-/// exactly like `.[5][]` does) -- so the order-safety guard has to scan
-/// every sibling up front, not just whichever ones end up in `remaining`
-/// after matching, since which bucket a negative-index sibling lands in is
-/// itself order-dependent. Confirmed live against yq v4.53.3:
-/// `del(.[-2][], .[5][])` on `[1,2]` is `[1, 2, null, null, null, []]`
-/// (`.[-2][]`, read against the *pristine* length-2 array, resolves to a
-/// real value and is silently dropped rather than vivifying), while
-/// `del(.[-2][], .[4][])` is `[1, 2, null, null, []]`. Both are declined by
-/// this pre-pass (raising "Cannot iterate over number" -- `.[-2]` reads a
-/// real, non-null value against the pristine array once the whole comma
-/// group falls through to the unmodified `resolve_del_path_branches`
-/// path), matching the same "coverage gap, not a wrong answer" contract as
-/// the simpler repro above.
+/// #2324 / #8728: negative-index iterate sibling paired with past-the-end iterate now matches
+/// yq v4.53.3: `del(.[-2][], .[5][])` is `[1,2,null,null,null,[]]` and `del(.[-2][], .[4][])` is
+/// `[1,2,null,null,[]]`.
 #[test]
 fn test_del_comma_fanout_negative_index_in_matched_shape_sibling_declines_prepass_2324(
 ) -> Result<()> {
-    let (_, stderr, code) =
-        run_yq_stdin_with_stderr("del(.[-2][], .[5][])", "[1, 2]\n", &["-o=json"])?;
-    assert_ne!(code, 0);
-    assert!(stderr.contains("Cannot iterate"), "stderr={stderr}");
+    let (out, code) = run_yq_stdin("del(.[-2][], .[5][])", "[1, 2]\n", &["-o=json", "-I=0"])?;
+    assert_eq!((code, out.as_str()), (0, "[1,2,null,null,null,[]]\n"));
 
-    let (_, stderr, code) =
-        run_yq_stdin_with_stderr("del(.[-2][], .[4][])", "[1, 2]\n", &["-o=json"])?;
-    assert_ne!(code, 0);
-    assert!(stderr.contains("Cannot iterate"), "stderr={stderr}");
+    let (out, code) = run_yq_stdin("del(.[-2][], .[4][])", "[1, 2]\n", &["-o=json", "-I=0"])?;
+    assert_eq!((code, out.as_str()), (0, "[1,2,null,null,[]]\n"));
 
     Ok(())
 }
@@ -45778,21 +45742,19 @@ fn test_2347_del_comma_iterate_suffix_with_optional_components_2380() -> Result<
     Ok(())
 }
 
-/// #2380: a negative index anywhere in the group still declines the whole pre-pass (yq's own
-/// answer depends on the order of the siblings there), so the shape that raised before keeps
-/// raising rather than guessing.
+/// #2380 / #8728: `del(.[5][].x, .[-1])` now walks in order over the padded document, matching
+/// yq v4.53.3 (`[1,2,null,null,null]`).
 #[test]
 fn test_2347_del_comma_iterate_suffix_with_length_dependent_sibling_still_declines_2380(
 ) -> Result<()> {
-    let (_out, code) = run_yq_stdin("del(.[5][].x, .[-1])", "[1,2]", &["-o=json", "-I=0"])?;
-    assert_eq!(code, 1);
+    let (out, code) = run_yq_stdin("del(.[5][].x, .[-1])", "[1,2]", &["-o=json", "-I=0"])?;
+    assert_eq!((code, out.as_str()), (0, "[1,2,null,null,null]\n"));
     Ok(())
 }
 
-/// #4464: `.[]` over a non-null scalar is yq's silent no-op inside a comma-grouped `del()` too
-/// (the `del_comma_iterate_*_4464` goldens pin the matching output), while `succinctly jq` keeps
-/// raising, and a `null` iterate -- which can be the placeholder for an out-of-range index
-/// (`del(.[-1], .[4][])`) -- keeps raising rather than silently dropping the branch.
+/// #4464 / #8728: `.[]` over a non-null scalar is yq's silent no-op inside a comma-grouped `del()`
+/// too, while `succinctly jq` keeps raising, and `del(.[-1], .[4][])` on `[1,2]` now matches
+/// yq v4.53.3 (`[1,null,null,[]]`).
 #[test]
 fn test_4464_del_comma_iterate_scalar_root_is_a_noop_in_yq_and_raises_in_jq() -> Result<()> {
     for (input, filter) in [
@@ -45812,7 +45774,11 @@ fn test_4464_del_comma_iterate_scalar_root_is_a_noop_in_yq_and_raises_in_jq() ->
     assert!(stderr.contains("Cannot iterate"), "stderr: {stderr:?}");
     let (out, stderr, code) =
         run_yq_stdin_with_stderr("del(.[-1], .[4][])", "[1,2]", &["-o=json", "-I=0"])?;
-    assert_eq!((code, out.as_str()), (1, ""), "stderr: {stderr:?}");
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "[1,null,null,[]]\n"),
+        "stderr: {stderr:?}"
+    );
     Ok(())
 }
 
@@ -72232,14 +72198,27 @@ fn test_write_through_a_computed_left_side_is_a_noop_4360() -> Result<()> {
     for filter in [
         "(.m[] | (.x, [.x][0])) = 9",
         "(.l[] | (., [.][0])) |= 9",
-        "del(.a, (.s, [.n][0]))",
-        "del(.m[] | (.x, [.x][0]))",
         "(.l + [3])[0]? = 5",
     ] {
         let (_out, err, code) =
             run_yq_stdin_with_stderr(filter, doc, &["-p=json", "-o=json", "-I=0"])?;
         assert_ne!(code, 0, "{filter}");
         assert!(err.contains("Invalid path expression"), "{filter}: {err}");
+    }
+    // #8728: the `del()` shapes now match yq v4.53.3 (`[.n][0]` is detached and skips cleanly).
+    for (filter, want) in [
+        (
+            "del(.a, (.s, [.n][0]))",
+            "{\"n\":5,\"l\":[1,2],\"m\":[{\"x\":1},{\"x\":2}]}\n",
+        ),
+        (
+            "del(.m[] | (.x, [.x][0]))",
+            "{\"a\":{\"b\":1},\"s\":\"xyz\",\"n\":5,\"l\":[1,2],\"m\":[{},{}]}\n",
+        ),
+    ] {
+        let (out, err, code) =
+            run_yq_stdin_with_stderr(filter, doc, &["-p=json", "-o=json", "-I=0"])?;
+        assert_eq!((code, out.as_str()), (0, want), "{filter}: {err}");
     }
     // jq mode keeps jq's refusal for the same text.
     let (stdout, stderr, code) =

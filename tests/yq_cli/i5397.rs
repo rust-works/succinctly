@@ -182,15 +182,17 @@ fn test_5397_f_a_null_bound_is_not_the_stop() -> Result<()> {
     Ok(())
 }
 
-/// yq reads a later slice's bounds against the slice before it (`.[0:1][(.b):3]` raises), so only the
-/// first slice of a run is folded. A later computed slice is not recognised as the stop, where yq
-/// stops: the group is deleted as if the slice were absent. Recorded in `limitations.md`.
+/// A later computed slice of the root (`del(.c, .[0:1][(1+1):3])`) is parentless and stops the
+/// back-to-front delete loop before `.c`, matching yq v4.53.3 (#8728).
 #[test]
 fn test_5397_g_a_computed_bound_on_a_later_slice_is_not_the_stop() -> Result<()> {
     for filter in ["del(.c, .[0:1][(1+1):3])", "del(.c, .[0:1] | .[(1+1):3])"] {
         let (out, code) = run_yq_stdin(filter, OBJECT, &["-o=json", "-I=0"])?;
         assert_eq!(code, 0, "{filter}");
-        assert_eq!(out, "{\"a\":{\"x\":1,\"y\":2},\"b\":6}\n", "{filter}");
+        assert_eq!(
+            out, "{\"a\":{\"x\":1,\"y\":2},\"b\":6,\"c\":9}\n",
+            "{filter}"
+        );
     }
     Ok(())
 }

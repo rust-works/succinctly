@@ -148,13 +148,12 @@ fn test_write_through_a_merged_member_of_a_slice_reaches_the_source_8139() -> Re
 /// renames and creates nothing, where yq renames (or creates and renames) the anchor's member; an
 /// iteration that is not right after the slice, or takes a member that stays in the copy, writes
 /// nothing, where yq writes the members that reach an anchor; a `del` with an iteration after the
-/// slice deletes nothing; an update whose body itself writes, and a write after an earlier stage
-/// wrote to the document, write nothing through the slice; and a `del` of a comma of paths through
-/// a slice deletes only the plain paths.
+/// slice deletes nothing; and an update whose body itself writes, and a write after an earlier
+/// stage wrote to the document, write nothing through the slice. A `del` of a comma of paths
+/// through a slice now deletes both paths, matching yq (#8728).
 #[test]
 fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Result<()> {
-    // yq: `x: &x {}`.
-    let only_n = with_x("  a: 1\n");
+    let empty_x = DOC.replace("x: &x\n  a: 1\n  n: {m: 2}\n", "x: &x {}\n");
     check(&[
         // yq: `x` holds `q: 1`.
         ("(.s[0:1][0].a | key) = \"q\"", DOC, &[], DOC),
@@ -176,7 +175,8 @@ fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Resu
             &[],
             &with_x("  a: 1\n  n: 1\n"),
         ),
-        ("del(.s[0:1][0].a, .t.n)", DOC, &[], &only_n),
+        ("del(.s[0:1][0].a, .t.n)", DOC, &[], &empty_x),
+        ("del(.t.n, .s[0:1][0].a)", DOC, &[], &empty_x),
     ])
 }
 
