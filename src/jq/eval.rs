@@ -7127,9 +7127,9 @@ fn reemit_nodes(expr: &Expr) -> usize {
 
 /// How many nodes one rewrite may write beyond its input's own size. Only a copy is charged: a
 /// binding whose body's rewrite reads its variable, over a source that may answer nothing, writes
-/// that body a second time (unbound), and a `//` whose left side may answer nothing writes that side
-/// three times, so a nest of either multiplies per level. A rewrite that copies nothing (a comma or
-/// an object of any size) is never refused.
+/// that body a second time (unbound), and a comparison, `and`, `or` or `//` whose left side may
+/// answer nothing writes that side three times, so a nest of either multiplies per level. A rewrite
+/// that copies nothing (a comma or an object of any size) is never refused.
 const REEMIT_MAX_COPIED_NODES: usize = 1_000_000;
 
 /// The variable the rewrite of an `as` whose source may answer nothing binds that source's
@@ -7406,7 +7406,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                     .collect(),
             ))
         }
-        // An operator needs every operand to re-emit, see `reemit_operands`.
+        // Arithmetic needs every operand to re-emit, see `reemit_operands`.
         Expr::Arithmetic {
             op, left, right, ..
         } => {
@@ -7418,52 +7418,24 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                 settle: ArithSettleMemo::default(),
             })
         }
+        // #8035, #8286: comparisons, `and`, `or` and `//` only need the left operand to re-emit
+        // and answer something; see `reemit_left_driven`.
         Expr::Compare { op, left, right } => {
-            let (left, right) = reemit_operands(left, right, scope)?;
-            Some(Expr::Compare {
+            reemit_left_driven(left, right, scope, |left, right| Expr::Compare {
                 op: *op,
                 left: Box::new(left),
                 right: Box::new(right),
             })
         }
-        Expr::And(left, right) => {
-            let (left, right) = reemit_operands(left, right, scope)?;
-            Some(Expr::And(Box::new(left), Box::new(right)))
-        }
-        Expr::Or(left, right) => {
-            let (left, right) = reemit_operands(left, right, scope)?;
-            Some(Expr::Or(Box::new(left), Box::new(right)))
-        }
-        // Only the left operand has to re-emit: `1 // .b` is `1` (the right
-        // side is never reached), and `null // .b` is `null` -- a falsy left
-        // output stays itself when the right side yields nothing -- which is
-        // what the `empty` stands in for.
-        // #8035: and the left side has to answer something. yq picks the right side only for a
-        // left output that is falsy, so a left side that empties on its own leaves nothing:
-        // `.a[] | ((1 | select(false)) // 5)` over `a: []` is nothing, where `null // 5` is `5`.
-        // A left rewrite that may answer nothing is asked first, as the condition of an `if` whose
-        // two branches are the operator: no answer is no branch. Not as a pipe stage before the
-        // operator, which the pipe's own rule would re-emit after that stage emptied, forever.
-        Expr::Alternative(left, right) => {
-            let scope = scope.nest();
-            let left = yq_empty_context_reemit_in(left, scope)?;
-            let right =
-                yq_empty_context_reemit_in(right, scope).unwrap_or(Expr::Builtin(Builtin::Empty));
-            if reemit_always_answers(&left) {
-                return Some(Expr::Alternative(Box::new(left), Box::new(right)));
-            }
-            // The left side is written three times and the right side twice, which a nest of `//`
-            // multiplies per level (#8044).
-            if !scope.charge(2 * reemit_nodes(&left) + reemit_nodes(&right)) {
-                return None;
-            }
-            let operator = Expr::Alternative(Box::new(left.clone()), Box::new(right));
-            Some(Expr::If {
-                cond: Box::new(Expr::FirstExpr(Box::new(left))),
-                then_branch: Box::new(operator.clone()),
-                else_branch: Box::new(operator),
-            })
-        }
+        Expr::And(left, right) => reemit_left_driven(left, right, scope, |left, right| {
+            Expr::And(Box::new(left), Box::new(right))
+        }),
+        Expr::Or(left, right) => reemit_left_driven(left, right, scope, |left, right| {
+            Expr::Or(Box::new(left), Box::new(right))
+        }),
+        Expr::Alternative(left, right) => reemit_left_driven(left, right, scope, |left, right| {
+            Expr::Alternative(Box::new(left), Box::new(right))
+        }),
         Expr::Pipe(stages) => {
             let mut found = None;
             for (i, stage) in stages.iter().enumerate() {
@@ -7582,11 +7554,11 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         // #8102: whatever its parts. Like a collection it is a stage pipes have after their head
         // (`.users[] | "\(.name)"`), so it counts only where a collection does.
         Expr::StringInterpolation(_) => arrays,
-        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
-            inner(left) && inner(right)
-        }
-        Expr::And(left, right) | Expr::Or(left, right) => inner(left) && inner(right),
-        Expr::Alternative(left, _) => inner(left),
+        Expr::Arithmetic { left, right, .. } => inner(left) && inner(right),
+        Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _)
+        | Expr::Alternative(left, _) => inner(left),
         Expr::Pipe(stages) => stages
             .iter()
             .any(|stage| stage_can_reemit_in(stage, arrays, vars, nested)),
@@ -7759,11 +7731,13 @@ fn yq_reemit_after_empty_stage_as(
         if !yq_stage_can_reemit(&written_flat[at]) {
             continue;
         }
-        // Outside an `error` message (#8080): a later `error(key)` reads the re-emitted node, which
-        // has no position, and raises `aborted` in yq (`.b |= (select(false) | 1 | error(key))`).
+        // Outside an `error` message (#8080) or a left-driven comparison / `and` / `or` (#8286):
+        // a later `error(key)` raises `aborted` and a later `4 != key` answers `true` over the
+        // unplaced node (or after a second empty stage), matching yq, while bare reads (`| key`),
+        // interpolations (`| "k=\(key)"`) and calls reading position still decline.
         if written_flat[at + 1..]
             .iter()
-            .any(needs_path_context_outside_errors)
+            .any(yq_later_stage_declines_reemit)
         {
             return None;
         }
@@ -7799,6 +7773,28 @@ fn yq_reemit_after_empty_stage_as(
         return Some(Expr::pipe(yq_reemit_rest(head, &written_flat[at + 1..])));
     }
     None
+}
+
+/// Whether a stage after a re-emitted candidate declines the re-emit because it reads path context
+/// outside an `error` message (#8002, #8080, #8286).
+///
+/// A re-emitted node has no position of its own: a bare `key` after it yields nothing, and
+/// interpolations (`"k=\(key)"`, #8080) or definitions reading position stay declined as before.
+/// A comparison, `and` or `or` whose left operand does not decline (e.g. `4 != key`, `true or
+/// key`, `("a" == key)`) is allowed: over the unplaced node (or after a second empty stage,
+/// `select(false) | (4 != key)`), `key` and `parent` yield nothing and `path` yields `[]`,
+/// matching yq (`1 | (4 != key)` and `select(false) | (3 == key) | select(false) | (4 != key)`
+/// are both `true`).
+fn yq_later_stage_declines_reemit(stage: &Expr) -> bool {
+    if !needs_path_context_outside_errors(stage) {
+        return false;
+    }
+    match unwrap_paren(stage) {
+        Expr::Compare { left, .. } | Expr::And(left, _) | Expr::Or(left, _) => {
+            yq_later_stage_declines_reemit(left)
+        }
+        _ => true,
+    }
 }
 
 /// [`super::eval_generic::yq_flatten_pipe_stages`], keeping each dotless bracket the parser marked
@@ -8027,30 +8023,68 @@ fn reemit_always_answers(expr: &Expr) -> bool {
             .all(|entry| reemit_always_answers(&entry.value)),
         Expr::Comma(branches) => branches.iter().any(reemit_always_answers),
         Expr::Negate(operand) => reemit_always_answers(operand),
-        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+        Expr::Arithmetic { left, right, .. } => {
             reemit_always_answers(left) && reemit_always_answers(right)
         }
-        Expr::And(left, right) | Expr::Or(left, right) => {
-            reemit_always_answers(left) && reemit_always_answers(right)
-        }
-        Expr::Alternative(left, _) => reemit_always_answers(left),
+        Expr::Compare { left, .. }
+        | Expr::And(left, _)
+        | Expr::Or(left, _)
+        | Expr::Alternative(left, _) => reemit_always_answers(left),
         // #8075: a layout that answers nothing raises, so the call answers when its body does.
         Expr::Builtin(Builtin::WithDtf(_, body)) => reemit_always_answers(body),
         once => super::eval_generic::yq_stage_built_once(once),
     }
 }
 
-/// The operands of a binary operator under [`yq_empty_context_reemit`]: both
-/// must re-emit. An operand that reads its input is empty against an empty
-/// context, but what yq then does is not one rule -- `1 == .b` is `false`
-/// while `.b == 2` and `1 + .b` are nothing -- so the operator declines and
-/// the ordinary evaluator answers it (the empty-operand table, #2460).
+/// The operands of an arithmetic operator under [`yq_empty_context_reemit`]: both must re-emit.
+/// Over an empty context, yq's `+`, `-`, `*`, `/` and `%` yield nothing whenever either operand
+/// yields nothing (`3 + key`, `key + 3`, `3 - key`, `3 * key`, `3 / key`, `3 % key` are all empty
+/// after `select(false)`).
 fn reemit_operands(left: &Expr, right: &Expr, scope: ReemitScope<'_>) -> Option<(Expr, Expr)> {
     let scope = scope.nest();
     Some((
         yq_empty_context_reemit_in(left, scope)?,
         yq_empty_context_reemit_in(right, scope)?,
     ))
+}
+
+/// The operands of a binary operator yq evaluates from its left side over an empty context
+/// (`==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `//`; #8035, #8286): only the left operand has
+/// to re-emit, and a right operand that yields nothing there becomes `empty`, which yq's
+/// empty-operand rule answers (`3 == key` is `false`, `null == key` is `true`, `3 != key` is
+/// `true`, `3 < key` is `false`, `true or key` is `true`, `false or key` is `false`, `true and
+/// key` is `false`, `1 // .b` is `1`, `null // .b` is `null`).
+///
+/// And the left side has to answer something: when it empties on its own over the empty context
+/// (`(1 | select(false)) == 3`, `(1 | select(false)) or true`, `(1 | select(false)) // 5`), yq
+/// yields nothing, where running the operator on a stand-in node would answer from the right side
+/// or the empty-operand table. A left rewrite that may answer nothing is asked first, as the
+/// condition of an `if` whose two branches are the operator: no answer is no branch. Not as a pipe
+/// stage before the operator, which the pipe's own rule would re-emit after that stage emptied,
+/// forever.
+fn reemit_left_driven(
+    left: &Expr,
+    right: &Expr,
+    scope: ReemitScope<'_>,
+    build: impl FnOnce(Expr, Expr) -> Expr,
+) -> Option<Expr> {
+    let scope = scope.nest();
+    let left = yq_empty_context_reemit_in(left, scope)?;
+    let right = yq_empty_context_reemit_in(right, scope).unwrap_or(Expr::Builtin(Builtin::Empty));
+    if reemit_always_answers(&left) {
+        return Some(build(left, right));
+    }
+    // The left side is written three times and the right side twice, which a nest of these
+    // operators multiplies per level (#8044).
+    if !scope.charge(2 * reemit_nodes(&left) + reemit_nodes(&right)) {
+        return None;
+    }
+    let operator = build(left.clone(), right);
+    Some(Expr::If {
+        cond: Box::new(Expr::FirstExpr(Box::new(left))),
+        then_branch: Box::new(operator.clone()),
+        else_branch: Box::new(operator),
+    })
 }
 
 /// Whether a fold's array pattern is the tuple `bind_ireduce_node_reads` builds for an UPDATE that
@@ -92297,18 +92331,17 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
 /// .a | line` keeps that container as its parent and is not a stop, #8278), is a constant
 /// ([`yq_del_target_ends_in_constant`]'s or any re-emitting/built-once parentless stage such as an
 /// object constructor or `env(NAME)` that may raise, #8278), an `error(...)`, a string
-/// interpolation, an arithmetic, comparison, or boolean operator over such operands (`1 + 1`,
-/// `true and error("x")`), a binding whose body is one (`. as $x | 1`) or is its variable bound to
-/// one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers nothing
-/// over an empty context, and over a non-empty one the target yields a path and is not asked). A
-/// variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
+/// interpolation, an arithmetic operator over such operands (`1 + 1`), a comparison or boolean
+/// operator with such a left operand (`3 == key`, `true or key`, `true and error("x")`, #8286),
+/// a binding whose body is one (`. as $x | 1`) or is its variable bound to one (`1 as $x | $x`),
+/// or a comma of them and navigation (`(1, .x)`: navigation answers nothing over an empty context,
+/// and over a non-empty one the target yields a path and is not asked). A variable is not one:
+/// `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
 fn yq_del_target_ends_once(target: &Expr) -> bool {
     fn operand(expr: &Expr) -> bool {
         match unwrap_paren(expr) {
-            Expr::Arithmetic { left, right, .. }
-            | Expr::Compare { left, right, .. }
-            | Expr::And(left, right)
-            | Expr::Or(left, right) => operand(left) && operand(right),
+            Expr::Arithmetic { left, right, .. } => operand(left) && operand(right),
+            Expr::Compare { left, .. } | Expr::And(left, _) | Expr::Or(left, _) => operand(left),
             Expr::StringInterpolation(_) | Expr::Error(Some(_)) => true,
             other => {
                 del_target_shape(other) == DelTargetShape::Parentless
@@ -141477,8 +141510,12 @@ mod tests {
             "(1 | select(false)), 2",
             "1 + 2",
             "1 == 2",
+            "3 == key",
+            "3 == (1 | select(false))",
             "true and false",
+            "true and (1 | select(false))",
             "true or false",
+            "true or key",
             "null // (1 | select(false))",
         ] {
             assert!(answers(src), "`{src}`");
@@ -141490,7 +141527,8 @@ mod tests {
             "(1 | select(false)), (2 | select(false))",
             "1 + (1 | select(false))",
             "(1 | select(false)) == 2",
-            "true and (1 | select(false))",
+            "(1 | select(false)) == key",
+            "(1 | select(false)) and true",
             "(1 | select(false)) or true",
             "(1 | select(false)) // 2",
         ] {
@@ -141767,11 +141805,17 @@ mod tests {
             "1 + .b",
             ".b + 1",
             "1 == 1",
+            "1 == .b",
+            ".b == 1",
             "1 // 3",
             ". // 3",
             "1 // .b",
             "1 and true",
+            "1 and .b",
             ".a and true",
+            "1 or .b",
+            ".a or true",
+            "[1] == .b",
             "error(\"x\")",
             "error(\"x\" + \"y\")",
             "error(.q)",
@@ -141990,7 +142034,7 @@ mod tests {
             "{(error(\"m\")): 1} + 1",
             "1 + {(error(\"m\")): 1}",
             "{(error(\"m\")): 1} == 1",
-            "1 and {(error(\"m\")): 1}",
+            "{(error(\"m\")): 1} and 1",
             "{(error(\"m\")): 1} // 1",
             "{(error(\"m\")): 1} | .",
             "{\"o\": {(error(\"m\")): 1}}",
@@ -141998,12 +142042,27 @@ mod tests {
         ] {
             assert_eq!(yq_empty_context_reemit(&yq(src)), None, "`{src}`");
         }
-        // `//` keeps its left side where its right one declines.
+        // `//`, comparisons, `and` and `or` keep their left side where their right one declines.
         assert_eq!(
             yq_empty_context_reemit(&yq("false // {(error(\"m\")): 1}")),
             Some(Expr::Alternative(
                 Box::new(yq("false")),
                 Box::new(Expr::Builtin(Builtin::Empty))
+            ))
+        );
+        assert_eq!(
+            yq_empty_context_reemit(&yq("1 == {(error(\"m\")): 1}")),
+            Some(Expr::Compare {
+                op: CompareOp::Eq,
+                left: Box::new(yq("1")),
+                right: Box::new(Expr::Builtin(Builtin::Empty)),
+            })
+        );
+        assert_eq!(
+            yq_empty_context_reemit(&yq("1 and {(error(\"m\")): 1}")),
+            Some(Expr::And(
+                Box::new(yq("1")),
+                Box::new(Expr::Builtin(Builtin::Empty)),
             ))
         );
         // An object inside a key is not the stage's own, so its union branch drops out.
@@ -142097,6 +142156,109 @@ mod tests {
         let jq =
             substitute_bound_var_from::<JqSemantics>(&yq("[1, 2]"), &yq("$v"), "v", &pair, None);
         assert!(matches!(jq, Expr::TrackedVar(_)));
+    }
+
+    /// #8286: over an empty context, comparisons and `and`/`or` re-emit whenever their left
+    /// operand does (turning a non-re-emitting right operand into `empty`), decline when their
+    /// left operand reads the empty context, and guard a left operand that may empty on its own
+    /// with `if first(left) then op else op end` within the copy budget. Arithmetic still needs
+    /// both operands.
+    #[test]
+    fn test_yq_empty_context_reemit_left_driven_ops_8286() {
+        let yq = |src: &str| crate::jq::parse_with_mode(src, ParserMode::Yq).unwrap();
+        let empty = || Box::new(Expr::Builtin(Builtin::Empty));
+        for (src, op) in [
+            ("3 == key", CompareOp::Eq),
+            ("3 != key", CompareOp::Ne),
+            ("3 < key", CompareOp::Lt),
+            ("3 <= key", CompareOp::Le),
+            ("3 > key", CompareOp::Gt),
+            ("3 >= key", CompareOp::Ge),
+        ] {
+            let expr = yq(src);
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+            assert!(yq_stage_can_reemit_in(&expr, false), "`{src}`");
+            assert_eq!(
+                yq_empty_context_reemit(&expr),
+                Some(Expr::Compare {
+                    op,
+                    left: Box::new(yq("3")),
+                    right: empty(),
+                }),
+                "`{src}`"
+            );
+        }
+        assert!(yq_stage_can_reemit(&yq("true or key")));
+        assert_eq!(
+            yq_empty_context_reemit(&yq("true or key")),
+            Some(Expr::Or(Box::new(yq("true")), empty()))
+        );
+        assert!(yq_stage_can_reemit(&yq("false and key")));
+        assert_eq!(
+            yq_empty_context_reemit(&yq("false and key")),
+            Some(Expr::And(Box::new(yq("false")), empty()))
+        );
+        // A collection on the left counts only where arrays count, as `//` does.
+        let arr_cmp = yq("[1] == key");
+        assert!(yq_stage_can_reemit(&arr_cmp));
+        assert!(!yq_stage_can_reemit_in(&arr_cmp, false));
+        // An empty-reading left operand declines, and arithmetic still needs both operands.
+        for src in [
+            "key == 3",
+            "key != 3",
+            "key < 3",
+            ". == 3",
+            "key or true",
+            "key and false",
+            "3 + key",
+            "3 - key",
+            "3 * key",
+            "3 / key",
+            "3 % key",
+            "key + 3",
+        ] {
+            let expr = yq(src);
+            assert!(!yq_stage_can_reemit(&expr), "`{src}`");
+            assert_eq!(yq_empty_context_reemit(&expr), None, "`{src}`");
+        }
+        // A left operand that may empty on its own is guarded by `if first(left)` and charged
+        // against the copy budget.
+        for src in [
+            "(1 | select(false)) == key",
+            "(1 | select(false)) == 3",
+            "(1 | select(false)) or true",
+            "(1 | select(false)) and false",
+        ] {
+            let expr = yq(src);
+            assert!(yq_stage_can_reemit(&expr), "`{src}`");
+            assert!(
+                matches!(
+                    yq_empty_context_reemit(&expr),
+                    Some(Expr::If { cond, .. }) if matches!(&*cond, Expr::FirstExpr(_))
+                ),
+                "`{src}`"
+            );
+        }
+        let guarded = yq("(1 | select(false)) == key");
+        let left = reemit_nodes(&yq("1 | select(false)"));
+        let exact = 2 * left + 1;
+        assert!(reemit_with_budget(&guarded, true, exact).is_some());
+        assert_eq!(reemit_with_budget(&guarded, true, exact - 1), None);
+        // A later left-driven comparison / `and` / `or` after a re-emitted candidate does not
+        // decline the re-emit, while bare reads, empty-left comparisons and interpolations still
+        // do.
+        for src in [
+            "4 != key",
+            "true or key",
+            "false and key",
+            "(3 == key) or (4 != key)",
+            "error(key)",
+        ] {
+            assert!(!yq_later_stage_declines_reemit(&yq(src)), "`{src}`");
+        }
+        for src in ["key", "key == 4", "key or true", "\"k=\\(key)\""] {
+            assert!(yq_later_stage_declines_reemit(&yq(src)), "`{src}`");
+        }
     }
 
     /// #1755 (now against `collect_rhs_outputs`, #1778's replacement for

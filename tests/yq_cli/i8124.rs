@@ -214,15 +214,14 @@ fn recorded_error_keys_that_still_decline_8124() -> Result<()> {
     raises(".a.x | error(K)", INPUT, false, "aborted")
 }
 
-/// Recorded: a comparison reads its operands outside yq's read-only scope, so a pipe inside one
-/// re-emits its `error` key where yq v4.53.3 skips the operand (it prints nothing).
+/// Since #8286 a comparison's left side that empties on its own guards the operator, so the
+/// right operand is skipped as in yq v4.53.3 (prints nothing) instead of raising `m`.
 #[test]
-fn recorded_a_comparisons_inner_pipe_raises_8124() -> Result<()> {
-    raises(
+fn a_comparisons_empty_left_skips_its_inner_pipe_8124() -> Result<()> {
+    prints(
         ".a.x | ((1 | select(false)) > (([] | .[]) | K)) // 7",
         LIST,
-        false,
-        "m",
+        "",
     )
 }
 
