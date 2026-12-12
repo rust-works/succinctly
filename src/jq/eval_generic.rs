@@ -43285,6 +43285,7 @@ fn path_index_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
                         }
                         PathNode::At(c)
                     }
+                    Ok(None) if yq_absent_key_read_is_empty::<S>() => return Ok(None),
                     Ok(None) => PathNode::Absent,
                     Err(err) => return Err(err),
                 }
@@ -46570,6 +46571,14 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
                     Err(control) => return walk_error.stop(control), // patchcov: coverage tolerate-line reason="defensive: the Field step on a member the lookup just found raises only for a malformed member or the walk-depth guard, which no test document reaches through a spelled bracket (#8070)"
                 }
             }
+            if let Some(stepped) =
+                path_context_step_bool_null_key::<S, V>(&component, bracket_optional, tpos, out)
+            {
+                match stepped {
+                    Ok(()) => continue,
+                    Err(control) => return walk_error.stop(control),
+                }
+            }
             match path_component_step_expr(&component).or_else(|| {
                 (path_node_type_name::<V>(&tpos.node) != "array")
                     .then(|| yq_non_numeric_mapping_key_text::<S>(&component))
@@ -46619,11 +46628,32 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
             YqKeyRead::Rewritten(rewritten) => {
                 path_context_component_flow::<S, V>(rewritten, pos, sink)
             }
-            // A `key`/`path` in the key is this position's constant, as on the other routes.
-            YqKeyRead::Created(context) => match path_context_resolve_at_pos::<S, V>(key, pos) {
-                Ok(key) => yq_each_created_key::<S>(&key, context, sink),
-                Err(e) => Flow::Escaped(Control::Error(e)),
-            },
+            // A `key`/`path` in the key is this position's constant, as on the other routes;
+            // a moved read or `parent` (e.g. `.zz[(.zz | key)]`, #8457) runs against `context`
+            // from `pos`'s own identity so `.zz` sees the created field while `path`/`parent`
+            // keep `pos`'s ancestry.
+            YqKeyRead::Created(context) => {
+                if !needs_path_context(key) || path_context_absent_resolvable(key) {
+                    match path_context_resolve_at_pos::<S, V>(key, pos) {
+                        Ok(key) => yq_each_created_key::<S>(&key, context, sink),
+                        Err(e) => Flow::Escaped(Control::Error(e)),
+                    }
+                } else {
+                    match path_context_absent_identity::<V, S>(pos, &mut None) {
+                        Ok(id) => eval_owned_identity_stages::<S, V>(
+                            owned_identity_body_stages(key),
+                            Cow::Borrowed(context),
+                            id,
+                            false,
+                            OwnedIdentityTail::Pairs(&mut |v, _| match sink(v.into_owned()) {
+                                Demand::Continue => Flow::Exhausted,
+                                Demand::Stop => Flow::Stopped { pending: None },
+                            }),
+                        ),
+                        Err(e) => Flow::Escaped(Control::Error(e)),
+                    }
+                }
+            }
         });
     if let Some(control) = walk_error.take(&components_flow, key_direct_retry) {
         return Err(control);
@@ -46937,7 +46967,14 @@ pub(crate) fn yq_key_may_see(key: &Expr, name: &str) -> bool {
         | Expr::Negate(_)
         | Expr::Alternative(..)
         | Expr::Var(_)
-        | Expr::Array(_) => false,
+        | Expr::Array(_)
+        | Expr::Builtin(
+            Builtin::Key
+            | Builtin::PathNoArg
+            | Builtin::IsKey
+            | Builtin::FileIndex
+            | Builtin::Filename,
+        ) => false,
         _ => true,
     })
 }
@@ -47227,8 +47264,50 @@ fn path_context_component_flow<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
     with_origin_detached(pos.detached_origin, || {
-        // `path_context_component_walkable` keeps the constant-only gate, so no
-        // `parent` can appear in a component.
+        // #8457: a component with a moved path-context read or `parent` (e.g. `.zz[(.a | key)]`)
+        // cannot be rewritten to constants at `pos`; evaluate it directly at `pos` (streaming over
+        // the live cursor when its path matches `pos.trail`, or via the owned identity pipe over
+        // `pos`'s full ancestry otherwise).
+        if needs_path_context(expr) && !path_context_absent_resolvable(expr) {
+            if let PathNode::At(c) = &pos.node {
+                if !pos.at_key
+                    && !pos.trail_overrides_cursor_path
+                    && !path_context_at_slice_member::<S, V>(pos)
+                {
+                    let mut decode_err: Option<Control> = None;
+                    let flow =
+                        eval_each_generic::<S, V>(expr, c.value(), false, Some(*c), &mut |item| {
+                            match generic_item_into_owned::<_, S>(item) {
+                                Ok(owned) => sink(owned),
+                                Err(control) => stop_with_escape(&mut decode_err, control),
+                            }
+                        });
+                    return decode_err.map_or(flow, Flow::Escaped);
+                }
+            }
+            let value = match &pos.node {
+                PathNode::At(c) => match to_owned_cursor::<S, _>(c) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Escaped(Control::Error(e)),
+                },
+                PathNode::Owned(v, _) => (**v).clone(),
+                PathNode::Absent => OwnedValue::Null,
+            };
+            let id = match path_context_absent_identity::<V, S>(pos, &mut None) {
+                Ok(id) => id,
+                Err(e) => return Flow::Escaped(Control::Error(e)),
+            };
+            return eval_owned_identity_stages::<S, V>(
+                owned_identity_body_stages(expr),
+                Cow::Owned(value),
+                id,
+                false,
+                OwnedIdentityTail::Pairs(&mut |v, _| match sink(v.into_owned()) {
+                    Demand::Continue => Flow::Exhausted,
+                    Demand::Stop => Flow::Stopped { pending: None },
+                }),
+            );
+        }
         let expr = match path_context_resolve_at_pos::<S, V>(expr, pos) {
             Ok(e) => e,
             Err(e) => return Flow::Escaped(Control::Error(e)),
@@ -47337,6 +47416,119 @@ fn path_context_step_spelled_key<S: EvalSemantics, V: DocumentValue>(
     Some(path_context_step_generic::<S, V>(&step, tpos, out))
 }
 
+/// A computed bracket's step when its component is `null` or a boolean in yq mode (#8457), or
+/// `None` to leave it to [`path_component_step_expr`] (which keeps jq mode raising).
+///
+/// Real yq v4.53.3 looks up a mapping by the key's text (`"null"`, `"true"`, `"false"`), keeps a
+/// present member's live key node (`{null: 42}` -> `key` is `null`, `{"null": 42}` -> `key` is
+/// `"null"`), records an absent member or `null` target as a typed `Null`/`Bool` trail component
+/// (so `key` answers `null`/`true`/`false` with `!!null`/`!!bool` while `path` formats it as
+/// `"null"`/`"true"`/`"false"` via [`yq_format_path_components`]), emits nothing on a scalar or in
+/// a read-only miss, and raises `Cannot index array with ...` on a sequence (suppressed by `?`).
+fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
+    component: &OwnedValue,
+    bracket_optional: bool,
+    tpos: &PathContextPos<V>,
+    out: &mut Vec<PathContextPos<V>>,
+) -> Option<Result<(), Control>> {
+    if S::TAG != EvalTag::Yq || !matches!(component, OwnedValue::Bool(_) | OwnedValue::Null) {
+        return None;
+    }
+    let text = crate::jq::eval::yq_mapping_index_text::<S>(component)?;
+    let child_detached = step_detached_origin::<S, V>(tpos);
+    let push_absent = |out: &mut Vec<PathContextPos<V>>| -> Result<(), Control> {
+        if yq_absent_key_read_is_empty::<S>() {
+            return Ok(());
+        }
+        let trail = tpos.trail.extend_from(component.clone(), &tpos.node);
+        let next = path_context_step_pos::<S, V>(tpos, trail, PathNode::Absent, child_detached)?;
+        out.push(next);
+        Ok(())
+    };
+    match &tpos.node {
+        PathNode::At(c) => {
+            let v = c.value();
+            if cursor_is_null(&v, Some(c)) {
+                Some(push_absent(out))
+            } else if let Some(fields) = v.as_object() {
+                if let Err(e) = empty_fields_tail_gap_ok(&fields, Some(c)) {
+                    return Some(Err(Control::Error(e)));
+                }
+                match crate::jq::key_index::find_cursor_memoized(&fields, &text) {
+                    Ok(Some(_)) => {
+                        let step = Expr::Field(text);
+                        let step = if bracket_optional {
+                            Expr::Optional(Box::new(step))
+                        } else {
+                            step
+                        };
+                        Some(path_context_step_generic::<S, V>(&step, tpos, out))
+                    }
+                    Ok(None) => Some(push_absent(out)),
+                    Err(e) => Some(Err(Control::Error(e))),
+                }
+            } else if v.as_array().is_some() {
+                if bracket_optional {
+                    Some(Ok(()))
+                } else {
+                    Some(Err(Control::Error(EvalError::cannot_index(
+                        "array", component,
+                    ))))
+                }
+            } else {
+                // Scalar target: empty in yq mode (#2482).
+                Some(Ok(()))
+            }
+        }
+        PathNode::Absent => Some(push_absent(out)),
+        PathNode::Owned(v, _) => match &**v {
+            OwnedValue::Null => Some(push_absent(out)),
+            OwnedValue::Object(map) => {
+                if let Some(child) = map.get(text.as_str()) {
+                    out.push(PathContextPos {
+                        node: PathNode::Owned(Rc::new(child.clone()), None),
+                        trail: tpos
+                            .trail
+                            .extend_from(OwnedValue::String(text.into()), &tpos.node),
+                        at_key: false,
+                        detached_origin: child_detached,
+                        trail_overrides_cursor_path: tpos.trail_overrides_cursor_path,
+                    });
+                    Some(Ok(()))
+                } else {
+                    Some(push_absent(out))
+                }
+            }
+            OwnedValue::Array(_) => {
+                if bracket_optional {
+                    Some(Ok(()))
+                } else {
+                    Some(Err(Control::Error(EvalError::cannot_index(
+                        "array", component,
+                    ))))
+                }
+            }
+            _ => Some(Ok(())),
+        },
+    }
+}
+
+/// Format path components for `path` output in yq mode (#8457): an absent `null` or boolean index
+/// key is stored typed on the trail so `key` preserves `null`/`true`/`false` (`!!null`/`!!bool`),
+/// while `path` spells every non-integer key as its YAML text (`"null"`, `"true"`, `"false"`).
+fn yq_format_path_components<S: EvalSemantics>(mut path: Vec<OwnedValue>) -> Vec<OwnedValue> {
+    if S::TAG == EvalTag::Yq {
+        for comp in &mut path {
+            if matches!(comp, OwnedValue::Null | OwnedValue::Bool(_)) {
+                if let Some(text) = crate::jq::eval::yq_mapping_index_text::<S>(comp) {
+                    *comp = OwnedValue::String(text.into());
+                }
+            }
+        }
+    }
+    path
+}
+
 /// The literal navigation step that takes `component`, or `None` for a value
 /// no navigation can take (#2471).
 ///
@@ -47388,9 +47580,9 @@ fn path_context_emitting_value<S: EvalSemantics, V: DocumentValue>(
 ) -> Result<Option<GenericItem<V>>, EvalError> {
     let owned = |v: OwnedValue| Some(GenericItem::Owned(v));
     match expr {
-        Expr::Builtin(Builtin::PathNoArg) => {
-            Ok(owned(OwnedValue::Array(pos.trail.to_vec().into())))
-        }
+        Expr::Builtin(Builtin::PathNoArg) => Ok(owned(OwnedValue::Array(
+            yq_format_path_components::<S>(pos.trail.to_vec()).into(),
+        ))),
         Expr::Builtin(Builtin::IsKey) => Ok(owned(OwnedValue::Bool(pos.at_key))),
         Expr::Builtin(Builtin::Key) if pos.at_key => Ok(None),
         Expr::Builtin(Builtin::Key) => match pos.trail.last_component() {
@@ -50214,6 +50406,14 @@ impl ResolveAdmits {
         update: true,
         prefetch: true,
     };
+    /// A computed navigation component (`.[K]`, `.[S:T]`, `getpath(P)`, `nth(N)`): admits
+    /// `parent` and moved path-context reads (e.g. `.zz[(.a | key)]`, #8457) without admitting
+    /// in-place `|=` updates that require an installed `with_path_base`.
+    const COMPONENT: Self = Self {
+        parent: true,
+        update: false,
+        prefetch: true,
+    };
     /// `eval::update_path`'s filter (#2522): the position is a named point in
     /// a value the caller holds, so `parent` is answerable, and the filter is
     /// rewritten in place rather than routed anywhere.
@@ -51075,9 +51275,9 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // re-emits over an empty context (`.a[] | 1` is `1` over `a: []`, #6943), where a read emits
         // nothing because there is no node: `.k = (select(false) | fi)` is `k: null`, not the
         // document's own index, and `.k = (select(false) | path)` is `k: null`, not `[]`.
-        Expr::Builtin(Builtin::PathNoArg) => {
-            Expr::tracked_value(OwnedValue::array_from(path().iter().cloned().collect()))
-        }
+        Expr::Builtin(Builtin::PathNoArg) => Expr::tracked_value(OwnedValue::array_from(
+            yq_format_path_components::<S>(path().iter().cloned().collect()),
+        )),
         Expr::Builtin(Builtin::IsKey) => Expr::tracked_value(OwnedValue::Bool(at.at_key)),
         // The position's own file, read from the absolute `path` (`file_index_for_path`): the generic
         // route carries a file-origin table (`with_file_origin`, spine 2416 step 5), which is what
@@ -56325,6 +56525,8 @@ fn owned_identity_nav_supported(expr: &Expr) -> bool {
 /// ([`path_context_resolve_constants`]), reused rather than re-derived.
 fn owned_identity_component_supported(expr: &Expr) -> bool {
     path_context_absent_resolvable(expr)
+        || (path_context_resolvable(expr, ResolveAdmits::COMPONENT)
+            && owned_identity_pipe_supported(owned_identity_body_stages(expr)))
 }
 
 /// An operand whose identity can be named without evaluating a generator:
@@ -57236,6 +57438,42 @@ fn owned_identity_index_read<S: EvalSemantics>(
 /// the container's position (`.a.b | .[(1):(3)] | key` is `"b"`, captured
 /// from v4.53.3), while jq mode takes the `{"start":s,"end":e}` component
 /// jq's own `path(.n[(1):(3)])` reports (captured from jq 1.7.1).
+/// Pull every value of a computed navigation component at `(value, id)` lazily through `sink`
+/// (#8457): constant-only components take the existing rewrite + `eval_each_owned` path, while
+/// components with `parent` or moved path-context reads (e.g. `.zz[(.a | key)]`) run through
+/// `eval_owned_identity_stages` from `id`.
+fn owned_identity_component_flow<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Flow {
+    if S::TAG == EvalTag::Jq || !needs_path_context(expr) || path_context_absent_resolvable(expr) {
+        let resolved = match owned_identity_resolve_component::<S, V>(expr, value, id) {
+            Ok(e) => e,
+            Err(e) => return Flow::Escaped(Control::Error(e)),
+        };
+        return eval_each_owned::<S>(
+            &resolved,
+            value,
+            optional,
+            Reentry::Against(id.root_witness()),
+            sink,
+        );
+    }
+    eval_owned_identity_stages::<S, V>(
+        owned_identity_body_stages(expr),
+        Cow::Borrowed(value),
+        id.clone(),
+        optional,
+        OwnedIdentityTail::Pairs(&mut |v, _| match sink(v.into_owned()) {
+            Demand::Continue => Flow::Exhausted,
+            Demand::Stop => Flow::Stopped { pending: None },
+        }),
+    )
+}
+
 fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     value: &OwnedValue,
@@ -57255,8 +57493,6 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
     };
     match expr {
         Expr::IndexExpr { target, key } => {
-            let key_expr =
-                owned_identity_resolve_component::<S, V>(key, value, id).map_err(Control::Error)?;
             // #3293: the key stream and the value it indexes are one drive,
             // not two lists zipped afterwards. jq compiles `E[K]` as
             // `K as $k | E | .[$k]`, and a `?//` inside `K` retries when the
@@ -57282,55 +57518,89 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
             // never touches the target at all.
             let was_read_only = yq_read_only_context::active();
             let walk_error = StashedEscape::new();
-            let key_direct_retry = crate::jq::eval::direct_pattern_retry(&key_expr);
+            let key_direct_retry = crate::jq::eval::direct_pattern_retry(key);
             let mut resolved: ResolvedComputedTarget<V> = None;
-            let keys_flow =
-                eval_each_owned::<S>(
-                    &key_expr,
+            let mut keys_seen = false;
+            let mut on_key = |k: OwnedValue| {
+                keys_seen = true;
+                // A re-invocation after a stop is a `?//` retry inside
+                // the key; it supersedes whatever the retried-past call
+                // decided.
+                walk_error.begin();
+                let _scope = was_read_only.then(yq_read_only_context::enter);
+                let operand = resolved.get_or_insert_with(|| {
+                    Ok(
+                        owned_identity_operand::<S, V>(target, value, id, optional)?.map(
+                            |(target_value, target_id)| {
+                                let parent = Rc::new(target_value.clone());
+                                (target_value, target_id, parent)
+                            },
+                        ),
+                    )
+                });
+                let (target_value, target_id, parent) = match operand {
+                    Ok(Some(found)) => found,
+                    Ok(None) => return Demand::Continue,
+                    Err(e) => return walk_error.stop(Control::Error(e.clone())),
+                };
+                let (values, control) = owned_identity_values::<S>(
+                    &wrap(owned_identity_index_read::<S>(target, target_value, &k)),
                     value,
                     optional,
-                    Reentry::Against(id.root_witness()),
-                    &mut |k| {
-                        // A re-invocation after a stop is a `?//` retry inside
-                        // the key; it supersedes whatever the retried-past call
-                        // decided.
-                        walk_error.begin();
-                        let _scope = was_read_only.then(yq_read_only_context::enter);
-                        let operand =
-                            resolved.get_or_insert_with(|| {
-                                Ok(owned_identity_operand::<S, V>(target, value, id, optional)?
-                                    .map(|(target_value, target_id)| {
-                                        let parent = Rc::new(target_value.clone());
-                                        (target_value, target_id, parent)
-                                    }))
-                            });
-                        let (target_value, target_id, parent) = match operand {
-                            Ok(Some(found)) => found,
-                            Ok(None) => return Demand::Continue,
-                            Err(e) => return walk_error.stop(Control::Error(e.clone())),
-                        };
-                        let (values, control) = owned_identity_values::<S>(
-                            &wrap(owned_identity_index_read::<S>(target, target_value, &k)),
-                            value,
-                            optional,
-                            &id.root_witness(),
-                        );
-                        // The owned evaluator yields at most one value per key;
-                        // none means the indexing raised or was suppressed.
-                        for v in values {
-                            let component = owned_index_component::<S>(target_value, k.clone());
-                            out.push((v, jq_step_identity::<S, V>(target_id, parent, component)));
-                        }
-                        match control {
-                            Some(control) => walk_error.stop(control),
-                            None => Demand::Continue,
-                        }
-                    },
+                    &id.root_witness(),
                 );
+                // The owned evaluator yields at most one value per key;
+                // none means the indexing raised or was suppressed.
+                for v in values {
+                    let component = owned_index_component::<S>(target_value, k.clone());
+                    out.push((v, jq_step_identity::<S, V>(target_id, parent, component)));
+                }
+                match control {
+                    Some(control) => walk_error.stop(control),
+                    None => Demand::Continue,
+                }
+            };
+            let read = yq_owned_key_read::<S>(target, key, value);
+            let keys_flow =
+                crate::jq::eval::each_yq_index_key::<S, _, _>(&mut on_key, |sink| match &read {
+                    YqKeyRead::AsIs => {
+                        owned_identity_component_flow::<S, V>(key, value, id, optional, sink)
+                    }
+                    YqKeyRead::Rewritten(rewritten) => {
+                        owned_identity_component_flow::<S, V>(rewritten, value, id, optional, sink)
+                    }
+                    YqKeyRead::Created(context) => {
+                        owned_identity_component_flow::<S, V>(key, context, id, optional, sink)
+                    }
+                });
             // #2495: every pair the keys before an escape reached is already
             // in `out`, so the escape reaches the caller alongside them.
             if let Some(control) = walk_error.take(&keys_flow, key_direct_retry) {
                 return Err(control);
+            }
+            // #4139, #8439: an empty key splats the target in yq mode.
+            if !keys_seen
+                && S::TAG == EvalTag::Yq
+                && !together_index_keys::keeps()
+                && matches!(keys_flow, Flow::Exhausted)
+            {
+                let operand = resolved.get_or_insert_with(|| {
+                    Ok(
+                        owned_identity_operand::<S, V>(target, value, id, optional)?.map(
+                            |(target_value, target_id)| {
+                                let parent = Rc::new(target_value.clone());
+                                (target_value, target_id, parent)
+                            },
+                        ),
+                    )
+                });
+                if let Some((target_value, target_id, _)) =
+                    operand.as_ref().map_err(|e| Control::Error(e.clone()))?
+                {
+                    let children = Expr::Optional(Box::new(Expr::Iterate));
+                    owned_identity_step::<S, V>(&children, target_value, target_id, optional, out)?;
+                }
+                return Ok(());
             }
             if let Flow::Escaped(control) = keys_flow {
                 return Err(control);
@@ -57338,20 +57608,6 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
             Ok(())
         }
         Expr::SliceExpr { target, start, end } => {
-            let start_expr = match start {
-                Some(e) => Some(
-                    owned_identity_resolve_component::<S, V>(e, value, id)
-                        .map_err(Control::Error)?,
-                ),
-                None => None,
-            };
-            let end_expr = match end {
-                Some(e) => Some(
-                    owned_identity_resolve_component::<S, V>(e, value, id)
-                        .map_err(Control::Error)?,
-                ),
-                None => None,
-            };
             // #3293: the bounds and the slice they take are one drive, for
             // the reason [`Expr::IndexExpr`]'s arm above gives. `S` is the
             // outer generator, `T` the middle and the target the inner, jq's
@@ -57364,11 +57620,11 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
             // "unbounded", and stays an absent bound in the expression.
             let was_read_only = yq_read_only_context::active();
             let walk_error = StashedEscape::new();
-            let start_direct_retry = start_expr
-                .as_ref()
+            let start_direct_retry = start
+                .as_deref()
                 .is_some_and(crate::jq::eval::direct_pattern_retry);
-            let end_direct_retry = end_expr
-                .as_ref()
+            let end_direct_retry = end
+                .as_deref()
                 .is_some_and(crate::jq::eval::direct_pattern_retry);
             // The target and whether its slice is tracked, resolved on the
             // first bound pair that arrives.
@@ -57396,31 +57652,24 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                     Ok(Some(_)) => {}
                 }
             }
-            let drive_bound =
-                |bound: &Option<Expr>, sink: &mut dyn FnMut(OwnedValue) -> Demand| -> Flow {
-                    match bound {
-                        Some(e) => yq_bound_exactly_one::<S>(
-                            |sink| {
-                                eval_each_owned::<S>(
-                                    e,
-                                    value,
-                                    optional,
-                                    Reentry::Against(id.root_witness()),
-                                    sink,
-                                )
-                            },
-                            sink,
-                        ),
-                        None => match sink(OwnedValue::Null) {
-                            Demand::Continue => Flow::Exhausted,
-                            Demand::Stop => Flow::Stopped { pending: None },
-                        },
-                    }
-                };
-            let starts_flow = drive_bound(&start_expr, &mut |s| {
+            let drive_bound = |bound: Option<&Expr>,
+                               sink: &mut dyn FnMut(OwnedValue) -> Demand|
+             -> Flow {
+                match bound {
+                    Some(e) => yq_bound_exactly_one::<S>(
+                        |sink| owned_identity_component_flow::<S, V>(e, value, id, optional, sink),
+                        sink,
+                    ),
+                    None => match sink(OwnedValue::Null) {
+                        Demand::Continue => Flow::Exhausted,
+                        Demand::Stop => Flow::Stopped { pending: None },
+                    },
+                }
+            };
+            let starts_flow = drive_bound(start.as_deref(), &mut |s| {
                 walk_error.begin();
                 let _scope = was_read_only.then(yq_read_only_context::enter);
-                let ends_flow = drive_bound(&end_expr, &mut |e| {
+                let ends_flow = drive_bound(end.as_deref(), &mut |e| {
                     walk_error.begin();
                     let _scope = was_read_only.then(yq_read_only_context::enter);
                     let operand = resolved.get_or_insert_with(resolve_target);
@@ -57432,10 +57681,10 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                     let (values, control) = owned_identity_values::<S>(
                         &wrap(Expr::SliceExpr {
                             target: target.clone(),
-                            start: start_expr
+                            start: start
                                 .as_ref()
                                 .map(|_| Box::new(Expr::tracked_value(s.clone()))),
-                            end: end_expr
+                            end: end
                                 .as_ref()
                                 .map(|_| Box::new(Expr::tracked_value(e.clone()))),
                         }),
@@ -57502,7 +57751,19 @@ fn owned_index_component<S: EvalSemantics>(target: &OwnedValue, key: OwnedValue)
                 }
             }
         }
-        if let Some(text) = yq_non_numeric_mapping_key_text::<S>(&key) {
+    }
+    if let Some(text) = yq_non_numeric_mapping_key_text::<S>(&key) {
+        // #8457: a present string-keyed member reached through a `null` or boolean index in an
+        // owned mapping reports the string key (`{"null": 42} | .[null] | key` is `"null"`),
+        // while a miss keeps the typed `Null`/`Bool` component (`{"a": 1} | .[null] | key` is
+        // `null`). Collection keys (`Array`/`Object`, #8490) always report `""`.
+        if matches!(key, OwnedValue::Bool(_) | OwnedValue::Null) {
+            if let OwnedValue::Object(map) = target {
+                if map.contains_key(text) {
+                    return OwnedValue::String(text.into());
+                }
+            }
+        } else {
             return OwnedValue::String(text.into());
         }
     }
@@ -57524,16 +57785,49 @@ fn owned_identity_getpath_step<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     out: &mut Vec<(OwnedValue, OwnedIdentity<V>)>,
 ) -> Result<(), Control> {
-    let path_expr =
-        owned_identity_resolve_component::<S, V>(path_expr, value, id).map_err(Control::Error)?;
-    let (paths, paths_control) =
-        owned_identity_values::<S>(&path_expr, value, optional, &id.root_witness());
-    let (values, values_control) = owned_identity_values::<S>(
-        &Expr::Builtin(Builtin::GetPath(Box::new(path_expr))),
-        value,
-        optional,
-        &id.root_witness(),
-    );
+    let (paths, paths_control, values, values_control) = if S::TAG == EvalTag::Jq
+        || !needs_path_context(path_expr)
+        || path_context_absent_resolvable(path_expr)
+    {
+        let path_expr = owned_identity_resolve_component::<S, V>(path_expr, value, id)
+            .map_err(Control::Error)?;
+        let (paths, paths_control) =
+            owned_identity_values::<S>(&path_expr, value, optional, &id.root_witness());
+        let (values, values_control) = owned_identity_values::<S>(
+            &Expr::Builtin(Builtin::GetPath(Box::new(path_expr))),
+            value,
+            optional,
+            &id.root_witness(),
+        );
+        (paths, paths_control, values, values_control)
+    } else {
+        let mut paths = Vec::new();
+        let flow =
+            owned_identity_component_flow::<S, V>(path_expr, value, id, optional, &mut |p| {
+                paths.push(p);
+                Demand::Continue
+            });
+        let paths_control = match flow {
+            Flow::Escaped(control) => Some(control),
+            Flow::Exhausted | Flow::Stopped { .. } => None,
+        };
+        let mut values = Vec::new();
+        let mut values_control = None;
+        for p in &paths {
+            let (vs, ctrl) = owned_identity_values::<S>(
+                &Expr::Builtin(Builtin::GetPath(Box::new(Expr::tracked_value(p.clone())))),
+                value,
+                optional,
+                &id.root_witness(),
+            );
+            values.extend(vs);
+            if ctrl.is_some() {
+                values_control = ctrl;
+                break;
+            }
+        }
+        (paths, paths_control, values, values_control)
+    };
     // Zipped for the same reason the `Expr::IndexExpr` arm above is: a
     // non-array argument raises in the owned evaluator, which is where that
     // error text lives, and the surplus components are then unused.
@@ -60443,7 +60737,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::PathNoArg) => match id.path() {
             Ok(path) => eval_owned_identity_stages::<S, V>(
                 rest,
-                Cow::Owned(OwnedValue::array_from(path)),
+                Cow::Owned(OwnedValue::array_from(yq_format_path_components::<S>(path))),
                 id.rebuilt().without_meta().with_key_node(false),
                 optional,
                 tail,
