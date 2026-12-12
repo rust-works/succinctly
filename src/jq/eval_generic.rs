@@ -59468,6 +59468,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 // (`(.zz[] | select(. == 1)) = (.b | key | error(.))` over `b: 2` is `zz: []`).
                 if assign.is_some_and(|(path, _, _)| {
                     super::eval::yq_assign_rhs_unused::<S>(path, &value)
+                        || super::eval::yq_dynamic_assign_rhs_unused::<S>(path, &value)
                         || super::eval::yq_assign_rhs_skipped::<S>(path, &value)
                 }) {
                     let mut unread = strip_parens(stage).clone();
