@@ -30264,6 +30264,10 @@ enum YqContextNode<V: DocumentValue> {
     Cursor(V::Cursor),
     Value(V),
     Owned(OwnedValue),
+    /// A node carrying its walked [`PathContextPos`] (slice parent/index trail, absent path,
+    /// or shadowed anchor path), preserved across yq context-list stages when a later stage
+    /// reads path context (#8460).
+    Positioned(Box<PathContextPos<V>>),
 }
 
 /// What a context entry carries *besides* its node -- the two per-node fields
@@ -30301,6 +30305,7 @@ impl<V: DocumentValue> YqContextItem<V> {
             YqContextNode::Cursor(c) => GenericItem::OneCursor(*c),
             YqContextNode::Value(v) => GenericItem::One(v.clone()),
             YqContextNode::Owned(o) => GenericItem::Owned(o.clone()),
+            YqContextNode::Positioned(pos) => path_context_emit_node(&pos.node),
         }
     }
 }
@@ -30630,16 +30635,27 @@ fn run_yq_stages_over_item<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    let mut base_cache = None;
+    run_yq_stages_over_item_cached::<S, V>(rest, item, optional, &mut base_cache, sink)
+}
+
+fn run_yq_stages_over_item_cached<S: EvalSemantics, V: DocumentValue>(
+    rest: &mut RestPipe<'_>,
+    item: &YqContextItem<V>,
+    optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let detached = match &item.node {
+        YqContextNode::Positioned(pos) => pos.detached_origin,
+        _ => item.tag.detached,
+    };
     match item.tag.origin {
-        Some(origin) => with_node_origin(
-            NodeOrigin {
-                detached: item.tag.detached,
-                ..origin
-            },
-            || run_yq_stages_bare::<S, V>(rest, item, optional, sink),
-        ),
-        None => with_origin_detached(item.tag.detached, || {
-            run_yq_stages_bare::<S, V>(rest, item, optional, sink)
+        Some(origin) => with_node_origin(NodeOrigin { detached, ..origin }, || {
+            run_yq_stages_bare::<S, V>(rest, item, optional, base_cache, sink)
+        }),
+        None => with_origin_detached(detached, || {
+            run_yq_stages_bare::<S, V>(rest, item, optional, base_cache, sink)
         }),
     }
 }
@@ -30648,12 +30664,294 @@ fn run_yq_stages_bare<S: EvalSemantics, V: DocumentValue>(
     rest: &mut RestPipe<'_>,
     item: &YqContextItem<V>,
     optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     if rest.stages().is_empty() {
         return push_one_generic(item.to_generic_item(), sink);
     }
+    if let YqContextNode::Positioned(pos) = &item.node {
+        return run_yq_stages_positioned::<S, V>(rest, pos, optional, base_cache, sink);
+    }
     continue_pipe_element_generic::<S, V>(item.to_generic_item(), rest, None, optional, sink)
+}
+
+/// Whether `stage` can be stepped directly on [`PathContextPos`] entries inside the yq
+/// context-list walk (#8460): any navigational stage or a `select(cond)` filter.
+fn yq_stage_steps_position(stage: &Expr) -> bool {
+    path_context_is_navigational(stage)
+        || matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Select(_)))
+}
+
+/// Convert a [`YqContextItem`] into a [`PathContextPos`] for positional stepping inside the yq
+/// context-list walk (#8460).
+fn yq_context_item_to_pos<S: EvalSemantics, V: DocumentValue>(
+    item: &YqContextItem<V>,
+) -> Result<PathContextPos<V>, Control> {
+    match &item.node {
+        YqContextNode::Positioned(pos) => Ok((**pos).clone()),
+        YqContextNode::Cursor(c) => path_context_root_for::<S, V>(*c),
+        YqContextNode::Owned(v) => Ok(PathContextPos {
+            node: PathNode::Owned(Rc::new(v.clone()), None),
+            trail: PathContextTrail::root(),
+            at_key: false,
+            detached_origin: item.tag.detached,
+            trail_overrides_cursor_path: false,
+        }),
+        YqContextNode::Value(v) => {
+            let owned = to_owned::<S, _>(v).map_err(Control::Error)?;
+            Ok(PathContextPos {
+                node: PathNode::Owned(Rc::new(owned), None),
+                trail: PathContextTrail::root(),
+                at_key: false,
+                detached_origin: item.tag.detached,
+                trail_overrides_cursor_path: false,
+            })
+        }
+    }
+}
+
+/// Step `inputs` through position-preserving `stages` (navigation and `select(...)`) while
+/// retaining each output's [`PathContextPos`] in [`YqContextNode::Positioned`] (#8460).
+fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    inputs: &[YqContextItem<V>],
+    optional: bool,
+) -> Result<Vec<YqContextItem<V>>, Control> {
+    let mut current = inputs.to_vec();
+    let mut i = 0;
+    while i < stages.len() && !current.is_empty() {
+        let nav_end = i + stages[i..]
+            .iter()
+            .take_while(|stage| path_context_is_navigational(stage))
+            .count();
+        if nav_end > i {
+            let run = &stages[i..nav_end];
+            let preserves = run.iter().all(yq_stage_preserves_node);
+            let mut next: Vec<YqContextItem<V>> = Vec::new();
+            for item in &current {
+                let step_item = || -> Result<(), Control> {
+                    let start = yq_context_item_to_pos::<S, V>(item)?;
+                    let stepped = path_context_step_pipe_each::<S, V>(run, &start, &mut |pos| {
+                        let mut tag = YqContextTag {
+                            together: item.tag.together && preserves,
+                            origin: item.tag.origin,
+                            detached: pos.detached_origin,
+                        };
+                        if let Some(ref mut origin) = tag.origin {
+                            origin.detached = pos.detached_origin;
+                        }
+                        next.push(YqContextItem::new(
+                            YqContextNode::Positioned(Box::new(pos)),
+                            tag,
+                        ));
+                        Demand::Continue
+                    });
+                    match stepped {
+                        Ok(_) => Ok(()),
+                        Err(control) if optional => {
+                            let _ = path_context_caught_payload(control)?;
+                            Ok(())
+                        }
+                        Err(control) => Err(control),
+                    }
+                };
+                match item.tag.origin {
+                    Some(origin) => with_node_origin(
+                        NodeOrigin {
+                            detached: item.tag.detached,
+                            ..origin
+                        },
+                        step_item,
+                    )?,
+                    None => with_origin_detached(item.tag.detached, step_item)?,
+                }
+            }
+            current = next;
+            i = nav_end;
+            continue;
+        }
+        let Expr::Builtin(Builtin::Select(cond)) = unwrap_paren(&stages[i]) else {
+            unreachable!("collect_yq_context_positioned runs only yq_stage_steps_position stages")
+            // patchcov: coverage tolerate-line reason="unreachable: collect_yq_context_positioned is only called when every stage satisfies yq_stage_steps_position (navigational or select) (#8460)"
+        };
+        let mut flat_cond: Vec<Expr> = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&**cond), &mut flat_cond);
+        let mut cond_pipe = RestPipe::new(&flat_cond);
+        let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+        let mut next: Vec<YqContextItem<V>> = Vec::new();
+        for item in &current {
+            let mut any_truthy = false;
+            let mut stray: Option<Control> = None;
+            let flow = run_yq_stages_over_item_cached::<S, V>(
+                &mut cond_pipe,
+                item,
+                optional,
+                &mut base_cache,
+                &mut |produced| match generic_item_truthiness::<V, S>(produced) {
+                    Ok(truthy) => {
+                        if truthy {
+                            any_truthy = true;
+                        }
+                        Demand::Continue
+                    }
+                    Err(control) => stop_with_escape(&mut stray, control),
+                },
+            );
+            let escaped = stray.or(match flow {
+                Flow::Escaped(control)
+                | Flow::Stopped {
+                    pending: Some(control),
+                } => Some(control),
+                Flow::Exhausted | Flow::Stopped { pending: None } => None,
+            });
+            if let Some(control) = escaped {
+                if optional {
+                    let _ = path_context_caught_payload(control)?;
+                    continue;
+                }
+                return Err(control);
+            }
+            if any_truthy {
+                next.push(item.clone());
+            }
+        }
+        current = next;
+        i += 1;
+    }
+    Ok(current)
+}
+
+fn finish_positioned_step(
+    stepped: Result<Demand, Control>,
+    downstream: Option<Flow>,
+    optional: bool,
+) -> Flow {
+    if let Some(flow) = downstream {
+        return flow;
+    }
+    match stepped {
+        Ok(Demand::Continue) => Flow::Exhausted,
+        Ok(Demand::Stop) => Flow::Stopped { pending: None },
+        Err(control) if optional => match path_context_caught_payload(control) {
+            Ok(_) => Flow::Exhausted,
+            Err(escaped) => Flow::Escaped(escaped),
+        },
+        Err(control) => Flow::Escaped(control),
+    }
+}
+
+/// Evaluate `rest` starting from a walked [`PathContextPos`] carried by a
+/// [`YqContextNode::Positioned`] entry (#8460).
+fn run_yq_stages_positioned<S: EvalSemantics, V: DocumentValue>(
+    rest: &mut RestPipe<'_>,
+    pos: &PathContextPos<V>,
+    optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let stages = rest.stages();
+    if !stages.iter().any(needs_path_context) {
+        return continue_pipe_element_generic::<S, V>(
+            path_context_emit_node(&pos.node),
+            rest,
+            Some(false),
+            optional,
+            sink,
+        );
+    }
+    // A plain live cursor with no slice ancestor or shadowed anchor path can run directly
+    // on the cursor evaluator without materialization.
+    if let PathNode::At(c) = pos.node {
+        if !path_context_at_slice_member::<S, V>(pos) && !pos.trail_overrides_cursor_path {
+            return continue_pipe_element_generic::<S, V>(
+                GenericItem::OneCursor(c),
+                rest,
+                None,
+                optional,
+                sink,
+            );
+        }
+    }
+    if !optional {
+        if let Some((walked, tail)) = path_context_walk_split(stages) {
+            let mut downstream: Option<Flow> = None;
+            let mut tail_pipe = RestPipe::new(tail);
+            let walked_result = path_context_walk_pipe::<S, V>(walked, pos, &mut |item| {
+                if tail.is_empty() {
+                    return sink.push(item);
+                }
+                match continue_pipe_element_generic::<S, V>(
+                    item,
+                    &mut tail_pipe,
+                    Some(false),
+                    false,
+                    sink,
+                ) {
+                    Flow::Exhausted => Demand::Continue,
+                    other => stop_with_downstream(&mut downstream, other),
+                }
+            });
+            return match (walked_result, downstream) {
+                (_, Some(flow)) => flow,
+                (Ok(Demand::Stop), None) => Flow::Stopped { pending: None },
+                (Ok(Demand::Continue), None) => Flow::Exhausted,
+                (Err(control), None) => Flow::Escaped(control),
+            };
+        }
+    }
+    let head_len = stages
+        .iter()
+        .take_while(|stage| path_context_is_navigational(stage))
+        .count();
+    let (head, tail) = stages.split_at(head_len);
+    if !tail.iter().any(needs_path_context) {
+        let mut downstream: Option<Flow> = None;
+        let mut tail_pipe = RestPipe::new(tail);
+        let stepped = path_context_step_pipe_each::<S, V>(head, pos, &mut |next_pos| {
+            let flow = with_origin_detached(next_pos.detached_origin, || {
+                continue_pipe_element_generic::<S, V>(
+                    path_context_emit_node(&next_pos.node),
+                    &mut tail_pipe,
+                    Some(false),
+                    optional,
+                    sink,
+                )
+            });
+            match flow {
+                Flow::Exhausted => Demand::Continue,
+                other => stop_with_downstream(&mut downstream, other),
+            }
+        });
+        return finish_positioned_step(stepped, downstream, optional);
+    }
+    if let Some(route) = path_context_absent_rest_route(tail) {
+        let tail_is_cursor_native = !path_context_needs_owned_position(tail);
+        let mut downstream: Option<Flow> = None;
+        let stepped = path_context_step_pipe_each::<S, V>(head, pos, &mut |next_pos| {
+            let flow = eval_pos_absent_rest::<S, V>(
+                &next_pos,
+                tail,
+                route,
+                tail_is_cursor_native,
+                optional,
+                base_cache,
+                sink,
+            );
+            match flow {
+                Flow::Exhausted => Demand::Continue,
+                other => stop_with_downstream(&mut downstream, other),
+            }
+        });
+        return finish_positioned_step(stepped, downstream, optional);
+    }
+    continue_pipe_element_generic::<S, V>(
+        path_context_emit_node(&pos.node),
+        rest,
+        None,
+        optional,
+        sink,
+    )
 }
 
 /// Materialize the outputs of `stages` over a whole context list.
@@ -30681,6 +30979,86 @@ fn collect_yq_context<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cur: &core::cell::Cell<YqContextTag>,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
+    collect_yq_context_with_positions::<S, V>(stages, inputs, optional, cur, false)
+}
+
+/// [`collect_yq_context`], additionally preserving walked [`PathContextPos`] entries as
+/// [`YqContextNode::Positioned`] when `keep_positions` is `true` so a downstream path-context
+/// read (`parent`, `key`, `path`, ...) sees slice parents and absent positions across unions
+/// (#8460).
+fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    inputs: &[YqContextItem<V>],
+    optional: bool,
+    cur: &core::cell::Cell<YqContextTag>,
+    keep_positions: bool,
+) -> Result<Vec<YqContextItem<V>>, Control> {
+    if keep_positions && S::TAG == EvalTag::Yq {
+        if stages.is_empty() {
+            return Ok(inputs.to_vec());
+        }
+        let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
+        let documents = inputs.iter().any(|item| item.tag.origin.is_some());
+        let has_positioned = inputs
+            .iter()
+            .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
+        match yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned) {
+            None => {
+                // Find the longest trailing run of position-steppable stages; a built-value
+                // prefix before a slice (e.g. `[1, 2, 3] | .[1:][] | (., parent)`) runs
+                // normally first and its slice-bearing suffix steps positionally (#8460).
+                let tail_start = stages
+                    .iter()
+                    .rposition(|stage| !yq_stage_steps_position(stage))
+                    .map_or(0, |idx| idx + 1);
+                let tail = &stages[tail_start..];
+                if !tail.is_empty()
+                    && (tail.iter().any(stage_builds_a_slice)
+                        || (tail_start == 0 && has_positioned))
+                {
+                    if tail_start == 0 {
+                        return collect_yq_context_positioned::<S, V>(tail, inputs, optional);
+                    }
+                    let mid =
+                        collect_yq_context::<S, V>(&stages[..tail_start], inputs, optional, cur)?;
+                    return collect_yq_context_positioned::<S, V>(tail, &mid, optional);
+                }
+            }
+            Some((at, YqListStage::Union)) => {
+                let Expr::Comma(branches) = &stages[at] else {
+                    unreachable!("the stage yq_list_stage selected as a union is an Expr::Comma")
+                    // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage_over returns YqListStage::Union only for Expr::Comma (#8460)"
+                };
+                let context = if at == 0 {
+                    inputs.to_vec()
+                } else {
+                    collect_yq_context_with_positions::<S, V>(
+                        &stages[..at],
+                        inputs,
+                        optional,
+                        cur,
+                        true,
+                    )?
+                };
+                let mut united: Vec<YqContextItem<V>> = Vec::new();
+                for branch in branches {
+                    let mut flat: Vec<Expr> = Vec::new();
+                    yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                    united.extend(collect_yq_context_with_positions::<S, V>(
+                        &flat, &context, optional, cur, true,
+                    )?);
+                }
+                return collect_yq_context_with_positions::<S, V>(
+                    &stages[at + 1..],
+                    &united,
+                    optional,
+                    cur,
+                    true,
+                );
+            }
+            _ => {}
+        }
+    }
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
     let flow = eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, &mut |item| {
@@ -30976,18 +31354,20 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
 /// empty prefix, which is every multi-element shape the sweep exercises.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
-    yq_list_stage_over(stages, together, 1, false)
+    yq_list_stage_over(stages, together, 1, false, false)
 }
 
 /// [`yq_list_stage`] over a list that may be empty: `entries` is how many entries the list holds (a
 /// list that holds a node is the one an [`YqListStage::Error`] is picked over, and one that holds
-/// several the one an [`YqListStage::Update`] is), and `documents` whether it holds a document
-/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over.
+/// several the one an [`YqListStage::Update`] is), `documents` whether it holds a document
+/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over, and
+/// `has_positioned` whether `inputs` already holds [`YqContextNode::Positioned`] entries (#8460).
 fn yq_list_stage_over(
     stages: &[Expr],
     together: bool,
     entries: usize,
     documents: bool,
+    has_positioned: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
     let errors = entries > 0;
     let several = entries > 1;
@@ -31119,7 +31499,12 @@ fn yq_list_stage_over(
     let needs_absent_path = stages.iter().any(|s| {
         needs_path_context(s) && (file_origin::current().is_some() || expr_reads_structural_path(s))
     });
-    if needs_absent_path && head_can_yield_absent(&stages[..at]) {
+    if needs_absent_path
+        && head_can_yield_absent(&stages[..at])
+        && !(matches!(kind, YqListStage::Union)
+            && (has_positioned || stages[..at].iter().any(stage_builds_a_slice))
+            && stages[..at].iter().all(yq_stage_steps_position))
+    {
         return None;
     }
     Some((at, kind))
@@ -31185,7 +31570,12 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-    let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
+    let has_positioned = inputs
+        .iter()
+        .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
+    let Some((at, kind)) =
+        yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned)
+    else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -31214,6 +31604,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Some(owner) => RestTail::whole(owner),
             None => RestTail::unowned(stages),
         });
+        let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
         for item in inputs {
             cur.set(YqContextTag {
                 together: item.tag.together && preserves,
@@ -31223,7 +31614,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             // A rest of the pipe the walk owns is one entry's (see `REEMIT_SUPPRESSED`).
             let flow = {
                 let _handed_off = ReemitSuppressed::raise(owner.is_some());
-                run_yq_stages_over_item::<S, V>(&mut rest, item, optional, &mut counting)
+                run_yq_stages_over_item_cached::<S, V>(
+                    &mut rest,
+                    item,
+                    optional,
+                    &mut base_cache,
+                    &mut counting,
+                )
             };
             match flow {
                 Flow::Exhausted => {}
@@ -31257,7 +31654,14 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let context = if at == 0 {
         inputs.to_vec()
     } else {
-        match collect_yq_context::<S, V>(&stages[..at], inputs, optional, cur) {
+        let keep_prefix_positions = stages[at..].iter().any(needs_path_context);
+        match collect_yq_context_with_positions::<S, V>(
+            &stages[..at],
+            inputs,
+            optional,
+            cur,
+            keep_prefix_positions,
+        ) {
             Ok(context) => context,
             Err(control) => return Flow::Escaped(control),
         }
@@ -31325,6 +31729,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             };
             // #8245: which branches' values stand at the node they were made from.
             let placed = yq_union_placed_leaves(stages, at);
+            let keep_branch_positions = rest.iter().any(needs_path_context);
             let mut united: Vec<YqContextItem<V>> = Vec::new();
             for (i, branch) in branches.iter().enumerate() {
                 let mut flat: Vec<Expr> = Vec::new();
@@ -31333,7 +31738,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 // escapes ends the union, and the branches after it are not
                 // evaluated -- with the whole union's result discarded, per
                 // `collect_yq_context`.
-                match collect_yq_context::<S, V>(&flat, &context, optional, cur) {
+                match collect_yq_context_with_positions::<S, V>(
+                    &flat,
+                    &context,
+                    optional,
+                    cur,
+                    keep_branch_positions,
+                ) {
                     Ok(mut branch_items) => {
                         if placed.get(i).copied().unwrap_or(false) {
                             place_computed_at_nodes(&mut branch_items, &context);
@@ -31476,19 +31887,20 @@ fn built_once<S: EvalSemantics, V: DocumentValue>(
     let mut rest = RestPipe::of_tail(RestTail::unowned(core::slice::from_ref(stage)));
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
-    let flow =
-        run_yq_stages_bare::<S, V>(
-            &mut rest,
-            &stand_in,
-            optional,
-            &mut |item| match yq_context_item::<_, S>(item, YqContextTag::default()) {
-                Ok(entry) => {
-                    out.push(entry);
-                    Demand::Continue
-                }
-                Err(control) => stop_with_escape(&mut stray, control),
-            },
-        );
+    let mut base_cache = None;
+    let flow = run_yq_stages_bare::<S, V>(
+        &mut rest,
+        &stand_in,
+        optional,
+        &mut base_cache,
+        &mut |item| match yq_context_item::<_, S>(item, YqContextTag::default()) {
+            Ok(entry) => {
+                out.push(entry);
+                Demand::Continue
+            }
+            Err(control) => stop_with_escape(&mut stray, control),
+        },
+    );
     match (stray, flow) {
         (Some(control), _) | (None, Flow::Escaped(control)) => Err(Flow::Escaped(control)),
         (None, Flow::Exhausted | Flow::Stopped { .. }) => Ok(out),
@@ -32270,7 +32682,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
                             YqContextNode::Owned(doc) => {
                                 super::eval::yq_replay_declined::<S>(path, doc)
                             }
-                            YqContextNode::Value(_) => true, // patchcov: coverage tolerate-line reason="defensive: the entries an --eval-all update stage receives are document cursors or values a stage wrote (owned); no shape found hands it a cursor-less value (#8209)"
+                            YqContextNode::Value(_) | YqContextNode::Positioned(_) => true, // patchcov: coverage tolerate-line reason="defensive: the entries an --eval-all update stage receives are document cursors or values a stage wrote (owned); no shape found hands it a cursor-less value (#8209)"
                         }))
                 {
                     let _off = super::eval::yq_update_replay_off::enter();
@@ -32442,7 +32854,9 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
         let opens_a_later_file = origin.file > 0 && origin.document == Some(0);
         let read_as_yq_reads = match &item.node {
             YqContextNode::Cursor(c) => !cursor_is_null(&c.value(), Some(c)),
-            YqContextNode::Value(_) | YqContextNode::Owned(_) => false,
+            YqContextNode::Value(_) | YqContextNode::Owned(_) | YqContextNode::Positioned(_) => {
+                false
+            }
         };
         (!opens_a_later_file
             || read_as_yq_reads
@@ -46874,9 +47288,114 @@ fn stash_iterate_key_error(slot: &mut Option<EvalError>, error: EvalError) -> De
     Demand::Stop // patchcov: coverage tolerate-line reason="unreachable: same as the line above (#2789)"
 } // patchcov: coverage tolerate-line reason="unreachable: same as the line above (#2789)"
 
+/// Step navigational `stages` over a list of walked positions in yq branch-major order (#8460).
+fn path_context_step_list_yq<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    positions: &[PathContextPos<V>],
+) -> Result<Vec<PathContextPos<V>>, Control> {
+    let union = stages
+        .iter()
+        .enumerate()
+        .find_map(|(at, stage)| match unwrap_paren(stage) {
+            Expr::Comma(branches) => Some((at, branches)),
+            _ => None,
+        });
+    let Some((at, branches)) = union else {
+        let mut out = Vec::new();
+        for p in positions {
+            path_context_step_pipe_each::<S, V>(stages, p, &mut |next| {
+                out.push(next);
+                Demand::Continue
+            })?;
+        }
+        return Ok(out);
+    };
+    let before;
+    let context = if at == 0 {
+        positions
+    } else {
+        before = path_context_step_list_yq::<S, V>(&stages[..at], positions)?;
+        before.as_slice()
+    };
+    let mut united = Vec::new();
+    for branch in branches {
+        let mut flat = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+        united.extend(path_context_step_list_yq::<S, V>(&flat, context)?);
+    }
+    path_context_step_list_yq::<S, V>(&stages[at + 1..], &united)
+}
+
+/// Walk `stages` over a list of positions in yq branch-major order, streaming to `sink` (#8460).
+fn path_context_walk_list_yq<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    positions: &[PathContextPos<V>],
+    sink: &mut dyn Sink<V>,
+) -> Result<Demand, Control> {
+    let union = stages
+        .iter()
+        .enumerate()
+        .find_map(|(at, stage)| match unwrap_paren(stage) {
+            Expr::Comma(branches) => Some((at, branches)),
+            _ => None,
+        });
+    let Some((at, branches)) = union else {
+        for p in positions {
+            if matches!(
+                path_context_walk_pipe_linear::<S, V>(stages, p, sink)?,
+                Demand::Stop
+            ) {
+                return Ok(Demand::Stop);
+            }
+        }
+        return Ok(Demand::Continue);
+    };
+    let before;
+    let context = if at == 0 {
+        positions
+    } else {
+        before = path_context_step_list_yq::<S, V>(&stages[..at], positions)?;
+        before.as_slice()
+    };
+    let rest = &stages[at + 1..];
+    if rest.is_empty() {
+        for branch in branches {
+            let mut flat = Vec::new();
+            yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+            if matches!(
+                path_context_walk_list_yq::<S, V>(&flat, context, sink)?,
+                Demand::Stop
+            ) {
+                return Ok(Demand::Stop);
+            }
+        }
+        return Ok(Demand::Continue);
+    }
+    let mut united = Vec::new();
+    for branch in branches {
+        let mut flat = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+        united.extend(path_context_step_list_yq::<S, V>(&flat, context)?);
+    }
+    path_context_walk_list_yq::<S, V>(rest, &united, sink)
+}
+
 /// Walk a pipe's stages from `pos`: every stage but the last moves the
 /// position, the last one emits. An empty pipe emits the position itself.
 fn path_context_walk_pipe<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    pos: &PathContextPos<V>,
+    sink: &mut dyn Sink<V>,
+) -> Result<Demand, Control> {
+    if S::TAG == EvalTag::Yq && owned_identity_union_after_head(exprs) {
+        let mut flat = Vec::new();
+        yq_flatten_pipe_stages(exprs, &mut flat);
+        return path_context_walk_list_yq::<S, V>(&flat, core::slice::from_ref(pos), sink);
+    }
+    path_context_walk_pipe_linear::<S, V>(exprs, pos, sink)
+}
+
+fn path_context_walk_pipe_linear<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
     pos: &PathContextPos<V>,
     sink: &mut dyn Sink<V>,
@@ -50465,126 +50984,15 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     // that decode is the size of the node, and per position it made the route quadratic.
     let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
-        let flow = with_origin_detached(pos.detached_origin, || match &pos.node {
-            // #8444: a slice member reads its node from the cursor and its position from the
-            // trail, so `key`/`path` become the trail's constants before the cursor runs `rest`,
-            // and a `rest` that needs more of the position runs over the member's value at the
-            // trail's identity, as an owned node would.
-            PathNode::At(c)
-                if path_context_at_slice_member::<S, V>(&pos)
-                    || pos.trail_overrides_cursor_path =>
-            {
-                // #8495, #8489: stepping through an alias member of a slice (optionally gated by
-                // leading `select(...)` filters resolved at the slice position) jumps to the
-                // anchor in its original document tree, so run the tail directly on the live alias
-                // cursor instead of materializing at the slice member's position.
-                if S::TAG == EvalTag::Yq && yq_unexploded_alias(c) {
-                    if let Some(stages) = resolve_slice_alias_rest::<S, V>(rest, &pos) {
-                        return eval_each_pipe_generic::<S, V>(
-                            RestTail::unowned(&stages),
-                            None,
-                            c.value(),
-                            false,
-                            Some(*c),
-                            sink,
-                        );
-                    }
-                }
-                // Only the constants route is resolved: the resolver asserts
-                // that `parent` has an ancestor source, which the identity
-                // route's `rest` (`parent | length`) has no use for.
-                let constants = match route {
-                    AbsentRestRoute::Constants if rest_is_cursor_native => {
-                        Some(path_context_resolve_absent_stages::<S, V>(rest, &pos))
-                    }
-                    _ => None,
-                };
-                match constants {
-                    Some(Ok(Expr::Pipe(resolved))) => eval_each_pipe_generic::<S, V>(
-                        RestTail::unowned(&resolved),
-                        None,
-                        c.value(),
-                        false,
-                        Some(*c),
-                        sink,
-                    ),
-                    Some(Err(e)) => Flow::Escaped(Control::Error(e)),
-                    _ => match (
-                        to_owned_cursor::<S, _>(c),
-                        path_context_absent_identity::<V, S>(&pos, &mut base_cache),
-                    ) {
-                        (Ok(value), Ok(id)) => eval_owned_identity_pipe::<S, V>(
-                            rest,
-                            Cow::Owned(value),
-                            id,
-                            false,
-                            sink,
-                        ),
-                        (Err(e), _) | (_, Err(e)) => Flow::Escaped(Control::Error(e)),
-                    },
-                }
-            }
-            PathNode::At(c) if rest_is_cursor_native => eval_each_pipe_generic::<S, V>(
-                RestTail::unowned(rest),
-                None,
-                c.value(),
-                false,
-                Some(*c),
-                sink,
-            ),
-            PathNode::At(c) => match to_owned_cursor::<S, _>(c) {
-                Ok(value) => eval_owned_identity_pipe::<S, V>(
-                    rest,
-                    Cow::Owned(value),
-                    OwnedIdentity::kept(*c),
-                    false,
-                    sink,
-                ),
-                Err(e) => Flow::Escaped(Control::Error(e)),
-            },
-            // spine 2416 (walk residue): an owned node (`PathNode::Owned`)
-            // is answered exactly as an absent one, over its own value
-            // instead of `null` -- its position is the same shape, the
-            // deepest live ancestor plus the components taken past it.
-            PathNode::Absent | PathNode::Owned(..) => {
-                let owned: OwnedValue = match &pos.node {
-                    PathNode::Owned(v, _) => (**v).clone(),
-                    _ => OwnedValue::Null,
-                };
-                match route {
-                    AbsentRestRoute::Constants => {
-                        match path_context_resolve_absent_stages::<S, V>(rest, &pos) {
-                            // #3036: `eval_each_owned` demotes every
-                            // `Snapshot` marker in `resolved` -- an absent
-                            // position holds no node, and a `PathNode::Owned`
-                            // is by definition a value that is not one
-                            // (the array a slice built, a handler's output),
-                            // so nothing here can be a marker's own node.
-                            Ok(resolved) => eval_each_owned::<S>(
-                                &resolved,
-                                &owned,
-                                false,
-                                Reentry::REBUILT,
-                                &mut |v| sink.push(GenericItem::Owned(v)),
-                            ),
-                            Err(e) => Flow::Escaped(Control::Error(e)),
-                        }
-                    }
-                    AbsentRestRoute::OwnedIdentity => {
-                        match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
-                            Ok(id) => eval_owned_identity_pipe::<S, V>(
-                                rest,
-                                Cow::Owned(owned),
-                                id,
-                                false,
-                                sink,
-                            ),
-                            Err(e) => Flow::Escaped(Control::Error(e)),
-                        }
-                    }
-                }
-            }
-        });
+        let flow = eval_pos_absent_rest::<S, V>(
+            &pos,
+            rest,
+            route,
+            rest_is_cursor_native,
+            false,
+            &mut base_cache,
+            sink,
+        );
         match flow {
             Flow::Exhausted => Demand::Continue,
             other => {
@@ -50600,6 +51008,142 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
         Ok(Demand::Continue) => Flow::Exhausted,
         Ok(Demand::Stop) => Flow::Stopped { pending: None }, // patchcov: coverage tolerate-line reason="unreachable: the callback records downstream_flow before every Demand::Stop, and that flow is returned above (#3022)"
         Err(control) => Flow::Escaped(control),
+    })
+}
+
+/// Evaluate `rest` at one walked [`PathContextPos`] via the absent / owned-identity route
+/// (shared between [`try_path_context_absent_sink`] and [`run_yq_stages_positioned`]).
+fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
+    pos: &PathContextPos<V>,
+    rest: &[Expr],
+    route: AbsentRestRoute,
+    rest_is_cursor_native: bool,
+    optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    with_origin_detached(pos.detached_origin, || match &pos.node {
+        // #8444: a slice member reads its node from the cursor and its position from the
+        // trail, so `key`/`path` become the trail's constants before the cursor runs `rest`,
+        // and a `rest` that needs more of the position runs over the member's value at the
+        // trail's identity, as an owned node would.
+        PathNode::At(c)
+            if path_context_at_slice_member::<S, V>(pos) || pos.trail_overrides_cursor_path =>
+        {
+            // #8495, #8489: stepping through an alias member of a slice (optionally gated by
+            // leading `select(...)` filters resolved at the slice position) jumps to the
+            // anchor in its original document tree, so run the tail directly on the live alias
+            // cursor instead of materializing at the slice member's position.
+            if S::TAG == EvalTag::Yq && yq_unexploded_alias(c) {
+                if let Some(stages) = resolve_slice_alias_rest::<S, V>(rest, pos) {
+                    return eval_each_pipe_generic::<S, V>(
+                        RestTail::unowned(&stages),
+                        None,
+                        c.value(),
+                        optional,
+                        Some(*c),
+                        sink,
+                    );
+                }
+            }
+            // Only the constants route is resolved: the resolver asserts
+            // that `parent` has an ancestor source, which the identity
+            // route's `rest` (`parent | length`) has no use for.
+            let constants = match route {
+                AbsentRestRoute::Constants if rest_is_cursor_native => {
+                    Some(path_context_resolve_absent_stages::<S, V>(rest, pos))
+                }
+                _ => None,
+            };
+            match constants {
+                Some(Ok(Expr::Pipe(resolved))) => eval_each_pipe_generic::<S, V>(
+                    RestTail::unowned(&resolved),
+                    None,
+                    c.value(),
+                    optional,
+                    Some(*c),
+                    sink,
+                ),
+                Some(Err(e)) => Flow::Escaped(Control::Error(e)),
+                _ => match (
+                    // STYLE-0012: decoding a live document cursor raises decode failures
+                    // regardless of `optional` (#1755), matching `try_path_context_absent_sink`.
+                    to_owned_cursor::<S, _>(c),
+                    path_context_absent_identity::<V, S>(pos, base_cache),
+                ) {
+                    (Ok(value), Ok(id)) => eval_owned_identity_pipe::<S, V>(
+                        rest,
+                        Cow::Owned(value),
+                        id,
+                        optional,
+                        sink,
+                    ),
+                    (Err(e), _) | (_, Err(e)) => Flow::Escaped(Control::Error(e)),
+                },
+            }
+        }
+        PathNode::At(c) if rest_is_cursor_native => eval_each_pipe_generic::<S, V>(
+            RestTail::unowned(rest),
+            None,
+            c.value(),
+            optional,
+            Some(*c),
+            sink,
+        ),
+        // STYLE-0012: decoding a live document cursor raises decode failures regardless of
+        // `optional` (#1755), matching `try_path_context_absent_sink`.
+        PathNode::At(c) => match to_owned_cursor::<S, _>(c) {
+            Ok(value) => eval_owned_identity_pipe::<S, V>(
+                rest,
+                Cow::Owned(value),
+                OwnedIdentity::kept(*c),
+                optional,
+                sink,
+            ),
+            Err(e) => Flow::Escaped(Control::Error(e)),
+        },
+        // spine 2416 (walk residue): an owned node (`PathNode::Owned`)
+        // is answered exactly as an absent one, over its own value
+        // instead of `null` -- its position is the same shape, the
+        // deepest live ancestor plus the components taken past it.
+        PathNode::Absent | PathNode::Owned(..) => {
+            let owned: OwnedValue = match &pos.node {
+                PathNode::Owned(v, _) => (**v).clone(),
+                _ => OwnedValue::Null,
+            };
+            match route {
+                AbsentRestRoute::Constants => {
+                    match path_context_resolve_absent_stages::<S, V>(rest, pos) {
+                        // #3036: `eval_each_owned` demotes every
+                        // `Snapshot` marker in `resolved` -- an absent
+                        // position holds no node, and a `PathNode::Owned`
+                        // is by definition a value that is not one
+                        // (the array a slice built, a handler's output),
+                        // so nothing here can be a marker's own node.
+                        Ok(resolved) => eval_each_owned::<S>(
+                            &resolved,
+                            &owned,
+                            optional,
+                            Reentry::REBUILT,
+                            &mut |v| sink.push(GenericItem::Owned(v)),
+                        ),
+                        Err(e) => Flow::Escaped(Control::Error(e)),
+                    }
+                }
+                AbsentRestRoute::OwnedIdentity => {
+                    match path_context_absent_identity::<V, S>(pos, base_cache) {
+                        Ok(id) => eval_owned_identity_pipe::<S, V>(
+                            rest,
+                            Cow::Owned(owned),
+                            id,
+                            optional,
+                            sink,
+                        ),
+                        Err(e) => Flow::Escaped(Control::Error(e)),
+                    }
+                }
+            }
+        }
     })
 }
 
@@ -56791,13 +57335,21 @@ struct YqBindShape<'a> {
 /// made from, and has no effect and no stage of its own over the list. Anything else keeps its
 /// route.
 fn yq_bind_shape(flat: &[Expr]) -> Option<YqBindShape<'_>> {
+    yq_bind_shape_with_slices(flat, false)
+}
+
+fn yq_bind_shape_with_slices(flat: &[Expr], allow_slices: bool) -> Option<YqBindShape<'_>> {
     let head = flat
         .iter()
         .take_while(|stage| {
             matches!(
                 unwrap_paren(stage),
                 Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
-            )
+            ) || (allow_slices
+                && matches!(
+                    unwrap_paren(stage),
+                    Expr::Slice { .. } | Expr::SliceExpr { .. }
+                ))
         })
         .count();
     let [rest] = &flat[head..] else {
@@ -56891,7 +57443,7 @@ fn yq_union_placed_leaves(stages: &[Expr], at: usize) -> Vec<bool> {
         return Vec::new();
     }
     // `stages[at]` is a union, so a shape has no `with_dtf` around it.
-    yq_bind_shape(&stages[..=at]).map_or_else(Vec::new, |shape| {
+    yq_bind_shape_with_slices(&stages[..=at], true).map_or_else(Vec::new, |shape| {
         shape
             .leaves
             .iter()
@@ -56911,8 +57463,10 @@ fn place_computed_at_nodes<V: DocumentValue>(
         return; // patchcov: coverage tolerate-line reason="unreachable: a leaf (`. OP literal`, `[.]`) makes one value per entry or raises, which ends the union before this (#8245)"
     }
     for (item, entry) in items.iter_mut().zip(context) {
-        if let YqContextNode::Cursor(node) = entry.node {
-            item.node = YqContextNode::Cursor(node);
+        match &entry.node {
+            YqContextNode::Cursor(node) => item.node = YqContextNode::Cursor(*node),
+            YqContextNode::Positioned(pos) => item.node = YqContextNode::Positioned(pos.clone()),
+            _ => {}
         }
     }
 }
