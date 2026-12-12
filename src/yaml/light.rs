@@ -2715,18 +2715,20 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // `? key` / `: a: 1`: the value's first entry shares the `:` line
                             // (#3587), at the column its own continuation lines are at (#6738),
                             // unless there is no room for a blank (`explicit_key_lead_blanks`),
-                            // when it goes on a line of its own, as yq's does. The tab unit keeps
-                            // its step.
+                            // when it goes on a line of its own, as yq's does. Under `--tab`
+                            // (`unit != ' '`), space padding cannot align with `\t` continuation
+                            // lines (and a 1-tab step had `pad == 0`, gluing `:- x` to `:`,
+                            // #8797), so the entry starts on the next line at `child_indent`.
                             let pad = if unit == ' ' {
                                 explicit_key_lead_blanks(indent, &child_indent)
                             } else {
-                                indent_spaces.saturating_sub(1)
+                                0
                             };
                             if explicit_key
                                 && !key_comment_written
                                 && value.anchor().is_none()
                                 && value.explicit_tag_at(None).is_none()
-                                && (pad > 0 || unit != ' ')
+                                && pad > 0
                             {
                                 for _ in 0..pad {
                                     out.write_char(' ')?;
@@ -12858,24 +12860,23 @@ fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
         // one line, and one blank, as is a block key whose properties take the line.
         let child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
         let flow = key_cursor.style() == "flow";
-        let blanks = if flow || !properties.is_empty() {
-            1
-        } else {
-            explicit_key_lead_blanks(indent, &child_indent).max(1)
-        };
         // #6738: with no room for a blank between the `?` and the column the key's other lines
-        // stand at (`-I=3` inside a compact sequence entry), the block key starts on a line of its
-        // own, as yq's does: `? - a` would put its first line one column past the rest.
-        let no_room = unit == ' '
-            && !flow
-            && properties.is_empty()
-            && explicit_key_lead_blanks(indent, &child_indent) == 0;
+        // stand at (`-I=3` inside a compact sequence entry, or `--tab` where space padding cannot
+        // align with `\t` continuation lines, #8797), the block key starts on a line of its own,
+        // as yq's does: `? - a` would put its first line off the column of the rest.
+        let lead_blanks = if flow || !properties.is_empty() {
+            1
+        } else if unit != ' ' {
+            0
+        } else {
+            explicit_key_lead_blanks(indent, &child_indent)
+        };
         out.write_char('?')?;
-        if no_room {
+        if lead_blanks == 0 {
             out.write_char('\n')?;
             out.write_str(&child_indent)?;
         } else {
-            for _ in 0..blanks {
+            for _ in 0..lead_blanks {
                 out.write_char(' ')?;
             }
         }
@@ -21616,6 +21617,70 @@ mod tests {
                 )
                 .expect("streams");
             assert_eq!(out, expected, "{yaml:?}");
+        }
+    }
+
+    /// #8797: under a tab indent unit (`--tab`), an explicit key's block collection value — and a
+    /// block collection key itself — starts on the next line at `child_indent` instead of writing
+    /// `:- x` / `:x: 1` glued to the colon (or `? - a` misaligned with `\t- b`).
+    #[test]
+    fn test_stream_yaml_explicit_key_block_collection_with_tab_indent_8797() {
+        let long = "k".repeat(140);
+        let cases = [
+            (
+                format!("m:\n  {long}:\n    - x\n    - y\n"),
+                IndentSpec {
+                    width: 1,
+                    unit: '\t',
+                },
+                format!("? {long}\n:\n\t- x\n\t- y"),
+            ),
+            (
+                format!("m:\n  {long}:\n    a: 1\n    b: 2\n"),
+                IndentSpec {
+                    width: 1,
+                    unit: '\t',
+                },
+                format!("? {long}\n:\n\ta: 1\n\tb: 2"),
+            ),
+            (
+                format!("m:\n  {long}:\n    - x\n    - y\n"),
+                IndentSpec {
+                    width: 2,
+                    unit: '\t',
+                },
+                format!("? {long}\n:\n\t\t- x\n\t\t- y"),
+            ),
+            (
+                "m:\n  ? - a\n    - b\n  : - 1\n    - 2\n".to_string(),
+                IndentSpec {
+                    width: 1,
+                    unit: '\t',
+                },
+                "?\n\t- a\n\t- b\n:\n\t- 1\n\t- 2".to_string(),
+            ),
+            (
+                "m:\n  ? - a\n    - b\n  : - 1\n    - 2\n".to_string(),
+                IndentSpec {
+                    width: 2,
+                    unit: '\t',
+                },
+                "?\n\t\t- a\n\t\t- b\n:\n\t\t- 1\n\t\t- 2".to_string(),
+            ),
+        ];
+        for (yaml, indent, expected) in cases {
+            let index = YamlIndex::build(yaml.as_bytes()).unwrap();
+            let root = index.root(yaml.as_bytes());
+            let YamlValue::Mapping(fields) = first_doc(root) else {
+                panic!("{yaml:?}: not a mapping");
+            };
+            let field = fields.into_iter().next().expect("one field");
+            let mut out = String::new();
+            field
+                .value_cursor()
+                .stream_yaml(&mut out, indent, false)
+                .expect("streams");
+            assert_eq!(out, expected, "{yaml:?} {indent:?}");
         }
     }
 
