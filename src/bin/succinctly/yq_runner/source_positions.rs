@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use succinctly::jq::document::{DocumentCursor, DocumentElements, DocumentFields, DocumentValue};
-use succinctly::jq::eval_generic::{SourcePath, SourcePathStep};
+use succinctly::jq::eval_generic::{SourcePath, SourcePathStep, SourceResolver};
 use succinctly::jq::{self, Expr};
 use succinctly::yaml::{YamlCursor, YamlIndex, YamlValue};
 
@@ -25,39 +25,79 @@ use crate::cli::InputFormat;
 
 type Cursor<'a> = YamlCursor<'a, Vec<u64>>;
 
-/// Installs the resolver for a run whose filter reads `line` or `column`, until the returned
-/// guard is dropped. The sources are the run's own, in the order `eval_all_documents` reads them.
+/// Installs the resolver for a run whose filter reads `line` or `column` or whose YAML inputs
+/// contain `*` (potential aliases), until the returned guard is dropped (#4646, #8523).
+///
+/// The sources are the run's own, in the order `eval_all_documents` reads them. When the filter
+/// reads neither `line` nor `column`, only `*`-bearing YAML sources are kept so alias-free files
+/// pay nothing and `Loaded` stays lazy until an alias check reaches one.
 pub(super) fn enter(
     expr: &Expr,
     input_sources: &[GatheredSource],
 ) -> Option<jq::SourcePositionsScope> {
-    if !jq::walk::uses_position_builtins(expr) {
-        return None;
-    }
+    let needs_positions = jq::walk::uses_position_builtins(expr);
     let sources: Vec<Source> = input_sources
         .iter()
-        .filter(|(_, format, ..)| *format != InputFormat::Json)
-        .map(|(bytes, _, _, after_bom, file)| Source {
-            file: *file,
-            bytes: bytes.clone(),
-            after_bom: *after_bom,
-            loaded: OnceCell::new(),
+        .filter_map(|(bytes, format, _, after_bom, file)| {
+            if *format == InputFormat::Json {
+                return None;
+            }
+            let has_alias_byte = bytes.contains(&b'*');
+            (needs_positions || has_alias_byte).then(|| Source {
+                file: *file,
+                has_alias_byte,
+                bytes: bytes.clone(),
+                after_bom: *after_bom,
+                loaded: OnceCell::new(),
+            })
         })
         .collect();
-    Some(jq::enter_source_positions_scope(Rc::new(
-        move |file, document, path, at_key| {
-            sources
-                .iter()
-                .find(|source| source.file == file)?
-                .position(document, path, at_key)
-        },
-    )))
+    if !needs_positions && sources.is_empty() {
+        return None;
+    }
+    Some(jq::enter_source_positions_scope(Rc::new(Sources(sources))))
 }
 
-/// One YAML input file: its bytes and, once a position is asked of it, its index.
+/// The YAML sources of one `--eval-all` run, answering position and alias queries by path
+/// (#4646, #8523).
+struct Sources(Vec<Source>);
+
+impl SourceResolver for Sources {
+    fn position(
+        &self,
+        file: usize,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<(usize, usize)> {
+        self.0
+            .iter()
+            .find(|source| source.file == file)?
+            .position(document, path, at_key)
+    }
+
+    fn file_may_have_aliases(&self, file: usize) -> bool {
+        self.0
+            .iter()
+            .find(|source| source.file == file)
+            .is_some_and(|source| source.has_alias_byte)
+    }
+
+    fn is_alias(&self, file: usize, document: usize, path: &SourcePath, at_key: bool) -> bool {
+        self.0
+            .iter()
+            .find(|source| source.file == file)
+            .is_some_and(|source| source.is_alias(document, path, at_key))
+    }
+}
+
+/// One YAML input file: its bytes and, once a position or alias is asked of it, its index.
 struct Source {
     file: usize,
     bytes: Vec<u8>,
+    /// Whether `bytes` contains `*` (the YAML alias indicator); when `false`, no node in this
+    /// source can be an alias (#8523).
+    has_alias_byte: bool,
     /// The file lost a leading byte-order mark, so yq read it with no header (#6762).
     after_bom: bool,
     loaded: OnceCell<Option<Loaded>>,
@@ -131,17 +171,41 @@ impl Source {
             .as_ref()
     }
 
+    fn resolve_node<'a>(
+        &'a self,
+        loaded: &'a Loaded,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<Cursor<'a>> {
+        let root = loaded.index.root(&self.bytes);
+        let node = loaded.resolve(root, document, path)?;
+        // The key of a member is the sibling before its value, in both indexed formats.
+        if at_key {
+            node.prev_sibling()
+        } else {
+            Some(node)
+        }
+    }
+
     /// `(line, column)` of the node `path` leads to in document `document` (of its key, when
     /// `at_key`), or `None` where the source has no such node.
     fn position(&self, document: usize, path: &SourcePath, at_key: bool) -> Option<(usize, usize)> {
         let loaded = self.loaded()?;
-        let root = loaded.index.root(&self.bytes);
-        let node = loaded.resolve(root, document, path)?;
-        // The key of a member is the sibling before its value, in both indexed formats.
-        let node = if at_key { node.prev_sibling()? } else { node };
+        let node = self.resolve_node(loaded, document, path, at_key)?;
         // yq's numbering, which the streaming route answers too (#8618): the inherent `line` is the
         // editor's, counting the header yq slurps off the first file.
         Some((DocumentCursor::line(&node), DocumentCursor::column(&node)))
+    }
+
+    /// Whether the node `path` leads to in document `document` is an alias in this source (#8523).
+    fn is_alias(&self, document: usize, path: &SourcePath, at_key: bool) -> bool {
+        self.loaded().is_some_and(|loaded| {
+            loaded.index.has_aliases()
+                && self
+                    .resolve_node(loaded, document, path, at_key)
+                    .is_some_and(|node| node.is_alias())
+        })
     }
 }
 

@@ -293,8 +293,18 @@ fn the_recorded_gaps_still_answer_8174() -> Result<()> {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, MAP, &[])?;
         assert_eq!((stderr.as_str(), code), ("", 0), "{filter}: {stdout}");
     }
+    // #8523 closed `--eval-all` / `ea`: the source resolver reports the alias so `ea` refuses as
+    // yq v4.53.3 does (`Error:  has no keys`), while `--slurp` still reads owned values.
     assert_eq!(
-        run_yq_stdin(".y | with_entries(.)", MAP, &["ea", "-o=json", "-I=0"])?,
+        run_yq_stdin_with_stderr(".y | with_entries(.)", MAP, &["ea", "-o=json", "-I=0"])?,
+        (String::new(), "Error:  has no keys\n".to_string(), 1)
+    );
+    assert_eq!(
+        run_yq_stdin(
+            ".[0].y | with_entries(.)",
+            MAP,
+            &["--slurp", "-o=json", "-I=0"]
+        )?,
         ("{\"p\":1,\"q\":{\"r\":2}}\n".to_string(), 0)
     );
     Ok(())

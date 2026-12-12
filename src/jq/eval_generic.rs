@@ -3530,8 +3530,13 @@ fn yq_scalar_is_not_a_string<S: EvalSemantics, V: DocumentValue>(
 
 /// Whether `cursor` is an alias node of a document that has any, the gate every yq-mode reader of
 /// an alias node's own (empty) content takes before it asks the cheaper question second (#7111).
+///
+/// Under `--eval-all`, each document is a reindexed copy whose own cursor has every alias
+/// expanded; when the source resolver is installed (#4646, #8523), it answers whether the node at
+/// this cursor's path was an alias in the original YAML source.
 fn yq_unexploded_alias<C: DocumentCursor>(cursor: &C) -> bool {
-    cursor.document_has_aliases() && cursor.is_alias()
+    (cursor.document_has_aliases() && cursor.is_alias())
+        || ambient_source_is_alias::<YqSemantics, C>(cursor)
 }
 
 /// Whether yq slices the string-valued scalar at `cursor` to an empty sequence instead of cutting
@@ -13215,11 +13220,28 @@ pub struct SourcePathLink {
 /// made it lives, so its address names the node.
 pub type SourcePath = Option<Rc<SourcePathLink>>;
 
-/// Answers `(line, column)` of the node at `path` in document `document` of file `file` (#4646).
-///
-/// The position is the *source text's* (of the node's key, when `at_key` is set: a key has a
-/// position of its own), or `None` where the source has no such node.
-pub type SourcePositionFn = dyn Fn(usize, usize, &SourcePath, bool) -> Option<(usize, usize)>;
+/// Resolves a node of a reindexed `--eval-all` document back to its original YAML source
+/// (#4646, #8523).
+pub trait SourceResolver {
+    /// `(line, column)` of the node at `path` in document `document` of file `file` (of its key
+    /// when `at_key` is set: a key has a position of its own), or `None` where the source has no
+    /// such node.
+    fn position(
+        &self,
+        file: usize,
+        document: usize,
+        path: &SourcePath,
+        at_key: bool,
+    ) -> Option<(usize, usize)>;
+
+    /// Whether file `file` may contain YAML aliases. When `false`, the evaluator skips building
+    /// node paths just to ask [`is_alias`](Self::is_alias).
+    fn file_may_have_aliases(&self, file: usize) -> bool;
+
+    /// Whether the node at `path` in document `document` of file `file` (or its key when `at_key`
+    /// is set) is an alias (`*anchor`) in the source text (#8523).
+    fn is_alias(&self, file: usize, document: usize, path: &SourcePath, at_key: bool) -> bool;
+}
 
 /// What is recorded of one node of a registered document (#4646).
 #[derive(Clone)]
@@ -13250,14 +13272,14 @@ impl RecordedPath {
 /// before.
 #[cfg(feature = "std")]
 mod source_positions {
-    use super::{RecordedPath, SourcePositionFn};
+    use super::{RecordedPath, SourceResolver};
     use alloc::rc::Rc;
     use std::cell::RefCell;
     use std::collections::HashMap;
 
     #[derive(Default)]
     struct State {
-        resolver: Option<Rc<SourcePositionFn>>,
+        resolver: Option<Rc<dyn SourceResolver>>,
         /// Document token -> (file, document within it).
         documents: HashMap<usize, (usize, usize)>,
         /// (document token, node id) -> the node's path and whether the node is a key, or `None`
@@ -13270,7 +13292,7 @@ mod source_positions {
         static CURRENT: RefCell<State> = RefCell::new(State::default());
     }
 
-    pub(crate) fn resolver() -> Option<Rc<SourcePositionFn>> {
+    pub(crate) fn resolver() -> Option<Rc<dyn SourceResolver>> {
         CURRENT.with(|c| c.borrow().resolver.clone())
     }
 
@@ -13283,7 +13305,7 @@ mod source_positions {
         }
     }
 
-    pub(crate) fn enter(resolver: Option<Rc<SourcePositionFn>>) -> Guard {
+    pub(crate) fn enter(resolver: Option<Rc<dyn SourceResolver>>) -> Guard {
         let fresh = State {
             resolver,
             ..State::default()
@@ -13322,16 +13344,16 @@ mod source_positions {
 
 #[cfg(not(feature = "std"))]
 mod source_positions {
-    use super::{RecordedPath, SourcePositionFn};
+    use super::{RecordedPath, SourceResolver};
     use alloc::rc::Rc;
 
-    pub(crate) fn resolver() -> Option<Rc<SourcePositionFn>> {
+    pub(crate) fn resolver() -> Option<Rc<dyn SourceResolver>> {
         None
     }
 
     pub struct Guard;
 
-    pub(crate) fn enter(_resolver: Option<Rc<SourcePositionFn>>) -> Guard {
+    pub(crate) fn enter(_resolver: Option<Rc<dyn SourceResolver>>) -> Guard {
         Guard
     }
 
@@ -13356,7 +13378,7 @@ mod source_positions {
 
 /// Install `resolver` as the source-position resolver until the returned guard is dropped
 /// (#4646).
-pub(crate) fn enter_source_positions(resolver: Rc<SourcePositionFn>) -> SourcePositionsGuard {
+pub(crate) fn enter_source_positions(resolver: Rc<dyn SourceResolver>) -> SourcePositionsGuard {
     source_positions::enter(Some(resolver))
 }
 
@@ -13472,8 +13494,25 @@ fn ambient_source_position<S: EvalSemantics, C: DocumentCursor>(
     let resolver = source_positions::resolver()?;
     let (file, document) = source_positions::document_of(cursor.document_token())?;
     let found = source_path_of::<S, C>(cursor)
-        .and_then(|(path, at_key)| resolver(file, document, &path, at_key));
+        .and_then(|(path, at_key)| resolver.position(file, document, &path, at_key));
     Some(found.unwrap_or((0, 0)))
+}
+
+/// Whether `cursor`'s node was an alias in the source text it was read from, where a resolver is
+/// installed and `cursor` stands in a document `--eval-all` registered (#8523). `false` when no
+/// resolver is installed, the document is not registered, or its file has no `*` byte.
+fn ambient_source_is_alias<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> bool {
+    let Some(resolver) = source_positions::resolver() else {
+        return false;
+    };
+    let Some((file, document)) = source_positions::document_of(cursor.document_token()) else {
+        return false;
+    };
+    if !resolver.file_may_have_aliases(file) {
+        return false;
+    }
+    source_path_of::<S, C>(cursor)
+        .is_some_and(|(path, at_key)| resolver.is_alias(file, document, &path, at_key))
 }
 
 /// The reindexed documents `succinctly yq`'s DOM route is evaluating, for the
@@ -37142,10 +37181,10 @@ fn single_slice_bound<S: EvalSemantics, V: DocumentValue>(
 /// `2`, as `.a[1] | length` is). Checking it ([`validate_cursor`]) walked the whole element
 /// once more: `.a[1:] | .[0]` over a 600,000-key element read 17% more instructions than `.a[1]`.
 ///
-/// Not under `--eval-all`'s reindexed stand-in of a document ([`reindexed_stand_in`]), which
-/// expanded every alias: there a slice of an alias would read the anchor's element, whose
-/// position the source resolver answers, where yq's slice of an alias is empty. The element is
-/// answered as a value there, as before #8515.
+/// Under `--eval-all`'s reindexed stand-in of a document (#4646, #8523), `fused_slice_target` asks
+/// the source resolver ([`yq_unexploded_alias`] -> [`ambient_source_is_alias`]) whether the slice
+/// target was an alias in the YAML source: slices of an alias decline (and read empty), while
+/// slices of a sequence answer the element's cursor so `line` and `column` resolve its position.
 fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
     slice: &Expr,
     read: SliceRead,
@@ -37162,7 +37201,7 @@ fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
         SliceLanding::Value(owned) => Some(GenericResult::Owned(owned)),
         SliceLanding::Element(position) => {
             let cursor = crate::jq::array_index::get_cursor_memoized(&elements, position)?;
-            if S::TAG == EvalTag::Yq && !reindexed_stand_in(&cursor) {
+            if S::TAG == EvalTag::Yq {
                 return Some(GenericResult::OneCursor(cursor));
             }
             to_owned_cursor::<S, _>(&cursor)
@@ -37170,14 +37209,6 @@ fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
                 .map(GenericResult::Owned)
         }
     }
-}
-
-/// Whether `cursor` stands in a document `--eval-all` reindexed from its value, whose nodes the
-/// source-position resolver answers for (#4646, [`register_source_document`]). The value had every
-/// alias expanded, so an alias of the source is a copy of its anchor's node there, and nothing
-/// says it was an alias.
-fn reindexed_stand_in<C: DocumentCursor>(cursor: &C) -> bool {
-    source_positions::document_of(cursor.document_token()).is_some()
 }
 
 /// [`try_fused_slice_read_node`]'s answer as a value: what the callers that hold values only, and
@@ -41761,8 +41792,8 @@ fn slice_source_members<S: EvalSemantics, V: DocumentValue>(
     }
     match node {
         // yq's slice of an alias node is empty, not the anchor's elements, so an alias holds no
-        // members to hand out.
-        PathNode::At(c) if c.is_alias() => None,
+        // members to hand out (#8444, #8523).
+        PathNode::At(c) if yq_unexploded_alias(c) => None,
         PathNode::At(c) => Some(Rc::new(SliceMembers {
             list: c.value().as_array()?,
             start: 0,
@@ -42942,6 +42973,14 @@ fn path_context_step_owned_nav<S: EvalSemantics, V: DocumentValue>(
     out: &mut Vec<PathContextPos<V>>,
 ) -> Result<(), Control> {
     let value: Rc<OwnedValue> = match &pos.node {
+        // #8523: yq's slice of an alias node is empty, not the anchor's elements.
+        PathNode::At(c)
+            if S::TAG == EvalTag::Yq
+                && matches!(expr, Expr::Slice { .. })
+                && yq_unexploded_alias(c) =>
+        {
+            Rc::new(OwnedValue::array())
+        }
         PathNode::At(c) => Rc::new(to_owned_cursor::<S, _>(c).map_err(Control::Error)?),
         PathNode::Absent => Rc::new(OwnedValue::Null),
         PathNode::Owned(v, _) => Rc::clone(v),
@@ -43172,6 +43211,10 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                 .then(|| literal_component_from_values(s.clone(), e.clone()));
             for tpos in targets_vec.iter() {
                 let value: Rc<OwnedValue> = match &tpos.node {
+                    // #8523: yq's slice of an alias node is empty, not the anchor's elements.
+                    PathNode::At(c) if S::TAG == EvalTag::Yq && yq_unexploded_alias(c) => {
+                        Rc::new(OwnedValue::array())
+                    }
                     PathNode::At(c) => match to_owned_cursor::<S, _>(c) {
                         Ok(v) => Rc::new(v),
                         Err(e) => return walk_error.stop(Control::Error(e)),
@@ -64802,29 +64845,67 @@ mod tests {
         let pair = |line: i64, column: i64| {
             OwnedValue::Array(vec![OwnedValue::Int(line), OwnedValue::Int(column)].into())
         };
-        let steps_of = |path: &SourcePath| {
-            let mut steps = Vec::new();
-            let mut link = path.clone();
-            while let Some(l) = link {
-                steps.push(l.step.clone());
-                link = l.parent.clone();
-            }
-            steps.reverse();
-            steps
-        };
-
         type Asked = (usize, usize, Vec<SourcePathStep>, bool);
+        struct MockResolver {
+            log: Rc<RefCell<Vec<Asked>>>,
+            reply: Rc<RefCell<Option<(usize, usize)>>>,
+            may_have_aliases: Rc<RefCell<bool>>,
+            alias_path: Rc<RefCell<Option<Vec<SourcePathStep>>>>,
+        }
+        impl SourceResolver for MockResolver {
+            fn position(
+                &self,
+                file: usize,
+                doc: usize,
+                path: &SourcePath,
+                at_key: bool,
+            ) -> Option<(usize, usize)> {
+                let mut steps = Vec::new();
+                let mut link = path.clone();
+                while let Some(l) = link {
+                    steps.push(l.step.clone());
+                    link = l.parent.clone();
+                }
+                steps.reverse();
+                self.log.borrow_mut().push((file, doc, steps, at_key));
+                *self.reply.borrow()
+            }
+
+            fn file_may_have_aliases(&self, _file: usize) -> bool {
+                *self.may_have_aliases.borrow()
+            }
+
+            fn is_alias(
+                &self,
+                _file: usize,
+                _doc: usize,
+                path: &SourcePath,
+                _at_key: bool,
+            ) -> bool {
+                let mut steps = Vec::new();
+                let mut link = path.clone();
+                while let Some(l) = link {
+                    steps.push(l.step.clone());
+                    link = l.parent.clone();
+                }
+                steps.reverse();
+                self.alias_path.borrow().as_ref() == Some(&steps)
+            }
+        }
         let asked: Rc<RefCell<Vec<Asked>>> = Rc::new(RefCell::new(Vec::new()));
-        let log = Rc::clone(&asked);
         let answer = Rc::new(RefCell::new(Some((7, 9))));
-        let reply = Rc::clone(&answer);
-        let _positions = enter_source_positions(Rc::new(move |file, doc, path, at_key| {
-            log.borrow_mut().push((file, doc, steps_of(path), at_key));
-            *reply.borrow()
+        let may_have_aliases = Rc::new(RefCell::new(false));
+        let alias_path: Rc<RefCell<Option<Vec<SourcePathStep>>>> = Rc::new(RefCell::new(None));
+        let _positions = enter_source_positions(Rc::new(MockResolver {
+            log: Rc::clone(&asked),
+            reply: Rc::clone(&answer),
+            may_have_aliases: Rc::clone(&may_have_aliases),
+            alias_path: Rc::clone(&alias_path),
         }));
 
         // Not registered: the cursor answers for itself and the resolver is never asked.
         assert_ne!(line_column(".a[1].b | [line, column]"), pair(7, 9));
+        assert_ne!(line_column(".a[1:] | .[0] | [line, column]"), pair(7, 9));
         assert!(asked.borrow().is_empty());
 
         register_source_document(root.document_token(), 3, 2);
@@ -64840,6 +64921,15 @@ mod tests {
             asked.borrow().last(),
             Some(&(3, 2, vec![member("c")], true))
         );
+
+        // #8523: fused slice read resolves the element's position when the target is a sequence,
+        // and declines (reading no node) when the resolver reports the target was an alias.
+        assert_eq!(line_column(".a[1:] | .[0] | [line, column]"), pair(7, 9));
+        *may_have_aliases.borrow_mut() = true;
+        assert_eq!(line_column(".a[1:] | .[0] | [line, column]"), pair(7, 9));
+        *alias_path.borrow_mut() = Some(vec![member("a")]);
+        assert_eq!(line_column(".a[1:] | .[0] | [line, column]"), pair(0, 0));
+        *alias_path.borrow_mut() = None;
 
         // A resolver with no answer: the node has no counterpart in the source.
         *answer.borrow_mut() = None;
