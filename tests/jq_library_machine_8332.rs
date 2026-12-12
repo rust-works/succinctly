@@ -188,12 +188,12 @@ fn a_deep_recursion_answers_through_the_value_entry_and_lenient_8332() {
     }
 }
 
-/// `[key, path]` at the base of a recursion 100,000 deep. The value entry keeps the shipped route
-/// for a program that reads one of succinctly's extensions (over a value, `path` and `parent` must
-/// not see the document around it), so it still meets the shipped floor there: the depth decision
-/// D1 of #8332 is about this route. `eval_lenient` runs it on the machine, whose answer is a value
-/// the program built, which its result cannot carry: it runs it again on the shipped route, which
-/// refuses it, and answers nothing either way.
+/// `[key, path]` at the base of a recursion 100,000 deep. Since #8611 Decision D2-b, the value
+/// entry runs extension programs on `Vm<DocVal>` with `doc: None` (so `path` and `parent` still
+/// never see the outer document around a value, while built-value navigation runs on the call
+/// machine past the shipped recursion ceiling) and answers `["b",["a","b"]]`. `eval_lenient` runs
+/// it on the machine, whose answer is a value the program built, which its result cannot carry: it
+/// runs it again on the shipped route, which refuses it, and answers nothing either way.
 #[cfg(feature = "std")]
 #[test]
 fn an_extension_at_the_base_of_a_deep_recursion_8332() {
@@ -209,12 +209,7 @@ fn an_extension_at_the_base_of_a_deep_recursion_8332() {
         )
     });
     for answer in value {
-        assert_eq!(answer.0.len(), 1);
-        assert!(
-            answer.0[0].ends_with("exceeded maximum recursion depth"),
-            "{:?}",
-            answer.0
-        );
+        assert_eq!(answer.0, vec![r#"["b",["a","b"]]"#.to_string()]);
     }
     for answer in lenient {
         assert!(answer.is_empty(), "{answer:?}");

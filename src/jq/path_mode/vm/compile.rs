@@ -97,7 +97,10 @@ pub(super) enum ExtOp {
     Meta(NodeMeta),
     /// `at_offset(n)`: `[v, offset_args] -> [node]`.
     AtOffset,
-    /// `at_position(line; col)`: `[line_args, v, col_args] -> [node]`.
+    /// `at_position(line; col)`: validate collected `line` arg before evaluating `col`:
+    /// `[v, line_args] -> [v, line_int]` (#8611).
+    ValidatePosLine,
+    /// `at_position(line; col)`: `[line_int, v, col_args] -> [node]`.
     AtPosition,
 }
 
@@ -4077,6 +4080,7 @@ impl<'e> Compiler<'_, 'e> {
             }
             Expr::Builtin(Builtin::AtPosition(line, col)) => {
                 self.collect_ext_arg(line)?;
+                self.emit(Insn::Ext(ExtOp::ValidatePosLine));
                 self.emit(Insn::Swap);
                 self.collect_ext_arg(col)?;
                 self.emit(Insn::Ext(ExtOp::AtPosition));
@@ -4823,8 +4827,9 @@ impl<'e> Compiler<'_, 'e> {
         // The sort and selection helpers read every element of their input, which the hook
         // materializes whole once the keys are done: materialize it first, so that the keys read
         // owned values, not the document through its index and then the same nodes again (#8299).
-        // A run over a value finds nothing to promote.
-        if !matches!(hook, Hook::StrIndices) {
+        // Skip in extension programs (#8611) so key closures (`sort_by(-line)`, `min_by(key)`)
+        // still see each element's document node or built-value position before the hook runs.
+        if !matches!(hook, Hook::StrIndices) && !self.extensions {
             self.emit(Insn::Own);
         }
         self.emit(Insn::Dup);

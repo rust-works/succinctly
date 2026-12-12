@@ -1674,43 +1674,17 @@ pub(crate) fn route(program: &Expr) -> Route {
 }
 
 /// [`route`] for an entry that runs `program` over a value it holds rather than over a document's
-/// index (`-s`'s array, a library call over an `OwnedValue`): the shipped route for a program the
-/// call machine takes that reads one of succinctly's extensions (#8314). The machine answers those
-/// over the nodes of a document only, and gives a document back to the shipped route wherever a
-/// value would stand at a position it does not carry (`Vm::give_back`), which over a value is
-/// everywhere.
+/// index (`-s`'s array, a library call over an `OwnedValue`). Since #8611 Decision D2-b the call
+/// machine carries built-value positions via `DocVal::Pos` with `doc: None`, so extension programs
+/// over owned values run on the call machine just as they do over documents.
 pub(crate) fn route_over_value(program: &Expr) -> Route {
     over_value(program, route(program))
 }
 
 /// [`route_over_value`] of a route already decided for `program`: for an entry that runs a program
 /// the machine was handed over the document and every other over a value (`eval_full`, #8315).
-pub(crate) fn over_value(program: &Expr, route: Route) -> Route {
-    match route {
-        // An extension reaches this route only on the machine: the interpreter declines it.
-        Route::Interpreter if holds_extension(program) => Route::Shipped,
-        route => route,
-    }
-}
-
-/// Whether `program` reads one of succinctly's extensions ([`declined_construct`]'s
-/// `Declined::Extension`): asked of the pinned machine's code where the program is pinned.
-fn holds_extension(program: &Expr) -> bool {
-    #[cfg(feature = "std")]
-    {
-        let (key, code) = PINNED_ROUTE.with(Cell::get);
-        if key == program as *const Expr as usize && code == PIN_MACHINE {
-            return PINNED_MACHINE.with(|machine| {
-                machine
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|machine| machine.extensions())
-            });
-        }
-    }
-    any_subexpr(program, &mut |e| {
-        matches!(declined_construct(e), Some(Declined::Extension(_)))
-    })
+pub(crate) fn over_value(_program: &Expr, route: Route) -> Route {
+    route
 }
 
 /// The route and compiled call-machine code decided once for a program
@@ -1766,16 +1740,12 @@ impl PreparedRoute {
     }
 
     /// How a jq-mode evaluation over an already-materialized value runs this prepared program
-    /// (`eval_owned_with_file_index`): a program the machine took that reads a succinctly
-    /// extension takes the shipped route over a value ([`over_value`], #8314).
+    /// (`eval_owned_with_file_index`): since #8611 Decision D2-b, extension programs run on the
+    /// call machine over owned values too (`Vm<DocVal>` with `doc: None`).
     #[inline]
     pub(crate) fn dispatch_over_value(&self) -> PreparedDispatch<'_> {
         if let Some(code) = self.active_machine() {
-            return if code.extensions() {
-                PreparedDispatch::Shipped
-            } else {
-                PreparedDispatch::Machine(PreparedMachine(code))
-            };
+            return PreparedDispatch::Machine(PreparedMachine(code));
         }
         self.dispatch_fallback()
     }
@@ -7815,6 +7785,52 @@ fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
         }
     }
     OwnedValue::Array(out.into())
+}
+
+/// Which `*_by` builtin [`apply_jq_by_keys`] runs in jq mode (#8611).
+#[derive(Clone, Copy)]
+pub(crate) enum JqByKind {
+    Sort,
+    Group,
+    Unique,
+    Min,
+    Max,
+}
+
+/// Apply jq's `sort_by` / `group_by` / `unique_by` / `min_by` / `max_by` to `input` given its
+/// precomputed `map([f])` `keys`, sharing [`sort_by_keys`] and [`min_max_by`] between the call
+/// machine and the shipped owned-identity route (#8611).
+pub(crate) fn apply_jq_by_keys(
+    kind: JqByKind,
+    input: &OwnedValue,
+    keys: &OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    let res = match kind {
+        JqByKind::Sort => sort_by_keys(EvalTag::Jq, input, keys, false),
+        JqByKind::Group => sort_by_keys(EvalTag::Jq, input, keys, true),
+        JqByKind::Unique => sort_by_keys(EvalTag::Jq, input, keys, true).map(|grouped| {
+            let OwnedValue::Array(groups) = grouped else {
+                return grouped;
+            };
+            OwnedValue::array_from(
+                groups
+                    .iter()
+                    .map(|g| match g {
+                        OwnedValue::Array(elems) => {
+                            elems.first().cloned().unwrap_or(OwnedValue::Null)
+                        }
+                        _ => OwnedValue::Null,
+                    })
+                    .collect(),
+            )
+        }),
+        JqByKind::Min => min_max_by(EvalTag::Jq, input, keys, true),
+        JqByKind::Max => min_max_by(EvalTag::Jq, input, keys, false),
+    };
+    res.map_err(|raise| match raise {
+        Raise::Error(e) | Raise::Fatal(e) => e,
+        _ => EvalError::new("unexpected non-error control in *_by"),
+    })
 }
 
 /// `minmax_by`: the first element with the least key, or the last with the

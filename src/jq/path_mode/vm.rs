@@ -1398,11 +1398,7 @@ impl MValue for DocVal {
         }
     }
     fn view<'v>(slots: &'v [Slot<Self>], doc: Option<&'v dyn DocNodes>) -> Slots<'v> {
-        match doc {
-            Some(doc) => Slots::Doc(slots, doc),
-            // patchcov: coverage tolerate-line reason="unreachable: a run over a document always has its document"
-            None => Slots::Owned(&[]),
-        }
+        Slots::Doc(slots, doc)
     }
     fn owned_vec(values: Vec<OwnedValue>) -> Vec<Self> {
         values.into_iter().map(DocVal::Owned).collect()
@@ -1456,7 +1452,7 @@ impl MValue for DocVal {
 /// The slots a [`LeafView`] reads, of either kind of run.
 enum Slots<'v> {
     Owned(&'v [Slot<OwnedValue>]),
-    Doc(&'v [Slot<DocVal>], &'v dyn DocNodes),
+    Doc(&'v [Slot<DocVal>], Option<&'v dyn DocNodes>),
 }
 
 /// What a `try` fork point does with an error that reaches it.
@@ -2059,7 +2055,9 @@ impl LeafView<'_> {
                 // runs ([`Vm::promote_vars`]), so for non-extension runs this only triggers if
                 // missed; in extension runs `promote_vars` keeps `DocVal::Node` slots intact so
                 // later reads still see the node's position (#8611).
-                Slot::Val(DocVal::Node(n)) => doc.owned(*n).unwrap_or(OwnedValue::Null),
+                Slot::Val(DocVal::Node(n)) => doc
+                    .and_then(|d| d.owned(*n).ok())
+                    .unwrap_or(OwnedValue::Null),
                 _ => OwnedValue::Null,
             },
         }
@@ -4477,13 +4475,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                 resume: pc + 1,
             })?;
         }
+        if self.reg.tracking() {
+            // `path_append` after `stack_save`, as on a resumption.
+            self.track(key.clone().expect("computed above"), first.clone());
+        }
         if let Some(parent) = parent {
             self.push(V::step(first, parent, key.expect("computed above")))?;
         } else {
-            if let Some(key) = key {
-                // `path_append` after `stack_save`, as on a resumption.
-                self.track(key, first.clone());
-            }
             self.push_owned(first)?;
         }
         Ok(Flow::Next(pc + 1))
@@ -4727,16 +4725,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
         let c = self.promote(c)?;
+        let step_key = parent.as_ref().map(|_| resolved_step_key(&c, &k));
         let v = if self.reg.tracking() {
             self.tracked_index(c, k)?
         } else {
-            let v = self.it.jv_get(&c, &k)?;
-            if let Some(parent) = parent {
-                let step_key = resolved_step_key(&c, &k);
-                return self.push(V::step(v, parent, step_key));
-            }
-            v
+            self.it.jv_get(&c, &k)?
         };
+        if let Some(parent) = parent {
+            return self.push(V::step(v, parent, step_key.expect("computed above")));
+        }
         self.push_owned(v)
     }
 
@@ -4750,16 +4747,15 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         let parent = (V::DOC && self.code.extensions).then(|| c.clone_fast());
         let c = self.promote(c)?;
+        let step_key = parent.as_ref().map(|_| resolved_step_key(&c, key));
         let v = if self.reg.tracking() {
             self.tracked_index(c, key.clone())?
         } else {
-            let v = self.it.jv_get(&c, key)?;
-            if let Some(parent) = parent {
-                let step_key = resolved_step_key(&c, key);
-                return self.push(V::step(v, parent, step_key));
-            }
-            v
+            self.it.jv_get(&c, key)?
         };
+        if let Some(parent) = parent {
+            return self.push(V::step(v, parent, step_key.expect("computed above")));
+        }
         self.push_owned(v)
     }
 
@@ -4786,13 +4782,13 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         }
         match self.it.jv_get(&c, &k) {
             Ok(v) => {
+                let step_key = parent.as_ref().map(|_| resolved_step_key(&c, &k));
+                if self.reg.tracking() {
+                    self.track(k, v.clone());
+                }
                 if let Some(parent) = parent {
-                    let step_key = resolved_step_key(&c, &k);
-                    self.push(V::step(v, parent, step_key))?;
+                    self.push(V::step(v, parent, step_key.expect("computed above")))?;
                 } else {
-                    if self.reg.tracking() {
-                        self.track(k, v.clone());
-                    }
                     self.push_owned(v)?;
                 }
                 Ok(Flow::Next(pc + 1))
@@ -5105,13 +5101,11 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     }
                 }
             }
-            ExtOp::AtPosition => {
-                let col_args = self.pop_owned()?;
-                let v = self.data.pop();
+            ExtOp::ValidatePosLine => {
                 let line_args = self.pop_owned()?;
                 let line = match &line_args {
                     OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
-                        Some(i) if i > 0 => i as usize,
+                        Some(i) if i > 0 => i,
                         _ => {
                             return Err(raise_msg(EvalError::new(
                                 "at_position requires positive integers for line".to_string(),
@@ -5119,6 +5113,21 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                         }
                     },
                     _ => {
+                        return Err(raise_msg(EvalError::new(
+                            "at_position requires positive integers for line".to_string(),
+                        )));
+                    }
+                };
+                self.push_owned(OwnedValue::Int(line))?;
+            }
+            ExtOp::AtPosition => {
+                let col_args = self.pop_owned()?;
+                let v = self.data.pop();
+                let line_val = self.pop_owned()?;
+                let line = match line_val.as_i64() {
+                    Some(i) if i > 0 => i as usize,
+                    _ => {
+                        // patchcov: coverage tolerate-line reason="unreachable: ValidatePosLine checked positive i64 before AtPosition"
                         return Err(raise_msg(EvalError::new(
                             "at_position requires positive integers for line".to_string(),
                         )));
@@ -5749,16 +5758,18 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         Ok(Flow::Next(pc + 1))
     }
 
-    /// Promote every variable in `vars` that holds a node, in its slot, before a leaf that reads
-    /// it runs (#7977 step 9): a leaf reads owned values, and a variable read by many leaves is
-    /// materialized once, not once per leaf. The value is the same, so a fork point that resumes
-    /// into the slot finds what it saved. In an extension program (#8611), keep the `DocVal::Node`
-    /// in its slot so a later read of the same variable still sees its document position.
+    /// Promote every variable in `vars` that holds a document node, in its slot, before a leaf
+    /// that reads it runs (#7977 step 9): a leaf reads owned values, and a variable read by many
+    /// leaves is materialized once, not once per leaf. The value is the same, so a fork point that
+    /// resumes into the slot finds what it saved. In an extension program (#8611), keep the
+    /// `DocVal::Node` in its slot so a later read still sees its document position, while still
+    /// validating decodability before `LeafView::value_at` reads it; `DocVal::Pos` already holds
+    /// an `OwnedValue` and is skipped without cloning.
     fn promote_vars(&mut self, vars: &[(Box<str>, u16, u16)]) -> Result<(), Raise> {
         for (_, level, idx) in vars {
             let at = self.slot_at(*level, *idx);
             let node = match &self.slots[at] {
-                Slot::Val(v) if v.as_owned().is_none() => v.clone(),
+                Slot::Val(v) if v.node().is_some() => v.clone(),
                 _ => continue,
             };
             let owned = self.promote(node)?;
@@ -7004,14 +7015,14 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                                 resume,
                             })?;
                         }
+                        if self.reg.tracking() {
+                            // `path_append` after `stack_save`: the fork point keeps the register
+                            // at `EACH`'s entry (#7977 step 8).
+                            self.track(key.clone().expect("computed above"), v.clone());
+                        }
                         if let Some(parent) = parent {
                             self.push(V::step(v, parent, key.expect("computed above")))?;
                         } else {
-                            if let Some(key) = key {
-                                // `path_append` after `stack_save`: the fork point keeps the register
-                                // at `EACH`'s entry (#7977 step 8).
-                                self.track(key, v.clone());
-                            }
                             self.push_owned(v)?;
                         }
                         return Ok(Some(resume));

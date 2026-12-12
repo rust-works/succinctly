@@ -386,7 +386,7 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_on_the_machine_8314() ->
 /// recursion ceiling, and the second branch (`tojson | f(1) | key`) yields nothing cleanly,
 /// finishing with exit 0 instead of giving back and hitting the shipped route's refusal.
 #[test]
-fn a_give_back_after_an_answer_past_the_ceiling_ends_with_the_refusal_8314() -> Result<()> {
+fn a_formerly_given_back_deep_row_now_answers_on_the_machine_8314() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let program = "def f($n): if $n == 0 then . else f($n - 1) end; \
                    (.[1][1][0] | f(100000) | key), (.[0] | tojson | f(1) | key)";
@@ -409,7 +409,7 @@ fn a_give_back_after_an_answer_past_the_ceiling_ends_with_the_refusal_8314() -> 
 /// (and matches the shipped route). Only a program that combines an extension with a path form
 /// that materializes the document (`path(f)`, `del(...)`, assignment) is still declined.
 #[test]
-fn an_extension_beside_an_effect_or_label_numbering_is_declined_8314() -> Result<()> {
+fn an_extension_beside_an_effect_or_label_numbering_runs_on_the_machine_8314() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let stdin = "{\"a\":{\"b\":1}}\n";
     for (program, want_machine, want_shipped, want_err) in [
@@ -466,6 +466,35 @@ fn an_extension_beside_an_effect_or_label_numbering_is_declined_8314() -> Result
         0,
         Route::Declined,
     )])
+}
+
+/// #8611 review regressions with stderr verification across machine, nodes, and shipped arms:
+/// - `at_position(line; col)` validates `line` before evaluating `col` (so `debug` in `col` does
+///   not emit to stderr when `line` is invalid).
+/// - `debug(line)` after a bound-variable read (`(.a) as $x | $x | debug(line)`) reports the
+///   bound node's line on stderr without re-entering prefetch recursion.
+#[test]
+fn at_position_validates_line_first_and_debug_line_matches_8611() -> Result<()> {
+    check(&[
+        (
+            &[],
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; r(1) | try at_position("bad"; debug | 1) catch ."#,
+            "{\"a\":1}\n",
+            "\"at_position requires positive integers for line\"\n",
+            "",
+            0,
+            Route::Machine,
+        ),
+        (
+            &[],
+            "def r($n): if $n == 0 then . else r($n - 1) end; (.a) as $x | $x | r(1) | debug(line)",
+            "{\n  \"a\": 42\n}\n",
+            "42\n",
+            "[\"DEBUG:\",2]\n",
+            0,
+            Route::Machine,
+        ),
+    ])
 }
 
 /// The deep rows on the shipped route alone (`run_jq_shipped`, the machine off), which runs a

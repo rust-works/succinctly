@@ -548,9 +548,10 @@ Pinned in `tests/jq_cli/i6662.rs`.
 
 ### Where a value stands for position extensions (`#8611`, Decision D2-b)
 
-`key`, `parent`, `parent(n)`, `path`, `file_index`, `line`, `column`, `document_index`,
-`at_offset`, `at_position`, and the YAML metadata getters (`anchor`, `style`, `line_comment`,
-`head_comment`, `foot_comment`) are succinctly extensions that jq 1.7.1 rejects at compile time.
+`key`, `parent`, `parent(n)`, `path`, `file_index`, `filename`, `line`, `column`, `document_index`,
+`at_offset`, `at_position`, and the YAML metadata getters (`anchor`, `alias`, `style`,
+`line_comment`, `head_comment`, `foot_comment`) are succinctly extensions that jq 1.7.1 rejects at
+compile time.
 
 Since `#8611` (Decision D2-b, [ADR-0032](../adrs/adr-0032.md)), `succinctly jq` uses one unified
 position rule across both the call machine and the shipped evaluators:

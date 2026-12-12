@@ -830,13 +830,26 @@ fn differential_fuzz_d2b_extensions_8611() {
         ". as $v | {\"w\": $v} | .w",
         ". as $v | {\"k\": 1} | $v | parent",
         "[.] as [$x] | $x",
+        "[., .] as [$a, $a] | [$a, ($a | key)]",
+        "(. as [$x] ?// $x | $x)",
         "{\"k\": .} as {k: $x} | $x",
+        "{\"k\": .} as {(\"k\"): $v} | $v",
         "{\"k\": (key // \"none\"), \"p\": path}",
         "def f: .; f",
         "def f(x): x; f(.)",
         "def f($x): $x; f(.)",
         "reduce (1, 2) as $i (.; .)",
         "foreach (1, 2) as $i (.; .; .)",
+        "foreach {\"k\": .} as {(\"k\"): $v} (null; $v; $v)",
+        "while(false; .)",
+        "until(true; .)",
+        "[.] | sort_by(-line) | .[0]",
+        "[.] | min_by(-line)",
+        "[.] | max_by(line)",
+        "[.] | group_by(line) | .[0][0]",
+        "[.] | unique_by(line) | .[0]",
+        "walk(if line > 0 then . else . end)",
+        "[paths(line > 0)]",
         "limit(2; repeat(.))",
         "recurse(.[]?)",
         "recurse(.[]?; . != null)",
@@ -960,8 +973,11 @@ fn differential_fuzz_d2b_extensions_8611() {
         let index = JsonIndex::build(bytes);
         for prog in &programs {
             let expr = parse(prog).unwrap_or_else(|e| panic!("parse failed for `{prog}`: {e:?}"));
-            let may_decline =
-                prog.contains("|=") || prog.contains(" = 99") || prog.contains("map_values");
+            let may_decline = prog.contains("|=")
+                || prog.contains(" = 99")
+                || prog.contains("map_values")
+                || prog.contains("walk(")
+                || prog.contains("paths(");
             set_call_machine(false);
             let off = from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)));
             set_call_machine(true);
@@ -1005,4 +1021,201 @@ fn differential_fuzz_d2b_extensions_8611() {
         taken >= 3400,
         "expected >= 3400 runs taken by the call machine, got {taken} (declined={declined})"
     );
+}
+
+/// #8611 review regressions covering:
+/// - `sort_by`/`group_by`/`unique_by`/`min_by`/`max_by`/`walk`/`paths(f)` reading `line`/`key`
+///   without prefetch recursion abort and with exact machine/shipped parity on multiline JSON,
+/// - duplicate pattern bindings (`[$a, $a]`, `{x:$a, y:$a}`, with and without `?//`),
+/// - `?//` destructuring alternatives and computed object pattern keys (`{("k"): $v}`) in `as`
+///   and `foreach`,
+/// - owned-value entries (`eval_using`, `Prepared::eval_value`) with free-variable leaves on
+///   `Vm<DocVal>` (`doc: None`) so `DocVal::view` never panics out-of-bounds.
+#[test]
+fn d2b_review_regressions_8611() {
+    let _switch = switch();
+    let multiline = "{\n  \"a\": [\n    {\"x\": 1},\n    {\"x\": 2}\n  ]\n}";
+    let bytes = multiline.as_bytes();
+    let index = JsonIndex::build(bytes);
+
+    for (doc, filter, want) in [
+        // *_by builtins reading `line` (both directly, via bound var, and across recursive `def`)
+        (multiline, ".a | sort_by(-line)", r#"[{"x":2},{"x":1}]"#),
+        (
+            multiline,
+            "(.a) as $x | $x | sort_by(-line)",
+            r#"[{"x":2},{"x":1}]"#,
+        ),
+        (
+            multiline,
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a | r(1) | sort_by(-line)",
+            r#"[{"x":2},{"x":1}]"#,
+        ),
+        (multiline, "(.a) as $x | $x | min_by(-line)", r#"{"x":2}"#),
+        (
+            multiline,
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a | r(1) | min_by(-line)",
+            r#"{"x":2}"#,
+        ),
+        (multiline, "(.a) as $x | $x | max_by(line)", r#"{"x":2}"#),
+        (
+            multiline,
+            "(.a) as $x | $x | group_by(line)",
+            r#"[[{"x":1}],[{"x":2}]]"#,
+        ),
+        (
+            multiline,
+            "(.a) as $x | $x | unique_by(line)",
+            r#"[{"x":1},{"x":2}]"#,
+        ),
+        (
+            r#"[[{"x":1},{"x":2}]]"#,
+            ".[0] | sort_by(-line)",
+            r#"[{"x":1},{"x":2}]"#,
+        ),
+        (
+            multiline,
+            "(.a) as $x | $x | walk(if line > 0 then . else . end)",
+            r#"[{"x":1},{"x":2}]"#,
+        ),
+        (
+            multiline,
+            "(.a) as $x | $x | [paths(line > 0)]",
+            r#"[[0],[0,"x"],[1],[1,"x"]]"#,
+        ),
+        // Duplicate pattern bindings (bare pattern vs ?// inversion)
+        (
+            "null",
+            "[10, 20] as [$a, $a] | [$a, ($a | key), ($a | path)]",
+            "[20,1,[1]]",
+        ),
+        (
+            "null",
+            r#"{"x":1,"y":2} as {x: $a, y: $a} | [$a, ($a | key), ($a | path)]"#,
+            r#"[1,"x",["x"]]"#,
+        ),
+        (
+            "null",
+            "[10, 20] as [$a, $a] ?// $z | [$a, ($a | key), ($a | path)]",
+            "[10,0,[0]]",
+        ),
+        (
+            "null",
+            r#"{"x":1,"y":2} as {x: $a, y: $a} ?// $z | [$a, ($a | key), ($a | path)]"#,
+            r#"[2,"y",["y"]]"#,
+        ),
+        // ?// destructuring alternatives & computed object pattern keys
+        (
+            r#"{"a":[1,2]}"#,
+            ".a as [$x] ?// $x | $x | [., key, path]",
+            r#"[1,0,["a",0]]"#,
+        ),
+        (
+            r#"{"a":9}"#,
+            ".a as [$x] ?// $x | $x | [., key, path]",
+            r#"[9,"a",["a"]]"#,
+        ),
+        (
+            r#"{"a":{"k":1}}"#,
+            r#".a as {("k"): $v} | $v | [., key, path]"#,
+            r#"[1,"k",["a","k"]]"#,
+        ),
+        (
+            r#"{"a":[{"k":1},{"k":2}]}"#,
+            r#"[foreach .a[] as {("k"): $v} (null; $v; [., key, path])]"#,
+            r#"[[1,"k",["a",0,"k"]],[2,"k",["a",1,"k"]]]"#,
+        ),
+        (
+            r#"{"a":[{"k":1},{"k":2}]}"#,
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; r(1) | [foreach .a[] as {("k"): $v} (null; $v; [., key, path])]"#,
+            r#"[[1,"k",["a",0,"k"]],[2,"k",["a",1,"k"]]]"#,
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; [10, 20] as [$a, $a] | r(1) | [$a, ($a | key), ($a | path)]",
+            "[20,1,[1]]",
+        ),
+        (
+            r#"{"a":[1,2]}"#,
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a as [$x] ?// $x | r(1) | $x | [., key, path]",
+            r#"[1,0,["a",0]]"#,
+        ),
+        (
+            r#"{"a":{"k":1}}"#,
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; .a as {("k"): $v} | r(1) | $v | [., key, path]"#,
+            r#"[1,"k",["a","k"]]"#,
+        ),
+    ] {
+        let doc_bytes = doc.as_bytes();
+        let doc_index = JsonIndex::build(doc_bytes);
+        let expr = parse(filter).unwrap_or_else(|e| panic!("parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        set_call_machine(true);
+        let on = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        assert_eq!(on.0, off.0, "machine vs shipped mismatch for `{filter}`");
+        assert_eq!(
+            on.0,
+            vec![want.to_string()],
+            "unexpected answer for `{filter}`"
+        );
+    }
+
+    // Owned-value entry (`Prepared::eval_owned_with_file_index` and `Prepared::eval_value`) with
+    // free-variable leaves on `Vm<DocVal>` (`doc: None`): must not panic OOB in `DocVal::view`
+    // and must match shipped.
+    let owned_doc = parse_plain(multiline).unwrap();
+    for (filter, want) in [
+        (
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; "el" as $x | r(1) | [("hello" | contains($x)), ({"a": 1} | .a | key)]"#,
+            r#"[true,"a"]"#,
+        ),
+        (
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a as [$first, $second] | r(1) | [$first.x, ($first | key), ($second | path)]",
+            r#"[1,0,["a",1]]"#,
+        ),
+        (
+            r#"walk(if (key // null) == "a" then . else . end)"#,
+            r#"{"a":[{"x":1},{"x":2}]}"#,
+        ),
+    ] {
+        let expr = parse(filter).unwrap_or_else(|e| panic!("parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off_prep = succinctly::jq::prepare(&expr);
+        let off = from_query(
+            off_prep.eval_owned_with_file_index::<Vec<u64>, JqSemantics>(&owned_doc, &[]),
+        );
+        let off_val = from_generic(off_prep.eval_value(index.root(bytes).value()));
+        set_call_machine(true);
+        let on_prep = succinctly::jq::prepare(&expr);
+        let on = from_query(
+            on_prep.eval_owned_with_file_index::<Vec<u64>, JqSemantics>(&owned_doc, &[]),
+        );
+        let on_val = from_generic(on_prep.eval_value(index.root(bytes).value()));
+        assert_eq!(
+            on.0, off.0,
+            "Prepared::eval_owned_with_file_index machine vs shipped mismatch for `{filter}`"
+        );
+        assert_eq!(
+            on.0,
+            vec![want.to_string()],
+            "unexpected Prepared::eval_owned_with_file_index answer for `{filter}`"
+        );
+        assert_eq!(
+            on_val.0, off_val.0,
+            "Prepared::eval_value machine vs shipped mismatch for `{filter}`"
+        );
+        assert_eq!(
+            on_val.0,
+            vec![want.to_string()],
+            "unexpected Prepared::eval_value answer for `{filter}`"
+        );
+    }
+    set_call_machine(true);
 }

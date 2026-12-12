@@ -119992,7 +119992,7 @@ fn builtin_isfinite<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// `assert_value_tree_depth`'s nesting-depth guard): a panic during
 /// `owned_value_to_json` now leaves stderr untouched rather than a
 /// truncated `["DEBUG:",` fragment with no closing bracket.
-fn write_debug_line<S: EvalSemantics>(value: &OwnedValue) {
+pub(crate) fn write_debug_line<S: EvalSemantics>(value: &OwnedValue) {
     // jq writes the line as one value, so `value` is a level down in it and meets jq's print
     // depth a level sooner (#5497). yq's writer has no print depth, and the wrapper would only
     // bring its value-tree ceiling a level closer.
