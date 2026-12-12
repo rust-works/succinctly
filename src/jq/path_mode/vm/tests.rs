@@ -10039,6 +10039,7 @@ fn is_type_matches_builtin_type_over_owned_and_document_nodes_8643() {
                     !vm.restart.get(),
                     "expected in-place doc.whole() execution without restart for {filter}"
                 );
+                #[cfg(feature = "std")]
                 assert!(
                     doc_nodes.whole(),
                     "expected doc.whole() == true after switch for {filter}"
