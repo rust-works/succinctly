@@ -1190,11 +1190,12 @@ fn walk_yaml_display_keys(bytes: &[u8], refuse_complex: bool, after_bom: bool) -
                     // Noted, not raised, so the walk still reaches a second
                     // complex key: a colliding pair keeps the "ambiguous"
                     // diagnostic every other route gives it (#1749/#2519).
-                    let key = resolve_display_key(&field.key(), &seen, &mut guard)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?
-                        // Never `None` for YAML (#222), as in
-                        // `yaml_to_owned_value`.
-                        .unwrap_or_default();
+                    let key =
+                        resolve_display_key::<YqSemantics, _, _>(&field.key(), &seen, &mut guard)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?
+                            // Never `None` for YAML (#222), as in
+                            // `yaml_to_owned_value`.
+                            .unwrap_or_default();
                     *saw_complex |= field
                         .key()
                         .display_key_kind()
@@ -3011,7 +3012,7 @@ fn to_owned_canonicalizing_numbers_at_depth<V: DocumentValue>(
             // into the evaluator correctly raised.
             let key_value = key_cursor.value();
             let field_value = value_cursor.value();
-            let key = checked_cursors_key(
+            let key = checked_cursors_key::<YqSemantics, _, _>(
                 &key_value,
                 &key_cursor,
                 Some(&field_value),

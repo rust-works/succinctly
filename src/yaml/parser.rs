@@ -764,6 +764,10 @@ struct Parser<'a, const HAS_CR: bool> {
     ///   handed the `...` as the first token of an implicit document, which has no node to hold;
     /// - a stream of only that head, directives included, is one null document (#6342).
     yq_mode: bool,
+    /// Whether double-quoted escapes are validated against yq's go-yaml escape set during parsing
+    /// (#8511, #8801). Set for `build_yq` / `build_yq_after_bom`; left `false` for library
+    /// `YamlIndex::build` (YAML 1.2) and `build_yq_lossy_escapes` (`yq-locate`, #1759).
+    yq_check_escapes: bool,
     /// Where the cursor stood when `parse_node_properties` last consumed a property, which is the next
     /// token's start (`usize::MAX` before one): a `-` met there has a property in front of it on its
     /// line, which yq refuses (#6414).
@@ -882,6 +886,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             flow_depth: 0,
             json_strict: false,
             yq_mode: false,
+            yq_check_escapes: false,
             properties_end: usize::MAX,
             saw_non_header_directive: false,
             tag_prefixes: Vec::new(),
@@ -4774,17 +4779,24 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         if let Some(escaped) = self.peek() {
                             // JSON input must not inherit YAML-only escapes,
                             // especially line continuations that discard bytes
-                            // before the value is ever read (#3394).
-                            if self.json_strict
-                                && !matches!(
+                            // before the value is ever read (#3394), and `\u`
+                            // must carry four hex digits (#8511).
+                            if self.json_strict {
+                                if !matches!(
                                     escaped,
                                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
-                                )
+                                ) || (escaped == b'u'
+                                    && !super::json_u_escape_ok(self.input, self.pos))
+                                {
+                                    return Err(self.err_unexpected_char(
+                                        self.pos,
+                                        "escape sequence in JSON string",
+                                    ));
+                                }
+                            } else if self.yq_check_escapes
+                                && !super::YQ_ONE_BYTE_ESCAPE[usize::from(escaped)]
                             {
-                                return Err(self.err_unexpected_char(
-                                    self.pos,
-                                    "escape sequence in JSON string",
-                                ));
+                                self.check_yq_long_escape()?;
                             }
                             self.advance(); // Skip escaped char
                         } else {
@@ -4806,6 +4818,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 });
             }
         }
+    }
+
+    /// Cold path for double-quoted YAML escapes outside [`super::YQ_ONE_BYTE_ESCAPE`] in yq mode:
+    /// validates `\xNN`, `\uNNNN`, `\UNNNNNNNN`, and escaped Unicode line breaks (#8511, #8801).
+    #[inline(never)]
+    fn check_yq_long_escape(&self) -> Result<(), YamlError> {
+        if !super::yq_long_escape_ok(self.input, self.pos) {
+            return Err(self.err_unexpected_char(self.pos, "found unknown escape character"));
+        }
+        Ok(())
     }
 
     /// Parse a single-quoted string.
@@ -12494,6 +12516,24 @@ pub fn build_semi_index_yq(input: &[u8]) -> Result<SemiIndex, YamlError> {
         input,
         BuildMode {
             yq_mode: true,
+            yq_check_escapes: true,
+            ..BuildMode::default()
+        },
+    )
+}
+
+/// [`build_semi_index_yq`] without double-quoted escape validation, for `yq-locate` (#1759, #8801)
+/// so diagnostic offset lookup still works lossily on files with malformed escapes.
+///
+/// # Errors
+///
+/// As [`build_semi_index`].
+pub fn build_semi_index_yq_lossy_escapes(input: &[u8]) -> Result<SemiIndex, YamlError> {
+    build_semi_index_impl(
+        input,
+        BuildMode {
+            yq_mode: true,
+            yq_check_escapes: false,
             ..BuildMode::default()
         },
     )
@@ -12511,6 +12551,7 @@ pub fn build_semi_index_yq_no_head(input: &[u8]) -> Result<SemiIndex, YamlError>
         BuildMode {
             yq_mode: true,
             yq_no_head: true,
+            yq_check_escapes: true,
             ..BuildMode::default()
         },
     )
@@ -12549,6 +12590,8 @@ struct BuildMode {
     yq_mode: bool,
     /// `Parser::yq_no_head`.
     yq_no_head: bool,
+    /// `Parser::yq_check_escapes`.
+    yq_check_escapes: bool,
 }
 
 #[cfg(feature = "std")]
@@ -12602,6 +12645,7 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.yq_check_escapes = mode.yq_check_escapes;
         p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     } else {
@@ -12609,6 +12653,7 @@ fn build_semi_index_impl(input: &[u8], mode: BuildMode) -> Result<SemiIndex, Yam
         p.json_strict = mode.json_strict;
         p.yq_mode = mode.yq_mode;
         p.yq_no_head = mode.yq_no_head;
+        p.yq_check_escapes = mode.yq_check_escapes;
         p.first_marker_line_is_text = mode.yq_mode && is_front_matter_read_as_text(input);
         p.parse()
     }
@@ -12949,6 +12994,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #8511: `\u` under `json_strict` (`-p json`) requires four ASCII hex digits in keys and
+    /// values alike, while keeping UTF-16 surrogates accepted for Go-compatible decoding (#3589).
+    #[test]
+    fn test_json_strict_u_escape_hex_digits_8511() {
+        for valid in [
+            br#"{"a":"\u0041"}"#.as_slice(),
+            br#"{"\u0041":1}"#.as_slice(),
+            br#"{"a":"\uD800"}"#.as_slice(),
+            br#"{"\uD800":1}"#.as_slice(),
+            br#"{"a":"\uDC00"}"#.as_slice(),
+            br#"{"\uDC00":1}"#.as_slice(),
+            br#"{"a":"\uD83D\uDE00"}"#.as_slice(),
+            br#"{"\uD83D\uDE00":1}"#.as_slice(),
+        ] {
+            assert!(
+                build_semi_index_json_strict(valid).is_ok(),
+                "expected ok for {}",
+                core::str::from_utf8(valid).unwrap()
+            );
+        }
+        for invalid in [
+            br#"{"a":"\u00zz"}"#.as_slice(),
+            br#"{"\u00zz":1}"#.as_slice(),
+            br#"{"a":"\u12"}"#.as_slice(),
+            br#"{"\u12":1}"#.as_slice(),
+            br#"{"\u":1}"#.as_slice(),
+            br#"{"\uD83D\u00zz":1}"#.as_slice(),
+            br#"{"\uD83D\u12":1}"#.as_slice(),
+        ] {
+            let err = build_semi_index_json_strict(invalid).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    YamlError::UnexpectedCharacter {
+                        context: "escape sequence in JSON string",
+                        ..
+                    }
+                ),
+                "expected JSON escape error for {}, got {err:?}",
+                core::str::from_utf8(invalid).unwrap()
+            );
+        }
+    }
+
+    /// #8801: `build_semi_index_yq` rejects bad escapes, while `build_semi_index` (library YAML
+    /// 1.2) and `build_semi_index_yq_lossy_escapes` (`yq-locate`, #1759) keep accepting them.
+    #[test]
+    fn test_yq_escape_check_mode_boundary_8801() {
+        let bad = br#""a\qb": 1"#;
+        assert!(build_semi_index(bad).is_ok());
+        assert!(build_semi_index_yq_lossy_escapes(bad).is_ok());
+        assert!(matches!(
+            build_semi_index_yq(bad),
+            Err(YamlError::UnexpectedCharacter {
+                context: "found unknown escape character",
+                ..
+            })
+        ));
+        assert!(matches!(
+            build_semi_index_yq_no_head(bad),
+            Err(YamlError::UnexpectedCharacter {
+                context: "found unknown escape character",
+                ..
+            })
+        ));
+        // `\/` (#8802) and `\'` (#8759) stay accepted in yq mode.
+        assert!(build_semi_index_yq(br#""a\/b\'c": 1"#).is_ok());
     }
 
     /// #2778: `json_strict_plain_scalar_ok`'s accept/reject boundary, copied

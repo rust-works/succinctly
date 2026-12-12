@@ -40,7 +40,10 @@ use super::scalar::{
     preservable_float_literal_text, resolve_plain, resolve_plain_sourced, resolve_tagged,
     whole_float_as_int, yq_tagged_no_match, ResolvedScalar,
 };
-use super::{starts_inline_seq_entry, starts_seq_entry};
+use super::{
+    decode_yaml_big_u_escape, decode_yaml_fixed_escape, decode_yaml_u_escape_strict,
+    decode_yaml_x_escape, parse_yaml_hex, starts_inline_seq_entry, starts_seq_entry,
+};
 use crate::text::stream_region::{RegionGuard, StreamRegion};
 
 /// Which nodes the result being streamed as YAML holds (#8492). A result that is one node holds
@@ -2444,12 +2447,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         }
                     }
                 }
-                // #1615: value position, so an undecodable scalar raises
-                // rather than degrading to `""`. Contrast the *key* call site
-                // in `write_yaml_field_key`, which passes
-                // `Undecodable::PreserveEmpty` because a key that will not
-                // decode is deliberately kept as `""` on every route,
-                // streamed or materialized alike (#1642/#222).
+                // #1615/#8511: value position (`is_key: false`), so any undecodable scalar raises.
                 //
                 // #3587: block context (a bare scalar root has none), where a JSON string
                 // holding a line break can be a literal block.
@@ -2472,7 +2470,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     out,
                     &s,
                     self.index.canonicalize_numbers(),
-                    Undecodable::Raise,
+                    false,
                     block,
                     false,
                 )
@@ -3354,19 +3352,26 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         write_yaml_indent(out, next_indent, unit)?;
                     }
 
-                    // Write key
+                    // Write key (#8511: undecodable keys raise instead of printing `""`; #4536
+                    // JSON-sourced invalid-UTF-8 keys keep U+FFFD substitution; complex keys keep
+                    // #222's `""`.)
                     if let YamlValue::String(s) = field.key() {
                         match stream_yaml_string_to_json(out, &s) {
                             Ok(true) => {} // Written directly
-                            Ok(false) | Err(_) => {
-                                if let Ok(key_str) = s.as_str() {
-                                    stream_json_string(out, &key_str)?;
-                                } else {
-                                    out.write_str("\"\"")?;
+                            Ok(false) => match s.as_str() {
+                                Ok(key_str) => stream_json_string(out, &key_str)?,
+                                Err(e) => return Err(decode_failure(e)),
+                            },
+                            Err(StreamFailure::Decode(e)) => {
+                                match json_key_with_replacement_chars(&s) {
+                                    Some(text) => stream_json_string(out, &text)?,
+                                    None => return Err(StreamFailure::Decode(e)),
                                 }
                             }
+                            Err(e) => return Err(e),
                         }
                     } else {
+                        let key = field.key();
                         // A complex key's own `<<` entries are refused here, where the encoder
                         // reaches the key (#8646): the mapping's check above covers only a
                         // mapping that merges, and the key itself is written as "". Not in what
@@ -3374,16 +3379,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         if !raw
                             && self.index.merge_rendering_aliases_only()
                             && self.index.may_have_merge_keys(self.text)
-                            && matches!(field.key(), YamlValue::Mapping(_) | YamlValue::Sequence(_))
+                            && matches!(key, YamlValue::Mapping(_) | YamlValue::Sequence(_))
                         {
                             reject_merge_in_complex_key(
                                 complex_key_node(field.key_cursor),
                                 &mut walk.merge,
                             )?;
                         }
-                        // Alias/complex key (#222): resolve alias-to-scalar,
-                        // else "" — the entry is kept, never dropped
-                        stream_json_string(out, &field.key().key_string())?;
+                        // Alias/complex key (#222): resolve alias-to-scalar, else "" for complex
+                        // keys; raise if an alias resolves to an undecodable string (#8511).
+                        let key_str = key.checked_key_string().map_err(decode_failure)?;
+                        stream_json_string(out, &key_str)?;
                     }
 
                     out.write_str(if indent_spaces > 0 { ": " } else { ":" })?;
@@ -4836,21 +4842,16 @@ fn transcode_double_quoted_to_json(
                         continue;
                     }
                     b'x' => {
-                        // \xNN - 2 hex digits
-                        if i + 2 >= bytes.len() {
-                            return Err(YamlStringError::InvalidEscape);
-                        }
-                        let hex = &bytes[i + 1..i + 3];
-                        let val = parse_hex(hex)?;
-                        if val < 0x20 || val == 0x22 || val == 0x5C {
-                            // Control char, quote, or backslash - escape it
-                            write_json_escape(output, char::from_u32(val).unwrap_or('\u{FFFD}'));
-                        } else if val <= 0x7F {
-                            output.push(val as u8 as char);
+                        // \xNN - 2 hex digits (shared with parser, #8801)
+                        let (ch, last) =
+                            decode_yaml_x_escape(bytes, i).ok_or(YamlStringError::InvalidEscape)?;
+                        let val = u32::from(ch);
+                        if (0x20..=0x7F).contains(&val) && val != 0x22 && val != 0x5C {
+                            output.push(ch);
                         } else {
-                            write_json_escape(output, char::from_u32(val).unwrap_or('\u{FFFD}'));
+                            write_json_escape(output, ch);
                         }
-                        i += 2;
+                        i = last;
                     }
                     b'u' => {
                         // \uNNNN - 4 hex digits
@@ -4859,15 +4860,11 @@ fn transcode_double_quoted_to_json(
                         i = last;
                     }
                     b'U' => {
-                        // \UNNNNNNNN - 8 hex digits
-                        if i + 8 >= bytes.len() {
-                            return Err(YamlStringError::InvalidEscape);
-                        }
-                        let hex = &bytes[i + 1..i + 9];
-                        let codepoint = parse_hex(hex)?;
-                        let ch = char::from_u32(codepoint).ok_or(YamlStringError::InvalidEscape)?;
+                        // \UNNNNNNNN - 8 hex digits (shared with parser, #8801)
+                        let (ch, last) = decode_yaml_big_u_escape(bytes, i)
+                            .ok_or(YamlStringError::InvalidEscape)?;
                         write_json_escape(output, ch);
-                        i += 8;
+                        i = last;
                     }
                     _ => return Err(YamlStringError::InvalidEscape),
                 }
@@ -5797,23 +5794,17 @@ fn stream_transcode_double_quoted_to_json<Out: core::fmt::Write>(
                         continue;
                     }
                     b'x' => {
-                        if i + 2 >= bytes.len() {
-                            return Err(YamlStringError::InvalidEscape);
-                        }
-                        let hex = &bytes[i + 1..i + 3];
-                        let val = parse_hex(hex)?;
-                        let ch = char::from_u32(val).unwrap_or('\u{FFFD}');
-                        if val < 0x20 || val == 0x22 || val == 0x5C {
-                            stream_json_escape(out, ch)
-                                .map_err(|_| YamlStringError::InvalidUtf8)?;
-                        } else if val <= 0x7F {
-                            out.write_char(val as u8 as char)
+                        let (ch, last) =
+                            decode_yaml_x_escape(bytes, i).ok_or(YamlStringError::InvalidEscape)?;
+                        let val = u32::from(ch);
+                        if (0x20..=0x7F).contains(&val) && val != 0x22 && val != 0x5C {
+                            out.write_char(ch)
                                 .map_err(|_| YamlStringError::InvalidUtf8)?;
                         } else {
                             stream_json_escape(out, ch)
                                 .map_err(|_| YamlStringError::InvalidUtf8)?;
                         }
-                        i += 2;
+                        i = last;
                     }
                     b'u' => {
                         let (ch, last) = decode_u_escape(bytes, i, json_sourced)?;
@@ -5821,14 +5812,10 @@ fn stream_transcode_double_quoted_to_json<Out: core::fmt::Write>(
                         i = last;
                     }
                     b'U' => {
-                        if i + 8 >= bytes.len() {
-                            return Err(YamlStringError::InvalidEscape);
-                        }
-                        let hex = &bytes[i + 1..i + 9];
-                        let codepoint = parse_hex(hex)?;
-                        let ch = char::from_u32(codepoint).ok_or(YamlStringError::InvalidEscape)?;
+                        let (ch, last) = decode_yaml_big_u_escape(bytes, i)
+                            .ok_or(YamlStringError::InvalidEscape)?;
                         stream_json_escape(out, ch).map_err(|_| YamlStringError::InvalidUtf8)?;
-                        i += 8;
+                        i = last;
                     }
                     _ => return Err(YamlStringError::InvalidEscape),
                 }
@@ -9515,26 +9502,6 @@ fn decode_double_quoted(bytes: &[u8], json_sourced: bool) -> Result<String, Yaml
                 }
                 i += 1;
                 match bytes[i] {
-                    b'0' => result.push('\0'),
-                    b'a' => result.push('\x07'), // bell
-                    b'b' => result.push('\x08'), // backspace
-                    b't' | b'\t' => result.push('\t'),
-                    b'n' => result.push('\n'),
-                    b'v' => result.push('\x0B'), // vertical tab
-                    b'f' => result.push('\x0C'), // form feed
-                    b'r' => result.push('\r'),
-                    b'e' => result.push('\x1B'), // escape
-                    b' ' => result.push(' '),
-                    b'"' => result.push('"'),
-                    // Not a YAML 1.2 escape, but go-yaml (yq's reader) takes it (#8759); a
-                    // JSON string has no such escape in yq either.
-                    b'\'' if !json_sourced => result.push('\''),
-                    b'/' => result.push('/'),
-                    b'\\' => result.push('\\'),
-                    b'N' => result.push('\u{0085}'), // next line
-                    b'_' => result.push('\u{00A0}'), // non-breaking space
-                    b'L' => result.push('\u{2028}'), // line separator
-                    b'P' => result.push('\u{2029}'), // paragraph separator
                     b'\n' | b'\r' => {
                         // Escaped line break - skip it entirely (no space added),
                         // CRLF included. Also skip leading whitespace on next line.
@@ -9555,18 +9522,10 @@ fn decode_double_quoted(bytes: &[u8], json_sourced: bool) -> Result<String, Yaml
                         continue;
                     }
                     b'x' => {
-                        // \xNN - 2 hex digits
-                        if i + 2 >= bytes.len() {
-                            return Err(YamlStringError::InvalidEscape);
-                        }
-                        let hex = &bytes[i + 1..i + 3];
-                        let val = parse_hex(hex)?;
-                        if val <= 0x7F {
-                            result.push(val as u8 as char);
-                        } else {
-                            result.push(char::from_u32(val).ok_or(YamlStringError::InvalidEscape)?);
-                        }
-                        i += 2;
+                        let (c, last) =
+                            decode_yaml_x_escape(bytes, i).ok_or(YamlStringError::InvalidEscape)?;
+                        result.push(c);
+                        i = last;
                     }
                     b'u' => {
                         // \uNNNN - 4 hex digits
@@ -9575,17 +9534,16 @@ fn decode_double_quoted(bytes: &[u8], json_sourced: bool) -> Result<String, Yaml
                         i = last;
                     }
                     b'U' => {
-                        // \UNNNNNNNN - 8 hex digits
-                        if i + 8 >= bytes.len() {
-                            return Err(YamlStringError::InvalidEscape);
-                        }
-                        let hex = &bytes[i + 1..i + 9];
-                        let codepoint = parse_hex(hex)?;
-                        result
-                            .push(char::from_u32(codepoint).ok_or(YamlStringError::InvalidEscape)?);
-                        i += 8;
+                        let (c, last) = decode_yaml_big_u_escape(bytes, i)
+                            .ok_or(YamlStringError::InvalidEscape)?;
+                        result.push(c);
+                        i = last;
                     }
-                    _ => return Err(YamlStringError::InvalidEscape),
+                    b => {
+                        let c = decode_yaml_fixed_escape(b, json_sourced)
+                            .ok_or(YamlStringError::InvalidEscape)?;
+                        result.push(c);
+                    }
                 }
                 i += 1;
             }
@@ -9650,12 +9608,16 @@ fn decode_u_escape(
     at: usize,
     json_sourced: bool,
 ) -> Result<(char, usize), YamlStringError> {
-    if at + 4 >= bytes.len() {
+    if !json_sourced {
+        return decode_yaml_u_escape_strict(bytes, at).ok_or(YamlStringError::InvalidEscape);
+    }
+    let rest = bytes.get(at + 1..).ok_or(YamlStringError::InvalidEscape)?;
+    if rest.len() < 4 {
         return Err(YamlStringError::InvalidEscape);
     }
-    let codepoint = parse_hex(&bytes[at + 1..at + 5])?;
+    let codepoint = parse_yaml_hex(&rest[..4]).ok_or(YamlStringError::InvalidEscape)?;
     let last = at + 4;
-    if json_sourced && (0xD800..=0xDFFF).contains(&codepoint) {
+    if (0xD800..=0xDFFF).contains(&codepoint) {
         let (c, consumed) = json_surrogate_escape(codepoint, &bytes[last + 1..]);
         return Ok((c, last + consumed));
     }
@@ -9679,9 +9641,9 @@ fn decode_u_escape(
 /// lone surrogate (an error, where Go's, and so this one, is U+FFFD).
 fn json_surrogate_escape(first: u32, rest: &[u8]) -> (char, usize) {
     let low = match rest {
-        [b'\\', b'u', hex @ ..] if first < 0xDC00 && hex.len() >= 4 => parse_hex(&hex[..4])
-            .ok()
-            .filter(|low| (0xDC00..=0xDFFF).contains(low)),
+        [b'\\', b'u', hex @ ..] if first < 0xDC00 && hex.len() >= 4 => {
+            parse_yaml_hex(&hex[..4]).filter(|low| (0xDC00..=0xDFFF).contains(low))
+        }
         _ => None,
     };
     match low {
@@ -10170,21 +10132,6 @@ fn fold_plain_line_break(
     i
 }
 
-/// Parse hex digits into a u32.
-fn parse_hex(hex: &[u8]) -> Result<u32, YamlStringError> {
-    let mut value = 0u32;
-    for &b in hex {
-        let digit = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => return Err(YamlStringError::InvalidEscape),
-        };
-        value = value * 16 + digit as u32;
-    }
-    Ok(value)
-}
-
 /// The indent the decoders use when [`YamlString::block_content_indent`] returns
 /// `None`: strip every line's leading run of spaces, however long.
 ///
@@ -10576,28 +10523,6 @@ use crate::jq::document::{
 };
 use crate::jq::stream::{StreamFailure, StreamResult};
 use crate::jq::EvalError;
-
-/// What a streaming writer does with a scalar that will not decode.
-///
-/// The two answers are both deliberate and both tested; which one applies is a
-/// property of the *position*, not of the failure:
-///
-/// - [`Self::Raise`] — a **value**. Every materializing route (`--arg`, `-P`,
-///   `to_entries`, `length`) has raised here since #1247; #1615 makes the
-///   streamed routes agree instead of emitting a silent `null`/`""`.
-/// - [`Self::PreserveEmpty`] — a **mapping key**. A key that will not decode is
-///   kept as `""` (`YamlValue::key_string`'s convention, #222) on *every*
-///   route, streamed or materialized, rather than raising or vanishing —
-///   settled by #1642, and load-bearing: `keys`/`to_entries`/`length` all
-///   report such a key, so a streamed identity that raised on it would
-///   re-open the one-document-many-answers split #1642 closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Undecodable {
-    /// Raise a decode failure (#1615). Value positions.
-    Raise,
-    /// Write `""` and continue (#1642/#222). Mapping-key positions.
-    PreserveEmpty,
-}
 
 /// A [`YamlStringError`] as the uncatchable decode failure (#1620) every
 /// *materializing* route already raises for the same scalar, so a document
@@ -11688,6 +11613,52 @@ impl<'a, W: AsRef<[u64]>> YamlValue<'a, W> {
             _ => (Cow::Borrowed(""), true),
         }
     }
+
+    /// Like [`key_string`](Self::key_string), but returns `Err(e)` when a string key (or an alias
+    /// resolving to a string key) fails to decode, instead of substituting `""` (#8511). Complex
+    /// keys (mapping, sequence, null, unresolved/non-string alias) keep `Ok(Cow::Borrowed(""))`,
+    /// and JSON-sourced invalid-UTF-8 keys keep #4536's U+FFFD substitution.
+    pub(crate) fn checked_key_string(&self) -> Result<Cow<'a, str>, YamlStringError> {
+        match self {
+            YamlValue::String(s) => match s.as_str() {
+                Ok(text) => Ok(text),
+                Err(YamlStringError::InvalidUtf8) => match json_key_with_replacement_chars(s) {
+                    Some(text) => Ok(Cow::Owned(text)),
+                    None => Err(YamlStringError::InvalidUtf8),
+                },
+                Err(e) => Err(e),
+            },
+            YamlValue::Alias {
+                target: Some(target),
+                ..
+            } => match target.value() {
+                YamlValue::String(s) => match s.as_str() {
+                    Ok(text) => Ok(text),
+                    Err(YamlStringError::InvalidUtf8) => {
+                        match json_key_with_replacement_chars(&s) {
+                            Some(text) => Ok(Cow::Owned(text)),
+                            None => Err(YamlStringError::InvalidUtf8),
+                        }
+                    }
+                    Err(e) => Err(e),
+                },
+                YamlValue::Alias { .. } => {
+                    if let Some(YamlValue::String(s)) = target.resolve_alias_chain() {
+                        if let Err(e) = s.as_str() {
+                            if !(e == YamlStringError::InvalidUtf8
+                                && json_key_with_replacement_chars(&s).is_some())
+                            {
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(Cow::Borrowed(""))
+                }
+                _ => Ok(Cow::Borrowed("")),
+            },
+            _ => Ok(Cow::Borrowed("")),
+        }
+    }
 }
 
 /// A JSON object key whose bytes are not UTF-8, decoded the way yq's JSON reader does: each
@@ -12028,6 +11999,46 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
     /// flagged rather than colliding with a genuine `""` key unnoticed.
     fn display_key_kind(&self) -> Option<(Cow<'_, str>, bool)> {
         Some(self.key_string_kind())
+    }
+
+    /// Like [`display_key_kind`](Self::display_key_kind), but returns `Err(reason)` when the key
+    /// is a string (or alias to a string) whose bytes fail to decode, instead of substituting `""`
+    /// (#8511). Complex YAML keys (`Mapping`, `Sequence`, `Null`, unresolved/non-string alias) keep
+    /// `Ok(Some(("", true)))`, and JSON-sourced invalid-UTF-8 keys keep #4536's U+FFFD substitution.
+    fn display_key_kind_checked(&self) -> Result<Option<(Cow<'_, str>, bool)>, &'static str> {
+        match self {
+            YamlValue::String(s) => match s.as_str() {
+                Ok(text) => Ok(Some((text, false))),
+                Err(YamlStringError::InvalidUtf8) => match json_key_with_replacement_chars(s) {
+                    Some(text) => Ok(Some((Cow::Owned(text), false))),
+                    None => Err(YamlStringError::InvalidUtf8.message()),
+                },
+                Err(e) => Err(e.message()),
+            },
+            YamlValue::Alias {
+                target: Some(target),
+                ..
+            } => match target.value() {
+                YamlValue::String(s) => match s.as_str() {
+                    Ok(text) => Ok(Some((text, false))),
+                    Err(YamlStringError::InvalidUtf8) => {
+                        match json_key_with_replacement_chars(&s) {
+                            Some(text) => Ok(Some((Cow::Owned(text), false))),
+                            None => Err(YamlStringError::InvalidUtf8.message()),
+                        }
+                    }
+                    Err(e) => Err(e.message()),
+                },
+                YamlValue::Alias { .. } => {
+                    if let Some(reason) = self.string_decode_error() {
+                        return Err(reason);
+                    }
+                    Ok(Some((Cow::Borrowed(""), true)))
+                }
+                _ => Ok(Some((Cow::Borrowed(""), true))),
+            },
+            _ => Ok(Some((Cow::Borrowed(""), true))),
+        }
     }
 
     /// Only a string key is matched by its text: `field_key_is_named` never matches an alias
@@ -12804,12 +12815,12 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
             out,
             s,
             key_cursor.index.canonicalize_numbers(),
-            Undecodable::PreserveEmpty,
+            true,
             None,
             flow,
         )
     } else {
-        Ok(stream_yaml_nonstring_key(out, &key)?)
+        stream_yaml_nonstring_key(out, &key)
     }
 }
 
@@ -12820,7 +12831,7 @@ fn write_yaml_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
 /// on the `: ` line. A genuine YAML key keeps the style it was written in.
 ///
 /// The key is decoded once either way: this stands in for the JSON branch of
-/// [`stream_yaml_string_value`] (which a key reaches with `Undecodable::PreserveEmpty`).
+/// [`stream_yaml_string_value`].
 fn write_yaml_block_field_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     out: &mut Out,
     field: YamlField<'_, W>,
@@ -13219,7 +13230,7 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
                 out,
                 string,
                 value.index.canonicalize_numbers(),
-                Undecodable::Raise,
+                false,
                 None,
                 true,
             );
@@ -14559,18 +14570,19 @@ where
 ///
 /// Resolves an alias-to-scalar key to its content with smart quoting;
 /// any other complex key (mapping, sequence, null, error, unresolved or
-/// non-scalar alias) becomes `""`. The entry is kept, never dropped.
+/// non-scalar alias) becomes `""`. Raises a decode failure if an alias resolves
+/// to an undecodable string (#8511).
 #[cold]
 #[inline(never)]
 fn stream_yaml_nonstring_key<W: AsRef<[u64]>, Out: core::fmt::Write>(
     out: &mut Out,
     key: &YamlValue<'_, W>,
-) -> core::fmt::Result {
-    let s = key.key_string();
+) -> StreamResult {
+    let s = key.checked_key_string().map_err(decode_failure)?;
     if needs_yaml_quoting(&s) {
-        write_go_yaml_double_quoted(out, &s)
+        Ok(write_go_yaml_double_quoted(out, &s)?)
     } else {
-        out.write_str(&s)
+        Ok(out.write_str(&s)?)
     }
 }
 
@@ -14899,24 +14911,22 @@ fn stream_yaml_string_value<Out: core::fmt::Write>(
     out: &mut Out,
     s: &YamlString<'_>,
     canonicalize: bool,
-    undecodable: Undecodable,
+    is_key: bool,
     block: Option<(&str, usize)>,
     flow: bool,
 ) -> StreamResult {
-    // Try to get the string value. Decoded exactly once, whichever policy
-    // applies: the `Err` arm below is the *only* decode-failure check on this
-    // path, deliberately, so neither policy costs the P9 streaming fast path
-    // a second pass over a scalar that decodes fine.
+    // Try to get the string value. Decoded exactly once: the `Err` arm below is the *only*
+    // decode-failure check on this path, so the P9 streaming fast path never pays a second pass
+    // over a scalar that decodes fine.
     let str_val = match s.as_str() {
         Ok(v) => v,
-        Err(e) => match undecodable {
-            Undecodable::Raise => return Err(decode_failure(e)),
-            // A JSON key with invalid UTF-8 prints with U+FFFD for each bad byte (#4536).
-            Undecodable::PreserveEmpty => match json_key_with_replacement_chars(s) {
-                Some(text) => Cow::Owned(text),
-                None => return Ok(out.write_str("\"\"")?),
-            },
+        // A JSON key with invalid UTF-8 prints with U+FFFD for each bad byte (#4536); any other
+        // undecodable key or value raises a decode failure (#1615, #8511).
+        Err(YamlStringError::InvalidUtf8) if is_key => match json_key_with_replacement_chars(s) {
+            Some(text) => Cow::Owned(text),
+            None => return Err(decode_failure(YamlStringError::InvalidUtf8)),
         },
+        Err(e) => return Err(decode_failure(e)),
     };
 
     // #4865: a source single-quoted or plain scalar that holds U+2028/U+2029 is read as a line
@@ -17691,6 +17701,154 @@ mod tests {
                 assert_eq!(a, Err(YamlStringError::InvalidEscape));
                 assert_eq!(b, Err(YamlStringError::InvalidEscape));
             }
+        }
+    }
+
+    /// #8801: cross-test proving `Parser::parse_double_quoted` (`build_semi_index_yq` and
+    /// `build_semi_index_json_strict`) NEVER accepts an escape that any of the three double-quoted
+    /// decoders (`decode_double_quoted`, `transcode_double_quoted_to_json`,
+    /// `stream_transcode_double_quoted_to_json`) refuses. Covers all 256 single-byte escapes,
+    /// multi-byte Unicode line breaks, and `\x`/`\u`/`\U` edge cases.
+    #[test]
+    fn test_parser_never_accepts_what_double_quoted_decoders_refuse_8801() {
+        let check_body = |body: &[u8], json_sourced: bool| {
+            let mut quoted = Vec::with_capacity(body.len() + 2);
+            quoted.push(b'"');
+            quoted.extend_from_slice(body);
+            quoted.push(b'"');
+
+            // Wrap in both a mapping value and a mapping key to test both parser paths.
+            // Implicit flow mapping keys cannot span lines (`\n`/`\r`), so use an explicit flow
+            // key when the body contains an ASCII line break.
+            let mut as_val = b"{\"a\":".to_vec();
+            as_val.extend_from_slice(&quoted);
+            as_val.push(b'}');
+
+            let has_line_break = body.contains(&b'\n')
+                || body.contains(&b'\r')
+                || body.windows(2).any(|w| w == [0xC2, 0x85])
+                || body
+                    .windows(3)
+                    .any(|w| w == [0xE2, 0x80, 0xA8] || w == [0xE2, 0x80, 0xA9]);
+            let mut as_key = if !json_sourced && has_line_break {
+                b"{? ".to_vec()
+            } else {
+                b"{".to_vec()
+            };
+            as_key.extend_from_slice(&quoted);
+            as_key.extend_from_slice(b":1}");
+
+            let (parser_val_ok, parser_key_ok) = if json_sourced {
+                (
+                    super::super::parser::build_semi_index_json_strict(&as_val).is_ok(),
+                    super::super::parser::build_semi_index_json_strict(&as_key).is_ok(),
+                )
+            } else {
+                (
+                    super::super::parser::build_semi_index_yq(&as_val).is_ok(),
+                    super::super::parser::build_semi_index_yq(&as_key).is_ok(),
+                )
+            };
+            assert_eq!(
+                parser_val_ok, parser_key_ok,
+                "parser key/value mismatch for body={body:?} json_sourced={json_sourced}"
+            );
+
+            let scalar = YamlString::DoubleQuoted {
+                text: &quoted,
+                start: 0,
+                json_sourced,
+            };
+            let decoded_ok = decode_double_quoted(body, json_sourced).is_ok();
+            let mut buf_json = String::new();
+            let write_ok = write_yaml_string_to_json(&mut buf_json, &scalar).is_ok();
+            let mut stream_json = String::new();
+            let stream_ok = stream_yaml_string_to_json(&mut stream_json, &scalar).is_ok();
+
+            if parser_val_ok {
+                assert!(
+                    decoded_ok,
+                    "parser accepted what decode_double_quoted refused: body={body:?} json_sourced={json_sourced}"
+                );
+                assert!(
+                    write_ok,
+                    "parser accepted what write_yaml_string_to_json refused: body={body:?} json_sourced={json_sourced}"
+                );
+                assert!(
+                    stream_ok,
+                    "parser accepted what stream_yaml_string_to_json refused: body={body:?} json_sourced={json_sourced}"
+                );
+                assert_eq!(
+                    buf_json, stream_json,
+                    "transcoders disagreed for body={body:?} json_sourced={json_sourced}"
+                );
+            }
+            if !json_sourced {
+                // In YAML mode the parser predicate and decoder accept-set match exactly.
+                assert_eq!(
+                    parser_val_ok, decoded_ok,
+                    "YAML parser and decode_double_quoted disagreed: body={body:?}"
+                );
+            }
+        };
+
+        // 1. All 256 single-byte escapes (followed by trailing `y`).
+        for byte in 0..=u8::MAX {
+            let body = [b'x', b'\\', byte, b'y'];
+            check_body(&body, false);
+            check_body(&body, true);
+        }
+
+        // 2. Multi-byte Unicode line breaks and malformed lead/continuation sequences.
+        for body in [
+            &b"x\\\xC2\x85y"[..],     // escaped NEL (U+0085)
+            &b"x\\\xE2\x80\xA8y"[..], // escaped LS (U+2028)
+            &b"x\\\xE2\x80\xA9y"[..], // escaped PS (U+2029)
+            &b"x\\\xC2"[..],          // truncated NEL
+            &b"x\\\xC2\x84y"[..],     // non-NEL C2 sequence
+            &b"x\\\xE2\x80\xA7y"[..], // non-LS/PS E2 80 sequence
+            &b"x\\\xE2\x80"[..],      // truncated LS/PS
+            &b"x\\\r\ny"[..],         // escaped CRLF
+        ] {
+            check_body(body, false);
+            check_body(body, true);
+        }
+
+        // 3. `\x`, `\u`, `\U` valid, truncated, non-hex, surrogate, and out-of-range edge cases.
+        for body in [
+            &b"\\x00"[..],
+            &b"\\x41"[..],
+            &b"\\xFF"[..],
+            &b"\\x"[..],
+            &b"\\x4"[..],
+            &b"\\xzz"[..],
+            &b"\\u0000"[..],
+            &b"\\u0041"[..],
+            &b"\\uFFFF"[..],
+            &b"\\u"[..],
+            &b"\\u12"[..],
+            &b"\\u123"[..],
+            &b"\\u00zz"[..],
+            &b"\\uD800"[..],
+            &b"\\uDBFF"[..],
+            &b"\\uDC00"[..],
+            &b"\\uDFFF"[..],
+            &b"\\uD83D\\uDE00"[..],
+            &b"\\uD83D\\u12"[..],
+            &b"\\uD83D\\u00zz"[..],
+            &b"\\U00000041"[..],
+            &b"\\U0001F600"[..],
+            &b"\\U0010FFFF"[..],
+            &b"\\U"[..],
+            &b"\\U0001F60"[..],
+            &b"\\U0001F60z"[..],
+            &b"\\U0000D800"[..],
+            &b"\\U0000DFFF"[..],
+            &b"\\U00110000"[..],
+            &b"\\UFFFFFFFF"[..],
+        ] {
+            check_body(body, false);
+            check_body(body, true);
         }
     }
 

@@ -23,7 +23,8 @@ use super::error::YamlError;
 use super::light::{YamlCursor, FIRST_DOCUMENT_BP};
 use super::parser::{
     build_semi_index, build_semi_index_json_strict, build_semi_index_yq,
-    build_semi_index_yq_no_head, EmptyDocument, NodeComments, SemiIndex,
+    build_semi_index_yq_lossy_escapes, build_semi_index_yq_no_head, EmptyDocument, NodeComments,
+    SemiIndex,
 };
 use super::starts_seq_entry;
 
@@ -219,6 +220,19 @@ impl YamlIndex<Vec<u64>> {
     /// As [`build`](Self::build).
     pub fn build_yq(yaml: &[u8]) -> Result<Self, YamlError> {
         let mut index = Self::from_semi_index(yaml, build_semi_index_yq(yaml)?)?;
+        index.foot_a_null_documents_comments(yaml);
+        Ok(index)
+    }
+
+    /// [`build_yq`](Self::build_yq) without double-quoted escape validation, for `yq-locate`
+    /// (#1759, #8801) so diagnostic offset lookup still succeeds on files with invalid escapes.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    #[doc(hidden)]
+    pub fn build_yq_lossy_escapes(yaml: &[u8]) -> Result<Self, YamlError> {
+        let mut index = Self::from_semi_index(yaml, build_semi_index_yq_lossy_escapes(yaml)?)?;
         index.foot_a_null_documents_comments(yaml);
         Ok(index)
     }

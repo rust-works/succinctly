@@ -340,11 +340,14 @@ fn a_string_that_does_not_decode_has_no_type_8515() -> Result<()> {
                 assert_eq!(sliced, plain, "{spelling} | {read}");
             }
         }
+        // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so
+        // `[kind, style]` also fails at parse time now, matching yq v4.53.3.
         let (stdout, stderr, code) =
             run_yq_stdin_with_stderr(".a[1:] | .[0] | [kind, style]", doc, &json)?;
-        assert_eq!(
-            (stdout.as_str(), stderr.as_str(), code),
-            ("[\"scalar\",\"double\"]\n", "", 0)
+        assert_eq!((stdout.as_str(), code), ("", 1), "{stderr}");
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "{stderr:?}"
         );
     }
     Ok(())

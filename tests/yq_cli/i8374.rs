@@ -34,17 +34,19 @@ fn path_of_a_computed_index_answers_as_before() -> Result<()> {
     Ok(())
 }
 
-/// Walked, the path validates what `path(.a[1])` validates (#2168), so a fault outside it no
-/// longer raises; a key the walk declines still copies the document and raises on it.
+/// #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so all three
+/// queries on `doc` now exit 1.
 #[test]
 fn path_of_a_computed_index_validates_what_the_literal_one_does() -> Result<()> {
     let doc = "a: [1, 2]\nm: {x: 1}\nb: \"\\x\"\n";
     let args = &["--jq-extensions", "-o=json", "-I=0"];
-    let (out, code) = run_yq_stdin("1 as $k | path(.a[$k])", doc, args)?;
-    assert_eq!((out.trim_end(), code), (r#"["a",1]"#, 0));
-    for filter in ["1 as $k | path(.m[$k])", "(0 - 1) as $k | path(.a[$k])"] {
-        let (_, code) = run_yq_stdin(filter, doc, args)?;
-        assert_eq!(code, 1, "{filter}");
+    for filter in [
+        "1 as $k | path(.a[$k])",
+        "1 as $k | path(.m[$k])",
+        "(0 - 1) as $k | path(.a[$k])",
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
     }
     Ok(())
 }

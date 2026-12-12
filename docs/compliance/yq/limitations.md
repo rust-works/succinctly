@@ -304,6 +304,10 @@ position. This is not a yq-fidelity divergence — real yq rejects the whole doc
 time, so there is no yq behaviour to match either way — and it is sanctioned by
 [ADR-0018](../../adrs/adr-0018.md)'s #2103 amendment, which lists it as an instance.
 
+**Narrowed for YAML double-quoted escapes by [#8801](https://github.com/rust-works/succinctly/issues/8801) (adopted 2026-12-12).**
+`succinctly yq` now validates double-quoted YAML escapes at parse time (on the backslash branch `Parser::parse_double_quoted` already takes), so documents with invalid escapes such as `"bad\q"`, `"\x"`, or `"\ud800"` are rejected at exit 1 for every filter (including `1+1`, `select`, `not`, `and`, `or`, `//`, `any`/`all`, and slices), matching `yq` v4.53.3.
+The #2103/#2173/#2692 lazy-validation history below still explains why truthiness probes do not recursively walk alias fan-outs (#1804/#2476) and still governs non-escape faults such as nesting depth past 256 levels (#998/#2627).
+
 ```bash
 $ printf 'a: &a ["bad\\q"]\nb: *a\n' | succinctly yq 'select(.b) | 1'
 1
@@ -947,9 +951,8 @@ not an evaluator rule, and the same as `.[0]` and `length`; the table and the re
 ### A slice of a sequence validates only the elements it keeps (#6231)
 
 A literal-bounded slice of a sequence (`.[:10]`, `.c[2:]`) is read by index, not through the bridge that materialized the whole sequence, in yq mode as in jq mode.
-It decodes only the elements it keeps, so a bad value inside an element it drops no longer raises, where yq rejects the document when it reads it.
-On the sequence `- a`, `- "bad\x"`, `- 3`, `- 4`, `.[:1]` is `["a"]` (`-o=json`) and `.[2:]` is `[3,4]`; they raised `invalid escape sequence` before, as yq does.
-`.[1:2]` and `.[:2]`, which keep the element, still raise.
+It decodes only the elements it keeps rather than materializing dropped elements.
+For invalid double-quoted YAML escapes such as `- a`, `- "bad\x"`, `- 3`, `- 4`, [#8801](https://github.com/rust-works/succinctly/issues/8801) now rejects the document at parse time in yq mode (matching `yq` v4.53.3), so every slice over it exits 1; lazy validation for non-escape faults and in jq mode is unchanged.
 The structure of the sequence is still checked as before.
 The reasoning, the table and the pin are in [jq limitations § A slice of an array validates only the elements it keeps](../jq/limitations.md#a-slice-of-an-array-validates-only-the-elements-it-keeps-6231); the yq rows are in `tests/yq_cli/i6231.rs`.
 
@@ -2165,15 +2168,17 @@ JSON-sourced input at all) is tracked separately as
 `.5`, was the other half of #2279's original scope note — closed separately below by
 [#2778](https://github.com/rust-works/succinctly/issues/2778).)
 
-**Closed by [#3394](https://github.com/rust-works/succinctly/issues/3394):
-JSON escape introducers.** Measured against yq v4.53.3 for every byte 0–255
+**Closed by [#3394](https://github.com/rust-works/succinctly/issues/3394) and [#8511](https://github.com/rust-works/succinctly/issues/8511):
+JSON escape introducers and `\u` hex digits.** Measured against yq v4.53.3 for every byte 0–255
 following a backslash (with `0061` supplied after `u`): only `"`, `\`, `/`,
 `b`, `f`, `n`, `r`, `t`, and `u` succeed. In particular, backslash followed
 by raw LF, CR, or CRLF errors, even in an unselected value or an object key.
 `Parser::parse_double_quoted` now enforces that boundary under `json_strict`
 before lazy decoding or streaming output can reinterpret the break as a YAML
-line continuation and silently discard it. Genuine YAML retains its line
-continuations and YAML-only escapes. Raw *unescaped* control bytes in JSON
+line continuation and silently discard it.
+Since [#8511](https://github.com/rust-works/succinctly/issues/8511), `json_strict` also checks that `\u` is followed by four ASCII hex digits in keys and values alike (rejecting `"\u00zz"` and `"\u12"` while keeping UTF-16 surrogates accepted for Go-compatible decoding, #3589).
+Genuine YAML validates double-quoted escapes against yq's go-yaml set in yq mode ([#8801](https://github.com/rust-works/succinctly/issues/8801)) while retaining YAML line continuations and YAML escapes.
+Raw *unescaped* control bytes in JSON
 strings retain yq's leniency and are preserved by #3380; this check applies
 only immediately after a backslash. Error wording uses succinctly's existing
 structured parser diagnostic rather than Go's decoder message.
@@ -3843,89 +3848,23 @@ state) by `test_yq_auto_output_mixed_format_multi_file_known_gap_1493` and
 
 ### A key that will not decode is preserved as `""` rather than raising
 
-Real yq rejects a document containing an undecodable scalar outright (`found unknown
-escape character`, exit 1), whatever the scalar's position. succinctly matches that for a
-**value**, on every route, and deliberately does not for a mapping **key**.
+**Closed for undecodable keys and double-quoted YAML escapes by [#8511](https://github.com/rust-works/succinctly/issues/8511) and [#8801](https://github.com/rust-works/succinctly/issues/8801).**
+Real yq rejects a document containing an undecodable double-quoted escape outright (`found unknown escape character`, exit 1), whatever the scalar's position.
+`succinctly yq` now rejects undecodable double-quoted YAML escapes at parse time ([#8801](https://github.com/rust-works/succinctly/issues/8801)), validates `\u` hex digits under `-p json`, parses `load("f.yaml")` and `yq_parse_snippet` with yq's escape checks, and raises on undecodable keys via `EvalSemantics::RAISE_ON_UNDECODABLE_KEY` on the `JsonIndex` bridge (`--slurp`/`--eval-all`/`--inplace`) and `load("f.json")`.
+`Undecodable::PreserveEmpty` and `stream_json_value`'s `""` key fallback are removed, so no `succinctly yq` route silently prints an undecodable mapping key as `""`.
+Invalid-UTF-8 keys in `-p json` ([#4536](https://github.com/rust-works/succinctly/issues/4536)) and lone surrogates in `-p json` ([#3589](https://github.com/rust-works/succinctly/issues/3589)) still decode to U+FFFD across all routes as in `yq` v4.53.3, and `yq-locate` opts out of yq escape rejection so diagnostic locate keeps working lossily ([#1759](https://github.com/rust-works/succinctly/issues/1759)).
+Ordinary repeated keys are unaffected: since #1344 they keep every entry, as yq does.
 
-For values this was once a route-dependent split — the *materializing* routes (`--arg`,
-`-P`, `to_entries`, `length`) raised via
-[#1247](https://github.com/rust-works/succinctly/issues/1247), while the *streaming*
-writers silently substituted `null`/`""` at exit 0, because their only error channel was
-`core::fmt::Result`, which carries no message. That was the design's deferred "Stage 6"
-(`docs/plan/decode-failure-routing.md`) and is **closed** by
-[#1615](https://github.com/rust-works/succinctly/issues/1615), which gave those writers a
-real error type (`StreamFailure`). Both spellings of one document now give one answer:
+Historically, values and keys took separate stages before [#8511](https://github.com/rust-works/succinctly/issues/8511)/[#8801](https://github.com/rust-works/succinctly/issues/8801).
+For values, the *materializing* routes (`--arg`, `-P`, `to_entries`, `length`) raised via [#1247](https://github.com/rust-works/succinctly/issues/1247), while the *streaming* writers were closed by [#1615](https://github.com/rust-works/succinctly/issues/1615) via `StreamFailure`.
+For non-escape runtime decode failures (such as a `-p json` invalid-UTF-8 value), a streamed route still keeps whatever prefix had already been written before the failure rather than buffering the whole record (matching [#1641](https://github.com/rust-works/succinctly/issues/1641) and [#1679](https://github.com/rust-works/succinctly/issues/1679)) and stops the run rather than welding a later document's `---` onto the truncated line; `--inplace` leaves the file byte-identical.
+For invalid double-quoted YAML escapes, parse-time rejection ([#8801](https://github.com/rust-works/succinctly/issues/8801)) now fails before writing any bytes on both streamed and materializing routes (narrowing [#355](https://github.com/rust-works/succinctly/issues/355) for that case, while [#355](https://github.com/rust-works/succinctly/issues/355) continues to apply to ordinary uncaught evaluation errors).
+For keys, [#1642](https://github.com/rust-works/succinctly/issues/1642) had previously kept undecodable keys as `""` with `DisplayKeyGuard` raising only on collisions; that fallback is now removed in yq mode.
 
-```console
-$ printf 'a: 1\nb: "bad \q escape"\n' | succinctly yq -o=json '.'
-Error: invalid escape sequence                    # exit 1, matching yq's own rejection
-$ printf 'double: "quoted \q scalar"\n' | succinctly yq '.'
-Error: invalid escape sequence                    # exit 1
-```
-
-Whatever prefix had already been written before the failure is left on stdout rather than
-buffered and discarded — the same truncate-then-diagnose trade
-[#1641](https://github.com/rust-works/succinctly/issues/1641) and
-[#1679](https://github.com/rust-works/succinctly/issues/1679) settled for their own
-streaming sites. Buffering the whole record instead would reverse P9 (direct YAML-to-JSON
-streaming, a 2.3x win) for a malformed-input edge case, and is an explicit non-goal of the
-design doc.
-
-Because that prefix can be left unterminated mid-value, a decode failure on a *streamed*
-route **stops the run** rather than continuing to the next document: the alternative welds
-the following document's `---` onto the truncated line, yielding output that re-reads as
-valid YAML with a fabricated value. Real yq rejects the whole file for these inputs too,
-so this is also the closer answer. `--inplace` leaves the file byte-identical, matching
-both real yq and succinctly's own materializing `-i` path.
-
-This does **not** narrow [#355](https://github.com/rust-works/succinctly/issues/355)'s
-divergence — that a malformed value does not cost you the good documents around it. #355
-lives on the *materializing* routes, which write nothing partial and still process every
-document (`--arg z y '.'` on the file above still prints the later documents after the
-diagnostic). An ordinary uncaught *evaluation* error continues on the streamed route too,
-for the same reason: it reaches stderr without having written anything to stdout.
-
-A bad *key* is a different story, on both routes, since [#1642](https://github.com/rust-works/succinctly/issues/1642):
-`to_entries`/`keys`/`length` all preserve it (as `""`, `YamlValue::key_string`'s existing
-convention for a mapping key with no scalar form -- issue #222) rather than raising, on
-*every* route, streamed or materialized alike (`"a\qb": 1` → `"": 1`), and jq mode's own
-analogous fix for a JSON key (see the "A key
-that will not decode is never a duplicate" note under [jq Limitations § Duplicate object
-keys collapse, except under `--preserve-input`](../jq/limitations.md#duplicate-object-keys-collapse-except-under---preserve-input)).
-`has`/`in` agree too, for the same reason as jq mode: neither has native handling and both
-fall back to materializing the whole mapping first, which no longer fails on an unrelated
-bad key. This was a live inconsistency prior to #1642 -- `to_entries`/`keys` used to raise
-on a bad key while the default streamed identity output already preserved it as `""`, the
-same one-document-many-answers problem #1642's JSON-side fix closes, on the mapping-key
-axis instead of the object-key one.
-
-**One exception, on the materializing routes only.** Every decode-failure key's display
-fallback is the fixed constant `""`, so a mapping with *two* decode-failure keys collides
-the instant a materializing route (`--arg`, `-P`, `[.]`) builds an `IndexMap<String, _>`
-keyed by that string -- the two are never actually the same key (#1385's "never a
-duplicate" rule again), but a plain string-keyed map cannot hold both entries under `""`.
-Rather than resurrect the silent-overwrite bug this whole effort exists to close,
-`DisplayKeyGuard` ([src/jq/document.rs](../../../src/jq/document.rs)) makes that specific
-collision raise instead:
-
-```console
-$ printf '"a\qb": 1\n"c\qd": 2\n' | succinctly yq --arg z y '.'
-Error: object key "" is ambiguous: a complex or undecodable key's display form collides
-with another key of the same name and cannot be represented
-```
-
-An *ordinary* repeated key (no decode failure on either side) is unaffected: since #1344 it keeps every entry, as yq does.
-
-**Every materializing route also catches a second, wider trigger: a complex key**
-([#1749](https://github.com/rust-works/succinctly/issues/1749) for
-`--slurp`/`--eval-all`/`--inplace`, [#2519](https://github.com/rust-works/succinctly/issues/2519)
-for everything else — writes, `-P`, `--arg`, `tojson`, `map_values`, `sort_keys`, `. * {}`,
-`[.]`, `==` and the rest). `resolve_display_key` asks `DocumentValue::display_key_kind`, which
-`YamlValue` overrides with `YamlValue::key_string_kind`: it also flags a **complex** key
-(mapping, sequence, `null`, or a non-scalar/dangling alias -- not just a decode-failure
-string) as a fallback spelling. Real yq keeps both entries in this case too (its
-underlying representation isn't a plain map); succinctly's `OwnedValue::Object`
-structurally cannot, so this raises rather than silently discarding one:
+**Every materializing route still catches a colliding complex key**
+([#1749](https://github.com/rust-works/succinctly/issues/1749) for `--slurp`/`--eval-all`/`--inplace`, [#2519](https://github.com/rust-works/succinctly/issues/2519) for everything else — writes, `-P`, `--arg`, `tojson`, `map_values`, `sort_keys`, `. * {}`, `[.]`, `==` and the rest).
+`resolve_display_key` asks `DocumentValue::display_key_kind_checked` in yq mode, which flags a **complex** key (mapping, sequence, `null`, or a non-scalar/dangling alias) as a fallback spelling `""` while raising directly on a decode failure.
+Real yq keeps both entries in this case too (its underlying representation isn't a plain map); succinctly's `OwnedValue::Object` structurally cannot, so this raises rather than silently discarding one:
 
 ```console
 $ printf '? [1,2]\n: a\n? [3,4]\n: b\n' | succinctly yq --slurp '.[0]'
@@ -3933,14 +3872,10 @@ Error: object key "" is ambiguous: a complex or undecodable key's display form c
 with another key of the same name and cannot be represented
 ```
 
-**Which routes keep both entries instead.** A route that never builds a display-keyed map
-streams the mapping with both entries, under #222's `""` spelling: `.`, `-o json '.'`, `keys`,
-`to_entries`, `length`, `has`, and `select(.)`. `select`/`if`'s own validation walk
-deliberately keeps the narrower decode-failure-only flag so it does not refuse what yq itself
-streams. This is an [ADR-0018](../../adrs/adr-0018.md) rule-4(b) divergence on the
-materializing routes only: yq keeps both keys there too, and a duplicate-capable object
-([#1344](https://github.com/rust-works/succinctly/issues/1344)) holds the entries of an *ordinary* repeated key but not a pair of
-keys that share one fallback spelling (the guard still refuses those).
+**Which routes keep both complex-key entries instead.**
+A route that never builds a display-keyed map streams the mapping with both entries, under #222's `""` spelling: `.`, `-o json '.'`, `keys`, `to_entries`, `length`, `has`, and `select(.)`.
+`select`/`if`'s own validation walk deliberately keeps complex keys allowed so it does not refuse what yq itself streams.
+This is an [ADR-0018](../../adrs/adr-0018.md) rule-4(b) divergence on the materializing routes only: yq keeps both keys there too, and a duplicate-capable object ([#1344](https://github.com/rust-works/succinctly/issues/1344)) holds the entries of an *ordinary* repeated key but not a pair of complex keys that share one fallback spelling (the guard still refuses those).
 
 **A collection key is written as the key node on the cursor route (#6496).**
 `.` and navigation over a mapping with a key that is a sequence, a mapping or a flow collection write `? - p` / `: v` as yq does; they wrote `"": v` before.
@@ -3980,11 +3915,8 @@ The trailing foot comment after a `reverse` or `sort_by` of a sequence of mappin
 The comment on a bare `-` that holds a nested sequence, when the inner elements are streamed on their own (`- # c0` / `  - 1`, then `.[0][]`).
 The comments of a chain of two reordering stages (`sort_by(.id) | reverse`), whose second stage is handed owned items.
 
-**A top-level comma of navigation reads such a document the way `.` does (#5283, answering #2645).**
-Real yq rejects the document for every filter, as it rejects a single undecodable key, so this is the same divergence as `.`, not a new one.
-The materializing routes raise because they must build a map; a comma of navigation builds none, so `.,.` and `.k, .` echo both entries under `""` where they used to raise.
-That is the jq-side rule (#2103) applied to the one yq shape that was inconsistent with it: a filter validates what it reads, and one that materializes validates what it materializes.
-Four rows moved from matching yq's refusal to echoing (`.,.`, `., .a`, `.b, .`, `.., .a` on `"\ud800": 1 / "\ud800": 2`); `[.]`, `. as $x | $x` and the other materializing filters still raise.
+**A top-level comma of navigation agrees with `.` on invalid escapes (#5283, updated by #8511/#8801).**
+With [#8801](https://github.com/rust-works/succinctly/issues/8801), invalid double-quoted escapes such as `"\ud800": 1 / "\ud800": 2` are rejected at parse time in yq mode for `.`, `., .`, `.k, .`, `[.]`, and every other filter alike, matching real yq.
 
 **Residuals.** `with_entries(.)` and `to_entries | from_entries` still merge on stdout
 (`'': v2`, exit 0): `to_entries` has already turned both keys into the plain string `""`, so
@@ -4031,9 +3963,8 @@ two different anchors, and two different sequences. So do two cases that used to
 one entry and did not need to be: **two equal mappings used as keys in different nodes**
 (`? {p: 1}` merged-in and local), and a mapping nested in a sequence key (`? [{p: 1}]`). A
 mapping used as a key, at any depth, is compared by node only: its fields are not matched.
-The same holds for the other
-fallback-spelled keys (an undecodable string). That is the refusing side of
-[ADR-0018](../../adrs/adr-0018.md)'s rule 4.
+The same holds for other fallback-spelled complex keys (undecodable double-quoted escapes are now rejected at parse time by [#8511](https://github.com/rust-works/succinctly/issues/8511)/[#8801](https://github.com/rust-works/succinctly/issues/8801)).
+That is the refusing side of [ADR-0018](../../adrs/adr-0018.md)'s rule 4.
 
 For reference, real yq's own expansion of a merge (`explode(.) | .b`, v4.53.3) collapses every
 merged-in complex key against any local one, even distinct ones: `[1]` merged in and `[2]`

@@ -719,21 +719,20 @@ fn test_exit_status_decode_failure_exits_nonzero_1805() -> Result<()> {
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, args)?;
             assert_eq!(code, 1, "`{filter}` {args:?} -- stdout: {stdout:?}");
             assert!(
-                stderr.contains("invalid escape sequence"),
+                stderr.contains("found unknown escape character"),
                 "`{filter}` {args:?} -- stderr: {stderr:?}"
             );
-            // The identity fast path keeps the key prefix it already wrote (a
-            // documented trade); everything else prints nothing.
-            if filter != "." {
-                assert_eq!(stdout, "", "`{filter}` {args:?}");
-            }
+            assert_eq!(stdout, "", "`{filter}` {args:?}");
         }
     }
-    // The decode failure is the cause of the exit, not a falsy verdict:
+    // The parse-time escape refusal is the cause of the exit, not a falsy verdict:
     // without `-e` the same filter fails the same way.
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(".bad", doc, &[])?;
     assert_eq!(code, 1, "stdout: {stdout:?}");
-    assert!(stderr.contains("invalid escape sequence"), "{stderr:?}");
+    assert!(
+        stderr.contains("found unknown escape character"),
+        "{stderr:?}"
+    );
     Ok(())
 }
 
@@ -4046,43 +4045,35 @@ fn test_line_and_column_of_a_property_bearing_node_2712() -> Result<()> {
 /// semi-index deliberately does not perform, take the *uniform* divergence
 /// rather than the one that depends on how the filter spells its way to the
 /// value. Recorded in `docs/compliance/yq/limitations.md`.
+/// #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, matching real
+/// yq, so every arithmetic and navigation filter over `a: "bad\q" / b: 5` now exits 1.
 #[test]
 fn test_arithmetic_validates_only_what_it_reads_2626() -> Result<()> {
     let doc = "a: \"bad\\q\"\nb: 5\n";
 
-    // Reads the key count, not the bad scalar: every spelling agrees.
-    for (filter, expected) in [
-        ("length", "2"),
-        ("length + 0", "2"),
-        ("0 + length", "2"),
-        ("limit(1; length + 0)", "2"),
-        ("(keys|length)", "2"),
-        ("(keys|length) + 0", "2"),
-        ("length * -1", "-2"),
+    for filter in [
+        "length",
+        "length + 0",
+        "0 + length",
+        "limit(1; length + 0)",
+        "(keys|length)",
+        "(keys|length) + 0",
+        "length * -1",
+        ".b",
+        ".b + 0",
+        ".a",
+        ".a + \"\"",
+        "(.a + \"\") | length",
     ] {
         let (stdout, stderr, code) =
             run_yq_stdin_with_stderr(filter, doc, &["--jq-extensions", "-o=json", "-I=0"])?;
-        assert_eq!(code, 0, "`{filter}` -- stderr: {stderr:?}");
-        assert_eq!(stdout.trim(), expected, "`{filter}` -- stderr: {stderr:?}");
-    }
-
-    // Navigating past the bad scalar is likewise unaffected by the `+ 0`.
-    for (filter, expected) in [(".b", "5"), (".b + 0", "5")] {
-        let (stdout, stderr, code) =
-            run_yq_stdin_with_stderr(filter, doc, &["--jq-extensions", "-o=json", "-I=0"])?;
-        assert_eq!(code, 0, "`{filter}` -- stderr: {stderr:?}");
-        assert_eq!(stdout.trim(), expected, "`{filter}` -- stderr: {stderr:?}");
-    }
-
-    // The other half of the rule, and what keeps this from being a hole:
-    // an arithmetic that actually *reads* the malformed scalar still
-    // raises, exactly as the bare read does.
-    for filter in [".a", ".a + \"\"", "(.a + \"\") | length"] {
-        let (_, stderr, code) =
-            run_yq_stdin_with_stderr(filter, doc, &["--jq-extensions", "-o=json", "-I=0"])?;
-        assert_ne!(code, 0, "`{filter}` -- stderr: {stderr:?}");
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "`{filter}` -- stderr: {stderr}"
         );
     }
@@ -5259,32 +5250,32 @@ fn test_duplicate_json_key_field_access_last_wins_1251() -> Result<()> {
 /// materializer this fix touched. Before this fix, `.[0] | length` here
 /// reported `1`, one short of the document's real field count, while
 /// `.[0] | keys` silently omitted the bad key's entry entirely.
+/// #8511: `EvalSemantics::RAISE_ON_UNDECODABLE_KEY` makes `--input-format json` under
+/// `--slurp`/`--eval-all` raise a decode failure on an undecodable key instead of falling back to
+/// its raw bytes (#1642).
 #[test]
 fn test_input_format_json_bridge_preserves_decode_failure_key_1642() -> Result<()> {
     let json = r#"{"a\q":1,"b":2}"#;
 
-    let (output, code) = run_yq_stdin(
-        ".[0] | length",
-        json,
-        &["--input-format", "json", "--slurp"],
-    )?;
-    assert_eq!(code, 0);
-    assert_eq!(output.trim(), "2", "--slurp length");
-
-    let (output, code) = run_yq_stdin(
-        ".[0] | keys",
-        json,
-        &["--input-format", "json", "--slurp", "-o=json", "-I=0"],
-    )?;
-    assert_eq!(code, 0);
-    assert_eq!(output.trim(), r#"["a\\q","b"]"#, "--slurp keys");
-
-    // #2427: `--eval-all` is a document *stream*, not a slurped array, so
-    // the document itself is the input -- no `.[0]` unwrap (real yq's own
-    // `ea 'length'` answers the document's field count too).
-    let (output, code) = run_yq_stdin("length", json, &["--input-format", "json", "--eval-all"])?;
-    assert_eq!(code, 0);
-    assert_eq!(output.trim(), "2", "--eval-all length");
+    for (filter, extra) in [
+        (".[0] | length", &["--input-format", "json", "--slurp"][..]),
+        (
+            ".[0] | keys",
+            &["--input-format", "json", "--slurp", "-o=json", "-I=0"][..],
+        ),
+        ("length", &["--input-format", "json", "--eval-all"][..]),
+    ] {
+        let (output, stderr, code) = run_yq_stdin_with_stderr(filter, json, extra)?;
+        assert_eq!(
+            (code, output.as_str()),
+            (1, ""),
+            "`{filter}` {extra:?}: stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("invalid escape"),
+            "`{filter}` {extra:?}: stderr={stderr:?}"
+        );
+    }
 
     Ok(())
 }
@@ -5371,17 +5362,18 @@ fn test_input_format_json_bridge_raises_on_colliding_decode_failure_key_1738() -
     let (_output, stderr, code) =
         run_yq_stdin_with_stderr(".[0]", json, &["--input-format", "json", "--slurp"])?;
     assert_eq!(code, 1, "--slurp should raise, stderr: {stderr}");
+    // #8511: yq mode raises on the undecodable key directly rather than falling back and colliding.
     assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+        stderr.contains("invalid escape"),
+        "expected an invalid-escape error, got: {stderr}"
     );
 
     let (_output, stderr, code) =
         run_yq_stdin_with_stderr(".[0]", json, &["--input-format", "json", "--eval-all"])?;
     assert_eq!(code, 1, "--eval-all should raise, stderr: {stderr}");
     assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+        stderr.contains("invalid escape"),
+        "expected an invalid-escape error, got: {stderr}"
     );
 
     // `--inplace` is `parse_input`'s third caller (per
@@ -5407,8 +5399,8 @@ fn test_input_format_json_bridge_raises_on_colliding_decode_failure_key_1738() -
         "--inplace -P should raise, stderr: {stderr}"
     );
     assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+        stderr.contains("invalid escape"),
+        "expected an invalid-escape error, got: {stderr}"
     );
 
     Ok(())
@@ -5841,18 +5833,17 @@ fn test_yaml_native_dom_raises_on_colliding_decode_failure_key_1749() -> Result<
 
     let (_output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
     assert_eq!(code, 1, "--slurp should raise, stderr: {stderr}");
+    // #8511/#8801: rejected at parse time in yq mode before reaching DisplayKeyGuard.
     assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+        stderr.contains("found unknown escape character"),
+        "expected an unknown-escape parse error, got: {stderr}"
     );
 
     Ok(())
 }
 
 /// #1749 sibling: an *alias* key whose target is itself a decode-failure
-/// string colliding with a direct decode-failure key -- `key_string_kind`'s
-/// `Alias`-to-`String` branch specifically, not the direct `String` branch
-/// the test above covers.
+/// string is now rejected at parse time in yq mode (#8511/#8801).
 #[test]
 fn test_yaml_native_dom_raises_on_colliding_alias_to_decode_failure_key_1749() -> Result<()> {
     let yaml = "&x \"a\\qb\": 1\n*x: 2\n";
@@ -5860,8 +5851,8 @@ fn test_yaml_native_dom_raises_on_colliding_alias_to_decode_failure_key_1749() -
     let (_output, stderr, code) = run_yq_stdin_with_stderr(".[0]", yaml, &["--slurp"])?;
     assert_eq!(code, 1, "--slurp should raise, stderr: {stderr}");
     assert!(
-        stderr.contains("ambiguous"),
-        "expected an 'ambiguous' error, got: {stderr}"
+        stderr.contains("found unknown escape character"),
+        "expected an unknown-escape parse error, got: {stderr}"
     );
 
     Ok(())
@@ -6386,66 +6377,11 @@ fn assert_yq_raises(
     );
 }
 
-/// [`assert_yq_raises`]'s opposite number, for the consumers of the same
-/// corrupted documents that must *not* raise since #2692: a filter that only
-/// tests a value's truthiness never decodes it.
-///
-/// Asserts the answer, not just exit 0, for the same reason its sibling
-/// asserts the message rather than the code -- "did not raise" and "produced
-/// the right value" are different claims, and only the second would catch a
-/// route that silently stopped emitting.
-fn assert_yq_answers(
-    label: &str,
-    op_label: &str,
-    filter: &str,
-    yaml: &str,
-    extra_args: &[&str],
-    expect_stdout: &str,
-) {
-    let (out, err, code) = run_yq_stdin_with_stderr(filter, yaml, extra_args)
-        .unwrap_or_else(|e| panic!("[{label}] {op_label} run failed: {e}"));
-    assert_eq!(code, 0, "[{label}] {op_label} must answer, stderr: {err}");
-    assert_eq!(
-        out.trim(),
-        expect_stdout,
-        "[{label}] {op_label} answer, stderr: {err}"
-    );
-}
-
-/// #1803: `select(.bad) | .keep` (`push_generic_document_validation_error`)
-/// and a write op (`.keep = 9`, which forces the YAML DOM path per ADR-0017
-/// -- `to_owned_with_comments_at_depth`/`to_owned_at_depth`/
-/// `to_owned_cursor_at_depth` all get exercised together building it,
-/// confirmed live via temporary tracing) must agree on whether a malformed
-/// `.bad` sibling raises. JSON's equivalent 3-way comparison lives in
-/// `test_select_and_materialize_agree_on_corruption_1645`
-/// (`tests/jq_cli_tests.rs`) -- JSON's own "structural error" (an unquoted
-/// bareword like `xyz123`) has no YAML analog (it's a perfectly valid plain
-/// scalar there), so only the two malformation classes meaningful in both
-/// formats -- a decode failure and a #1642 colliding-key collision -- are
-/// covered here, at the same three nesting depths (top/array/object) the
-/// JSON test uses.
-///
-/// A third, pre-existing comparison route for a *nested* YAML decode failure
-/// (`select` vs. `.bad,.bad`, yq's multi-output materializing path) already
-/// lives in `test_select_raises_on_yaml_decode_failure_nested_in_container_1645`
-/// above -- this test adds a third arm of its own (`.keep = 9 -o=json`) to
-/// every case, confirming the DOM-write path agrees under `-o=json` output
-/// too, not just the default YAML output the rest of this test (and that
-/// pre-existing one) exercise.
-///
-/// **Known scope limits** (#1803 code review, same caveat as the JSON test's
-/// own doc comment): example-based coverage over a hand-picked case list,
-/// not exhaustive or randomized. Additionally, the write op exercises three
-/// functions together (`to_owned_with_comments_at_depth`/`to_owned_at_depth`/
-/// `to_owned_cursor_at_depth`) and can only tell "the write path as a whole
-/// raised," not "all three functions individually agree" -- a regression
-/// isolated to just one of the three, masked by another still raising
-/// downstream, would not be caught here.
+/// #1803/#8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode, so
+/// `select(.bad) | .keep`, `.keep = 9`, and `.keep = 9 -o=json` all agree on rejecting them.
 #[test]
 fn test_select_and_write_agree_on_corruption_1803() -> Result<()> {
-    let decode_failure_err = "invalid escape sequence";
-    let collision_err = "ambiguous";
+    let escape_err = "found unknown escape character";
 
     let cases = [
         (
@@ -6453,14 +6389,14 @@ fn test_select_and_write_agree_on_corruption_1803() -> Result<()> {
             r#"bad: "a\qb"
 keep: 5
 "#,
-            decode_failure_err,
+            escape_err,
         ),
         (
             "decode failure, nested in array",
             r#"bad: ["a\qb"]
 keep: 5
 "#,
-            decode_failure_err,
+            escape_err,
         ),
         (
             "decode failure, nested in object",
@@ -6468,7 +6404,7 @@ keep: 5
   x: "a\qb"
 keep: 5
 "#,
-            decode_failure_err,
+            escape_err,
         ),
         (
             "#1642 colliding decode-failure keys",
@@ -6477,23 +6413,18 @@ keep: 5
   "a\zc": 2
 keep: 5
 "#,
-            collision_err,
+            escape_err,
         ),
     ];
 
     for (label, yaml, expect_stderr) in cases {
-        // #2692: `select` moved to the answering side -- it tests `.bad`'s
-        // truthiness without decoding it. Kept in this list rather than
-        // deleted, because the list's job is pinning that every consumer of
-        // one document agrees, and that includes which side of the line each
-        // one is on.
-        assert_yq_answers(
+        assert_yq_raises(
             label,
             "select(.bad)",
             "select(.bad) | .keep",
             yaml,
             &[],
-            "5",
+            expect_stderr,
         );
         assert_yq_raises(label, ".keep = 9", ".keep = 9", yaml, &[], expect_stderr);
         assert_yq_raises(
@@ -6537,12 +6468,11 @@ impl FuzzYamlMalformation {
         }
     }
 
-    /// Matches `test_select_and_write_agree_on_corruption_1803`'s own two
-    /// constants.
+    /// Matches `test_select_and_write_agree_on_corruption_1803` (#8801: both shapes fail at parse
+    /// time in yq mode with `found unknown escape character`).
     fn expect_stderr(self) -> &'static str {
         match self {
-            Self::DecodeFailure => "invalid escape sequence",
-            Self::Collision => "ambiguous",
+            Self::DecodeFailure | Self::Collision => "found unknown escape character",
         }
     }
 }
@@ -6651,9 +6581,16 @@ proptest! {
         let expect_stderr = malformation.expect_stderr();
         let label = format!("{path:?}/{malformation:?}/{style:?}");
 
-        // #2692: `select` answers -- it tests `.bad` without decoding it.
-        // The write ops below still raise, because they materialize.
-        assert_yq_answers(&label, "select(.bad)", "select(.bad) | .keep", &yaml, &[], "5");
+        // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so
+        // `select` and both write ops all raise with `expect_stderr`.
+        assert_yq_raises(
+            &label,
+            "select(.bad)",
+            "select(.bad) | .keep",
+            &yaml,
+            &[],
+            expect_stderr,
+        );
         assert_yq_raises(&label, ".keep = 9", ".keep = 9", &yaml, &[], expect_stderr);
         assert_yq_raises(
             &label,
@@ -9049,16 +8986,23 @@ fn test_nul_output_colors_no_stray_separator_around_empty_document_1709() -> Res
 /// write either way.
 #[test]
 fn test_nul_output_identity_keeps_prefix_on_decode_failure_1709() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so neither
+    // plain nor `-0` writes any prefix before failing.
     let input = "a: 1\nb: \"\\x\"\n";
 
-    let (output, _, code) = run_yq_stdin_with_stderr(".", input, &[])?;
-    assert_eq!(code, 1);
-    assert_eq!(output, "a: 1\nb: ");
+    let (output, stderr, code) = run_yq_stdin_with_stderr(".", input, &[])?;
+    assert_eq!((code, output.as_str()), (1, ""), "got: {stderr}");
+    assert!(
+        stderr.contains("found unknown escape character"),
+        "got: {stderr}"
+    );
 
     let (output, stderr, code) = run_yq_stdin_with_stderr(".", input, &["-0"])?;
-    assert_eq!(code, 1);
-    assert_eq!(output, "a: 1\nb: ");
-    assert!(stderr.contains("invalid escape"), "got: {stderr}");
+    assert_eq!((code, output.as_str()), (1, ""), "got: {stderr}");
+    assert!(
+        stderr.contains("found unknown escape character"),
+        "got: {stderr}"
+    );
 
     Ok(())
 }
@@ -41617,17 +41561,24 @@ fn test_limit_and_nth_preserve_duplicate_keys_inside_captured_item_1607() -> Res
 /// document (`found unknown escape character`, exit 1); surfacing the decode
 /// failure as a real error is tracked separately. This pins only that one bad
 /// key no longer destroys valid results.
+/// #8511/#8801: an undecodable double-quoted YAML key (`"a\qb"`) is rejected at parse time in yq
+/// mode for every query, matching real yq.
 #[test]
 fn test_undecodable_mapping_key_does_not_hide_later_fields_1247() -> Result<()> {
     let input = "\"a\\qb\": 1\nb: 2\n";
 
-    let (output, exit_code) = run_yq_stdin(".b", input, &["-o", "json"])?;
-    assert_eq!(exit_code, 0, "output: {output:?}");
-    assert_eq!(output.trim(), "2");
-
-    let (output, exit_code) = run_yq_stdin("keys | length", input, &["-o", "json"])?;
-    assert_eq!(exit_code, 0, "output: {output:?}");
-    assert_eq!(output.trim(), "2");
+    for filter in [".b", "keys | length"] {
+        let (output, stderr, exit_code) = run_yq_stdin_with_stderr(filter, input, &["-o", "json"])?;
+        assert_eq!(
+            (exit_code, output.as_str()),
+            (1, ""),
+            "`{filter}`: stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "`{filter}`: stderr={stderr:?}"
+        );
+    }
     Ok(())
 }
 
@@ -41668,111 +41619,56 @@ fn test_undecodable_mapping_key_does_not_hide_later_fields_1247() -> Result<()> 
 ///   one-document-many-answers split #1642 closed, on the other axis.
 #[test]
 fn test_decode_failure_does_not_corrupt_json_output_1247() -> Result<()> {
-    // `expected`: `None` if the route must raise (a bad *value*);
-    // `Some(json)` if it must succeed with `json` per result (a bad *key*,
-    // #1642). Since #1615 the streaming and materializing routes share one
-    // expectation instead of differing.
-    for (input, expected) in [
-        ("b: \"x\\qy\"\n", None),
-        ("\"a\\qb\": 1\n", Some(r#"{"":1}"#)),
-    ] {
-        let materialized = expected;
-        // Streaming. `-P` takes this route too -- it forces pretty-printing,
-        // not the DOM.
-        for extra in [
-            &["-o", "json", "-I", "0"][..],
-            &["-o", "json", "-I", "0", "-P"][..],
+    // #8511/#8801: both an undecodable value and an undecodable key are rejected at parse time in
+    // yq mode across every streaming and materializing route, with empty stdout and exit 1.
+    for input in ["b: \"x\\qy\"\n", "\"a\\qb\": 1\n"] {
+        for (filter, extra) in [
+            (".", &["-o", "json", "-I", "0"][..]),
+            (".", &["-o", "json", "-I", "0", "-P"][..]),
+            (".", &["-o", "json", "-I", "0", "--arg", "z", "y"][..]),
+            (".,.,.", &["-o", "json", "-I", "0"][..]),
         ] {
-            let (output, stderr, exit_code) = run_yq_split(".", input, extra)?;
-            match expected {
-                // #1615: raises now, where this used to pin `{"b":null}` at
-                // exit 0. Whatever prefix already reached stdout may stay --
-                // the diagnostic and the exit code are the contract, the same
-                // truncate-then-diagnose trade #1641/#1679 settled.
-                None => {
-                    assert_eq!(exit_code, 1, "args {extra:?}, output: {output:?}");
-                    assert!(
-                        stderr.contains("invalid escape sequence"),
-                        "args {extra:?}, stderr: {stderr}"
-                    );
-                }
-                Some(json) => {
-                    assert_eq!(exit_code, 0, "args {extra:?}, stderr: {stderr}");
-                    assert_eq!(output.trim(), json, "args {extra:?}");
-                }
-            }
-        }
-
-        // Materializing: `--arg` forces the DOM path, and a multi-result
-        // filter loses its cursor to `GenericResult::Many`.
-        //
-        // The multi-result spelling is `.,.,.` rather than `.,.`: since
-        // #2451 a union of two bare identities yields the list *once* in yq
-        // mode (real yq's own pointer-identity guard), so `.,.` is no longer
-        // multi-result at all. Three dots is the shortest spelling that
-        // still is -- yq prints the document twice for it.
-        for extra in [
-            &["-o", "json", "-I", "0", "--arg", "z", "y"][..],
-            &["-o", "json", "-I", "0"][..],
-        ] {
-            let filter = if extra.len() > 4 { "." } else { ".,.,." };
             let (output, stderr, exit_code) = run_yq_split(filter, input, extra)?;
-            match materialized {
-                None => {
-                    assert_eq!(exit_code, 1, "args {extra:?}, output: {output:?}");
-                    assert!(
-                        stderr.contains("invalid escape sequence"),
-                        "args {extra:?}, stderr: {stderr}"
-                    );
-                }
-                Some(expected) => {
-                    assert_eq!(exit_code, 0, "args {extra:?}, stderr: {stderr}");
-                    let expected = if filter == ".,.,." {
-                        format!("{expected}\n{expected}")
-                    } else {
-                        expected.to_string()
-                    };
-                    assert_eq!(output.trim(), expected, "args {extra:?}");
-                }
-            }
+            assert_eq!(
+                (exit_code, output.as_str()),
+                (1, ""),
+                "input={input:?} filter={filter:?} args={extra:?}, stderr={stderr:?}"
+            );
+            assert!(
+                stderr.contains("found unknown escape character"),
+                "input={input:?} filter={filter:?} args={extra:?}, stderr={stderr:?}"
+            );
         }
     }
     Ok(())
 }
 
-/// #1642 follow-up: two *different* decode-failure keys share the same
-/// display fallback (YAML's is always `""` -- #222) once a materializing
-/// route (`--arg`, `-P`) inserts that fallback into a plain
-/// `IndexMap<String, _>`. #1385 forbids treating two decode-failure keys as
-/// the same key, and the map cannot hold two entries under one string, so
-/// this must raise rather than silently keep only the last value -- the
-/// silent-data-loss regression `DisplayKeyGuard`
-/// (`src/jq/document.rs`) closes.
+/// #8511/#8801: invalid double-quoted YAML escapes in keys (colliding or single) are rejected at
+/// parse time in yq mode; ordinary repeated keys still keep both entries (#1344).
 #[test]
 fn test_materializing_route_raises_on_colliding_decode_failure_keys_1642() -> Result<()> {
     let input = "\"a\\qb\": 1\n\"c\\qd\": 2\n";
     for extra in [&["--arg", "z", "y"][..], &["-P"][..]] {
         let (output, stderr, exit_code) = run_yq_stdin_with_stderr(".", input, extra)?;
         assert_eq!(
-            exit_code, 1,
-            "args {extra:?} should raise rather than silently drop a value, output: {output:?}"
+            (exit_code, output.as_str()),
+            (1, ""),
+            "args {extra:?}, stderr: {stderr}"
         );
         assert!(
-            stderr.contains("ambiguous"),
+            stderr.contains("found unknown escape character"),
             "args {extra:?}, stderr: {stderr}"
         );
     }
 
-    // A single decode-failure key still preserves fine -- no false positive
-    // from the new guard.
+    // A single bad escape key is also rejected at parse time (#8511/#8801).
     let single = "\"a\\qb\": 1\n\"c\": 2\n";
     let (output, stderr, exit_code) = run_yq_stdin_with_stderr(".", single, &["--arg", "z", "y"])?;
-    assert_eq!(
-        exit_code, 0,
-        "single bad key should still succeed, stderr: {stderr}"
+    assert_eq!((exit_code, output.as_str()), (1, ""), "stderr: {stderr}");
+    assert!(
+        stderr.contains("found unknown escape character"),
+        "stderr: {stderr}"
     );
-    // The key's own double quotes survive the write (#3601).
-    assert_eq!(output.trim(), "\"\": 1\n\"c\": 2");
 
     // An ordinary repeated key -- no decode failure on either side -- is kept
     // (yq keeps both entries, #1344); the guard must not turn a genuine
@@ -41789,15 +41685,8 @@ fn test_materializing_route_raises_on_colliding_decode_failure_keys_1642() -> Re
     Ok(())
 }
 
-/// #1620: a decode failure must never be suppressed by an optional
-/// navigation -- real yq has no `try`/`catch` construct that could catch it.
-/// `\q` is not a YAML escape, so the scalar is structurally valid but undecodable,
-/// same repro as `test_decode_failure_does_not_corrupt_json_output_1247`
-/// above.
-///
-/// `.a?` (no downstream builtin) is deliberately not included: bare field
-/// access never decodes the string at all, so there is no decode failure for
-/// the optional navigation to have swallowed in the first place.
+/// #1620/#8801: an invalid double-quoted escape is rejected at parse time and never suppressed by
+/// optional navigation `?`.
 #[test]
 fn test_decode_failure_not_suppressed_by_optional_1620() -> Result<()> {
     let input = "a: \"x\\qy\"\nb: 2\n";
@@ -41808,17 +41697,15 @@ fn test_decode_failure_not_suppressed_by_optional_1620() -> Result<()> {
             "`{filter}` should fail, not be suppressed by `?`\noutput: {output:?}"
         );
         assert!(
-            stderr.contains("invalid escape sequence"),
-            "`{filter}` should name the decode failure\nstderr: {stderr}"
+            stderr.contains("found unknown escape character"),
+            "`{filter}` should name the escape failure\nstderr: {stderr}"
         );
     }
     Ok(())
 }
 
-/// #1620 regression pin: `try`/`catch` must keep NOT catching a decode
-/// failure -- already true before this fix, now true by design. Paired with
-/// the `?` case above so neither mechanism can silently start suppressing
-/// this again.
+/// #1620/#8801: an invalid double-quoted escape is rejected at parse time and never caught by
+/// `try`/`catch`.
 #[test]
 fn test_decode_failure_not_caught_by_try_catch_1620() -> Result<()> {
     let input = "a: \"x\\qy\"\n";
@@ -41831,8 +41718,8 @@ fn test_decode_failure_not_caught_by_try_catch_1620() -> Result<()> {
         "should not have run the catch handler\noutput: {output:?}"
     );
     assert!(
-        stderr.contains("invalid escape sequence"),
-        "should name the decode failure\nstderr: {stderr}"
+        stderr.contains("found unknown escape character"),
+        "should name the escape failure\nstderr: {stderr}"
     );
     Ok(())
 }
@@ -42275,30 +42162,18 @@ fn test_select_resolves_alias_falsiness_1645() -> Result<()> {
 /// binary that `\x41` decodes successfully in a YAML double-quoted string.
 #[test]
 fn test_select_passes_through_yaml_decode_failure_nested_in_container_1645_2692() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so both
+    // `select(.bad) | .keep` and `.bad,.bad` now exit 1 with `found unknown escape character`.
     let doc = "bad:\n  - \"\\q\"\nkeep: 5\n";
 
-    let (select_out, select_err, select_code) =
-        run_yq_stdin_with_stderr("select(.bad) | .keep", doc, &[])?;
-    assert_eq!(
-        select_code, 0,
-        "select(.bad) only tests the container and must not raise\
-         \nstdout: {select_out:?}\nstderr: {select_err:?}"
-    );
-    assert_eq!(select_out.trim(), "5", "stderr: {select_err:?}");
-
-    // `.bad,.bad` is yq's multi-output materializing route (yq's analogue
-    // of jq's `-Sc`/`.,.` DOM-forcing tests) -- the raise did not disappear,
-    // it moved to whoever actually reads the bytes.
-    let (materialize_out, materialize_err, materialize_code) =
-        run_yq_stdin_with_stderr(".bad,.bad", doc, &[])?;
-    assert_ne!(
-        materialize_code, 0,
-        "the materializing route must still raise\nstdout: {materialize_out:?}\nstderr: {materialize_err:?}"
-    );
-    assert!(
-        materialize_err.contains("invalid escape sequence"),
-        "stderr: {materialize_err:?}"
-    );
+    for filter in ["select(.bad) | .keep", ".bad,.bad"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!((code, out.as_str()), (1, ""), "`{filter}`: stderr={err:?}");
+        assert!(
+            err.contains("found unknown escape character"),
+            "`{filter}`: stderr={err:?}"
+        );
+    }
     Ok(())
 }
 
@@ -42374,43 +42249,31 @@ fn test_select_and_if_truthiness_flat_over_alias_fanout_1804() -> Result<()> {
 /// leave the object branch's check unexercised.
 #[test]
 fn test_select_no_longer_raises_on_decode_failure_reachable_only_via_alias_1804() -> Result<()> {
-    let doc = "a: &a [\"b\\qc\"]\nb: *a\n";
-
-    // select(.b)'s condition walk no longer descends into the alias, so the
-    // nested decode failure inside it is never seen.
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr("select(.b) | 1", doc, &[])?;
-    assert_eq!(code, 0, "stderr: {stderr:?}");
-    assert_eq!(stdout.trim(), "1");
-
-    // Visiting `.a` directly still raises.
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".a", doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
-    assert!(
-        stderr.contains("invalid escape sequence"),
-        "stderr: {stderr}"
-    );
-
-    // Materializing through the alias still raises.
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".b[0]", doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
-    assert!(
-        stderr.contains("invalid escape sequence"),
-        "stderr: {stderr}"
-    );
-
-    // Same trade-off, mapping-target alias this time -- exercises the
-    // object branch's own `c.is_alias()` check.
-    let map_doc = "a: &a {x: \"b\\qc\"}\nb: *a\n";
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr("select(.b) | 1", map_doc, &[])?;
-    assert_eq!(code, 0, "stderr: {stderr:?}");
-    assert_eq!(stdout.trim(), "1");
-
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".b.x", map_doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
-    assert!(
-        stderr.contains("invalid escape sequence"),
-        "stderr: {stderr}"
-    );
+    // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so both
+    // `select` and direct/alias reads now exit 1 with `found unknown escape character`.
+    for (doc, filters) in [
+        (
+            "a: &a [\"b\\qc\"]\nb: *a\n",
+            &["select(.b) | 1", ".a", ".b[0]"][..],
+        ),
+        (
+            "a: &a {x: \"b\\qc\"}\nb: *a\n",
+            &["select(.b) | 1", ".b.x"][..],
+        ),
+    ] {
+        for filter in filters {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+            assert_eq!(
+                (code, stdout.as_str()),
+                (1, ""),
+                "`{filter}` on {doc:?}: stderr={stderr:?}"
+            );
+            assert!(
+                stderr.contains("found unknown escape character"),
+                "`{filter}` on {doc:?}: stderr={stderr}"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -42438,22 +42301,18 @@ fn test_select_no_longer_raises_on_decode_failure_reachable_only_via_alias_1804(
 /// finds it, and that is asserted below.
 #[test]
 fn test_select_no_longer_raises_via_scalar_alias_1804_2692() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode.
     let doc = "a: &a \"b\\qc\"\nb: *a\n";
 
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr("select(.b) | 1", doc, &[])?;
-    assert_eq!(
-        code, 0,
-        "testing a value reached through a scalar-target alias reads nothing\
-         \nstdout: {stdout:?}\nstderr: {stderr:?}"
-    );
-    assert_eq!(stdout.trim(), "1", "stderr: {stderr:?}");
-
-    // The control: materializing that same value still raises.
-    for filter in [".b", ".a"] {
-        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_ne!(code, 0, "`{filter}` -- stderr: {stderr:?}");
+    for filter in ["select(.b) | 1", ".b", ".a"] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "`{filter}` -- stderr: {stderr}"
         );
     }
@@ -42461,29 +42320,38 @@ fn test_select_no_longer_raises_via_scalar_alias_1804_2692() -> Result<()> {
     Ok(())
 }
 
-/// #1813: `colliding_display_key_error`'s uncatchability fix lives in
-/// shared `src/jq/error.rs`/`document.rs` code, reached identically by
-/// both evaluators -- confirms the fix applies to yq mode too, not just
-/// jq's own CLI tests. Uses `\q` (an invalid YAML escape, not raw invalid
-/// UTF-8 bytes) since a genuinely invalid UTF-8 byte sequence is rejected
-/// by YAML's own parser before the evaluator ever sees it, unlike JSON.
+/// #1813: `colliding_display_key_error` remains uncatchable in yq mode (exercised via a
+/// materializing filter on colliding complex keys `? [1]` / `? [2]`, since invalid double-quoted
+/// escapes are now rejected at parse time per #8511/#8801).
 #[test]
 fn test_colliding_display_key_error_is_uncatchable_yq_1813() -> Result<()> {
-    let doc = "\"b\\qc\": 1\n\"b\\qc\": 2\n";
+    let complex_doc = "? [1]\n: 1\n? [2]\n: 2\n";
 
-    let (out, err, code) = run_yq_stdin_with_stderr("sort?", doc, &["--jq-extensions"])?;
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("(. * {})?", complex_doc, &["--jq-extensions"])?;
     assert_ne!(
         code, 0,
         "`?` must not silently suppress a colliding-key error, out: {out:?}"
     );
     assert!(err.contains("ambiguous"), "stderr: {err}");
 
-    let (out, err, code) = run_yq_stdin_with_stderr("try sort catch .", doc, &["--jq-extensions"])?;
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("try (. * {}) catch .", complex_doc, &["--jq-extensions"])?;
     assert_ne!(
         code, 0,
         "try/catch must not catch a colliding-key error, out: {out:?}"
     );
     assert!(err.contains("ambiguous"), "stderr: {err}");
+
+    // Bad double-quoted escapes now fail even earlier (at parse time, #8511/#8801).
+    let bad_escape_doc = "\"b\\qc\": 1\n\"b\\qc\": 2\n";
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("try sort catch .", bad_escape_doc, &["--jq-extensions"])?;
+    assert_eq!((code, out.as_str()), (1, ""), "stderr: {err}");
+    assert!(
+        err.contains("found unknown escape character"),
+        "stderr: {err}"
+    );
 
     Ok(())
 }
@@ -42518,10 +42386,14 @@ fn test_streamed_value_decode_failure_raises_1615() -> Result<()> {
         (".b", &["-o", "json"][..]), // evaluated, JSON target
         (".b", &[][..]),             // evaluated, YAML target
     ] {
-        let (_, stderr, exit_code) = run_yq_split(filter, yaml, extra)?;
-        assert_eq!(exit_code, 1, "filter {filter:?} args {extra:?}: {stderr}");
+        let (output, stderr, exit_code) = run_yq_split(filter, yaml, extra)?;
+        assert_eq!(
+            (exit_code, output.as_str()),
+            (1, ""),
+            "filter {filter:?} args {extra:?}: {stderr}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "filter {filter:?} args {extra:?}, stderr: {stderr}"
         );
     }
@@ -42534,44 +42406,38 @@ fn test_streamed_value_decode_failure_raises_1615() -> Result<()> {
     let (_, stderr, exit_code) = run_yq_split(".", json, &["-p", "json", "--slurp"])?;
     assert_eq!(exit_code, 1, "JSON->YAML slurp: {stderr}");
 
-    // A valid sibling is still readable: this raises on the bad scalar, not
-    // on the whole document (`.a` never touches `b`).
-    let (output, _, exit_code) = run_yq_split(".a", yaml, &["-o", "json"])?;
-    assert_eq!(exit_code, 0);
-    assert_eq!(output.trim(), "1");
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode even
+    // when selecting a valid sibling `.a`, matching real yq.
+    let (output, stderr, exit_code) = run_yq_split(".a", yaml, &["-o", "json"])?;
+    assert_eq!((exit_code, output.as_str()), (1, ""), "{stderr}");
+    assert!(
+        stderr.contains("found unknown escape character"),
+        "{stderr:?}"
+    );
     Ok(())
 }
 
-/// #1615 must not disturb #1642: a decode-failure *key* is preserved as `""`
-/// on every route, streamed included, rather than raising.
-///
-/// This is the one asymmetry in #1615's fix and it is deliberate -- see
-/// `Undecodable` in `src/yaml/light.rs`. `keys`/`to_entries`/`length` all
-/// report such a key, so a streamed identity that raised on it would put the
-/// same document's answers back into disagreement, which is exactly what
-/// #1642 closed.
+/// #8511/#8801 (inverting #1615/#1642): an undecodable double-quoted mapping key is now rejected
+/// at parse time on every yq route, streamed and materialized alike, rather than emitting `""`.
 #[test]
 fn test_streamed_key_decode_failure_still_preserved_1615() -> Result<()> {
     let input = "\"a\\qb\": 1\nb: 2\n";
-    for (extra, expected) in [
-        // The default YAML target comes first: it is the most common
-        // invocation and the only one reaching `Undecodable::PreserveEmpty` in
-        // `write_yaml_field_key`. An earlier version of this test checked only
-        // the `-o json` rows below, which route through a different key arm --
-        // so the very behaviour it claimed to pin went unexercised, confirmed
-        // by that line reading zero hits in `cargo llvm-cov`.
-        (&[][..], "\"\": 1\nb: 2"),
-        // The DOM route keeps the key's double quotes now (#3601), as the streaming route does.
-        (&["--arg", "z", "y"][..], "\"\": 1\nb: 2"),
-        (&["-o", "json", "-I", "0"][..], r#"{"":1,"b":2}"#),
-        (
-            &["-o", "json", "-I", "0", "--arg", "z", "y"][..],
-            r#"{"":1,"b":2}"#,
-        ),
+    for extra in [
+        &[][..],
+        &["--arg", "z", "y"][..],
+        &["-o", "json", "-I", "0"][..],
+        &["-o", "json", "-I", "0", "--arg", "z", "y"][..],
     ] {
         let (output, stderr, exit_code) = run_yq_split(".", input, extra)?;
-        assert_eq!(exit_code, 0, "args {extra:?}, stderr: {stderr}");
-        assert_eq!(output.trim(), expected, "args {extra:?}");
+        assert_eq!(
+            (exit_code, output.as_str()),
+            (1, ""),
+            "args {extra:?}, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "args {extra:?}, stderr: {stderr}"
+        );
     }
     Ok(())
 }
@@ -42687,14 +42553,13 @@ fn test_streamed_truncation_does_not_weld_doc_separator_1615() -> Result<()> {
         "a streamed decode failure stops the run, matching real yq: {output:?}"
     );
 
-    // #355 is untouched where it was designed. Its guarantee -- a bad value
-    // does not cost you the good documents around it -- lives on the
-    // *materializing* route, which writes nothing partial and still continues:
-    let (output, _, exit_code) = run_yq_split(".", input, &["--arg", "z", "y"])?;
-    assert_eq!(exit_code, 1);
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time on the
+    // materializing route too (matching real yq), so nothing reaches stdout.
+    let (output, stderr, exit_code) = run_yq_split(".", input, &["--arg", "z", "y"])?;
+    assert_eq!((exit_code, output.as_str()), (1, ""), "{stderr}");
     assert!(
-        output.contains("c: 3"),
-        "the materializing route must still reach the second document: {output:?}"
+        stderr.contains("found unknown escape character"),
+        "{stderr:?}"
     );
 
     // ...but an error the program raises ends the run, as yq's does (#2810): the
@@ -42764,10 +42629,14 @@ fn test_streamed_decode_failure_in_fanout_arms_1615() -> Result<()> {
         ("map(.)", &[][..]),                        // stream_sequence_yaml
         ("map(.)", &["-o", "json", "-I", "0"][..]), // stream_sequence_json
     ] {
-        let (_, stderr, exit_code) = run_yq_split(filter, input, extra)?;
-        assert_eq!(exit_code, 1, "filter {filter:?} args {extra:?}: {stderr}");
+        let (output, stderr, exit_code) = run_yq_split(filter, input, extra)?;
+        assert_eq!(
+            (exit_code, output.as_str()),
+            (1, ""),
+            "filter {filter:?} args {extra:?}: {stderr}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "filter {filter:?} args {extra:?}, stderr: {stderr}"
         );
     }
@@ -43716,38 +43585,29 @@ fn test_path_context_cursor_walk_skips_an_undecodable_sibling_2168() -> Result<(
     Ok(())
 }
 
-/// #2168, yq mode: the same rule, reached through `succinctly yq` rather than
-/// `succinctly jq`, since the walk is one generic implementation shared by
-/// both modes (ADR-0018 rule 2's shared-builtin hazard -- a change verified
-/// in one mode has to be verified in the other).
-///
-/// **Diverges from yq, deliberately:** real yq v4.53.3 rejects this document
-/// while *scanning* it (`found invalid Unicode character escape code`), so
-/// these rows used to match its outcome and no longer do. It rejects `.d`
-/// too, which succinctly has always answered, so the choice was between
-/// diverging uniformly and diverging by spelling; recorded in
-/// `docs/compliance/jq/limitations.md`.
+/// #2168/#8801: in yq mode, an invalid double-quoted YAML escape (`"\ud800"`) is now rejected at
+/// parse time for every query, matching real yq v4.53.3 (jq mode keeps lazy validation in
+/// `test_path_context_cursor_walk_skips_an_undecodable_sibling_2168` above).
 #[test]
 fn test_path_context_walk_skips_an_undecodable_sibling_yq_mode_2168() -> Result<()> {
     let doc = "a: \"\\ud800\"\nd:\n  e: 5\n";
     let args = ["-o=json", "-I=0"];
 
-    for (filter, want) in [
-        (".d.e | key", r#""e""#),
-        (".d.e | path", r#"["d","e"]"#),
-        (".d.e | parent", r#"{"e":5}"#),
-        (".d", r#"{"e":5}"#),
+    for filter in [
+        ".d.e | key",
+        ".d.e | path",
+        ".d.e | parent",
+        ".d",
+        ".a",
+        ".a | length",
+        "sort_by(.d) | length",
     ] {
-        let (out, code) = run_yq_stdin(filter, doc, &args)?;
-        assert_eq!(code, 0, "`{filter}`: {out:?}");
-        assert_eq!(out.trim(), want, "`{filter}`");
-    }
-
-    // Reading the undecodable scalar still raises, and so does the gate the
-    // sort family keeps -- the two halves of the #2168 decision, side by side.
-    for filter in [".a", ".a | length", "sort_by(.d) | length"] {
-        let (out, code) = run_yq_stdin(filter, doc, &args)?;
-        assert_ne!(code, 0, "`{filter}` must raise: {out:?}");
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &args)?;
+        assert_eq!((code, out.as_str()), (1, ""), "`{filter}`: stderr={err:?}");
+        assert!(
+            err.contains("found unknown escape character"),
+            "`{filter}`: stderr={err:?}"
+        );
     }
 
     Ok(())
@@ -47133,25 +46993,23 @@ const IDENTITY_PASS_ROWS_2416: &[(&str, &str)] = &[
 /// in `jq_cli_tests.rs`.
 #[test]
 fn test_parent_then_length_stays_on_cursor_2574() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode.
     let doc = "users:\n  - id: 0\n  - id: \"\\ud800\"\n";
     let args = ["-o=json", "-I0"];
-    let (out, err, code) = run_yq_stdin_with_stderr(".users | length", doc, &args)?;
-    assert_eq!((code, out.trim_end()), (0, "2"), "baseline: {err}");
-    for (filter, want) in [
-        (".users[0] | parent | length", "2"),
-        (".users[0] | parent | parent | length", "1"),
-        (".users[0] | parent | keys", "[0,1]"),
+    for filter in [
+        ".users | length",
+        ".users[0] | parent | length",
+        ".users[0] | parent | parent | length",
+        ".users[0] | parent | keys",
+        ".users[0] | parent | map(.id)",
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &args)?;
-        assert_eq!(code, 0, "`{filter}`: {out:?} {err}");
-        assert_eq!(out.trim_end(), want, "`{filter}`");
+        assert_eq!((code, out.as_str()), (1, ""), "`{filter}`: {err}");
+        assert!(
+            err.contains("found unknown escape character"),
+            "`{filter}` stderr: {err}"
+        );
     }
-    let (out, err, code) = run_yq_stdin_with_stderr(".users[0] | parent | map(.id)", doc, &args)?;
-    assert_ne!(code, 0, "control must fail to decode: {out:?}");
-    assert!(
-        err.contains("invalid escape sequence"),
-        "control stderr: {err}"
-    );
     Ok(())
 }
 
@@ -57660,45 +57518,60 @@ fn test_postfix_on_string_or_number_literal_is_jq_mode_only_2741() -> Result<()>
 #[test]
 fn test_truthiness_probes_validate_nothing_2692() -> Result<()> {
     let deep200 = format!("{}1{}\n", "[".repeat(100), "]".repeat(100));
-    // (label, document)
-    let corpus: &[(&str, &str)] = &[
-        ("decode failure, mapping value", "a: \"bad\\q\"\n"),
-        ("decode failure, in flow sequence", "a: [\"bad\\q\"]\n"),
+    // (label, document, expected_exit)
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode (exit 1
+    // for every probe, agreeing with `empty`), while all valid YAML documents stay exit 0.
+    let corpus: &[(&str, &str, i32)] = &[
+        ("decode failure, mapping value", "a: \"bad\\q\"\n", 1),
+        ("decode failure, in flow sequence", "a: [\"bad\\q\"]\n", 1),
         (
             "decode failure, anchored container (root walk reaches the anchor)",
             "a: &a [\"bad\\q\"]\nb: *a\n",
+            1,
         ),
         (
             "decode failure, anchored scalar",
             "a: &a \"bad\\q\"\nb: *a\n",
+            1,
         ),
-        ("decode failure, block sequence", "- \"bad\\q\"\n"),
-        ("decode failure, root scalar", "\"bad\\q\"\n"),
+        ("decode failure, block sequence", "- \"bad\\q\"\n", 1),
+        ("decode failure, root scalar", "\"bad\\q\"\n", 1),
         (
             "decode failure, nested mapping",
             "a:\n  b:\n    c: \"bad\\q\"\n",
+            1,
         ),
-        ("decode failure, explicitly tagged", "a: !!int \"bad\\q\"\n"),
+        (
+            "decode failure, explicitly tagged",
+            "a: !!int \"bad\\q\"\n",
+            1,
+        ),
         (
             "#1642 colliding undecodable keys (JSON syntax)",
             "{\"\\ud800\":1,\"\\ud800\":2}",
+            1,
         ),
         (
             "#1642 single undecodable key (JSON syntax)",
             "{\"\\ud800\": 1, \"b\": 2}",
+            1,
         ),
-        ("#1194 shape is a valid YAML mapping", "{123: 1}"),
-        ("JSON structural error is a valid plain scalar", "[xyz123]"),
-        ("JSON trailing comma is valid YAML flow", "[1,]"),
+        ("#1194 shape is a valid YAML mapping", "{123: 1}", 0),
+        (
+            "JSON structural error is a valid plain scalar",
+            "[xyz123]",
+            0,
+        ),
+        ("JSON trailing comma is valid YAML flow", "[1,]", 0),
         // `[,]` is not here: it is not valid YAML flow (#2886), and yq
         // rejects it before any filter runs, `1+1` included.
-        ("duplicate keys (valid)", "a: 1\na: 2\n"),
-        ("flow trailing comma", "a: [1,]\n"),
-        ("flow mapping trailing comma", "a: {b: 1,}\n"),
-        ("deep, within the guard", deep200.as_str()),
-        ("null root", "null\n"),
-        ("false root", "false\n"),
-        ("well-formed", "a: [1, {b: c}]\n"),
+        ("duplicate keys (valid)", "a: 1\na: 2\n", 0),
+        ("flow trailing comma", "a: [1,]\n", 0),
+        ("flow mapping trailing comma", "a: {b: 1,}\n", 0),
+        ("deep, within the guard", deep200.as_str(), 0),
+        ("null root", "null\n", 0),
+        ("false root", "false\n", 0),
+        ("well-formed", "a: [1, {b: c}]\n", 0),
     ];
     // #2173 moved the closed terms out of this list -- see the jq twin's
     // own comment -- and they are pinned separately below.
@@ -57736,14 +57609,14 @@ fn test_truthiness_probes_validate_nothing_2692() -> Result<()> {
         ("0 - 0", "0"),
         ("0 - 1", "-1"),
     ];
-    for (label, doc) in corpus {
+    for (label, doc, want_code) in corpus {
         let mut seen: Vec<(String, i32, String)> = Vec::new();
         for probe in probes {
             let (_stdout, stderr, code) = run_yq_stdin_with_stderr(probe, doc, &[])?;
             let first = stderr.lines().next().unwrap_or("").to_string();
             assert_eq!(
-                code, 0,
-                "[{label}] `{probe}`: exit {code}, want 0\nstderr: {stderr}"
+                code, *want_code,
+                "[{label}] `{probe}`: exit {code}, want {want_code}\nstderr: {stderr}"
             );
             seen.push((probe.to_string(), code, first));
         }
@@ -58021,38 +57894,30 @@ fn test_recurse_structural_descent_keeps_owned_and_absent_positions_3719() -> Re
 /// yq behaviour to match either way.
 #[test]
 fn test_and_or_no_longer_raise_anywhere_over_an_alias_fanout_2476_2692() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode for
+    // every filter, matching real yq.
     let doc = "a: &a [\"bad\\qc\"]\nb: *a\n";
 
-    // Every position, both spellings. #2476 made the *alias* position answer
-    // by inheriting #1804's short-circuit (the walk stopped at an alias);
-    // #2173 made the *closed* spelling answer everywhere (it reads nothing);
-    // #2692 removed the walk, so the remaining split -- `. and true`
-    // answering at `.b` and raising at `.a`, for two names of one node --
-    // is gone too.
     for filter in [
-        // Reads `.`'s truthiness. Raised at the anchor and at the root until
-        // #2692; `is_falsy` decodes nothing, so all three answer now.
         ".b | (. and true)",
         ".b | (false or .)",
         ".a | (. and true)",
         ". and true",
-        // Reads nothing at all -- #2173's rows, answering since then.
         "true and true",
         ".a | (true and true)",
         ".b | (true and true)",
+        ".b[0]",
+        ".a",
+        ".a[0]",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(code, 0, "`{filter}` -- stderr: {stderr:?}");
-        assert_eq!(stdout.trim(), "true", "`{filter}` -- stderr: {stderr:?}");
-    }
-
-    // What still raises, and the only thing that does: actually reading the
-    // value, through the alias or at the anchor.
-    for filter in [".b[0]", ".a", ".a[0]"] {
-        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_ne!(code, 0, "`{filter}` -- stderr: {stderr:?}");
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "`{filter}` -- stderr: {stderr}"
         );
     }
@@ -58117,9 +57982,8 @@ fn test_not_over_alias_fanout_completes_2476() -> Result<()> {
 /// v4.53.3), so there is no yq behaviour to match either way.
 #[test]
 fn test_not_no_longer_raises_anywhere_over_an_alias_2476_2692() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode.
     let container_doc = "a: &a [\"bad\\qc\"]\nb: *a\n";
-    // #1804 scoped its short-circuit to a container target; a bare scalar
-    // one was excluded, so `.b | not` raised here until #2692.
     let scalar_doc = "a: &a \"bad\\qc\"\nb: *a\n";
 
     for (doc, label) in [
@@ -58128,21 +57992,27 @@ fn test_not_no_longer_raises_anywhere_over_an_alias_2476_2692() -> Result<()> {
     ] {
         for filter in [".b | not", ".a | not", "not"] {
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-            assert_eq!(code, 0, "[{label}] `{filter}` -- stderr: {stderr:?}");
             assert_eq!(
-                stdout.trim(),
-                "false",
+                (code, stdout.as_str()),
+                (1, ""),
                 "[{label}] `{filter}` -- stderr: {stderr:?}"
+            );
+            assert!(
+                stderr.contains("found unknown escape character"),
+                "[{label}] `{filter}` -- stderr: {stderr}"
             );
         }
     }
 
-    // Materializing still raises, through the alias and at the anchor.
     for filter in [".b[0]", ".a"] {
-        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, container_doc, &[])?;
-        assert_ne!(code, 0, "`{filter}` -- stderr: {stderr:?}");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, container_doc, &[])?;
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "`{filter}` -- stderr: {stderr}"
         );
     }
@@ -58330,47 +58200,31 @@ fn test_any_all_reject_non_arrays_in_yq_mode_2476() -> Result<()> {
 /// Recorded in `docs/compliance/yq/limitations.md` under #1804.
 #[test]
 fn test_any_all_no_longer_raise_on_decode_failure_behind_a_container_alias_2476() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode.
     let doc = "a: &a [\"bad\\qc\"]\nb: *a\n";
-
-    // `.b` is an alias to a container: the walk stops at it, and the scan
-    // reads the one element's truthiness without decoding it.
-    for (filter, want) in [(".b | any", "true"), (".b | all", "true")] {
+    for filter in [".b | any", ".b | all", ".a | any", ".a | all", ".b[0]"] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(code, 0, "`{filter}` -- stderr: {stderr:?}");
-        assert_eq!(stdout.trim(), want, "`{filter}` -- stderr: {stderr:?}");
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "`{filter}` -- stderr: {stderr}"
+        );
     }
 
-    // Since #2692 the anchor position answers too. It is not an alias, so
-    // the old walk descended into its element and decoded the string; with
-    // the walk gone, scanning the element's truthiness reads nothing there
-    // either, and the alias/anchor distinction disappears.
-    for (filter, want) in [(".a | any", "true"), (".a | all", "true")] {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(code, 0, "`{filter}` -- stderr: {stderr:?}");
-        assert_eq!(stdout.trim(), want, "`{filter}` -- stderr: {stderr:?}");
-    }
-
-    // Materializing through the alias still raises.
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".b[0]", doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
-    assert!(
-        stderr.contains("invalid escape sequence"),
-        "stderr: {stderr}"
-    );
-
-    // The scalar-alias sibling still raises, and #2692 did not change it --
-    // but the reason is worth stating, because it is no longer #1804's
-    // container/scalar scoping. `any` on a *scalar* takes yq mode's "only
-    // supports arrays" rejection, and building that diagnostic materializes
-    // the value (`decode_failure_or`), where the decode failure wins
-    // (#1620/#1989). It raises because something materialized it, which is
-    // the surviving rule rather than an exception to it.
     let scalar_doc = "a: &a \"bad\\qc\"\nb: *a\n";
     for filter in [".b | any", ".b | all"] {
-        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, scalar_doc, &[])?;
-        assert_ne!(code, 0, "`{filter}` -- stderr: {stderr:?}");
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, scalar_doc, &[])?;
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "`{filter}` -- stderr: {stderr}"
         );
     }
@@ -58641,40 +58495,26 @@ fn test_alternative_review_gaps_2782() -> Result<()> {
 /// to match either way.
 #[test]
 fn test_alternative_no_longer_raises_through_a_container_alias_2476() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode.
     let doc = "a: &a [\"bad\\qc\"]\nb: *a\n";
+    for filter in [".b | (. // 1) | length", ".a | (. // 1)", ".b[0]"] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (code, stdout.as_str()),
+            (1, ""),
+            "`{filter}` -- stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "`{filter}` -- stderr: {stderr}"
+        );
+    }
 
-    // The alias position: the walk stops at the alias, so the array is
-    // truthy and answers for itself. This is the row that changed (exit 1
-    // before, exit 0 now).
-    // `length` of the alias node itself is 0 in yq (#7111).
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".b | (. // 1) | length", doc, &[])?;
-    assert_eq!(code, 0, "stderr: {stderr:?}");
-    assert_eq!(stdout.trim(), "0", "stderr: {stderr:?}");
-
-    // Visiting the anchor itself still raises.
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".a | (. // 1)", doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
-    assert!(
-        stderr.contains("invalid escape sequence"),
-        "stderr: {stderr}"
-    );
-
-    // Materializing through the alias still raises.
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".b[0]", doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
-    assert!(
-        stderr.contains("invalid escape sequence"),
-        "stderr: {stderr}"
-    );
-
-    // The scalar-alias sibling: `.b`'s target is a bare scalar, not a
-    // container, so #1804's short-circuit does not apply and `//` still
-    // raises there.
     let scalar_doc = "a: &a \"bad\\qc\"\nb: *a\n";
-    let (_, stderr, code) = run_yq_stdin_with_stderr(".b | (. // 1)", scalar_doc, &[])?;
-    assert_ne!(code, 0, "stderr: {stderr:?}");
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(".b | (. // 1)", scalar_doc, &[])?;
+    assert_eq!((code, stdout.as_str()), (1, ""), "stderr: {stderr:?}");
     assert!(
-        stderr.contains("invalid escape sequence"),
+        stderr.contains("found unknown escape character"),
         "stderr: {stderr}"
     );
 
@@ -59180,18 +59020,16 @@ fn test_yq_map_scalar_passthrough_feeds_one_item_arms_2103() -> Result<()> {
     assert_eq!(code, 0, "stderr: {stderr:?}");
     assert_eq!(stdout, "1\n5\nc\n", "stdout: {stdout:?}");
 
-    // `eval_index_expr`'s key-generator sink, `GenericItem::One(v)` arm:
-    // the computed key `.bad | map(.)` passes an undecodable scalar
-    // (unpaired UTF-16 surrogate) through unread, and only fails once
-    // `to_owned_key_shape` tries to actually use it as an index.
+    // #8801: invalid double-quoted YAML escapes (including lone surrogates) are now rejected at
+    // parse time in yq mode.
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(
         ".arr[(.bad | map(.))]",
         "{\"arr\":[1,2],\"bad\": \"\\ud800\"}",
         &[],
     )?;
-    assert_eq!(code, 1, "stdout: {stdout:?} stderr: {stderr:?}");
+    assert_eq!((code, stdout.as_str()), (1, ""), "stderr: {stderr:?}");
     assert!(
-        stderr.contains("invalid escape sequence"),
+        stderr.contains("found unknown escape character"),
         "stderr: {stderr}"
     );
 
@@ -60639,24 +60477,24 @@ fn range_bounds_see_uncollapsed_duplicate_keys_2698() -> Result<()> {
 /// filter; `range` is `--jq-extensions` surface here (#1512).
 #[test]
 fn range_bounds_validate_only_what_they_read_2698() -> Result<()> {
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode.
     let doc = "a: \"bad\\q\"\nb: 5\n";
     let args = ["-o=json", "-I=0", "--jq-extensions"];
-    for (filter, want) in [
-        ("[range(length)]", "[0,1]"),
-        ("[limit(2; range(length))]", "[0,1]"),
+    for filter in [
+        "[range(length)]",
+        "[limit(2; range(length))]",
+        ".a",
+        "[range(.a|length)]",
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &args)?;
         assert_eq!(
-            (stdout.trim(), code),
-            (want, 0),
-            "#2698: `{filter}` -- stderr: {stderr:?}"
+            (stdout.as_str(), code),
+            ("", 1),
+            "#2698/#8801: `{filter}` -- stderr: {stderr:?}"
         );
-    }
-    for filter in [".a", "[range(.a|length)]"] {
-        let (_, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &args)?;
-        assert_ne!(
-            code, 0,
-            "#2698: `{filter}` must still raise -- stderr: {stderr:?}"
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "#2698/#8801: `{filter}` -- stderr: {stderr:?}"
         );
     }
     Ok(())
@@ -60841,8 +60679,9 @@ fn test_yq_sort_keys_raises_on_decode_failure_2855() -> Result<()> {
     let input = "bad: \"a\\qb\"\nkeep: 5\n";
     let (_out, stderr, code) = run_yq_stdin_with_stderr("sort_keys(.)", input, &[])?;
     assert_ne!(code, 0, "stderr={stderr:?}");
+    // #8801: rejected at parse time in yq mode.
     assert!(
-        stderr.contains("invalid escape sequence"),
+        stderr.contains("found unknown escape character"),
         "stderr={stderr:?}"
     );
     Ok(())
@@ -62286,7 +62125,7 @@ mod yq_text_equality_2785 {
 /// recorded spelling residual (`OwnedValue::Null` has no spelling, the same
 /// class as `~ | tostring`), so those pin `null`.
 mod typed_key_node_2785 {
-    use super::{run_jq_stdin, run_yq_stdin};
+    use super::{run_jq_stdin, run_yq_stdin, run_yq_stdin_with_stderr};
     use anyhow::Result;
 
     /// The issue's own document: one key per scalar type, a quoted `"2"`
@@ -62625,19 +62464,20 @@ mod typed_key_node_2785 {
         Ok(())
     }
 
-    /// An undecodable key keeps echoing its raw-byte fallback (#1247/#1642)
-    /// rather than being retyped or raised on.
+    /// #8511/#8801 (inverting #2785's `#1642` fallback pin): an undecodable double-quoted YAML key
+    /// is now rejected at parse time in yq mode instead of echoing `""`.
     #[test]
     fn an_undecodable_key_keeps_its_fallback_2785() -> Result<()> {
-        // `\q` is not a YAML escape, so the key's bytes do not decode and
-        // it displays as `""` on every route, exactly as before #2785; the
-        // typed key beside it is unaffected.
         const BAD: &str = "\"a\\q\": 1\n1: 2\n";
-        check(&[
-            ("keys", BAD, JSON, "[\"\",1]\n"),
-            ("[.[] | key]", BAD, JSON, "[\"\",1]\n"),
-            ("to_entries | map(.key)", BAD, JSON, "[\"\",1]\n"),
-        ])
+        for filter in ["keys", "[.[] | key]", "to_entries | map(.key)"] {
+            let (out, err, code) = run_yq_stdin_with_stderr(filter, BAD, JSON)?;
+            assert_eq!((code, out.as_str()), (1, ""), "`{filter}`: stderr={err:?}");
+            assert!(
+                err.contains("found unknown escape character"),
+                "`{filter}`: stderr={err:?}"
+            );
+        }
+        Ok(())
     }
 
     /// #2804's own review regression: an earlier draft of #2785 retyped
@@ -65091,11 +64931,12 @@ fn test_yq_json_sourced_surrogate_escapes_decode_like_go_3589() -> Result<()> {
 
     // A YAML document's surrogate escape is an error in yq (go-yaml: "found
     // invalid Unicode character escape code"), a pair and a lone half alike.
+    // #8801: rejected at parse time in yq mode.
     for doc in ["a: \"\\ud83d\\ude00\"\n", "a: \"\\ud83d\"\n"] {
         let (_, stderr, code) = run_yq_stdin_with_stderr(".a", doc, &[])?;
         assert_eq!(code, 1, "{doc:?}");
         assert!(
-            stderr.contains("invalid escape sequence"),
+            stderr.contains("found unknown escape character"),
             "{doc:?}: {stderr:?}"
         );
     }
@@ -70001,13 +69842,10 @@ fn test_path_try_keeps_its_route_in_yq_mode_4412() -> Result<()> {
             "{filter}: the duplicate key is collapsed"
         );
     }
-    // The undecodable string still stops `try`, which materializes; the walk behind `?` never
-    // reads it.
+    // #8801: invalid double-quoted YAML escapes are now rejected at parse time in yq mode for both
+    // `path(.d?)` and `path(try .d)`.
     let bad = "a: \"\\ud800\"\nd: 5\n";
-    assert_eq!(
-        run_yq_stdin("path(.d?)", bad, &args)?,
-        ("[\"d\"]\n".to_string(), 0)
-    );
+    assert_eq!(run_yq_stdin("path(.d?)", bad, &args)?, (String::new(), 1));
     assert_eq!(run_yq_stdin("path(try .d)", bad, &args)?.1, 1);
     Ok(())
 }

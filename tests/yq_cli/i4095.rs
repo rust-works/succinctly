@@ -252,24 +252,22 @@ fn test_recurse_cond_null_and_bool_verdicts_agree_with_the_general_route_4095() 
     Ok(())
 }
 
-/// A comparison of a container with a literal is decided by the node being a container, so it does
-/// not decode the container: an undecodable string inside a subtree the walk stops short of is not
-/// raised (the general route copies the container to compare it, and raises). jq 1.7.1 rejects such
-/// a document at parse time, so there is no reference answer (ADR-0018: performance decides).
+/// #8801: invalid double-quoted YAML escapes are rejected at parse time in yq mode, so both
+/// spellings now refuse `doc` with `found unknown escape character` (matching yq v4.53.3).
 #[test]
 fn test_recurse_cond_comparing_a_container_does_not_decode_it_4095() -> Result<()> {
     let doc = "a:\n  b: \"bad\\q\"\nz: 5\n";
-    assert_eq!(
-        run("[limit(2; recurse(.[]?; . != null)) | path]", doc)?,
-        r#"[[],["a"]]"#
-    );
-    let (_, stderr, code) = run_yq_stdin_with_stderr(
+    for filter in [
+        "[limit(2; recurse(.[]?; . != null)) | path]",
         "[limit(2; recurse(.[]?; . | (. != null))) | path]",
-        doc,
-        ARGS,
-    )?;
-    assert_ne!(code, 0);
-    assert!(stderr.contains("invalid escape"), "{stderr:?}");
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, ARGS)?;
+        assert_eq!((code, stdout.as_str()), (1, ""), "`{filter}`: {stderr:?}");
+        assert!(
+            stderr.contains("found unknown escape character"),
+            "`{filter}`: {stderr:?}"
+        );
+    }
     Ok(())
 }
 
