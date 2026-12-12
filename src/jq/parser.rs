@@ -1356,6 +1356,137 @@ fn yq_backslash_run_starts_interpolation(n: usize) -> bool {
     n >= 1 && (n / 2) % 2 == 0
 }
 
+/// Find the byte offset (relative to `rest`, which starts immediately after `\(`) of the closing
+/// `)` of a yq interpolation slot, counting nested parentheses and applying #7105's backslash
+/// rules up to the first unescaped `"` or EOF.
+///
+/// Returns `Ok(close_offset)` when `depth` returns to 0 at `rest.as_bytes()[close_offset] == b')'`,
+/// or `Err(stop_offset)` when an unescaped `"` (at `stop_offset`) or EOF (`stop_offset == rest.len()`)
+/// is reached while `depth > 0`.
+fn yq_scan_interpolation_slot_end(rest: &str) -> Result<usize, usize> {
+    let bytes = rest.as_bytes();
+    let mut depth = 1usize;
+    let mut j = 0usize;
+    while j < bytes.len() && bytes[j] != b'"' {
+        match bytes[j] {
+            // A run of backslashes is read with the character after it (#7105). A `"`
+            // after an odd run does not end the slot. A `(` counts as an open
+            // whatever precedes it, so the `\(` of a nested `\(z\(1)` is one. A `)`
+            // counts as a close unless the run, collapsed once (`ceil(n / 2)`), is odd:
+            // `\)` and `\\)` do not close a slot, `\\\)` does.
+            b'\\' => {
+                let run_start = j;
+                while j < bytes.len() && bytes[j] == b'\\' {
+                    j += 1;
+                }
+                let run = j - run_start;
+                match bytes.get(j) {
+                    Some(b'"') if run % 2 == 1 => {}
+                    Some(b'"') | None => continue,
+                    Some(b'(') => depth += 1,
+                    Some(b')') if run.div_ceil(2) % 2 == 0 => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(j);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Err(j)
+}
+
+/// Find the byte offset (relative to `rest`, which starts immediately after `\(`) of the closing
+/// `)` of a yq `--jq-extensions` interpolation slot (#8472). Respects nested `"..."` string
+/// literals and nested `\(...)` interpolations inside them so jq-syntax slots such as
+/// `"\("a)b")"` and `"\("a \(.b | first)")"` find the matching outer `)`.
+fn yq_scan_jq_ext_slot_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    // `false` = inside `(...)` / `\(... )`, `true` = inside a nested `"..."` string literal.
+    let mut stack = alloc::vec![false];
+    let mut j = 0usize;
+    while j < bytes.len() {
+        let in_string = *stack.last()?;
+        if in_string {
+            match bytes[j] {
+                b'\\' => {
+                    let run_start = j;
+                    while j < bytes.len() && bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    let run = j - run_start;
+                    match bytes.get(j) {
+                        Some(b'"') if run % 2 == 1 => j += 1,
+                        Some(b'(') if yq_backslash_run_starts_interpolation(run) => {
+                            stack.push(false);
+                            j += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                b'"' => {
+                    stack.pop();
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        } else {
+            match bytes[j] {
+                b'\\' => {
+                    let run_start = j;
+                    while j < bytes.len() && bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    let run = j - run_start;
+                    match bytes.get(j) {
+                        Some(b'"') if run % 2 == 1 => j += 1,
+                        Some(b'(') => {
+                            stack.push(false);
+                            j += 1;
+                        }
+                        Some(b')') if run.div_ceil(2) % 2 == 0 => {
+                            stack.pop();
+                            if stack.is_empty() {
+                                return Some(j);
+                            }
+                            j += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                b'"' => {
+                    stack.push(true);
+                    j += 1;
+                }
+                b'(' => {
+                    stack.push(false);
+                    j += 1;
+                }
+                b')' => {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(j);
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+    }
+    None
+}
+
 /// Whether every interpolation of the yq string literal whose text starts at `rest` (just past its
 /// opening quote) is closed (#7063).
 ///
@@ -1378,57 +1509,21 @@ fn yq_string_interpolations_are_closed(rest: &str) -> bool {
                 let run = i - run_start;
                 match bytes.get(i) {
                     Some(b'(') if yq_backslash_run_starts_interpolation(run) => {
-                        let mut depth = 1usize;
-                        let mut j = i + 1;
-                        while j < bytes.len() && bytes[j] != b'"' {
-                            match bytes[j] {
-                                // A run of backslashes is read with the character after it (#7105). A `"`
-                                // after an odd run does not end the slot. A `(` counts as an open
-                                // whatever precedes it, so the `\(` of a nested `\(z\(1)` is one. A `)`
-                                // counts as a close unless the run, collapsed once (`ceil(n / 2)`), is odd:
-                                // `\)` and `\\)` do not close a slot, `\\\)` does.
-                                b'\\' => {
-                                    let run_start = j;
-                                    while j < bytes.len() && bytes[j] == b'\\' {
-                                        j += 1;
-                                    }
-                                    let run = j - run_start;
-                                    match bytes.get(j) {
-                                        Some(b'"') if run % 2 == 1 => {}
-                                        Some(b'"') | None => continue,
-                                        Some(b'(') => depth += 1,
-                                        Some(b')') if run.div_ceil(2) % 2 == 0 => {
-                                            depth -= 1;
-                                            if depth == 0 {
-                                                break;
-                                            }
-                                        }
-                                        Some(_) => {}
-                                    }
-                                }
-                                b'(' => depth += 1,
-                                b')' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
+                        match yq_scan_interpolation_slot_end(&rest[i + 1..]) {
+                            Ok(rel_close) => i = i + 1 + rel_close + 1,
+                            Err(rel_stop) => {
+                                let j = i + 1 + rel_stop;
+                                // The slot ended at a `"`. When a term follows it directly (`"\("x")"`) that
+                                // is a string literal inside a slot, jq syntax that yq's lexer rejects, so the
+                                // string is not read as text here: the slot is parsed and refused (#5452).
+                                let after = rest.get(j + 1..).unwrap_or("").trim_start();
+                                let juxtaposed = bytes.get(j) == Some(&b'"')
+                                    && after.chars().next().is_some_and(|c| {
+                                        c.is_alphanumeric() || matches!(c, '_' | '$' | '"')
+                                    });
+                                return juxtaposed || bytes.get(j).is_none();
                             }
-                            j += 1;
                         }
-                        if depth != 0 {
-                            // The slot ended at a `"`. When a term follows it directly (`"\("x")"`) that
-                            // is a string literal inside a slot, jq syntax that yq's lexer rejects, so the
-                            // string is not read as text here: the slot is parsed and refused (#5452).
-                            let after = rest.get(j + 1..).unwrap_or("").trim_start();
-                            let juxtaposed = bytes.get(j) == Some(&b'"')
-                                && after.chars().next().is_some_and(|c| {
-                                    c.is_alphanumeric() || matches!(c, '_' | '$' | '"')
-                                });
-                            return juxtaposed || bytes.get(j).is_none();
-                        }
-                        i = j + 1;
                     }
                     // An odd run escapes the quote after it.
                     Some(b'"') if run % 2 == 1 => i += 1,
@@ -5587,32 +5682,133 @@ impl<'a> Parser<'a> {
         parts: &mut Vec<StringPart>,
         current_literal: &mut String,
     ) -> Result<(), ParseError> {
+        if self.mode == ParserMode::Yq {
+            return self.parse_yq_interpolation_slot(parts, current_literal);
+        }
         // Save current literal if any
         if !current_literal.is_empty() {
             parts.push(StringPart::Literal(core::mem::take(current_literal)));
         }
-        // Parse the expression inside \(...). yq parses a slot on its own, so no operator
-        // outside it is short of a `-` inside (#8048).
         self.interp_depth += 1;
-        let outer_owner = self.yq_minus_owner.take();
         let expr = self.parse_expr();
-        self.yq_minus_owner = outer_owner;
         self.interp_depth -= 1;
         let expr = expr?;
         self.skip_ws();
         self.expect(')')?;
-        // #6092: yq writes a mapping or sequence into a string as its YAML text, in
-        // the style the node was written in, which is what its `to_string` makes
-        // (`I {an: apple}`), where jq's interpolation is `tostring`'s JSON text. A
-        // scalar reads the same either way. Spelled as the pipe the format prefix
-        // makes (`@base64 "\(.)"`), so the slot's cursor reaches `to_string` and
-        // its flow style is seen; yq has no format-prefixed string to clash with.
-        let expr = if self.mode == ParserMode::Yq {
-            Expr::Pipe(vec![expr, Expr::Builtin(Builtin::ToString)].into())
-        } else {
-            expr
-        };
         parts.push(StringPart::Expr(Box::new(expr)));
+        Ok(())
+    }
+
+    /// yq mode's `\(expr)` slot (#8472): yq lexes and parses an interpolation slot lazily, only
+    /// when the enclosing string is evaluated, so a closed slot whose expression yq's lexer,
+    /// parser or tree builder refuses (`"\(.a | first)"`, `"\(-.a)"`, `"\(if)"`, `"\(1 +)"`) is
+    /// never refused behind a short-circuit (`.[0] // ...`, `true or ...`, `false and ...`).
+    ///
+    /// Finds the slot's closing `)` up front, parses the slice in an isolated sub-`Parser` so no
+    /// dirty parser state can leak on failure, and stores any refusal as an `Expr::Error` part
+    /// that raises only when the string is built. When no matching `)` exists before an unescaped
+    /// `"` or EOF (e.g. #5452's `"\("x")"` without `--jq-extensions`, or an unterminated string),
+    /// falls back to the inline parse so those outer syntax errors stay immediate.
+    fn parse_yq_interpolation_slot(
+        &mut self,
+        parts: &mut Vec<StringPart>,
+        current_literal: &mut String,
+    ) -> Result<(), ParseError> {
+        if !current_literal.is_empty() {
+            parts.push(StringPart::Literal(core::mem::take(current_literal)));
+        }
+        let slot_start = self.pos;
+        let close_rel = if self.jq_extensions {
+            yq_scan_jq_ext_slot_end(&self.input[slot_start..])
+        } else {
+            yq_scan_interpolation_slot_end(&self.input[slot_start..]).ok()
+        };
+        let Some(rel_close) = close_rel else {
+            // Unclosed slot or unescaped `"` inside slot (#5452 / #7105): let the inline parse
+            // report the outer syntax / `--jq-extensions` error immediately.
+            self.interp_depth += 1;
+            let outer_owner = self.yq_minus_owner.take();
+            let expr = self.parse_expr();
+            self.yq_minus_owner = outer_owner;
+            self.interp_depth -= 1;
+            let expr = expr?;
+            self.skip_ws();
+            self.expect(')')?;
+            let expr = Expr::Pipe(vec![expr, Expr::Builtin(Builtin::ToString)].into());
+            parts.push(StringPart::Expr(Box::new(expr)));
+            return Ok(());
+        };
+
+        let slot_end = slot_start + rel_close;
+        let slot_raw = &self.input[slot_start..slot_end];
+        self.pos = slot_end + 1;
+
+        let mut sub = Parser::with_mode_extensions_and_extra_defs(
+            slot_raw,
+            ParserMode::Yq,
+            self.jq_extensions,
+            &self.shadowable_defs,
+        );
+        sub.interp_depth = self.interp_depth + 1;
+        sub.expr_depth = self.expr_depth + 1;
+        sub.spell_tilde_keys = self.spell_tilde_keys;
+
+        sub.skip_ws();
+        let parsed = if sub.is_eof() {
+            // yq v4.53.3: an empty or whitespace/comment-only slot (`"\()"`, `"\(   )"`,
+            // `"\(# c\n)"`) evaluates as the empty expression, i.e. `.` (`Identity`).
+            Ok(Expr::Identity)
+        } else {
+            let result = sub.parse_expr().and_then(|expr| {
+                sub.skip_ws();
+                if sub.is_eof() {
+                    Ok(expr)
+                } else {
+                    Err(ParseError::new(
+                        format!("unexpected character '{}'", sub.peek().unwrap()),
+                        sub.pos,
+                    ))
+                }
+            });
+            sub.finish_all(result).map_err(first_error)
+        };
+
+        let slot_expr = match parsed {
+            Ok(expr) => {
+                self.call_sites
+                    .extend(sub.call_sites.into_iter().map(|mut s| {
+                        s.offset += slot_start;
+                        s
+                    }));
+                self.var_sites
+                    .extend(sub.var_sites.into_iter().map(|mut s| {
+                        s.offset += slot_start;
+                        s
+                    }));
+                self.break_sites
+                    .extend(sub.break_sites.into_iter().map(|mut s| {
+                        s.offset += slot_start;
+                        s
+                    }));
+                self.def_sites
+                    .extend(sub.def_sites.into_iter().map(|mut s| {
+                        s.offset += slot_start;
+                        s.end += slot_start;
+                        s
+                    }));
+                // #6092: yq writes a mapping or sequence into a string as its YAML text, in
+                // the style the node was written in, which is what its `to_string` makes
+                // (`I {an: apple}`), where jq's interpolation is `tostring`'s JSON text. A
+                // scalar reads the same either way. Spelled as the pipe the format prefix
+                // makes (`@base64 "\(.)"`), so the slot's cursor reaches `to_string` and
+                // its flow style is seen; yq has no format-prefixed string to clash with.
+                Expr::Pipe(vec![expr, Expr::Builtin(Builtin::ToString)].into())
+            }
+            Err(err) => Expr::Error(Some(Box::new(Expr::Literal(Literal::String(
+                err.message.into(),
+            ))))),
+        };
+        parts.push(StringPart::Expr(Box::new(slot_expr)));
         Ok(())
     }
 
@@ -21233,7 +21429,7 @@ mod tests {
 
         // `def` is gated at two sites: the program's leading definitions and a `def` inside an
         // expression. The probes above only start with one, so pin the nested one on its own.
-        for program in [". | def f: .; f", "(def f: .; f)", "\"\\(def f: 1; f)\""] {
+        for program in [". | def f: .; f", "(def f: .; f)"] {
             assert!(
                 parse_program_with_mode_and_extensions(program, ParserMode::Yq, false)
                     .is_err_and(|e| e.to_string().contains(GATE_MESSAGE)),
@@ -21244,6 +21440,32 @@ mod tests {
                 "`{program}` does not parse with --jq-extensions"
             );
         }
+        // #8472: inside a yq interpolation slot the gate refusal is deferred into the slot's
+        // `Expr::Error` so it raises only when the string is evaluated (yq lexes slots lazily).
+        let deferred =
+            parse_program_with_mode_and_extensions("\"\\(def f: 1; f)\"", ParserMode::Yq, false)
+                .expect("yq interpolation slot defers gate refusal to evaluation");
+        match deferred.expr {
+            Expr::StringInterpolation(parts) => match parts.as_slice() {
+                [StringPart::Expr(inner)] => match inner.as_ref() {
+                    Expr::Error(Some(msg)) => match msg.as_ref() {
+                        Expr::Literal(Literal::String(s)) => assert!(
+                            s.contains(GATE_MESSAGE),
+                            "deferred slot error did not carry gate message: {s:?}"
+                        ),
+                        other => panic!("expected literal gate message, got {other:?}"),
+                    },
+                    other => panic!("expected deferred Expr::Error, got {other:?}"),
+                },
+                other => panic!("expected single deferred slot, got {other:?}"),
+            },
+            other => panic!("expected StringInterpolation, got {other:?}"),
+        }
+        assert!(
+            parse_program_with_mode_and_extensions("\"\\(def f: 1; f)\"", ParserMode::Yq, true)
+                .is_ok(),
+            "`\"\\(def f: 1; f)\"` does not parse with --jq-extensions"
+        );
 
         // A continuation word is reachable only through its opener, so the opener has to be gated
         // (and the full form has to parse once the flag is on, or the word is dead surface).
