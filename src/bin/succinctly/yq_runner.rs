@@ -16454,24 +16454,21 @@ fn emit_yaml_value_at_depth(
                             // the `:` is padded out to that column; `val_indent` is the key's
                             // column rounded up to a multiple of the step, which can leave less
                             // than the one space `: ` needs (`-I 3` below a sequence item), and
-                            // the entry then starts on the next line, as yq's does.
+                            // under `--tab` space padding cannot align with `\t` continuations
+                            // (#8797), so in either case the entry starts on the next line.
                             let room = val_indent.len().saturating_sub(indent.len());
                             if is_explicit_key
                                 && anchor.is_empty()
                                 && tag.is_empty()
                                 && key_comment_suffix.is_empty()
-                                && (room >= 2 || config.indent_str.starts_with('\t'))
+                                && !config.indent_str.starts_with('\t')
+                                && room >= 2
                             {
                                 // `? key` / `: a: 1`: the value's first entry shares the
                                 // `:` line (#3587). With an anchor, tag or comment it starts on
                                 // the next line, as yq's does.
                                 let first = val.strip_prefix(val_indent.as_str()).unwrap_or(&val);
-                                // `--tab` keeps its step, as the streaming route's does.
-                                let pad = " ".repeat(if config.indent_str.starts_with('\t') {
-                                    config.indent_str.len().saturating_sub(1)
-                                } else {
-                                    room - 1
-                                });
+                                let pad = " ".repeat(room - 1);
                                 format!("{indent}{key}:{pad}{first}")
                             } else {
                                 format!("{indent}{key}:{anchor}{tag}{key_comment_suffix}\n{val}")
