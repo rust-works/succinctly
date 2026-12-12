@@ -1905,8 +1905,11 @@ fn route_unpinned(program: &Expr) -> Route {
 /// `machine`, for [`pin`] to keep for the run. For a caller that pins nothing
 /// (`unpinned`), it is handed to that call's run instead ([`JUST_DECIDED`],
 /// #8315), so the call compiles the program once. When `over_value` is true
-/// ([`route_over_value`], #8643), an extension program declines the machine
-/// without compiling or re-walking `program`.
+/// ([`route_over_value`], #8643), a non-dynamic extension program declines the
+/// machine without compiling or re-walking `program`; a dynamic extension
+/// program still compiles so a program the machine takes with `code.paths == false`
+/// routes to [`Route::Shipped`] (matching [`over_value`] and
+/// [`PreparedRoute::dispatch_over_value`]) rather than [`Route::Refused`].
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
@@ -1949,9 +1952,11 @@ fn route_walked(
     // ([`route_over_value`]).
     if vm::switched_on() {
         // `eval_lenient`'s second run, after the machine answered a value its result cannot hold,
-        // declines the machine (#8315, #8332), and an over-value run declines an extension program
-        // (#8314, #8643): without compiling the program.
-        if (unpinned && nodes_only()) || (over_value && extension.is_some()) {
+        // declines the machine (#8315, #8332), and an over-value run declines a non-dynamic
+        // extension program (#8314, #8643) without compiling it. A dynamic extension program still
+        // tries the machine: if it compiles (`code.paths == false`), `over_value` routes it to
+        // `Route::Shipped` rather than `Route::Refused`.
+        if (unpinned && nodes_only()) || (over_value && extension.is_some() && !dynamic) {
             vm::note(CallMachineEvent::Declined);
         } else {
             let hints = vm::CompileHints {
@@ -1961,12 +1966,16 @@ fn route_walked(
                 labels: labels.label || labels.observes_label_values(program),
             };
             *machine = vm::decide_noted(program, wants, hints).map(Rc::new);
-            if unpinned {
+            if unpinned && !(over_value && extension.is_some()) {
                 hand_to_run(program, machine.as_ref());
             }
         }
         if machine.is_some() {
-            return Route::Interpreter;
+            return if over_value && extension.is_some() {
+                Route::Shipped
+            } else {
+                Route::Interpreter
+            };
         }
     }
     if !dynamic {
@@ -2526,6 +2535,16 @@ pub fn pin_route(program: &Expr) -> RoutePin {
 /// values spliced into it. A `--rawfile` value is one string literal of the
 /// substituted program, and reading it for `__jq` cost a pass over the file
 /// for each walk of every run.
+///
+/// Threading `labels.label || labels.observes_label_values(program)` from this
+/// walk into `vm::CompileHints::labels` (#8643) is sound for the same reason:
+/// `substitute_named_args` replaces `Expr::Var` only with literal data (and
+/// `bound` wraps `program` in `Expr::As`), never introducing or removing
+/// `Expr::Label`, `Expr::Break`, `Expr::Error`, `Expr::AsPattern`, or any
+/// builtin. `route_walked` still tracks all of those on the substituted AST,
+/// and without `error` or `label` a substituted data string holding `__jq`
+/// cannot observe label numbering (`SentinelNote::of` already scans arguments
+/// and `$ENV` whenever the program holds `error`).
 pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, String> {
     let labels = LabelHints {
         sentinel: note.0,

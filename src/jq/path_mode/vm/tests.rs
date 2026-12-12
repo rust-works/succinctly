@@ -9948,37 +9948,156 @@ fn is_type_matches_builtin_type_over_owned_and_document_nodes_8643() {
         "malformed scalar should error on IsType, got {bad_res:?}"
     );
 
-    // Shadowed `def type` must NOT compile to `IsType`.
-    let shadowed = r#"def type: "array"; def f($n): if $n == 0 then . else f($n - 1) end; f(1) | type == "array""#;
-    let shadowed_res = eval::<_, JqSemantics>(&program(shadowed), idx.root(doc));
-    assert_eq!(
-        match shadowed_res {
-            QueryResult::Owned(v) => v.to_json(),
-            other => panic!("unexpected {other:?}"),
-        },
-        "true"
+    // Shadowed `def type` must NOT compile to `IsType`, and must return the shadow's result even
+    // when it disagrees with the input's actual JSON type (an array is not "string"; an object is
+    // not "array").
+    let obj_doc = br#"{"k": 1}"#;
+    let obj_idx = JsonIndex::build(obj_doc);
+    for (shadowed, input_bytes, input_idx) in [
+        (
+            r#"def type: "string"; def f($n): if $n == 0 then . else f($n - 1) end; f(1) | type == "string""#,
+            doc.as_slice(),
+            &idx,
+        ),
+        (
+            r#"def type: "array"; def f($n): if $n == 0 then . else f($n - 1) end; f(1) | type == "array""#,
+            obj_doc.as_slice(),
+            &obj_idx,
+        ),
+    ] {
+        let shadowed_expr = program(shadowed);
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &shadowed_expr).expect("compiles");
+            assert!(
+                !code.insns.iter().any(|i| matches!(i, Insn::IsType(..))),
+                "shadowed `def type` must not emit Insn::IsType: {shadowed}"
+            );
+        });
+        let shadowed_res = eval::<_, JqSemantics>(&shadowed_expr, input_idx.root(input_bytes));
+        assert_eq!(
+            match shadowed_res {
+                QueryResult::Owned(v) => v.to_json(),
+                other => panic!("unexpected {other:?}"),
+            },
+            "true",
+            "{shadowed}"
+        );
+    }
+
+    // Whole-materialized document (`doc.whole() == true`) after forcing a switch mid-run:
+    // emit `0` first so `vm.emitted` is true when the switch happens (preventing a restart onto
+    // the owned VM, so `Insn::IsType` genuinely runs `node_type_bit`'s `doc.whole()` branch),
+    // place `f(1)` right before `type == ...`, assert `doc.whole() == true` and `!vm.restart`,
+    // and check actual boolean elements for both true and false.
+    let doc_text = core::str::from_utf8(doc).expect("utf8");
+    for (filter, want) in [
+        (
+            r#"def f($n): if $n == 0 then . else f($n - 1) end;
+            0, (. as $r | [range(200) | $r | .[0] | f(1) | type == "null"] | unique)"#,
+            "[true]",
+        ),
+        (
+            r#"def f($n): if $n == 0 then . else f($n - 1) end;
+            0, (. as $r | [range(200) | $r | .[0] | f(1) | type == "array"] | unique)"#,
+            "[false]",
+        ),
+        (
+            r#"def f($n): if $n == 0 then . else f($n - 1) end;
+            0, (. as $r | [range(200) | $r | .[5] | f(1) | type == "array"] | unique)"#,
+            "[true]",
+        ),
+        (
+            r#"def f($n): if $n == 0 then . else f($n - 1) end;
+            0, (. as $r | [range(200) | $r | .[5] | f(1) | type == "null"] | unique)"#,
+            "[false]",
+        ),
+    ] {
+        let whole_expr = program(filter);
+        with_prelude(|prelude| {
+            let it = Interp::new(prelude);
+            let code = compile::compile(&it, &whole_expr).expect("compiles");
+            assert!(
+                code.insns.iter().any(|i| matches!(i, Insn::IsType(..))),
+                "expected Insn::IsType in {filter}"
+            );
+            super::super::super::eval_generic::with_json_document(doc_text, |doc_nodes| {
+                doc_nodes.begin(false);
+                let mut outputs = Vec::new();
+                let mut vm: Vm<'_, '_, DocVal> =
+                    Vm::with_spare(&it, &code, SHIPPED, Spare::default(), Some(doc_nodes));
+                let result = vm.exec(DocVal::Node(doc_nodes.root()), &mut |v| {
+                    let v = match v {
+                        DocVal::Owned(v) => v,
+                        DocVal::Node(n) => doc_nodes.owned(n).expect("node decodes"),
+                    };
+                    outputs.push(v.to_json_jq_preserve());
+                    true
+                });
+                assert!(result.is_ok(), "{filter}: {result:?}");
+                assert!(
+                    !vm.restart.get(),
+                    "expected in-place doc.whole() execution without restart for {filter}"
+                );
+                assert!(
+                    doc_nodes.whole(),
+                    "expected doc.whole() == true after switch for {filter}"
+                );
+                assert_eq!(outputs, vec!["0".to_string(), want.to_string()], "{filter}");
+            });
+        });
+    }
+}
+
+/// #8643: `route_over_value` must preserve `over_value(program, route(program))` and
+/// `PreparedRoute::dispatch_over_value` when a program combines a succinctly extension with a
+/// dynamic path target (`dynamic == true`): if the call machine compiles it (`code.paths == false`,
+/// e.g. the dynamic path form sits in an uncalled `def`), `route_over_value` returns
+/// `Route::Shipped`, not `Route::Refused`; when the machine declines it (`code.paths == true`),
+/// both return `Route::Refused`.
+#[test]
+fn route_over_value_dynamic_extension_preserves_shipped_route_8643() {
+    use super::super::{
+        over_value, prepare_route, route, route_over_value, PreparedDispatch, Route,
+    };
+
+    // Dynamic path form in an uncalled `def`: `dynamic == true`, `extension == Some("key")`,
+    // `code.paths == false` -> machine compiles -> over-value routes to `Shipped`.
+    let shipped_prog = program(
+        "def dead: path(select(true)); def f($n): if $n == 0 then . else f($n - 1) end; f(1) | key",
+    );
+    assert!(
+        matches!(route_over_value(&shipped_prog), Route::Shipped),
+        "expected Route::Shipped for dynamic extension with code.paths == false"
+    );
+    assert!(
+        matches!(
+            over_value(&shipped_prog, route(&shipped_prog)),
+            Route::Shipped
+        ),
+        "expected over_value(route) == Route::Shipped"
+    );
+    assert!(
+        matches!(
+            prepare_route(&shipped_prog).dispatch_over_value(),
+            PreparedDispatch::Shipped
+        ),
+        "expected PreparedDispatch::Shipped"
     );
 
-    // Whole-materialized document (`doc.whole() == true`) after forcing a switch:
-    // place `f(1)` immediately before `type == "null"` so `Insn::IsType` runs on the node.
-    let force_whole = r#"def f($n): if $n == 0 then . else f($n - 1) end;
-        . as $r | [range(200) | $r | .[0] | f(1) | type == "null"] | length"#;
-    let whole_expr = program(force_whole);
-    with_prelude(|prelude| {
-        let it = Interp::new(prelude);
-        let code = compile::compile(&it, &whole_expr).expect("compiles");
-        assert!(
-            code.insns.iter().any(|i| matches!(i, Insn::IsType(..))),
-            "expected Insn::IsType in force_whole"
-        );
-    });
-    let _pin = super::super::pin_route(&whole_expr);
-    let whole_res = eval::<_, JqSemantics>(&whole_expr, idx.root(doc));
-    assert_eq!(
-        match whole_res {
-            QueryResult::Owned(v) => v.to_json(),
-            other => panic!("unexpected {other:?}"),
-        },
-        "200"
+    // Active dynamic path form beside an extension: `code.paths == true` -> machine declines ->
+    // over-value refuses, matching `PreparedDispatch::Refused`.
+    let refused_prog =
+        program("def f($n): if $n == 0 then . else f($n - 1) end; path(f(1) | select(true)), key");
+    assert!(
+        matches!(route_over_value(&refused_prog), Route::Refused(_)),
+        "expected Route::Refused for active dynamic path + extension"
+    );
+    assert!(
+        matches!(
+            prepare_route(&refused_prog).dispatch_over_value(),
+            PreparedDispatch::Refused(_)
+        ),
+        "expected PreparedDispatch::Refused"
     );
 }

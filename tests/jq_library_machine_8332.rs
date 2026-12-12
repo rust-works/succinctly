@@ -1051,22 +1051,83 @@ fn eval_lenient_differential_edge_cases_and_tls_drop_8643() {
     });
 
     // Dropping a `Prepared` holding a `Compiled` from a thread-local during thread teardown must
-    // never panic if TLS `Spare` pools have already been destroyed.
+    // never panic when TLS `Spare` pools have already been destroyed.
+    //
+    // Thread-local destructors run in LIFO order of first initialization on the thread:
+    // 1. Touch `HELD` first so it registers before `TLS_DOC_SPARE` and `TLS_OWN_SPARE`.
+    // 2. Run both a document eval (`prepared.eval`, initializing `TLS_DOC_SPARE` and populating
+    //    `Compiled::doc_spare`) and a scalar value eval (`prepared.eval_value`, initializing
+    //    `TLS_OWN_SPARE` and populating `Compiled::spare`).
+    // 3. Store `prepared` into `HELD`. On thread exit, `TLS_OWN_SPARE` and `TLS_DOC_SPARE`
+    //    destroy first, then `HELD` drops `Prepared` -> `Drop for Compiled` hits
+    //    `Err(AccessError)` in `try_with` on both pools without panicking.
     std::thread::spawn(|| {
         std::thread_local! {
             static HELD: std::cell::RefCell<Option<succinctly::jq::Prepared<'static>>> =
                 const { std::cell::RefCell::new(None) };
         }
+        HELD.with(|cell| assert!(cell.borrow().is_none()));
         let expr: &'static _ = Box::leak(Box::new(
-            parse(r#"def f: if type == "array" then .[] | f else . end; [.[] | f] | length"#)
+            parse(r#"def f: if type == "array" then .[] | f else . end; [. | f] | length"#)
                 .expect("parse"),
         ));
         let prepared = succinctly::jq::prepare(expr);
         let doc = b"[1,[2,3],4]";
         let idx = JsonIndex::build(doc);
         let _ = prepared.eval::<_, JqSemantics>(idx.root(doc));
+        let scalar = b"1";
+        let scalar_idx = JsonIndex::build(scalar);
+        let _ = prepared.eval_value(scalar_idx.root(scalar).value());
         HELD.with(|cell| *cell.borrow_mut() = Some(prepared));
     })
     .join()
     .expect("thread teardown with TLS-held Prepared must not panic");
+}
+
+/// #8643: `eval_prepared_lenient`'s `lenient_may_borrow` assumes every non-bridge JSON document
+/// integer in jq mode materializes as `OwnedValue::NumberLiteral`, never `OwnedValue::Int`.
+/// Pin that invariant directly across strict and lenient integer/number spellings so any future
+/// change that returns `OwnedValue::Int` for a JSON document number fails loudly here.
+#[test]
+fn json_document_integers_materialize_as_number_literal_8643() {
+    let _switch = switch();
+    let _on = MachineOn;
+    let max_i64 = i64::MAX.to_string();
+    let min_i64 = i64::MIN.to_string();
+    let numbers = [
+        "0",
+        "1",
+        "-42",
+        max_i64.as_str(),
+        min_i64.as_str(),
+        "007",
+        "+5",
+        "5.",
+    ];
+    let expr =
+        parse(r#"def f: if type == "array" then .[] | f else . end; [f] | .[0]"#).expect("parses");
+    set_call_machine(true);
+    for num in numbers {
+        let json = format!("[{num}]");
+        let bytes = json.as_bytes();
+        let idx = JsonIndex::build(bytes);
+        let elem = idx.root(bytes).first_child().expect("element").value();
+        let direct = succinct_to_owned_jq(&elem);
+        assert!(
+            matches!(direct, OwnedValue::NumberLiteral(..)),
+            "direct to_owned for JSON document number {num:?} must be NumberLiteral, got {direct:?}"
+        );
+        let res = succinctly::jq::eval::<Vec<u64>, JqSemantics>(&expr, idx.root(bytes));
+        let succinctly::jq::QueryResult::Owned(val) = res else {
+            panic!("expected QueryResult::Owned from [f] | .[0] on {json}, got {res:?}");
+        };
+        assert!(
+            matches!(val, OwnedValue::NumberLiteral(..)),
+            "machine [f] | .[0] for JSON document number {num:?} must be NumberLiteral, got {val:?}"
+        );
+    }
+}
+
+fn succinct_to_owned_jq(v: &StandardJson<'_, Vec<u64>>) -> OwnedValue {
+    succinctly::jq::eval_generic::to_owned::<JqSemantics, _>(v).expect("decodes")
 }
