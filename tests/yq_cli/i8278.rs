@@ -93,6 +93,24 @@ const RAISING_FILTERS: &[&str] = &[
     r#"del(line, .a, (.e[] | {"a": error("x")} | select(false)))"#,
     r#"del((.[] | select(key == "z")), .a, (.e[] | {"a": error("x")}))"#,
     r#"del((.[] | select(key == "z")), .a, (.e[] | {"a": env(NOPE_8278_UNSET)}))"#,
+    // Raising intermediate stage before a constant tail (cannot take the inert constant shortcut).
+    "del(.a, (.e[] | ({} + 1) | 1), .b)",
+    r#"del(line, .a, (.e[] | {"a": error("x")} | 1), .b)"#,
+    r#"del(.a, (.e[] | ("x" | to_number) | 1))"#,
+    r#"del(.a, (.e[] | "a\(env(NOPE_8278_UNSET))" | 1))"#,
+    r#"del(.a, (.e[] | (error("x") as $v | $v) | 1))"#,
+    r#"del(line, .a, (.e[] | {"a": error("x")} | {}))"#,
+    r#"del(line, .a, (.e[] | error("x") | [1]))"#,
+    // Raising empty-context tails: boolean ops, `to_number`, and intermediate re-emit then step/reader.
+    r#"del((.. | select(false)), .a, (.e[] | {"a": error("x")} | .a))"#,
+    r#"del(line, .a, (.e[] | {"a": error("x")} | .a))"#,
+    r#"del(.a, (.e[] | {"a": error("x")} | line))"#,
+    r#"del(line, .a, (.e[] | {"a": error("x")} | line))"#,
+    r#"del(.a, (.e[] | (true and error("x"))))"#,
+    r#"del(.a, (.e[] | (false or error("x"))))"#,
+    r#"del(.a, (.e[] | ("x" | to_number)))"#,
+    r#"del(line, (.zz[] | 1), (.e[] | {"a": error("x")}))"#,
+    r#"del(line, (.e[] | {"a": error("x")}), (.zz[] | 1))"#,
 ];
 
 #[test]
@@ -160,11 +178,30 @@ const NON_RAISING_ROWS: &[(&str, &str)] = &[
     (r#"del(.a, (.e[] | {"a": 1}), .b)"#, NO_B),
     (r#"del(line, .a, (.e[] | {"a": 1}), .b)"#, NO_B),
     (r#"del(line, .a, (.e[] | {"a": (1 + 2)}), .b)"#, NO_B),
-    // Answers nothing over empty context -> no stop, deletes `.a`.
+    ("del(.a, (.e[] | (1 + 1) | 1), .b)", NO_B),
+    (r#"del(line, .a, (.e[] | {"a": 1} | 1), .b)"#, NO_B),
+    ("del(line, .a, (.e[] | 1 | select(false) | 1), .b)", NO_B),
+    // Boolean ops, `to_number`, and metadata reader over a parentless value act as stops.
+    (r#"del(.a, (.e[] | (false and error("x"))))"#, KEPT),
+    (r#"del(.a, (.e[] | (true or error("x"))))"#, KEPT),
+    ("del(.a, (.e[] | (true and true)))", KEPT),
+    ("del(.a, (.e[] | (false or true)))", KEPT),
+    ("del(.a, (.e[] | (true and false)))", KEPT),
+    ("del(.a, (.e[] | (true and true)), .b)", NO_B),
+    (r#"del(.a, (.e[] | ("1" | to_number)))"#, KEPT),
+    (r#"del(.a, (.e[] | ("1" | to_number)), .b)"#, NO_B),
+    (r#"del(.a, (.e[] | {"a": 1} | line))"#, KEPT),
+    (r#"del(line, .a, (.e[] | {"a": 1} | line))"#, KEPT),
+    // Answers nothing (or navigates a temporary container child with a parent) -> no stop, deletes `.a`.
     (r#"del(.a, (.e[] | {"a": .b}))"#, NO_A),
     (r#"del(line, .a, (.e[] | {"a": .b}))"#, NO_A),
     (r#"del(.a, (.e[] | {"a": (1 | select(false))}))"#, NO_A),
     (r#"del(line, .a, (.e[] | {"a": (1 | select(false))}))"#, NO_A),
+    (r#"del(.a, (.e[] | ("1" | to_number) | select(false)))"#, NO_A),
+    (r#"del(.a, (.e[] | {"a": 1} | .a))"#, NO_A),
+    (r#"del(.a, (.e[] | {"a": 1} | .missing))"#, NO_A),
+    (r#"del((.. | select(false)), .a, (.e[] | {"a": 1} | .a))"#, NO_A),
+    (r#"del((.. | select(false)), .a, (.e[] | {"a": 1} | .missing))"#, NO_A),
     // Stop before `.a` still deletes `.a`.
     (r#"del((.e[] | [error("x")]), .a)"#, NO_A),
 ];
@@ -221,6 +258,8 @@ fn test_del_raising_constructor_in_place_leaves_file_untouched_8278() -> Result<
         r#"del(.a, (.e[] | {"a": error("x")}))"#,
         r#"del((.. | select(false)), .a, (.e[] | {"a": error("x")}))"#,
         r#"del(line, .a, (.e[] | {"a": env(NOPE_8278_UNSET)}))"#,
+        "del(.a, (.e[] | ({} + 1) | 1), .b)",
+        r#"del(line, .a, (.e[] | {"a": error("x")} | 1), .b)"#,
     ] {
         let mut file = NamedTempFile::new()?;
         write!(file, "{DOC}")?;
@@ -242,6 +281,55 @@ fn test_del_raising_constructor_in_place_leaves_file_untouched_8278() -> Result<
     )?;
     assert_eq!(code, 0, "stderr={stderr:?}");
     assert_eq!(std::fs::read_to_string(file.path())?, "a: 1\ne: []\n");
+    Ok(())
+}
+
+/// Fallback resolver edge cases: missing-key error propagation (`Err(target_escape)`),
+/// bare object entry (`ObjectKey::Bare => false`), and side-effect decline (`yq_del_target_has_side_effect`).
+#[test]
+fn test_del_fallback_missing_key_bare_key_and_side_effect_8278() -> Result<()> {
+    // Missing-key list (`missing_iterated == true`) propagates the raising empty-context target's
+    // own error (`Error: x`) rather than the missing-key iteration error.
+    let (stdout, stderr, code) = run_env(
+        &[
+            "yq",
+            "-o=json",
+            "-I0",
+            r#"del(line, (.zz[] | 1), (.e[] | {"a": error("x")}))"#,
+        ],
+        DOC,
+    )?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
+    assert!(
+        stderr.contains('x'),
+        "expected target error `x` on stderr, got {stderr:?}"
+    );
+
+    // Bare object entry `{.b}` (`ObjectKey::Bare`) is not treated as an inert constant.
+    let (stdout, stderr, code) = run_env(
+        &["yq", "-o=json", "-I0", "del(line, .a, (.e[] | {.b}))"],
+        DOC,
+    )?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        (&*format!("{NO_A}\n"), 0),
+        "stderr={stderr:?}"
+    );
+
+    // Targets containing side effects (`debug`) decline `yq_del_target_answers` in both the
+    // once-answered branch and the `other` branch so the side effect is not re-run.
+    for filter in [
+        r#"del(.a, (.e[] | "x\(debug)"))"#,
+        "del(.a, (.e[] | debug), (.e[] | 1))",
+    ] {
+        let (stdout, stderr, code) =
+            run_env(&["yq", "--jq-extensions", "-o=json", "-I0", filter], DOC)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (&*format!("{NO_A}\n"), 0),
+            "{filter} (stderr={stderr:?})"
+        );
+    }
     Ok(())
 }
 

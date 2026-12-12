@@ -91137,9 +91137,11 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             .iter()
             .any(|t| yq_del_target_iterates_missing_key(t, input));
     if !missing_iterated
-        && !targets
-            .iter()
-            .any(|t| yq_del_target_ends_in_constant(t) || yq_del_target_ends_once(t))
+        && !targets.iter().any(|t| {
+            yq_del_target_ends_in_constant(t)
+                || yq_del_target_ends_once(t)
+                || yq_del_target_may_reemit_after_empty(t)
+        })
     {
         return Ok(None);
     }
@@ -91178,7 +91180,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
         }
         let stop = if yq_del_target_ends_in_constant(target) {
             true
-        } else if yq_del_target_ends_once(target) {
+        } else if yq_del_target_ends_once(target)
+            || (!other && yq_del_target_may_reemit_after_empty(target))
+        {
             let Some(answered) = yq_del_target_answers::<S>(target, input)? else {
                 return Ok(None);
             };
@@ -91388,38 +91392,55 @@ fn yq_constant_cannot_raise(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `target` is a pipe with any stage after its head that may re-emit over an empty context
+/// ([`yq_stage_can_reemit`]) or is built once
+/// ([`yq_stage_built_once`](super::eval_generic::yq_stage_built_once)), so evaluating it as a
+/// value may answer or raise even when the path walk yielded nothing (#8278).
+fn yq_del_target_may_reemit_after_empty(target: &Expr) -> bool {
+    let stages = del_target_stages(target);
+    stages.len() > 1
+        && stages[1..]
+            .iter()
+            .any(|s| yq_stage_can_reemit(s) || super::eval_generic::yq_stage_built_once(s))
+}
+
 /// Whether `target` is a pipe whose last stage yq always answers once over an empty context
-/// without raising ([`yq_del_branches_with_empty_context_stops`], #8278).
+/// without raising ([`yq_del_branches_with_empty_context_stops`], #8278). Any intermediate stage
+/// after the head that may re-emit or is built once could raise before reaching the last stage
+/// (e.g. `.e[] | {"a": error("x")} | 1`), so it declines here and is checked via
+/// [`yq_del_target_answers`].
 fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
-    fn last_stage(expr: &Expr) -> &Expr {
-        match unwrap_paren(expr) {
-            Expr::Pipe(stages) => stages.last().map_or(expr, last_stage),
-            other => other,
-        }
-    }
-    if !matches!(unwrap_paren(target), Expr::Pipe(stages) if stages.len() > 1) {
+    let stages = del_target_stages(target);
+    if stages.len() <= 1 {
         return false;
     }
-    let last = last_stage(target);
-    del_target_shape(last) == DelTargetShape::Parentless && yq_constant_cannot_raise(last)
+    let last = stages[stages.len() - 1];
+    let intermediate_may_reemit = stages[1..stages.len() - 1]
+        .iter()
+        .any(|s| yq_stage_can_reemit(s) || super::eval_generic::yq_stage_built_once(s));
+    !intermediate_may_reemit
+        && del_target_shape(last) == DelTargetShape::Parentless
+        && yq_constant_cannot_raise(last)
 }
 
 /// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
 /// ones with no parent in yq (#8267), so [`yq_del_branches_with_empty_context_stops`] may stop at
-/// it once it has checked that it answers. Its last stage, after any trailing `select` (which hands
-/// its node on), is a constant ([`yq_del_target_ends_in_constant`]'s or any re-emitting/built-once
-/// parentless stage such as an object constructor or `env(NAME)` that may raise, #8278), an
-/// `error(...)`, a string interpolation, an arithmetic or comparison of such operands (`1 + 1`,
-/// built from its left node), a binding whose body is one (`. as $x | 1`) or is its variable bound
-/// to one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers
-/// nothing over an empty context, and over a non-empty one the target yields a path and is not
-/// asked). A variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
+/// it once it has checked that it answers. Its last stage, after any trailing `select` or
+/// `to_number` (which hand a parentless node on without a parent), is a constant
+/// ([`yq_del_target_ends_in_constant`]'s or any re-emitting/built-once parentless stage such as an
+/// object constructor or `env(NAME)` that may raise, #8278), an `error(...)`, a string
+/// interpolation, an arithmetic, comparison, or boolean operator over such operands (`1 + 1`,
+/// `true and error("x")`), a binding whose body is one (`. as $x | 1`) or is its variable bound to
+/// one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers nothing
+/// over an empty context, and over a non-empty one the target yields a path and is not asked). A
+/// variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
 fn yq_del_target_ends_once(target: &Expr) -> bool {
     fn operand(expr: &Expr) -> bool {
         match unwrap_paren(expr) {
-            Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
-                operand(left) && operand(right)
-            }
+            Expr::Arithmetic { left, right, .. }
+            | Expr::Compare { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right) => operand(left) && operand(right),
             Expr::StringInterpolation(_) | Expr::Error(Some(_)) => true,
             other => {
                 del_target_shape(other) == DelTargetShape::Parentless
@@ -91431,9 +91452,12 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
     fn tail(expr: &Expr) -> bool {
         match unwrap_paren(expr) {
             Expr::Pipe(stages) => {
-                let judged = stages
-                    .iter()
-                    .rposition(|s| !matches!(unwrap_paren(s), Expr::Builtin(Builtin::Select(_))));
+                let judged = stages.iter().rposition(|s| {
+                    !matches!(
+                        unwrap_paren(s),
+                        Expr::Builtin(Builtin::Select(_) | Builtin::ToNumber)
+                    )
+                });
                 judged.is_some_and(|at| tail(&stages[at]))
             }
             Expr::Comma(branches) => {
