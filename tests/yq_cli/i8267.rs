@@ -43,6 +43,7 @@ fn run(args: &[&str], input: &str) -> Result<(String, i32)> {
 const ROWS: &[(&str, &str)] = &[
     // The issue's rows: an interpolation, and a constant behind a trailing `select`.
     (r#"del(.a, (.e[] | "x\(.)"))"#, KEPT),
+    (r#"del(.a, (.e[] | "x\(now)"))"#, KEPT),
     (r#"del(.a, (.e[] | "x\(.)"), .b)"#, NO_B),
     (r#"del((.e[] | "x\(.)"), .a)"#, NO_A),
     (r#"del(.a, (.e[] | "x\(.)" | select(true)))"#, KEPT),
@@ -132,21 +133,15 @@ fn test_jq_del_unchanged_8267() -> Result<()> {
 /// Lists the new stops leave on the old route, pinned at main's output where yq differs.
 #[test]
 fn test_del_shapes_left_on_the_old_route_8267() -> Result<()> {
-    for filter in [
-        // A target that is neither a path nor a parentless value and answers something (`"x" |
-        // tostring`): yq stops at it and keeps `.a`; here the list keeps main's route and `.a` goes.
-        r#"del(.a, (.e[] | "x\(.)" | tostring), (.e[] | "x\(.)"))"#,
-        // A target that reads the clock is not evaluated a second time for the stop: yq keeps `.a`;
-        // here it goes, as on main.
-        r#"del(.a, (.e[] | "x\(now)"))"#,
-    ] {
-        let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
-        assert_eq!(
-            (stdout.as_str(), code),
-            (&*format!("{NO_A}\n"), 0),
-            "{filter}"
-        );
-    }
+    // A target that is neither a path nor a parentless value and answers something (`"x" |
+    // tostring`): yq stops at it and keeps `.a`; here the list keeps main's route and `.a` goes.
+    let filter = r#"del(.a, (.e[] | "x\(.)" | tostring), (.e[] | "x\(.)"))"#;
+    let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], MAP)?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        (&*format!("{NO_A}\n"), 0),
+        "{filter}"
+    );
     Ok(())
 }
 

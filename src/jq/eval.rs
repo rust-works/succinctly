@@ -6551,6 +6551,14 @@ pub(crate) fn yq_empty_input_reemit(expr: &Expr) -> Option<Expr> {
     reemit_within_budget(expr, true)
 }
 
+/// [`yq_empty_input_reemit`] for `del()`'s in-place walker (#8728, #8278), which does not run
+/// through the generic evaluator's context-list walk and therefore also needs top-level
+/// [`yq_stage_built_once`](super::eval_generic::yq_stage_built_once) stages (`env`, `strenv`,
+/// `now`) to re-emit over an empty context (e.g. `del(.a, (.e[] | (env(NOPE), .b)))`).
+fn yq_empty_input_reemit_with_once(expr: &Expr) -> Option<Expr> {
+    reemit_with_budget_in(expr, true, true, REEMIT_MAX_COPIED_NODES)
+}
+
 /// [`yq_empty_context_reemit_in`] of `expr` from the top, within [`REEMIT_MAX_COPIED_NODES`].
 fn reemit_within_budget(expr: &Expr, input_empty: bool) -> Option<Expr> {
     reemit_with_budget(expr, input_empty, REEMIT_MAX_COPIED_NODES)
@@ -6560,6 +6568,15 @@ fn reemit_within_budget(expr: &Expr, input_empty: bool) -> Option<Expr> {
 /// declines whole, never a part of it, since a part could answer what the whole would not (a comma
 /// that lost a branch).
 fn reemit_with_budget(expr: &Expr, input_empty: bool, budget: usize) -> Option<Expr> {
+    reemit_with_budget_in(expr, input_empty, false, budget)
+}
+
+fn reemit_with_budget_in(
+    expr: &Expr,
+    input_empty: bool,
+    nested: bool,
+    budget: usize,
+) -> Option<Expr> {
     let budget = ReemitBudget {
         left: core::cell::Cell::new(budget),
         exhausted: core::cell::Cell::new(false),
@@ -6570,7 +6587,7 @@ fn reemit_with_budget(expr: &Expr, input_empty: bool, budget: usize) -> Option<E
             bound: &[],
             input_empty,
             budget: &budget,
-            nested: false,
+            nested,
             error_keys: reemit_stage_is_objects(expr),
         },
     );
@@ -91012,8 +91029,9 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
         // that raised is such a one; anything else keeps the error.
         Err((_prefix, escape)) if S::TAG == EvalTag::Yq => {
             return match yq_del_branches_with_empty_context_stops::<S>(expr, input, true) {
-                Some(branches) => Ok(yq_del_branches_after_last_stop(branches)),
-                None => Err(escape),
+                Ok(Some(branches)) => Ok(yq_del_branches_after_last_stop(branches)),
+                Ok(None) => Err(escape),
+                Err(target_escape) => Err(target_escape),
             };
         }
         Err((_prefix, escape)) => return Err(escape),
@@ -91025,7 +91043,7 @@ fn resolve_del_path_branches<'a, S: EvalSemantics>(
             DelPaths::Branches(branches)
         });
     }
-    if let Some(stopped) = yq_del_branches_with_empty_context_stops::<S>(expr, input, false) {
+    if let Some(stopped) = yq_del_branches_with_empty_context_stops::<S>(expr, input, false)? {
         // Every untracked branch is now a stop or comes from a target that is navigation or a
         // parentless value (#8267), so the back-to-front rule below applies as it stands.
         return Ok(yq_del_branches_after_last_stop(stopped));
@@ -91097,12 +91115,14 @@ fn yq_del_branches_after_last_stop(mut branches: Vec<PathBranch<'_>>) -> DelPath
 /// [`yq_del_target_iterates_missing_key`] and whose tail [`yq_missing_key_tail_cannot_raise`] is
 /// resolved as nothing, the empty context yq gives it, and the list is answered even without a stop
 /// (`del((.a, .zz[]), .b)` deletes `.a` and `.b`); any other target that raises still answers
-/// `None`, which keeps the error.
+/// `Ok(None)`, which keeps the error. When checking an empty-context target as a value raises
+/// (#8278, e.g. `{"a": error("x")}` or `env(NOPE)`), returns `Err(escape)` so `del()` raises as
+/// yq does instead of silently treating the target as a stop or deleting earlier targets.
 fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     expr: &Expr,
     input: &'a OwnedValue,
     missing_iterated: bool,
-) -> Option<Vec<PathBranch<'a>>> {
+) -> Result<Option<Vec<PathBranch<'a>>>, EvalEscape> {
     fn members<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match unwrap_paren(expr) {
             Expr::Comma(branches) => branches.iter().for_each(|branch| members(branch, out)),
@@ -91121,7 +91141,7 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             .iter()
             .any(|t| yq_del_target_ends_in_constant(t) || yq_del_target_ends_once(t))
     {
-        return None;
+        return Ok(None);
     }
     let mut branches = Vec::new();
     let mut stopped = false;
@@ -91133,7 +91153,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     for target in targets {
         let resolved = match resolve_terminal::<S>(target, input, false, Untracked::KeepInOrder) {
             // The other targets of #8265's list must leave the document as yq's walk does.
-            Ok(_) if missing_iterated && yq_del_target_may_vivify(target, input) => return None,
+            Ok(_) if missing_iterated && yq_del_target_may_vivify(target, input) => {
+                return Ok(None);
+            }
             Ok(resolved) => resolved,
             Err(_)
                 if missing_iterated
@@ -91142,20 +91164,36 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             {
                 Vec::new()
             }
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         };
         let other = del_target_shape(target) == DelTargetShape::Other;
         any_other |= other;
         if !resolved.is_empty() {
             if other {
-                return None;
+                return Ok(None);
             }
             any_untracked |= resolved.iter().any(|b| !b.trackable);
             branches.extend(resolved);
             continue;
         }
-        let stop = yq_del_target_ends_in_constant(target)
-            || (yq_del_target_ends_once(target) && yq_del_target_answers::<S>(target, input)?);
+        let stop = if yq_del_target_ends_in_constant(target) {
+            true
+        } else if yq_del_target_ends_once(target) {
+            let Some(answered) = yq_del_target_answers::<S>(target, input)? else {
+                return Ok(None);
+            };
+            answered
+        } else {
+            if other {
+                let Some(answered) = yq_del_target_answers::<S>(target, input)? else {
+                    return Ok(None);
+                };
+                if answered {
+                    return Ok(None);
+                }
+            }
+            false
+        };
         if stop {
             stopped = true;
             branches.push(PathBranch::new(
@@ -91163,14 +91201,12 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
                 Cow::Owned(OwnedValue::Null),
                 false,
             ));
-        } else if other && yq_del_target_answers::<S>(target, input)? {
-            return None;
         }
     }
     if any_other && any_untracked {
-        return None;
+        return Ok(None);
     }
-    (stopped || missing_iterated).then_some(branches)
+    Ok((stopped || missing_iterated).then_some(branches))
 }
 
 /// Whether `target` iterates a key the `del()` input does not have, before anything else (#8265):
@@ -91272,13 +91308,17 @@ fn yq_del_target_may_vivify(target: &Expr, input: &OwnedValue) -> bool {
     indexes || (iterates && holds_null(input))
 }
 
-/// Whether `target`, evaluated as a value over the `del()` input, answers anything: `None` when it
-/// raises, or holds an effect or a call ([`update_order_is_seen`]) a second run could show.
-///
-/// [`update_order_is_seen`]: super::eval_generic::update_order_is_seen
-fn yq_del_target_answers<S: EvalSemantics>(target: &Expr, input: &OwnedValue) -> Option<bool> {
-    if super::eval_generic::update_order_is_seen(target) {
-        return None;
+/// Whether `target`, evaluated as a value over the `del()` input, answers anything (#8267, #8278):
+/// - `Ok(Some(true))` when it yields at least one value,
+/// - `Ok(Some(false))` when it yields none,
+/// - `Ok(None)` when it holds a side effect or a user function call a second run could show,
+/// - `Err(escape)` when evaluating it raises.
+fn yq_del_target_answers<S: EvalSemantics>(
+    target: &Expr,
+    input: &OwnedValue,
+) -> Result<Option<bool>, EvalEscape> {
+    if yq_del_target_has_side_effect(target) {
+        return Ok(None);
     }
     // Collected, so the target's own pipe runs as a stage of one, where the evaluator applies yq's
     // empty-context rule (#6943): a bare top-level pipe does not re-emit its constant.
@@ -91288,13 +91328,68 @@ fn yq_del_target_answers<S: EvalSemantics>(target: &Expr, input: &OwnedValue) ->
         seen = matches!(&value, OwnedValue::Array(items) if !items.is_empty());
         Demand::Stop
     });
-    (!matches!(flow, Flow::Escaped(_))).then_some(seen)
+    match flow {
+        Flow::Escaped(escape) => Err(escape.into()),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(Some(seen)),
+    }
 }
 
-/// Whether `target` is a pipe whose last stage yq answers once even over an empty context
-/// ([`yq_del_branches_with_empty_context_stops`]): a parentless stage ([`del_target_shape`]) that
-/// re-emits there ([`yq_stage_can_reemit`]) or that yq builds once
-/// ([`yq_stage_built_once`](super::eval_generic::yq_stage_built_once)).
+/// Like [`update_order_is_seen`](super::eval_generic::update_order_is_seen), except `now` is
+/// allowed because [`yq_del_target_answers`] discards the produced value and only tests whether
+/// the target answers or raises (#8278).
+fn yq_del_target_has_side_effect(target: &Expr) -> bool {
+    any_subexpr(target, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Debug
+                    | Builtin::DebugMsg(_)
+                    | Builtin::Stderr
+                    | Builtin::Input
+                    | Builtin::Inputs
+                    | Builtin::Halt
+                    | Builtin::HaltError
+                    | Builtin::HaltErrorCode(_)
+                    | Builtin::InputLineNumber
+                    | Builtin::InputFilename
+                    | Builtin::System(..)
+            ) | Expr::NamespacedCall { .. }
+                | Expr::FuncCall { .. }
+                | Expr::DefCall { .. }
+        )
+    })
+}
+
+/// Whether `expr` is a parentless constant that yq always answers once over an empty context and
+/// that cannot raise (#8278): a scalar literal, an array collect (`[...]` always yields `[]` over
+/// an empty context without running its body in yq), `strenv(NAME)`, `now`, or an object whose
+/// keys are literal / `strenv` / `now` and whose values recursively satisfy the same rule.
+///
+/// Any other constructor (e.g. `{"a": error("x")}`, `{"a": ("x" | to_number)}`, `{(error("x")):
+/// 1}`, `{"a": env(NOPE)}`, `{"a": ({} + 1)}`, `{"a": (1 | select(false))}`) or `env(NAME)` may
+/// raise or yield nothing over an empty context and is checked via [`yq_del_target_answers`].
+fn yq_constant_cannot_raise(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Literal(_) | Expr::Array(_) | Expr::Builtin(Builtin::StrEnv(_) | Builtin::Now) => {
+            true
+        }
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            let key_inert = match &entry.key {
+                ObjectKey::Literal(_) => true,
+                ObjectKey::Expr(key) => matches!(
+                    unwrap_paren(key),
+                    Expr::Literal(_) | Expr::Builtin(Builtin::StrEnv(_) | Builtin::Now)
+                ),
+                ObjectKey::Bare => false,
+            };
+            key_inert && yq_constant_cannot_raise(&entry.value)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `target` is a pipe whose last stage yq always answers once over an empty context
+/// without raising ([`yq_del_branches_with_empty_context_stops`], #8278).
 fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
     fn last_stage(expr: &Expr) -> &Expr {
         match unwrap_paren(expr) {
@@ -91306,16 +91401,17 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
         return false;
     }
     let last = last_stage(target);
-    del_target_shape(last) == DelTargetShape::Parentless
-        && (yq_stage_can_reemit(last) || super::eval_generic::yq_stage_built_once(last))
+    del_target_shape(last) == DelTargetShape::Parentless && yq_constant_cannot_raise(last)
 }
 
 /// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
 /// ones with no parent in yq (#8267), so [`yq_del_branches_with_empty_context_stops`] may stop at
 /// it once it has checked that it answers. Its last stage, after any trailing `select` (which hands
-/// its node on), is a constant ([`yq_del_target_ends_in_constant`]'s), a string interpolation, an
-/// arithmetic or comparison of such operands (`1 + 1`, built from its left node), a binding whose
-/// body is one (`. as $x | 1`) or is its variable bound to one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers
+/// its node on), is a constant ([`yq_del_target_ends_in_constant`]'s or any re-emitting/built-once
+/// parentless stage such as an object constructor or `env(NAME)` that may raise, #8278), an
+/// `error(...)`, a string interpolation, an arithmetic or comparison of such operands (`1 + 1`,
+/// built from its left node), a binding whose body is one (`. as $x | 1`) or is its variable bound
+/// to one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`: navigation answers
 /// nothing over an empty context, and over a non-empty one the target yields a path and is not
 /// asked). A variable is not one: `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
 fn yq_del_target_ends_once(target: &Expr) -> bool {
@@ -91324,7 +91420,7 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
             Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
                 operand(left) && operand(right)
             }
-            Expr::StringInterpolation(_) => true,
+            Expr::StringInterpolation(_) | Expr::Error(Some(_)) => true,
             other => {
                 del_target_shape(other) == DelTargetShape::Parentless
                     && (yq_stage_can_reemit(other)
@@ -112169,7 +112265,7 @@ fn yq_del_walk_empty_context(
     doc: &mut OwnedValue,
     optional: bool,
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
-    let Some(reemitted) = yq_empty_input_reemit(expr) else {
+    let Some(reemitted) = yq_empty_input_reemit_with_once(expr) else {
         return Ok(Vec::new());
     };
     if yq_del_walk_admitted(&reemitted) {
