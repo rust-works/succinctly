@@ -47956,6 +47956,7 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
     // write this path reaches is either a no-op or an autovivify-only step
     // with zero elements to write into.
     if outcomes.iter().all(PathAssignOutcome::rhs_unused) {
+        let pre = alias_identity::active().then(|| pristine.clone());
         let mut result = pristine;
         // Only `RhsUnusedButChanges` paths actually need this write -- a
         // `TotalNoop` one (this `all()` check doesn't require every
@@ -47966,6 +47967,9 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
             if matches!(outcome, PathAssignOutcome::RhsUnusedButChanges) {
                 set_path::<S>(&mut result, path, OwnedValue::Null, ScalarNoop::On, true)?;
             }
+        }
+        if let Some(pre) = &pre {
+            alias_identity::mirror_after_write(pre, &mut result);
         }
         return Ok(YqAssignNoopCheck::Skip(result));
     }
@@ -49572,6 +49576,33 @@ pub(crate) fn yq_assign_rhs_unused<S: EvalSemantics>(path_expr: &Expr, input: &O
         return false;
     }
     let mut paths = vec![path_expr.clone()];
+    alias_identity::redirect_paths(&mut paths, input, alias_identity::Redirect::THROUGH);
+    paths
+        .iter()
+        .all(|path| yq_assign_classify(path, input).rhs_unused())
+}
+
+/// [`yq_assign_rhs_unused`] for a dynamic yq assignment target whose key reads no path context and
+/// has no side effects (#8458): `.q[.zz] = (.a | error(key))` resolves to the vivify-only `.q[]`
+/// path that never reads its right side, so the owned identity pipe skips prefetching it. Excludes
+/// paths with a `select(...)` stage in the spine (`yq_assign_path_survives_empty`), which #8199's
+/// [`yq_assign_rhs_skipped`] governs under `--eval-all`.
+pub(crate) fn yq_dynamic_assign_rhs_unused<S: EvalSemantics>(
+    path_expr: &Expr,
+    input: &OwnedValue,
+) -> bool {
+    if S::TAG != EvalTag::Yq
+        || !needs_path_prepass(path_expr)
+        || !yq_assign_path_is_tracked(path_expr)
+        || !yq_assign_path_survives_empty(path_expr)
+        || needs_path_context(path_expr)
+        || super::eval_generic::has_an_effect(path_expr)
+    {
+        return false;
+    }
+    let Ok(mut paths) = resolve_dynamic_indexes::<S>(path_expr, input, false) else {
+        return false;
+    };
     alias_identity::redirect_paths(&mut paths, input, alias_identity::Redirect::THROUGH);
     paths
         .iter()
@@ -60356,6 +60387,10 @@ struct PathBranch<'a> {
     /// navigate into it, which only its consumer knows. See
     /// `docs/plan/jq-path-trackability-deferral.md`.
     trackable: bool,
+    /// Whether this branch stands for a yq empty-key index over an absent or
+    /// `null` target (#8458): `path` ends with `Expr::Iterate`, which creates
+    /// `[]` at the target while yielding zero children to downstream steps.
+    vivify_empty: bool,
     /// Whether this branch's value is a *frozen variable snapshot* rather
     /// than something freshly constructed (#1466).
     ///
@@ -60433,10 +60468,24 @@ impl<'a> PathBranch<'a> {
             path,
             value,
             trackable,
+            vivify_empty: false,
             snapshot: Snapshot::No,
             // A navigation step's own value is the register (or it is
             // untracked with no register knowledge to pass on) — either
             // way nothing extra to record here (#1573).
+            register: BranchRegister::None,
+        }
+    }
+
+    /// Build a vivify-only empty-iterate branch for a yq empty-key index over
+    /// an absent or `null` target (#8458).
+    fn vivify_empty(path: Rc<PathPrefix>) -> Self {
+        Self {
+            path,
+            value: Cow::Owned(OwnedValue::Null),
+            trackable: true,
+            vivify_empty: true,
+            snapshot: Snapshot::No,
             register: BranchRegister::None,
         }
     }
@@ -60471,6 +60520,7 @@ impl<'a> PathBranch<'a> {
             path,
             value,
             trackable,
+            vivify_empty: false,
             snapshot: if trackable { Snapshot::No } else { snapshot },
             // #1573: `passthrough` hands a value straight through without
             // navigating, so a live register would survive it — but every
@@ -60493,6 +60543,7 @@ impl<'a> PathBranch<'a> {
             path: PathPrefix::root(),
             value,
             trackable: false,
+            vivify_empty: false,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
         }
@@ -60506,6 +60557,7 @@ impl<'a> PathBranch<'a> {
             path: PathPrefix::root(),
             value,
             trackable: false,
+            vivify_empty: false,
             snapshot: Snapshot::Marked(origin),
             register: BranchRegister::None,
         }
@@ -60526,6 +60578,7 @@ impl<'a> PathBranch<'a> {
             path: PathPrefix::root(),
             value,
             trackable: false,
+            vivify_empty: false,
             snapshot: Snapshot::At(origin),
             register: BranchRegister::None,
         }
@@ -60611,6 +60664,7 @@ impl<'a> PathBranch<'a> {
             path: self.path,
             value: Cow::Owned(self.value.into_owned()),
             trackable: self.trackable,
+            vivify_empty: self.vivify_empty,
             snapshot: self.snapshot,
             // Same reason as `value`: a borrowed register would cap this
             // branch at the borrow it is escaping (#1573/#668).
@@ -65130,6 +65184,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         path: components,
         value,
         trackable,
+        vivify_empty,
         snapshot,
         register,
     } = branch;
@@ -65139,6 +65194,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
             value,
             register,
             trackable,
+            vivify_empty,
             snapshot,
         };
     }
@@ -65171,6 +65227,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         value,
         register,
         trackable,
+        vivify_empty,
         snapshot,
     }
 }
@@ -67934,6 +67991,7 @@ fn resolve_recursive_descent_sink<'a>(
             path: prefix,
             value: current,
             trackable: node_trackable,
+            vivify_empty: _,
             snapshot: node_snapshot,
             // #3580: the seed's own statement (`AtEntry`); every child is
             // built by `DescentFrame::next_child`, which states nothing.
@@ -67944,6 +68002,7 @@ fn resolve_recursive_descent_sink<'a>(
             path: Rc::clone(&prefix),
             value: current.clone(),
             trackable: node_trackable,
+            vivify_empty: false,
             snapshot: node_snapshot,
             register,
         }) == Demand::Stop
@@ -87064,6 +87123,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             path: prefix,
             value: current,
             trackable: node_trackable,
+            vivify_empty: _,
             snapshot: node_snapshot,
             register: _,
         } = node;
@@ -87089,6 +87149,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                     value: child.value,
                     register: BranchRegister::None,
                     trackable: node_trackable && child.trackable,
+                    vivify_empty: child.vivify_empty && node_trackable && child.trackable,
                     snapshot: child.snapshot,
                 };
                 let end = match cond {
@@ -87176,6 +87237,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             // and a later `$x` to re-establish from. See #986's Stage 3
             // open risk.
             trackable: node.trackable,
+            vivify_empty: node.vivify_empty,
             // Carried, not assumed `false` (#1591): this is the value the
             // caller actually observes, so it is the one whose provenance a
             // downstream `FoldRegister` reads.
@@ -87235,6 +87297,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             path: prefix,
             value: current,
             trackable: node_trackable,
+            vivify_empty: _,
             snapshot: node_snapshot,
             // #1573: the recurse family walks *into* the document, so every
             // node it visits is reached by navigation and carries no
@@ -87301,6 +87364,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             path: child_components,
             value: child_value,
             trackable: child_trackable,
+            vivify_empty: child_vivify_empty,
             snapshot: child_snapshot,
             register: _,
         } in children
@@ -87326,6 +87390,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             value: child_value,
                             register: BranchRegister::None,
                             trackable: node_trackable && child_trackable,
+                            vivify_empty: child_vivify_empty && node_trackable && child_trackable,
                             // `f`'s own mark, propagated (#1591). Unlike
                             // `trackable` this is not `&&`-ed with the
                             // parent's: `snapshot` says "this value came
@@ -87363,6 +87428,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             value: child_value.clone(),
                             register: BranchRegister::None,
                             trackable: node_trackable && child_trackable,
+                            vivify_empty: child_vivify_empty && node_trackable && child_trackable,
                             // Same propagation as the `None` arm above
                             // (#1591); `cond` gates whether the child is
                             // queued, not where its value came from.
@@ -87953,6 +88019,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     let mut stopped_at: Option<u64> = None;
     let key_direct_retry = direct_pattern_retry(key);
     let mut first_key = true;
+    let mut vivify_emitted = false;
 
     // The two structural "is this target trackable" checks (#843/#986) run
     // on *every* key's own freshly-resolved `branches`, not just the first
@@ -88084,14 +88151,29 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
         // value, not a fixed `keys[0]` — jq's own error names whichever
         // key was actually being navigated when the untracked branch was
         // reached.
+        let mut saw_vivify = false;
         for PathBranch {
             path: components,
             value: target_value,
             trackable: branch_trackable,
+            vivify_empty: branch_vivify_empty,
             snapshot: branch_snapshot,
             ..
         } in &branches
         {
+            if *branch_vivify_empty {
+                // #8458: `target` already vivified an absent or `null` container
+                // to `[]` with zero children; preserve that creation once
+                // without indexing `k` into it.
+                saw_vivify = true;
+                if !vivify_emitted
+                    && sink(PathBranch::vivify_empty(Rc::clone(components))) == Demand::Stop
+                {
+                    stopped_at = Some(pipe_retry_generation());
+                    return Demand::Stop;
+                }
+                continue;
+            }
             // #843/#986 (#2248 review): checked per branch, right before
             // that branch is indexed, not as an upfront `branches.first()`/
             // `.find()` scan before this loop starts. An upfront scan
@@ -88195,6 +88277,9 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                 return Demand::Stop;
             }
         }
+        if saw_vivify {
+            vivify_emitted = true;
+        }
         // jq compiles `E[K]` as `K as $k | E | .[$k]` — target inner, key
         // outer — so when `target` itself escapes, that escape fires
         // while jq is still inside *this* key's iteration; the key
@@ -88230,7 +88315,31 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     let trailing = index_key_trailing(key_flow);
     // yq reads an index with no output as every child of the operand, in path
     // position too, so `.[E] = v` and `del(.[E])` reach all of them (#4139).
+    // Over an absent or `null` target, a yq write still creates the empty `[]`
+    // container while yielding zero children (#8458).
     if first_key && trailing.is_none() && S::TAG == EvalTag::Yq {
+        return resolve_yq_empty_index_sink::<S>(
+            target, value, trackable, snapshot, frame, keep, sink,
+        );
+    }
+    flow_result(trailing)
+}
+
+/// Out-of-line yq empty-index-key target walk for [`resolve_index_expr_sink`]
+/// (#4139, #8458), kept separate so [`resolve_index_expr_sink`]'s native stack
+/// frame stays flat (ADR-0025).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `resolve_index_expr_sink`'s threaded resolver ambients
+fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
+    target: &Expr,
+    value: &'a OwnedValue,
+    trackable: bool,
+    snapshot: &Snapshot,
+    frame: &Frame,
+    keep: Keep,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> ResolveFlow {
+    if yq_delete_context::active() {
         return resolve_node_sink::<S>(
             &yq_empty_index_children(target),
             value,
@@ -88241,7 +88350,94 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             sink,
         );
     }
-    flow_result(trailing)
+    resolve_node_sink::<S>(
+        target,
+        value,
+        trackable,
+        snapshot,
+        frame,
+        keep,
+        &mut |branch| {
+            if branch.vivify_empty {
+                return sink(branch);
+            }
+            if !branch.trackable {
+                return Demand::Continue;
+            }
+            let PathBranch { path, value, .. } = branch;
+            match value {
+                Cow::Borrowed(OwnedValue::Array(items)) => {
+                    for (i, item) in items.iter().enumerate() {
+                        let child = PathBranch::new(
+                            PathPrefix::extend(
+                                &path,
+                                Expr::Index {
+                                    idx: i as i64,
+                                    key: None,
+                                },
+                            ),
+                            Cow::Borrowed(item),
+                            true,
+                        );
+                        if sink(child) == Demand::Stop {
+                            return Demand::Stop;
+                        }
+                    }
+                    Demand::Continue
+                }
+                Cow::Owned(OwnedValue::Array(items)) => {
+                    for (i, item) in items.into_iter().enumerate() {
+                        let child = PathBranch::new(
+                            PathPrefix::extend(
+                                &path,
+                                Expr::Index {
+                                    idx: i as i64,
+                                    key: None,
+                                },
+                            ),
+                            Cow::Owned(item),
+                            true,
+                        );
+                        if sink(child) == Demand::Stop {
+                            return Demand::Stop;
+                        }
+                    }
+                    Demand::Continue
+                }
+                Cow::Borrowed(OwnedValue::Object(map)) => {
+                    for (k, v) in map {
+                        let child = PathBranch::new(
+                            PathPrefix::extend(&path, Expr::Field(k.clone())),
+                            Cow::Borrowed(v),
+                            true,
+                        );
+                        if sink(child) == Demand::Stop {
+                            return Demand::Stop;
+                        }
+                    }
+                    Demand::Continue
+                }
+                Cow::Owned(OwnedValue::Object(map)) => {
+                    for (k, v) in map {
+                        let child = PathBranch::new(
+                            PathPrefix::extend(&path, Expr::Field(k)),
+                            Cow::Owned(v),
+                            true,
+                        );
+                        if sink(child) == Demand::Stop {
+                            return Demand::Stop;
+                        }
+                    }
+                    Demand::Continue
+                }
+                Cow::Borrowed(OwnedValue::Null) | Cow::Owned(OwnedValue::Null) => sink(
+                    PathBranch::vivify_empty(PathPrefix::extend(&path, Expr::Iterate)),
+                ),
+                // Non-null scalar: children are none, no-op.
+                _ => Demand::Continue,
+            }
+        },
+    )
 }
 
 /// Resolve `E[S:T]` in path context, with or without a trailing `?`.
@@ -88483,10 +88679,17 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             path: components,
             value: target_value,
             trackable: branch_trackable,
+            vivify_empty: branch_vivify_empty,
             snapshot: branch_snapshot,
             ..
         } in &branches
         {
+            if *branch_vivify_empty {
+                if sink(PathBranch::vivify_empty(Rc::clone(components))) == Demand::Stop {
+                    return Ok(Demand::Stop);
+                }
+                continue;
+            }
             // #843/#986 (#2248 review): checked per branch, right
             // before that branch is sliced, not as an upfront
             // `.find()` scan before this loop starts. An upfront scan
@@ -89542,10 +89745,14 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
     branch: PathBranch<'a>,
     tail: &[Expr],
 ) -> Result<Option<PathBranch<'a>>, EvalEscape> {
+    if branch.vivify_empty {
+        return Ok(Some(branch));
+    }
     let PathBranch {
         path: prefix,
         value: current,
         trackable,
+        vivify_empty: _,
         snapshot,
         register,
     } = branch;
@@ -89598,6 +89805,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         // A non-empty tail navigated successfully, which is only
         // reachable when `trackable` held; an empty one changes nothing.
         trackable,
+        vivify_empty: false,
         // An empty tail hands `current` straight back, so a frozen
         // variable snapshot survives it unchanged; a non-empty one
         // navigated *into* the value and so produced a different one,
@@ -90126,6 +90334,31 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     input: Option<&OwnedValue>,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
+    if branch.vivify_empty {
+        // #8458: an earlier yq empty-key index vivified an absent or `null`
+        // container to `[]` with zero children. Downstream navigation and
+        // filters receive nothing; only an unconditional `error(...)` stage
+        // still raises on an empty stream in yq.
+        for stage in &flat[stage_index..] {
+            let inner = unwrap_paren(stage);
+            if matches!(inner, Expr::Error(_)) {
+                let flow = eval_each_owned::<S>(
+                    inner,
+                    &OwnedValue::Null,
+                    false,
+                    Reentry::Proven,
+                    &mut |_| Demand::Continue,
+                );
+                if let Flow::Escaped(control) = flow {
+                    return ResolveFlow::Escaped(EvalEscape::from(control));
+                }
+            }
+        }
+        return match sink(branch) {
+            Demand::Continue => ResolveFlow::Exhausted,
+            Demand::Stop => ResolveFlow::Stopped,
+        };
+    }
     // #4461 at a yq bound stage (#8438): yq reads a slice's bounds against the value it slices, so
     // the yq parser makes `E[S:T]` the stage `E | .[S:T]`, and the target the slice resolver would
     // ask first is the stage's input. A `del()` of a position the document does not hold looks at
@@ -90277,6 +90510,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
         // of 1" wording gets produced without any new context parameter
         // (see #989).
         trackable: branch_trackable,
+        vivify_empty: _,
         snapshot: branch_snapshot,
         // The path register as it stands *entering* this stage (#1573).
         //
@@ -90446,6 +90680,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             path: components,
             value: resulting,
             trackable: step_trackable,
+            vivify_empty: step_vivify_empty,
             snapshot: step_snapshot,
             register: step_register,
         } = step;
@@ -90668,6 +90903,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             // rather than reaching a new one. See
             // `reestablishes_register`.
             trackable,
+            vivify_empty: step_vivify_empty && trackable,
             // Unlike `trackable`, this comes from the *step* alone:
             // the value leaving this stage is the step's own output,
             // so `.a | $x` still hands back the frozen snapshot

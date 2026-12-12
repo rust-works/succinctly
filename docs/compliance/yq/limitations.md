@@ -3743,8 +3743,7 @@ residue: a `del()` through such a key on an *explicit* `null` (`d: ~` / `del(.d[
 it `null` here. A boolean or `null` key on a
 scalar target takes the same no-op a numeric key does (`a: 5` / `.a[true] = 1` is unchanged).
 A computed key whose source field is absent (`.a[.b]` with no `b`) is no key since #8439, as in yq, so `.a[.b]` is nothing and `.x[.b]` over `x: {y: 1}` is `1`.
-Its write `.a[.b] = 1` is an unfixed residual of #4139 ([#8458](https://github.com/rust-works/succinctly/issues/8458)), not a divergence ADR-0018 permits: yq creates the absent container (`a: []`), as it does for any index with no key over an absent or `null` target, and here the document is unchanged, so a write yq makes is discarded.
-The current behaviour is pinned by `test_yq_computed_null_key_from_an_absent_field_is_a_known_residual_4087`.
+Since [#8458](https://github.com/rust-works/succinctly/issues/8458), its write `.a[.b] = 1` creates the absent container (`a: []`), matching yq v4.53.3; pinned by `test_yq_computed_null_key_from_an_absent_field_creates_empty_container_4087` and `tests/yq_cli/i8458.rs`.
 
 ### `=`'s multi-output RHS: real yq takes only the last value, no fan-out
 
@@ -8042,11 +8041,9 @@ matches (#4139; captured against yq v4.53.3, on any empty operand such as `selec
 
 jq mode keeps its generator model for all three (no key, no output).
 
-Still diverging, as an unfixed residual of #4139 ([#8458](https://github.com/rust-works/succinctly/issues/8458)) and not a divergence ADR-0018 permits: over a `null` or absent operand yq's empty index creates the container
-(`.n[$typo] = 1` over `n: null` is `n: []`, as plain `.n[] = 1` is, which `succinctly yq` already
-does), where this tool leaves the document unchanged and so discards a write yq makes.
-Since #8439 a key lookup that finds nothing reaches the same residual: over a document with none of these fields, `.q[.zz] = 1`, `.a[.b] = 1`, `.x.w[.x.w] = 1` (with `x` a mapping) and `.zz.q[.zz] = 1` create `q: []`, `a: []`, `w: []` under `x` and `zz: {q: []}` in yq, and leave the document unchanged here.
-A key that reads the field its target creates is not one of these (above), but its position reads still raise as a `null` key's do (#8457): `.zz[.zz] | key` and `[.zz[.zz] | path]` raise `Cannot index null with null` here, where yq answers `null` and `[["zz","null"]]`.
+Since [#8458](https://github.com/rust-works/succinctly/issues/8458), a write (`=`, `|=`, `+=`, `-=`, `*=`, `with`, and `sort_keys` on an existing `null`) through an empty index key over a `null` or absent target creates the empty sequence `[]` and skips the right side, matching yq v4.53.3: `.n[$typo] = 1` over `n: null` is `n: []`, and over a document with none of these fields `.q[.zz] = 1`, `.a[.b] = 1`, `.x.w[.x.w] = 1` (with `x` a mapping), `.zz.q[.zz] = 1`, `.q[.zz].x = 1`, and `.[select(false)] = 1` over `null` create `q: []`, `a: []`, `w: []` under `x`, `zz: {q: []}`, `q: []`, and `[]` (pinned by `tests/yq_cli/i8458.rs`).
+On a `null` root (`null | .[.zz] = 1`, `with(.q; .[.zz] = 1)`, `(.q | .[.zz]) = 1`), yq's `=` double-reads `.zz` against the `[]` its first read created and raises `cannot index array with 'zz'`, whereas yq's `|=`, `+=`, `del`, and `.[select(false)] = 1` all yield `[]`; here `=` yields `[]` as `|=` does.
+Still diverging after #8439: a key that reads the field its target creates is not one of these (above), and its position reads still raise as a `null` key's do (#8457): `.zz[.zz] | key` and `[.zz[.zz] | path]` raise `Cannot index null with null` here, where yq answers `null` and `[["zz","null"]]`.
 yq's `=` reads its left side twice, the second time read-only over the document the first read created fields in, and writes at what the second read finds.
 A key that reads the created field's tag, type or length, or reads it with `//`, finds another key the second time, so yq writes nothing there, or writes past it: `.zz[(.zz | tag)] = 1` and `.zz[(.zz | type)] = 1` are `zz: {"!!null": null}`, `.zz[.zz // "d"] = 1` is `zz: {d: null}` and `.zz[(.zz | length)] = 1` is `zz: [null, 1]` in yq.
 Here `=` writes at the key the first read found, as `|=` does in both tools (`zz: {"!!null": 1}`, `zz: {d: 1}` and `zz: [1]`).
