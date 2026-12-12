@@ -289,13 +289,13 @@ fn printing_runs_that_answer_further_from_yq_8162() -> Result<()> {
         err.contains("invalid XML: Encountered chardata [null] outside of XML node"),
         "{err}"
     );
-    // yq prints nothing: its `del(.a | parent)` removes the first document, ours none.
-    expect(&["ea"], "del(.a | parent) | del(.)", &[A, BC], A)?;
+    // #8728: `del(.a | parent)` now removes the first document as yq v4.53.3 does.
+    expect(&["ea"], "del(.a | parent) | del(.)", &[A, BC], "")?;
     expect(
         &["ea"],
         "del(.a | parent)",
         &[A, BC],
-        "<a>1</a>\n<b>\n  <c>2</c>\n</b>\n",
+        "<b>\n  <c>2</c>\n</b>\n",
     )?;
     // yq prints the text of `a` alone.
     expect(&[], "to_string", &["", A], "nulla: &#34;1&#34;")?;

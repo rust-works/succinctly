@@ -2830,6 +2830,15 @@ pub mod alias_identity {
         });
     }
 
+    /// Mirrors an in-place walk pad (array extension or `null` vivification during `del()`, #8728)
+    /// onto every alias and merged member without marking the filter's first write complete.
+    pub(crate) fn mirror_pad(pre: &OwnedValue, post: &mut OwnedValue) {
+        with_table(|table| {
+            propagate_merged_members(pre, post, &table.merged);
+            propagate_anchor_writes(pre, post, &table.groups);
+        });
+    }
+
     /// Carry a write that an update body made on a merging mapping over to the source's node
     /// (#6827).
     ///
@@ -3504,6 +3513,8 @@ pub mod alias_identity {
     }
 
     pub(crate) fn mirror_after_write(_pre: &OwnedValue, _post: &mut OwnedValue) {}
+
+    pub(crate) fn mirror_pad(_pre: &OwnedValue, _post: &mut OwnedValue) {}
 
     /// Nothing to collapse without a table.
     pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
@@ -111698,107 +111709,1104 @@ fn vivify_del_null_bracket_targets(path_expr: &Expr, result: &mut OwnedValue) {
     walk(path_expr, result, &mut changed);
 }
 
-/// #8675: yq's walk to a `del()` target pads the sequences it indexes past the end of, whatever
-/// the target's later stages answer: `del(.a[3] | select(false))` over `a: [1]` leaves
-/// `a: [1, null, null, null]`. The path walk can only pad through a path it yields, so this walks
-/// the fields, indices and `[]` ahead of the target's first other stage, for a `del()` that found
-/// nothing to delete.
-///
-/// `None` leaves the document alone: when the walk pads nothing, and for the shapes this cannot
-/// answer, which are a list of targets (yq resolves each over what the earlier ones padded), a
-/// later stage that can climb back up and delete (`parent`) or raise (`error`), and an index from
-/// the end.
-fn yq_del_walk_padded(
-    path_expr: &Expr,
-    root: &OwnedValue,
-) -> Result<Option<OwnedValue>, EvalError> {
-    fn walks(component: &Expr) -> bool {
-        matches!(
-            component,
-            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate
-        )
-    }
-    let mut steps = Vec::new();
-    flatten_delete_path(path_expr, false, &mut steps);
-    let ahead = steps.iter().take_while(|s| walks(&s.component)).count();
-    let (head, tail) = steps.split_at(ahead);
-    let only_narrows = tail.iter().all(|s| {
-        walks(&s.component)
-            || matches!(
-                s.component,
-                Expr::Slice { .. }
-                    | Expr::SliceExpr { .. }
-                    | Expr::Literal(_)
-                    | Expr::Builtin(Builtin::Select(_))
-            )
-    });
-    let from_end = head
-        .iter()
-        .any(|s| matches!(s.component, Expr::Index { idx, .. } if idx < 0));
-    if !only_narrows || from_end || !yq_del_walk_would_pad(root, head) {
-        return Ok(None);
-    }
-    let mut padded = root.clone();
-    yq_del_walk_pad(&mut padded, head)?;
-    Ok(Some(padded))
+/// One concrete step of a live node path during yq's mutable `del()` walk (#8728).
+#[derive(Clone, Debug)]
+enum YqDelPathStep {
+    Field(String),
+    Index(usize),
+    /// A numeric index (`Expr::Index` or computed integer `IndexExpr`) that stepped into an
+    /// `OwnedValue::Object`: navigable as an intermediate step (#4085), inert as a terminal
+    /// deletion (#2353, #8471).
+    ObjectIntKey(String),
 }
 
-/// Whether [`yq_del_walk_pad`] would change `value`, asked first so that a walk which pads
-/// nothing copies nothing.
-fn yq_del_walk_would_pad(value: &OwnedValue, steps: &[DeleteStep]) -> bool {
-    let Some((step, rest)) = steps.split_first() else {
-        return false;
-    };
-    match (&step.component, value) {
-        (Expr::Field(name), OwnedValue::Object(map)) => map
-            .get(name)
-            .is_some_and(|next| yq_del_walk_would_pad(next, rest)),
-        (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
-            match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
-                Some(slot) => yq_del_walk_would_pad(&arr[slot], rest),
-                None => *idx >= 0,
+/// One node in yq's `del()` walk context (#8728), mirroring yq's `CandidateNode`:
+/// - `Live` sits at a concrete slot in `doc` (empty `path` = document root `.`). A
+///   `CreateReplacement` stage (`[]`, `.[s:e]`, `tostring`, `length`, `not`, `@json`, etc.)
+///   keeps the node's slot while attaching `value_override` for downstream stages.
+/// - `Parentless` has no parent in yq (a literal, `{}`, root replacement, or empty-context
+///   re-emission) and stops `deleteChildOperator`'s back-to-front loop (#1865).
+/// - `Detached` is a child of a temporary container (`.a[1:][0]`, `.a | [1] | .[0]`): it has a
+///   temporary parent (not in `doc`), so it deletes nothing and does not stop earlier deletions.
+#[derive(Clone, Debug)]
+enum YqDelNode {
+    Live {
+        path: Vec<YqDelPathStep>,
+        value_override: Option<OwnedValue>,
+    },
+    Parentless(OwnedValue),
+    Detached(OwnedValue),
+}
+
+impl YqDelNode {
+    fn value<'a>(&'a self, doc: &'a OwnedValue) -> &'a OwnedValue {
+        match self {
+            Self::Parentless(v) | Self::Detached(v) => v,
+            Self::Live {
+                value_override: Some(v),
+                ..
+            } => v,
+            Self::Live {
+                path,
+                value_override: None,
+            } => yq_del_lookup_doc(doc, path).unwrap_or(&OwnedValue::Null),
+        }
+    }
+
+    /// yq's `CreateReplacement`: a derived value keeps a non-root node's slot (or a detached
+    /// node's temporary parent), while a root or parentless node becomes `Parentless`.
+    fn replace(self, new_val: OwnedValue) -> Self {
+        match self {
+            Self::Live { path, .. } if !path.is_empty() => Self::Live {
+                path,
+                value_override: Some(new_val),
+            },
+            Self::Live { .. } | Self::Parentless(_) => Self::Parentless(new_val),
+            Self::Detached(_) => Self::Detached(new_val),
+        }
+    }
+}
+
+fn yq_del_lookup_doc<'a>(doc: &'a OwnedValue, path: &[YqDelPathStep]) -> Option<&'a OwnedValue> {
+    let mut current = doc;
+    for step in path {
+        current = match (step, current) {
+            (
+                YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name),
+                OwnedValue::Object(map),
+            ) => map.get(name.as_str())?,
+            (YqDelPathStep::Index(slot), OwnedValue::Array(arr)) => arr.get(*slot)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn yq_del_lookup_doc_mut<'a>(
+    doc: &'a mut OwnedValue,
+    path: &[YqDelPathStep],
+) -> Option<&'a mut OwnedValue> {
+    let mut current = doc;
+    for step in path {
+        current = match (step, current) {
+            (
+                YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name),
+                OwnedValue::Object(map),
+            ) => map.get_mut(name.as_str())?,
+            (YqDelPathStep::Index(slot), OwnedValue::Array(arr)) if *slot < arr.len() => {
+                &mut arr[*slot]
+            }
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn yq_del_steps_to_expr(steps: &[YqDelPathStep]) -> Expr {
+    let components: Vec<Expr> = steps
+        .iter()
+        .map(|step| match step {
+            YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name) => {
+                Expr::Field(name.clone())
+            }
+            YqDelPathStep::Index(slot) => Expr::Index {
+                idx: *slot as i64,
+                key: None,
+            },
+        })
+        .collect();
+    match components.len() {
+        0 => Expr::Identity,
+        1 => components.into_iter().next().expect("len checked"),
+        _ => Expr::Pipe(components.into()),
+    }
+}
+
+/// Resolves `path` through `alias_identity` for an in-place container mutation (array padding or
+/// `null` vivification, #8728). An alias *at* `path` itself redirects to its anchor because
+/// padding mutates the shared container node rather than rebinding the alias slot.
+fn yq_del_redirect_container_path(
+    doc: &OwnedValue,
+    path: &[YqDelPathStep],
+) -> Option<Vec<YqDelPathStep>> {
+    if !alias_identity::active() || path.is_empty() {
+        return None;
+    }
+    let mut components: Vec<Expr> = path
+        .iter()
+        .map(|step| match step {
+            YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name) => {
+                Expr::Field(name.clone())
+            }
+            YqDelPathStep::Index(slot) => Expr::Index {
+                idx: *slot as i64,
+                key: None,
+            },
+        })
+        .collect();
+    // Dummy child step so `redirect_paths` (whose `through_terminal` is false) redirects an alias
+    // sitting right at `path`.
+    components.push(Expr::index(0));
+    let mut paths = vec![Expr::Pipe(components.into())];
+    alias_identity::redirect_paths(&mut paths, doc, alias_identity::Redirect::SINGLE);
+    let redirected = paths.pop()?;
+    let mut flat = Vec::new();
+    push_path_components(&mut flat, &redirected);
+    flat.pop()?;
+    flat.into_iter()
+        .map(|c| match unwrap_path_component(&c).0 {
+            Expr::Field(name) => Some(YqDelPathStep::Field(name.clone())),
+            Expr::Index { idx, .. } => usize::try_from(*idx).ok().map(YqDelPathStep::Index),
+            _ => None,
+        })
+        .collect()
+}
+
+fn yq_del_mutate_doc(
+    doc: &mut OwnedValue,
+    path: &[YqDelPathStep],
+    mutate: impl FnOnce(&mut OwnedValue) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    if alias_identity::active() {
+        let redirected = yq_del_redirect_container_path(doc, path);
+        let target_path = redirected.as_deref().unwrap_or(path);
+        let pre = doc.clone();
+        if let Some(target) = yq_del_lookup_doc_mut(doc, target_path) {
+            mutate(target)?;
+        }
+        alias_identity::mirror_pad(&pre, doc);
+        Ok(())
+    } else if let Some(target) = yq_del_lookup_doc_mut(doc, path) {
+        mutate(target)
+    } else {
+        Ok(())
+    }
+}
+
+fn yq_del_pad_doc_array(
+    doc: &mut OwnedValue,
+    path: &[YqDelPathStep],
+    slot: usize,
+) -> Result<(), EvalError> {
+    yq_del_mutate_doc(doc, path, |target| {
+        if matches!(target, OwnedValue::Null) {
+            *target = OwnedValue::array();
+        }
+        if let OwnedValue::Array(arr) = target {
+            if slot >= arr.len() {
+                pad_with_nulls(&mut arr.make_vec(), slot, true)?;
             }
         }
-        (Expr::Index { idx, .. }, OwnedValue::Null) => *idx >= 0,
-        (Expr::Iterate, OwnedValue::Null) => true,
-        (Expr::Iterate, OwnedValue::Array(arr)) => {
-            arr.iter().any(|next| yq_del_walk_would_pad(next, rest))
+        Ok(())
+    })
+}
+
+fn yq_del_vivify_doc_null_to_array(doc: &mut OwnedValue, path: &[YqDelPathStep]) {
+    let _ = yq_del_mutate_doc(doc, path, |target| {
+        if matches!(target, OwnedValue::Null) {
+            *target = OwnedValue::array();
         }
-        (Expr::Iterate, OwnedValue::Object(map)) => {
-            map.values().any(|next| yq_del_walk_would_pad(next, rest))
+        Ok(())
+    });
+}
+
+fn yq_del_vivify_doc_null_to_object(doc: &mut OwnedValue, path: &[YqDelPathStep]) {
+    let _ = yq_del_mutate_doc(doc, path, |target| {
+        if matches!(target, OwnedValue::Null) {
+            *target = OwnedValue::object();
         }
+        Ok(())
+    });
+}
+
+/// Whether `expr` is a plain static path containing a slice followed by further navigation
+/// steps (e.g. `.s[0:1][0].a` or `.k[0:1][0].a`), without any `select`, `[]`, `error`, or comma.
+/// Under `alias_identity::active()`, `#8139`'s `collapse_slice_member` handles these on the
+/// legacy route so writes/deletes through an alias or merged member of a slice reach the anchor.
+fn yq_del_is_alias_slice_continuation(expr: &Expr) -> bool {
+    let mut steps = Vec::new();
+    flatten_delete_path(expr, false, &mut steps);
+    if steps.is_empty() {
+        return false;
+    }
+    let all_nav = steps.iter().all(|s| {
+        matches!(
+            s.component,
+            Expr::Field(_) | Expr::Index { .. } | Expr::Slice { .. }
+        )
+    });
+    if !all_nav {
+        return false;
+    }
+    steps
+        .iter()
+        .position(|s| matches!(s.component, Expr::Slice { .. }))
+        .is_some_and(|at| at + 1 < steps.len())
+}
+
+/// Whether `expr` can be walked faithfully by [`yq_del_walk_expr`] (#8728). Declined shapes
+/// (bound variables at the spine, `DefCall`/`FuncDef`, `..`, metadata readers, `reduce`/`foreach`,
+/// `try`/`catch`, `if`, fractional literal indices/slices, path-context conditions like `key`)
+/// fall back to the general resolver.
+fn yq_del_walk_admitted(expr: &Expr) -> bool {
+    if native_stack_exhausted() {
+        return false;
+    }
+    match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { key: None, .. }
+        | Expr::Slice {
+            start_key: None,
+            end_key: None,
+            ..
+        }
+        | Expr::Iterate
+        | Expr::Literal(_)
+        | Expr::Error(_)
+        | Expr::Not
+        | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_))
+        | Expr::Builtin(
+            Builtin::Empty
+            | Builtin::Parent
+            | Builtin::ToString
+            | Builtin::Length
+            | Builtin::ToJson
+            | Builtin::Type
+            | Builtin::EnvObject(_)
+            | Builtin::StrEnv(_)
+            | Builtin::Now,
+        ) => true,
+        Expr::Builtin(Builtin::Select(cond)) => !needs_path_context_outside_errors(cond),
+        Expr::Array(inner) => !needs_path_context_outside_errors(inner),
+        Expr::Object(entries) => !entries.iter().any(|entry| {
+            needs_path_context_outside_errors(&entry.value)
+                || matches!(&entry.key, ObjectKey::Expr(k) if needs_path_context_outside_errors(k))
+        }),
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_del_walk_admitted(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_del_walk_admitted),
+        Expr::Comma(branches) => branches.iter().all(yq_del_walk_admitted),
+        Expr::Alternative(left, right) => yq_del_walk_admitted(left) && yq_del_walk_admitted(right),
+        Expr::IndexExpr { target, key } => {
+            yq_del_walk_admitted(target) && !needs_path_context_outside_errors(key)
+        }
+        Expr::SliceExpr { target, start, end } => {
+            yq_del_walk_admitted(target)
+                && !start
+                    .as_deref()
+                    .is_some_and(needs_path_context_outside_errors)
+                && !end
+                    .as_deref()
+                    .is_some_and(needs_path_context_outside_errors)
+        }
+        Expr::As {
+            expr: rhs, body, ..
+        } => !needs_path_context_outside_errors(rhs) && yq_del_walk_admitted(body),
         _ => false,
     }
 }
 
-/// yq's walk along `steps`, as far as it changes the document: an index extends a sequence, or a
-/// `null`, with `null` up to its slot, and `[]` turns a `null` into an empty sequence. A missing
-/// key is not added, and a field of a `null` leaves it.
-fn yq_del_walk_pad(value: &mut OwnedValue, steps: &[DeleteStep]) -> Result<(), EvalError> {
-    if !yq_del_walk_would_pad(value, steps) {
-        return Ok(());
-    }
-    let Some((step, rest)) = steps.split_first() else {
-        return Ok(());
+fn yq_del_walk_empty_context(
+    expr: &Expr,
+    doc: &mut OwnedValue,
+    optional: bool,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let Some(reemitted) = yq_empty_input_reemit(expr) else {
+        return Ok(Vec::new());
     };
-    if matches!(value, OwnedValue::Null) {
-        *value = OwnedValue::array();
+    if yq_del_walk_admitted(&reemitted) {
+        return yq_del_walk_expr(
+            &reemitted,
+            vec![YqDelNode::Parentless(OwnedValue::Null)],
+            doc,
+            optional,
+        );
     }
-    match (&step.component, value) {
-        (Expr::Field(name), OwnedValue::Object(map)) => match map.get_mut(name) {
-            Some(next) => yq_del_walk_pad(next, rest),
-            None => Ok(()),
-        },
-        (Expr::Index { idx, .. }, OwnedValue::Array(arr)) => {
-            yq_del_walk_pad(write_index(arr, *idx, true)?, rest)
+    let (values, escape) =
+        eval_owned_multi_keep_partial::<YqSemantics>(&reemitted, &OwnedValue::Null);
+    if let Some(esc) = escape {
+        return match esc {
+            EvalEscape::Error(e) if suppresses(&e, optional) => Ok(Vec::new()),
+            other => Err(other),
+        };
+    }
+    Ok(values.into_iter().map(YqDelNode::Parentless).collect())
+}
+
+fn yq_del_step_index(
+    node: YqDelNode,
+    idx: i64,
+    doc: &mut OwnedValue,
+) -> Result<Option<YqDelNode>, EvalEscape> {
+    match node {
+        YqDelNode::Live {
+            mut path,
+            value_override: None,
+        } => {
+            let kind = match yq_del_lookup_doc(doc, &path) {
+                Some(OwnedValue::Array(arr)) => Some((true, arr.len())),
+                Some(OwnedValue::Null) => Some((false, 0)),
+                Some(OwnedValue::Object(map)) => {
+                    let text = idx.to_string();
+                    if map.contains_key(text.as_str()) {
+                        path.push(YqDelPathStep::ObjectIntKey(text));
+                        return Ok(Some(YqDelNode::Live {
+                            path,
+                            value_override: None,
+                        }));
+                    }
+                    return Ok(None);
+                }
+                _ => return Ok(None),
+            };
+            let Some((is_array, len)) = kind else {
+                return Ok(None);
+            };
+            if idx < 0 {
+                let Some(slot) = (is_array).then(|| array_slot(len, idx)).flatten() else {
+                    return Err(EvalError::yq_negative_index_out_of_range(idx, len).into());
+                };
+                path.push(YqDelPathStep::Index(slot));
+                return Ok(Some(YqDelNode::Live {
+                    path,
+                    value_override: None,
+                }));
+            }
+            let slot = usize::try_from(idx).map_err(|_| array_too_large(idx as u64, true))?;
+            if !is_array || slot >= len {
+                yq_del_pad_doc_array(doc, &path, slot)?;
+            }
+            path.push(YqDelPathStep::Index(slot));
+            Ok(Some(YqDelNode::Live {
+                path,
+                value_override: None,
+            }))
         }
-        (Expr::Iterate, OwnedValue::Array(arr)) => arr
-            .iter_mut()
-            .try_for_each(|next| yq_del_walk_pad(next, rest)),
-        (Expr::Iterate, OwnedValue::Object(map)) => map
-            .iter_mut()
-            .try_for_each(|(_, next)| yq_del_walk_pad(next, rest)),
-        _ => Ok(()),
+        other => {
+            let val = match other {
+                YqDelNode::Live {
+                    value_override: Some(v),
+                    ..
+                }
+                | YqDelNode::Parentless(v)
+                | YqDelNode::Detached(v) => v,
+                YqDelNode::Live {
+                    value_override: None,
+                    ..
+                } => OwnedValue::Null,
+            };
+            match val {
+                OwnedValue::Array(arr) => {
+                    let len = arr.len();
+                    if idx < 0 {
+                        match array_slot(len, idx) {
+                            Some(slot) => Ok(Some(YqDelNode::Detached(arr[slot].clone()))),
+                            None => Err(EvalError::yq_negative_index_out_of_range(idx, len).into()),
+                        }
+                    } else {
+                        let slot =
+                            usize::try_from(idx).map_err(|_| array_too_large(idx as u64, true))?;
+                        Ok(Some(YqDelNode::Detached(
+                            arr.get(slot).cloned().unwrap_or(OwnedValue::Null),
+                        )))
+                    }
+                }
+                OwnedValue::Null => {
+                    if idx < 0 {
+                        Err(EvalError::yq_negative_index_out_of_range(idx, 0).into())
+                    } else {
+                        Ok(Some(YqDelNode::Detached(OwnedValue::Null)))
+                    }
+                }
+                OwnedValue::Object(map) => {
+                    let text = idx.to_string();
+                    Ok(map.get(text.as_str()).cloned().map(YqDelNode::Detached))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+}
+
+fn yq_del_step_field(
+    node: YqDelNode,
+    name: &str,
+    doc: &mut OwnedValue,
+    optional: bool,
+) -> Result<Option<YqDelNode>, EvalEscape> {
+    let target_kind = match node.value(doc) {
+        OwnedValue::Object(map) => Some(map.contains_key(name)),
+        OwnedValue::Array(_) => None,
+        _ => return Ok(None),
+    };
+    match target_kind {
+        Some(false) => Ok(None),
+        Some(true) => match node {
+            YqDelNode::Live {
+                mut path,
+                value_override: None,
+            } => {
+                path.push(YqDelPathStep::Field(String::from(name)));
+                Ok(Some(YqDelNode::Live {
+                    path,
+                    value_override: None,
+                }))
+            }
+            other => {
+                let child = match other.value(doc) {
+                    OwnedValue::Object(map) => map.get(name).cloned(),
+                    _ => None,
+                };
+                Ok(child.map(YqDelNode::Detached))
+            }
+        },
+        None => match yq_field_name_as_index::<YqSemantics>(name) {
+            Some(idx) => yq_del_step_index(node, idx, doc),
+            None => {
+                let err = EvalError::cannot_index_with_field("array", name);
+                if suppresses(&err, optional) {
+                    Ok(None)
+                } else {
+                    Err(err.into())
+                }
+            }
+        },
+    }
+}
+
+fn yq_del_eval_slice_bound(
+    bound: &Option<Box<Expr>>,
+    val: &OwnedValue,
+    round: fn(f64) -> f64,
+) -> Result<Option<i64>, EvalEscape> {
+    let Some(expr) = bound else {
+        return Ok(None);
+    };
+    let (values, escape) = eval_owned_multi_keep_partial::<YqSemantics>(expr, val);
+    if let Some(esc) = escape {
+        return Err(esc);
+    }
+    if values.len() != 1 {
+        return Err(EvalError::slice_bound_count(values.len()).into());
+    }
+    let raw = match values.into_iter().next().expect("len checked") {
+        OwnedValue::String(text) => yq_string_slice_bound(&text)?,
+        other => other,
+    };
+    if yq_slice_bound_not_integral(&raw) {
+        return Err(EvalError::slice_indices_not_integers().into());
+    }
+    let resolved = owned_bound_to_i64_for::<YqSemantics>(&raw, round)?;
+    Ok(resolved.map(SliceBound::rounded))
+}
+
+fn yq_del_number_key_to_i64(key: &OwnedValue) -> Option<i64> {
+    match key {
+        OwnedValue::Int(i) => Some(*i),
+        OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => Some(*i),
+        OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
+            if f.is_finite() =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let i = *f as i64;
+            Some(i)
+        }
+        _ => None,
+    }
+}
+
+fn yq_del_walk_expr(
+    expr: &Expr,
+    nodes: Vec<YqDelNode>,
+    doc: &mut OwnedValue,
+    optional: bool,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    if native_stack_exhausted() {
+        return Err(shared_arg_depth_refusal().into());
+    }
+    if nodes.is_empty() {
+        return yq_del_walk_empty_context(expr, doc, optional);
+    }
+    match expr {
+        Expr::Identity => Ok(nodes),
+        Expr::Paren(inner) => yq_del_walk_expr(inner, nodes, doc, optional),
+        Expr::Optional(inner) => {
+            // An `Optional(Identity)` AST is a no-op in yq (#1702).
+            if matches!(inner.as_ref(), Expr::Identity) {
+                return Ok(Vec::new());
+            }
+            match yq_del_walk_expr(inner, nodes, doc, true) {
+                Ok(out) => Ok(out),
+                Err(EvalEscape::Error(e)) if suppresses(&e, true) => Ok(Vec::new()),
+                Err(esc) => Err(esc),
+            }
+        }
+        Expr::Pipe(stages) => {
+            let mut current = nodes;
+            for (i, stage) in stages.iter().enumerate() {
+                if current.is_empty() {
+                    let tail = if i + 1 == stages.len() {
+                        Cow::Borrowed(stage)
+                    } else {
+                        Cow::Owned(Expr::Pipe(stages[i..].to_vec().into()))
+                    };
+                    return yq_del_walk_empty_context(&tail, doc, optional);
+                }
+                current = yq_del_walk_expr(stage, current, doc, optional)?;
+            }
+            Ok(current)
+        }
+        Expr::Comma(branches) => {
+            let mut out = Vec::new();
+            for branch in branches {
+                out.extend(yq_del_walk_expr(branch, nodes.clone(), doc, optional)?);
+            }
+            Ok(out)
+        }
+        Expr::Field(name) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                if let Some(next) = yq_del_step_field(node, name, doc, optional)? {
+                    out.push(next);
+                }
+            }
+            Ok(out)
+        }
+        Expr::Index { idx, key: None } => {
+            let mut out = Vec::new();
+            for node in nodes {
+                if let Some(next) = yq_del_step_index(node, *idx, doc)? {
+                    out.push(next);
+                }
+            }
+            Ok(out)
+        }
+        Expr::Iterate => {
+            let mut out = Vec::new();
+            for node in nodes {
+                match node {
+                    YqDelNode::Live {
+                        path,
+                        value_override: None,
+                    } => {
+                        enum IterKind {
+                            Array(usize),
+                            Object(Vec<String>),
+                            Null,
+                            Other,
+                        }
+                        let kind = match yq_del_lookup_doc(doc, &path) {
+                            Some(OwnedValue::Array(arr)) => IterKind::Array(arr.len()),
+                            Some(OwnedValue::Object(map)) => {
+                                IterKind::Object(map.keys().cloned().collect())
+                            }
+                            Some(OwnedValue::Null) => IterKind::Null,
+                            _ => IterKind::Other,
+                        };
+                        match kind {
+                            IterKind::Array(len) => {
+                                for i in 0..len {
+                                    let mut p = path.clone();
+                                    p.push(YqDelPathStep::Index(i));
+                                    out.push(YqDelNode::Live {
+                                        path: p,
+                                        value_override: None,
+                                    });
+                                }
+                            }
+                            IterKind::Object(keys) => {
+                                for k in keys {
+                                    let mut p = path.clone();
+                                    p.push(YqDelPathStep::Field(k));
+                                    out.push(YqDelNode::Live {
+                                        path: p,
+                                        value_override: None,
+                                    });
+                                }
+                            }
+                            IterKind::Null => yq_del_vivify_doc_null_to_array(doc, &path),
+                            IterKind::Other => {}
+                        }
+                    }
+                    other => match other.value(doc) {
+                        OwnedValue::Array(arr) => {
+                            out.extend(arr.iter().cloned().map(YqDelNode::Detached));
+                        }
+                        OwnedValue::Object(map) => {
+                            out.extend(map.values().cloned().map(YqDelNode::Detached));
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            Ok(out)
+        }
+        Expr::IndexExpr { target, key } => {
+            let mut out = Vec::new();
+            for input_node in nodes {
+                let target_nodes =
+                    yq_del_walk_expr(target, vec![input_node.clone()], doc, optional)?;
+                // #8439: evaluate the key under yq's read-only absent-key rule (except under
+                // `--eval-all` over several documents, where `each_yq_index_key` keeps `null`).
+                let mut keys = Vec::new();
+                let mut escape = None;
+                each_yq_index_key::<YqSemantics, OwnedValue, ()>(
+                    &mut |v| {
+                        keys.push(v);
+                        Demand::Continue
+                    },
+                    |sink| {
+                        let (vals, esc) = eval_owned_multi_keep_partial::<YqSemantics>(
+                            key,
+                            input_node.value(doc),
+                        );
+                        for v in vals {
+                            if sink(v) == Demand::Stop {
+                                break;
+                            }
+                        }
+                        escape = esc;
+                    },
+                );
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+                if target_nodes.is_empty() {
+                    continue;
+                }
+                if keys.is_empty() {
+                    out.extend(yq_del_walk_expr(
+                        &Expr::Iterate,
+                        target_nodes,
+                        doc,
+                        optional,
+                    )?);
+                    continue;
+                }
+                for k in &keys {
+                    for tnode in &target_nodes {
+                        match k {
+                            OwnedValue::String(s) => {
+                                if let YqDelNode::Live {
+                                    path,
+                                    value_override: None,
+                                } = tnode
+                                {
+                                    if matches!(
+                                        yq_del_lookup_doc(doc, path),
+                                        Some(OwnedValue::Null)
+                                    ) {
+                                        yq_del_vivify_doc_null_to_object(doc, path);
+                                        continue;
+                                    }
+                                }
+                                if let Some(next) =
+                                    yq_del_step_field(tnode.clone(), s, doc, optional)?
+                                {
+                                    out.push(next);
+                                }
+                            }
+                            k if yq_index_key_is_numeric(k) => {
+                                let on_arr_or_null = matches!(
+                                    tnode.value(doc),
+                                    OwnedValue::Array(_) | OwnedValue::Null
+                                );
+                                if on_arr_or_null {
+                                    if matches!(tnode.value(doc), OwnedValue::Array(_))
+                                        && yq_array_number_key_refused::<YqSemantics>(k)
+                                    {
+                                        let err = yq_array_number_key_error();
+                                        if suppresses(&err, optional) {
+                                            continue;
+                                        }
+                                        return Err(err.into());
+                                    }
+                                    if matches!(tnode.value(doc), OwnedValue::Null)
+                                        && yq_array_number_key_refused::<YqSemantics>(k)
+                                    {
+                                        if let YqDelNode::Live {
+                                            path,
+                                            value_override: None,
+                                        } = tnode
+                                        {
+                                            yq_del_vivify_doc_null_to_object(doc, path);
+                                        }
+                                        continue;
+                                    }
+                                    if let Some(idx) = yq_del_number_key_to_i64(k) {
+                                        if let Some(next) =
+                                            yq_del_step_index(tnode.clone(), idx, doc)?
+                                        {
+                                            out.push(next);
+                                        }
+                                    }
+                                } else if matches!(tnode.value(doc), OwnedValue::Object(_)) {
+                                    if let Some(text) = yq_mapping_index_text::<YqSemantics>(k) {
+                                        // #7999: a spelled numeric key (`0x1`, `-0`, `01`) names
+                                        // that mapping key for deletion, unlike a canonical index.
+                                        let spelled = matches!(k, OwnedValue::NumberLiteral(..));
+                                        match tnode.clone() {
+                                            YqDelNode::Live {
+                                                mut path,
+                                                value_override: None,
+                                            } => {
+                                                let has = matches!(
+                                                    yq_del_lookup_doc(doc, &path),
+                                                    Some(OwnedValue::Object(m))
+                                                        if m.contains_key(text.as_str())
+                                                );
+                                                if has {
+                                                    path.push(if spelled {
+                                                        YqDelPathStep::Field(text)
+                                                    } else {
+                                                        YqDelPathStep::ObjectIntKey(text)
+                                                    });
+                                                    out.push(YqDelNode::Live {
+                                                        path,
+                                                        value_override: None,
+                                                    });
+                                                }
+                                            }
+                                            other => {
+                                                if let OwnedValue::Object(map) = other.value(doc) {
+                                                    if let Some(v) = map.get(text.as_str()) {
+                                                        out.push(YqDelNode::Detached(v.clone()));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => match tnode.value(doc) {
+                                OwnedValue::Array(_) => {
+                                    let err = EvalError::cannot_index_with_type(
+                                        "array",
+                                        owned_type_name(k),
+                                    );
+                                    if suppresses(&err, optional) {
+                                        continue;
+                                    }
+                                    return Err(err.into());
+                                }
+                                OwnedValue::Null => {
+                                    if let YqDelNode::Live {
+                                        path,
+                                        value_override: None,
+                                    } = tnode
+                                    {
+                                        yq_del_vivify_doc_null_to_object(doc, path);
+                                    }
+                                }
+                                OwnedValue::Object(_) => {
+                                    if let Some(text) = yq_mapping_index_text::<YqSemantics>(k) {
+                                        if let Some(next) =
+                                            yq_del_step_field(tnode.clone(), &text, doc, optional)?
+                                        {
+                                            out.push(next);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Expr::Slice {
+            start,
+            end,
+            start_key: None,
+            end_key: None,
+        } => {
+            let mut out = Vec::new();
+            for node in nodes {
+                match slice_owned_value_read::<YqSemantics>(node.value(doc), *start, *end, false) {
+                    Ok(Some(sliced)) => out.push(node.replace(sliced)),
+                    Ok(None) => {}
+                    Err(e) if suppresses(&e, optional) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(out)
+        }
+        Expr::SliceExpr { target, start, end } => {
+            let mut out = Vec::new();
+            for input_node in nodes {
+                let target_nodes = yq_del_walk_expr(target, vec![input_node], doc, optional)?;
+                if target_nodes.is_empty() {
+                    continue;
+                }
+                for tnode in target_nodes {
+                    let s = yq_del_eval_slice_bound(start, tnode.value(doc), f64::floor)?;
+                    let e = yq_del_eval_slice_bound(end, tnode.value(doc), f64::ceil)?;
+                    match slice_owned_value_read::<YqSemantics>(tnode.value(doc), s, e, false) {
+                        Ok(Some(sliced)) => out.push(tnode.replace(sliced)),
+                        Ok(None) => {}
+                        Err(err) if suppresses(&err, optional) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                // #6130: yq's `select` reads its condition read-only, so a pipe from an absent
+                // key is empty rather than `null`.
+                let (values, escape) = {
+                    let _scope = yq_as_source_scope::<YqSemantics>();
+                    eval_owned_multi_keep_partial::<YqSemantics>(cond, node.value(doc))
+                };
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+                if values.iter().any(OwnedValue::is_truthy) {
+                    out.push(node);
+                }
+            }
+            Ok(out)
+        }
+        Expr::Builtin(Builtin::Empty) => Ok(Vec::new()),
+        Expr::Builtin(Builtin::Parent) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                if let YqDelNode::Live { mut path, .. } = node {
+                    if path.pop().is_some() {
+                        out.push(YqDelNode::Live {
+                            path,
+                            value_override: None,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Expr::Array(inner) => {
+            let empty_lit = matches!(&**inner, Expr::Comma(branches) if branches.is_empty());
+            let mut out = Vec::new();
+            for node in nodes {
+                if empty_lit {
+                    out.push(node.replace(OwnedValue::array()));
+                    continue;
+                }
+                let (values, escape) =
+                    eval_owned_multi_keep_partial::<YqSemantics>(expr, node.value(doc));
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+                for v in values {
+                    out.push(node.clone().replace(v));
+                }
+            }
+            Ok(out)
+        }
+        Expr::Object(_)
+        | Expr::Literal(_)
+        | Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                let (values, escape) =
+                    eval_owned_multi_keep_partial::<YqSemantics>(expr, node.value(doc));
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+                out.extend(values.into_iter().map(YqDelNode::Parentless));
+            }
+            Ok(out)
+        }
+        Expr::Builtin(Builtin::ToString | Builtin::Length | Builtin::ToJson | Builtin::Type)
+        | Expr::Not
+        | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_)) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                let (values, escape) =
+                    eval_owned_multi_keep_partial::<YqSemantics>(expr, node.value(doc));
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+                for v in values {
+                    out.push(node.clone().replace(v));
+                }
+            }
+            Ok(out)
+        }
+        Expr::Error(_) => {
+            for node in nodes {
+                let (_, escape) =
+                    eval_owned_multi_keep_partial::<YqSemantics>(expr, node.value(doc));
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+        Expr::Alternative(left, right) => {
+            let mut out = Vec::new();
+            for node in nodes {
+                let left_nodes = yq_del_walk_expr(left, vec![node.clone()], doc, optional)?;
+                if left_nodes.is_empty() {
+                    out.extend(yq_del_walk_expr(right, vec![node], doc, optional)?);
+                } else {
+                    // #2817: yq's `//` checks each output of `left` in turn, replacing a falsy
+                    // member with `right`'s outputs (and keeping the falsy member when `right`
+                    // produces nothing, e.g. `del(.a[] // select(false))`).
+                    for ln in left_nodes {
+                        if ln.value(doc).is_truthy() {
+                            out.push(ln);
+                        } else {
+                            let replacement =
+                                yq_del_walk_expr(right, vec![node.clone()], doc, optional)?;
+                            if replacement.is_empty() {
+                                out.push(ln);
+                            } else {
+                                out.extend(replacement);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Expr::As {
+            expr: rhs,
+            var,
+            body,
+        } => {
+            let mut out = Vec::new();
+            for node in nodes {
+                let (mut values, mut escape) = {
+                    let _scope = yq_as_source_scope::<YqSemantics>();
+                    eval_owned_multi_keep_partial::<YqSemantics>(rhs, node.value(doc))
+                };
+                // #5278: a source that bound nothing still runs its context-free stages against
+                // the empty context before the body runs unbound.
+                if values.is_empty() && escape.is_none() {
+                    if let Some(reemitted) = yq_empty_context_reemit(rhs) {
+                        let (v2, esc2) = eval_owned_multi_keep_partial::<YqSemantics>(
+                            &reemitted,
+                            node.value(doc),
+                        );
+                        values = v2;
+                        escape = esc2;
+                    }
+                }
+                if let Some(esc) = escape {
+                    match esc {
+                        EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                        other => return Err(other),
+                    }
+                }
+                if values.is_empty() {
+                    // #4139: yq runs the `as` body once with the variable unset when the source
+                    // produced no outputs.
+                    out.extend(yq_del_walk_expr(body, vec![node.clone()], doc, optional)?);
+                } else {
+                    for v in values {
+                        let bound = substitute_var(body, var, &v);
+                        out.extend(yq_del_walk_expr(&bound, vec![node.clone()], doc, optional)?);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Evaluates a yq-mode `del(path_expr)` by walking each stage in sequence over `&mut result`
+/// (#8728): arrays pad and `null`s vivify as each stage indexes or iterates, later comma targets
+/// see the document that earlier targets padded, empty-context stages re-emit/raise as in yq, and
+/// `CreateReplacement` stages (`[]`, slices, `tostring`, `length`, `not`, `@json`) keep their
+/// node's slot.
+fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
+    path_expr: &Expr,
+    mut result: OwnedValue,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let seed = vec![YqDelNode::Live {
+        path: Vec::new(),
+        value_override: None,
+    }];
+    let targets = match yq_del_walk_expr(path_expr, seed, &mut result, false) {
+        Ok(targets) => targets,
+        Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
+        Err(escape) => return escape.into(),
+    };
+    // Back-to-front deletion (#1865): stop at the last parentless node or root.
+    let live_paths: Vec<Vec<YqDelPathStep>> = match targets.iter().rposition(|n| {
+        matches!(n, YqDelNode::Parentless(_))
+            || matches!(n, YqDelNode::Live { path, .. } if path.is_empty())
+    }) {
+        Some(at) if matches!(&targets[at], YqDelNode::Live { path, .. } if path.is_empty()) => {
+            return QueryResult::None;
+        }
+        Some(at) => targets[at + 1..]
+            .iter()
+            .filter_map(|n| match n {
+                YqDelNode::Live { path, .. }
+                    if !matches!(path.last(), Some(YqDelPathStep::ObjectIntKey(_))) =>
+                {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect(),
+        None => targets
+            .into_iter()
+            .filter_map(|n| match n {
+                YqDelNode::Live { path, .. }
+                    if !matches!(path.last(), Some(YqDelPathStep::ObjectIntKey(_))) =>
+                {
+                    Some(path)
+                }
+                _ => None,
+            })
+            .collect(),
+    };
+    if live_paths.is_empty() {
+        return QueryResult::Owned(result);
+    }
+    let mut exprs: Vec<Expr> = live_paths.iter().map(|p| yq_del_steps_to_expr(p)).collect();
+    if alias_identity::active() {
+        let post_pad_pre = result.clone();
+        alias_identity::redirect_paths(&mut exprs, &result, alias_identity::Redirect::SINGLE);
+        return match delete_redirected_paths(result, exprs, &post_pad_pre, true) {
+            Ok(doc) => QueryResult::Owned(doc),
+            Err(e) => suppress_or_raise(e, optional),
+        };
+    }
+    let mut builder = DeleteTrieBuilder::new(true);
+    for expr in &exprs {
+        if let Err(e) = builder.insert_expr(expr) {
+            return suppress_or_raise(e, optional);
+        }
+    }
+    let trie = builder.finish();
+    match delete_trie_apply(result, &trie, DELETE_TRIE_ROOT, true) {
+        Ok(doc) => QueryResult::Owned(doc),
+        Err(e) => suppress_or_raise(e, optional),
     }
 }
 
@@ -111836,13 +112844,19 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     mut result: OwnedValue,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    // #8728: yq pads and vivifies as it walks each stage of each `del()` target in sequence,
+    // resolving later targets over the document earlier targets padded.
+    if S::TAG == EvalTag::Yq
+        && yq_del_walk_admitted(path_expr)
+        && !(alias_identity::active() && yq_del_is_alias_slice_continuation(path_expr))
+    {
+        return yq_del_walk_on_owned::<W>(path_expr, result, optional);
+    }
+
     // #1351: pre-write snapshot for the alias mirror, only while a table is
     // installed (never in jq mode).
     let del_pre = alias_identity::active().then(|| result.clone());
     let del_redirect = alias_identity::Redirect::SINGLE;
-
-    // The target before the rewrites below, which can take a list apart (#8675).
-    let written = path_expr;
 
     // #4476: a value derived from a navigated node keeps that node's slot in yq, so it is the
     // node that goes: `del(.b | tostring)` deletes `.b`.
@@ -111987,15 +113001,6 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // (#3207): the input comes back unchanged. Said here rather than left to
     // the per-path walk below.
     if matches!(&resolved, DelPaths::Branches(branches) if branches.is_empty()) {
-        // #8675: yq's walk to the target has still padded. Not with an alias table, whose
-        // shared nodes this walk does not follow.
-        if S::TAG == EvalTag::Yq && !alias_identity::active() {
-            match yq_del_walk_padded(written, &result) {
-                Ok(Some(padded)) => return QueryResult::Owned(padded),
-                Ok(None) => {}
-                Err(e) => return suppress_or_raise(e, optional),
-            }
-        }
         return QueryResult::Owned(result);
     }
     // #3244: yq's bare `del(.)` empties the document, but a root reached through a bound

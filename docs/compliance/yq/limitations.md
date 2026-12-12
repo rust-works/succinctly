@@ -5766,12 +5766,8 @@ A negative index before the start of a sequence raises `index [-5] out of range`
 A slice straight after such an index deletes the padded slot again, as `del` of that index does (`{"a":[1]} | del(.a[3][1:])` is `{"a":[1,null,null]}` in both), and a path that goes on past the slice pads and deletes nothing, since [#8471](https://github.com/rust-works/succinctly/issues/8471).
 A mapping reached by a numeric index is not padded or deleted through: `del(.a[1][1:])` leaves `a: {1: [1, 2, 3]}` alone as yq does, and leaves the string key `a: {"1": [1, 2, 3]}` alone too, where yq removes the member ([#4749](https://github.com/rust-works/succinctly/issues/4749)).
 A path that goes on past the slice does not pad where it reaches the sequence through a string index (`del(.a."3"[1:][0])`) or through a mapping member (`del(.a[1][3][1:][0])`).
-Since [#8675](https://github.com/rust-works/succinctly/issues/8675) a single target that finds nothing to delete pads too (`del(.a[3] | select(false))`, `1 as $i | del(.a[3][$i:][])`), along the fields, indices and `[]` ahead of its first other stage.
-An `error("z")` that follows a computed slice of such a target, directly or through indices and `[]`, raises as yq's does.
-Some shapes still differ, all unfixed residuals ([#8728](https://github.com/rust-works/succinctly/issues/8728)).
-A list of targets does not pad this way (`del((.a[3] | select(false)), .b)`), nor does an index after a filter that passes (`del(.a | select(true) | .[3] | select(false))`) or after a parenthesised union.
-Neither does a target on a document that holds an alias, one with an index from the end ahead of it (yq raises for `del(.a[3][-1] | select(false))`), or one with a later stage other than navigation, `select` or a literal.
-An `error` over an empty context that no computed slice leads to (`del(.a[] | error("z"))` with `a: []`) raises in yq and not here.
+Since [#8675](https://github.com/rust-works/succinctly/issues/8675) and [#8728](https://github.com/rust-works/succinctly/issues/8728), `del()` walks each stage of each target in sequence over the document, padding sequences and vivifying `null` nodes as each stage indexes or iterates — including across `select(...)`, comma target lists (`del((.a[3] | select(false)), .a[0])`, `del(.a[-1], (.a[3] | select(false)))`), `//` alternatives, array constructors (`del(.a | [])`, `del(.a[3] | [])`), alias documents, negative indices after padding (`del(.a[3][-1] | select(false))`), missing-key empty contexts (`del(.a[1:] | .q | select(false))`), and empty-context errors (`del(.a[] | error("z"))`, `del(.a[3][1:][] | error("z"))`).
+Targets outside the mutable walker's grammar (such as `..`, `def` calls, `reduce`/`foreach`, or metadata readers) continue to use the general path resolver.
 
 The same three sites keep their *eager* shape in yq mode after
 [#2546](https://github.com/rust-works/succinctly/issues/2546) made jq mode's bound pull

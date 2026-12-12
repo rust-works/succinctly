@@ -155,29 +155,53 @@ fn test_del_missing_key_with_a_raising_tail_keeps_the_error_8265() -> Result<()>
     Ok(())
 }
 
-/// Lists left with the error, where yq changes the document as it walks a target, which this does
-/// not model, or where the tail after the missing key is more than literals. yq's answers, for the
-/// record:
-/// - `.n[]` over a stored `null` writes `n: []` (`{"a":1,"n":[],"l":[1],"b":2}`, both rows);
-/// - `.l[0]` beside the stop deletes it (`{"a":1,"e":[],"l":[2],"m":{},"b":2}`), and an index may
-///   pad a list or turn a stored `null` into one, so no index is taken;
-/// - an iterate beside the stop while the document holds a `null` anywhere
-///   (`{"a":1,"n":null,"l":[1],"b":2}`);
-/// - a tail that cannot raise but is not only literals: an interpolation or `1 + 1` (the document
-///   kept), `. as $x | 1` before `.b` (`.b` deleted), `1 | select(false)` and `select(.n == 1)`
-///   (no stop: `.a` and `.b` deleted).
+/// Lists closed by #8728 (now matching yq v4.53.3) and the two tails still left with the error
+/// (`"x\(.)"` and `1 + 1`, which are outside `yq_del_walk_admitted`).
 #[test]
 fn test_del_lists_left_with_the_error_8265() -> Result<()> {
+    for (filter, input, want) in [
+        (
+            "del(.a, (.n[] | 1))",
+            NULL_MAP,
+            "{\"a\":1,\"n\":[],\"l\":[1],\"b\":2}\n",
+        ),
+        (
+            "del(.a, (.zz[] | 1), (.n[] | 1))",
+            NULL_MAP,
+            "{\"a\":1,\"n\":[],\"l\":[1],\"b\":2}\n",
+        ),
+        (
+            "del(.a, (.zz[] | 1), .l[0])",
+            MAP,
+            "{\"a\":1,\"e\":[],\"l\":[2],\"m\":{},\"b\":2}\n",
+        ),
+        (
+            "del(.a, (.zz[] | 1), (.l[] | select(false)))",
+            NULL_MAP,
+            "{\"a\":1,\"n\":null,\"l\":[1],\"b\":2}\n",
+        ),
+        (
+            "del(.a, (.zz[][] | . as $x | 1), .b)",
+            MAP,
+            "{\"a\":1,\"e\":[],\"l\":[1,2],\"m\":{}}\n",
+        ),
+        (
+            "del(.a, (.zz[] | 1 | select(false)))",
+            MAP,
+            "{\"e\":[],\"l\":[1,2],\"m\":{},\"b\":2}\n",
+        ),
+        (
+            "del(.zz[] | select(.n == 1), .b)",
+            MAP,
+            "{\"a\":1,\"e\":[],\"l\":[1,2],\"m\":{}}\n",
+        ),
+    ] {
+        let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{filter}");
+    }
     for (filter, input) in [
-        ("del(.a, (.n[] | 1))", NULL_MAP),
-        ("del(.a, (.zz[] | 1), (.n[] | 1))", NULL_MAP),
-        ("del(.a, (.zz[] | 1), .l[0])", MAP),
-        ("del(.a, (.zz[] | 1), (.l[] | select(false)))", NULL_MAP),
         (r#"del(.a, (.zz.y[] | "x\(.)"))"#, MAP),
         ("del(.a, (.zz[] | 1 + 1))", MAP),
-        ("del(.a, (.zz[][] | . as $x | 1), .b)", MAP),
-        ("del(.a, (.zz[] | 1 | select(false)))", MAP),
-        ("del(.zz[] | select(.n == 1), .b)", MAP),
     ] {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");

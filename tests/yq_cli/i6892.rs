@@ -35,38 +35,16 @@ fn test_del_through_select_over_a_missing_path_leaves_the_document_6892() -> Res
     Ok(())
 }
 
-/// What still differs, pinned so a change to it is a decision (each yq answer is v4.53.3's): a
-/// `del()` with a comma still raises for the sake of the placeholder rule `resolve_iterate_sink`
-/// documents; over a stored `null` the delete is a no-op here where yq turns the `null` into `[]`.
-/// (The field write through the same path was a row here until #6902.) Each row is `(document,
-/// filter, this build's stdout, its exit code, yq's stdout)`.
+/// #8728 closed the comma `del()` gap recorded under #6892: `del(.zz[] | select(.n == 1), .kind)`
+/// now deletes `.kind` as yq v4.53.3 does.
 #[test]
 fn test_the_comma_write_and_stored_null_forms_stay_recorded_6892() -> Result<()> {
     let svc = "kind: Service\nspec:\n  type: x\n";
-    let rows: &[(&str, &str, &str, i32, &str)] = &[(
-        svc,
-        "del(.zz[] | select(.n == 1), .kind)",
-        "",
-        1,
-        "spec:\n  type: x\n",
-    )];
-    for (doc, filter, ours, code, yq) in rows {
-        let (stdout, stderr, got) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!(
-            (stdout.as_str(), got),
-            (*ours, *code),
-            "{filter:?} over {doc:?}"
-        );
-        if *code != 0 {
-            assert!(
-                stderr.contains("Cannot iterate over null"),
-                "{filter:?}: {stderr}"
-            );
-        }
-        assert_ne!(
-            ours, yq,
-            "{filter:?} now matches yq: drop it from the limitations"
-        );
-    }
+    let (stdout, stderr, got) =
+        run_yq_stdin_with_stderr("del(.zz[] | select(.n == 1), .kind)", svc, &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), got),
+        ("spec:\n  type: x\n", "", 0)
+    );
     Ok(())
 }

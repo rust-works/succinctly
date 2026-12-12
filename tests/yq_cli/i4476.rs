@@ -60,21 +60,29 @@ fn test_4476_a_a_derived_target_deletes_the_node_it_derives_from() -> Result<()>
 }
 
 /// Arithmetic on a node and the other derivations are still refused (a type error such as
-/// `.b + [1]` is an error in yq, and a rewrite would turn it into a delete), as is a derived
-/// document root, which yq keeps (`del(.. | tostring)` is `{}`). Recorded in `limitations.md`.
+/// `.b + [1]` is an error in yq, and a rewrite would turn it into a delete), as is `.. | tostring`.
+/// `del(. | tostring)` and `del((., .a) | tostring)` now match yq v4.53.3 (#8728).
 #[test]
 fn test_4476_b_the_other_derived_targets_are_still_refused() -> Result<()> {
     for filter in [
         "del(.b + 1)",
         "del(.b | . + [1])",
         "del(.arr | map(.))",
-        "del(. | tostring)",
         "del(.. | tostring)",
-        "del((. , .a) | tostring)",
     ] {
         let (out, code) = run_yq_stdin(filter, DOC, &["-o=json", "-I=0"])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}");
     }
+    let (out, code) = run_yq_stdin("del(. | tostring)", DOC, &["-o=json", "-I=0"])?;
+    assert_eq!((out.as_str(), code), (&*format!("{DOC}\n"), 0));
+    let (out, code) = run_yq_stdin("del((. , .a) | tostring)", DOC, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "{\"b\":2,\"c\":3,\"s\":\"x\",\"arr\":[1,2,3],\"o\":{\"p\":5,\"q\":6},\"t\":true,\"z\":null}\n",
+            0
+        )
+    );
     Ok(())
 }
 
@@ -126,9 +134,8 @@ fn test_4476_c_a_select_stage_keeps_the_slot_of_its_input() -> Result<()> {
     Ok(())
 }
 
-/// What stays refused after a `select`: arithmetic or `map` after it, and a `select` after the
-/// deriving stage. yq deletes the node there, and a rewrite that only looked at the `select` would
-/// have to be sure of the stage after it, which these are not (`.b + [1]` is a type error in yq).
+/// What stays refused after a `select`: arithmetic or `map` after it. `del(.a | tostring |
+/// select(true))` now deletes `.a` as yq v4.53.3 does (#8728).
 #[test]
 fn test_4476_d_a_select_before_arithmetic_or_after_the_derived_value_is_still_refused() -> Result<()>
 {
@@ -136,10 +143,21 @@ fn test_4476_d_a_select_before_arithmetic_or_after_the_derived_value_is_still_re
         "del(.arr[] | select(. > 1) | . + 1)",
         "del(.arr[] | select(. > 1) | map(.))",
         "del(.a | select(.) | . + 1)",
-        "del(.a | tostring | select(true))",
     ] {
         let (out, code) = run_yq_stdin(filter, SELECT_DOC, &["-o=json", "-I=0"])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter}");
     }
+    let (out, code) = run_yq_stdin(
+        "del(.a | tostring | select(true))",
+        SELECT_DOC,
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "{\"b\":2,\"c\":3,\"s\":\"x\",\"arr\":[1,2,3],\"o\":{\"p\":5,\"q\":6},\"t\":true,\"z\":null,\"l\":[{\"k\":1},{\"k\":2}]}\n",
+            0
+        )
+    );
     Ok(())
 }
