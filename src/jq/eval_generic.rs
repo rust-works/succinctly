@@ -17601,6 +17601,9 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     }
 
     fn key(&self, node: usize) -> Result<Option<OwnedValue>, EvalError> {
+        if S::TAG != EvalTag::Jq {
+            return Ok(None);
+        }
         let c = self.cursor(node)?;
         match cursor_slot(&c)? {
             Some(CursorSlot::Value { key, .. }) => Ok(Some(key)),
@@ -17610,23 +17613,32 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     }
 
     fn path(&self, node: usize) -> Result<Vec<OwnedValue>, EvalError> {
+        if S::TAG != EvalTag::Jq {
+            return Ok(Vec::new());
+        }
         let c = self.cursor(node)?;
         let (path, _, _) = cursor_path_and_ancestors_for::<S, _>(&c)?;
         Ok(path)
     }
 
     fn parent(&self, node: usize) -> Option<usize> {
+        if S::TAG != EvalTag::Jq {
+            return None;
+        }
         let c = self.cursor(node).ok()?;
         c.document_parent().map(|p| p.node_id())
     }
 
     fn ancestor(&self, node: usize, n: usize) -> Option<usize> {
+        if S::TAG != EvalTag::Jq {
+            return None;
+        }
         let c = self.cursor(node).ok()?;
         cursor_ancestor(&c, n).map(|a| a.node_id())
     }
 
     fn line(&self, node: usize) -> i64 {
-        if ambient_json_sourced() {
+        if S::TAG != EvalTag::Jq || ambient_json_sourced() {
             return 0;
         }
         let Ok(c) = self.cursor(node) else {
@@ -17636,7 +17648,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     }
 
     fn column(&self, node: usize) -> i64 {
-        if ambient_json_sourced() {
+        if S::TAG != EvalTag::Jq || ambient_json_sourced() {
             return 0;
         }
         let Ok(c) = self.cursor(node) else {
@@ -17646,6 +17658,9 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     }
 
     fn document_index(&self, node: usize) -> i64 {
+        if S::TAG != EvalTag::Jq {
+            return 0;
+        }
         ambient_document_index().unwrap_or_else(|| {
             self.cursor(node)
                 .ok()
@@ -17660,6 +17675,9 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
         node: usize,
         kind: super::path_mode::NodeMeta,
     ) -> Result<String, EvalError> {
+        if S::TAG != EvalTag::Jq {
+            return Ok(String::new());
+        }
         use super::path_mode::NodeMeta;
         let c = self.cursor(node)?;
         match kind {
@@ -17709,11 +17727,17 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
     }
 
     fn at_offset(&self, node: usize, offset: usize) -> Option<usize> {
+        if S::TAG != EvalTag::Jq {
+            return None;
+        }
         let c = self.cursor(node).ok()?;
         c.cursor_at_offset(offset).map(|target| target.node_id())
     }
 
     fn at_position(&self, node: usize, line: usize, col: usize) -> Option<usize> {
+        if S::TAG != EvalTag::Jq {
+            return None;
+        }
         let c = self.cursor(node).ok()?;
         c.cursor_at_position(line, col)
             .map(|target| target.node_id())
@@ -21713,6 +21737,7 @@ struct PipeWhole<'a> {
     given: Option<&'a Expr>,
     rebuilt: core::cell::OnceCell<Expr>,
     needs_path_context: core::cell::OnceCell<bool>,
+    uses_jq_position_ext: core::cell::OnceCell<bool>,
     effect_before_last: core::cell::OnceCell<bool>,
     /// The declines carried onto the nested pipes of [`Self::rebuilt`]'s copy (#8101).
     carried: core::cell::OnceCell<Option<ReemitDeclined>>,
@@ -21724,6 +21749,7 @@ impl<'a> PipeWhole<'a> {
             given: Some(expr),
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
+            uses_jq_position_ext: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
             carried: core::cell::OnceCell::new(),
         }
@@ -21734,6 +21760,7 @@ impl<'a> PipeWhole<'a> {
             given: None,
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
+            uses_jq_position_ext: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
             carried: core::cell::OnceCell::new(),
         }
@@ -21755,13 +21782,16 @@ impl<'a> PipeWhole<'a> {
     }
 
     /// Whether any stage of `exprs` reads a jq-mode position or metadata extension (#8611),
-    /// using `PipeStages`'s cached `PipeFlags::JQ_POSITION_EXT` bit when available.
+    /// using `PipeStages`'s cached `PipeFlags::JQ_POSITION_EXT` bit when available or memoizing
+    /// once per [`PipeWhole`] for sub-slices (`fold_pipe_stages`'s `ManyCursor` arm).
     fn uses_jq_position_ext(&self, exprs: &[Expr]) -> bool {
         match self.given {
             Some(Expr::Pipe(stages)) if core::ptr::eq(stages.as_slice(), exprs) => {
                 stages.uses_jq_position_ext_or_init(|s| s.iter().any(expr_uses_jq_position_ext))
             }
-            _ => exprs.iter().any(expr_uses_jq_position_ext),
+            _ => *self
+                .uses_jq_position_ext
+                .get_or_init(|| exprs.iter().any(expr_uses_jq_position_ext)),
         }
     }
 
@@ -27059,6 +27089,7 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
     try_jq_owned_identity_single::<S, V>(&whole, value, cursor, optional, sink)
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn each_as_pattern_jq_ext<S: EvalSemantics, V: DocumentValue>(
@@ -29413,6 +29444,15 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
     flow
 }
 
+/// How the first stage of [`eval_each_pipe_generic_stages`] hands an owned result to `rest` when
+/// position extensions are active (#8611). Kept as one enum so the per-item driver checks a single
+/// tag on the non-extension hot path.
+enum FirstLeave<C> {
+    None,
+    JqAbsentNav(C),
+    Identity(C),
+}
+
 fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     tail: RestTail<'_>,
     needs_path: Option<bool>,
@@ -29600,8 +29640,8 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // `LazySeq` is the one that can raise an ordinary, retryable error.
     // Forcing is atomic, as jq's `map` is -- a bounded consumer behind it gets
     // the whole sequence, but only for a pipe whose source holds a `?//`.
-    let jq_absent_nav = cursor.filter(|_| {
-        jq_ext
+    let first_leave = if let Some(root) = cursor {
+        if jq_ext
             && rest.stages().iter().any(expr_uses_jq_position_ext)
             && (jq_stage_is_pure_cursor_nav(first)
                 || matches!(
@@ -29609,19 +29649,30 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     Expr::Builtin(Builtin::First | Builtin::Last)
                 ))
             && owned_identity_pipe_supported_in::<S>(exprs)
-    });
+        {
+            FirstLeave::JqAbsentNav(root)
+        } else if let Some(c) = identity_from_first {
+            FirstLeave::Identity(c)
+        } else {
+            FirstLeave::None
+        }
+    } else {
+        FirstLeave::None
+    };
     let rest_needs_path = (!needs_path).then_some(false);
     let force_lazy = tail.first_holds_retrying_pattern_bind();
     let upstream = {
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             let mut run = |item: GenericItem<V>, snk: &mut dyn Sink<V>| -> Flow {
-                if let Some(root) = jq_absent_nav {
-                    if matches!(item, GenericItem::Owned(_)) {
-                        return eval_jq_absent_nav_pipe::<S, V>(exprs, root, optional, &mut *snk);
+                match first_leave {
+                    FirstLeave::JqAbsentNav(root)
+                        if S::TAG == EvalTag::Jq && matches!(item, GenericItem::Owned(_)) =>
+                    {
+                        eval_jq_absent_nav_pipe::<S, V>(exprs, root, optional, &mut *snk)
                     }
-                }
-                match identity_from_first {
-                    Some(_) if key_stage && matches!(item, GenericItem::OneCursor(_)) => {
+                    FirstLeave::Identity(_)
+                        if key_stage && matches!(item, GenericItem::OneCursor(_)) =>
+                    {
                         continue_pipe_element_generic::<S, V>(
                             item,
                             &mut rest,
@@ -29630,7 +29681,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                             &mut *snk,
                         )
                     }
-                    Some(c) => match owned_identity_materialize::<V, S>(item) {
+                    FirstLeave::Identity(c) => match owned_identity_materialize::<V, S>(item) {
                         Ok(o) => {
                             match owned_identity_leaving_cursor::<S, V>(first, c, &o, optional) {
                                 Ok(id) => eval_owned_identity_pipe::<S, V>(
@@ -29652,13 +29703,15 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         }
                         Err(control) => Flow::Escaped(control),
                     },
-                    None => continue_pipe_element_generic::<S, V>(
-                        item,
-                        &mut rest,
-                        rest_needs_path,
-                        optional,
-                        &mut *snk,
-                    ),
+                    FirstLeave::None | FirstLeave::JqAbsentNav(_) => {
+                        continue_pipe_element_generic::<S, V>(
+                            item,
+                            &mut rest,
+                            rest_needs_path,
+                            optional,
+                            &mut *snk,
+                        )
+                    }
                 }
             };
             let flow = if force_lazy {
@@ -48874,11 +48927,16 @@ fn jq_step_identity<S: EvalSemantics, V: DocumentValue>(
 
 /// Evaluate a zero-arg cursor metadata builtin (`line`, `column`, `document_index`, `anchor`,
 /// `alias`, `style`, `*_comment`) at `(value, id)` under jq Decision D2-b (#8611).
+#[cold]
+#[inline(never)]
 fn jq_eval_meta_at<S: EvalSemantics, V: DocumentValue>(
     builtin: &Builtin,
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
 ) -> Result<OwnedValue, EvalError> {
+    if S::TAG != EvalTag::Jq {
+        return Ok(OwnedValue::Null);
+    }
     if id.is_jq_live_node() {
         if let Some(c) = id.base {
             return match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
@@ -48898,7 +48956,7 @@ fn jq_eval_meta_at<S: EvalSemantics, V: DocumentValue>(
             let text = match value {
                 OwnedValue::String(s) => s.to_string(),
                 OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
-                    tostring_text::<S>(value, false)
+                    tostring_text::<JqSemantics>(value, false)
                 }
                 OwnedValue::Bool(b) => String::from(if *b { "true" } else { "false" }),
                 OwnedValue::Null => String::from("null"),
@@ -50369,6 +50427,7 @@ fn builtin_expr<'e>(whole: Option<&'e Expr>, builtin: &Builtin) -> Cow<'e, Expr>
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn each_reduce_jq_ext<S: EvalSemantics, V: DocumentValue>(
@@ -50390,6 +50449,7 @@ fn each_reduce_jq_ext<S: EvalSemantics, V: DocumentValue>(
     try_jq_owned_identity_single::<S, V>(&whole, value, cursor, optional, sink)
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn each_foreach_jq_ext<S: EvalSemantics, V: DocumentValue>(
@@ -50413,6 +50473,7 @@ fn each_foreach_jq_ext<S: EvalSemantics, V: DocumentValue>(
     try_jq_owned_identity_single::<S, V>(&whole, value, cursor, optional, sink)
 }
 
+#[cold]
 #[inline(never)]
 fn try_jq_ext_builtin_single<S: EvalSemantics, V: DocumentValue>(
     whole: Option<&Expr>,
@@ -50445,6 +50506,7 @@ fn try_jq_ext_builtin_single<S: EvalSemantics, V: DocumentValue>(
     }
     let owned = match to_owned_with_cursor::<_, S>(value, cursor) {
         Ok(v) => v,
+        Err(e) if suppresses(&e, optional) => return Some(GenericResult::None),
         Err(e) => return Some(GenericResult::Error(e)),
     };
     let id = cursor
@@ -50473,7 +50535,19 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
-    if S::TAG == EvalTag::Jq {
+    if S::TAG == EvalTag::Jq
+        && matches!(
+            builtin,
+            Builtin::DebugMsg(_)
+                | Builtin::Walk(_)
+                | Builtin::PathsFilter(_)
+                | Builtin::SortBy(_)
+                | Builtin::GroupBy(_)
+                | Builtin::UniqueBy(_)
+                | Builtin::MinBy(_)
+                | Builtin::MaxBy(_)
+        )
+    {
         if let Some(res) =
             try_jq_ext_builtin_single::<S, V>(whole, builtin, &value, optional, cursor)
         {
@@ -58537,7 +58611,15 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             eval_owned_identity_jq_getpath::<S, V>(path_expr, rest, &value, &id, optional, tail)
         }
         Expr::Builtin(Builtin::Nth(n_expr)) if S::TAG == EvalTag::Jq => {
-            eval_owned_identity_jq_nth::<S, V>(n_expr, rest, &value, &id, optional, tail)
+            eval_owned_identity_jq_index_expr::<S, V>(
+                &Expr::Identity,
+                n_expr,
+                rest,
+                &value,
+                &id,
+                optional,
+                tail,
+            )
         }
         Expr::Builtin(Builtin::AnyCond(gen, cond))
             if needs_path_context(cond)
@@ -58744,27 +58826,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Array(inner)
             if S::TAG == EvalTag::Jq && id.is_jq_ext() && expr_uses_jq_position_ext(inner) =>
         {
-            let mut items = Vec::new();
-            let flow = eval_owned_identity_stages::<S, V>(
-                owned_identity_body_stages(inner),
-                Cow::Borrowed(&value),
-                id.clone(),
-                optional,
-                OwnedIdentityTail::Pairs(&mut |v, _| {
-                    items.push(v.into_owned());
-                    Flow::Exhausted
-                }),
-            );
-            match flow {
-                Flow::Escaped(c) => Flow::Escaped(c),
-                Flow::Exhausted | Flow::Stopped { .. } => eval_owned_identity_stages::<S, V>(
-                    rest,
-                    Cow::Owned(OwnedValue::array_from(items)),
-                    id.unplaced_jq(),
-                    optional,
-                    tail,
-                ),
-            }
+            eval_owned_identity_jq_array::<S, V>(inner, rest, &value, &id, optional, tail)
         }
         Expr::Pipe(_) => {
             eval_owned_identity_spliced::<S, V>(stage, rest, value, id, optional, tail)
@@ -59027,11 +59089,87 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
 type JqPatternBinding = (String, OwnedValue, BindOrigin);
 type JqPatternAltSink<'a> = &'a mut dyn FnMut(&[JqPatternBinding], &[String], bool) -> Flow;
 
+#[cold]
+#[inline(never)]
+fn eval_jq_collect_values<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Result<Vec<OwnedValue>, Control> {
+    let mut vals = Vec::new();
+    let flow = eval_owned_identity_stages::<S, V>(
+        owned_identity_body_stages(expr),
+        Cow::Borrowed(value),
+        id.clone(),
+        optional,
+        OwnedIdentityTail::Pairs(&mut |v, _| {
+            vals.push(v.into_owned());
+            Flow::Exhausted
+        }),
+    );
+    match flow {
+        Flow::Escaped(c) => Err(c),
+        Flow::Exhausted | Flow::Stopped { .. } => Ok(vals),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn eval_jq_collect_pairs<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> (Vec<(OwnedValue, OwnedIdentity<V>)>, Option<Control>) {
+    let mut pairs = Vec::new();
+    let flow = eval_owned_identity_stages::<S, V>(
+        owned_identity_body_stages(expr),
+        Cow::Borrowed(value),
+        id.clone(),
+        optional,
+        OwnedIdentityTail::Pairs(&mut |v, vid| {
+            pairs.push((v.into_owned(), vid));
+            Flow::Exhausted
+        }),
+    );
+    let control = match flow {
+        Flow::Escaped(c) => Some(c),
+        Flow::Exhausted | Flow::Stopped { .. } => None,
+    };
+    (pairs, control)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_owned_identity_jq_array<S: EvalSemantics, V: DocumentValue>(
+    inner: &Expr,
+    rest: &[Expr],
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+    tail: OwnedIdentityTail<'_, V>,
+) -> Flow {
+    match eval_jq_collect_values::<S, V>(inner, value, id, optional) {
+        Ok(items) => eval_owned_identity_stages::<S, V>(
+            rest,
+            Cow::Owned(OwnedValue::array_from(items)),
+            id.unplaced_jq(),
+            optional,
+            tail,
+        ),
+        Err(c) => Flow::Escaped(c),
+    }
+}
+
 /// Walk a destructuring pattern over `(val, id)` in jq mode (#8611 Decision D2-b), stepping each
 /// array index / object field (including computed object keys `{ (expr): $v }`) through
 /// [`jq_step_identity`] in jq's exact visit order (array elements right-to-left, object entries
 /// left-to-right, `entry.bind` before `entry.pattern`) so bound variables carry their navigated
 /// positions (`BindOrigin`), matching the call machine.
+#[cold]
+#[inline(never)]
 fn jq_each_pattern_bindings<S: EvalSemantics, V: DocumentValue>(
     pattern: &Pattern,
     val: &OwnedValue,
@@ -59180,7 +59318,9 @@ fn jq_each_pattern_bindings<S: EvalSemantics, V: DocumentValue>(
 /// a single pattern; `invert` keeps the last occurrence for a `?//` chain), substitute each bound
 /// variable with its [`BindOrigin`], and bind any remaining names from `all_var_names` to detached
 /// `null`.
-fn jq_substitute_pattern_bindings<S: EvalSemantics>(
+#[cold]
+#[inline(never)]
+fn jq_substitute_pattern_bindings(
     body: &Expr,
     bindings: &[JqPatternBinding],
     all_var_names: &[String],
@@ -59204,7 +59344,7 @@ fn jq_substitute_pattern_bindings<S: EvalSemantics>(
     }
     let mut substituted = body.clone();
     for (name, val, origin) in &deduped {
-        substituted = substitute_bound_var_from::<S>(
+        substituted = substitute_bound_var_from::<JqSemantics>(
             &Expr::Identity,
             &substituted,
             name,
@@ -59224,6 +59364,8 @@ fn jq_substitute_pattern_bindings<S: EvalSemantics>(
 /// Run a `?//` destructuring alternative chain over `(bound_val, bound_id)` in jq mode (#8611
 /// Decision D2-b), falling through to the next pattern on match failure, body catchable error,
 /// break, or retryable stop when `!is_last`, matching [`each_pattern_alternatives_generic`].
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn jq_each_pattern_alternatives<S: EvalSemantics, V: DocumentValue>(
     patterns: &[Pattern],
@@ -59263,6 +59405,7 @@ fn jq_each_pattern_alternatives<S: EvalSemantics, V: DocumentValue>(
     Flow::Exhausted
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_as_pattern<S: EvalSemantics, V: DocumentValue>(
@@ -59276,21 +59419,7 @@ fn eval_owned_identity_jq_as_pattern<S: EvalSemantics, V: DocumentValue>(
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
     let all_var_names = pattern_alternatives_var_names(patterns);
-    let mut bound_pairs: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
-    let src_flow = eval_owned_identity_stages::<S, V>(
-        owned_identity_body_stages(expr),
-        Cow::Borrowed(value),
-        id.clone(),
-        optional,
-        OwnedIdentityTail::Pairs(&mut |v, vid| {
-            bound_pairs.push((v.into_owned(), vid));
-            Flow::Exhausted
-        }),
-    );
-    let control = match src_flow {
-        Flow::Escaped(c) => Some(c),
-        Flow::Exhausted | Flow::Stopped { .. } => None,
-    };
+    let (bound_pairs, control) = eval_jq_collect_pairs::<S, V>(expr, value, id, optional);
     for (bound_val, bound_id) in bound_pairs {
         let flow = jq_each_pattern_alternatives::<S, V>(
             patterns,
@@ -59299,8 +59428,7 @@ fn eval_owned_identity_jq_as_pattern<S: EvalSemantics, V: DocumentValue>(
             &bound_id,
             optional,
             &mut |bindings, all_names, invert| {
-                let substituted =
-                    jq_substitute_pattern_bindings::<S>(body, bindings, all_names, invert);
+                let substituted = jq_substitute_pattern_bindings(body, bindings, all_names, invert);
                 eval_owned_identity_spliced::<S, V>(
                     &substituted,
                     rest,
@@ -59322,6 +59450,7 @@ fn eval_owned_identity_jq_as_pattern<S: EvalSemantics, V: DocumentValue>(
 /// `sort_by`, `group_by`, `unique_by`, `min_by`, `max_by` on the jq-mode owned-identity route
 /// (#8611 Decision D2-b): computes `map([f])` with each element's position preserved, applies
 /// [`crate::jq::path_mode::apply_jq_by_keys`], and starts a fresh root for the output.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_by_builtin<S: EvalSemantics, V: DocumentValue>(
@@ -59340,24 +59469,17 @@ fn eval_owned_identity_jq_by_builtin<S: EvalSemantics, V: DocumentValue>(
         Cow::Borrowed(value),
         id.clone(),
         false,
-        OwnedIdentityTail::Pairs(&mut |elem_v, elem_id| {
-            let mut elem_keys: Vec<OwnedValue> = Vec::new();
-            let kf = eval_owned_identity_stages::<S, V>(
-                owned_identity_body_stages(f),
-                elem_v,
-                elem_id,
-                false,
-                OwnedIdentityTail::Pairs(&mut |kv, _| {
-                    elem_keys.push(kv.into_owned());
-                    Flow::Exhausted
-                }),
-            );
-            if let Flow::Escaped(c) = kf {
-                key_escape = Some(c);
-                return Flow::Stopped { pending: None };
+        OwnedIdentityTail::Pairs(&mut |elem_v, elem_id| match eval_jq_collect_values::<S, V>(
+            f, &elem_v, &elem_id, false,
+        ) {
+            Ok(elem_keys) => {
+                keys.push(OwnedValue::array_from(elem_keys));
+                Flow::Exhausted
             }
-            keys.push(OwnedValue::array_from(elem_keys));
-            Flow::Exhausted
+            Err(c) => {
+                key_escape = Some(c);
+                Flow::Stopped { pending: None }
+            }
         }),
     );
     if let Some(c) = key_escape {
@@ -59381,6 +59503,7 @@ fn eval_owned_identity_jq_by_builtin<S: EvalSemantics, V: DocumentValue>(
 
 /// `debug(msg)` on the jq-mode owned-identity route (#8611): writes `["DEBUG:", v]` for every
 /// output of `msg` evaluated at `(value, id)`, then forwards `(value, id)` unchanged to `rest`.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_debug_msg<S: EvalSemantics, V: DocumentValue>(
@@ -59409,6 +59532,7 @@ fn eval_owned_identity_jq_debug_msg<S: EvalSemantics, V: DocumentValue>(
 
 /// `walk(f)` on the jq-mode owned-identity route (#8611), matching jq's
 /// `def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;`.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_walk<S: EvalSemantics, V: DocumentValue>(
@@ -59498,6 +59622,7 @@ fn eval_owned_identity_jq_walk<S: EvalSemantics, V: DocumentValue>(
 
 /// `paths(node_filter)` on the jq-mode owned-identity route (#8611), matching jq's
 /// `def paths(node_filter): path(.. | select(node_filter)) | select(length > 0);`.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_paths_filter<S: EvalSemantics, V: DocumentValue>(
@@ -59593,6 +59718,7 @@ fn eval_owned_identity_jq_paths_filter<S: EvalSemantics, V: DocumentValue>(
     visit::<S, V>(filter, rest, value, id, &mut rel_path, optional, &mut tail)
 }
 
+#[cold]
 #[inline(never)]
 fn eval_jq_delpaths_cursor<S: EvalSemantics, V: DocumentValue>(
     paths_expr: &Expr,
@@ -59626,6 +59752,7 @@ fn eval_jq_delpaths_cursor<S: EvalSemantics, V: DocumentValue>(
 
 /// Out-of-line entry into [`eval_owned_identity_pipe`] for jq-mode pipes that read position
 /// extensions (#8611), keeping [`eval_each_pipe_generic_stages`]'s debug stack frame small.
+#[cold]
 #[inline(never)]
 fn try_jq_ext_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
@@ -59655,6 +59782,7 @@ fn try_jq_ext_pipe_stages<S: EvalSemantics, V: DocumentValue>(
         {
             let owned = match to_owned_cursor::<S, _>(&root) {
                 Ok(v) => v,
+                Err(e) if suppresses(&e, optional) => return Some(Flow::Exhausted),
                 Err(e) => return Some(Flow::Escaped(Control::Error(e))),
             };
             return Some(eval_owned_identity_pipe::<S, V>(
@@ -59668,6 +59796,7 @@ fn try_jq_ext_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     } else if owned_identity_pipe_supported_in::<S>(exprs) {
         let owned = match to_owned::<S, _>(value) {
             Ok(v) => v,
+            Err(e) if suppresses(&e, optional) => return Some(Flow::Exhausted),
             Err(e) => return Some(Flow::Escaped(Control::Error(e))),
         };
         return Some(eval_owned_identity_pipe::<S, V>(
@@ -59683,6 +59812,7 @@ fn try_jq_ext_pipe_stages<S: EvalSemantics, V: DocumentValue>(
 
 /// Out-of-line entry into [`eval_owned_identity_pipe`] for a single jq-mode stage (`as`,
 /// `as pat`, etc.) so [`eval_each_generic`]'s debug stack frame stays below ADR-0025's floor.
+#[cold]
 #[inline(never)]
 fn try_jq_owned_identity_single<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
@@ -59696,6 +59826,7 @@ fn try_jq_owned_identity_single<S: EvalSemantics, V: DocumentValue>(
     }
     let owned = match to_owned_with_cursor::<_, S>(value, cursor) {
         Ok(v) => v,
+        Err(e) if suppresses(&e, optional) => return Some(Flow::Exhausted),
         Err(e) => return Some(Flow::Escaped(Control::Error(e))),
     };
     let id = cursor
@@ -59782,6 +59913,7 @@ fn jq_owned_identity_enters_at_first(exprs: &[Expr]) -> bool {
 /// Out-of-line absent-navigation fallback on the jq-mode pipe driver: reached only when a
 /// literal field/index/`first`/`last` lookup off a live document cursor misses into `null` and a
 /// later stage reads a jq position extension (#8611).
+#[cold]
 #[inline(never)]
 fn eval_jq_absent_nav_pipe<S: EvalSemantics, V: DocumentValue>(
     exprs: &[Expr],
@@ -59791,6 +59923,7 @@ fn eval_jq_absent_nav_pipe<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     let owned = match to_owned_cursor::<S, _>(&root) {
         Ok(v) => v,
+        Err(e) if suppresses(&e, optional) => return Flow::Exhausted,
         Err(e) => return Flow::Escaped(Control::Error(e)),
     };
     eval_owned_identity_pipe::<S, V>(
@@ -59802,6 +59935,41 @@ fn eval_jq_absent_nav_pipe<S: EvalSemantics, V: DocumentValue>(
     )
 }
 
+#[cold]
+#[inline(never)]
+fn eval_jq_pos_int_arg<S: EvalSemantics, V: DocumentValue>(
+    arg: &Expr,
+    min: i64,
+    err_msg: &'static str,
+    value: &OwnedValue,
+    id: &OwnedIdentity<V>,
+    optional: bool,
+) -> Result<usize, Flow> {
+    let vals = match eval_jq_collect_values::<S, V>(arg, value, id, false) {
+        Ok(v) => v,
+        Err(Control::Error(e)) if e.is_uncatchable_at_value_position() => {
+            return Err(Flow::Escaped(Control::Error(e)));
+        }
+        Err(Control::Break(l)) => return Err(Flow::Escaped(Control::Break(l))),
+        Err(Control::Halt(c)) => return Err(Flow::Escaped(Control::Halt(c))),
+        Err(Control::Error(_)) => Vec::new(),
+    };
+    match vals.as_slice() {
+        [v] => match v.as_i64() {
+            Some(i) if i >= min => Ok(i as usize),
+            _ if optional => Err(Flow::Exhausted),
+            _ => Err(Flow::Escaped(Control::Error(EvalError::new(
+                err_msg.to_string(),
+            )))),
+        },
+        _ if optional => Err(Flow::Exhausted),
+        _ => Err(Flow::Escaped(Control::Error(EvalError::new(
+            err_msg.to_string(),
+        )))),
+    }
+}
+
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_at_offset<S: EvalSemantics, V: DocumentValue>(
@@ -59812,48 +59980,16 @@ fn eval_owned_identity_jq_at_offset<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
-    let mut arg_vals = Vec::new();
-    let flow = eval_owned_identity_stages::<S, V>(
-        owned_identity_body_stages(offset_expr),
-        Cow::Borrowed(value),
-        id.clone(),
-        false,
-        OwnedIdentityTail::Pairs(&mut |v, _| {
-            arg_vals.push(v.into_owned());
-            Flow::Exhausted
-        }),
-    );
-    match flow {
-        Flow::Escaped(Control::Error(e)) if e.is_uncatchable_at_value_position() => {
-            return Flow::Escaped(Control::Error(e));
-        }
-        Flow::Escaped(Control::Break(l)) => return Flow::Escaped(Control::Break(l)),
-        Flow::Escaped(Control::Halt(c)) => return Flow::Escaped(Control::Halt(c)),
-        Flow::Escaped(Control::Error(_)) => arg_vals.clear(),
-        _ => {}
-    }
-    let offset = match arg_vals.as_slice() {
-        [v] => match v.as_i64() {
-            Some(i) if i >= 0 => i as usize,
-            _ => {
-                return if optional {
-                    Flow::Exhausted
-                } else {
-                    Flow::Escaped(Control::Error(EvalError::new(
-                        "at_offset requires a non-negative integer".to_string(),
-                    )))
-                };
-            }
-        },
-        _ => {
-            return if optional {
-                Flow::Exhausted
-            } else {
-                Flow::Escaped(Control::Error(EvalError::new(
-                    "at_offset requires a non-negative integer".to_string(),
-                )))
-            };
-        }
+    let offset = match eval_jq_pos_int_arg::<S, V>(
+        offset_expr,
+        0,
+        "at_offset requires a non-negative integer",
+        value,
+        id,
+        optional,
+    ) {
+        Ok(n) => n,
+        Err(flow) => return flow,
     };
     let Some(c) = id.is_jq_live_node().then_some(id.base).flatten() else {
         return if optional {
@@ -59873,6 +60009,7 @@ fn eval_owned_identity_jq_at_offset<S: EvalSemantics, V: DocumentValue>(
                 optional,
                 tail,
             ),
+            Err(e) if suppresses(&e, optional) => Flow::Exhausted,
             Err(e) => Flow::Escaped(Control::Error(e)),
         },
         None if optional => Flow::Exhausted,
@@ -59882,6 +60019,7 @@ fn eval_owned_identity_jq_at_offset<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_at_position<S: EvalSemantics, V: DocumentValue>(
@@ -59893,82 +60031,27 @@ fn eval_owned_identity_jq_at_position<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
-    let collect_pos_arg = |arg: &Expr| -> Result<Vec<OwnedValue>, Control> {
-        let mut vals = Vec::new();
-        let flow = eval_owned_identity_stages::<S, V>(
-            owned_identity_body_stages(arg),
-            Cow::Borrowed(value),
-            id.clone(),
-            false,
-            OwnedIdentityTail::Pairs(&mut |v, _| {
-                vals.push(v.into_owned());
-                Flow::Exhausted
-            }),
-        );
-        match flow {
-            Flow::Escaped(Control::Error(e)) if e.is_uncatchable_at_value_position() => {
-                return Err(Control::Error(e));
-            }
-            Flow::Escaped(Control::Break(l)) => return Err(Control::Break(l)),
-            Flow::Escaped(Control::Halt(c)) => return Err(Control::Halt(c)),
-            Flow::Escaped(Control::Error(_)) => vals.clear(),
-            _ => {}
-        }
-        Ok(vals)
+    let line = match eval_jq_pos_int_arg::<S, V>(
+        line_expr,
+        1,
+        "at_position requires positive integers for line",
+        value,
+        id,
+        optional,
+    ) {
+        Ok(n) => n,
+        Err(flow) => return flow,
     };
-    let line_vals = match collect_pos_arg(line_expr) {
-        Ok(v) => v,
-        Err(ctrl) => return Flow::Escaped(ctrl),
-    };
-    let line = match line_vals.as_slice() {
-        [v] => match v.as_i64() {
-            Some(i) if i > 0 => i as usize,
-            _ => {
-                return if optional {
-                    Flow::Exhausted
-                } else {
-                    Flow::Escaped(Control::Error(EvalError::new(
-                        "at_position requires positive integers for line".to_string(),
-                    )))
-                };
-            }
-        },
-        _ => {
-            return if optional {
-                Flow::Exhausted
-            } else {
-                Flow::Escaped(Control::Error(EvalError::new(
-                    "at_position requires positive integers for line".to_string(),
-                )))
-            };
-        }
-    };
-    let col_vals = match collect_pos_arg(col_expr) {
-        Ok(v) => v,
-        Err(ctrl) => return Flow::Escaped(ctrl),
-    };
-    let col = match col_vals.as_slice() {
-        [v] => match v.as_i64() {
-            Some(i) if i > 0 => i as usize,
-            _ => {
-                return if optional {
-                    Flow::Exhausted
-                } else {
-                    Flow::Escaped(Control::Error(EvalError::new(
-                        "at_position requires positive integers for column".to_string(),
-                    )))
-                };
-            }
-        },
-        _ => {
-            return if optional {
-                Flow::Exhausted
-            } else {
-                Flow::Escaped(Control::Error(EvalError::new(
-                    "at_position requires positive integers for column".to_string(),
-                )))
-            };
-        }
+    let col = match eval_jq_pos_int_arg::<S, V>(
+        col_expr,
+        1,
+        "at_position requires positive integers for column",
+        value,
+        id,
+        optional,
+    ) {
+        Ok(n) => n,
+        Err(flow) => return flow,
     };
     let Some(c) = id.is_jq_live_node().then_some(id.base).flatten() else {
         return if optional {
@@ -59988,6 +60071,7 @@ fn eval_owned_identity_jq_at_position<S: EvalSemantics, V: DocumentValue>(
                 optional,
                 tail,
             ),
+            Err(e) if suppresses(&e, optional) => Flow::Exhausted,
             Err(e) => Flow::Escaped(Control::Error(e)),
         },
         None if optional => Flow::Exhausted,
@@ -59997,6 +60081,28 @@ fn eval_owned_identity_jq_at_position<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn jq_step_index_owned<S: EvalSemantics, V: DocumentValue>(
+    target: &OwnedValue,
+    tid: &OwnedIdentity<V>,
+    key: &OwnedValue,
+    optional: bool,
+) -> (Vec<(OwnedValue, OwnedIdentity<V>)>, Option<Control>) {
+    let read = owned_identity_index_read::<S>(&Expr::Identity, target, key);
+    let (values, control) =
+        owned_identity_values::<S>(&read, target, optional, &tid.root_witness());
+    if values.is_empty() {
+        return (Vec::new(), control);
+    }
+    let parent = Rc::new(target.clone());
+    let component = owned_index_component::<S>(target, key.clone());
+    let vid = jq_step_identity::<S, V>(tid, &parent, component);
+    let pairs = values.into_iter().map(|v| (v, vid.clone())).collect();
+    (pairs, control)
+}
+
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_index_expr<S: EvalSemantics, V: DocumentValue>(
@@ -60022,14 +60128,8 @@ fn eval_owned_identity_jq_index_expr<S: EvalSemantics, V: DocumentValue>(
                 id.clone(),
                 optional,
                 OwnedIdentityTail::Pairs(&mut |tv, tid| {
-                    let tv_owned = tv.into_owned();
-                    let read = owned_identity_index_read::<S>(&Expr::Identity, &tv_owned, &k_val);
-                    let (values, control) =
-                        owned_identity_values::<S>(&read, &tv_owned, optional, &tid.root_witness());
-                    let parent = Rc::new(tv_owned.clone());
-                    for v in values {
-                        let component = owned_index_component::<S>(&tv_owned, k_val.clone());
-                        let vid = jq_step_identity::<S, V>(&tid, &parent, component);
+                    let (pairs, control) = jq_step_index_owned::<S, V>(&tv, &tid, &k_val, optional);
+                    for (v, vid) in pairs {
                         match eval_owned_identity_stages::<S, V>(
                             rest,
                             Cow::Owned(v),
@@ -60066,6 +60166,7 @@ fn eval_owned_identity_jq_index_expr<S: EvalSemantics, V: DocumentValue>(
     inner_stop.unwrap_or(key_flow)
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_slice_expr<S: EvalSemantics, V: DocumentValue>(
@@ -60078,42 +60179,20 @@ fn eval_owned_identity_jq_slice_expr<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
-    let mut starts: Vec<OwnedValue> = Vec::new();
-    let mut ends: Vec<OwnedValue> = Vec::new();
-    if let Some(s_expr) = start {
-        let flow = eval_owned_identity_stages::<S, V>(
-            owned_identity_body_stages(s_expr),
-            Cow::Borrowed(value),
-            id.clone(),
-            optional,
-            OwnedIdentityTail::Pairs(&mut |v, _| {
-                starts.push(v.into_owned());
-                Flow::Exhausted
-            }),
-        );
-        if let Flow::Escaped(c) = flow {
-            return Flow::Escaped(c);
-        }
-    } else {
-        starts.push(OwnedValue::Null);
-    }
-    if let Some(e_expr) = end {
-        let flow = eval_owned_identity_stages::<S, V>(
-            owned_identity_body_stages(e_expr),
-            Cow::Borrowed(value),
-            id.clone(),
-            optional,
-            OwnedIdentityTail::Pairs(&mut |v, _| {
-                ends.push(v.into_owned());
-                Flow::Exhausted
-            }),
-        );
-        if let Flow::Escaped(c) = flow {
-            return Flow::Escaped(c);
-        }
-    } else {
-        ends.push(OwnedValue::Null);
-    }
+    let starts = match start {
+        Some(s_expr) => match eval_jq_collect_values::<S, V>(s_expr, value, id, optional) {
+            Ok(v) => v,
+            Err(c) => return Flow::Escaped(c),
+        },
+        None => vec![OwnedValue::Null],
+    };
+    let ends = match end {
+        Some(e_expr) => match eval_jq_collect_values::<S, V>(e_expr, value, id, optional) {
+            Ok(v) => v,
+            Err(c) => return Flow::Escaped(c),
+        },
+        None => vec![OwnedValue::Null],
+    };
     let mut inner_stop: Option<Flow> = None;
     for s in &starts {
         for e in &ends {
@@ -60172,6 +60251,7 @@ fn eval_owned_identity_jq_slice_expr<S: EvalSemantics, V: DocumentValue>(
     Flow::Exhausted
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_getpath<S: EvalSemantics, V: DocumentValue>(
@@ -60198,20 +60278,17 @@ fn eval_owned_identity_jq_getpath<S: EvalSemantics, V: DocumentValue>(
             let mut cur_v = value.clone();
             let mut cur_id = id.clone();
             for part in parts {
-                let read = owned_identity_index_read::<S>(&Expr::Identity, &cur_v, &part);
-                let (mut vals, control) =
-                    owned_identity_values::<S>(&read, &cur_v, optional, &cur_id.root_witness());
+                let (mut pairs, control) =
+                    jq_step_index_owned::<S, V>(&cur_v, &cur_id, &part, optional);
                 if let Some(control) = control {
                     inner_stop = Some(Flow::Escaped(control));
                     return Flow::Stopped { pending: None };
                 }
-                let Some(next_v) = vals.pop() else {
+                let Some((next_v, next_id)) = pairs.pop() else {
                     return Flow::Exhausted;
                 };
-                let parent = Rc::new(cur_v.clone());
-                let component = owned_index_component::<S>(&cur_v, part);
-                cur_id = jq_step_identity::<S, V>(&cur_id, &parent, component);
                 cur_v = next_v;
+                cur_id = next_id;
             }
             match eval_owned_identity_stages::<S, V>(
                 rest,
@@ -60231,57 +60308,9 @@ fn eval_owned_identity_jq_getpath<S: EvalSemantics, V: DocumentValue>(
     inner_stop.unwrap_or(pflow)
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn eval_owned_identity_jq_nth<S: EvalSemantics, V: DocumentValue>(
-    n_expr: &Expr,
-    rest: &[Expr],
-    value: &OwnedValue,
-    id: &OwnedIdentity<V>,
-    optional: bool,
-    mut tail: OwnedIdentityTail<'_, V>,
-) -> Flow {
-    let mut inner_stop: Option<Flow> = None;
-    let nflow = eval_owned_identity_stages::<S, V>(
-        owned_identity_body_stages(n_expr),
-        Cow::Borrowed(value),
-        id.clone(),
-        optional,
-        OwnedIdentityTail::Pairs(&mut |nv, _| {
-            let k_val = nv.into_owned();
-            let read = owned_identity_index_read::<S>(&Expr::Identity, value, &k_val);
-            let (values, control) =
-                owned_identity_values::<S>(&read, value, optional, &id.root_witness());
-            let parent = Rc::new(value.clone());
-            for v in values {
-                let component = owned_index_component::<S>(value, k_val.clone());
-                let vid = jq_step_identity::<S, V>(id, &parent, component);
-                match eval_owned_identity_stages::<S, V>(
-                    rest,
-                    Cow::Owned(v),
-                    vid,
-                    optional,
-                    tail.reborrow(),
-                ) {
-                    Flow::Exhausted => {}
-                    other => {
-                        inner_stop = Some(other);
-                        return Flow::Stopped { pending: None };
-                    }
-                }
-            }
-            if let Some(control) = control {
-                inner_stop = Some(Flow::Escaped(control));
-                return Flow::Stopped { pending: None };
-            }
-            Flow::Exhausted
-        }),
-    );
-    inner_stop.unwrap_or(nflow)
-}
-
 /// `reduce` on the jq-mode owned-identity route (#8611 Decision D2-b): threads `(acc, acc_id)`
 /// through `update` and preserves each source item's position in its bound pattern variable(s).
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_reduce<S: EvalSemantics, V: DocumentValue>(
@@ -60296,21 +60325,7 @@ fn eval_owned_identity_jq_reduce<S: EvalSemantics, V: DocumentValue>(
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
     let all_var_names = pattern_alternatives_var_names(patterns);
-    let mut inits: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
-    let init_flow = eval_owned_identity_stages::<S, V>(
-        owned_identity_body_stages(init),
-        Cow::Borrowed(value),
-        id.clone(),
-        optional,
-        OwnedIdentityTail::Pairs(&mut |v, vid| {
-            inits.push((v.into_owned(), vid));
-            Flow::Exhausted
-        }),
-    );
-    let init_escape = match init_flow {
-        Flow::Escaped(c) => Some(c),
-        _ => None,
-    };
+    let (inits, init_escape) = eval_jq_collect_pairs::<S, V>(init, value, id, optional);
     for (mut acc_v, mut acc_id) in inits {
         let mut fold_escape: Option<Control> = None;
         let src_flow = eval_owned_identity_stages::<S, V>(
@@ -60327,9 +60342,8 @@ fn eval_owned_identity_jq_reduce<S: EvalSemantics, V: DocumentValue>(
                     &src_id,
                     optional,
                     &mut |bindings, all_names, invert| {
-                        let upd_body = jq_substitute_pattern_bindings::<S>(
-                            update, bindings, all_names, invert,
-                        );
+                        let upd_body =
+                            jq_substitute_pattern_bindings(update, bindings, all_names, invert);
                         let mut last: Option<(OwnedValue, OwnedIdentity<V>)> = None;
                         let uflow = eval_owned_identity_stages::<S, V>(
                             owned_identity_body_stages(&upd_body),
@@ -60372,13 +60386,11 @@ fn eval_owned_identity_jq_reduce<S: EvalSemantics, V: DocumentValue>(
             other => return other,
         }
     }
-    match init_escape {
-        Some(c) => Flow::Escaped(c),
-        None => Flow::Exhausted,
-    }
+    init_escape.map_or(Flow::Exhausted, Flow::Escaped)
 }
 
 /// `foreach` on the jq-mode owned-identity route (#8611 Decision D2-b).
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_foreach<S: EvalSemantics, V: DocumentValue>(
@@ -60394,21 +60406,7 @@ fn eval_owned_identity_jq_foreach<S: EvalSemantics, V: DocumentValue>(
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
     let all_var_names = pattern_alternatives_var_names(patterns);
-    let mut inits: Vec<(OwnedValue, OwnedIdentity<V>)> = Vec::new();
-    let init_flow = eval_owned_identity_stages::<S, V>(
-        owned_identity_body_stages(init),
-        Cow::Borrowed(value),
-        id.clone(),
-        optional,
-        OwnedIdentityTail::Pairs(&mut |v, vid| {
-            inits.push((v.into_owned(), vid));
-            Flow::Exhausted
-        }),
-    );
-    let init_escape = match init_flow {
-        Flow::Escaped(c) => Some(c),
-        _ => None,
-    };
+    let (inits, init_escape) = eval_jq_collect_pairs::<S, V>(init, value, id, optional);
     for (mut state_v, mut state_id) in inits {
         let mut stopped: Option<Flow> = None;
         let src_flow = eval_owned_identity_stages::<S, V>(
@@ -60425,11 +60423,10 @@ fn eval_owned_identity_jq_foreach<S: EvalSemantics, V: DocumentValue>(
                     &src_id,
                     optional,
                     &mut |bindings, all_names, invert| {
-                        let upd_body = jq_substitute_pattern_bindings::<S>(
-                            update, bindings, all_names, invert,
-                        );
+                        let upd_body =
+                            jq_substitute_pattern_bindings(update, bindings, all_names, invert);
                         let ext_body = extract.map(|ex| {
-                            jq_substitute_pattern_bindings::<S>(ex, bindings, all_names, invert)
+                            jq_substitute_pattern_bindings(ex, bindings, all_names, invert)
                         });
                         let prev_v = state_v.clone();
                         let mut inner_stop: Option<Flow> = None;
@@ -60486,14 +60483,13 @@ fn eval_owned_identity_jq_foreach<S: EvalSemantics, V: DocumentValue>(
             return Flow::Escaped(c);
         }
     }
-    match init_escape {
-        Some(c) => Flow::Escaped(c),
-        None => Flow::Exhausted,
-    }
+    init_escape.map_or(Flow::Exhausted, Flow::Escaped)
 }
 
 /// `while(cond; update)` (`until = false`) and `until(cond; update)` (`until = true`) on the
 /// jq-mode owned-identity route (#8611 Decision D2-b).
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_while<S: EvalSemantics, V: DocumentValue>(
     cond: &Expr,
@@ -60505,6 +60501,7 @@ fn eval_owned_identity_jq_while<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
+    #[allow(clippy::too_many_arguments)]
     fn step<S: EvalSemantics, V: DocumentValue>(
         cond: &Expr,
         update: &Expr,
@@ -60516,80 +60513,15 @@ fn eval_owned_identity_jq_while<S: EvalSemantics, V: DocumentValue>(
         rounds: usize,
         tail: &mut OwnedIdentityTail<'_, V>,
     ) -> Flow {
-        if rounds >= crate::jq::eval::MAX_LOOP_ROUNDS {
+        if rounds >= crate::jq::eval::MAX_LOOP_ROUNDS || native_stack_exhausted() {
             return Flow::Escaped(Control::Error(crate::jq::eval::iterations_refusal(
                 if until { "until" } else { "while" },
             )));
         }
-        if native_stack_exhausted() {
-            return Flow::Escaped(Control::Error(crate::jq::eval::iterations_refusal(
-                if until { "until" } else { "while" },
-            )));
-        }
-        let mut verdicts = Vec::new();
-        let cflow = eval_owned_identity_stages::<S, V>(
-            owned_identity_body_stages(cond),
-            Cow::Borrowed(value),
-            id.clone(),
-            optional,
-            OwnedIdentityTail::Pairs(&mut |v, _| {
-                verdicts.push(v.is_truthy());
-                Flow::Exhausted
-            }),
-        );
-        let c_escape = match cflow {
-            Flow::Escaped(c) => Some(c),
-            _ => None,
-        };
-        for truthy in verdicts {
-            if until {
-                if truthy {
-                    match eval_owned_identity_stages::<S, V>(
-                        rest,
-                        Cow::Borrowed(value),
-                        id.clone(),
-                        optional,
-                        tail.reborrow(),
-                    ) {
-                        Flow::Exhausted => {}
-                        other => return other,
-                    }
-                } else {
-                    let mut stopped = None;
-                    let uflow = eval_owned_identity_stages::<S, V>(
-                        owned_identity_body_stages(update),
-                        Cow::Borrowed(value),
-                        id.clone(),
-                        optional,
-                        OwnedIdentityTail::Pairs(&mut |nv, nid| {
-                            let next_v = nv.into_owned();
-                            match step::<S, V>(
-                                cond,
-                                update,
-                                until,
-                                rest,
-                                &next_v,
-                                &nid,
-                                optional,
-                                rounds + 1,
-                                tail,
-                            ) {
-                                Flow::Exhausted => Flow::Exhausted,
-                                other => {
-                                    stopped = Some(other);
-                                    Flow::Stopped { pending: None }
-                                }
-                            }
-                        }),
-                    );
-                    if let Some(f) = stopped {
-                        return f;
-                    }
-                    if let Flow::Escaped(c) = uflow {
-                        return Flow::Escaped(c);
-                    }
-                }
-            } else if truthy {
+        let (cond_vals, c_escape) = eval_jq_collect_pairs::<S, V>(cond, value, id, optional);
+        for (v, _) in cond_vals {
+            let truthy = v.is_truthy();
+            if truthy {
                 match eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Borrowed(value),
@@ -60600,6 +60532,8 @@ fn eval_owned_identity_jq_while<S: EvalSemantics, V: DocumentValue>(
                     Flow::Exhausted => {}
                     other => return other,
                 }
+            }
+            if truthy != until {
                 let mut stopped = None;
                 let uflow = eval_owned_identity_stages::<S, V>(
                     owned_identity_body_stages(update),
@@ -60635,15 +60569,14 @@ fn eval_owned_identity_jq_while<S: EvalSemantics, V: DocumentValue>(
                 }
             }
         }
-        match c_escape {
-            Some(c) => Flow::Escaped(c),
-            None => Flow::Exhausted,
-        }
+        c_escape.map_or(Flow::Exhausted, Flow::Escaped)
     }
     step::<S, V>(cond, update, until, rest, value, id, optional, 0, &mut tail)
 }
 
 /// `repeat(body)` on the jq-mode owned-identity route (#8611 Decision D2-b).
+#[cold]
+#[inline(never)]
 fn eval_owned_identity_jq_repeat<S: EvalSemantics, V: DocumentValue>(
     body: &Expr,
     rest: &[Expr],
@@ -60695,6 +60628,8 @@ fn eval_owned_identity_jq_repeat<S: EvalSemantics, V: DocumentValue>(
 }
 
 /// `recurse(f)` and `recurse(f; cond)` on the jq-mode owned-identity route (#8611 Decision D2-b).
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_owned_identity_jq_recurse<S: EvalSemantics, V: DocumentValue>(
     f: &Expr,
@@ -60705,6 +60640,7 @@ fn eval_owned_identity_jq_recurse<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     mut tail: OwnedIdentityTail<'_, V>,
 ) -> Flow {
+    #[allow(clippy::too_many_arguments)]
     fn walk<S: EvalSemantics, V: DocumentValue>(
         f: &Expr,
         cond: Option<&Expr>,
@@ -60850,6 +60786,10 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     if S::TAG == EvalTag::Jq {
         return match rule {
             OwnedIdentityRule::Slice | OwnedIdentityRule::Bound => {
+                // STYLE-0012: the stage that produced `output` already
+                // materialized this node under the same `optional`, so a decode
+                // failure here cannot be the first one seen; it raises as the
+                // internal invariant it is.
                 let input = to_owned_cursor::<S, _>(&cursor)?;
                 owned_identity_after_stage::<S, V>(stage, rule, &input, &id, output, optional)
             }

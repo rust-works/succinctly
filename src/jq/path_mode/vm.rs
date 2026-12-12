@@ -1092,14 +1092,43 @@ trait MValue: Clone {
     fn as_doc(&self) -> Option<&DocVal>;
 }
 
+#[cold]
 #[inline(never)]
 fn clone_pos_slow(p: &Rc<PosVal>) -> DocVal {
     DocVal::Pos(Rc::clone(p))
 }
 
+#[cold]
 #[inline(never)]
 fn drop_pos_slow(p: Rc<PosVal>) {
     drop(p);
+}
+
+#[cold]
+#[inline(never)]
+fn owned_pos_slow(p: Rc<PosVal>) -> OwnedValue {
+    match Rc::try_unwrap(p) {
+        Ok(mut inner) => core::mem::replace(&mut inner.value, OwnedValue::Null),
+        Err(rc) => rc.value.clone(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ext_err(msg: &'static str) -> Raise {
+    raise_msg(EvalError::new(msg.to_string()))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_ext_int_arg(args: &OwnedValue, min: i64, err: &'static str) -> Result<usize, Raise> {
+    match args {
+        OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
+            Some(i) if i >= min => Ok(i as usize),
+            _ => Err(ext_err(err)),
+        },
+        _ => Err(ext_err(err)),
+    }
 }
 
 /// The path component recorded for an index step on `container` by `key` (#8611 Decision D2-b):
@@ -1389,10 +1418,7 @@ impl MValue for DocVal {
     fn owned_value(self) -> OwnedValue {
         match self {
             Self::Owned(v) => v,
-            Self::Pos(p) => match Rc::try_unwrap(p) {
-                Ok(mut inner) => core::mem::replace(&mut inner.value, OwnedValue::Null),
-                Err(rc) => rc.value.clone(),
-            },
+            Self::Pos(p) => owned_pos_slow(p),
             // patchcov: coverage tolerate-line reason="unreachable: every caller asks node() first"
             Self::Node(_) => OwnedValue::Null,
         }
@@ -1439,6 +1465,7 @@ impl MValue for DocVal {
             Self::Pos(p) => drop_pos_slow(p),
         }
     }
+    #[cold]
     #[inline(never)]
     fn step(value: OwnedValue, parent: Self, key: OwnedValue) -> Self {
         Self::Pos(Rc::new(PosVal { value, parent, key }))
@@ -4878,25 +4905,31 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
         self.step_chain(walk, pc + 1)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn step_get_path_ext(&mut self) -> Result<(), Raise> {
+        let mut cur = self.data.pop();
+        let path = self.pop_owned()?;
+        let OwnedValue::Array(keys) = &path else {
+            return Err(raise_msg(EvalError::path_must_be_array()));
+        };
+        for key in &**keys {
+            if let Some(node) = self.doc_node(&cur)? {
+                cur = self.index_node(node, key)?;
+            } else {
+                let c = self.promote(cur.clone_fast())?;
+                let next = self.it.jv_get(&c, key)?;
+                let step_key = resolved_step_key(&c, key);
+                cur = V::step(next, cur, step_key);
+            }
+        }
+        self.push(cur)
+    }
+
     #[inline(never)]
     fn step_get_path(&mut self) -> Result<(), Raise> {
         if V::DOC && self.code.extensions {
-            let mut cur = self.data.pop();
-            let path = self.pop_owned()?;
-            let OwnedValue::Array(keys) = &path else {
-                return Err(raise_msg(EvalError::path_must_be_array()));
-            };
-            for key in &**keys {
-                if let Some(node) = self.doc_node(&cur)? {
-                    cur = self.index_node(node, key)?;
-                } else {
-                    let c = self.promote(cur.clone_fast())?;
-                    let next = self.it.jv_get(&c, key)?;
-                    let step_key = resolved_step_key(&c, key);
-                    cur = V::step(next, cur, step_key);
-                }
-            }
-            return self.push(cur);
+            return self.step_get_path_ext();
         }
         let input = self.pop_owned()?;
         let path = self.pop_owned()?;
@@ -4939,123 +4972,117 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             // patchcov: coverage tolerate-line reason="unreachable: extension programs always run on Vm<DocVal>"
             return Err(unsupported("extension instruction on owned VM"));
         }
-        let next = Flow::Next(pc + 1);
-        match op {
-            ExtOp::Key => {
-                let v = self.data.pop();
-                let doc_v = v.as_doc().expect("V::DOC");
-                let key = match doc_v {
-                    DocVal::Node(node) => {
-                        let Some(doc) = self.doc else {
-                            // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
-                            return Err(unsupported("a node without its document"));
-                        };
-                        match doc.key(*node).map_err(Self::doc_raise)? {
-                            Some(k) => k,
-                            None => return Ok(Flow::Back),
-                        }
+        enum ExtOut<V> {
+            Owned(OwnedValue),
+            Val(V),
+            Back,
+        }
+        let doc_or_err = |doc: Option<&'c dyn DocNodes>| -> Result<&'c dyn DocNodes, Raise> {
+            // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
+            doc.ok_or_else(|| unsupported("a node without its document"))
+        };
+        if matches!(op, ExtOp::ValidatePosLine) {
+            let line_args = self.pop_owned()?;
+            let line = parse_ext_int_arg(
+                &line_args,
+                1,
+                "at_position requires positive integers for line",
+            )?;
+            self.push_owned(OwnedValue::Int(line as i64))?;
+            return Ok(Flow::Next(pc + 1));
+        }
+        let arg = if matches!(op, ExtOp::ParentN | ExtOp::AtOffset | ExtOp::AtPosition) {
+            Some(self.pop_owned()?)
+        } else {
+            None
+        };
+        let v = self.data.pop();
+        let doc_v = v.as_doc().expect("V::DOC");
+        let out = match op {
+            ExtOp::Key => match doc_v {
+                DocVal::Node(node) => {
+                    match doc_or_err(self.doc)?.key(*node).map_err(Self::doc_raise)? {
+                        Some(k) => ExtOut::Owned(k),
+                        None => ExtOut::Back,
                     }
-                    DocVal::Pos(p) => p.key.clone(),
-                    DocVal::Owned(_) => return Ok(Flow::Back),
-                };
-                self.push_owned(key)?;
-            }
-            ExtOp::Path => {
-                let v = self.data.pop();
-                let path = self.value_path(v.as_doc().expect("V::DOC"))?;
-                self.push_owned(OwnedValue::array_from(path))?;
-            }
-            ExtOp::Parent => {
-                let v = self.data.pop();
-                let parent = match v.as_doc().expect("V::DOC") {
-                    DocVal::Node(node) => {
-                        let Some(doc) = self.doc else {
-                            // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
-                            return Err(unsupported("a node without its document"));
-                        };
-                        match doc.parent(*node) {
-                            Some(p) => V::of_node(p),
-                            None => return Ok(Flow::Back),
-                        }
+                }
+                DocVal::Pos(p) => ExtOut::Owned(p.key.clone()),
+                DocVal::Owned(_) => ExtOut::Back,
+            },
+            ExtOp::Path | ExtOp::FileIndex | ExtOp::Filename => {
+                let path = self.value_path(doc_v)?;
+                ExtOut::Owned(match op {
+                    ExtOp::Path => OwnedValue::array_from(path),
+                    ExtOp::FileIndex => {
+                        OwnedValue::Int(super::super::eval_generic::file_index_for_path(&path))
                     }
-                    DocVal::Pos(p) => V::from_doc(p.parent.clone()),
-                    DocVal::Owned(_) => return Ok(Flow::Back),
-                };
-                self.push(parent)?;
+                    _ => OwnedValue::String(
+                        super::super::eval_generic::filename_for_path(&path).into(),
+                    ),
+                })
             }
+            ExtOp::Parent => match doc_v {
+                DocVal::Node(node) => match doc_or_err(self.doc)?.parent(*node) {
+                    Some(p) => ExtOut::Val(V::of_node(p)),
+                    None => ExtOut::Back,
+                },
+                DocVal::Pos(p) => ExtOut::Val(V::from_doc(p.parent.clone())),
+                DocVal::Owned(_) => ExtOut::Back,
+            },
             ExtOp::ParentN => {
-                let n_val = self.pop_owned()?;
-                let v = self.data.pop();
+                let n_val = arg.expect("popped above");
                 let mut n = super::super::eval::classify_parent_n::<JqSemantics>(&n_val, 0)
                     .map_err(raise_eval)?;
                 if n == 0 {
-                    self.push(v)?;
-                    return Ok(next);
-                }
-                let mut cur = v.as_doc().expect("V::DOC").clone();
-                while n > 0 {
-                    match cur {
-                        DocVal::Pos(p) => {
-                            cur = p.parent.clone();
-                            n -= 1;
-                        }
-                        DocVal::Node(node) => {
-                            let Some(doc) = self.doc else {
-                                // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
-                                return Err(unsupported("a node without its document"));
-                            };
-                            match doc.ancestor(node, n) {
+                    ExtOut::Val(v)
+                } else {
+                    let mut cur = doc_v.clone();
+                    let mut found = true;
+                    while n > 0 {
+                        match cur {
+                            DocVal::Pos(p) => {
+                                cur = p.parent.clone();
+                                n -= 1;
+                            }
+                            DocVal::Node(node) => match doc_or_err(self.doc)?.ancestor(node, n) {
                                 Some(anc) => {
                                     cur = DocVal::Node(anc);
                                     n = 0;
                                 }
-                                None => return Ok(Flow::Back),
+                                None => {
+                                    found = false;
+                                    break;
+                                }
+                            },
+                            DocVal::Owned(_) => {
+                                found = false;
+                                break;
                             }
                         }
-                        DocVal::Owned(_) => return Ok(Flow::Back),
+                    }
+                    if found {
+                        ExtOut::Val(V::from_doc(cur))
+                    } else {
+                        ExtOut::Back
                     }
                 }
-                self.push(V::from_doc(cur))?;
             }
-            ExtOp::Line => {
-                let v = self.data.pop();
-                let line = match (v.as_doc().expect("V::DOC"), self.doc) {
-                    (DocVal::Node(node), Some(doc)) => doc.line(*node),
+            ExtOp::Line | ExtOp::Column | ExtOp::DocumentIndex => {
+                let n = match (op, doc_v, self.doc) {
+                    (ExtOp::Line, DocVal::Node(node), Some(doc)) => doc.line(*node),
+                    (ExtOp::Column, DocVal::Node(node), Some(doc)) => doc.column(*node),
+                    (ExtOp::DocumentIndex, DocVal::Node(node), Some(doc)) => {
+                        doc.document_index(*node)
+                    }
+                    (ExtOp::DocumentIndex, _, _) => {
+                        super::super::eval_generic::fallback_document_index()
+                    }
                     _ => 0,
                 };
-                self.push_owned(OwnedValue::Int(line))?;
-            }
-            ExtOp::Column => {
-                let v = self.data.pop();
-                let col = match (v.as_doc().expect("V::DOC"), self.doc) {
-                    (DocVal::Node(node), Some(doc)) => doc.column(*node),
-                    _ => 0,
-                };
-                self.push_owned(OwnedValue::Int(col))?;
-            }
-            ExtOp::DocumentIndex => {
-                let v = self.data.pop();
-                let di = match (v.as_doc().expect("V::DOC"), self.doc) {
-                    (DocVal::Node(node), Some(doc)) => doc.document_index(*node),
-                    _ => super::super::eval_generic::fallback_document_index(),
-                };
-                self.push_owned(OwnedValue::Int(di))?;
-            }
-            ExtOp::FileIndex => {
-                let v = self.data.pop();
-                let path = self.value_path(v.as_doc().expect("V::DOC"))?;
-                let fi = super::super::eval_generic::file_index_for_path(&path);
-                self.push_owned(OwnedValue::Int(fi))?;
-            }
-            ExtOp::Filename => {
-                let v = self.data.pop();
-                let path = self.value_path(v.as_doc().expect("V::DOC"))?;
-                let name = super::super::eval_generic::filename_for_path(&path);
-                self.push_owned(OwnedValue::String(name.into()))?;
+                ExtOut::Owned(OwnedValue::Int(n))
             }
             ExtOp::Meta(kind) => {
-                let v = self.data.pop();
-                let text = match (v.as_doc().expect("V::DOC"), self.doc) {
+                let text = match (doc_v, self.doc) {
                     (DocVal::Node(node), Some(doc)) => {
                         doc.node_meta(*node, kind).map_err(Self::doc_raise)?
                     }
@@ -5063,37 +5090,17 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     (DocVal::Owned(val), _) if kind == NodeMeta::Alias => owned_alias_text(val),
                     _ => String::new(),
                 };
-                self.push_owned(OwnedValue::String(text.into()))?;
+                ExtOut::Owned(OwnedValue::String(text.into()))
             }
             ExtOp::AtOffset => {
-                let args = self.pop_owned()?;
-                let v = self.data.pop();
-                let offset = match &args {
-                    OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
-                        Some(i) if i >= 0 => i as usize,
-                        _ => {
-                            return Err(raise_msg(EvalError::new(
-                                "at_offset requires a non-negative integer".to_string(),
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(raise_msg(EvalError::new(
-                            "at_offset requires a non-negative integer".to_string(),
-                        )));
-                    }
-                };
-                let Some(node) = v.node() else {
-                    return Err(raise_msg(EvalError::new(
-                        "at_offset requires document cursor context".to_string(),
-                    )));
-                };
-                let Some(doc) = self.doc else {
-                    // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
-                    return Err(unsupported("a node without its document"));
-                };
-                match doc.at_offset(node, offset) {
-                    Some(target) => self.push(V::of_node(target))?,
+                let args = arg.expect("popped above");
+                let offset =
+                    parse_ext_int_arg(&args, 0, "at_offset requires a non-negative integer")?;
+                let node = v
+                    .node()
+                    .ok_or_else(|| ext_err("at_offset requires document cursor context"))?;
+                match doc_or_err(self.doc)?.at_offset(node, offset) {
+                    Some(target) => ExtOut::Val(V::of_node(target)),
                     None => {
                         return Err(raise_msg(EvalError::new(format!(
                             "no node at offset {offset}"
@@ -5101,64 +5108,26 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     }
                 }
             }
-            ExtOp::ValidatePosLine => {
-                let line_args = self.pop_owned()?;
-                let line = match &line_args {
-                    OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
-                        Some(i) if i > 0 => i,
-                        _ => {
-                            return Err(raise_msg(EvalError::new(
-                                "at_position requires positive integers for line".to_string(),
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(raise_msg(EvalError::new(
-                            "at_position requires positive integers for line".to_string(),
-                        )));
-                    }
-                };
-                self.push_owned(OwnedValue::Int(line))?;
-            }
             ExtOp::AtPosition => {
-                let col_args = self.pop_owned()?;
-                let v = self.data.pop();
+                let col_args = arg.expect("popped above");
                 let line_val = self.pop_owned()?;
                 let line = match line_val.as_i64() {
                     Some(i) if i > 0 => i as usize,
                     _ => {
                         // patchcov: coverage tolerate-line reason="unreachable: ValidatePosLine checked positive i64 before AtPosition"
-                        return Err(raise_msg(EvalError::new(
-                            "at_position requires positive integers for line".to_string(),
-                        )));
+                        return Err(ext_err("at_position requires positive integers for line"));
                     }
                 };
-                let col = match &col_args {
-                    OwnedValue::Array(items) if items.len() == 1 => match items[0].as_i64() {
-                        Some(i) if i > 0 => i as usize,
-                        _ => {
-                            return Err(raise_msg(EvalError::new(
-                                "at_position requires positive integers for column".to_string(),
-                            )));
-                        }
-                    },
-                    _ => {
-                        return Err(raise_msg(EvalError::new(
-                            "at_position requires positive integers for column".to_string(),
-                        )));
-                    }
-                };
-                let Some(node) = v.node() else {
-                    return Err(raise_msg(EvalError::new(
-                        "at_position requires document cursor context".to_string(),
-                    )));
-                };
-                let Some(doc) = self.doc else {
-                    // patchcov: coverage tolerate-line reason="unreachable: DocVal::Node always has a document"
-                    return Err(unsupported("a node without its document"));
-                };
-                match doc.at_position(node, line, col) {
-                    Some(target) => self.push(V::of_node(target))?,
+                let col = parse_ext_int_arg(
+                    &col_args,
+                    1,
+                    "at_position requires positive integers for column",
+                )?;
+                let node = v
+                    .node()
+                    .ok_or_else(|| ext_err("at_position requires document cursor context"))?;
+                match doc_or_err(self.doc)?.at_position(node, line, col) {
+                    Some(target) => ExtOut::Val(V::of_node(target)),
                     None => {
                         return Err(raise_msg(EvalError::new(format!(
                             "no node at position line {line} column {col}"
@@ -5166,8 +5135,20 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
                     }
                 }
             }
+            // patchcov: coverage tolerate-line reason="unreachable: handled before popping input"
+            ExtOp::ValidatePosLine => unreachable!("handled above"),
+        };
+        match out {
+            ExtOut::Owned(val) => {
+                self.push_owned(val)?;
+                Ok(Flow::Next(pc + 1))
+            }
+            ExtOut::Val(val) => {
+                self.push(val)?;
+                Ok(Flow::Next(pc + 1))
+            }
+            ExtOut::Back => Ok(Flow::Back),
         }
-        Ok(next)
     }
 
     #[inline(never)]

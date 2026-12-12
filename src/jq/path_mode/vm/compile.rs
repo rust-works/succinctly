@@ -104,6 +104,26 @@ pub(super) enum ExtOp {
     AtPosition,
 }
 
+fn ext_op_zero_arg(b: &Builtin) -> Option<ExtOp> {
+    Some(match b {
+        Builtin::Key => ExtOp::Key,
+        Builtin::PathNoArg => ExtOp::Path,
+        Builtin::Parent => ExtOp::Parent,
+        Builtin::Line => ExtOp::Line,
+        Builtin::Column => ExtOp::Column,
+        Builtin::DocumentIndex => ExtOp::DocumentIndex,
+        Builtin::FileIndex => ExtOp::FileIndex,
+        Builtin::Filename => ExtOp::Filename,
+        Builtin::Anchor => ExtOp::Meta(NodeMeta::Anchor),
+        Builtin::Alias => ExtOp::Meta(NodeMeta::Alias),
+        Builtin::Style => ExtOp::Meta(NodeMeta::Style),
+        Builtin::LineComment => ExtOp::Meta(NodeMeta::LineComment),
+        Builtin::HeadComment => ExtOp::Meta(NodeMeta::HeadComment),
+        Builtin::FootComment => ExtOp::Meta(NodeMeta::FootComment),
+        _ => return None,
+    })
+}
+
 /// One instruction. Stack effects are written `[in] -> [out]`, top last.
 #[derive(Debug)]
 pub(super) enum Insn {
@@ -4027,52 +4047,13 @@ impl<'e> Compiler<'_, 'e> {
                 self.emit(Insn::Pop);
             }
             // #8611 Decision D2-b: succinctly's position/metadata extensions executed directly.
-            Expr::Builtin(Builtin::Key) => {
-                self.emit(Insn::Ext(ExtOp::Key));
-            }
-            Expr::Builtin(Builtin::PathNoArg) => {
-                self.emit(Insn::Ext(ExtOp::Path));
-            }
-            Expr::Builtin(Builtin::Parent) => {
-                self.emit(Insn::Ext(ExtOp::Parent));
+            Expr::Builtin(b) if ext_op_zero_arg(b).is_some() => {
+                self.emit(Insn::Ext(ext_op_zero_arg(b).expect("checked")));
             }
             Expr::Builtin(Builtin::ParentN(n)) => {
                 self.emit(Insn::Dup);
                 self.subexp(n)?;
                 self.emit(Insn::Ext(ExtOp::ParentN));
-            }
-            Expr::Builtin(Builtin::Line) => {
-                self.emit(Insn::Ext(ExtOp::Line));
-            }
-            Expr::Builtin(Builtin::Column) => {
-                self.emit(Insn::Ext(ExtOp::Column));
-            }
-            Expr::Builtin(Builtin::DocumentIndex) => {
-                self.emit(Insn::Ext(ExtOp::DocumentIndex));
-            }
-            Expr::Builtin(Builtin::FileIndex) => {
-                self.emit(Insn::Ext(ExtOp::FileIndex));
-            }
-            Expr::Builtin(Builtin::Filename) => {
-                self.emit(Insn::Ext(ExtOp::Filename));
-            }
-            Expr::Builtin(Builtin::Anchor) => {
-                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::Anchor)));
-            }
-            Expr::Builtin(Builtin::Alias) => {
-                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::Alias)));
-            }
-            Expr::Builtin(Builtin::Style) => {
-                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::Style)));
-            }
-            Expr::Builtin(Builtin::LineComment) => {
-                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::LineComment)));
-            }
-            Expr::Builtin(Builtin::HeadComment) => {
-                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::HeadComment)));
-            }
-            Expr::Builtin(Builtin::FootComment) => {
-                self.emit(Insn::Ext(ExtOp::Meta(NodeMeta::FootComment)));
             }
             Expr::Builtin(Builtin::AtOffset(n)) => {
                 self.collect_ext_arg(n)?;
