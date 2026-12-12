@@ -23,6 +23,7 @@ use super::error::YamlError;
 use super::light::{YamlCursor, FIRST_DOCUMENT_BP};
 use super::parser::{
     build_semi_index, build_semi_index_json_strict, build_semi_index_yq,
+    build_semi_index_yq_allow_controls, build_semi_index_yq_controls_no_head,
     build_semi_index_yq_lossy_escapes, build_semi_index_yq_no_head, EmptyDocument, NodeComments,
     SemiIndex,
 };
@@ -224,8 +225,9 @@ impl YamlIndex<Vec<u64>> {
         Ok(index)
     }
 
-    /// [`build_yq`](Self::build_yq) without double-quoted escape validation, for `yq-locate`
-    /// (#1759, #8801) so diagnostic offset lookup still succeeds on files with invalid escapes.
+    /// [`build_yq`](Self::build_yq) without double-quoted escape or control-character validation,
+    /// for `yq-locate` (#1759, #8801, #8804) so diagnostic offset lookup still succeeds on files
+    /// `succinctly yq` rejects.
     ///
     /// # Errors
     ///
@@ -234,6 +236,42 @@ impl YamlIndex<Vec<u64>> {
     pub fn build_yq_lossy_escapes(yaml: &[u8]) -> Result<Self, YamlError> {
         let mut index = Self::from_semi_index(yaml, build_semi_index_yq_lossy_escapes(yaml)?)?;
         index.foot_a_null_documents_comments(yaml);
+        Ok(index)
+    }
+
+    /// [`build_yq`](Self::build_yq) checking disallowed control characters from byte 0 rather than
+    /// skipping a slurped header (#8804): used for later `--eval-all` files and
+    /// `--header-preprocess=false` comment-only inputs that keep header-model formatting.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    #[doc(hidden)]
+    pub fn build_yq_controls_no_head(yaml: &[u8]) -> Result<Self, YamlError> {
+        let mut index = Self::from_semi_index(yaml, build_semi_index_yq_controls_no_head(yaml)?)?;
+        index.foot_a_null_documents_comments(yaml);
+        Ok(index)
+    }
+
+    /// [`build_yq`](Self::build_yq) (or [`build_yq_after_bom`](Self::build_yq_after_bom) when
+    /// `after_bom` is `true`) without rejecting disallowed control characters (#8804): used for
+    /// transcoded non-YAML input formats (`-p props`, `-p xml`, `-p csv`/`-p tsv`, `-p ini`,
+    /// `-p toml`) where `yq` accepts control bytes inside decoded comments or scalars.
+    ///
+    /// # Errors
+    ///
+    /// As [`build`](Self::build).
+    #[doc(hidden)]
+    pub fn build_yq_allow_controls(yaml: &[u8], after_bom: bool) -> Result<Self, YamlError> {
+        let mut index =
+            Self::from_semi_index(yaml, build_semi_index_yq_allow_controls(yaml, after_bom)?)?;
+        if after_bom {
+            let _ = index.yq_header.set((0, false));
+            let _ = index.yq_preamble.set((0, 0));
+            index.after_bom = true;
+        } else {
+            index.foot_a_null_documents_comments(yaml);
+        }
         Ok(index)
     }
 

@@ -171,6 +171,14 @@ pub enum YamlError {
         /// Line number
         line: usize,
     },
+
+    /// Disallowed control character in yq mode (C0 bytes `0x00..=0x1F` other than
+    /// TAB, LF, and CR, plus the Unicode non-characters `U+FFFE` and `U+FFFF`),
+    /// matching go-yaml's `control characters are not allowed` check (#8804).
+    ControlCharacter {
+        /// Byte offset of the disallowed character in input
+        offset: usize,
+    },
 }
 
 impl fmt::Display for YamlError {
@@ -274,6 +282,9 @@ impl fmt::Display for YamlError {
                     f,
                     "inconsistent indentation at line {line} (offset {offset})"
                 )
+            }
+            Self::ControlCharacter { offset } => {
+                write!(f, "offset {offset}: control characters are not allowed")
             }
         }
     }
@@ -476,6 +487,15 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "inconsistent indentation at line 2 (offset 17)"
+        );
+    }
+
+    #[test]
+    fn test_control_character_display_8804() {
+        let err = YamlError::ControlCharacter { offset: 5 };
+        assert_eq!(
+            err.to_string(),
+            "offset 5: control characters are not allowed"
         );
     }
 

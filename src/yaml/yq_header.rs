@@ -224,6 +224,53 @@ pub fn glue_after_leading_marker_text(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Byte offset where yq's `--header-preprocess` slurp stops on `text` (#8804): everything before
+/// this offset is consumed by yq's header loop before go-yaml scans the stream, so disallowed
+/// control bytes in `text[..end]` are accepted by yq.
+///
+/// Expects `text` as handed to [`YamlIndex::build_yq`](crate::yaml::YamlIndex::build_yq) — i.e.,
+/// after [`glue_after_leading_marker_text`] has already run when invoked from `succinctly yq`,
+/// `from_yaml`, or `env()`. When a line opens with `--- <text>`, its marker and surrounding RE2
+/// whitespace are set aside and the remainder on that same line is re-classified (without re-gluing
+/// the next physical line a second time: `--- # c\na: 1\n\x01\nb: 2\n` glues once to
+/// `--- # ca: 1\n\x01\nb: 2\n`, and `\x01` on line 2 must remain body content, matching yq).
+pub(crate) fn slurped_header_end(text: &[u8]) -> usize {
+    // Same one-byte fast exit as `glue_after_leading_marker_text`: any other first byte opens
+    // a content line immediately, so yq's header slurp consumes 0 bytes.
+    if !text.first().copied().is_some_and(may_start_header_line) {
+        return 0;
+    }
+    let mut pos = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let (raw_line, next_pos, has_nl) = match rest.iter().position(|&b| b == b'\n') {
+            Some(nl) => (&rest[..nl], pos + nl + 1, true),
+            None => (rest, text.len(), false),
+        };
+        let line = if has_nl {
+            raw_line.strip_suffix(b"\r").unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        let mut from = 0;
+        loop {
+            match classify(&line[from..]) {
+                Line::Separator | Line::Header => {
+                    pos = next_pos;
+                    break;
+                }
+                Line::MarkerWithText { end, .. } => {
+                    from += end;
+                }
+                Line::Content => {
+                    return pos + from;
+                }
+            }
+        }
+    }
+    text.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +523,75 @@ mod tests {
         assert!(glue_after_leading_marker_text(b"--- x").is_none());
         assert!(glue_after_leading_marker_text(b"--- x\n").is_none());
         assert!(glue_after_leading_marker_text(b"--- x\r\n").is_none());
+    }
+
+    /// #8804: `slurped_header_end` (paired with `glue_after_leading_marker_text` on raw yq input)
+    /// matches `yq v4.53.3`'s header slurp across comments, `%YAML` vs `%TAG`, `\x0b`/`\x0c`,
+    /// `--- # c` glued lines, `--- --- \x0b`, CRLF, lone CR, and BOM-prefixed lines.
+    #[test]
+    fn slurped_header_end_matches_yq_header_preprocess_8804() {
+        let body_after_header = |raw: &[u8]| -> Vec<u8> {
+            let glued = glue_after_leading_marker_text(raw);
+            let text = glued.as_deref().unwrap_or(raw);
+            let end = slurped_header_end(text);
+            text[end..].to_vec()
+        };
+
+        // Accepted by yq v4.53.3: offending control byte lies entirely before `slurped_header_end`.
+        let accepted: &[(&[u8], &[u8])] = &[
+            (b"# \x01\na: 1\n", b"a: 1\n"),
+            (b"# \x01\n", b""),
+            (b"---\n# \x01\na: 1\n", b"a: 1\n"),
+            (b"--- # c\n\x01\na: 1\n", b"a: 1\n"),
+            (b"--- # c\na: \x01\nb: 2\n", b"b: 2\n"),
+            (b"--- # c\x01\na: 1\n", b""),
+            (b"--- # c\n\x0b\na: 1\n", b"a: 1\n"),
+            (b"--- \x0b\na: 1\n", b"a: 1\n"),
+            (b"--- \x0c\na: 1\n", b"a: 1\n"),
+            (b"\x0b\na: 1\n", b"a: 1\n"),
+            (b"\x0c\na: 1\n", b"a: 1\n"),
+            (b"---\x0c a: 1\n", b"a: 1\n"),
+            (b"--- \x0c a: 1\n", b"a: 1\n"),
+            (b"\x0c--- a: 1\n", b"a: 1\n"),
+            (b"--- --- \x0c\na: 1\n", b"a: 1\n"),
+            (b"---  # \x01\na: 1\n", b""),
+            (b"--- # \x01", b""),
+            (b"--- --- # c\n\x01\na: 1\n", b""),
+            (b"%YAML 1.2 \x01\na: 1\n", b"a: 1\n"),
+            (b"# \x01\ra: 1\n", b""),
+            (b"--- # c\r\x01\na: 1\n", b""),
+            (b"---\r\n# \x01\r\na: 1\r\n", b"a: 1\r\n"),
+        ];
+        for &(raw, want_body) in accepted {
+            assert_eq!(body_after_header(raw), want_body, "raw={raw:?}");
+        }
+
+        // Rejected by yq v4.53.3: offending control byte stays in `text[header_end..]`.
+        let rejected: &[(&[u8], &[u8])] = &[
+            (b"a: \x01\n", b"a: \x01\n"),
+            (b"--- --- \x0b\na: 1\n", b"\x0ba: 1\n"),
+            (b"--- # c\na: 1\n\x01\nb: 2\n", b"\x01\nb: 2\n"),
+            (b"--- # c\n\x01\n\x02\na: 1\n", b"\x02\na: 1\n"),
+            (b"--- x\n\x01\n", b"x\x01\n"),
+            (b"--- \x01\na: 1\n", b"\x01a: 1\n"),
+            (b"--- \x01", b"\x01"),
+            (b"---\x0b a: 1\n", b"---\x0b a: 1\n"),
+            (b"--- \x0b a: 1\n", b"\x0b a: 1\n"),
+            (b"\x0b--- a: 1\n", b"\x0b--- a: 1\n"),
+            (
+                b"%TAG !e! tag:ex \x01\n---\na: 1\n",
+                b"%TAG !e! tag:ex \x01\n---\na: 1\n",
+            ),
+            (b"\xef\xbb\xbf# \x01\na: 1\n", b"\xef\xbb\xbf# \x01\na: 1\n"),
+            (b"\x0b\ra: 1\n", b"\x0b\ra: 1\n"),
+            (b"\x0c\ra: 1\n", b"\x0c\ra: 1\n"),
+            (b" \r\x01\n", b" \r\x01\n"),
+        ];
+        for &(raw, want_body) in rejected {
+            assert_eq!(body_after_header(raw), want_body, "raw={raw:?}");
+        }
+
+        assert_eq!(slurped_header_end(b""), 0);
+        assert_eq!(slurped_header_end(b"a: 1\n"), 0);
     }
 }

@@ -101,7 +101,12 @@ impl Source {
     fn loaded(&self) -> Option<&Loaded> {
         self.loaded
             .get_or_init(|| {
-                let mut index = super::build_yq_source(&self.bytes, self.after_bom).ok()?;
+                let mut index = super::build_yq_source_with_controls(
+                    &self.bytes,
+                    self.after_bom,
+                    self.file > 0,
+                )
+                .ok()?;
                 // #8154: yq slurps the header of the first file of the run only, so every later
                 // one numbers its lines from the top of the file (#8618).
                 if self.file > 0 {

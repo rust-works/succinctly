@@ -34188,7 +34188,11 @@ fn decode_codec_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     match decode_text_codec(codec, bytes) {
         Ok(yaml) if yaml.is_empty() => QueryResult::Owned(OwnedValue::Null),
-        Ok(yaml) => decode_yaml_text::<W, S>(String::from_utf8_lossy(&yaml).into_owned(), optional),
+        Ok(yaml) => decode_yaml_text_with_controls::<W, S>(
+            String::from_utf8_lossy(&yaml).into_owned(),
+            optional,
+            true,
+        ),
         Err(message) => suppress_or_raise(EvalError::new(message), optional),
     }
 }
@@ -34380,6 +34384,15 @@ fn yq_node_rule_on() -> bool {
         YQ_NODE_MATCH_RULE.load(core::sync::atomic::Ordering::Relaxed),
         YQ_NODE_RULE_ON | YQ_NODE_RULE_IN_PLACE
     )
+}
+
+/// Whether yq's `--header-preprocess` is enabled for `from_yaml` and `env()` (#8804).
+static YQ_HEADER_PREPROCESS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Set whether yq's `--header-preprocess` is enabled for `from_yaml` and `env()` (#8804).
+pub fn set_yq_header_preprocess(enabled: bool) {
+    YQ_HEADER_PREPROCESS.store(enabled, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether a slice's cursor shows its target's own alias mark and tag, set by the yq CLI with the
@@ -36448,17 +36461,40 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     text: String,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    decode_yaml_text_with_controls::<W, S>(text, optional, false)
+}
+
+/// [`decode_yaml_text`], optionally skipping yq's control-character rejection when `allow_controls`
+/// is `true` (for transcoded non-YAML codecs such as `from_props`/`from_xml`/`from_csv` and
+/// `load_props`/`load_xml`, #8804).
+fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    text: String,
+    optional: bool,
+    allow_controls: bool,
+) -> QueryResult<'a, W> {
     // Only the empty string is yq's `EOF`: whitespace or a bare comment is a document with no
     // content, which decodes to null.
     if text.is_empty() {
         return suppress_or_raise(EvalError::new("EOF"), optional);
     }
+    let header_preprocess = YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    let build = |input: &[u8]| {
+        if allow_controls {
+            crate::yaml::YamlIndex::build_yq_allow_controls(input, false)
+        } else if !header_preprocess {
+            crate::yaml::YamlIndex::build_yq_controls_no_head(input)
+        } else {
+            crate::yaml::YamlIndex::build_yq(input)
+        }
+    };
     // yq reads the string through its YAML decoder, whose header slurp applies to it as to a
     // file: the line break after a leading `--- text` is lost (#6276) and a run of leading
     // markers is one document (#6349). `"---\n---\nx" | from_yaml` is `"x"`.
-    let glued = crate::yaml::glue_after_leading_marker_text(text.as_bytes());
+    let glued = header_preprocess
+        .then(|| crate::yaml::glue_after_leading_marker_text(text.as_bytes()))
+        .flatten();
     let mut bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
-    let built = match crate::yaml::YamlIndex::build_yq(bytes) {
+    let built = match build(bytes) {
         // yq decodes the first document alone, so text that a later document refuses is never
         // reached (`"a\n--- |\nfoo" | from_yaml` is `"a"`, #8239): read what comes before it. go-yaml's
         // scanner still reads the first token of that text, so only one that scans is passed.
@@ -36469,12 +36505,12 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // text is read on as before, as the documents after it, and their error is the answer
             // (`"--- | #\n#c\n---x\nx: 1\n" | from_yaml` fails in yq).
             if holds_one_document(&bytes[..offset]) {
-                if let Err(e) = crate::yaml::YamlIndex::build_yq(&bytes[offset..]) {
+                if let Err(e) = build(&bytes[offset..]) {
                     return suppress_or_raise(EvalError::new(format!("yaml: {e}")), optional);
                 }
             }
             bytes = &bytes[..offset];
-            crate::yaml::YamlIndex::build_yq(bytes)
+            build(bytes)
         }
         // A collection on a `---` line is only reached when that line is what ends the first
         // document (#8681): `"x\n--- a: 1" | from_yaml` fails in yq, and `"x\n--- y\n--- a: 1"`
@@ -36486,7 +36522,7 @@ fn decode_yaml_text<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 .map_or(0, |end| end + 1);
             if first_document_ends_within(&bytes[..line]) {
                 bytes = &bytes[..line];
-                crate::yaml::YamlIndex::build_yq(bytes)
+                build(bytes)
             } else {
                 Err(e)
             }
@@ -117964,9 +118000,11 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
             return match decode_text_codec(codec, &file_bytes) {
                 Ok(yaml) if yaml.is_empty() => QueryResult::Owned(OwnedValue::Null),
-                Ok(yaml) => {
-                    decode_yaml_text::<W, S>(String::from_utf8_lossy(&yaml).into_owned(), optional)
-                }
+                Ok(yaml) => decode_yaml_text_with_controls::<W, S>(
+                    String::from_utf8_lossy(&yaml).into_owned(),
+                    optional,
+                    true,
+                ),
                 Err(message) => QueryResult::Error(EvalError::new(format!(
                     "failed to load {filename}: bad file '{filename}': {message}"
                 ))),
