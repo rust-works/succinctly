@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_full, run_jq_shipped};
+use crate::run_jq_full;
 
 /// Leaves of `t($n - 1) + t($n - 1)`, 8,192 of them, depth 13.
 const LEAVES: &[&str] = &[
@@ -496,28 +496,5 @@ fn the_leaves_combinations_and_sites_answer_at_depth_16_on_the_machine_7787() ->
         let (out, err, code) = run_jq_full(&["-nc", &program], None)?;
         assert_eq!((out.as_str(), code), ("1\n", 0), "{program}: {err}");
     }
-    Ok(())
-}
-
-/// The shipped evaluators' floor since #8332 (`run_jq_shipped`, the machine off), which still run
-/// these programs in yq mode, through the library's `set_call_machine(false)`, and for an
-/// extension program the machine declines or gives back: without the jq-only settle rule a
-/// combination of two calls (`first(t) + first(t)`) answers at depth 12 and is refused at 13, as
-/// every leaf, combination and site but `or` and `t + 1 + t - 1` is, on every build and chip
-/// measured. Pinned on purpose: a change to the floor is a change to ADR-0032's #8332 amendment.
-/// jq 1.7.1 answers both (`1`).
-#[test]
-fn a_combination_answers_to_depth_12_on_the_shipped_evaluators_8332() -> Result<()> {
-    let program = |n: u32| {
-        format!("def t($n): if $n <= 0 then 1 else first(t($n-1)) + first(t($n-1)) end; [0 | t({n})] | length")
-    };
-    let (out, err, code) = run_jq_shipped(&["-nc", &program(12)], None)?;
-    assert_eq!((out.as_str(), code), ("1\n", 0), "{err}");
-    let (out, err, code) = run_jq_shipped(&["-nc", &program(13)], None)?;
-    assert_eq!((out.as_str(), code), ("", 5));
-    assert!(
-        err.trim_end().ends_with("exceeded maximum recursion depth"),
-        "{err}"
-    );
     Ok(())
 }

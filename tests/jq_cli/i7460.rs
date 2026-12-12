@@ -92,8 +92,8 @@ fn a_million_deep_recursion_answers_on_the_machine_and_is_refused_on_the_shipped
 /// jq-mode settle check they keep, an `as` source that is a call to a def that may recurse and
 /// answers once (`tail_call::recursive_call_answers_once`), holds the memoised Q at 1,600, where
 /// without it Q is refused from about 770 (a release build) or 980 (a debug one). jq 1.7.1
-/// answers each (`/usr/bin/jq -nc`). The bare-parameter pipe is left to
-/// `the_shipped_evaluators_answer_a_two_call_pipe_to_depth_12_8332`.
+/// answers each (`/usr/bin/jq -nc`). The bare-parameter pipe's floor there is pinned in
+/// `i8332.rs`.
 #[test]
 fn the_rows_hold_their_depth_on_the_shipped_evaluators_7460() -> Result<()> {
     let q1600 = ROWS[5].0.replace("1000 | Q", "1600 | Q");
@@ -117,26 +117,5 @@ fn the_bare_parameter_pipe_answers_at_depth_16_on_the_machine_7460() -> Result<(
     let program = "def f(n): if n == 0 then . + 1 else f(n - 1) | f(n - 1) end; 0 | f(16)";
     let (out, err, code) = run_jq_full(&["-nc", program], None)?;
     assert_eq!((out.as_str(), code), ("65536\n", 0), "{program}: {err}");
-    Ok(())
-}
-
-/// The shipped evaluators' floor for a two-call pipe since #8332 (`run_jq_shipped`, the machine
-/// off): without the pipe-head settle the bare-parameter pipe answers at depth 12 and is refused
-/// at 13, in debug and release builds on an Apple M4 Pro and an AMD Ryzen 9 7950X. (The `$n`
-/// pipe keeps its depth: the tail-call loop runs its second call in place.) Pinned on purpose: a
-/// change to the floor is a change to ADR-0032's #8332 amendment. jq 1.7.1 answers both
-/// (`/usr/bin/jq -nc`).
-#[test]
-fn the_shipped_evaluators_answer_a_two_call_pipe_to_depth_12_8332() -> Result<()> {
-    let pipe =
-        |n: u32| format!("def f(n): if n == 0 then . + 1 else f(n - 1) | f(n - 1) end; 0 | f({n})");
-    let (out, err, code) = run_jq_shipped(&["-nc", &pipe(12)], None)?;
-    assert_eq!((out.as_str(), code), ("4096\n", 0), "{err}");
-    let (out, err, code) = run_jq_shipped(&["-nc", &pipe(13)], None)?;
-    assert_eq!((out.as_str(), code), ("", 5));
-    assert!(
-        err.trim_end().ends_with("exceeded maximum recursion depth"),
-        "{err}"
-    );
     Ok(())
 }

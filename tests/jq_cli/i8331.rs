@@ -43,12 +43,8 @@ const DEPTHS: &[(u32, &str)] = &[
 /// Depths 4, 5, 6 and 8 answer jq's `32`, `80`, `192` and `1024` on the shipped evaluators
 /// (`run_jq_shipped_within`, the machine off), where they took 15.8 s and an exhausted memory cap
 /// before; so does 10 (`jq` answers each at once). Each depth's child is killed at
-/// [`DEPTH_LIMIT`], so the cost #8331 removed fails here at depth 5 within that bound.
-///
-/// Depth 11 is refused there since #8332 deleted the shipped evaluators' jq-only settle rule (they
-/// answered 12 and 13 before, and were refused from 14), on every build and chip measured, where
-/// jq 1.7.1 answers `11264`. Pinned on purpose: a change to the floor is a change to
-/// ADR-0032's #8332 amendment.
+/// [`DEPTH_LIMIT`], so the cost #8331 removed fails here at depth 5 within that bound. Deeper
+/// depths answered too until #8332 lowered the shipped evaluators' floor; `i8332.rs` pins it.
 #[test]
 fn a_try_closure_argument_that_raises_late_answers_at_depth_on_the_shipped_evaluators_8331(
 ) -> Result<()> {
@@ -56,12 +52,6 @@ fn a_try_closure_argument_that_raises_late_answers_at_depth_on_the_shipped_evalu
         let (out, err, code) = run_jq_shipped_within(&["-nc", &program(n)], None, DEPTH_LIMIT)?;
         assert_eq!((out.as_str(), code), (want, 0), "depth {n}: {err}");
     }
-    let (out, err, code) = run_jq_shipped_within(&["-nc", &program(11)], None, DEPTH_LIMIT)?;
-    assert_eq!((out.as_str(), code), ("", 5), "depth 11: {err}");
-    assert!(
-        err.trim_end().ends_with("exceeded maximum recursion depth"),
-        "depth 11: {err}"
-    );
     Ok(())
 }
 

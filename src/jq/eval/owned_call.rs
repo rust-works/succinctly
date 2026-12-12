@@ -892,7 +892,7 @@ pub(super) mod tests {
             // head (#8332), so `f($n - 1) | f($n - 1)` nests every call there, which overflowed
             // the test runner's default thread at depth 6 instead of reaching its floor.
             const STACK: usize = 64 * 1024 * 1024;
-            let bridged = std::thread::scope(|scope| {
+            let (bridged, exhausted, answers) = std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .stack_size(STACK)
                     .spawn_scoped(scope, || {
@@ -900,11 +900,22 @@ pub(super) mod tests {
                             let expr = crate::jq::parse(program).unwrap();
                             CLOSED.with(|c| c.set(true));
                             let reindexed = crate::jq::value::reindex_count::get();
-                            let _ = eval_moved::<JqSemantics>(&expr, state(), false, &mut |_| {
+                            let mut answers = Vec::new();
+                            let flow = eval_moved::<JqSemantics>(&expr, state(), false, &mut |v| {
+                                answers.push(match &v {
+                                    OwnedValue::Object(map) => {
+                                        map.get(read).map(OwnedValue::to_json)
+                                    }
+                                    _ => None,
+                                });
                                 Demand::Continue
                             });
                             CLOSED.with(|c| c.set(false));
-                            crate::jq::value::reindex_count::get() > reindexed
+                            (
+                                crate::jq::value::reindex_count::get() > reindexed,
+                                matches!(flow, Flow::Exhausted),
+                                answers,
+                            )
                         })
                     })
                     .expect("spawns")
@@ -912,6 +923,16 @@ pub(super) mod tests {
                     .expect("the closed door's run does not panic")
             });
             assert!(bridged, "{program}: the closed door did not bridge");
+            // And it ran to its end with the door's answer: the bridge at every call, as deep.
+            assert!(
+                exhausted,
+                "{program}: the closed door's run did not run to its end"
+            );
+            assert_eq!(
+                answers,
+                [Some(want.to_string())],
+                "{program}: the closed door's answer"
+            );
         }
     }
 

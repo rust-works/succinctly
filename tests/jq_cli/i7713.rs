@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_full, run_jq_shipped};
+use crate::run_jq_full;
 
 /// The leaves `own` is defined with in [`a_tree_recursion_over_any_leaf_answers_7713`].
 const LEAVES: &[&str] = &[
@@ -233,29 +233,3 @@ fn binary_tree(n: u32) -> String {
 const COUNT: &str =
     "def count: if type == \"array\" then (.[0] | count) + (.[1] | count) else 1 end; count";
 const SUM: &str = "def sum: if type == \"array\" then (.[0] | sum) + (.[1] | sum) else . end; sum";
-
-/// The shipped evaluators' floor since #8332 (`run_jq_shipped`, the machine off), which still run
-/// these programs in yq mode, through the library's `set_call_machine(false)`, and for an
-/// extension program the machine declines or gives back: without the jq-only settle rule a `+`
-/// over a leaf the shared rule does not settle (`try 1`) and the binary tree answer at depth 12
-/// (4,096 leaves) and are refused at 13, on every build and chip measured. Pinned on purpose: a
-/// change to the floor is a change to ADR-0032's #8332 amendment. jq 1.7.1 answers each
-/// (`/usr/bin/jq -nc`).
-#[test]
-fn a_tree_recursion_answers_to_depth_12_on_the_shipped_evaluators_8332() -> Result<()> {
-    let refused = |err: &str| err.trim_end().ends_with("exceeded maximum recursion depth");
-    let plus = |n: u32| {
-        format!("def own: try 1; def t($n): if $n == 0 then own else t($n - 1) + t($n - 1) end; 0 | t({n})")
-    };
-    let (out, err, code) = run_jq_shipped(&["-nc", &plus(12)], None)?;
-    assert_eq!((out.as_str(), code), ("4096\n", 0), "{err}");
-    let (out, err, code) = run_jq_shipped(&["-c", COUNT], Some(&binary_tree(12)))?;
-    assert_eq!((out.as_str(), code), ("4096\n", 0), "{err}");
-    let (out, err, code) = run_jq_shipped(&["-nc", &plus(13)], None)?;
-    assert_eq!((out.as_str(), code), ("", 5));
-    assert!(refused(&err), "{err}");
-    let (out, err, code) = run_jq_shipped(&["-c", COUNT], Some(&binary_tree(13)))?;
-    assert_eq!((out.as_str(), code), ("", 5));
-    assert!(refused(&err), "{err}");
-    Ok(())
-}

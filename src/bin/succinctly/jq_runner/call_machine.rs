@@ -70,9 +70,10 @@ fn switch_value_on(value: Option<&OsStr>) -> bool {
 
 /// Turn the machine on for a `succinctly jq` run, and read its logs, before its route is decided.
 ///
-/// The machine is always on in jq mode: #7977 step 11 retired `SUCCINCTLY_CALL_MACHINE=0` there,
-/// with the jq-only half of the shipped evaluators' settle rule, which only that switch still
-/// reached for a program the machine takes. The library keeps `jq::set_call_machine(false)`.
+/// The machine is always on in jq mode: #7977 step 11 retired `SUCCINCTLY_CALL_MACHINE=0` there.
+/// It kept the jq-only half of the shipped evaluators' settle rule, which #8332 removed (but for
+/// an `as` source's check), once the routes that still reached it ran on the machine. The library
+/// keeps `jq::set_call_machine(false)`.
 pub(super) fn configure() {
     path_mode::set_call_machine(true);
     configure_run(true);

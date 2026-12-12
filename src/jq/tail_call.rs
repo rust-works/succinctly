@@ -783,6 +783,10 @@ pub(crate) fn answers_once(expr: &Expr) -> bool {
 /// once ([`def_may_recurse`], [`answers_once`]): the shipped evaluators run such a call to its
 /// value before its consumer in jq mode (an `as` source, #7460, #7803), so the consumer does not
 /// run on top of the recursion's frames.
+///
+/// It looks through any number of parentheses, where the `may_hold_call` walk it replaces (#8332)
+/// stopped at four levels of spine. That is harmless: the call must still answer once, and a
+/// settled call holds at most `SETTLED_OUTPUT_CAP` outputs before it streams the rest (#8331).
 pub(crate) fn recursive_call_answers_once(expr: &Expr) -> bool {
     matches!(super::eval::unwrap_paren(expr), Expr::DefCall { def, .. } if def_may_recurse(def))
         && answers_once(expr)
