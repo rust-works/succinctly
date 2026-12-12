@@ -14168,7 +14168,8 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     let yq_at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
-    let yq_leaves_root = yq_at_root && !yq_stage_stays_at_doc_root(first);
+    let yq_first_is_root = yq_at_root && yq_stage_first_item_is_doc_root(first);
+    let yq_leaves_root = yq_at_root && !yq_stage_stays_at_doc_root(first) && !yq_first_is_root;
     let yq_stage_detached = if S::TAG == EvalTag::Yq {
         match unwrap_paren(first) {
             Expr::TrackedVar(var) => var.detached_origin,
@@ -14201,8 +14202,11 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `Option` is enough.
     let mut rest_pipe = RestPipe::of_tail(tail.rest());
     let upstream = {
+        let mut emitted_first = false;
         let mut driver = |item: Item<'a, W>| -> Demand {
-            let _at_root_guard = yq_leaves_root.then(|| yq_owned_at_doc_root::enter(false));
+            let leave_root = yq_leaves_root || (yq_first_is_root && emitted_first);
+            emitted_first = true;
+            let _at_root_guard = leave_root.then(|| yq_owned_at_doc_root::enter(false));
             let _detach_guard =
                 yq_stage_detached.and_then(super::eval_generic::enter_origin_detached);
             let flow = match item {
@@ -14351,10 +14355,20 @@ fn yq_stage_stays_at_doc_root(stage: &Expr) -> bool {
     }
 }
 
+/// Whether `stage` emits the current document root as its first output and descendants after it
+/// (`..` / `recurse` / `recurse_down`, #8495).
+fn yq_stage_first_item_is_doc_root(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
+    )
+}
+
 /// [`eval_pipe`]'s fused head (#6692): the value the slice stage and the read after it answer
-/// from the slice's resolved range, without building the slice. `None` leaves the whole pipe to
-/// the ordinary route, which re-derives whatever error or value a decline stands for; the shape,
-/// the purity of the bounds and every decline are
+/// from the slice's resolved range, without building the slice, paired with the number of stages
+/// consumed (2 for a single slice + read, or `consumed + 1` for chained yq slices, #8495). `None`
+/// leaves the whole pipe to the ordinary route, which re-derives whatever error or value a decline
+/// stands for; the shape, the purity of the bounds and every decline are
 /// [`fused_slice_pipe_head`](super::eval_generic::fused_slice_pipe_head)'s, the one definition the
 /// generic evaluator uses too. Out of line, as that function is, so the pipe's frame, which the
 /// stack-depth guard is calibrated against, does not grow with what this builds.
@@ -14362,12 +14376,12 @@ fn yq_stage_stays_at_doc_root(stage: &Expr) -> bool {
 fn eval_pipe_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     exprs: &[Expr],
     value: &StandardJson<'a, W>,
-) -> Option<OwnedValue> {
+) -> Option<(OwnedValue, usize)> {
     if let Fused::Answered(answer) = bridged_slice_of_slice::<S, W>(exprs, value) {
-        return answer;
+        return answer.map(|owned| (owned, 2));
     }
     super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(exprs, value.clone(), None)
-        .map(|(owned, _)| owned)
+        .map(|(owned, rest)| (owned, exprs.len() - rest.len()))
 }
 
 /// Whether [`bridged_slice_of_slice`] settled a pipe head.
@@ -19224,9 +19238,11 @@ fn with_entries_owned<S: EvalSemantics>(
     let f = demote_for_reentry(f, &RootWitness::Owned);
     let mut transformed = Vec::new();
     for entry in entries {
-        let flow = eval_each_owned::<S>(&f, &entry, false, Reentry::Proven, &mut |out| {
-            transformed.push(out);
-            Demand::Continue
+        let flow = yq_owned_at_doc_root::with(false, || {
+            eval_each_owned::<S>(&f, &entry, false, Reentry::Proven, &mut |out| {
+                transformed.push(out);
+                Demand::Continue
+            })
         });
         if let Flow::Escaped(control) = flow {
             return Some(Flow::Escaped(control));
@@ -26983,30 +26999,42 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Select(cond) => builtin_select::<W, S>(cond, value, optional),
         Builtin::Empty => QueryResult::None,
 
-        // Map & Iteration
-        Builtin::Map(f) => builtin_map::<W, S>(f, value, optional),
+        // Map & Iteration (#8495: child-evaluating builtins step below the document root)
+        Builtin::Map(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_map::<W, S>(f, value, optional))
+        }
         // #7171: the array it stands for, run for this one context node.
         Builtin::Filter(array) => eval_single::<W, S>(array, value, optional),
-        Builtin::MapValues(f) => builtin_map_values::<W, S>(f, value, optional),
+        Builtin::MapValues(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_map_values::<W, S>(f, value, optional))
+        }
 
         // Reduction
         Builtin::Add => builtin_add::<W, S>(value, optional),
         Builtin::Any => builtin_any::<W, S>(value, optional),
-        Builtin::AnyF(cond) => builtin_any_f::<W, S>(cond, value, optional),
+        Builtin::AnyF(cond) => {
+            yq_owned_at_doc_root::with(false, || builtin_any_f::<W, S>(cond, value, optional))
+        }
         Builtin::AnyCond(gen, cond) => builtin_any_cond::<W, S>(gen, cond, value, optional),
         Builtin::All => builtin_all::<W, S>(value, optional),
-        Builtin::AllF(cond) => builtin_all_f::<W, S>(cond, value, optional),
-        Builtin::AnyC(f, extra) => {
+        Builtin::AllF(cond) => {
+            yq_owned_at_doc_root::with(false, || builtin_all_f::<W, S>(cond, value, optional))
+        }
+        Builtin::AnyC(f, extra) => yq_owned_at_doc_root::with(false, || {
             builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, true)
-        }
-        Builtin::AllC(f, extra) => {
+        }),
+        Builtin::AllC(f, extra) => yq_owned_at_doc_root::with(false, || {
             builtin_any_all_c::<W, S>(f, extra.is_some(), value, optional, false)
-        }
+        }),
         Builtin::AllCond(gen, cond) => builtin_all_cond::<W, S>(gen, cond, value, optional),
         Builtin::Min => builtin_min::<W, S>(value, optional),
         Builtin::Max => builtin_max::<W, S>(value, optional),
-        Builtin::MinBy(f) => builtin_min_by::<W, S>(f, value, optional),
-        Builtin::MaxBy(f) => builtin_max_by::<W, S>(f, value, optional),
+        Builtin::MinBy(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_min_by::<W, S>(f, value, optional))
+        }
+        Builtin::MaxBy(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_max_by::<W, S>(f, value, optional))
+        }
 
         // Phase 5: String Functions
         Builtin::AsciiDowncase => builtin_ascii_downcase::<W>(value, optional),
@@ -27062,16 +27090,24 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             builtin_flatten::<W, S>(value, optional, OwnedValue::Int(1_000_000_000))
         }
         Builtin::FlattenDepth(depth) => builtin_flatten_depth::<W, S>(depth, value, optional),
-        Builtin::GroupBy(f) => builtin_group_by::<W, S>(f, value, optional),
+        Builtin::GroupBy(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_group_by::<W, S>(f, value, optional))
+        }
         Builtin::Unique => builtin_unique::<W, S>(value, optional),
-        Builtin::UniqueBy(f) => builtin_unique_by::<W, S>(f, value, optional),
+        Builtin::UniqueBy(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_unique_by::<W, S>(f, value, optional))
+        }
         Builtin::Sort => builtin_sort::<W, S>(value, optional),
-        Builtin::SortBy(f) => builtin_sort_by::<W, S>(f, value, optional),
+        Builtin::SortBy(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_sort_by::<W, S>(f, value, optional))
+        }
 
         // Phase 5: Object Functions
         Builtin::ToEntries => builtin_to_entries::<W, S>(value, optional),
         Builtin::FromEntries => builtin_from_entries::<W, S>(value, optional),
-        Builtin::WithEntries(f) => builtin_with_entries::<W, S>(f, value, optional),
+        Builtin::WithEntries(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_with_entries::<W, S>(f, value, optional))
+        }
 
         // Phase 6: Type Conversions
         Builtin::ToString => builtin_tostring::<W, S>(value, optional),
@@ -27161,7 +27197,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Builtin::Recurse => builtin_recurse::<W, S>(value, optional),
         Builtin::RecurseF(f) => builtin_recurse_f::<W, S>(f, value, optional),
         Builtin::RecurseCond(f, cond) => builtin_recurse_cond::<W, S>(f, cond, value, optional),
-        Builtin::Walk(f) => builtin_walk::<W, S>(f, value, optional),
+        Builtin::Walk(f) => {
+            yq_owned_at_doc_root::with(false, || builtin_walk::<W, S>(f, value, optional))
+        }
         Builtin::IsValid(expr) => builtin_isvalid::<W, S>(expr, value, optional),
 
         // Phase 10: Path Expressions
@@ -28855,17 +28893,19 @@ pub(crate) fn any_all_probe_element_notifying<S: EvalSemantics>(
     on_decisive: &mut dyn FnMut(),
 ) -> Result<ElementProbe, Control> {
     let mut decided: Option<(usize, u64)> = None;
-    let flow = eval_each_owned::<S>(cond, elem, false, Reentry::REBUILT, &mut |out| {
-        if out.is_truthy() == target_truthy {
-            // Before the snapshot, so what the consumer does with the answer (it may
-            // run a `?//` of its own) is not counted as a retry of `cond`'s.
-            on_decisive();
-            let verdicts = decided.map_or(0, |(n, _)| n) + 1;
-            decided = Some((verdicts, pipe_retry_generation()));
-            Demand::Stop
-        } else {
-            Demand::Continue
-        }
+    let flow = yq_owned_at_doc_root::with(false, || {
+        eval_each_owned::<S>(cond, elem, false, Reentry::REBUILT, &mut |out| {
+            if out.is_truthy() == target_truthy {
+                // Before the snapshot, so what the consumer does with the answer (it may
+                // run a `?//` of its own) is not counted as a retry of `cond`'s.
+                on_decisive();
+                let verdicts = decided.map_or(0, |(n, _)| n) + 1;
+                decided = Some((verdicts, pipe_retry_generation()));
+                Demand::Stop
+            } else {
+                Demand::Continue
+            }
+        })
     });
     element_probe_outcome(flow, decided, direct_pattern_retry(cond))
 }
@@ -42003,6 +42043,14 @@ impl<'p> PipeTail<'p> {
         }
     }
 
+    /// The tail after skipping `n` stages (#8495).
+    fn skip(self, n: usize) -> Self {
+        Self {
+            owner: self.owner,
+            from: self.from + n,
+        }
+    }
+
     /// The same tail for a sink driver.
     fn sink(self) -> RestTail<'p> {
         RestTail {
@@ -42302,16 +42350,17 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     // #6692: `E[a:b][k]`, `E[a:b] | length`, `first` and `last` read the slice's resolved range
     // instead of building the slice, as the generic evaluator's pipe does (#4195, #4288): a loop
-    // that reads one element of a moving tail was quadratic in the array. The slice and its read
-    // are two stages, so what follows is the pipe from the third on.
+    // that reads one element of a moving tail was quadratic in the array. Advance `tail` by the
+    // actual number of consumed stages (2 for a single slice + read, or `consumed + 1` for chained
+    // yq slices, #8495).
     if !rest.is_empty() && may_lead_with_slice(first) {
-        if let Some(owned) = eval_pipe_fused_slice_read::<W, S>(exprs, &value) {
+        if let Some((owned, consumed)) = eval_pipe_fused_slice_read::<W, S>(exprs, &value) {
             let at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
             let _at_root_guard = at_root.then(|| yq_owned_at_doc_root::enter(false));
             let _detach_guard = (at_root && yq_slice_stage_is_root_self(first))
                 .then(|| super::eval_generic::enter_origin_detached(true))
                 .flatten();
-            return eval_pipe_after_fused_slice_read::<W, S>(rest_tail.rest(), owned, optional);
+            return eval_pipe_after_fused_slice_read::<W, S>(tail.skip(consumed), owned, optional);
         }
     }
 
@@ -42323,7 +42372,8 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     let yq_at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
-    let yq_leaves_root = yq_at_root && !yq_stage_stays_at_doc_root(first);
+    let yq_first_is_root = yq_at_root && yq_stage_first_item_is_doc_root(first);
+    let yq_leaves_root = yq_at_root && !yq_stage_stays_at_doc_root(first) && !yq_first_is_root;
     let _at_root_guard = yq_leaves_root.then(|| yq_owned_at_doc_root::enter(false));
     let _detach_guard = if S::TAG == EvalTag::Yq {
         match unwrap_paren(first) {
@@ -42351,7 +42401,9 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // so nothing is dropped (#295). Order is preserved across promotion.
             let mut borrowed: Vec<StandardJson<'a, W>> = Vec::new();
             let mut owned: Option<Vec<OwnedValue>> = None;
-            for v in values {
+            for (idx, v) in values.into_iter().enumerate() {
+                let _child_guard =
+                    (yq_first_is_root && idx > 0).then(|| yq_owned_at_doc_root::enter(false));
                 match eval_pipe::<W, S>(rest_tail, Some(false), Some(false), v, optional)
                     .materialize_cursor()
                 {
@@ -42449,7 +42501,9 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         QueryResult::Break(label) => QueryResult::Break(label),
         QueryResult::Halt(code) => QueryResult::Halt(code),
         QueryResult::Owned(v) => eval_pipe_owned_rest::<W, S>(rest_tail, v, optional),
-        QueryResult::ManyOwned(vs) => pipe_owned_prefix::<S, W>(rest_tail, vs, None, optional),
+        QueryResult::ManyOwned(vs) => {
+            pipe_owned_prefix::<S, W>(rest_tail, vs, None, optional, yq_first_is_root)
+        }
         // `first`'s own stream produced `vs` before terminating in
         // `outer_control` (#400, #494): pipe each already-produced value
         // through `rest` first — jq's generator still pairs those with the
@@ -42487,9 +42541,13 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         {
             partial(Vec::new(), outer_control)
         }
-        QueryResult::Partial(vs, outer_control) => {
-            pipe_owned_prefix::<S, W>(rest_tail, vs, Some(outer_control), optional)
-        }
+        QueryResult::Partial(vs, outer_control) => pipe_owned_prefix::<S, W>(
+            rest_tail,
+            vs,
+            Some(outer_control),
+            optional,
+            yq_first_is_root,
+        ),
     }
 }
 
@@ -42503,9 +42561,11 @@ fn pipe_owned_prefix<'a, S: EvalSemantics, W>(
     vs: Vec<OwnedValue>,
     trailing: Option<Control>,
     optional: bool,
+    first_is_root: bool,
 ) -> QueryResult<'a, W> {
     let mut all_results: Vec<OwnedValue> = Vec::new();
-    for v in vs {
+    for (idx, v) in vs.into_iter().enumerate() {
+        let _child_guard = (first_is_root && idx > 0).then(|| yq_owned_at_doc_root::enter(false));
         match eval_owned_pipe::<Vec<u64>, S>(rest, v, optional).materialize_cursor() {
             QueryResult::Owned(r) => all_results.push(r),
             QueryResult::OneCursor(_) => unreachable!(),
@@ -47171,6 +47231,7 @@ pub fn enter_file_index_scope(file_index: usize) -> FileIndexScope {
             document_fallback: None,
             json_sourced: false,
             detached: false,
+            synthetic: false,
         },
     ))
 }
@@ -47368,6 +47429,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 document_fallback: None,
                 json_sourced: *json_sourced,
                 detached: false,
+                synthetic: false,
             },
         })
         .collect();
@@ -105657,19 +105719,21 @@ fn each_walk<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Ok(v) => v,
         Err(e) => return drain_result(suppress_or_raise(e, optional), sink),
     };
-    let members = if walk_members_take_first::<S>(f) {
-        walk_members_out_of_line::<S, true>(f, owned, optional, 0)
-    } else {
-        walk_members_out_of_line::<S, false>(f, owned, optional, 0)
-    };
-    let flow = match members {
-        Ok(processed) => {
-            eval_each_owned::<S>(f, &processed, optional, Reentry::REBUILT, &mut |v| {
-                sink(Item::Owned(v))
-            })
+    let flow = yq_owned_at_doc_root::with(false, || {
+        let members = if walk_members_take_first::<S>(f) {
+            walk_members_out_of_line::<S, true>(f, owned, optional, 0)
+        } else {
+            walk_members_out_of_line::<S, false>(f, owned, optional, 0)
+        };
+        match members {
+            Ok(processed) => {
+                eval_each_owned::<S>(f, &processed, optional, Reentry::REBUILT, &mut |v| {
+                    sink(Item::Owned(v))
+                })
+            }
+            Err(control) => Flow::Escaped(control),
         }
-        Err(control) => Flow::Escaped(control),
-    };
+    });
     match flow {
         Flow::Escaped(Control::Error(e)) if suppresses(&e, optional) => Flow::Exhausted,
         other => other,
@@ -107373,14 +107437,15 @@ fn each_paths_filter<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let Some(val_at_path) = get_value_at_path(&owned, path_arr) else {
             continue;
         };
-        let flow =
+        let flow = yq_owned_at_doc_root::with(false, || {
             eval_each_owned::<S>(filter, &val_at_path, optional, Reentry::REBUILT, &mut |v| {
                 if v.is_truthy() {
                     sink(Item::Owned(path.clone()))
                 } else {
                     Demand::Continue
                 }
-            });
+            })
+        });
         match flow {
             Flow::Exhausted => {}
             stopped_or_escaped => return stopped_or_escaped,

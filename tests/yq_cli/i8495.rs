@@ -744,3 +744,105 @@ fn root_slice_non_pipe_wrappers_and_write_rhs_8495() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn root_slice_owned_route_chained_slices_child_builtins_and_slurp_8495() -> Result<()> {
+    const SEQ_SINGLE: &str = "- [10, 20, 30]\n- [40, 50, 60]\n";
+    const SEQ_IN_ROOT: &str =
+        "- [10, 20, 30]\n- [40, 50, 60]\n---\n- [70, 80, 90]\n- [100, 110, 120]\n";
+    const NESTED_PAIR: &str = "a: [1, 2]\n---\na: [3, 4]\n";
+    const D1: &str = "- x\n- y\n";
+
+    // Pinned against Homebrew yq v4.53.3:
+    for (doc, filter, expected) in [
+        // Chained yq slices on the owned `eval_pipe` route must consume all fused stages once.
+        (
+            SEQ_SINGLE,
+            ".[0] = (.[0:2] | .[1:] | .[0])",
+            "[[40,50,60],[40,50,60]]\n",
+        ),
+        (
+            SEQ_SINGLE,
+            ".[0] = (.[0:2] | .[1:] | .[0] | length)",
+            "[3,[40,50,60]]\n",
+        ),
+        (D1, ".[0] = (.[0:2] | .[1:] | .[0])", "[\"y\",\"y\"]\n"),
+        (
+            SEQ_IN_ROOT,
+            ".[0] = (.[0:2] | .[1:] | .[0] | document_index)",
+            "[0,[40,50,60]]\n[0,[100,110,120]]\n",
+        ),
+        // Child-evaluating builtins in `eval.rs` step below the document root so slicing a child
+        // does not detach its origin; slicing the root before `map` still detaches.
+        (
+            SEQ_IN_ROOT,
+            ". |= map(.[1:] | document_index)",
+            "[0,0]\n[1,1]\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ".[0] = map(.[1:] | document_index)",
+            "[[0,0],[40,50,60]]\n[[1,1],[100,110,120]]\n",
+        ),
+        (
+            NESTED_PAIR,
+            ". |= map_values(.[1:] | document_index)",
+            "{\"a\":0}\n{\"a\":1}\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ". |= any_c((.[1:] | document_index) == 1)",
+            "false\ntrue\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ". |= all_c((.[1:] | document_index) == 1)",
+            "false\ntrue\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ".[0] = (.[1:] | map(.[1:] | document_index))",
+            "[[0],[40,50,60]]\n[[0],[100,110,120]]\n",
+        ),
+        (
+            SEQ_IN_ROOT,
+            ".[0] = [.. | select(tag == \"!!seq\") | .[1:] | document_index]",
+            "[[0,0,0],[40,50,60]]\n[[0,1,1],[100,110,120]]\n",
+        ),
+        (
+            D2,
+            ". |= select((.[1:] | document_index) == 0)",
+            "[\"x\",\"y\"]\n[\"z\",\"w\"]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+
+    // Under `--slurp` (ambient `node_origin == None`), toggling detachment around a bound root
+    // slice or binary op must restore `None` rather than exposing a synthetic `file: 0` origin.
+    let mut f1 = NamedTempFile::new()?;
+    write!(f1, "{D1}")?;
+    let paths = [f1.path()];
+    for (filter, expected) in [
+        ("filename", "\"\"\n"),
+        (".[1:] as $s | filename", "\"\"\n"),
+        (
+            ".[0] as $orig | .[1:] | [$orig | filename, filename]",
+            "[\"\",\"\"]\n",
+        ),
+        ("(.[1:] + [\"q\"]) | filename", "\"\"\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(filter, &paths, &["--slurp", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "slurp {filter}"
+        );
+    }
+    Ok(())
+}

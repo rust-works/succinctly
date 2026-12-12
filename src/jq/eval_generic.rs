@@ -13937,6 +13937,10 @@ pub(crate) struct NodeOrigin {
     /// `document_index` is `0`, `file_index` is `0`, and `filename` is `""`, while the original
     /// fields stay intact so stepping through an alias cursor restores the document's own origin.
     pub(crate) detached: bool,
+    /// Set when this detached origin was fabricated from an ambient `None` (e.g. `--slurp`)
+    /// rather than from a real document origin, so leaving detachment restores `None` instead of
+    /// exposing a fabricated `file: 0` origin (#8495).
+    pub(crate) synthetic: bool,
 }
 
 /// The ambient [`NodeOrigin`]. Same `thread_local!`-with-restore shape, and
@@ -13969,6 +13973,11 @@ mod node_origin {
         Guard(CURRENT.with(|c| c.replace(Some(origin))))
     }
 
+    /// Installs `origin` (including `None`) until the returned guard is dropped (#8495).
+    pub(crate) fn enter_opt(origin: Option<NodeOrigin>) -> Guard {
+        Guard(CURRENT.with(|c| c.replace(origin)))
+    }
+
     /// Installs `origin` for `f`'s dynamic extent, restoring the previous
     /// value on the way out -- including when `f` escapes with a control.
     pub(crate) fn with<R>(origin: NodeOrigin, f: impl FnOnce() -> R) -> R {
@@ -13983,16 +13992,21 @@ mod node_origin {
         f()
     }
 
-    /// 1-byte RAII guard restoring only `NodeOrigin::detached` (or `None` when a synthetic
-    /// detached origin was installed), keeping hot evaluator frames tiny (#8495, ADR-0025).
+    /// 1-byte RAII guard restoring only `NodeOrigin::detached` (or `None` / synthetic detached
+    /// when toggling from an ambient `None`, e.g. `--slurp`), keeping hot evaluator frames tiny
+    /// (#8495, ADR-0025).
     /// Encoding: 0 = no-op, 1 = restore `detached = false`, 2 = restore `detached = true`,
-    /// 3 = restore `None`.
+    /// 3 = restore `None`, 4 = restore synthetic `Some(detached_origin_from(None))`.
     #[must_use]
     pub(crate) struct DetachedGuard(u8);
 
     pub(crate) fn enter_detached(target: bool) -> DetachedGuard {
         let prev = CURRENT.with(|c| match c.get() {
             Some(origin) if origin.detached == target => 0,
+            Some(origin) if !target && origin.synthetic => {
+                c.set(None);
+                4
+            }
             Some(origin) => {
                 c.set(Some(NodeOrigin {
                     detached: target,
@@ -14047,6 +14061,7 @@ mod node_origin {
                     }));
                 }
             }),
+            4 => CURRENT.with(|c| c.set(Some(super::detached_origin_from(None)))),
             _ => CURRENT.with(|c| c.set(None)),
         }
     }
@@ -14055,14 +14070,14 @@ mod node_origin {
     /// `yq_read_only_context` and `NodeOrigin::detached` without a closure, `Option`, or second
     /// guard in `each_as_generic`'s hot debug recursion frame (#8495, ADR-0025).
     /// Encoding: `0` = no-op; otherwise bit 0 = active, bit 1 = restore `yq_read_only_context`,
-    /// bits 2..=3 = `DetachedGuard` restore code.
+    /// bits 2..=4 = `DetachedGuard` restore code (`0..=4`).
     #[must_use]
     pub(crate) struct AsBodyGuard(u8);
 
     impl Drop for AsBodyGuard {
         fn drop(&mut self) {
             if (self.0 & 1) != 0 {
-                restore_detached_code((self.0 >> 2) & 3);
+                restore_detached_code((self.0 >> 2) & 7);
                 let _ = crate::jq::eval::yq_read_only_context::replace((self.0 & 2) != 0);
             }
         }
@@ -14102,6 +14117,10 @@ mod node_origin {
     pub struct Guard;
 
     pub(crate) fn enter(_origin: NodeOrigin) -> Guard {
+        Guard
+    }
+
+    pub(crate) fn enter_opt(_origin: Option<NodeOrigin>) -> Guard {
         Guard
     }
 
@@ -14197,6 +14216,7 @@ fn detached_origin_from(base: Option<NodeOrigin>) -> NodeOrigin {
             document_fallback: None,
             json_sourced: false,
             detached: true,
+            synthetic: true,
         },
     }
 }
@@ -14210,6 +14230,7 @@ fn with_detached_node_origin<R>(f: impl FnOnce() -> R) -> R {
 /// Run `f` with the ambient [`NodeOrigin`] re-attached to the document if it was detached (#8495).
 fn with_attached_node_origin<R>(f: impl FnOnce() -> R) -> R {
     match node_origin::current() {
+        Some(origin) if origin.detached && origin.synthetic => with_opt_node_origin(None, f),
         Some(origin) if origin.detached => with_node_origin(
             NodeOrigin {
                 detached: false,
@@ -14234,12 +14255,17 @@ pub(crate) fn enter_origin_detached(detached: bool) -> Option<NodeOriginGuard> {
         )))
     } else {
         let origin = node_origin::current()?;
-        origin.detached.then(|| {
-            enter_node_origin(NodeOrigin {
+        if !origin.detached {
+            return None;
+        }
+        if origin.synthetic {
+            Some(node_origin::enter_opt(None))
+        } else {
+            Some(enter_node_origin(NodeOrigin {
                 detached: false,
                 ..origin
-            })
-        })
+            }))
+        }
     }
 }
 
@@ -38298,8 +38324,6 @@ fn fused_slice_pipe_head_result<S: EvalSemantics, V: DocumentValue>(
                 let read = match exprs.get(consumed)? {
                     Expr::Index { idx, key: None } => SliceRead::Index(*idx),
                     Expr::Builtin(Builtin::Length) => SliceRead::Length,
-                    Expr::Builtin(Builtin::First) => SliceRead::First,
-                    Expr::Builtin(Builtin::Last) => SliceRead::Last,
                     _ => return None,
                 };
                 let head = match fused_slice_landing::<S>(read, &range)? {
