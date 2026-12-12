@@ -801,13 +801,16 @@ pub fn find_nonchar_fffe_ffff(input: &[u8], start: usize, end: usize) -> Option<
     None
 }
 
-/// Summary of the single-pass branch-free YAML control pre-scan (#8804).
+/// Summary of the single-pass branch-free YAML control pre-scan (#8804, #8817).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YamlPrescan {
     /// Whether the buffer contains any `\r` (`0x0D`).
     pub has_cr: bool,
     /// Whether the buffer contains any `\t` (`0x09`).
     pub has_tab: bool,
+    /// Whether the buffer contains any non-ASCII byte (`>= 0x80`), used to skip the Unicode
+    /// line-break check completely on ASCII inputs (#8817).
+    pub has_non_ascii: bool,
     /// Whether the buffer contains any disallowed C0 byte (`< 0x20` other than `\t`, `\n`, `\r`).
     pub has_disallowed_c0: bool,
     /// Whether `0xEF` appears anywhere in the buffer (necessary condition for UTF-8 `U+FFFE`
@@ -816,30 +819,36 @@ pub struct YamlPrescan {
     pub may_have_fffe_ffff: bool,
 }
 
-/// Fold a scalar remainder into `state` and return `(has_cr, has_tab)`.
+/// Fold a scalar remainder into `state` and return `(has_cr, has_tab, has_non_ascii)`.
 #[inline(always)]
-fn prescan_yaml_cr_tab_tail(bytes: &[u8], mut has_cr: bool, mut has_tab: bool) -> (bool, bool) {
+fn prescan_yaml_cr_tab_tail(
+    bytes: &[u8],
+    mut has_cr: bool,
+    mut has_tab: bool,
+    mut has_non_ascii: bool,
+) -> (bool, bool, bool) {
     for &b in bytes {
         has_cr |= b == b'\r';
         has_tab |= b == b'\t';
+        has_non_ascii |= b >= 0x80;
     }
-    (has_cr, has_tab)
+    (has_cr, has_tab, has_non_ascii)
 }
 
-/// Portable scalar `(has_cr, has_tab)` pre-scan.
+/// Portable scalar `(has_cr, has_tab, has_non_ascii)` pre-scan.
 #[inline]
-fn prescan_yaml_cr_tab_scalar(bytes: &[u8]) -> (bool, bool) {
-    prescan_yaml_cr_tab_tail(bytes, false, false)
+fn prescan_yaml_cr_tab_scalar(bytes: &[u8]) -> (bool, bool, bool) {
+    prescan_yaml_cr_tab_tail(bytes, false, false, false)
 }
 
-/// NEON: 64 bytes/iter (4x16B), 4 ALU ops/16B, 2-way ILP `(has_cr, has_tab)` pre-scan.
+/// NEON: 64 bytes/iter (4x16B), 2-way ILP `(has_cr, has_tab, has_non_ascii)` pre-scan.
 #[cfg(all(
     target_arch = "aarch64",
     not(feature = "broadword-yaml"),
     not(feature = "scalar-yaml")
 ))]
 #[target_feature(enable = "neon")]
-unsafe fn prescan_yaml_cr_tab_neon(bytes: &[u8]) -> (bool, bool) {
+unsafe fn prescan_yaml_cr_tab_neon(bytes: &[u8]) -> (bool, bool, bool) {
     let n = bytes.len();
     if n < 16 {
         return prescan_yaml_cr_tab_scalar(bytes);
@@ -851,6 +860,8 @@ unsafe fn prescan_yaml_cr_tab_neon(bytes: &[u8]) -> (bool, bool) {
     let mut acc_cr1 = vdupq_n_u8(0);
     let mut acc_tab0 = vdupq_n_u8(0);
     let mut acc_tab1 = vdupq_n_u8(0);
+    let mut acc_hi0 = vdupq_n_u8(0);
+    let mut acc_hi1 = vdupq_n_u8(0);
 
     let mut i = 0;
     while i + 64 <= n {
@@ -860,20 +871,26 @@ unsafe fn prescan_yaml_cr_tab_neon(bytes: &[u8]) -> (bool, bool) {
         let v3 = vld1q_u8(p.add(i + 48));
         acc_cr0 = vorrq_u8(acc_cr0, vceqq_u8(v0, v_cr));
         acc_tab0 = vorrq_u8(acc_tab0, vceqq_u8(v0, v_tab));
+        acc_hi0 = vorrq_u8(acc_hi0, v0);
         acc_cr1 = vorrq_u8(acc_cr1, vceqq_u8(v1, v_cr));
         acc_tab1 = vorrq_u8(acc_tab1, vceqq_u8(v1, v_tab));
+        acc_hi1 = vorrq_u8(acc_hi1, v1);
         acc_cr0 = vorrq_u8(acc_cr0, vceqq_u8(v2, v_cr));
         acc_tab0 = vorrq_u8(acc_tab0, vceqq_u8(v2, v_tab));
+        acc_hi0 = vorrq_u8(acc_hi0, v2);
         acc_cr1 = vorrq_u8(acc_cr1, vceqq_u8(v3, v_cr));
         acc_tab1 = vorrq_u8(acc_tab1, vceqq_u8(v3, v_tab));
+        acc_hi1 = vorrq_u8(acc_hi1, v3);
         i += 64;
     }
     acc_cr0 = vorrq_u8(acc_cr0, acc_cr1);
     acc_tab0 = vorrq_u8(acc_tab0, acc_tab1);
+    acc_hi0 = vorrq_u8(acc_hi0, acc_hi1);
     while i + 16 <= n {
         let v = vld1q_u8(p.add(i));
         acc_cr0 = vorrq_u8(acc_cr0, vceqq_u8(v, v_cr));
         acc_tab0 = vorrq_u8(acc_tab0, vceqq_u8(v, v_tab));
+        acc_hi0 = vorrq_u8(acc_hi0, v);
         i += 16;
     }
 
@@ -881,17 +898,18 @@ unsafe fn prescan_yaml_cr_tab_neon(bytes: &[u8]) -> (bool, bool) {
         &bytes[i..],
         vmaxvq_u8(acc_cr0) != 0,
         vmaxvq_u8(acc_tab0) != 0,
+        vmaxvq_u8(acc_hi0) >= 0x80,
     )
 }
 
-/// AVX2: 128 bytes/iter (4x32B), 4 ALU ops/32B, 2-way ILP `(has_cr, has_tab)` pre-scan.
+/// AVX2: 128 bytes/iter (4x32B), 2-way ILP `(has_cr, has_tab, has_non_ascii)` pre-scan.
 #[cfg(all(
     target_arch = "x86_64",
     not(feature = "scalar-yaml"),
     any(test, feature = "std")
 ))]
 #[target_feature(enable = "avx2")]
-unsafe fn prescan_yaml_cr_tab_avx2(bytes: &[u8]) -> (bool, bool) {
+unsafe fn prescan_yaml_cr_tab_avx2(bytes: &[u8]) -> (bool, bool, bool) {
     let n = bytes.len();
     if n < 32 {
         return prescan_yaml_cr_tab_sse2(bytes);
@@ -903,6 +921,8 @@ unsafe fn prescan_yaml_cr_tab_avx2(bytes: &[u8]) -> (bool, bool) {
     let mut acc_cr1 = _mm256_setzero_si256();
     let mut acc_tab0 = _mm256_setzero_si256();
     let mut acc_tab1 = _mm256_setzero_si256();
+    let mut acc_hi0 = _mm256_setzero_si256();
+    let mut acc_hi1 = _mm256_setzero_si256();
 
     let mut i = 0;
     while i + 128 <= n {
@@ -912,20 +932,26 @@ unsafe fn prescan_yaml_cr_tab_avx2(bytes: &[u8]) -> (bool, bool) {
         let v3 = _mm256_loadu_si256(p.add(i + 96).cast::<__m256i>());
         acc_cr0 = _mm256_or_si256(acc_cr0, _mm256_cmpeq_epi8(v0, v_cr));
         acc_tab0 = _mm256_or_si256(acc_tab0, _mm256_cmpeq_epi8(v0, v_tab));
+        acc_hi0 = _mm256_or_si256(acc_hi0, v0);
         acc_cr1 = _mm256_or_si256(acc_cr1, _mm256_cmpeq_epi8(v1, v_cr));
         acc_tab1 = _mm256_or_si256(acc_tab1, _mm256_cmpeq_epi8(v1, v_tab));
+        acc_hi1 = _mm256_or_si256(acc_hi1, v1);
         acc_cr0 = _mm256_or_si256(acc_cr0, _mm256_cmpeq_epi8(v2, v_cr));
         acc_tab0 = _mm256_or_si256(acc_tab0, _mm256_cmpeq_epi8(v2, v_tab));
+        acc_hi0 = _mm256_or_si256(acc_hi0, v2);
         acc_cr1 = _mm256_or_si256(acc_cr1, _mm256_cmpeq_epi8(v3, v_cr));
         acc_tab1 = _mm256_or_si256(acc_tab1, _mm256_cmpeq_epi8(v3, v_tab));
+        acc_hi1 = _mm256_or_si256(acc_hi1, v3);
         i += 128;
     }
     acc_cr0 = _mm256_or_si256(acc_cr0, acc_cr1);
     acc_tab0 = _mm256_or_si256(acc_tab0, acc_tab1);
+    acc_hi0 = _mm256_or_si256(acc_hi0, acc_hi1);
     while i + 32 <= n {
         let v = _mm256_loadu_si256(p.add(i).cast::<__m256i>());
         acc_cr0 = _mm256_or_si256(acc_cr0, _mm256_cmpeq_epi8(v, v_cr));
         acc_tab0 = _mm256_or_si256(acc_tab0, _mm256_cmpeq_epi8(v, v_tab));
+        acc_hi0 = _mm256_or_si256(acc_hi0, v);
         i += 32;
     }
 
@@ -933,13 +959,14 @@ unsafe fn prescan_yaml_cr_tab_avx2(bytes: &[u8]) -> (bool, bool) {
         &bytes[i..],
         _mm256_testz_si256(acc_cr0, acc_cr0) == 0,
         _mm256_testz_si256(acc_tab0, acc_tab0) == 0,
+        _mm256_movemask_epi8(acc_hi0) != 0,
     )
 }
 
-/// SSE2: 64 bytes/iter (4x16B), 4 ALU ops/16B, 2-way ILP `(has_cr, has_tab)` pre-scan.
+/// SSE2: 64 bytes/iter (4x16B), 2-way ILP `(has_cr, has_tab, has_non_ascii)` pre-scan.
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
 #[target_feature(enable = "sse2")]
-unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool) {
+unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool, bool) {
     let n = bytes.len();
     if n < 16 {
         return prescan_yaml_cr_tab_scalar(bytes);
@@ -951,6 +978,8 @@ unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool) {
     let mut acc_cr1 = _mm_setzero_si128();
     let mut acc_tab0 = _mm_setzero_si128();
     let mut acc_tab1 = _mm_setzero_si128();
+    let mut acc_hi0 = _mm_setzero_si128();
+    let mut acc_hi1 = _mm_setzero_si128();
 
     let mut i = 0;
     while i + 64 <= n {
@@ -960,20 +989,26 @@ unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool) {
         let v3 = _mm_loadu_si128(p.add(i + 48).cast::<__m128i>());
         acc_cr0 = _mm_or_si128(acc_cr0, _mm_cmpeq_epi8(v0, v_cr));
         acc_tab0 = _mm_or_si128(acc_tab0, _mm_cmpeq_epi8(v0, v_tab));
+        acc_hi0 = _mm_or_si128(acc_hi0, v0);
         acc_cr1 = _mm_or_si128(acc_cr1, _mm_cmpeq_epi8(v1, v_cr));
         acc_tab1 = _mm_or_si128(acc_tab1, _mm_cmpeq_epi8(v1, v_tab));
+        acc_hi1 = _mm_or_si128(acc_hi1, v1);
         acc_cr0 = _mm_or_si128(acc_cr0, _mm_cmpeq_epi8(v2, v_cr));
         acc_tab0 = _mm_or_si128(acc_tab0, _mm_cmpeq_epi8(v2, v_tab));
+        acc_hi0 = _mm_or_si128(acc_hi0, v2);
         acc_cr1 = _mm_or_si128(acc_cr1, _mm_cmpeq_epi8(v3, v_cr));
         acc_tab1 = _mm_or_si128(acc_tab1, _mm_cmpeq_epi8(v3, v_tab));
+        acc_hi1 = _mm_or_si128(acc_hi1, v3);
         i += 64;
     }
     acc_cr0 = _mm_or_si128(acc_cr0, acc_cr1);
     acc_tab0 = _mm_or_si128(acc_tab0, acc_tab1);
+    acc_hi0 = _mm_or_si128(acc_hi0, acc_hi1);
     while i + 16 <= n {
         let v = _mm_loadu_si128(p.add(i).cast::<__m128i>());
         acc_cr0 = _mm_or_si128(acc_cr0, _mm_cmpeq_epi8(v, v_cr));
         acc_tab0 = _mm_or_si128(acc_tab0, _mm_cmpeq_epi8(v, v_tab));
+        acc_hi0 = _mm_or_si128(acc_hi0, v);
         i += 16;
     }
 
@@ -981,6 +1016,7 @@ unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool) {
         &bytes[i..],
         _mm_movemask_epi8(acc_cr0) != 0,
         _mm_movemask_epi8(acc_tab0) != 0,
+        _mm_movemask_epi8(acc_hi0) != 0,
     )
 }
 
@@ -991,7 +1027,7 @@ unsafe fn prescan_yaml_cr_tab_sse2(bytes: &[u8]) -> (bool, bool) {
     any(test, feature = "std")
 ))]
 #[inline(always)]
-fn prescan_yaml_cr_tab_dispatch(input: &[u8], use_avx2: bool) -> (bool, bool) {
+fn prescan_yaml_cr_tab_dispatch(input: &[u8], use_avx2: bool) -> (bool, bool, bool) {
     if use_avx2 {
         // SAFETY: callers pass true only when AVX2 is detected.
         unsafe { prescan_yaml_cr_tab_avx2(input) }
@@ -1001,11 +1037,11 @@ fn prescan_yaml_cr_tab_dispatch(input: &[u8], use_avx2: bool) -> (bool, bool) {
     }
 }
 
-/// Single-pass branch-free YAML `(has_cr, has_tab)` pre-scan for callers that do not check
-/// disallowed control characters (`YamlIndex::build`, `-p json`, `yq-locate`, transcoded inputs,
-/// #8804).
+/// Single-pass branch-free YAML `(has_cr, has_tab, has_non_ascii)` pre-scan for callers that do
+/// not check disallowed control characters (`YamlIndex::build`, `-p json`, `yq-locate`, transcoded
+/// inputs, #8804, #8817).
 #[inline]
-pub fn prescan_yaml_cr_tab(input: &[u8]) -> (bool, bool) {
+pub fn prescan_yaml_cr_tab(input: &[u8]) -> (bool, bool, bool) {
     #[cfg(all(
         target_arch = "aarch64",
         not(feature = "broadword-yaml"),
@@ -1045,6 +1081,7 @@ fn prescan_yaml_tail(bytes: &[u8], mut s: YamlPrescan) -> YamlPrescan {
     for &b in bytes {
         s.has_cr |= b == b'\r';
         s.has_tab |= b == b'\t';
+        s.has_non_ascii |= b >= 0x80;
         s.has_disallowed_c0 |= b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r';
         s.may_have_fffe_ffff |= b == 0xEF;
     }
@@ -1059,6 +1096,7 @@ fn prescan_yaml_scalar(bytes: &[u8]) -> YamlPrescan {
         YamlPrescan {
             has_cr: false,
             has_tab: false,
+            has_non_ascii: false,
             has_disallowed_c0: false,
             may_have_fffe_ffff: false,
         },
@@ -1101,6 +1139,8 @@ unsafe fn prescan_yaml_neon(bytes: &[u8]) -> YamlPrescan {
     let mut acc_cls1 = vdupq_n_u8(0);
     let mut acc_ef0 = vdupq_n_u8(0);
     let mut acc_ef1 = vdupq_n_u8(0);
+    let mut acc_hi0 = vdupq_n_u8(0);
+    let mut acc_hi1 = vdupq_n_u8(0);
 
     let mut i = 0;
     while i + 64 <= n {
@@ -1110,20 +1150,26 @@ unsafe fn prescan_yaml_neon(bytes: &[u8]) -> YamlPrescan {
         let v3 = vld1q_u8(p.add(i + 48));
         acc_cls0 = vorrq_u8(acc_cls0, vqtbl2q_u8(lut32, v0));
         acc_ef0 = vorrq_u8(acc_ef0, vceqq_u8(v0, v_ef));
+        acc_hi0 = vorrq_u8(acc_hi0, v0);
         acc_cls1 = vorrq_u8(acc_cls1, vqtbl2q_u8(lut32, v1));
         acc_ef1 = vorrq_u8(acc_ef1, vceqq_u8(v1, v_ef));
+        acc_hi1 = vorrq_u8(acc_hi1, v1);
         acc_cls0 = vorrq_u8(acc_cls0, vqtbl2q_u8(lut32, v2));
         acc_ef0 = vorrq_u8(acc_ef0, vceqq_u8(v2, v_ef));
+        acc_hi0 = vorrq_u8(acc_hi0, v2);
         acc_cls1 = vorrq_u8(acc_cls1, vqtbl2q_u8(lut32, v3));
         acc_ef1 = vorrq_u8(acc_ef1, vceqq_u8(v3, v_ef));
+        acc_hi1 = vorrq_u8(acc_hi1, v3);
         i += 64;
     }
     acc_cls0 = vorrq_u8(acc_cls0, acc_cls1);
     acc_ef0 = vorrq_u8(acc_ef0, acc_ef1);
+    acc_hi0 = vorrq_u8(acc_hi0, acc_hi1);
     while i + 16 <= n {
         let v = vld1q_u8(p.add(i));
         acc_cls0 = vorrq_u8(acc_cls0, vqtbl2q_u8(lut32, v));
         acc_ef0 = vorrq_u8(acc_ef0, vceqq_u8(v, v_ef));
+        acc_hi0 = vorrq_u8(acc_hi0, v);
         i += 16;
     }
 
@@ -1139,6 +1185,7 @@ unsafe fn prescan_yaml_neon(bytes: &[u8]) -> YamlPrescan {
         YamlPrescan {
             has_tab: (cls & 1) != 0,
             has_cr: (cls & 2) != 0,
+            has_non_ascii: vmaxvq_u8(acc_hi0) >= 0x80,
             has_disallowed_c0: (cls & 4) != 0,
             may_have_fffe_ffff: vmaxvq_u8(acc_ef0) != 0,
         },
@@ -1174,6 +1221,7 @@ unsafe fn prescan_yaml_avx2(bytes: &[u8]) -> YamlPrescan {
     let mut acc_hi10_1 = _mm256_set1_epi8(-1);
     let mut acc_ef0 = _mm256_setzero_si256();
     let mut acc_ef1 = _mm256_setzero_si256();
+    let mut acc_hi = _mm256_setzero_si256();
 
     macro_rules! step {
         ($v:expr, $cls:ident, $hi10:ident, $ef:ident) => {{
@@ -1185,6 +1233,7 @@ unsafe fn prescan_yaml_avx2(bytes: &[u8]) -> YamlPrescan {
             // `0x10..=0x1F` maps to `0x00..=0x0F` (< 0x10 unsigned); all other bytes >= 0x10.
             $hi10 = _mm256_min_epu8($hi10, _mm256_xor_si256(v, v_10));
             $ef = _mm256_or_si256($ef, _mm256_cmpeq_epi8(v, v_ef));
+            acc_hi = _mm256_or_si256(acc_hi, v);
         }};
     }
 
@@ -1245,6 +1294,7 @@ unsafe fn prescan_yaml_avx2(bytes: &[u8]) -> YamlPrescan {
         YamlPrescan {
             has_tab: (cls & 1) != 0,
             has_cr: (cls & 2) != 0,
+            has_non_ascii: _mm256_movemask_epi8(acc_hi) != 0,
             has_disallowed_c0: (cls & 4) != 0 || has_hi10,
             may_have_fffe_ffff: _mm256_testz_si256(acc_ef0, acc_ef0) == 0,
         },
@@ -1269,6 +1319,7 @@ unsafe fn prescan_yaml_sse2(bytes: &[u8]) -> YamlPrescan {
     let mut acc_tab = _mm_setzero_si128();
     let mut acc_min = _mm_set1_epi8(-1);
     let mut acc_ef = _mm_setzero_si128();
+    let mut acc_hi = _mm_setzero_si128();
 
     macro_rules! step {
         ($v:expr) => {{
@@ -1282,6 +1333,7 @@ unsafe fn prescan_yaml_sse2(bytes: &[u8]) -> YamlPrescan {
             let t = _mm_or_si128(t, _mm_cmpeq_epi8(v, v_lf));
             acc_min = _mm_min_epu8(acc_min, t);
             acc_ef = _mm_or_si128(acc_ef, _mm_cmpeq_epi8(v, v_ef));
+            acc_hi = _mm_or_si128(acc_hi, v);
         }};
     }
 
@@ -1306,6 +1358,7 @@ unsafe fn prescan_yaml_sse2(bytes: &[u8]) -> YamlPrescan {
         YamlPrescan {
             has_cr: _mm_movemask_epi8(acc_cr) != 0,
             has_tab: _mm_movemask_epi8(acc_tab) != 0,
+            has_non_ascii: _mm_movemask_epi8(acc_hi) != 0,
             has_disallowed_c0: _mm_movemask_epi8(bad_c0) != 0,
             may_have_fffe_ffff: _mm_movemask_epi8(acc_ef) != 0,
         },
@@ -1956,6 +2009,7 @@ mod tests {
                 YamlPrescan {
                     has_cr: input.contains(&b'\r'),
                     has_tab: input.contains(&b'\t'),
+                    has_non_ascii: input.iter().any(|&b| b >= 0x80),
                     has_disallowed_c0: input
                         .iter()
                         .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')),
@@ -1969,7 +2023,7 @@ mod tests {
 
             let check_all_kernels = |input: &[u8], label: &str| {
                 let want = reference(input);
-                let want_cr_tab = (want.has_cr, want.has_tab);
+                let want_cr_tab = (want.has_cr, want.has_tab, want.has_non_ascii);
                 assert_eq!(prescan_yaml_controls(input), want, "dispatch: {label}");
                 assert_eq!(prescan_yaml_scalar(input), want, "scalar: {label}");
                 assert_eq!(
@@ -2182,7 +2236,7 @@ mod tests {
             {
                 let sample = b"a: 1\r\nb:\t2\nc: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
                 let want = reference(sample);
-                let want_cr_tab = (want.has_cr, want.has_tab);
+                let want_cr_tab = (want.has_cr, want.has_tab, want.has_non_ascii);
                 assert_eq!(super::super::prescan_yaml_dispatch(sample, false), want);
                 assert_eq!(
                     super::super::prescan_yaml_cr_tab_dispatch(sample, false),

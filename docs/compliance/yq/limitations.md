@@ -1146,9 +1146,7 @@ root flow collection's items one step past that; the streaming route knows it fo
 level only, the DOM route (a write) at every depth. Not covered: a flow collection nested in
 another on the streaming route (`a: [[x\u2028y]]`), a scalar
 whose source has a space beside the break (yq trims it on decode, this keeps it and so
-double-quotes), a multi-line source scalar that holds a `\n` as well, and a *block* plain scalar
-with such a break, which yq rejects (`could not find expected ':'`) and the parser has always
-accepted (a semi-index does not validate to that depth). The decode half is
+double-quotes), and a multi-line source scalar that holds a `\n` as well. The decode half is
 [#4913](https://github.com/rust-works/succinctly/issues/4913).
 The decode half landed with #4913 for a quoted scalar and a flow collection's plain scalar.
 A mapping key that holds U+2028 or U+2029 is an explicit key on the streaming route as on the write route (`? 'x\u2028  y'`, the quotes of a double-quoted one kept).
@@ -1158,7 +1156,7 @@ U+0085 folds like a `\n` there (`'x\u0085y'` is `x y`).
 U+2028 and U+2029 stay in the value.
 The blanks beside any of the three are trimmed as beside a `\n`, so the space-beside-the-break case in the list above is fixed.
 A backslash before any of the three continues the line in a double-quoted scalar, as it does before a `\n`.
-A quoted implicit key that spans such a break is accepted for the same reason as a block plain scalar with one.
+A quoted implicit key that spans any of the three (`'a<LS>b': 1`, `"a<LS>b": 1`) is refused as in yq since [#8817](https://github.com/rust-works/succinctly/issues/8817).
 
 A *block* scalar (`|` or `>`) that holds any of the three is read as go-yaml reads it
 ([#6369](https://github.com/rust-works/succinctly/issues/6369)).
@@ -1168,21 +1166,13 @@ A tab left of the indent after one is refused (#6287).
 The parser notes one on the line walk it already makes, looking at a byte only where a `0xC2` or `0xE2` lead byte shows up, and lists the scalar's header offset in the index (`YamlIndex::block_scalar_holds_unicode_break`).
 Only a listed scalar is read line by line, with `src/yaml/block_unicode.rs`, so the decoders never scan for the three and an index rebuilt from its parts (`from_parts`) reads every block scalar the old way.
 A scalar whose dedent line is spaces and one of the three is listed too, because go-yaml reads that line as an empty line and the scalar runs on past it.
-Checked against yq v4.53.3 on 960 documents (four headers, the three breaks, 0-3 spaces on each side, five tails) and on 40,000 random ones (seventeen headers, with properties, `+`, explicit indents, sequence items and a nested key), with no difference, as long as no break follows a line left of the scalar's indent: those are the shapes below.
-Still different, and not block scalars: a plain scalar or key in block context that spans one of the three (`x<LS>b: 1` is `could not find expected ':'` in yq), and a comment line, which ends at the break in yq ([#6820](https://github.com/rust-works/succinctly/issues/6820)).
-Where yq reads the break as the end of a line the data differs, not only the verdict: `a: 1` / `<LS>b: 2` is `{"a":1,"b":2}` in yq (the line before `b` holds only the break) and `{"a":1," b":2}` here, and `a:` / `  c: 1` / `  <PS>d: 2` puts `d` at the root in yq and under `a` here.
-A comment that ends at one loses the key after it here: `a: 1` / `# c<LS>z: 2` and `a: 1 # c<NEL>b: 2` are `{"a":1}`, where yq reads `z` or `b` as a second key.
-A plain scalar that spans one (`a: x<LS>y`, `- x<LS>y`) and a comment line with text after its break (`a: |` / `  x` / `# c<NEL>z`) are refused by yq and read here, and `- a` / `<LS>- b` is `["a","b"]` in yq and refused here.
-A line that begins with a NEL already reads as in yq (`a: 1` / `<NEL>b: 2`), and so does the first blank line of a document-root `--- |` that is spaces and a NEL (`--- |` / `····<NEL>  x` is `"x\n"` in both since #6835).
-`line` and `column` count each of the three as a line break below the header, as go-yaml marks a node ([#8703](https://github.com/rust-works/succinctly/issues/8703)): `a: "x<NEL>y"` / `b: 2` puts `b` on line 3.
-`yq-locate`, `at_offset` and `at_position` keep editor lines, and the null of an empty value that a break follows (`a: <NEL>`) is still one column right of yq's.
-A `---` line that holds only one of the three (`a: 1` / `--- <NEL>`) is read here as a node at the break, numbered `[2,5]`, where yq numbers an empty document on the line after.
-These rows are recorded rather than fixed (#6820): each needs one of the three outside a quoted or block scalar, and matching yq means the whole block-context line model reading them as breaks.
-The parser ends a line in about 35 places through `is_break`, `skip_line_break`, `skip_to_eol` and `skip_newlines` (`src/yaml/parser.rs`), which stop at `\n` and `\r` only, so stopping one of them at a NEL alone leaves its callers' `skip_line_break` unable to step over it, and the semi-index decides line structure before the parser sees it (`src/yaml/simd/`).
+Checked against yq v4.53.3 on 960 documents (four headers, the three breaks, 0-3 spaces on each side, five tails) and on 40,000 random ones (seventeen headers, with properties, `+`, explicit indents, sequence items and a nested key), with no difference.
+Block-level and flow-level Unicode line breaks (U+0085 NEL, U+2028 LS, and U+2029 PS) are now treated uniformly as physical line breaks across the YAML parser ([#8817](https://github.com/rust-works/succinctly/issues/8817)), closing the remaining `#6820`/`#8703` structural gaps:
+leading `U+2028`/`U+2029` and repeated `U+0085` before keys or other tokens, sibling and dedent transitions (`a: 1<LS>b: 2`, `outer:` / `  a: 1<LS>b: 2`, `a:` / `  c: 1` / `  <PS>d: 2`, `- a` / `<LS>- b`, `- |<LS>b: 1`), comments outside a slurped header (`a: 1 # c<NEL>b: 2`, `a: 1` / `# c<LS>z: 2`, `a: |` / `  x` / `# c<NEL>z`), tags, anchors, aliases, directives, document markers, flow collections, unindented plain scalar continuations (`a: x<LS>y`, `- x<LS>y`), implicit keys spanning a break (`#8809`), and `line`/`column` numbering on empty values and `--- <break>` lines (`a: <NEL>`, `a: 1` / `--- <NEL>`).
+Inputs without `\r` or Unicode line breaks stay on the existing `Parser::<false>` fast path with zero overhead; the Unicode-break scan runs only when the single-pass pre-scan sees a non-ASCII byte (and never in strict JSON mode, which continues to reject raw Unicode breaks outside strings).
+`line` and `column` count each of the three as a line break below the header, as go-yaml marks a node ([#8703](https://github.com/rust-works/succinctly/issues/8703)): `a: "x<NEL>y"` / `b: 2` puts `b` on line 3; `yq-locate`, `at_offset` and `at_position` keep editor lines.
 A block scalar header's own line ends at the three too ([#6820](https://github.com/rust-works/succinctly/issues/6820)): `a: |<NEL>  x` is `"x\n"` as in yq, and so are `a: |<LS>  x` and `a: | # c<PS>  x`.
-The parser walks the header line to the first break of any of the five spellings and lists the scalar like one that holds a break in its body, so the decoders end the header at the same byte; a header that ends at `\n` or `\r` costs the one byte it always did.
-Also still different ([#6820](https://github.com/rust-works/succinctly/issues/6820)): a comment on a dedent line that begins with one of the three runs to the next `\n` where yq's ends at the break (an invalid document such as that is accepted), and a last content line of the form `x:` followed by a dedented `- z` drops the item without an error.
-A document-root `--- |<break>  x` (or `>`, or `|+`) whose text ends in a single `\n` is `"x"` in yq, the final break lost, and `"x\n"` here, as it is for the same scalar after `a:` or without the `---` ([#6820](https://github.com/rust-works/succinctly/issues/6820)): the cause in yq is not traced, and no row pins it.
+Still different: a document-root `--- |<break>  x` (or `>`, or `|+`) whose text ends in a single `\n` is `"x"` in yq, the final break lost, and `"x\n"` here, as it is for the same scalar after `a:` or without the `---` ([#6820](https://github.com/rust-works/succinctly/issues/6820)): the cause in yq is not traced, and no row pins it.
 A document-root block scalar with a comment at column 0 straight after its header and deeper text after that (`|` / `#x` / `  y`, `&r |` / `#x` / `  y`, and the same under a second document's `--- |`) is refused by yq and read as an empty scalar here ([#6843](https://github.com/rust-works/succinctly/issues/6843)).
 Only a first document's own `--- |` line reads past the comment in yq (`--- |` / `#x` / `  y` is `"y\n"`), as it does here, and `--- |` / `#x` / `#z` / `  y` is refused there where this reads a scalar.
 Below a later document's `--- |` a column-0 comment ends the scalar, which is `""`, and column-0 text after it is refused, in both since [#8239](https://github.com/rust-works/succinctly/issues/8239).
@@ -1195,7 +1185,6 @@ A front matter after a byte-order mark or under `--header-preprocess=false` is c
 An indented `  --- >` opening such a front matter is still read as a marker here, where yq reads it as text (`"--- >"`), and so is a `---` line after two byte-order marks (`<BOM><BOM>--- - a` is `"--- - a"` in yq and `["a"]` here).
 A front matter refused by that check fails before its body is written, where yq writes the body first (`<BOM>--- |  ` / `- a` / `...` / `--- z` under `process`).
 Column-0 text after the text of a `--- |` scalar ends it and is refused as after an empty one (`a` / `--- |` / `  x` / `foo`, and `...x` there), as in yq and as with a property before the header, since #8253.
-A block sequence item whose header is followed by a break of the three and a key on the same physical line (`- |<LS>b: 1`, `- |<LS>  x: 1`) is read as a mapping entry whose key is empty, where yq reads a scalar or refuses the document: `looks_like_mapping_entry` looks for `: ` to the next `\n`, as a plain scalar spanning a break does above.
 A scalar that holds one of the three is read about twice as slowly as one that does not: a 10 MB document of 14,240 block scalars that each hold an LS indexed in 28.0 ms against 14.6 ms before, on an AMD Ryzen 9 7950X, where yq's answer for all of them was previously wrong.
 
 **One deliberate divergence (ADR-0018, output the reference cannot read back).** go-yaml tests only the
