@@ -147,12 +147,13 @@ fn test_write_through_a_merged_member_of_a_slice_reaches_the_source_8139() -> Re
 /// Kept as before, recorded in `docs/compliance/yq/limitations.md`: a key rename through a slice
 /// renames and creates nothing, where yq renames (or creates and renames) the anchor's member; an
 /// iteration that is not right after the slice, or takes a member that stays in the copy, writes
-/// nothing, where yq writes the members that reach an anchor; a `del` with an iteration after the
-/// slice deletes nothing; and an update whose body itself writes, and a write after an earlier
-/// stage wrote to the document, write nothing through the slice. A `del` of a comma of paths
-/// through a slice now deletes both paths, matching yq (#8728).
+/// nothing, where yq writes the members that reach an anchor; and an update whose body itself
+/// writes, and a write after an earlier stage wrote to the document, write nothing through the
+/// slice. A `del` of a comma of paths through a slice (#8728) and a `del` with an iteration after
+/// the slice (#8824) now reach the anchor, matching yq.
 #[test]
 fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Result<()> {
+    let no_a = with_x("  n: {m: 2}\n");
     let empty_x = DOC.replace("x: &x\n  a: 1\n  n: {m: 2}\n", "x: &x {}\n");
     check(&[
         // yq: `x` holds `q: 1`.
@@ -162,8 +163,11 @@ fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Resu
         // yq: `x` holds `a: 9`.
         (".s[0:2][].a = 9", DOC, &[], DOC),
         (".s[1:2][0][].a = 9", DOC, &[], DOC),
-        // yq: `x` loses `a`.
-        ("del(.s[0:1][].a)", DOC, &[], DOC),
+        // #8824: `del` with an iteration after a slice now reaches the anchor, matching yq.
+        ("del(.s[0:1][].a)", DOC, &[], &no_a),
+        ("del(.s[0:2][].a)", DOC, &[], &no_a),
+        ("del(.s[1:2][].y.a)", DOC, &[], &no_a),
+        ("del(.s[3:4][].b)", DOC, &[], DOC),
         // yq: `x` holds `a: 9`.
         (".s[0:1] |= (.[0].a = 9)", DOC, &[], DOC),
         (".s[0:1][0] |= (.a = 9)", DOC, &[], DOC),
