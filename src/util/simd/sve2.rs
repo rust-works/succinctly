@@ -180,29 +180,12 @@ pub unsafe fn toggle64_sve2(carry: u64, quote_mask: u64) -> (u64, u64) {
 #[inline]
 #[target_feature(enable = "sve2-bitperm")]
 pub unsafe fn select_in_word_bdep(x: u64, k: u32) -> u32 {
-    if x == 0 {
+    if k >= 64 {
         return 64;
     }
-    let pop = x.count_ones();
-    if k >= pop {
-        return 64;
-    }
-
-    // Create mask with (k+1) 1-bits (handle k=63 overflow)
-    let mask = if k >= 63 {
-        u64::MAX
-    } else {
-        (1u64 << (k + 1)) - 1
-    };
-
-    // BDEP scatters these bits to positions where x has 1-bits
-    let scattered = bdep_u64(mask, x);
-
-    // The highest set bit position is the answer
-    if scattered == 0 {
-        return 64;
-    }
-    scattered.ilog2()
+    // BDEP deposits the single bit (1 << k) to the k-th set bit of `x`, or
+    // returns 0 when `x` has <= k set bits; `0u64.trailing_zeros() == 64`.
+    bdep_u64(1u64 << k, x).trailing_zeros()
 }
 
 /// Check if SVE2-BITPERM is available at runtime.

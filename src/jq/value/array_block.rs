@@ -942,12 +942,16 @@ impl<'a, V> UniqueBlock<'a, V> {
                 base.add(range.start),
                 removed,
             ));
-            ptr::copy(
-                base.add(range.end),
-                base.add(range.start + inserted),
-                len - range.end,
-            );
-            ptr::copy_nonoverlapping(items.as_ptr(), base.add(range.start), inserted);
+            if inserted != removed && len > range.end {
+                ptr::copy(
+                    base.add(range.end),
+                    base.add(range.start + inserted),
+                    len - range.end,
+                );
+            }
+            if inserted > 0 {
+                ptr::copy_nonoverlapping(items.as_ptr(), base.add(range.start), inserted);
+            }
             items.set_len(0);
             ManuallyDrop::drop(&mut items);
             self.set_len(len - removed + inserted);
@@ -958,6 +962,9 @@ impl<'a, V> UniqueBlock<'a, V> {
     /// with its returned iterator dropped).
     #[track_caller]
     pub(crate) fn drain(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
         self.splice(range, core::iter::empty());
     }
 
@@ -1334,5 +1341,31 @@ mod tests {
     fn from_vec_tail_panics_when_start_exceeds_len_8568() {
         let mut v = vec![1_i64, 2];
         let _ = Block::from_vec_tail(&mut v, 3);
+    }
+
+    #[test]
+    fn unique_block_push_and_noop_drain_splice_paths() {
+        let mut block = Block::with_capacity(4);
+        let mut b = block.get_mut().unwrap();
+        b.push(10_i64);
+        b.push(20);
+        b.push(30);
+        assert_eq!(block.as_slice(), &[10, 20, 30]);
+
+        // Empty drain is a no-op.
+        let mut b = block.get_mut().unwrap();
+        b.drain(1..1);
+        assert_eq!(block.as_slice(), &[10, 20, 30]);
+
+        // Same-length splice at end / middle avoids tail shift; empty splice at end deletes tail.
+        let mut b = block.get_mut().unwrap();
+        b.splice(1..2, [25]);
+        assert_eq!(block.as_slice(), &[10, 25, 30]);
+        let mut b = block.get_mut().unwrap();
+        b.splice(2..3, core::iter::empty());
+        assert_eq!(block.as_slice(), &[10, 25]);
+        let mut b = block.get_mut().unwrap();
+        b.splice(2..2, [40, 50]);
+        assert_eq!(block.as_slice(), &[10, 25, 40, 50]);
     }
 }

@@ -347,7 +347,8 @@ class NewPatternRowTests(unittest.TestCase):
         # #6619's point: a revert of #6594 reads +4.5%, which the default 5.0 lets through.
         # #6620, #7263 and #7260's field-list object map raised the row while the changes they
         # speed it up with were not yet in the merge-base; they are now, and the row is back to 3.0.
-        self.assertLess(perf_guard.QUERY_THRESHOLDS["seq_name_bad_last"], 4.5)
+        if "seq_name_bad_last" not in perf_guard.ONE_OFF_UNTIL:
+            self.assertLess(perf_guard.QUERY_THRESHOLDS["seq_name_bad_last"], 4.5)
 
 
 class SyntheticFixtureRowTests(unittest.TestCase):

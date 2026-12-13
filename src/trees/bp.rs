@@ -598,11 +598,7 @@ fn build_l0_index(words: &[u64], len: usize, num_words: usize) -> (Vec<i8>, Vec<
     let mut l0_word_excess = Vec::with_capacity(num_words);
 
     // Process all full words with unrolled optimization
-    let full_words = if len % 64 == 0 {
-        num_words
-    } else {
-        num_words - 1
-    };
+    let full_words = (len / 64).min(num_words);
 
     for &word in words.iter().take(full_words) {
         let (min_e, total_e) = word_min_excess_unrolled(word);
@@ -1825,7 +1821,7 @@ fn build_bp_index(
         );
     }
 
-    let num_words = words.len();
+    let num_words = words.len().min(len.div_ceil(64));
     let num_l1 = num_words.div_ceil(FACTOR_L1);
     let num_l2 = num_l1.div_ceil(FACTOR_L2);
     let num_rank_blocks = num_words.div_ceil(WORDS_PER_RANK_BLOCK);
@@ -1983,7 +1979,7 @@ fn build_bp_index(
     // word is the last word overall, so strays could only ever leak into
     // cumulative_rank, fixed here.
     let tail_bits = len % 64;
-    let last_word_idx = num_words - 1;
+    let partial_word_idx = len / 64;
 
     for block_idx in 0..num_rank_blocks {
         let block_start = block_idx * WORDS_PER_RANK_BLOCK;
@@ -2002,7 +1998,7 @@ fn build_bp_index(
                 l2_packed |= (block_cumulative as u64) << ((i - 1) * 9);
             }
             let mut word = words[word_idx];
-            if word_idx == last_word_idx && tail_bits != 0 {
+            if word_idx == partial_word_idx && tail_bits != 0 {
                 word &= (1u64 << tail_bits) - 1;
             }
             block_cumulative += word.count_ones() as u16;
@@ -2028,10 +2024,17 @@ fn build_bp_index(
 /// Clear bits at or above `len` in the final word (same canonicalization as
 /// `BitVec::with_config`), so stray 1-bits cannot skew counting (#188).
 fn mask_final_word_in_place(words: &mut [u64], len: usize) {
-    if len % 64 != 0 {
-        if let Some(last) = words.last_mut() {
-            *last &= (1u64 << (len % 64)) - 1;
+    let full_words = len / 64;
+    let tail_bits = len % 64;
+    if tail_bits != 0 {
+        if let Some(word) = words.get_mut(full_words) {
+            *word &= (1u64 << tail_bits) - 1;
         }
+        if full_words + 1 < words.len() {
+            words[full_words + 1..].fill(0);
+        }
+    } else if full_words < words.len() {
+        words[full_words..].fill(0);
     }
 }
 
@@ -2561,14 +2564,15 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
         if p == 0 {
             return 0;
         }
-        let p = p.min(self.len);
+        if p >= self.len {
+            return self.total_ones;
+        }
 
         let words = self.words.as_ref();
         let word_idx = p / 64;
         let bit_idx = p % 64;
 
-        // Handle boundary case: word_idx beyond actual words
-        // This happens when p == len and len is a multiple of 64
+        // Defensive guard for borrowed slices shorter than `len.div_ceil(64)`.
         if word_idx >= words.len() {
             return self.rank1_slow(p);
         }
@@ -2798,9 +2802,6 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                     if excess + min_e <= 0 {
                         state = State::CheckL0;
                     } else if pos < self.len {
-                        if self.is_close(pos) && excess <= 1 {
-                            return Some(pos);
-                        }
                         let l1_excess = self.l1_block_excess[l1_idx] as i32;
                         excess += l1_excess;
                         pos += 64 * FACTOR_L1;
@@ -2820,9 +2821,6 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                     if excess + min_e <= 0 {
                         state = State::CheckL1;
                     } else if pos < self.len {
-                        if self.is_close(pos) && excess <= 1 {
-                            return Some(pos);
-                        }
                         let l2_excess = self.l2_block_excess[l2_idx];
                         excess += l2_excess;
                         pos += 64 * FACTOR_L1 * FACTOR_L2;
@@ -2881,7 +2879,10 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
             return None;
         }
 
-        find_open(self.words.as_ref(), self.len, p)
+        // Scanning backward from `p - 1` starting at excess 0 until excess == +1
+        // is algebraically identical to starting at excess -1 (for the close at `p`)
+        // until excess == 0, so `enclose_indexed` skips balanced L0/L1/L2 blocks in O(log n).
+        self.enclose_indexed(p)
     }
 
     /// Find enclosing open parenthesis (parent node).
@@ -3001,8 +3002,25 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
     }
 
     /// Navigate to next sibling in tree.
+    #[inline]
     pub fn next_sibling(&self, p: usize) -> Option<usize> {
-        if !self.is_open(p) {
+        if p >= self.len {
+            return None;
+        }
+        let bit_idx = p % 64;
+        if bit_idx <= 61 && p + 2 < self.len {
+            let word_idx = p / 64;
+            let words = self.words.as_ref();
+            if word_idx < words.len() {
+                let triple = (words[word_idx] >> bit_idx) & 0b111;
+                if (triple & 1) == 0 {
+                    return None;
+                }
+                if (triple & 0b10) == 0 {
+                    return if triple == 0b101 { Some(p + 2) } else { None };
+                }
+            }
+        } else if !self.is_open(p) {
             return None;
         }
         let close = self.find_close(p)?;
@@ -5793,5 +5811,69 @@ mod max_excess_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_rank1_at_word_aligned_len_and_indexed_find_open_and_leaf_sibling() {
+        // Multi-L1/L2 tree whose total length is a multiple of 64 (4096 bits = 2048 pairs).
+        // Mixes deep containers and flat leaf runs across word boundaries.
+        let mut s = String::with_capacity(4096);
+        s.push('(');
+        for _ in 0..60 {
+            s.push_str("((()())(()()()()))");
+        }
+        while s.len() + 1 < 4096 {
+            s.push_str("()");
+        }
+        s.push(')');
+        assert_eq!(s.len(), 4096);
+
+        let tree = bp(&s);
+        assert_eq!(tree.rank1(tree.len()), 2048);
+        assert_eq!(tree.rank1(tree.len() + 100), 2048);
+
+        // Verify find_open (now routed through enclose_indexed) agrees with find_close
+        // across word, L0, and L1 boundaries.
+        for p in 0..tree.len() {
+            if tree.is_open(p) {
+                let c = tree.find_close(p).expect("balanced open has close");
+                assert_eq!(
+                    tree.find_open(c),
+                    Some(p),
+                    "find_open mismatch at close={c}"
+                );
+                // Verify leaf next_sibling fast path matches general definition at all bit offsets.
+                let expected_sib = if c + 1 < tree.len() && tree.is_open(c + 1) {
+                    Some(c + 1)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    tree.next_sibling(p),
+                    expected_sib,
+                    "next_sibling mismatch at p={p} (bit {})",
+                    p % 64
+                );
+            } else {
+                assert_eq!(tree.next_sibling(p), None);
+            }
+        }
+        assert_eq!(tree.find_open(0), None);
+        assert_eq!(tree.find_open(tree.len()), None);
+
+        // Trailing extra words beyond `len.div_ceil(64)` (e.g. truncated/malformed
+        // documents) must not inflate `total_ones` or `rank1(len)` / `excess(len - 1)`.
+        let word0 = 0x5555_5555_5555_5555u64; // 32 opens, 32 closes
+        let owned_exact = BalancedParens::new(vec![word0, u64::MAX], 64);
+        assert_eq!(owned_exact.total_ones(), 32);
+        assert_eq!(owned_exact.rank1(64), 32);
+        assert_eq!(owned_exact.excess(63), 0);
+        let owned_partial = BalancedParens::new(vec![word0, u64::MAX], 60);
+        assert_eq!(owned_partial.total_ones(), 30);
+        assert_eq!(owned_partial.rank1(60), 30);
+        let borrowed_exact = BalancedParens::from_words([word0, u64::MAX], 64);
+        assert_eq!(borrowed_exact.total_ones(), 32);
+        assert_eq!(borrowed_exact.rank1(64), 32);
+        assert_eq!(borrowed_exact.excess(63), 0);
     }
 }

@@ -114,6 +114,10 @@ pub struct JsonIndex<W = Vec<u64>> {
     /// as NaN (#3034). Provenance, not spelling, is what keeps the two
     /// apart.
     bridge_tokens: bool,
+    /// Fixed-point `(words << 16) / ones` density multiplier for [`Self::seed_word`],
+    /// replacing a 64-bit integer division with a multiply + shift on jumps outside the
+    /// same/next-word fast path. Fits inside `bridge_tokens`'s alignment padding.
+    words_per_one_fp: u32,
     /// jq's parse-depth verdict on the text this index was built over (#8330): `Some((message,
     /// from))` when jq 1.7.1's parser, reading the text as a stream of top-level values, refuses a
     /// bracket for nesting past its limit, where `from` is the balanced-parentheses position of the
@@ -245,6 +249,30 @@ fn fill_ib_rank(rank: &mut Vec<u32>, words: &[u64]) {
     for &word in words {
         cumulative += word.count_ones();
         rank.push(cumulative);
+    }
+}
+
+/// Precompute `floor((words << 16) / ones)` so [`JsonIndex::seed_word`]
+/// extrapolates with a single integer multiply-shift instead of a 64-bit
+/// division on every non-adjacent `ib_select1_sequential` call.
+///
+/// Tiny documents (`words <= 4`, <= 256 bytes, e.g. NDJSON records) skip the
+/// division entirely: same-word/next-word checks and a 1-2 probe gallop from
+/// word 0 already cover the whole index without paying a divide per record.
+#[inline]
+fn compute_words_per_one_fp(words: usize, ib_rank: &[u32]) -> u32 {
+    if words <= 4 {
+        return 0;
+    }
+    let ones = *ib_rank.last().unwrap_or(&0);
+    if ones == 0 {
+        return 0;
+    }
+    let w = words as u64;
+    if w < (1u64 << 48) {
+        ((w << 16) / u64::from(ones)).min(u64::from(u32::MAX)) as u32
+    } else {
+        (((words as u128) << 16) / u128::from(ones)).min(u128::from(u32::MAX)) as u32
     }
 }
 
@@ -430,12 +458,14 @@ impl JsonIndex<Vec<u64>> {
                 seq_hint: Cell::new(SeqHint::NONE),
                 close_runs: RefCell::new(Vec::new()),
                 bridge_tokens: false,
+                words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
             };
         }
 
         // Build cumulative popcount index for IB
         let ib_rank = build_ib_rank(&semi.ib);
+        let words_per_one_fp = compute_words_per_one_fp(semi.ib.len(), &ib_rank);
 
         Self {
             ib: semi.ib,
@@ -446,6 +476,7 @@ impl JsonIndex<Vec<u64>> {
             seq_hint: Cell::new(SeqHint::NONE),
             close_runs: RefCell::new(Vec::new()),
             bridge_tokens: false,
+            words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
         }
     }
@@ -520,6 +551,7 @@ impl JsonIndex<Vec<u64>> {
             *first = 1;
         }
         fill_ib_rank(&mut ib_rank, &ib);
+        let words_per_one_fp = compute_words_per_one_fp(ib.len(), &ib_rank);
         Self {
             ib,
             ib_len: len,
@@ -529,6 +561,7 @@ impl JsonIndex<Vec<u64>> {
             seq_hint: Cell::new(SeqHint::NONE),
             close_runs: RefCell::new(Vec::new()),
             bridge_tokens: true,
+            words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
         }
     }
@@ -577,6 +610,8 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
         // Build cumulative popcount index for IB
         let ib_rank = build_ib_rank(ib.as_ref());
 
+        let words_per_one_fp = compute_words_per_one_fp(ib.as_ref().len(), &ib_rank);
+
         Self {
             ib,
             ib_len,
@@ -586,6 +621,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             seq_hint: Cell::new(SeqHint::NONE),
             close_runs: RefCell::new(Vec::new()),
             bridge_tokens: false,
+            words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
         }
     }
@@ -834,9 +870,61 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
     #[inline]
     pub fn ib_select1_sequential(&self, k: usize) -> Option<usize> {
         let last = self.seq_hint.get();
-        if last.rank != u32::MAX && k == last.rank as usize {
-            // Fits: it is a position in the text, which `usize` holds.
-            return Some(last.pos as usize);
+        if last.rank != u32::MAX {
+            if k == last.rank as usize {
+                // Fits: it is a position in the text, which `usize` holds.
+                return Some(last.pos as usize);
+            }
+            // Fast path for sequential walks: consecutive JSON tokens almost
+            // always live in `last_word` or `last_word + 1`. Checking those two
+            // words directly bypasses `seed_word` and `gallop::select1_from`.
+            let ib = self.ib.as_ref();
+            let last_word = (last.pos / 64) as usize;
+            if let Ok(k32) = u32::try_from(k) {
+                if last_word < ib.len() {
+                    let lo_rank = self.ib_rank[last_word];
+                    let hi_rank = self.ib_rank[last_word + 1];
+                    if k32 >= lo_rank && k32 < hi_rank {
+                        #[cfg(any(feature = "select-stats", test))]
+                        crate::util::select_stats::record(
+                            crate::util::select_stats::Site::JsonIbSelectFrom,
+                            1,
+                        );
+                        let bit_pos =
+                            crate::util::broadword::select_in_word(ib[last_word], k32 - lo_rank)
+                                as usize;
+                        let pos = last_word * 64 + bit_pos;
+                        if pos < self.ib_len {
+                            self.seq_hint.set(SeqHint {
+                                rank: k32,
+                                pos: pos as u64,
+                            });
+                            return Some(pos);
+                        }
+                        return None;
+                    }
+                    let next_word = last_word + 1;
+                    if k32 >= hi_rank && next_word < ib.len() && k32 < self.ib_rank[next_word + 1] {
+                        #[cfg(any(feature = "select-stats", test))]
+                        crate::util::select_stats::record(
+                            crate::util::select_stats::Site::JsonIbSelectFrom,
+                            2,
+                        );
+                        let bit_pos =
+                            crate::util::broadword::select_in_word(ib[next_word], k32 - hi_rank)
+                                as usize;
+                        let pos = next_word * 64 + bit_pos;
+                        if pos < self.ib_len {
+                            self.seq_hint.set(SeqHint {
+                                rank: k32,
+                                pos: pos as u64,
+                            });
+                            return Some(pos);
+                        }
+                        return None;
+                    }
+                }
+            }
         }
         let hint = self.seed_word(k, last);
         let result = self.ib_select1_from(k, hint);
@@ -855,14 +943,10 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
     /// the last answer's word, moved by the rank delta at the document's
     /// mean bits-per-word, or the delta from rank 0 when there is no last
     /// answer. Always in `0..words`, which `ib_select1_from` requires.
-    ///
-    /// `u64`/`i64` arithmetic throughout: `k * words` reaches 2^58 on a
-    /// 4 GB document, which a 32-bit `usize` cannot hold.
     #[inline]
     fn seed_word(&self, k: usize, last: SeqHint) -> usize {
         let words = self.ib.as_ref().len();
-        let ones = *self.ib_rank.last().unwrap_or(&0) as u64;
-        if words == 0 || ones == 0 {
+        if words == 0 || self.words_per_one_fp == 0 {
             return 0;
         }
         let (from_rank, from_word) = if last.rank == u32::MAX {
@@ -871,9 +955,8 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             (i64::from(last.rank), (last.pos / 64) as i64)
         };
         let delta = k as i64 - from_rank;
-        // `delta * words` is at most 2^32 * 2^26 in magnitude; no overflow.
-        let seed = from_word + delta * words as i64 / ones as i64;
-        seed.clamp(0, words as i64 - 1) as usize
+        let step = (delta.saturating_mul(i64::from(self.words_per_one_fp))) >> 16;
+        (from_word + step).clamp(0, words as i64 - 1) as usize
     }
 
     /// Perform select1 on the IB using pure binary search.

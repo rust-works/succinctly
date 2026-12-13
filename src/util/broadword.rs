@@ -84,7 +84,13 @@ pub fn select_in_word(x: u64, k: u32) -> u32 {
         }
     }
 
-    select_in_word_ctz(x, k)
+    if k == 0 {
+        return x.trailing_zeros();
+    }
+    if k < 4 {
+        return select_in_word_ctz(x, k);
+    }
+    select_in_word_broadword(x, k)
 }
 
 /// Select using CTZ (count trailing zeros) loop.
@@ -125,45 +131,31 @@ fn select_in_word_ctz(x: u64, k: u32) -> u32 {
 ///
 /// For Elias-Fano `select1` where k averages ~32, broadword is ~3× faster.
 #[inline]
-#[allow(dead_code)] // STYLE-0005: broadword select fallback; unused when a SIMD select path is active
 pub fn select_in_word_broadword(x: u64, k: u32) -> u32 {
-    if x == 0 {
+    const L8: u64 = 0x0101_0101_0101_0101;
+    const H8: u64 = 0x8080_8080_8080_8080;
+
+    // Parallel byte popcounts (each byte in 0..=8) followed by wrapping_mul(L8)
+    // inclusive prefix sums (each byte in 0..=64, MSB always 0; top byte is total popcount).
+    let s = x - ((x >> 1) & 0x5555_5555_5555_5555);
+    let s = (s & 0x3333_3333_3333_3333) + ((s >> 2) & 0x3333_3333_3333_3333);
+    let s = ((s + (s >> 4)) & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(L8);
+
+    if k >= (s >> 56) as u32 {
         return 64;
     }
 
-    let pop = x.count_ones();
-    if k >= pop {
-        return 64;
-    }
+    // Parallel byte compare: bit 7 of byte i is 1 iff prefix[i] >= k + 1 (i.e. > k).
+    // Since prefix is non-decreasing and prefix[7] > k, the lowest set bit is at
+    // `8 * byte_idx + 7`, so `trailing_zeros() - 7 == 8 * byte_idx`.
+    let k_broad = (u64::from(k) + 1).wrapping_mul(L8);
+    let cmp = ((s | H8) - k_broad) & H8;
+    let byte_offset = cmp.trailing_zeros() - 7;
 
-    // Byte popcounts via SWAR (parallel popcount per byte)
-    let byte_counts = {
-        let t = x - ((x >> 1) & 0x5555_5555_5555_5555);
-        let t = (t & 0x3333_3333_3333_3333) + ((t >> 2) & 0x3333_3333_3333_3333);
-        (t + (t >> 4)) & 0x0F0F_0F0F_0F0F_0F0F
-    };
-
-    // Find which byte contains the k-th bit by scanning prefix sums
-    let mut cumulative = 0u32;
-    let mut byte_idx = 0u32;
-
-    for i in 0..8u32 {
-        let byte_pop = ((byte_counts >> (i * 8)) & 0xFF) as u32;
-        if cumulative + byte_pop > k {
-            byte_idx = i;
-            break;
-        }
-        cumulative += byte_pop;
-    }
-
-    // Extract the target byte
-    let byte_offset = byte_idx * 8;
+    // `(s << 8) >> byte_offset` places prefix[byte_idx - 1] (or 0 when byte_idx == 0) in byte 0.
+    let before = (((s << 8) >> byte_offset) & 0xFF) as u32;
     let target_byte = ((x >> byte_offset) & 0xFF) as u8;
-
-    // Find position within byte
-    let k_in_byte = k - cumulative;
-
-    byte_offset + select_in_byte(target_byte, k_in_byte)
+    byte_offset + select_in_byte(target_byte, k - before)
 }
 
 #[cfg(test)]
@@ -256,6 +248,44 @@ mod tests {
             }
             // Beyond popcount should return 64
             assert_eq!(select_in_word(word, pop), 64);
+        }
+    }
+
+    #[test]
+    fn test_select_in_word_broadword_matches_ctz_random_and_edges() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..2048u32 {
+            let word = match i {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 0x8080_8080_8080_8080,
+                3 => 0x0101_0101_0101_0101,
+                4 => 0x00FF_00FF_00FF_00FF,
+                5 => 0xFF00_FF00_FF00_FF00,
+                6..=69 => 1u64 << (i - 6),
+                _ => {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state
+                }
+            };
+            let pop = word.count_ones();
+            for k in 0..=pop.min(64) {
+                let ctz = select_in_word_ctz(word, k);
+                assert_eq!(
+                    select_in_word_broadword(word, k),
+                    ctz,
+                    "broadword mismatch word={word:#x} k={k}"
+                );
+                assert_eq!(
+                    select_in_word(word, k),
+                    ctz,
+                    "select_in_word mismatch word={word:#x} k={k}"
+                );
+            }
+            assert_eq!(select_in_word_broadword(word, 64), 64);
+            assert_eq!(select_in_word(word, 64), 64);
         }
     }
 }
