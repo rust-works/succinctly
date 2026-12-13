@@ -1674,46 +1674,17 @@ pub(crate) fn route(program: &Expr) -> Route {
 }
 
 /// [`route`] for an entry that runs `program` over a value it holds rather than over a document's
-/// index (`-s`'s array, a library call over an `OwnedValue`): the shipped route for a program the
-/// call machine takes that reads one of succinctly's extensions (#8314). The machine answers those
-/// over the nodes of a document only, and gives a document back to the shipped route wherever a
-/// value would stand at a position it does not carry (`Vm::give_back`), which over a value is
-/// everywhere.
+/// index (`-s`'s array, a library call over an `OwnedValue`). Since #8611 Decision D2-b the call
+/// machine carries built-value positions via `DocVal::Pos` with `doc: None`, so extension programs
+/// over owned values run on the call machine just as they do over documents.
 pub(crate) fn route_over_value(program: &Expr) -> Route {
-    match pinned_route(program) {
-        Some(route) => over_value(program, route),
-        None => route_walked(program, LabelHints::default(), &mut None, true, true),
-    }
+    route(program)
 }
 
 /// [`route_over_value`] of a route already decided for `program`: for an entry that runs a program
 /// the machine was handed over the document and every other over a value (`eval_full`, #8315).
-pub(crate) fn over_value(program: &Expr, route: Route) -> Route {
-    match route {
-        // An extension reaches this route only on the machine: the interpreter declines it.
-        Route::Interpreter if holds_extension(program) => Route::Shipped,
-        route => route,
-    }
-}
-
-/// Whether `program` reads one of succinctly's extensions ([`declined_construct`]'s
-/// `Declined::Extension`): asked of the pinned machine's code where the program is pinned.
-fn holds_extension(program: &Expr) -> bool {
-    #[cfg(feature = "std")]
-    {
-        let (key, code) = PINNED_ROUTE.with(Cell::get);
-        if key == program as *const Expr as usize && code == PIN_MACHINE {
-            return PINNED_MACHINE.with(|machine| {
-                machine
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|machine| machine.extensions())
-            });
-        }
-    }
-    any_subexpr(program, &mut |e| {
-        matches!(declined_construct(e), Some(Declined::Extension(_)))
-    })
+pub(crate) fn over_value(_program: &Expr, route: Route) -> Route {
+    route
 }
 
 /// The route and compiled call-machine code decided once for a program
@@ -1778,16 +1749,12 @@ impl PreparedRoute {
     }
 
     /// How a jq-mode evaluation over an already-materialized value runs this prepared program
-    /// (`eval_owned_with_file_index`): a program the machine took that reads a succinctly
-    /// extension takes the shipped route over a value ([`over_value`], #8314).
+    /// (`eval_owned_with_file_index`): since #8611 Decision D2-b, extension programs run on the
+    /// call machine over owned values too (`Vm<DocVal>` with `doc: None`).
     #[inline]
     pub(crate) fn dispatch_over_value(&self) -> PreparedDispatch<'_> {
         if let Some(code) = self.active_machine() {
-            return if code.extensions() {
-                PreparedDispatch::Shipped
-            } else {
-                PreparedDispatch::Machine(PreparedMachine(code))
-            };
+            return PreparedDispatch::Machine(PreparedMachine(code));
         }
         self.dispatch_fallback()
     }
@@ -1894,7 +1861,7 @@ pub(crate) fn prepare_route(program: &Expr) -> PreparedRoute {
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
 /// pin makes per document.
 fn route_unpinned(program: &Expr) -> Route {
-    route_walked(program, LabelHints::default(), &mut None, true, false)
+    route_walked(program, LabelHints::default(), &mut None, true)
 }
 
 /// [`route_unpinned`]'s walk, starting from `labels`: a caller that already
@@ -1904,18 +1871,12 @@ fn route_unpinned(program: &Expr) -> Route {
 /// A program the call machine takes (#7977) leaves its compiled code in
 /// `machine`, for [`pin`] to keep for the run. For a caller that pins nothing
 /// (`unpinned`), it is handed to that call's run instead ([`JUST_DECIDED`],
-/// #8315), so the call compiles the program once. When `over_value` is true
-/// ([`route_over_value`], #8643), a non-dynamic extension program declines the
-/// machine without compiling or re-walking `program`; a dynamic extension
-/// program still compiles so a program the machine takes with `code.paths == false`
-/// routes to [`Route::Shipped`] (matching [`over_value`] and
-/// [`PreparedRoute::dispatch_over_value`]) rather than [`Route::Refused`].
+/// #8315), so the call compiles the program once.
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
     machine: &mut Option<Rc<vm::Compiled>>,
     unpinned: bool,
-    over_value: bool,
 ) -> Route {
     // One walk of the program: the entries ask once per document. It ends at
     // the first node the shipped route keeps, whatever else the program holds.
@@ -1952,11 +1913,8 @@ fn route_walked(
     // ([`route_over_value`]).
     if vm::switched_on() {
         // `eval_lenient`'s second run, after the machine answered a value its result cannot hold,
-        // declines the machine (#8315, #8332), and an over-value run declines a non-dynamic
-        // extension program (#8314, #8643) without compiling it. A dynamic extension program still
-        // tries the machine: if it compiles (`code.paths == false`), `over_value` routes it to
-        // `Route::Shipped` rather than `Route::Refused`.
-        if (unpinned && nodes_only()) || (over_value && extension.is_some() && !dynamic) {
+        // declines the machine (#8315, #8332).
+        if unpinned && nodes_only() {
             vm::note(CallMachineEvent::Declined);
         } else {
             let hints = vm::CompileHints {
@@ -1966,16 +1924,12 @@ fn route_walked(
                 labels: labels.label || labels.observes_label_values(program),
             };
             *machine = vm::decide_noted(program, wants, hints).map(Rc::new);
-            if unpinned && !(over_value && extension.is_some()) {
+            if unpinned {
                 hand_to_run(program, machine.as_ref());
             }
         }
         if machine.is_some() {
-            return if over_value && extension.is_some() {
-                Route::Shipped
-            } else {
-                Route::Interpreter
-            };
+            return Route::Interpreter;
         }
     }
     if !dynamic {
@@ -2522,7 +2476,7 @@ pub fn observe_call_machine(observer: Option<fn(CallMachineEvent)>) {
 /// program is not pinned (the CLI reports [`refusal`] and runs nothing).
 pub fn pin_route(program: &Expr) -> RoutePin {
     let mut machine = None;
-    let route = route_walked(program, LabelHints::default(), &mut machine, false, false);
+    let route = route_walked(program, LabelHints::default(), &mut machine, false);
     pin(program, &route, machine)
 }
 
@@ -2552,7 +2506,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
         ..LabelHints::default()
     };
     let mut machine = None;
-    match route_walked(program, labels, &mut machine, false, false) {
+    match route_walked(program, labels, &mut machine, false) {
         Route::Refused(error) => Err(error.message),
         route => Ok(pin(program, &route, machine)),
     }
@@ -2831,6 +2785,7 @@ impl LabelHints {
     /// computed raise ([`Self::raises_into_a_label`]). The machine numbers labels as jq does, so a
     /// program that raises a computed value into one runs right there; it is the shipped route,
     /// where an extension program would go instead, that does not.
+    #[cfg(test)]
     fn spelled_only() -> Self {
         Self {
             computed_off: true,
@@ -3439,14 +3394,51 @@ fn runs(expr: &Expr) -> bool {
 }
 
 /// A value of a call machine run over a document read through its index (#7977 step 9): an owned
-/// value, or a node of the document, by its id ([`DocumentCursor::node_id`]), which nothing has
-/// materialized.
+/// value (a built-value root), a node of the document by its id ([`DocumentCursor::node_id`]), or
+/// a navigated value carrying its parent and step key ([`PosVal`], #8611 Decision D2-b).
 ///
 /// [`DocumentCursor::node_id`]: super::document::DocumentCursor::node_id
 #[derive(Clone, Debug)]
 pub(crate) enum DocVal {
     Owned(OwnedValue),
     Node(usize),
+    Pos(Rc<PosVal>),
+}
+
+/// A value reached by one navigation step from [`Self::parent`] via [`Self::key`] (#8611 Decision
+/// D2-b): either a descendant navigated from a built value, an absent field/index navigated from a
+/// document node, or a slice. Dropping walks any uniquely-held parent chain iteratively so deep
+/// navigation never overflows the native stack.
+#[derive(Clone, Debug)]
+pub(crate) struct PosVal {
+    pub(crate) value: OwnedValue,
+    pub(crate) parent: DocVal,
+    pub(crate) key: OwnedValue,
+}
+
+impl Drop for PosVal {
+    fn drop(&mut self) {
+        let mut parent = core::mem::replace(&mut self.parent, DocVal::Owned(OwnedValue::Null));
+        while let DocVal::Pos(rc) = parent {
+            match Rc::try_unwrap(rc) {
+                Ok(mut inner) => {
+                    parent = core::mem::replace(&mut inner.parent, DocVal::Owned(OwnedValue::Null));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Which YAML/cursor metadata string a node extension reads (#8611).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NodeMeta {
+    Anchor,
+    Alias,
+    Style,
+    LineComment,
+    HeadComment,
+    FootComment,
 }
 
 /// What a node of a document is, as far as the call machine needs to know without reading it.
@@ -3545,6 +3537,26 @@ pub(crate) trait DocNodes {
     fn remembered(&self) -> Option<OwnedValue> {
         None
     }
+    /// `key` of `node`: the member's key or element's index in its parent, or `None` at the root
+    /// (#8611 Decision D2-b).
+    fn key(&self, node: usize) -> Result<Option<OwnedValue>, EvalError>;
+    /// Bare `path` of `node`: the path from the document root (#8611 Decision D2-b).
+    fn path(&self, node: usize) -> Result<Vec<OwnedValue>, EvalError>;
+    /// `parent` / `parent(n)` of `node`: the ancestor `n` levels up, or `None` past the root (#8611).
+    fn ancestor(&self, node: usize, n: usize) -> Option<usize>;
+    /// 1-based line of `node` in the document text (#8611).
+    fn line(&self, node: usize) -> i64;
+    /// 1-based column of `node` in the document text (#8611).
+    fn column(&self, node: usize) -> i64;
+    /// `document_index` of `node` (#8611).
+    fn document_index(&self, node: usize) -> i64;
+    /// YAML metadata string (`anchor`, `style`, `*_comment`) of `node` (#8611).
+    fn node_meta(&self, node: usize, kind: NodeMeta) -> Result<String, EvalError>;
+    /// `at_offset(offset)` from `node`'s document: the node id at byte `offset` (#8611).
+    fn at_offset(&self, node: usize, offset: usize) -> Option<usize>;
+    /// `at_position(line; col)` from `node`'s document: the node id at 1-based `(line, col)`
+    /// (#8611).
+    fn at_position(&self, node: usize, line: usize, col: usize) -> Option<usize>;
 }
 
 /// The fewest nodes a document the call machine reads through its index holds (#7977 step 9).
@@ -7806,6 +7818,52 @@ fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
         }
     }
     OwnedValue::Array(out.into())
+}
+
+/// Which `*_by` builtin [`apply_jq_by_keys`] runs in jq mode (#8611).
+#[derive(Clone, Copy)]
+pub(crate) enum JqByKind {
+    Sort,
+    Group,
+    Unique,
+    Min,
+    Max,
+}
+
+/// Apply jq's `sort_by` / `group_by` / `unique_by` / `min_by` / `max_by` to `input` given its
+/// precomputed `map([f])` `keys`, sharing [`sort_by_keys`] and [`min_max_by`] between the call
+/// machine and the shipped owned-identity route (#8611).
+pub(crate) fn apply_jq_by_keys(
+    kind: JqByKind,
+    input: &OwnedValue,
+    keys: &OwnedValue,
+) -> Result<OwnedValue, EvalError> {
+    let res = match kind {
+        JqByKind::Sort => sort_by_keys(EvalTag::Jq, input, keys, false),
+        JqByKind::Group => sort_by_keys(EvalTag::Jq, input, keys, true),
+        JqByKind::Unique => sort_by_keys(EvalTag::Jq, input, keys, true).map(|grouped| {
+            let OwnedValue::Array(groups) = grouped else {
+                return grouped;
+            };
+            OwnedValue::array_from(
+                groups
+                    .iter()
+                    .map(|g| match g {
+                        OwnedValue::Array(elems) => {
+                            elems.first().cloned().unwrap_or(OwnedValue::Null)
+                        }
+                        _ => OwnedValue::Null,
+                    })
+                    .collect(),
+            )
+        }),
+        JqByKind::Min => min_max_by(EvalTag::Jq, input, keys, true),
+        JqByKind::Max => min_max_by(EvalTag::Jq, input, keys, false),
+    };
+    res.map_err(|raise| match raise {
+        Raise::Error(e) | Raise::Fatal(e) => e,
+        _ => EvalError::new("unexpected non-error control in *_by"),
+    })
 }
 
 /// `minmax_by`: the first element with the least key, or the last with the

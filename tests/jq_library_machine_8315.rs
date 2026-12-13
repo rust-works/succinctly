@@ -606,20 +606,20 @@ fn extension_rows() {
         (
             format!(r#"{r}.. | objects | select(has("c")) | r(1) | [key, path]"#),
             r#"["b",["a","b","b"]]"#,
-            true,
+            false,
             None,
         ),
         (
             format!("{r}{{a: {{b: 1}}}} | .a | r(1) | .b | [key, path]"),
             r#"["b",["a","b"]]"#,
-            true,
+            false,
             None,
         ),
         (
             format!("{r}.a as $v | r(1) | $v | [key, path, line]"),
             r#"["a",["a"],1]"#,
             false,
-            None,
+            Some("[[],0]"),
         ),
         (
             format!("{rd}[.[] | r(0) | line]"),
@@ -637,9 +637,7 @@ fn extension_rows() {
             "def w: (.[]? | w), [key, (parent | type)]; [w]".to_string(),
             r#"[["c","object"],["b","object"],["b","object"],["a","object"],[0,"array"],[0,"array"],[0,"array"],[1,"array"],[1,"array"],["x","object"],[]]"#,
             false,
-            Some(
-                r#"[["c","object"],["b","object"],["b","object"],["a","object"],[0,"array"],[0,"array"],[0,"array"],[1,"array"],[1,"array"],["x","object"],[null,"object"]]"#,
-            ),
+            None,
         ),
     ];
     succinctly::jq::path_mode::observe_call_machine(Some(note_given_back));
@@ -683,9 +681,11 @@ fn extension_rows() {
 }
 
 /// The rows of [`extension_rows`] whose answer `eval_lenient` keeps with the machine on and lost
-/// with it off (#8332), after the `def r(n)` they start with.
+/// with it off (#8332, #8611), after the `def r(n)` they start with: `parent` returns a borrowed
+/// document node on the machine while the shipped route's owned-identity pipe returns an owned
+/// copy through `r(2)`.
 #[cfg(feature = "std")]
-const KEPT_BY_LENIENT: [&str; 1] = [".a.b | r(2) | key"];
+const KEPT_BY_LENIENT: [&str; 1] = [".a.b | r(2) | parent"];
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -729,4 +729,830 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_in_the_library_8315() {
     for answer in answers {
         assert_eq!(answer, [r#"["b",["a","b"]]"#]);
     }
+}
+
+/// #8611 Decision D2-b: differential fuzz + systematic matrix comparing the call machine (`on`)
+/// against the shipped route (`off`) across jq-mode position extensions (`key`, `path`, `parent`,
+/// `parent(n)`, `line`, `column`, `document_index`, `file_index`, `filename`, YAML metadata,
+/// `at_offset`, `at_position`) over document nodes, built values, absent fields, slices,
+/// variables, `def` calls, control flow, folds, loops, and updates.
+#[cfg(feature = "std")]
+#[test]
+fn differential_fuzz_d2b_extensions_8611() {
+    let _switch = switch();
+
+    let docs: &[&str] = &[
+        "{\n  \"a\": {\n    \"b\": {\"c\": 1},\n    \"d\": [10, 20, 30]\n  },\n  \"xs\": [1, 2, 3],\n  \"s\": \"hi\"\n}",
+        r#"{"a":{"b":1,"e":2},"xs":[10,20],"n":0,"u":null}"#,
+    ];
+
+    let roots: &[&str] = &[
+        ".",
+        ".a",
+        ".a.b",
+        ".a.b.c",
+        ".xs[0]",
+        ".xs[-1]",
+        ".xs[9]",
+        ".missing",
+        ".a.missing",
+        ".xs[0:2]",
+        ".xs[0:2][0]",
+        ".xs[0:2][-1]",
+        ".a[]",
+        ".xs[]",
+        "..",
+        "getpath([\"a\",\"b\"])",
+        "getpath([\"xs\",-1])",
+        "getpath([\"a\",\"missing\"])",
+        ".xs | first",
+        ".xs | last",
+        ".xs | nth(1)",
+        "{\"p\":{\"q\":[10,20]}}",
+        "{\"p\":{\"q\":[10,20]}} | .p.q[-1]",
+        "{\"p\":{\"q\":[10,20]}} | .p.missing",
+        "[1,2,3] | .[-1]",
+        "[1,2,3] | .[1:3][0]",
+        "keys",
+        "keys_unsorted",
+        "keys_unsorted | .[0]",
+        "keys_unsorted | .[]",
+        "to_entries | .[0]",
+        ".a | tostring",
+        ".a | tojson",
+        ".xs | sort | .[0]",
+        ".xs | min",
+        ".xs | max",
+        ".xs | min_by(.)",
+        ".xs | max_by(.)",
+        ".xs[0] | . + 1",
+        ".xs[0] | (. == 1)",
+        ".xs[1.0]",
+        ".xs[-1.0]",
+        ".xs[1.5]",
+        ".a | map(.) | .[0]",
+        ".a | map_values(.) | .b",
+        ".a | with_entries(.key |= . + \"_\") | .b_",
+        "try (at_offset(0) | .a.b) catch .",
+        "try (at_position(2; 3)) catch .",
+        ".a | (.b |= .)",
+        ".a | (.b = 99)",
+        ".a | delpaths([[\"e\"]]) | .b",
+        ".a | setpath([\"z\"]; 7) | .z",
+    ];
+
+    let stages: &[&str] = &[
+        ".",
+        "select(. != null)",
+        "objects",
+        "arrays",
+        "numbers",
+        "values",
+        "if . != null then . else empty end",
+        "if key == \"b\" then parent else . end",
+        "try . catch .",
+        "try error(\"boom\") catch .",
+        "try error({\"e\":[1,2]}) catch .e[-1]",
+        "(.)?",
+        "(.missing)?",
+        "(., .)",
+        "(., parent)",
+        "(. // 99)",
+        "first(.)",
+        "last(.)",
+        "limit(2; (., parent))",
+        "nth(0; .)",
+        "skip(0; .)",
+        "label $x | .",
+        "label $x | (., break $x)",
+        ". as $v | $v",
+        ". as $v | 0 | $v",
+        ". as $v | {\"w\": $v} | .w",
+        ". as $v | {\"k\": 1} | $v | parent",
+        "[.] as [$x] | $x",
+        "[., .] as [$a, $a] | [$a, ($a | key)]",
+        "(. as [$x] ?// $x | $x)",
+        "{\"k\": .} as {k: $x} | $x",
+        "{\"k\": .} as {(\"k\"): $v} | $v",
+        "{\"k\": (key // \"none\"), \"p\": path}",
+        "def f: .; f",
+        "def f(x): x; f(.)",
+        "def f($x): $x; f(.)",
+        "reduce (1, 2) as $i (.; .)",
+        "foreach (1, 2) as $i (.; .; .)",
+        "foreach {\"k\": .} as {(\"k\"): $v} (null; $v; $v)",
+        "while(false; .)",
+        "until(true; .)",
+        "[.] | sort_by(-line) | .[0]",
+        "[.] | min_by(-line)",
+        "[.] | max_by(line)",
+        "[.] | group_by(line) | .[0][0]",
+        "[.] | unique_by(line) | .[0]",
+        "walk(if line > 0 then . else . end)",
+        "[paths(line > 0)]",
+        "limit(2; repeat(.))",
+        "recurse(.[]?)",
+        "recurse(.[]?; . != null)",
+        "key",
+        "path",
+        "parent",
+        "parent(0)",
+        "parent(1)",
+        "parent(2)",
+        "try parent(-1) catch .",
+        "\"k=\\(key // \"none\")\"",
+    ];
+
+    let observers: &[&str] = &[
+        "key",
+        "path",
+        "parent",
+        "parent(0)",
+        "parent(1)",
+        "parent(2)",
+        "parent(9)",
+        "try parent(-1) catch .",
+        "line",
+        "column",
+        "document_index",
+        "file_index",
+        "anchor",
+        "style",
+        "line_comment",
+        "head_comment",
+        "foot_comment",
+        "[key, path, line, column, document_index]",
+        "try (at_offset(0) | [key, path, line, column]) catch .",
+        "try (at_offset(5) | [key, path, line, column]) catch .",
+        "try (at_position(1; 1) | [key, path, line, column]) catch .",
+        "try (at_position(2; 3) | [key, path, line, column]) catch .",
+    ];
+
+    let mut programs: Vec<String> = Vec::new();
+    // 1. Systematic coverage: every root x key observers (through recursive `r(2)`).
+    for root in roots {
+        for obs in [
+            "key",
+            "path",
+            "parent",
+            "parent(1)",
+            "parent(2)",
+            "[line, column, document_index]",
+            "try at_offset(0) catch .",
+        ] {
+            programs.push(format!(
+                "def r($n): if $n == 0 then {obs} else r($n - 1) end; {root} | r(2)"
+            ));
+        }
+    }
+    // 2. Systematic coverage: every stage on doc node + built node x composite observer.
+    for stage in stages {
+        for root in [".a.b", "{\"a\":{\"b\":1}} | .a.b", ".a.missing"] {
+            programs.push(format!(
+                "def r($n): if $n == 0 then {stage} else r($n - 1) end; \
+                 {root} | r(1) | [key, path, (parent | type?), line, column]"
+            ));
+            programs.push(format!(
+                "def r($n): if $n == 0 then [key, path, (parent | type?), line, column] \
+                 else r($n - 1) end; {root} | {stage} | r(1)"
+            ));
+        }
+    }
+    // 3. Deterministic pseudo-random multi-stage fuzz (1,200 programs).
+    let mut seed: u64 = 0x8611_d2b0_2026_1212;
+    let mut next = || -> usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for _ in 0..1200 {
+        let r = roots[next() % roots.len()];
+        let s1 = stages[next() % stages.len()];
+        let s2 = stages[next() % stages.len()];
+        let obs = observers[next() % observers.len()];
+        let shape = next() % 4;
+        let prog = match shape {
+            0 => format!("def r($n): if $n == 0 then {s1} else r($n - 1) end; {r} | r(2) | {obs}"),
+            1 => format!("def r($n): if $n == 0 then {obs} else r($n - 1) end; {r} | {s1} | r(1)"),
+            2 => format!(
+                "def r($n): if $n == 0 then {s2} else r($n - 1) end; {r} | {s1} | r(1) | {obs}"
+            ),
+            _ => format!(
+                "def g($n): if $n == 0 then . else g($n - 1) end; \
+                 {r} | g(2) | [{s1} | {obs}]"
+            ),
+        };
+        programs.push(prog);
+    }
+
+    static FUZZ_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FUZZ_DECLINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn note_fuzz(event: succinctly::jq::path_mode::CallMachineEvent) {
+        use succinctly::jq::path_mode::CallMachineEvent;
+        match event {
+            CallMachineEvent::Taken => {
+                FUZZ_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CallMachineEvent::Declined => {
+                FUZZ_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CallMachineEvent::GivenBack => {
+                GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+    FUZZ_TAKEN.store(0, std::sync::atomic::Ordering::Relaxed);
+    FUZZ_DECLINED.store(0, std::sync::atomic::Ordering::Relaxed);
+    succinctly::jq::path_mode::observe_call_machine(Some(note_fuzz));
+    let mut diffs: Vec<String> = Vec::new();
+    let mut total_runs = 0usize;
+    for doc in docs {
+        let bytes = doc.as_bytes();
+        let index = JsonIndex::build(bytes);
+        for prog in &programs {
+            let expr = parse(prog).unwrap_or_else(|e| panic!("parse failed for `{prog}`: {e:?}"));
+            let may_decline = prog.contains("|=")
+                || prog.contains(" = 99")
+                || prog.contains("map_values")
+                || prog.contains("walk(")
+                || prog.contains("paths(");
+            set_call_machine(false);
+            let off = from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)));
+            set_call_machine(true);
+            GIVEN_BACK.store(0, std::sync::atomic::Ordering::Relaxed);
+            let before_declined = FUZZ_DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+            let on = from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)));
+            let back = GIVEN_BACK.load(std::sync::atomic::Ordering::Relaxed);
+            let did_decline =
+                FUZZ_DECLINED.load(std::sync::atomic::Ordering::Relaxed) > before_declined;
+            total_runs += 1;
+            if on.0 != off.0 || back != 0 || (did_decline && !may_decline) {
+                diffs.push(format!(
+                    "DIFF (given_back={back}, declined={did_decline}) doc={doc:?}\n  prog: {prog}\n  on:  {:?}\n  off: {:?}",
+                    on.0, off.0
+                ));
+                if diffs.len() >= 25 {
+                    break;
+                }
+            }
+        }
+        if diffs.len() >= 25 {
+            break;
+        }
+    }
+    succinctly::jq::path_mode::observe_call_machine(None);
+    set_call_machine(true);
+    let taken = FUZZ_TAKEN.load(std::sync::atomic::Ordering::Relaxed);
+    let declined = FUZZ_DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        diffs.is_empty(),
+        "found {} diff(s) across {total_runs} runs (taken={taken}, declined={declined}):\n{}",
+        diffs.len(),
+        diffs.join("\n")
+    );
+    assert_eq!(
+        taken + declined,
+        total_runs,
+        "every run must either be taken or accounted as a `code.extensions && code.paths` decline"
+    );
+    assert!(
+        taken >= 3400,
+        "expected >= 3400 runs taken by the call machine, got {taken} (declined={declined})"
+    );
+}
+
+/// #8611 review regressions covering:
+/// - `sort_by`/`group_by`/`unique_by`/`min_by`/`max_by`/`walk`/`paths(f)` reading `line`/`key`
+///   without prefetch recursion abort and with exact machine/shipped parity on multiline JSON,
+/// - duplicate pattern bindings (`[$a, $a]`, `{x:$a, y:$a}`, with and without `?//`),
+/// - `?//` destructuring alternatives and computed object pattern keys (`{("k"): $v}`) in `as`
+///   and `foreach`,
+/// - owned-value entries (`eval_using`, `Prepared::eval_value`) with free-variable leaves on
+///   `Vm<DocVal>` (`doc: None`) so `DocVal::view` never panics out-of-bounds.
+#[test]
+fn d2b_review_regressions_8611() {
+    let _switch = switch();
+    let multiline = "{\n  \"a\": [\n    {\"x\": 1},\n    {\"x\": 2}\n  ]\n}";
+    let bytes = multiline.as_bytes();
+    let index = JsonIndex::build(bytes);
+
+    for (doc, filter, want) in [
+        // *_by builtins reading `line` (both directly, via bound var, and across recursive `def`)
+        (multiline, ".a | sort_by(-line)", r#"[{"x":2},{"x":1}]"#),
+        (
+            multiline,
+            "(.a) as $x | $x | sort_by(-line)",
+            r#"[{"x":2},{"x":1}]"#,
+        ),
+        (
+            multiline,
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a | r(1) | sort_by(-line)",
+            r#"[{"x":2},{"x":1}]"#,
+        ),
+        (multiline, "(.a) as $x | $x | min_by(-line)", r#"{"x":2}"#),
+        (
+            multiline,
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a | r(1) | min_by(-line)",
+            r#"{"x":2}"#,
+        ),
+        (multiline, "(.a) as $x | $x | max_by(line)", r#"{"x":2}"#),
+        (
+            multiline,
+            "(.a) as $x | $x | group_by(line)",
+            r#"[[{"x":1}],[{"x":2}]]"#,
+        ),
+        (
+            multiline,
+            "(.a) as $x | $x | unique_by(line)",
+            r#"[{"x":1},{"x":2}]"#,
+        ),
+        (
+            r#"[[{"x":1},{"x":2}]]"#,
+            ".[0] | sort_by(-line)",
+            r#"[{"x":1},{"x":2}]"#,
+        ),
+        (
+            multiline,
+            "(.a) as $x | $x | walk(if line > 0 then . else . end)",
+            r#"[{"x":1},{"x":2}]"#,
+        ),
+        (
+            multiline,
+            "(.a) as $x | $x | [paths(line > 0)]",
+            r#"[[0],[0,"x"],[1],[1,"x"]]"#,
+        ),
+        // Duplicate pattern bindings (bare pattern vs ?// inversion)
+        (
+            "null",
+            "[10, 20] as [$a, $a] | [$a, ($a | key), ($a | path)]",
+            "[20,1,[1]]",
+        ),
+        (
+            "null",
+            r#"{"x":1,"y":2} as {x: $a, y: $a} | [$a, ($a | key), ($a | path)]"#,
+            r#"[1,"x",["x"]]"#,
+        ),
+        (
+            "null",
+            "[10, 20] as [$a, $a] ?// $z | [$a, ($a | key), ($a | path)]",
+            "[10,0,[0]]",
+        ),
+        (
+            "null",
+            r#"{"x":1,"y":2} as {x: $a, y: $a} ?// $z | [$a, ($a | key), ($a | path)]"#,
+            r#"[2,"y",["y"]]"#,
+        ),
+        // ?// destructuring alternatives & computed object pattern keys
+        (
+            r#"{"a":[1,2]}"#,
+            ".a as [$x] ?// $x | $x | [., key, path]",
+            r#"[1,0,["a",0]]"#,
+        ),
+        (
+            r#"{"a":9}"#,
+            ".a as [$x] ?// $x | $x | [., key, path]",
+            r#"[9,"a",["a"]]"#,
+        ),
+        (
+            r#"{"a":{"k":1}}"#,
+            r#".a as {("k"): $v} | $v | [., key, path]"#,
+            r#"[1,"k",["a","k"]]"#,
+        ),
+        (
+            r#"{"a":[{"k":1},{"k":2}]}"#,
+            r#"[foreach .a[] as {("k"): $v} (null; $v; [., key, path])]"#,
+            r#"[[1,"k",["a",0,"k"]],[2,"k",["a",1,"k"]]]"#,
+        ),
+        (
+            r#"{"a":[{"k":1},{"k":2}]}"#,
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; r(1) | [foreach .a[] as {("k"): $v} (null; $v; [., key, path])]"#,
+            r#"[[1,"k",["a",0,"k"]],[2,"k",["a",1,"k"]]]"#,
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; [10, 20] as [$a, $a] | r(1) | [$a, ($a | key), ($a | path)]",
+            "[20,1,[1]]",
+        ),
+        (
+            r#"{"a":[1,2]}"#,
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a as [$x] ?// $x | r(1) | $x | [., key, path]",
+            r#"[1,0,["a",0]]"#,
+        ),
+        (
+            r#"{"a":{"k":1}}"#,
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; .a as {("k"): $v} | r(1) | $v | [., key, path]"#,
+            r#"[1,"k",["a","k"]]"#,
+        ),
+        // Dynamic numeric key in object pattern `{($k): $v}` over null or an array
+        (
+            "null",
+            "1 as $k | null as {($k): $v} | ($v | path)",
+            "[1]",
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; 1 as $k | null as {($k): $v} | r(1) | ($v | path)",
+            "[1]",
+        ),
+        (
+            "null",
+            "1 as $k | [10, 20] as {($k): $v} | [$v, ($v | path)]",
+            "[20,[1]]",
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; 1 as $k | [10, 20] as {($k): $v} | r(1) | [$v, ($v | path)]",
+            "[20,[1]]",
+        ),
+        (
+            "null",
+            "def r($n): if $n == 0 then . else r($n - 1) end; (-1) as $k | [10, 20] as {($k): $v} | r(1) | [$v, ($v | key), ($v | path)]",
+            "[20,1,[1]]",
+        ),
+    ] {
+        let doc_bytes = doc.as_bytes();
+        let doc_index = JsonIndex::build(doc_bytes);
+        let expr = parse(filter).unwrap_or_else(|e| panic!("parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        set_call_machine(true);
+        let on = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        assert_eq!(on.0, off.0, "machine vs shipped mismatch for `{filter}`");
+        assert_eq!(
+            on.0,
+            vec![want.to_string()],
+            "unexpected answer for `{filter}`"
+        );
+    }
+
+    // Owned-value entry (`Prepared::eval_owned_with_file_index` and `Prepared::eval_value`) with
+    // free-variable leaves on `Vm<DocVal>` (`doc: None`): must not panic OOB in `DocVal::view`
+    // and must match shipped.
+    let owned_doc = parse_plain(multiline).unwrap();
+    for (filter, want) in [
+        (
+            r#"def r($n): if $n == 0 then . else r($n - 1) end; "el" as $x | r(1) | [("hello" | contains($x)), ({"a": 1} | .a | key)]"#,
+            r#"[true,"a"]"#,
+        ),
+        (
+            "def r($n): if $n == 0 then . else r($n - 1) end; .a as [$first, $second] | r(1) | [$first.x, ($first | key), ($second | path)]",
+            r#"[1,0,["a",1]]"#,
+        ),
+        (
+            r#"walk(if (key // null) == "a" then . else . end)"#,
+            r#"{"a":[{"x":1},{"x":2}]}"#,
+        ),
+    ] {
+        let expr = parse(filter).unwrap_or_else(|e| panic!("parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off_prep = succinctly::jq::prepare(&expr);
+        let off = from_query(
+            off_prep.eval_owned_with_file_index::<Vec<u64>, JqSemantics>(&owned_doc, &[]),
+        );
+        let off_val = from_generic(off_prep.eval_value(index.root(bytes).value()));
+        set_call_machine(true);
+        let on_prep = succinctly::jq::prepare(&expr);
+        let on = from_query(
+            on_prep.eval_owned_with_file_index::<Vec<u64>, JqSemantics>(&owned_doc, &[]),
+        );
+        let on_val = from_generic(on_prep.eval_value(index.root(bytes).value()));
+        assert_eq!(
+            on.0, off.0,
+            "Prepared::eval_owned_with_file_index machine vs shipped mismatch for `{filter}`"
+        );
+        assert_eq!(
+            on.0,
+            vec![want.to_string()],
+            "unexpected Prepared::eval_owned_with_file_index answer for `{filter}`"
+        );
+        assert_eq!(
+            on_val.0, off_val.0,
+            "Prepared::eval_value machine vs shipped mismatch for `{filter}`"
+        );
+        assert_eq!(
+            on_val.0,
+            vec![want.to_string()],
+            "unexpected Prepared::eval_value answer for `{filter}`"
+        );
+    }
+    set_call_machine(true);
+}
+
+/// #8611 Decision D2-b edge-case & error-path parity between the call machine and the shipped
+/// route across `at_offset`/`at_position`, `parent(n)`, `alias`/`filename`/`file_index`,
+/// `delpaths`/`setpath`, `getpath`, slices, `sort_by` errors, `while`/`until`/`repeat`/`recurse`,
+/// `walk`, `paths(f)`, `debug(msg)`, and destructuring error paths.
+#[test]
+fn d2b_edge_coverage_8611() {
+    let _switch = switch();
+    let multiline = "{\n  \"a\": {\n    \"b\": 1\n  },\n  \"x\": [10, 20, 30]\n}";
+    let r = "def r($n): if $n == 0 then . else r($n - 1) end;";
+
+    let cases: &[(&str, String, &[&str])] = &[
+        // at_offset / at_position errors, optional suppression, break, and built-value refusal
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(-1) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} r(1) | try at_offset("bad") catch ."#),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(empty) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(1, 2) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (multiline, format!("{r} r(1) | at_offset(-1)?"), &[]),
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(99999) catch ."),
+            &[r#""no node at offset 99999""#],
+        ),
+        (multiline, format!("{r} r(1) | at_offset(99999)?"), &[]),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | try at_offset(0) catch ."#),
+            &[r#""at_offset requires document cursor context""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | at_offset(0)?"#),
+            &[],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | label $x | try at_offset(break $x) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_position(0; 1) catch ."),
+            &[r#""at_position requires positive integers for line""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_position(1; 0) catch ."),
+            &[r#""at_position requires positive integers for column""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_position(99; 99) catch ."),
+            &[r#""no node at position line 99 column 99""#],
+        ),
+        (multiline, format!("{r} r(1) | at_position(99; 99)?"), &[]),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | try at_position(1; 1) catch ."#),
+            &[r#""at_position requires document cursor context""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | at_position(1; 1)?"#),
+            &[],
+        ),
+        // parent(n) climbing Pos -> Node -> root, parent(0), past root, and errors
+        (
+            multiline,
+            format!(
+                "{r} .a.missing | r(1) | [(parent(0) | path), (parent(1) | path), (parent(2) | path)]"
+            ),
+            &[r#"[["a","missing"],["a"],[]]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} {{"p":{{"q":1}}}} | .p.q | r(1) | [(parent(0) | path), (parent(1) | path), (parent(2) | path), parent(3)]"#
+            ),
+            &[r#"[["p","q"],["p"],[]]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} r(1) | [(parent(0) | path), parent(1), (try parent(-1) catch .), (try parent("x") catch .)]"#
+            ),
+            &[
+                r#"[[],"parent(n) requires a non-negative integer argument","expected number, got string"]"#,
+            ],
+        ),
+        // file_index / YAML metadata across scalar & container built values
+        (
+            multiline,
+            format!(
+                r#"{r} [((1, 1.5, true, false, null, "hi", [], {{}}) | r(1) | [file_index, anchor, style, line_comment, head_comment, foot_comment])]"#
+            ),
+            &[
+                r#"[[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""]]"#,
+            ],
+        ),
+        (
+            multiline,
+            format!(
+                "{r} [(.a.b, .x[0], .a) | r(1) | [file_index, anchor, style, line_comment, head_comment, foot_comment]]"
+            ),
+            &[r#"[[0,"","","","",""],[0,"","","","",""],[0,"","","","",""]]"#],
+        ),
+        // delpaths & setpath with position extensions (cursor-backed and built-value)
+        (
+            r#"{"a":1,"b":2}"#,
+            "delpaths([.a | path])".to_string(),
+            &[r#"{"b":2}"#],
+        ),
+        (
+            "null",
+            r#"{"x":1,"y":2} | delpaths([.x | path])"#.to_string(),
+            &[r#"{"y":2}"#],
+        ),
+        (
+            r#"{"x":1}"#,
+            "setpath([.x | key]; 9)".to_string(),
+            &[r#"{"x":9}"#],
+        ),
+        // getpath errors, optional, and index_opt on built values
+        (
+            multiline,
+            format!(r#"{r} r(1) | try getpath("bad") catch ."#),
+            &[r#""Path must be specified as an array""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} 1 | r(1) | try getpath(["a"]) catch ."#),
+            &[r#""Cannot index number with string \"a\"""#],
+        ),
+        (multiline, format!(r#"{r} 1 | r(1) | getpath(["a"])?"#), &[]),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | [(.a?, 1[0]?) | [., key]]"#),
+            &[r#"[[1,"a"]]"#],
+        ),
+        // Computed slice bounds fan-out & optional on non-sliceable
+        (
+            multiline,
+            format!("{r} [10, 20, 30] | r(1) | [.[0, 1 : 2] | [., path]]"),
+            &[r#"[[[10,20],[{"start":0,"end":2}]],[[20],[{"start":1,"end":2}]]]"#],
+        ),
+        (multiline, format!("{r} 1 | r(1) | .[0:1]? | path"), &[]),
+        // *_by errors & non-array
+        (
+            multiline,
+            format!(r#"{r} [1, 2] | r(1) | try sort_by(error("e") | line) catch ."#),
+            &[r#""e""#],
+        ),
+        (
+            multiline,
+            format!("{r} 1 | r(1) | try sort_by(line) catch ."),
+            &[r#""Cannot iterate over number (1)""#],
+        ),
+        // while / until / repeat / recurse with positions
+        (
+            multiline,
+            format!(
+                r#"{r} {{"a":{{"b":1}}}} | r(1) | [while(. != null; .a? // .b? // null) | [., path]]"#
+            ),
+            &[r#"[[{"a":{"b":1}},[]],[{"b":1},["a"]],[1,["a","b"]]]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} {{"a":{{"b":1}}}} | r(1) | until(type == "number"; .a? // .b?) | [., key, path]"#
+            ),
+            &[r#"[1,"b",["a","b"]]"#],
+        ),
+        (multiline, format!("{r} r(1) | repeat(empty | key)"), &[]),
+        (
+            multiline,
+            format!("{r} r(1) | [limit(2; repeat(.a | key))]"),
+            &[r#"["a","a"]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} {{"a":{{"b":1}}}} | r(1) | [recurse(.[]?; type == "object" or key == "b") | [., path]]"#
+            ),
+            &[r#"[[{"a":{"b":1}},[]],[{"b":1},["a"]],[1,["a","b"]]]"#],
+        ),
+        // walk dropping scalar key (containers are rebuilt as fresh roots before `f` runs) + error
+        (
+            multiline,
+            r#"walk(if (key // null) == "b" then empty else . end)"#.to_string(),
+            &[r#"{"a":{},"x":[10,20,30]}"#],
+        ),
+        (
+            multiline,
+            r#"try walk(if (key // null) == "b" then error("w") else . end) catch ."#.to_string(),
+            &[r#""w""#],
+        ),
+        (
+            multiline,
+            "first(paths(line > 0))".to_string(),
+            &[r#"["a"]"#],
+        ),
+        (
+            multiline,
+            r#"try paths(if (key // null) == "b" then error("p") else true end) catch ."#
+                .to_string(),
+            &[r#"["a"]"#, r#""p""#],
+        ),
+        // debug(msg) error inside msg
+        (
+            multiline,
+            format!(r#"{r} r(1) | try debug(error("d") | line) catch ."#),
+            &[r#""d""#],
+        ),
+        // foreach with ?// fallback & extract, destructuring error paths
+        (
+            multiline,
+            format!(
+                r#"{r} r(1) | [foreach ({{"a":1}}, 2) as {{a: $v}} ?// $v (0; $v; [., key?, path])]"#
+            ),
+            &[r#"[[1,"a",["a"]],[2,[]]]"#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try (1 as [$x] | ($x | key)) catch ."),
+            &[r#""Cannot index number with number""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} r(1) | try ({{"a":1}} as {{(error("k")): $v}} | ($v | key)) catch ."#),
+            &[r#""k""#],
+        ),
+    ];
+
+    for (doc, filter, want) in cases {
+        let doc_bytes = doc.as_bytes();
+        let doc_index = JsonIndex::build(doc_bytes);
+        let expr = parse(filter).unwrap_or_else(|e| panic!("parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        set_call_machine(true);
+        let on = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        assert_eq!(on.0, off.0, "machine vs shipped mismatch for `{filter}`");
+        let want_vec: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(on.0, want_vec, "unexpected answer for `{filter}`");
+    }
+
+    // `alias` and `filename` are parsed in yq mode only, but a library caller can pass a
+    // yq-parsed AST into `JqSemantics`: verify machine/shipped parity on scalars, containers,
+    // and document nodes.
+    let yq_ast_doc = r#"{"s":"hi","n":42,"b":true,"z":null,"arr":[1]}"#;
+    let yq_bytes = yq_ast_doc.as_bytes();
+    let yq_index = JsonIndex::build(yq_bytes);
+    for (filter, want) in [
+        (
+            format!(
+                r#"{r} [((1, 1.5, true, false, null, "hi", [], {{}}) | r(1) | [alias, filename])]"#
+            ),
+            r#"[["1",""],["1.5",""],["true",""],["false",""],["null",""],["hi",""],["",""],["",""]]"#,
+        ),
+        (
+            format!("{r} [(.s, .n, .b, .z, .arr) | r(1) | [alias, filename]]"),
+            r#"[["hi",""],["42",""],["true",""],["null",""],["",""]]"#,
+        ),
+    ] {
+        let expr = succinctly::jq::parse_with_mode_and_extensions(
+            &filter,
+            succinctly::jq::ParserMode::Yq,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("yq-mode parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            yq_index.root(yq_bytes),
+        ));
+        set_call_machine(true);
+        let on = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            yq_index.root(yq_bytes),
+        ));
+        assert_eq!(on.0, off.0, "machine vs shipped mismatch for `{filter}`");
+        assert_eq!(
+            on.0,
+            vec![want.to_string()],
+            "unexpected answer for `{filter}`"
+        );
+    }
+    set_call_machine(true);
 }

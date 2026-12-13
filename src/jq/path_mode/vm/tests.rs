@@ -58,9 +58,9 @@ const INSTRUCTIONS: [&str; 65] = [
     "ToBool",
     "Not",
     "Negate",
-    // A value where the shipped route holds no node, in a program with an extension (#8314).
+    // A value root and jq position/metadata extensions (#8314, #8611).
     "Own",
-    "OwnSlot",
+    "Ext",
     "Index",
     "IndexK",
     "Insert",
@@ -108,11 +108,11 @@ const INSTRUCTION_ROWS: &[(&str, &[&str])] = &[
         "def r($n): if $n <= 0 then . else r($n - 1) end; [10,20,30,40] | map(. + 1) | .[-2]",
         &["31"],
     ),
-    // A program that reads an extension (#8314, here in a `def` it never calls) takes its
-    // program's own `label` body and its variables' values as values: `Own`, `OwnSlot`.
+    // A program that reads a jq position extension (#8611 Decision D2-b) runs `Ext` directly on
+    // the call machine and `Own` at value-root boundaries (e.g. `try ... catch`).
     (
-        "def k: key; def r($n): if $n <= 0 then . else r($n - 1) end; 5 as $x | [label $l | r(1) | $x]",
-        &["[5]"],
+        r#"def r($n): if $n <= 0 then . else r($n - 1) end; {"a":1} | (.a | key), (try error(1) catch (r(1) | path))"#,
+        &[r#""a""#, "[]"],
     ),
     // Every type filter over every kind of value, natively: `Kinds` (#7946's review).
     (
@@ -449,13 +449,23 @@ fn machine_built(limits: Limits, filter: &str, build: Build) -> Result<Answer, S
         let mut input = OwnedValue::Null;
         it.prepare(&program, &mut input);
         let mut outputs = Vec::new();
-        let mut vm = Vm::new(&it, &code, limits);
-        vm.drops = build.drops;
-        vm.skips = build.skips;
-        let result = vm.exec(input, &mut |v| {
-            outputs.push(v.to_json_jq_preserve());
-            true
-        });
+        let result = if code.extensions {
+            let mut vm = Vm::<DocVal>::new(&it, &code, limits);
+            vm.drops = build.drops;
+            vm.skips = build.skips;
+            vm.exec(DocVal::Owned(input), &mut |v| {
+                outputs.push(v.owned_value().to_json_jq_preserve());
+                true
+            })
+        } else {
+            let mut vm = Vm::new(&it, &code, limits);
+            vm.drops = build.drops;
+            vm.skips = build.skips;
+            vm.exec(input, &mut |v| {
+                outputs.push(v.to_json_jq_preserve());
+                true
+            })
+        };
         let error = match result {
             Ok(()) => None,
             Err(raise) => match Interp::outcome(raise) {
@@ -5489,6 +5499,7 @@ fn over_document(filter: &str, text: &str) -> Option<Answer> {
                 let result = vm.exec(DocVal::Node(doc.root()), &mut |v| {
                     let v = match v {
                         DocVal::Owned(v) => v,
+                        DocVal::Pos(p) => p.value.clone(),
                         DocVal::Node(n) => doc.owned(n).expect("a node of the document decodes"),
                     };
                     outputs.push(v.to_json_jq_preserve());
@@ -8477,6 +8488,7 @@ fn lazy_chains_keep_doc_memo_sharing_and_memory_bound_8408_8377() {
                 let res = vm.exec(DocVal::Node(doc.root()), &mut |v| {
                     let owned = match v {
                         DocVal::Owned(v) => v,
+                        DocVal::Pos(p) => p.value.clone(),
                         DocVal::Node(n) => doc.owned(n).expect("owned"),
                     };
                     outs.push(owned);
@@ -8538,6 +8550,7 @@ fn lazy_chains_keep_doc_memo_sharing_and_memory_bound_8408_8377() {
             let res = vm.exec(DocVal::Node(doc.root()), &mut |v| {
                 let owned = match v {
                     DocVal::Owned(v) => v,
+                    DocVal::Pos(p) => p.value.clone(),
                     DocVal::Node(n) => doc.owned(n).expect("owned"),
                 };
                 outs.push(owned);
@@ -8866,6 +8879,7 @@ fn doc_path_walk_streams_over_document_without_materializing_8363() {
                 let result = vm.exec(DocVal::Node(doc.root()), &mut |v| {
                     let v = match v {
                         DocVal::Owned(v) => v,
+                        DocVal::Pos(p) => p.value.clone(),
                         DocVal::Node(n) => doc.owned(n).expect("node decodes"),
                     };
                     outputs.push(v.to_json_jq_preserve());
@@ -10030,6 +10044,7 @@ fn is_type_matches_builtin_type_over_owned_and_document_nodes_8643() {
                     let v = match v {
                         DocVal::Owned(v) => v,
                         DocVal::Node(n) => doc_nodes.owned(n).expect("node decodes"),
+                        DocVal::Pos(p) => p.value.clone(),
                     };
                     outputs.push(v.to_json_jq_preserve());
                     true
@@ -10063,27 +10078,28 @@ fn route_over_value_dynamic_extension_preserves_shipped_route_8643() {
     };
 
     // Dynamic path form in an uncalled `def`: `dynamic == true`, `extension == Some("key")`,
-    // `code.paths == false` -> machine compiles -> over-value routes to `Shipped`.
-    let shipped_prog = program(
+    // `code.paths == false` -> machine compiles -> under #8611 D2-b, over-value runs on the call
+    // machine (`Route::Interpreter` / `PreparedDispatch::Machine`) rather than `Route::Refused`.
+    let machine_prog = program(
         "def dead: path(select(true)); def f($n): if $n == 0 then . else f($n - 1) end; f(1) | key",
     );
     assert!(
-        matches!(route_over_value(&shipped_prog), Route::Shipped),
-        "expected Route::Shipped for dynamic extension with code.paths == false"
+        matches!(route_over_value(&machine_prog), Route::Interpreter),
+        "expected Route::Interpreter for dynamic extension with code.paths == false"
     );
     assert!(
         matches!(
-            over_value(&shipped_prog, route(&shipped_prog)),
-            Route::Shipped
+            over_value(&machine_prog, route(&machine_prog)),
+            Route::Interpreter
         ),
-        "expected over_value(route) == Route::Shipped"
+        "expected over_value(route) == Route::Interpreter"
     );
     assert!(
         matches!(
-            prepare_route(&shipped_prog).dispatch_over_value(),
-            PreparedDispatch::Shipped
+            prepare_route(&machine_prog).dispatch_over_value(),
+            PreparedDispatch::Machine(_)
         ),
-        "expected PreparedDispatch::Shipped"
+        "expected PreparedDispatch::Machine"
     );
 
     // Active dynamic path form beside an extension: `code.paths == true` -> machine declines ->
