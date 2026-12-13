@@ -37,11 +37,36 @@ fn bom_textless_documents_put_comments_below_on_foot_8790() -> Result<()> {
         assert_eq!(yq(".", &input, &[])?, "\n", "{body:?}");
         assert_eq!(yq(". | foot_comment", &input, &[])?, "c\n", "{body:?}");
     }
-    // A comment block separated by a blank line above `&a` stays on the document head.
+    // A comment block separated by a blank line above `&a` stays on the document head;
+    // a comment directly above `&a`, `!foo`, or `---` with no blank line is dropped when
+    // comments follow and moved to foot otherwise.
     let led = format!("{BOM}# h\n\n&a\n# c\n");
     assert_eq!(yq(". | head_comment", &led, &[])?, "h\n");
     assert_eq!(yq(". | foot_comment", &led, &[])?, "c\n");
     assert_eq!(yq(".a = 1", &led, &[])?, "# h\n&a\na: 1\n# c\n");
+    let adj_anchor = format!("{BOM}# h\n&a\n# c\n");
+    assert_eq!(yq(". | head_comment", &adj_anchor, &[])?, "\n");
+    assert_eq!(yq(". | foot_comment", &adj_anchor, &[])?, "c\n");
+    assert_eq!(yq(".a = 1", &adj_anchor, &[])?, "&a\na: 1\n# c\n");
+    let adj_tag = format!("{BOM}# h\n!foo\n# c\n");
+    assert_eq!(yq(". | head_comment", &adj_tag, &[])?, "\n");
+    assert_eq!(yq(". | foot_comment", &adj_tag, &[])?, "c\n");
+    let above_marker = format!("{BOM}# h\n---\n# c\n");
+    assert_eq!(yq(". | head_comment", &above_marker, &[])?, "\n");
+    assert_eq!(yq(". | foot_comment", &above_marker, &[])?, "c\n");
+    assert_eq!(yq(".a = 1", &above_marker, &[])?, "a: 1\n# c\n");
+    assert_eq!(
+        yq(". | foot_comment", &format!("{BOM}# h\n---\n"), &[])?,
+        "h\n"
+    );
+    assert_eq!(
+        yq(". | foot_comment", &format!("{BOM}# h\n&a\n"), &[])?,
+        "h\n"
+    );
+    assert_eq!(
+        yq(".a = 1", &format!("{BOM}# h1\n\n# h2\n&a\n# c\n"), &[])?,
+        "# h1\n&a\na: 1\n# c\n"
+    );
     // A comment-only document after BOM stays empty (not turned into a foot comment).
     assert_eq!(
         yq(". | foot_comment", &format!("{BOM}# only\n"), &[])?,
@@ -67,6 +92,13 @@ fn header_preprocess_false_puts_comments_below_on_foot_8790() -> Result<()> {
         yq(".a = 1", "# h\n\n&a\n# c\n", off)?,
         "# h\n&a\na: 1\n# c\n"
     );
+    assert_eq!(yq(". | head_comment", "# h\n&a\n# c\n", off)?, "\n");
+    assert_eq!(yq(". | foot_comment", "# h\n&a\n# c\n", off)?, "c\n");
+    assert_eq!(yq(".a = 1", "# h\n&a\n# c\n", off)?, "&a\na: 1\n# c\n");
+    assert_eq!(yq(". | head_comment", "# h\n---\n# c\n", off)?, "\n");
+    assert_eq!(yq(". | foot_comment", "# h\n---\n# c\n", off)?, "c\n");
+    assert_eq!(yq(".a = 1", "# h\n---\n# c\n", off)?, "a: 1\n# c\n");
+    assert_eq!(yq(". | foot_comment", "# h\n---\n", off)?, "h\n");
     // Comment-only input under `--header-preprocess=false` still keeps its header comments.
     assert_eq!(yq(".", "# h\n# c\n", off)?, "# h\n# c\n");
     assert_eq!(yq(". | foot_comment", "# h\n# c\n", off)?, "\n");
@@ -155,12 +187,31 @@ fn tag_only_first_doc_after_header_or_marker_prints_no_extra_blank_line_8790() -
         yq(".", head_doc, &["--unwrapScalar=false"])?,
         "# h\n!foo\n# c\n"
     );
-    // In-place (`-i`) matches stdout for both head-comment and marker documents.
+    // In-place (`-i`) matches stdout for both head-comment and marker documents, including
+    // `--unwrapScalar=false` on `# h\n!!null\n# c\n`, `# h\n&a\n# c\n`, and `# h\n!foo\n# c\n`.
     for (input, extra, filter, want) in [
         (head_doc, &["-i"][..], ".", "# h\n"),
         (marker_doc, &["-i"][..], ".", "---\n"),
         (marker_doc, &["-i", "-N"][..], ".", ""),
         (head_doc, &["-i"][..], ". tag = \"!!str\"", "# h\n"),
+        (
+            "# h\n!!null\n# c\n",
+            &["-i", "--unwrapScalar=false"][..],
+            ".",
+            "# h\n!!null\n# c\n",
+        ),
+        (
+            "# h\n&a\n# c\n",
+            &["-i", "--unwrapScalar=false"][..],
+            ".",
+            "# h\n&a\n# c\n",
+        ),
+        (
+            head_doc,
+            &["-i", "--unwrapScalar=false"][..],
+            ".",
+            "# h\n!foo\n# c\n",
+        ),
     ] {
         let mut file = NamedTempFile::new()?;
         file.write_all(input.as_bytes())?;
@@ -274,6 +325,26 @@ fn non_first_tag_only_or_textless_doc_owns_its_foot_comment_8790() -> Result<()>
     assert_eq!(
         yq("select(di == 1) | .b = 2", "a: 1\n---\n&a\n# c\n", &[])?,
         "&a\nb: 2\n# c\n"
+    );
+    // In a 3-document stream, a comment directly above a non-first tag/anchor joins the foot.
+    for doc in [
+        "a: 1\n---\n# h\n!foo\n# c\n---\nb: 2\n",
+        "a: 1\n---\n# h\n&a\n# c\n---\nb: 2\n",
+        "&a\n---\n# h\n!foo\n# c\n---\nb: 2\n",
+    ] {
+        assert_eq!(
+            yq("select(di == 1) | foot_comment", doc, &[])?,
+            "h\nc\n",
+            "{doc:?}"
+        );
+    }
+    assert_eq!(
+        yq(
+            "select(di == 1) | .x = 1",
+            "a: 1\n---\n# h\n&a\n# c\n---\nb: 2\n",
+            &[]
+        )?,
+        "&a\nx: 1\n# h\n# c\n"
     );
     Ok(())
 }

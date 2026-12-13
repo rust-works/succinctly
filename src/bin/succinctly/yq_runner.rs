@@ -16912,12 +16912,14 @@ fn write_result<W: Write>(
         // `NO_WRAPPED_EMPTY_LINE`).
         // #8790: an unwrapped empty string scalar (a tag-only document such as `# h\n!foo\n# c`,
         // `---\n!foo\n# c`, or `. tag = "!!str"` over a textless null) writes zero body bytes too,
-        // so the header's own line break already ends it.
-        let empty_unwrapped_scalar = (matches!(value, OwnedValue::Null)
+        // so the header's own line break already ends it. Guard both arms on empty `body` and
+        // `trailing` so `-i --unwrapScalar=false` over `# h\n!!null\n# c` / `# h\n&a\n# c` keeps
+        // its final line break.
+        let empty_unwrapped_scalar = ((matches!(value, OwnedValue::Null)
             && comments.meta().spelling() == Some(""))
-            || (matches!(value, OwnedValue::String(s) if s.is_empty())
-                && body.is_empty()
-                && trailing.is_empty());
+            || matches!(value, OwnedValue::String(s) if s.is_empty()))
+            && body.is_empty()
+            && trailing.is_empty();
         let header_only = empty_unwrapped_scalar
             && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some())
             && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
@@ -20722,11 +20724,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 build_yq_source(&yaml_bytes, had_bom)
                     .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
             };
-            // #2795: `-N` also drops the `---` lines of the first
-            // document's verbatim header, as real yq does.
-            if args.no_doc {
-                index.suppress_header_doc_markers();
-            }
             // #4987: yq's rendering of a mapping expands only an alias `<<` source.
             index.render_merges_through_aliases_only();
             note_synthesized_empty(&mut index); // #5008
@@ -20961,9 +20958,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         return flush_then_err(&mut writer, e);
                     }
                 };
-                if args.no_doc {
-                    index.suppress_header_doc_markers(); // #2795, see the stdin site
-                }
                 index.render_merges_through_aliases_only(); // #4987, see the stdin site
                 note_synthesized_empty(&mut index); // #5008
 
@@ -21996,9 +21990,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     !glue_leading_marker_for(args.eval_all, file_index),
                 )
                 .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
-                if args.no_doc {
-                    index.suppress_header_doc_markers(); // #2795, see the stdin site
-                }
                 index.render_merges_through_aliases_only(); // #4987, see the stdin site
                 note_synthesized_empty(&mut index); // #5008
                 let root = index.root(&input_bytes);
