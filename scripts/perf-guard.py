@@ -714,64 +714,17 @@ DEFAULT_THRESHOLD = 5.0
 # that noise allows; they are there for a larger cost per record: about 1,000 instructions added
 # to `path_mode::route`, which they pay once per record, moves them +10.48% / +6.16% / +2.83%.
 QUERY_THRESHOLDS = {
+    "seq_name_bad_last": 3.0,
+    "nd_id": 2.0,
+    "nd_select_name": 2.0,
+    "nd_pipe30": 2.0,
+    "nd_two_defs": 2.0,
+    "nd_select_and_or": 2.0,
+    "nd_obj_interp": 2.0,
+    "nd_obj_interp_def": 2.0,
+    "doc_select_and_or": 2.0,
+    "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
-    # PR #8850: zero-alloc CLI output formatting, SIMD jq escaping, and callback streaming
-    # drop x86_64 instructions across owned/pretty/escaped/ndjson output paths.
-    "wide_to_entries": 38.0,
-    "users_del_select": 36.0,
-    "users_update_select": 35.0,
-    "users_del_bound_select": 34.0,
-    "users_assign_scores": 33.0,
-    "arrays_map_iterate": 16.0,
-    # PR #8854 + PR #8852: cursor/BP hot-path wins on top of #8854's evaluator wins.
-    "doc_select_and_or": 38.0,
-    "doc_and_def": 22.0,
-    "arrays_map_length_first": 22.0,
-    "mid512_map_length_add": 20.0,
-    "users_path_walk": 16.0,
-    # PR #8858: NEON STEP_TABLE semi-indexer, fused single-pass BP build, 0-alloc 1-word BP,
-    # O(1) max_excess_exceeds, and pre-index canonical identity echo.
-    "wide_identity": 24.0,
-    "users_identity": 35.0,
-    "arrays_identity": 30.0,
-    "users_compact_identity": 55.0,
-    "users_compact_latefail": 20.0,
-    "users_keys_unsorted": 45.0,
-    "wide_escaped_keys_unsorted": 15.0,
-    "wide_length": 20.0,
-    "arrays_first_map_inert_iterate": 70.0,
-    "split2_length": 30.0,
-    "split16_length": 20.0,
-    "split2_compact": 20.0,
-    "split16_compact": 20.0,
-    "esc_reduce_inputs": 15.0,
-    "esc_inputs_id": 15.0,
-    # PR #8857: zero-clap jq argv fast path, lazy ModuleLoader/program_context,
-    # and Cow ColorScheme drop ~350-400K instructions on every jq invocation.
-    "fold_def_update": 22.0,
-    "fold_foreach": 22.0,
-    # PR #8862: zero-copy SWAR JvParser strings and batched NDJSON semi-indexing
-    # drop instructions across NDJSON and --seq rows (restore tight thresholds once
-    # main carries #8862).
-    "nd_id": 45.0,
-    "nd_select_name": 35.0,
-    "nd_select_and_or": 34.0,
-    "nd_iterate": 32.0,
-    "nd_e_iterate": 32.0,
-    "seq_name_bad_last": 30.0,
-    "nd_two_defs": 30.0,
-    "seq_keys_bad_last": 28.0,
-    "seq_array_bad_last": 26.0,
-    "nd_obj_interp": 20.0,
-    "nd_obj_interp_def": 20.0,
-    "nd_pipe30": 15.0,
-    # PR #8866: inline SSO SharableLiteral + 8-byte SWAR plain-string scan in json_fast
-    # drops argjson_objects by -6.0% on ARM64-Linux (-3.6% on x86_64); remove once main carries #8866.
-    "argjson_objects": 12.0,
-    # PR #8868: zero-AST-clone lexical fold environment drops fold_append (-9.5% on x86_64)
-    # and fold_bound_getpath (-25.1% on x86_64); remove once main carries #8868.
-    "fold_append": 18.0,
-    "fold_bound_getpath": 35.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -780,51 +733,7 @@ QUERY_THRESHOLDS = {
 # change it covers, or `PERMANENT_LOOSE`. `scripts/test_perf_guard.py` fails once `main` is
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
-ONE_OFF_UNTIL = {
-    "wide_to_entries": 8852,
-    "users_del_select": 8850,
-    "users_update_select": 8850,
-    "users_del_bound_select": 8850,
-    "users_assign_scores": 8850,
-    "arrays_map_iterate": 8852,
-    "arrays_map_length_first": 8852,
-    "mid512_map_length_add": 8852,
-    "doc_and_def": 8852,
-    "doc_select_and_or": 8852,
-    "users_path_walk": 8852,
-    "fold_def_update": 8857,
-    "fold_foreach": 8857,
-    "fold_append": 8868,
-    "fold_bound_getpath": 8868,
-    "wide_identity": 8858,
-    "users_identity": 8858,
-    "arrays_identity": 8858,
-    "users_compact_identity": 8858,
-    "users_compact_latefail": 8858,
-    "users_keys_unsorted": 8858,
-    "wide_escaped_keys_unsorted": 8858,
-    "wide_length": 8858,
-    "arrays_first_map_inert_iterate": 8858,
-    "split2_length": 8858,
-    "split16_length": 8858,
-    "split2_compact": 8858,
-    "split16_compact": 8858,
-    "esc_reduce_inputs": 8858,
-    "esc_inputs_id": 8858,
-    "seq_name_bad_last": 8862,
-    "seq_array_bad_last": 8862,
-    "seq_keys_bad_last": 8862,
-    "nd_id": 8862,
-    "nd_select_name": 8862,
-    "nd_select_and_or": 8862,
-    "nd_pipe30": 8862,
-    "nd_two_defs": 8862,
-    "nd_e_iterate": 8862,
-    "nd_iterate": 8862,
-    "nd_obj_interp": 8862,
-    "nd_obj_interp_def": 8862,
-    "argjson_objects": 8866,
-}
+ONE_OFF_UNTIL = {}
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
 
