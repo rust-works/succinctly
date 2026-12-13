@@ -1464,18 +1464,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         loop {
             match self.text.get(pos) {
                 Some(b'&') => {
-                    pos += 1;
-                    // Anchor name characters (per YAML spec, anchors can
-                    // contain alphanumerics, underscores, hyphens, and also
-                    // colons in some contexts).
-                    while pos < self.text.len() {
-                        match self.text[pos] {
-                            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b':' => {
-                                pos += 1;
-                            }
-                            _ => break,
-                        }
-                    }
+                    // Use the parser's anchor scanner so a mapping colon (`&a: |2-`) stops the
+                    // anchor name rather than being consumed into it (#8822).
+                    pos = super::simd::parse_anchor_name(self.text, pos + 1);
                 }
                 Some(b'!') => {
                     let (end, _) = super::parser::scan_tag_extent(self.text, pos);
@@ -9440,6 +9431,9 @@ impl<'a> YamlString<'a> {
                 prev_start -= 1;
             }
             let line = &text[prev_start..prev_end];
+            // A `--- ` ahead of a `-` or `?` marker is stripped by yq's header slurp, so
+            // columns on that line are measured from after the marker (#6996, #8822).
+            let line = &line[crate::yaml::parser::leading_marker_offset(line)..];
             let indent = line.iter().take_while(|&&b| b == b' ').count();
             let rest = &line[indent..];
             end = prev_start;
@@ -9477,7 +9471,7 @@ impl<'a> YamlString<'a> {
             line_start -= 1;
         }
 
-        // A `--- ` ahead of a sequence item is not counted, as the parser does not (#6996).
+        // A `--- ` ahead of a `-` or `?` marker is not counted, as the parser does not (#6996, #8822).
         line_start += crate::yaml::parser::marker_line_offset(text, indicator_pos);
 
         // Skip leading spaces
@@ -15351,6 +15345,8 @@ mod tests {
             "--- &a !!str  |",
             "--- !<tag:yaml.org,2002:str> >",
             "---\t&a\t!t >",
+            // A non-verbatim tag may end in `:` (`!x:` is a tag, not a key, #8822).
+            "--- !x: >",
         ] {
             assert!(is(marker), "{marker:?} is a marker line");
         }
@@ -15370,7 +15366,8 @@ mod tests {
             "--- !!str x: >",
             "--- [a]: >",
             "--- ? x: >",
-            "--- !x: >",
+            "--- &x: >",
+            "--- !x : >",
         ] {
             assert!(
                 !is(after_marker),
@@ -23987,5 +23984,93 @@ plain: hello
             mappings[0].slots.first(),
             Some(crate::jq::MergedSlot::Own(name)) if name == "<<"
         ));
+    }
+
+    #[test]
+    fn block_scalar_owner_indent_edge_cases_8822() {
+        let own_parent = |doc: &str| {
+            let bytes = doc.as_bytes();
+            let pos = bytes.iter().position(|&b| b == b'|').unwrap();
+            YamlString::own_line_header_parent_indent(bytes, pos)
+        };
+        let same_line = |doc: &str| {
+            let bytes = doc.as_bytes();
+            let pos = bytes.iter().position(|&b| b == b'|').unwrap();
+            YamlString::compute_key_indent(bytes, pos)
+        };
+
+        // 1. Multi-word plain keys ending with `&...:` or `!...:`.
+        assert_eq!(same_line("- a &b: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- hello !: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- a !tag: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- a &b !c: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- ? k\n  : a &b: |2-\n      x\n    c: 1\n"), 4);
+        assert_eq!(own_parent("- a &b:\n    |2-\n     x\n  c: 1\n"), Some(2));
+        assert_eq!(own_parent("- a !tag:\n    |2-\n     x\n  c: 1\n"), Some(2));
+
+        // 2. Colon-ending tag properties vs anchored/tagged empty keys.
+        assert_eq!(same_line("- !tag: |2-\n   x\n"), 0);
+        assert_eq!(same_line("- !!str: |2-\n   x\n"), 0);
+        assert_eq!(same_line("- &a !tag: |2-\n   x\n"), 0);
+        assert_eq!(same_line("- !tag: &a |2-\n   x\n"), 0);
+        assert_eq!(same_line("- &a: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- !tag : |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- ? !tag: |2-\n     x\n  : 1\n"), 2);
+        assert_eq!(own_parent("- ? !tag:\n  |2-\n     x\n  : 1\n"), Some(2));
+        assert_eq!(own_parent("- !tag:\n  |2-\n   x\n"), Some(0));
+        assert_eq!(own_parent("k:\n  !tag:\n  |2-\n   x\n"), Some(0));
+        assert_eq!(own_parent("k:\n  !tag: |2-\n   x\n"), Some(0));
+
+        // 3. Flow-collection keys containing quoted `#`.
+        assert_eq!(same_line("- [\"a # b\"]: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- {\"x # y\": 1}: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- ['it''s # ok']: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- [1,\"a # b\"]: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- {\"a\":\"b # c\"}: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- {:\"b # c\"}: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- { :\"b # c\"}: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- [a, {:\"b # c\"}]: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(same_line("- &k [\"a # b\"]: |2-\n    x\n  c: 1\n"), 2);
+        assert_eq!(own_parent("- a [\"b # c\"]:\n  |2-\n   x\n"), Some(0));
+        assert_eq!(
+            own_parent("- [\"a # b\"]:\n    |2-\n     x\n  c: 1\n"),
+            Some(2)
+        );
+
+        // 4. Own-line block scalar below `--- - a:` / `--- - ?` / `--- - -` (post-gluing form).
+        assert_eq!(own_parent("--- - a:\n    |2-\n     x\n"), Some(2));
+        assert_eq!(own_parent("--- - ?\n  |2-\n     x\n  : 1\n"), Some(2));
+        assert_eq!(own_parent("--- - -\n    |2-\n     x\n"), Some(2));
+        assert_eq!(own_parent("---  - a:\n    |2-\n     x\n"), Some(2));
+        assert_eq!(own_parent("--- -  a:\n    |2-\n      x\n"), Some(3));
+        assert_eq!(own_parent("--- a:\n  |2-\n   x\n"), Some(0));
+        assert_eq!(own_parent("  ---\n  |2-\n   x\n"), Some(0));
+
+        // 5. Properties-only line between explicit `?` and own-line block scalar.
+        assert_eq!(own_parent("- ?\n    &a\n    |2-\n     x\n  : 1\n"), Some(2));
+        assert_eq!(
+            own_parent("- ?\n    !tag:\n    |2-\n     x\n  : 1\n"),
+            Some(2)
+        );
+
+        // Anchored empty keys (`- &a: |2-`, `- !t &b: |2-`, `&a: |2-`) must not consume `:` as
+        // part of the anchor name in `skip_properties_and_whitespace` (#8822).
+        assert_eq!(
+            first_doc_json(b"- &a: |2-\n    x\n  c: 1\n"),
+            r#"[{"":"x","c":1}]"#
+        );
+        assert_eq!(
+            first_doc_json(b"- !t &b: |2-\n    x\n  c: 1\n"),
+            r#"[{"":"x","c":1}]"#
+        );
+        assert_eq!(first_doc_json(b"&a: |2-\n  x\n"), r#"{"":"x"}"#);
+        assert_eq!(
+            first_doc_json(b"- &k [\"a # b\"]: |2-\n    x\n  c: *k\n"),
+            r#"[{"":"x","c":["a # b"]}]"#
+        );
+        assert_eq!(
+            first_doc_json(b"- &k \"a # b\": |2-\n    x\n  c: 1\n"),
+            r#"[{"a # b":"x","c":1}]"#
+        );
     }
 }
