@@ -588,7 +588,9 @@ fn yq_first_node_key(
     contexts: &mut Vec<(String, Expr)>,
     next_var: &mut usize,
 ) -> Expr {
-    if !prefix.iter().any(yq_may_answer_several) || super::eval_generic::yq_key_reads_no_input(&key)
+    if !prefix.iter().any(yq_may_answer_several)
+        || key.is_yq_wildcard_key()
+        || super::eval_generic::yq_key_reads_no_input(&key)
     {
         return key;
     }
@@ -696,7 +698,7 @@ fn yq_fail_key_context_var(expr: Expr, var: &str) -> Expr {
             slot,
             value,
             is_update,
-        } => Expr::MetaAssign {
+        } if slot != MetaSlot::KeyName || is_update => Expr::MetaAssign {
             target: Box::new(yq_fail_key_context_var(*target, var)),
             slot,
             value,
@@ -731,19 +733,68 @@ fn yq_fail_key_context_var(expr: Expr, var: &str) -> Expr {
 fn yq_stage_has_list_key(expr: &Expr) -> bool {
     match expr {
         Expr::IndexExpr { target, key } => {
-            !super::eval_generic::yq_key_reads_no_input(key) || yq_stage_has_list_key(target)
+            (!key.is_yq_wildcard_key() && !super::eval_generic::yq_key_reads_no_input(key))
+                || yq_stage_has_list_key(target)
         }
         Expr::Paren(inner) | Expr::Optional(inner) => yq_stage_has_list_key(inner),
         Expr::Comma(branches) => branches.iter().any(yq_stage_has_list_key),
         Expr::Pipe(stages) => stages.iter().any(yq_stage_has_list_key),
         Expr::Update { path, .. }
         | Expr::CompoundAssign { path, .. }
-        | Expr::MetaAssign { target: path, .. }
         | Expr::Builtin(Builtin::Del(path) | Builtin::WithDtf(_, path)) => {
             yq_stage_has_list_key(path)
         }
+        Expr::MetaAssign {
+            target: path,
+            slot,
+            is_update,
+            ..
+        } if *slot != MetaSlot::KeyName || *is_update => yq_stage_has_list_key(path),
         Expr::As { var, .. } if var.starts_with(YQ_KEY_CONTEXT_PREFIX) => true,
         _ => false,
+    }
+}
+
+/// Peel outer synthetic `%key context` bindings from `expr` (looking through `Expr::Paren`, not
+/// `Expr::Optional`) into `contexts` in outermost-first order (#8491).
+///
+/// Used on `stages[0]` of [`yq_first_node_pipe`] so any later stage's `first(prefix)` references
+/// the already-bound variable rather than trapping a nested `As { expr: first(...) }` inside
+/// `first(...)` where an enclosing fan-out could not hoist it.
+fn yq_peel_key_context_as(expr: Expr, contexts: &mut Vec<(String, Expr)>) -> Expr {
+    match expr {
+        Expr::As { expr, var, body } if var.starts_with(YQ_KEY_CONTEXT_PREFIX) => {
+            contexts.push((var, *expr));
+            yq_peel_key_context_as(*body, contexts)
+        }
+        Expr::Paren(inner) => Expr::Paren(Box::new(yq_peel_key_context_as(*inner, contexts))),
+        other => other,
+    }
+}
+
+/// Advance the accumulated pipe `prefix` by `stage`, resetting `prefix` whenever `stage` contains
+/// a flat once-stage (`$v`, `env(X)`, `strenv(X)`, `now`, including wrapped forms like `(. | $v)`
+/// or `with_dtf("2006"; . | $v)`) since [`yq_var_stage_once`] discards everything ahead of it
+/// (#8491).
+fn yq_advance_pipe_prefix(prefix: &mut Vec<Expr>, stage: &Expr, env_args_pseudo: bool) {
+    if !has_flat_once_stage(stage, env_args_pseudo) {
+        prefix.push(stage.clone());
+        return;
+    }
+    let mut flat = Vec::new();
+    yq_splice_stage(stage, &mut flat);
+    if let Some(at) = flat.iter().rposition(|s| {
+        yq_stage_head_once(s, env_args_pseudo) || yq_once_wrapper_splits(s, env_args_pseudo)
+    }) {
+        prefix.clear();
+        if let Some((_, after)) = yq_once_wrapper_split(&flat[at], env_args_pseudo) {
+            prefix.push(after);
+        } else {
+            prefix.push(flat[at].clone());
+        }
+        prefix.extend_from_slice(&flat[at + 1..]);
+    } else {
+        prefix.push(stage.clone());
     }
 }
 
@@ -751,10 +802,11 @@ fn yq_stage_has_list_key(expr: &Expr) -> bool {
 /// `prefix`) to read `prefix`'s first node, and hoist any synthetic `%key context` bindings built
 /// inside `stage` (e.g. `.[] | .l[].a[.i]`) up into `contexts` with `prefix` prepended (#8491).
 ///
-/// Only traverses operators that pass the whole context list in yq v4.53.3: `IndexExpr`, parens,
-/// `?`, `,`, `|`, `with_dtf`, `del(...)`, and the target path of `|=`, compound assignments,
-/// `with` (desugared to `Update`), and metadata assignments. Plain `=`, `select`, binary ops,
-/// constructions, `as`, `map`, and `map_values` run per candidate in yq and stop here.
+/// Only traverses operators that pass the whole context list in yq v4.53.3: `IndexExpr` (other
+/// than synthetic wildcard field steps), parens, `?`, `,`, `|`, `with_dtf`, `del(...)`, and the
+/// target path of `|=`, compound assignments, `with` (desugared to `Update`), and non-`key` or
+/// `|=` metadata assignments. Plain `=`, `(.x | key) = ...`, `select`, binary ops, constructions,
+/// `as`, `map`, and `map_values` run per candidate in yq and stop here.
 fn yq_bind_stage_keys(
     stage: Expr,
     prefix: &[Expr],
@@ -765,7 +817,11 @@ fn yq_bind_stage_keys(
     match stage {
         Expr::IndexExpr { target, key } => {
             let target = yq_bind_stage_keys(*target, prefix, contexts, next_var, env_args_pseudo);
-            let key = yq_first_node_key(prefix, &target, *key, contexts, next_var);
+            let key = if key.is_yq_wildcard_key() {
+                *key
+            } else {
+                yq_first_node_key(prefix, &target, *key, contexts, next_var)
+            };
             Expr::index_by(target, key)
         }
         Expr::Paren(inner) => Expr::Paren(Box::new(yq_bind_stage_keys(
@@ -797,10 +853,7 @@ fn yq_bind_stage_keys(
                 } else {
                     s
                 };
-                if yq_stage_head_once(&s, env_args_pseudo) {
-                    sub_prefix.clear();
-                }
-                sub_prefix.push(s.clone());
+                yq_advance_pipe_prefix(&mut sub_prefix, &s, env_args_pseudo);
                 out.push(s);
             }
             Expr::pipe(out)
@@ -831,7 +884,7 @@ fn yq_bind_stage_keys(
             slot,
             value,
             is_update,
-        } => Expr::MetaAssign {
+        } if slot != MetaSlot::KeyName || is_update => Expr::MetaAssign {
             target: Box::new(yq_bind_stage_keys(
                 *target,
                 prefix,
@@ -873,8 +926,10 @@ fn yq_bind_stage_keys(
 /// pipe) whenever an earlier stage may answer several nodes (#8491).
 ///
 /// Single-output prefixes (`.x | .a[.i]`) leave `stages` and `contexts` untouched with zero
-/// overhead. A once-stage (`$v`, `env(X)`, `strenv(X)`, `now`) resets the accumulated prefix since
-/// [`yq_var_stage_once`] discards the incoming list before it.
+/// overhead. A flat once-stage (`$v`, `(. | $v)`, `with_dtf("2006"; . | $v)`, `env(X)`, `now`)
+/// resets the accumulated prefix since [`yq_var_stage_once`] discards the incoming list ahead of
+/// it. Any outer `%key context` bindings on `stages[0]` are peeled into `contexts` first so later
+/// stages' `first(prefix)` references them rather than trapping them inside `first(...)`.
 fn yq_first_node_pipe(
     stages: &mut [Expr],
     contexts: &mut Vec<(String, Expr)>,
@@ -884,17 +939,16 @@ fn yq_first_node_pipe(
     if stages.len() < 2 {
         return;
     }
+    let head = core::mem::replace(&mut stages[0], Expr::Identity);
+    stages[0] = yq_peel_key_context_as(head, contexts);
     let mut prefix = Vec::with_capacity(stages.len());
-    prefix.push(stages[0].clone());
+    yq_advance_pipe_prefix(&mut prefix, &stages[0], env_args_pseudo);
     for stage in &mut stages[1..] {
         if prefix.iter().any(yq_may_answer_several) {
             let taken = core::mem::replace(stage, Expr::Identity);
             *stage = yq_bind_stage_keys(taken, &prefix, contexts, next_var, env_args_pseudo);
         }
-        if yq_stage_head_once(stage, env_args_pseudo) {
-            prefix.clear();
-        }
-        prefix.push(stage.clone());
+        yq_advance_pipe_prefix(&mut prefix, stage, env_args_pseudo);
     }
 }
 
@@ -16755,6 +16809,15 @@ mod tests {
             ".l | map(.a[.i] |= . + 10)",
             ".l | map(del(.a[.i]))",
             "map(.l[].a[.i])",
+            ".l[] | .a[.i] style = \"single\"",
+            ".l | map(.a[.i] style = \"single\")",
+            ".l[] | (.a[.i] | key) |= \"z\"",
+            ".l | map((.a[.i] | key) |= \"z\")",
+            "(.l[] | .a[.i] | key) = \"z\"",
+            ".l[] | .x* | .a[.i]",
+            ".* | .a[.i]",
+            ".[] | (.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
+            "map(.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
         ] {
             let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
             assert!(
@@ -16770,29 +16833,58 @@ mod tests {
             "map(.a[.i] |= . + 10)",
             "map(del(.a[.i]))",
             "map(.l[].a[.i])",
+            "map(.a[.i] style = \"single\")",
+            "map((.a[.i] | key) |= \"z\")",
         ] {
             assert!(is_list_map(src), "expected list-map rewrite for {src}");
         }
 
-        // Single-output left sides, static/no-input keys, and per-candidate operators stay
-        // untouched with zero overhead.
+        // Single-output left sides, static/no-input keys, wildcard field steps, wrapped
+        // once-stages, and per-candidate operators stay untouched with zero overhead.
         for src in [
             ".x | .a[.i]",
             ".l[] | .a[0]",
             ".l[] | .a[$k]",
             ".l[] | .a[.i] = 9",
+            ".l[] | (.a[.i] | key) = \"z\"",
             ".l[] | (.a[.i] + 10)",
             ".l[] | select(.a[.i] == 2)",
+            ".l[] | .x*",
+            ".l[] | del(.x*)",
+            ".l[] | .x* |= . + 1",
+            ".l | map(.x*)",
             ".l | map(.a[0])",
             ".l | map(.a[$k])",
             ".l | map(.a[.i] = 9)",
+            ".l | map((.a[.i] | key) = \"z\")",
             ".l | map(.a[.i] + 10)",
             ".l | map(select(.a[.i] == 2))",
+            ".l[] | (. | $v) | .a[.i]",
+            ".l[] | with_dtf(\"2006\"; . | $v) | .a[.i]",
+            ".l[] | (. | env(V)) | .a[.i]",
+            ".l[] | with_dtf(\"2006\"; . | env(V)) | .a[.i]",
         ] {
             let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
             assert!(
                 !has_key_ctx(&expr),
                 "unexpected first-node key binding for {src}"
+            );
+        }
+
+        // Outer fan-out hoists all inner `%key context` bindings out of `stages[0]` so no
+        // `%key context` binding remains trapped inside a `FirstExpr`.
+        for src in [
+            ".[] | (.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
+            "map(.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
+        ] {
+            let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
+            let trapped = any_subexpr(
+                &expr,
+                &mut |e| matches!(e, Expr::FirstExpr(inner) if has_key_ctx(inner)),
+            );
+            assert!(
+                !trapped,
+                "expected no %key context binding trapped inside FirstExpr for {src}"
             );
         }
 

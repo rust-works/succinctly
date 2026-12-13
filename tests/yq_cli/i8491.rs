@@ -13,10 +13,11 @@
 //!   keep their per-node reading.
 //! - Single-output left sides, multi-document `--eval-all` (#8497), and `jq` mode stay untouched.
 //!
-//! Every yq row was captured live from `/Users/jky/.local/bin/yq` (v4.53.3, `-o=json -I=0` unless
-//! noted), and every jq-mode row from `/usr/bin/jq` (1.7.1).
+//! Every yq row was captured live from yq v4.53.3 (`-o=json -I=0` unless noted), and every
+//! jq-mode row from jq 1.7.1.
 
 use std::io::Write;
+use std::process::{Command, Stdio};
 
 use anyhow::Result;
 use tempfile::NamedTempFile;
@@ -127,8 +128,49 @@ fn computed_key_after_explicit_pipe_and_map_reads_first_node_8491() -> Result<()
                 "{\"a\": [1, 2], \"i\": 1} as $v | .l[] | ($v | .a[.i])",
                 "2\n",
             ),
+            (
+                "{\"a\": [1, 2], \"i\": 1} as $v | .l[] | (. | $v) | .a[.i]",
+                "2\n",
+            ),
+            (
+                "{\"a\": [1, 2], \"i\": 1} as $v | .l[] | with_dtf(\"2006\"; . | $v) | .a[.i]",
+                "2\n",
+            ),
+            (
+                "[{\"a\": [1, 2], \"i\": 1}, {\"a\": [3, 4], \"i\": 0}] as $v \
+                 | .l[] | (. | $v | .[]) | .a[.i]",
+                "2\n4\n",
+            ),
         ],
     )?;
+    // Wrapped `env(...)` once-stages also reset the fan-out prefix on an empty list.
+    for filter in [
+        ".l[] | (. | env(V_8491)) | .a[.i]",
+        ".l[] | with_dtf(\"2006\"; . | env(V_8491)) | .a[.i]",
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_succinctly"))
+            .args(["yq", "-o=json", "-I=0", filter])
+            .env("V_8491", "{\"a\": [1, 2], \"i\": 1}")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(b"l: []\n")?;
+        let output = child.wait_with_output()?;
+        assert_eq!(
+            (
+                String::from_utf8(output.stdout)?,
+                String::from_utf8(output.stderr)?,
+                output.status.code().unwrap_or(-1),
+            ),
+            ("2\n".to_string(), String::new(), 0),
+            "{filter}"
+        );
+    }
     check(
         "m: {x: {a: [1, 2], i: 1}, y: {a: [3, 4], i: 0}}\n",
         &[
@@ -285,6 +327,57 @@ fn nested_fan_out_and_chained_pipes_read_outer_first_node_8491() -> Result<()> {
         &[
             (".[] | .m[].w[length]", "null\n8\n"),
             (".[] | .m[] | .w[length]", "null\n8\n"),
+        ],
+    )?;
+
+    // Wildcard field steps (`.x*`, `.*`) match each node's own keys rather than item 0's, while
+    // computed keys after them still read the wildcard fan-out's first node.
+    check(
+        "l: [{x1: 1, y: 10}, {x2: 2, y: 20}]\n",
+        &[
+            (".l[] | .x*", "1\n2\n"),
+            (".l | map(.x*)", "[1,2]\n"),
+            (".l[] | del(.x*)", "{\"y\":10}\n{\"y\":20}\n"),
+            (
+                ".l[] | .x* |= . + 1",
+                "{\"x1\":2,\"y\":10}\n{\"x2\":3,\"y\":20}\n",
+            ),
+        ],
+    )?;
+    check(
+        "l: [{x1: {a: [1, 2], i: 1}}, {x2: {a: [3, 4], i: 0}}]\n",
+        &[(".l[] | .x* | .a[.i]", "2\n4\n")],
+    )?;
+    check(
+        "a1: {a: [1, 2], i: 1}\na2: {a: [3, 4], i: 0}\n",
+        &[(".* | .a[.i]", "2\n4\n")],
+    )?;
+
+    // Nested fan-out over a parenthesised pipe / `map(...)` whose first stage holds a `%key
+    // context` binding hoists both the inner and outer bindings to the outer fan-out.
+    check(
+        "[{l: [{a: [1, 2], i: 1}]}, {l: [{a: [{b: [10, 20], j: 0}, {b: [30, 40], j: 1}], i: 0}]}]\n",
+        &[
+            (".[] | (.l[].a[.i] | select(tag == \"!!map\") | .b[.j])", "40\n"),
+            (
+                "map(.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
+                "[40]\n",
+            ),
+        ],
+    )?;
+    check(
+        "[{l: [{a: [1, 2], i: 1}]}, \
+         {l: [{a: [{b: [10, 20], j: 0}, {b: [30, 40], j: 1}], i: 0}, \
+              {a: [{b: [50, 60], j: 1}, {b: [70, 80], j: 0}], i: 0}]}]\n",
+        &[
+            (
+                ".[] | (.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
+                "40\n80\n",
+            ),
+            (
+                "map(.l[].a[.i] | select(tag == \"!!map\") | .b[.j])",
+                "[40,80]\n",
+            ),
         ],
     )
 }
@@ -481,6 +574,46 @@ fn write_and_per_candidate_forms_after_pipe_and_map_8491() -> Result<()> {
         ],
     )?;
 
+    // Key-name metadata assignments: plain `=` is per-candidate in yq, while `|=` and
+    // parenthesised pipe targets are whole-list; non-key metadata writes (`tag =`, `style =`) are
+    // whole-list even with `=`.
+    check(
+        "l: [{a: {x: 1, y: 2}, i: \"y\"}, {a: {x: 3, y: 4}, i: \"x\"}]\n",
+        &[
+            (
+                ".l[] | (.a[.i] | key) = \"z\"",
+                "{\"a\":{\"x\":1,\"z\":2},\"i\":\"y\"}\n{\"a\":{\"z\":3,\"y\":4},\"i\":\"x\"}\n",
+            ),
+            (
+                ".l[] | (.a[.i] | key) |= \"z\"",
+                "{\"a\":{\"x\":1,\"z\":2},\"i\":\"y\"}\n{\"a\":{\"x\":3,\"z\":4},\"i\":\"x\"}\n",
+            ),
+            (
+                "(.l[] | .a[.i] | key) = \"z\"",
+                "{\"l\":[{\"a\":{\"x\":1,\"z\":2},\"i\":\"y\"},{\"a\":{\"x\":3,\"z\":4},\"i\":\"x\"}]}\n",
+            ),
+            (
+                "(.l[].a[.i] | key) = \"z\"",
+                "{\"l\":[{\"a\":{\"x\":1,\"z\":2},\"i\":\"y\"},{\"a\":{\"x\":3,\"z\":4},\"i\":\"x\"}]}\n",
+            ),
+            (
+                ".l | map((.a[.i] | key) = \"z\")",
+                "[{\"a\":{\"x\":1,\"z\":2},\"i\":\"y\"},{\"a\":{\"z\":3,\"y\":4},\"i\":\"x\"}]\n",
+            ),
+            (
+                ".l | map((.a[.i] | key) |= \"z\")",
+                "[{\"a\":{\"x\":1,\"z\":2},\"i\":\"y\"},{\"a\":{\"x\":3,\"z\":4},\"i\":\"x\"}]\n",
+            ),
+        ],
+    )?;
+    check(
+        DOC,
+        &[(
+            ".l[] | .a[.i] tag = \"!!str\"",
+            "{\"a\":[1,\"2\"],\"i\":1}\n{\"a\":[3,\"4\"],\"i\":0}\n",
+        )],
+    )?;
+
     // Recursive descent `..` followed by a computed-key read or update.
     check(
         "x: {a: [1, 2], i: 1}\ny: {a: [3, 4], i: 0}\n",
@@ -517,6 +650,11 @@ fn yaml_style_and_inplace_comments_preserved_8491() -> Result<()> {
             "l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]\n",
             "(.l[] | .a[.i]) style = \"single\"",
             "l: [{a: [1, '2'], i: 1}, {a: [3, '4'], i: 0}]\n",
+        ),
+        (
+            "l:\n  - a:\n      - 1\n      - 2\n    i: 1\n  - a:\n      - 3\n      - 4\n    i: 0\n",
+            ".l[] | .a[.i] style = \"single\"",
+            "a:\n  - 1\n  - '2'\ni: 1\na:\n  - 3\n  - '4'\ni: 0\n",
         ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
