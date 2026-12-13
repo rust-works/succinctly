@@ -44,9 +44,9 @@ pub mod x86;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 
-// The branch-free Standard Cursor kernel the two x86 builders share; compiled in
-// tests on every target, so its block logic is also tested on aarch64.
-#[cfg(any(target_arch = "x86_64", test))]
+// The branch-free Standard Cursor kernel shared by AVX2, SSE2, and NEON;
+// compiled in tests on every target too.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod step;
 
 // ============================================================================

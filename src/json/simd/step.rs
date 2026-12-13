@@ -108,7 +108,7 @@ unsafe fn block_at(json: &[u8], b: usize) -> &[u8; 32] {
 pub(super) unsafe fn build_semi_index_standard<M: BlockMasks>(json: &[u8]) -> SemiIndex {
     let word_capacity = json.len().div_ceil(64);
     let mut ib = BitWriter::with_capacity(word_capacity);
-    let mut bp = BitWriter::with_capacity(word_capacity * 2);
+    let mut bp = BitWriter::with_capacity(word_capacity);
     // The last step's field; its low five bits are `8 * state index`.
     let mut field: u32 = 0;
     let mut fields = [0u8; 32];
@@ -412,7 +412,7 @@ pub(super) mod suite {
     }
 
     /// Every check above, for one kernel.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn all(build: Build) {
         every_byte_state_offset(build);
         byte_pairs_at_block_edges(build);
@@ -430,7 +430,7 @@ pub(super) mod suite {
     /// # Safety
     ///
     /// `M`'s target features must be available.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn masks_agree<M: super::BlockMasks>() {
         let mut blocks: Vec<[u8; 32]> = Vec::new();
         for b in 0..=255u8 {

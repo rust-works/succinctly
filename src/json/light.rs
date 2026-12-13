@@ -4626,6 +4626,93 @@ pub(crate) fn canonical_compact_jq_span_end_at_depth(bytes: &[u8], depth: usize)
     scan_canonical_value(bytes, 0, depth, &mut ScanState::new())
 }
 
+/// Opaque result of scanning a raw document for canonical-compact jq identity
+/// output *before* building a [`JsonIndex`], carried through to
+/// [`JsonCursor::stream_json_with_pre_scan`] so a late-declining document
+/// (e.g. a duplicate key at the end) is never scanned twice.
+#[doc(hidden)]
+pub struct PreCanonicalScan<'a>(CanonicalSpan<'a>);
+
+/// Starting depth for [`try_write_canonical_identity_pre_index`]: leaves
+/// `JQ_MAX_PARSING_DEPTH / 2` (128) levels of nesting before
+/// [`MAX_VALUE_TREE_DEPTH`], so any certified document is guaranteed to stay
+/// strictly below jq's parse-depth limit (`JQ_MAX_PARSING_DEPTH`, 256) and
+/// can safely skip `JsonIndex::build` and `jq_input_depth_fault`.
+const PRE_INDEX_ECHO_START_DEPTH: usize =
+    MAX_VALUE_TREE_DEPTH - (crate::jq::JQ_MAX_PARSING_DEPTH / 2);
+
+/// Attempt to certify and write a canonical-compact JSON document for a plain
+/// jq identity query (`.`, `-c .`, or indented `.`) *before* building a
+/// [`JsonIndex`].
+///
+/// - Returns `Ok(None)` when the entire document was certified canonical
+///   (depth <= 128, valid UTF-8, no duplicate keys, no trailing bytes) and
+///   written to `out`: the caller can skip `JsonIndex::build` and
+///   `jq_input_depth_fault` completely.
+/// - Returns `Ok(Some(pre_scan))` when the document declined or had repeated
+///   keys: the caller builds `JsonIndex` as usual and hands `pre_scan` to
+///   [`JsonCursor::stream_json_with_pre_scan`] so the document is not scanned
+///   a second time.
+#[doc(hidden)]
+#[inline]
+pub fn try_write_canonical_identity_pre_index<'a, Out: core::fmt::Write>(
+    bytes: &'a [u8],
+    indent: IndentSpec,
+    out: &mut Out,
+) -> core::result::Result<Option<PreCanonicalScan<'a>>, core::fmt::Error> {
+    let Some(start) = bytes
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    else {
+        return Ok(Some(PreCanonicalScan(CanonicalSpan::Declined)));
+    };
+    let end_trim = bytes
+        .iter()
+        .rposition(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        .map_or(start, |i| i + 1);
+    let trimmed = &bytes[start..end_trim];
+    if trimmed.is_empty() {
+        return Ok(Some(PreCanonicalScan(CanonicalSpan::Declined)));
+    }
+    match canonical_compact_jq_scan_at_depth(trimmed, PRE_INDEX_ECHO_START_DEPTH) {
+        CanonicalScan::Canonical(end) if end == trimmed.len() => {
+            let Ok(span) = core::str::from_utf8(trimmed) else {
+                return Ok(Some(PreCanonicalScan(CanonicalSpan::Declined)));
+            };
+            if indent.is_compact() {
+                out.write_str(span)?;
+            } else {
+                let mut chunked = ChunkedWrite {
+                    out,
+                    buf: String::new(),
+                };
+                write_reindented(&mut chunked, span, indent.width, indent.unit)?;
+                chunked.finish()?;
+            }
+            Ok(None)
+        }
+        CanonicalScan::RepeatedKeys { end, shared } if end == trimmed.len() => {
+            let scan = match core::str::from_utf8(trimmed) {
+                Ok(span) => CanonicalSpan::RepeatedKeys {
+                    start,
+                    span,
+                    shared,
+                },
+                Err(_) => CanonicalSpan::Declined,
+            };
+            Ok(Some(PreCanonicalScan(scan)))
+        }
+        CanonicalScan::NestedRepeatedKeys { end, object } if end == trimmed.len() => {
+            let scan = match core::str::from_utf8(trimmed) {
+                Ok(span) => CanonicalSpan::NestedRepeatedKeys { span, object },
+                Err(_) => CanonicalSpan::Declined,
+            };
+            Ok(Some(PreCanonicalScan(scan)))
+        }
+        _ => Ok(Some(PreCanonicalScan(CanonicalSpan::Declined))),
+    }
+}
+
 /// What [`JsonCursor::canonical_compact_scan`] made of a node (#7310).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CanonicalSpan<'a> {
@@ -5792,93 +5879,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
         } else {
             CanonicalSpan::Declined
         };
-        if indent.is_compact() {
-            if let CanonicalSpan::Echo(span) = scan {
-                return Ok(out.write_str(span)?);
-            }
-            // Falls through to the general re-render path below -- no text
-            // position was available, the span wasn't certified canonical,
-            // or it was but turned out not to be valid UTF-8.
-        }
-        // #1676/#1576 review: a stray `,` in an *apparently* empty
-        // container (`{,}`, `[,]`) has no child cursor for
-        // `stream_json_pretty` to check a delimiter against -- see
-        // `empty_container_gap_ok`'s own doc comment. This is the root
-        // value's own check; `stream_json_pretty`'s array/object arms run
-        // the same check for a nested empty container, using whichever
-        // child cursor they still have.
-        let value = self.value();
-        if !empty_container_gap_ok(self, &value) {
-            return Err(StreamFailure::Decode(EvalError::malformed_json_text(
-                self.text(),
-            )));
-        }
-        // #7271: an indented, unsorted default render of a certified span is
-        // the span itself with jq's whitespace put between its tokens, so it
-        // is written by re-indenting the span's bytes (`write_reindented`)
-        // rather than by walking the tree, and out a chunk at a time rather
-        // than whole. The certificate says the compact render of this span
-        // succeeds and is the span byte for byte; the indented render makes
-        // the same decisions in the same order and only adds whitespace, so
-        // it cannot fail part-way, and nothing is written that a later fault
-        // would have had to retract. `-S` (a different walk over decoded
-        // keys), other number conventions and every span the scan declines
-        // (whitespace inside it, a spelling jq rewrites, a repeated key,
-        // invalid UTF-8, a fault) keep the whole-value buffer below, and with
-        // it jq's print-nothing on a malformed document. The compact case
-        // returned its echo already, above. One decline is written from the
-        // text as well (#7346): an object certified member by member and
-        // declined only on its keys, alone or inside a value certified around
-        // it (#7366), whose pieces are all checked before any is written
-        // (`stream_scanned_repeats`).
-        if let CanonicalSpan::Echo(span) = scan {
-            let mut chunked = ChunkedWrite {
-                out,
-                buf: String::new(),
-            };
-            write_reindented(&mut chunked, span, indent.width, indent.unit)?;
-            return Ok(chunked.finish()?);
-        }
-        let mut buf = String::new();
-        match (scan, value) {
-            // #7310: the scan certified every member of this object and
-            // declined only on its keys' hashes, so it is written from its
-            // text (#7346), or buffered when it cannot be. See
-            // `stream_scanned_repeats`. Kept an arm of this match: as an
-            // early `if let` ahead of the buffer, the same call moved the
-            // inlined `write_reindented` loop above, and clean pretty `.`
-            // read 0.7% to 1.9% more instructions on a 7950X (8.8% more time
-            // on `numbers`); as an arm it reads what #7310's did.
-            (
-                CanonicalSpan::RepeatedKeys {
-                    start,
-                    span,
-                    shared,
-                },
-                StandardJson::Object(fields),
-            ) => {
-                let text = RepeatText::whole(span, start);
-                return stream_scanned_repeats(out, fields, text, &shared, indent, numbers);
-            }
-            // #7366: certified but for one object inside it, which declined
-            // the same way. See `stream_around_scanned_repeats`.
-            (CanonicalSpan::NestedRepeatedKeys { span, object }, value) => {
-                return stream_around_scanned_repeats(
-                    out, self, value, span, &object, indent, numbers,
-                );
-            }
-            (_, value) => stream_json_pretty(
-                &mut buf,
-                value,
-                0,
-                indent.width,
-                indent.unit,
-                sort_keys,
-                numbers,
-                0,
-            )?,
-        }
-        Ok(out.write_str(&buf)?)
+        self.stream_json_from_scan(out, indent, sort_keys, numbers, scan)
     }
 
     #[inline]
@@ -5952,6 +5953,82 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for JsonCursor<'a, W> {
             sort_keys,
             numbers,
         )
+    }
+}
+
+impl<'a, W: AsRef<[u64]> + Clone> JsonCursor<'a, W> {
+    /// Like [`DocumentCursor::stream_json`], reusing a [`PreCanonicalScan`]
+    /// already computed before [`JsonIndex::build`] so late-failing documents
+    /// are not scanned twice.
+    #[doc(hidden)]
+    pub fn stream_json_with_pre_scan<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+        indent: IndentSpec,
+        sort_keys: bool,
+        numbers: JsonConvention,
+        pre_scan: PreCanonicalScan<'a>,
+    ) -> StreamResult {
+        self.stream_json_from_scan(out, indent, sort_keys, numbers, pre_scan.0)
+    }
+
+    fn stream_json_from_scan<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+        indent: IndentSpec,
+        sort_keys: bool,
+        numbers: JsonConvention,
+        scan: CanonicalSpan<'a>,
+    ) -> StreamResult {
+        if indent.is_compact() {
+            if let CanonicalSpan::Echo(span) = scan {
+                return Ok(out.write_str(span)?);
+            }
+        }
+        let value = self.value();
+        if !empty_container_gap_ok(self, &value) {
+            return Err(StreamFailure::Decode(EvalError::malformed_json_text(
+                self.text(),
+            )));
+        }
+        if let CanonicalSpan::Echo(span) = scan {
+            let mut chunked = ChunkedWrite {
+                out,
+                buf: String::new(),
+            };
+            write_reindented(&mut chunked, span, indent.width, indent.unit)?;
+            return Ok(chunked.finish()?);
+        }
+        let mut buf = String::new();
+        match (scan, value) {
+            (
+                CanonicalSpan::RepeatedKeys {
+                    start,
+                    span,
+                    shared,
+                },
+                StandardJson::Object(fields),
+            ) => {
+                let text = RepeatText::whole(span, start);
+                return stream_scanned_repeats(out, fields, text, &shared, indent, numbers);
+            }
+            (CanonicalSpan::NestedRepeatedKeys { span, object }, value) => {
+                return stream_around_scanned_repeats(
+                    out, self, value, span, &object, indent, numbers,
+                );
+            }
+            (_, value) => stream_json_pretty(
+                &mut buf,
+                value,
+                0,
+                indent.width,
+                indent.unit,
+                sort_keys,
+                numbers,
+                0,
+            )?,
+        }
+        Ok(out.write_str(&buf)?)
     }
 }
 
@@ -6535,6 +6612,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentElements for JsonElements<'a, W> {
 /// and literals are copied as they are, since the certificate says they are already jq's
 /// spelling. `pretty_render_of_a_certified_span_is_its_reindentation_7271` checks this
 /// against `stream_json_pretty` on generated documents.
+#[inline]
 fn write_reindented<Out: core::fmt::Write>(
     out: &mut Out,
     span: &str,
@@ -6543,6 +6621,11 @@ fn write_reindented<Out: core::fmt::Write>(
 ) -> core::fmt::Result {
     write_reindented_at(out, span, width, unit, 0)
 }
+
+/// Static newline + up to 64 spaces / 16 tabs so `write_reindented_at` emits
+/// `\n` + indentation in a single `write_str` call for typical depths.
+const NEWLINE_SPACES: &str = "\n                                                                ";
+const NEWLINE_TABS: &str = "\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
 
 /// [`write_reindented`] for text that starts `level` levels in, or that leaves
 /// some brackets open (#7366): the text around an object written by other
@@ -6563,8 +6646,15 @@ fn write_reindented_at<Out: core::fmt::Write + ?Sized>(
     let mut copied = 0usize;
     let mut i = 0usize;
     let line = |out: &mut Out, depth: usize| -> core::fmt::Result {
+        let count = depth * width;
+        if unit == ' ' && count < NEWLINE_SPACES.len() {
+            return out.write_str(&NEWLINE_SPACES[..=count]);
+        }
+        if unit == '\t' && count < NEWLINE_TABS.len() {
+            return out.write_str(&NEWLINE_TABS[..=count]);
+        }
         out.write_char('\n')?;
-        write_json_indent(out, depth * width, unit)
+        write_json_indent(out, count, unit)
     };
     while i < bytes.len() {
         match bytes[i] {
@@ -6582,13 +6672,12 @@ fn write_reindented_at<Out: core::fmt::Write + ?Sized>(
                 i += 1;
             }
             open @ (b'[' | b'{') => {
-                out.write_str(&span[copied..i])?;
                 let close = if open == b'[' { b']' } else { b'}' };
                 if bytes.get(i + 1) == Some(&close) {
-                    out.write_str(if open == b'[' { "[]" } else { "{}" })?;
+                    out.write_str(&span[copied..i + 2])?;
                     i += 2;
                 } else {
-                    out.write_char(open as char)?;
+                    out.write_str(&span[copied..=i])?;
                     depth += 1;
                     line(out, depth)?;
                     i += 1;
@@ -6596,7 +6685,9 @@ fn write_reindented_at<Out: core::fmt::Write + ?Sized>(
                 copied = i;
             }
             close @ (b']' | b'}') => {
-                out.write_str(&span[copied..i])?;
+                if copied < i {
+                    out.write_str(&span[copied..i])?;
+                }
                 depth -= 1;
                 line(out, depth)?;
                 out.write_char(close as char)?;
@@ -6604,22 +6695,24 @@ fn write_reindented_at<Out: core::fmt::Write + ?Sized>(
                 copied = i;
             }
             b',' => {
-                out.write_str(&span[copied..i])?;
-                out.write_char(',')?;
+                out.write_str(&span[copied..=i])?;
                 line(out, depth)?;
                 i += 1;
                 copied = i;
             }
             b':' => {
-                out.write_str(&span[copied..i])?;
-                out.write_str(": ")?;
+                out.write_str(&span[copied..=i])?;
+                out.write_char(' ')?;
                 i += 1;
                 copied = i;
             }
             _ => i += 1,
         }
     }
-    out.write_str(&span[copied..])
+    if copied < span.len() {
+        out.write_str(&span[copied..])?;
+    }
+    Ok(())
 }
 
 /// The bytes [`ChunkedWrite`] gathers before passing them on: large enough
@@ -15875,6 +15968,88 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(doc) // patchcov: coverage tolerate-line reason="unreachable in a passing suite by design: a panic-message argument (#8583)"
             );
+        }
+    }
+
+    #[test]
+    fn test_try_write_canonical_identity_pre_index() {
+        // Canonical compact: written directly without needing JsonIndex.
+        let compact = br#"  {"a":1,"b":[true,null,"hi"]}  "#;
+        let mut out = String::new();
+        let res =
+            try_write_canonical_identity_pre_index(compact, IndentSpec::COMPACT, &mut out).unwrap();
+        assert!(res.is_none());
+        assert_eq!(out, r#"{"a":1,"b":[true,null,"hi"]}"#);
+
+        // Canonical indented: re-indented directly without needing JsonIndex.
+        let mut pretty = String::new();
+        let res =
+            try_write_canonical_identity_pre_index(compact, IndentSpec::spaces(2), &mut pretty)
+                .unwrap();
+        assert!(res.is_none());
+        assert_eq!(
+            pretty,
+            "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null,\n    \"hi\"\n  ]\n}"
+        );
+
+        // Repeated keys: returns pre-scan for reuse via `stream_json_with_pre_scan`.
+        let dup = br#"{"a":1,"b":2,"a":3}"#;
+        let mut out = String::new();
+        let pre = try_write_canonical_identity_pre_index(dup, IndentSpec::COMPACT, &mut out)
+            .unwrap()
+            .expect("duplicate key falls back to indexed render");
+        assert_eq!(out, "");
+        let idx = JsonIndex::build(dup);
+        idx.root(dup)
+            .stream_json_with_pre_scan(
+                &mut out,
+                IndentSpec::COMPACT,
+                false,
+                JsonConvention::JqCompat,
+                pre,
+            )
+            .unwrap();
+        assert_eq!(out, r#"{"a":3,"b":2}"#);
+
+        // Nested repeated keys: also carried without rescan.
+        let nested_dup = br#"[{"x":1},{"a":1,"a":2}]"#;
+        let mut out = String::new();
+        let pre = try_write_canonical_identity_pre_index(nested_dup, IndentSpec::COMPACT, &mut out)
+            .unwrap()
+            .expect("nested duplicate key falls back");
+        assert_eq!(out, "");
+        let idx = JsonIndex::build(nested_dup);
+        idx.root(nested_dup)
+            .stream_json_with_pre_scan(
+                &mut out,
+                IndentSpec::COMPACT,
+                false,
+                JsonConvention::JqCompat,
+                pre,
+            )
+            .unwrap();
+        assert_eq!(out, r#"[{"x":1},{"a":2}]"#);
+
+        // Non-canonical whitespace, trailing garbage, empty, invalid UTF-8, and
+        // depth > 128 all decline cleanly so the indexed path handles them.
+        let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        for doc in [
+            &b""[..],
+            b"   \n\t ",
+            b"{\"a\": 1}",
+            b"{\"a\":1} trailing",
+            b"\"bad\xffutf8\"",
+            deep.as_bytes(),
+        ] {
+            let mut out = String::new();
+            let pre =
+                try_write_canonical_identity_pre_index(doc, IndentSpec::COMPACT, &mut out).unwrap();
+            assert!(
+                pre.is_some(),
+                "expected decline for {:?}",
+                String::from_utf8_lossy(doc)
+            );
+            assert_eq!(out, "");
         }
     }
 }
