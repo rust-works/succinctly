@@ -6597,6 +6597,18 @@ impl<V: DocumentValue> LazySeq<V> {
         Ok(out)
     }
 
+    /// Drain any pending `map` stages once, keeping live element cursors intact
+    /// in a settled `LazySeq` (#8522). A multi-branch caller (such as a streamed
+    /// top-level comma) calls this so a later lazy branch that raises is turned
+    /// into a failure before an earlier branch writes, while a surviving
+    /// sequence does not re-run its stages when streamed.
+    pub fn settle_atomic(self) -> Result<Self, Control> {
+        if self.holds_only_nodes() {
+            return Ok(self);
+        }
+        Ok(Self::from_mixed(self.drain_atomic()?))
+    }
+
     /// Pull every remaining element to completion, discarding the whole
     /// in-progress array on the first error/break (mirrors `map_over`'s
     /// atomicity — real jq's array construction is all-or-nothing:
@@ -11532,15 +11544,35 @@ impl<V: DocumentValue> GenericResult<V> {
             Self::LazyIndexRange(len) => Self::Owned(materialize_lazy_index_range(len)),
             Self::LazySeq(seq) => match seq.materialize_atomic::<S>() {
                 Ok(owned) => Self::Owned(owned),
-                Err(Control::Error(e)) => Self::Error(e),
-                Err(Control::Break(label)) => Self::Break(label),
-                Err(Control::Halt(code)) => Self::Halt(code),
+                Err(control) => Self::from_control(control),
             },
             Self::LazyObject(obj) => match obj.materialize_atomic::<S>() {
                 Ok(owned) => Self::Owned(owned),
                 Err(e) => Self::Error(e),
             },
             other => other,
+        }
+    }
+
+    /// Settle a `LazySeq`'s pending `map` stages without materializing its
+    /// element cursors into `OwnedValue`s (#8522). A failing sequence becomes
+    /// `Error`/`Break`/`Halt` so `is_failure()` sees it before an earlier comma
+    /// branch streams; every other variant passes through unchanged.
+    pub fn settle_lazy_seq(self) -> Self {
+        match self {
+            Self::LazySeq(seq) => match seq.settle_atomic() {
+                Ok(settled) => Self::LazySeq(Box::new(settled)),
+                Err(control) => Self::from_control(control),
+            },
+            other => other,
+        }
+    }
+
+    fn from_control(control: Control) -> Self {
+        match control {
+            Control::Error(e) => Self::Error(e),
+            Control::Break(label) => Self::Break(label),
+            Control::Halt(code) => Self::Halt(code),
         }
     }
 

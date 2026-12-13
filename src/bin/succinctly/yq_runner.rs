@@ -311,11 +311,19 @@ impl Colorizer {
 /// Where a streamed render writes: straight to the real output writer, or
 /// through a [`Colorizer`] on its way there, or one result at a time through
 /// [`NulCheckedSink`].
+///
+/// Both [`Self::Direct`] and [`Self::Colored`] carry an optional
+/// [`PendingSeparator`] (#8522) so a multi-document `---` is written only when
+/// the document actually emits output — not ahead of a lazy result (`LazySeq`,
+/// `LazyObject`, ...) that fails before writing a byte. Once settled on the
+/// first non-empty write (or first empty-result terminator), the slot becomes
+/// `None` and the rest of the stream pays only a predicted not-taken
+/// null-pointer check (`Option<PendingSeparator>` uses `&mut bool`'s niche).
 enum ColorSink<'a, W: Write> {
     /// `--colors` (#808), unless `-0` needs [`NulCheckedSink`]'s per-result
     /// check first.
-    Colored(&'a mut W, Colorizer),
-    Direct(FmtWriter<&'a mut W>),
+    Colored(&'a mut W, Colorizer, Option<PendingSeparator<'a>>),
+    Direct(FmtWriter<&'a mut W>, Option<PendingSeparator<'a>>),
     /// Per-result NUL-checked buffering (#1709), used instead of `Direct`
     /// (or `Colored`, #808) when `-0`/`--nul-output` is active. See
     /// [`NulCheckedSink`]'s own doc comment for why this needs to buffer
@@ -329,17 +337,28 @@ enum ColorSink<'a, W: Write> {
 }
 
 impl<W: Write> core::fmt::Write for ColorSink<'_, W> {
+    #[inline]
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         match self {
-            ColorSink::Colored(writer, colorizer) => colorizer.write(*writer, s),
-            ColorSink::Direct(w) => w.write_str(s),
+            ColorSink::Colored(writer, colorizer, pending) => {
+                if pending.is_some() && !s.is_empty() {
+                    settle_pending(*writer, pending)?;
+                }
+                colorizer.write(*writer, s)
+            }
+            ColorSink::Direct(w, pending) => {
+                if pending.is_some() && !s.is_empty() {
+                    settle_pending(w.0, pending)?;
+                }
+                w.write_str(s)
+            }
             ColorSink::NulChecked(sink) => sink.push(s),
         }
     }
 }
 
 /// Threads `stream_cursor!`'s own `$doc_streamed`/`no_doc` state into
-/// [`stream_maybe_colored`] for lazy `---` emission (#1709). `None` for
+/// [`stream_maybe_colored`] for lazy `---` emission (#1709, #8522). `None` for
 /// JSON output call sites, which have no document-separator concept at
 /// all.
 struct DocSeparatorArgs<'a> {
@@ -347,16 +366,20 @@ struct DocSeparatorArgs<'a> {
     no_doc: bool,
 }
 
-/// Lazy `---` document-separator state carried inside [`NulCheckedSink`]
-/// (#1709). `emit_yaml_doc_separator`'s ordinary eager write (before the
-/// body even renders) is wrong for NUL-checked output: verified live
-/// against the pinned oracle (Homebrew yq v4.53.3) that real yq does NOT
-/// write a document's `---` when that document's *first* result fails the
-/// NUL check, even though the document would otherwise structurally
-/// produce output -- but DOES keep the separator once at least one earlier
-/// result in the same document already flushed clean. So the separator has
-/// to be decided at the same per-result granularity as the NUL check
-/// itself, not before it.
+/// Lazy `---` document-separator state carried inside [`ColorSink`]
+/// (#1709 for `-0`, extended to all terminators by #8522).
+///
+/// `emit_yaml_doc_separator`'s ordinary eager write (before the body even
+/// renders) is wrong whenever a document can fail before emitting a byte:
+/// under `-0` when its first result fails the NUL check (#1709), and under
+/// any terminator when a lazy result (`GenericResult::LazySeq`,
+/// `LazyObject`, ...) fails while draining (#8522). Verified live against
+/// the pinned oracle (yq v4.53.3) that real yq writes no `---` ahead of
+/// either, while still writing the separator once any earlier result in the
+/// document succeeds (or once an empty scalar/document settles at its
+/// terminator). Clearing the enclosing `Option` via [`Option::take`] on the
+/// first settle prevents a second result in the same document from writing
+/// another `---`.
 struct PendingSeparator<'a> {
     /// Mirrors `stream_cursor!`'s own `$doc_streamed`: has any *prior*
     /// document already produced real output. Only ever set, never
@@ -364,13 +387,30 @@ struct PendingSeparator<'a> {
     /// already succeeded earlier.
     doc_streamed: &'a mut bool,
     no_doc: bool,
-    /// Whether this document's own separator question has already been
-    /// settled (written, or correctly skipped for `no_doc`/being first) --
-    /// distinct from `doc_streamed`, which is global: without this, every
-    /// result after the first in the *same* document would see
-    /// `doc_streamed` already `true` (set by the first result's own flush)
-    /// and try to insert another `---` before itself.
-    settled: bool,
+    terminator: Terminator,
+}
+
+/// Emits a taken [`PendingSeparator`] to `writer` (#8522). Kept `#[cold]` and
+/// `#[inline(never)]` so the M2 streaming hot path in [`ColorSink::write_str`]
+/// pays only a single predicted not-taken check on `pending.is_some()`.
+#[cold]
+#[inline(never)]
+fn emit_pending<W: Write>(writer: &mut W, sep: PendingSeparator<'_>) -> core::fmt::Result {
+    emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc, sep.terminator)
+        .map_err(|_| core::fmt::Error)
+}
+
+/// Settles `pending` once, consuming it so subsequent writes in the same
+/// document skip straight past it (#8522).
+#[inline]
+fn settle_pending<W: Write>(
+    writer: &mut W,
+    pending: &mut Option<PendingSeparator<'_>>,
+) -> core::fmt::Result {
+    if let Some(sep) = pending.take() {
+        emit_pending(writer, sep)?;
+    }
+    Ok(())
 }
 
 /// Whether `-0` leaves the line break a header-only document ends in, where `header` is that
@@ -418,6 +458,11 @@ struct NulCheckedSink<'a, W: Write> {
     last_region: StreamRegion,
     nul_detected: &'a Cell<bool>,
     separator: Option<PendingSeparator<'a>>,
+    /// Whether at least one result passed the NUL check and flushed to the
+    /// writer/colorizer. Drives [`Self::finish_colored`] so a render that
+    /// produced nothing (whether stopped by a NUL check or by a lazy
+    /// evaluation error, #8522) never emits a stray separator or flushes.
+    flushed_any: bool,
     colorizer: Option<Colorizer>,
 }
 
@@ -472,6 +517,7 @@ impl<W: Write> NulCheckedSink<'_, W> {
             return Err(core::fmt::Error);
         }
         self.settle_separator()?;
+        self.flushed_any = true;
         // #8749: a kept block scalar ending the record has its last line taken by the NUL, which
         // yq's record then reads back one short. (A colored render already holds it.)
         if self.colorizer.is_none()
@@ -496,44 +542,18 @@ impl<W: Write> NulCheckedSink<'_, W> {
     /// Writes this document's pending `---`, once: before its first result
     /// that survives the NUL check.
     fn settle_separator(&mut self) -> core::fmt::Result {
-        if let Some(sep) = &mut self.separator {
-            if !sep.settled {
-                // Reuses the same guard/write/set-flag logic every other
-                // terminator mode's separator goes through, rather than
-                // hand-duplicating it here (#1709 code review) -- `true`
-                // for `will_output` since reaching this point already
-                // means this result survived the NUL check.
-                // `Terminator::Nul` is a literal, not `self.terminator`:
-                // this sink is only ever constructed for that terminator
-                // (see its one call site in `stream_maybe_colored`), so a
-                // stored field would just be a second name for the same
-                // constant.
-                emit_yaml_doc_separator(
-                    self.writer,
-                    sep.doc_streamed,
-                    true,
-                    sep.no_doc,
-                    Terminator::Nul,
-                )
-                .map_err(|_| core::fmt::Error)?;
-                sep.settled = true;
-            }
-        }
-        Ok(())
+        settle_pending(self.writer, &mut self.separator)
     }
 
-    /// The end of a `--colors -0` render: the bytes #2004's whole-buffer
-    /// version wrote. A render that passed the NUL check writes its document
-    /// separator even when it rendered nothing (the colorizer still writes
-    /// its reset), and one stopped by a NUL writes nothing more unless an
-    /// earlier result was already written -- then its colorizer is finished,
-    /// which writes any text a list marker's lookahead still holds.
-    fn finish_colored(&mut self, nul_detected: bool) -> core::fmt::Result {
-        let wrote_a_result = self.separator.as_ref().map_or(true, |sep| sep.settled);
-        if nul_detected && !wrote_a_result {
+    /// The end of a `--colors -0` render: drains any colored text buffered
+    /// after at least one clean result already flushed (#2004). When no
+    /// result flushed (whether stopped by a first-result NUL check or by a
+    /// lazy evaluation error, #8522), writes nothing and leaves any pending
+    /// `---` unsettled.
+    fn finish_colored(&mut self) -> core::fmt::Result {
+        if !self.flushed_any {
             return Ok(());
         }
-        self.settle_separator()?;
         match &mut self.colorizer {
             Some(colorizer) => colorizer.finish(self.writer),
             None => Ok(()), // patchcov: coverage tolerate-line reason="unreachable: the only caller checks colorizer.is_some() first (#808)"
@@ -581,9 +601,27 @@ impl<W: Write> ColorSink<'_, W> {
     /// at all) to keep the two apart when searching this file.
     fn write_result_terminator(&mut self, terminator: Terminator) -> core::fmt::Result {
         match self {
-            ColorSink::Colored(writer, colorizer) => colorizer.end_result(*writer, terminator),
-            ColorSink::Direct(_) => terminator.write_fmt(self),
+            ColorSink::Colored(writer, colorizer, pending) => {
+                settle_pending(*writer, pending)?;
+                colorizer.end_result(*writer, terminator)
+            }
+            ColorSink::Direct(w, pending) => {
+                settle_pending(w.0, pending)?;
+                terminator.write_fmt(w)
+            }
             ColorSink::NulChecked(sink) => sink.flush_result(terminator),
+        }
+    }
+
+    /// Settles a pending document separator when a render completed with no
+    /// body bytes (such as an empty YAML document on the identity route). Under
+    /// `-0`, flushes and NUL-checks the buffered identity body at the same time
+    /// (#1709, #8522).
+    fn settle_separator(&mut self) -> core::fmt::Result {
+        match self {
+            ColorSink::Colored(writer, _, pending) => settle_pending(*writer, pending),
+            ColorSink::Direct(w, pending) => settle_pending(w.0, pending),
+            ColorSink::NulChecked(sink) => sink.flush_body(),
         }
     }
 
@@ -593,7 +631,7 @@ impl<W: Write> ColorSink<'_, W> {
     /// that can take the break back; the others never carry a NUL terminator over YAML.
     fn end_header_only_result(&mut self, terminator: Terminator) -> core::fmt::Result {
         if terminator != Terminator::Nul {
-            return Ok(());
+            return self.settle_separator();
         }
         if let ColorSink::NulChecked(sink) = self {
             sink.drop_header_break();
@@ -759,10 +797,15 @@ fn stream_maybe_colored<W: Write, T>(
     syntax: ColorSyntax,
     render: impl FnOnce(&mut ColorSink<'_, W>) -> Result<T, StreamFailure>,
 ) -> anyhow::Result<Result<T, EvalError>> {
-    if use_color && !(terminator == Terminator::Nul && separator.is_some()) {
-        let mut sink = ColorSink::Colored(writer, Colorizer::new(syntax));
+    let pending = separator.map(|s| PendingSeparator {
+        doc_streamed: s.doc_streamed,
+        no_doc: s.no_doc,
+        terminator,
+    });
+    if use_color && !(terminator == Terminator::Nul && pending.is_some()) {
+        let mut sink = ColorSink::Colored(writer, Colorizer::new(syntax), pending);
         let rendered = render(&mut sink);
-        let ColorSink::Colored(writer, mut colorizer) = sink else {
+        let ColorSink::Colored(writer, mut colorizer, _) = sink else {
             unreachable!("stream_maybe_colored always constructs ColorSink::Colored here")
             // patchcov: coverage tolerate-line reason="unreachable: the sink was constructed as Colored two lines up and render only borrows it (#808)"
         };
@@ -791,11 +834,8 @@ fn stream_maybe_colored<W: Write, T>(
             regions: Vec::new(),
             last_region: StreamRegion::Body,
             nul_detected: &nul_detected,
-            separator: separator.map(|s| PendingSeparator {
-                doc_streamed: s.doc_streamed,
-                no_doc: s.no_doc,
-                settled: false,
-            }),
+            separator: pending,
+            flushed_any: false,
             colorizer: use_color.then(|| Colorizer::new(syntax)),
         };
         let mut sink = ColorSink::NulChecked(sink_state);
@@ -803,21 +843,16 @@ fn stream_maybe_colored<W: Write, T>(
         let ColorSink::NulChecked(mut sink_state) = sink else {
             unreachable!("stream_maybe_colored always constructs ColorSink::NulChecked here")
         };
-        // The identity path leaves exactly one un-flushed result in the
-        // buffer -- `stream_yaml_as_document`/`stream_json_as_document`
-        // have no per-result callback to flush through `write_result_
-        // terminator`, unlike the evaluated multi-result path, whose own
-        // `on_value` calls already drained the buffer via `flush_result`
-        // before `render` ever returns. A no-op there.
-        //
-        // Flushed even on a `StreamFailure::Decode` (#1709 code review):
-        // whatever rendered into the buffer before a mid-stream decode
-        // failure is still real, already-checked content, and this file's
-        // own established keep-the-prefix-and-diagnose trade (#1641/#1679,
-        // this function's own doc comment above) says to write it rather
-        // than silently drop it. Only a genuine write failure
-        // (`StreamFailure::Fmt`) means the underlying writer itself is
-        // already broken, with nothing left to safely flush.
+        // The identity path normally flushes via `settle_separator` on success,
+        // and the evaluated multi-result path flushes each result through
+        // `write_result_terminator`. Leaving this post-render flush for any
+        // non-empty buffer covers both direct callers in unit tests and a
+        // mid-stream `StreamFailure::Decode` (#1709 code review): whatever
+        // rendered into the buffer before a decode failure is still real,
+        // already-checked content, and this file's established
+        // keep-the-prefix-and-diagnose trade (#1641/#1679) writes it rather
+        // than silently dropping it. Only a genuine write failure
+        // (`StreamFailure::Fmt`) means the underlying writer is already broken.
         let mut rendered =
             if !matches!(rendered, Err(StreamFailure::Fmt)) && !sink_state.buf.is_empty() {
                 match sink_state.flush_body() {
@@ -831,7 +866,7 @@ fn stream_maybe_colored<W: Write, T>(
         // writer does; only the latter leaves nothing to finish on.
         let writer_failed = matches!(rendered, Err(StreamFailure::Fmt)) && !nul_detected.get();
         if sink_state.colorizer.is_some() && !writer_failed {
-            rendered = match sink_state.finish_colored(nul_detected.get()) {
+            rendered = match sink_state.finish_colored() {
                 Ok(()) => rendered,
                 Err(e) => Err(StreamFailure::from(e)),
             };
@@ -845,7 +880,7 @@ fn stream_maybe_colored<W: Write, T>(
             Err(StreamFailure::Fmt) => Err(anyhow::anyhow!("Write error")),
         }
     } else {
-        let mut sink = ColorSink::Direct(FmtWriter(writer));
+        let mut sink = ColorSink::Direct(FmtWriter(writer), pending);
         match render(&mut sink) {
             Ok(value) => Ok(Ok(value)),
             Err(StreamFailure::Decode(e)) => Ok(Err(e)),
@@ -18968,7 +19003,13 @@ fn stream_branch_results<C: DocumentCursor + Copy>(
     if let [only] = branches {
         return BranchResults::One(Some(eval(only)));
     }
-    let mut results: Vec<_> = branches.iter().map(|branch| eval(branch)).collect();
+    // #8522: settle any `LazySeq` branch (such as `map(...)`) before checking `is_failure()`
+    // so a later branch that raises while draining (`a, map(.x.y)`) suppresses earlier branches
+    // of the same document too, matching yq without touching the single-branch hot path above.
+    let mut results: Vec<_> = branches
+        .iter()
+        .map(|branch| eval(branch).settle_lazy_seq())
+        .collect();
     if let Some(at) = results.iter().position(GenericResult::is_failure) {
         results = vec![results.swap_remove(at)];
     }
@@ -20308,29 +20349,16 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // redisplayed as itself - its own trailing comment,
                     // if any, must be kept (#710).
                     //
-                    // #1709: when the output is NUL-separated, the
-                    // separator can't be written eagerly here -- real yq
-                    // doesn't emit a document's `---` when that document's
-                    // own (identity mode: only) result fails the NUL
-                    // check, so the decision has to move inside
-                    // `stream_maybe_colored`'s `NulChecked` sink, which
-                    // only learns the outcome after rendering. Every other
-                    // terminator keeps the existing eager write unchanged.
-                    let nul_separator = if terminator == Terminator::Nul {
-                        Some(DocSeparatorArgs {
-                            doc_streamed: $doc_streamed,
-                            no_doc: $output_config.no_doc,
-                        })
-                    } else {
-                        emit_yaml_doc_separator(
-                            $writer,
-                            $doc_streamed,
-                            true,
-                            $output_config.no_doc,
-                            terminator,
-                        )?;
-                        None
-                    };
+                    // #1709, #8522: defer `---` into `stream_maybe_colored`'s
+                    // sink so a document that fails before writing any bytes
+                    // (a NUL check under `-0` or a byte-0 decode failure)
+                    // leaves no stray separator. An empty document that
+                    // succeeds settles the separator at the end of the render
+                    // closure below before its terminator is written.
+                    let separator = Some(DocSeparatorArgs {
+                        doc_streamed: $doc_streamed,
+                        no_doc: $output_config.no_doc,
+                    });
                     // No result ended here -- the terminator is written
                     // directly to `$writer` below, after the colorizer has
                     // closed its last span (#1708).
@@ -20343,7 +20371,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         $writer,
                         $use_color,
                         terminator,
-                        nul_separator,
+                        separator,
                         ColorSyntax::Yaml,
                         |out| {
                             $cursor.stream_yaml_as_document(out, yaml_indent, sort_keys)?;
@@ -20353,6 +20381,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                     sink.drop_header_break();
                                 }
                             }
+                            out.settle_separator().map_err(StreamFailure::from)?;
                             Ok(())
                         },
                     )?;
@@ -20391,6 +20420,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // #5283: a streamed comma is its branches, one `stream_cursor!` result each; only the
                     // first that produces output may write the document's `---`.
                     let mut doc_has_output = false;
+                    let errors_before = sink.program_error_count();
                     let branch_results =
                         stream_branch_results(&stream_branches, $cursor, streams_nodes);
                     for result in branch_results {
@@ -20402,48 +20432,31 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             $doc_streamed
                         };
                         // A result that fails prints the diagnostic and nothing else, not even a document
-                        // separator ahead of it: a comma's failed branch (#5283), and a document whose one
-                        // result raises, where yq stops the run with no `---` after the last document it
-                        // printed (#8522).
+                        // separator ahead of it: a comma's failed branch (#5283), a document whose result
+                        // raises eagerly, or a lazy result (`LazySeq`, `LazyObject`, ...) that fails while
+                        // draining (#8522), where yq stops the run with no `---` after the last document it
+                        // printed.
                         let produces_output = result.produces_output() && !result.is_failure();
-                        doc_has_output |= produces_output;
                         // `produces_output` is an exhaustive match on
                         // `GenericResult`, not a hand-maintained exclusion
                         // list — a halt/halt_error (#791) with no prior
                         // output (`GenericResult::Halt`) answers `false`
                         // there; an output-bearing halt
                         // (`GenericResult::Partial`) answers `true`.
-                        // #1709: see the identity branch's own comment above --
-                        // `result.produces_output()` predicts the STRUCTURE of
-                        // the result, not whether its first NUL-checked result
-                        // will actually survive, so a NUL-separated document's
-                        // separator has to be decided lazily too. Still gated
-                        // on `result.produces_output()` itself (#1709 code
-                        // review): a document producing zero results must
-                        // never offer a separator opportunity at all, colored
-                        // or not -- the colored `NulChecked` arm of
-                        // `stream_maybe_colored` writes the separator for an
-                        // empty render, where the non-color arm does not,
-                        // so an ungated `Some(..)` here wrote a stray `---`
-                        // around an empty middle document even when nothing
-                        // failed the NUL check at all. Live-verified regression:
-                        // `-0 --colors 'select(.a != 2)'` over three documents
-                        // whose middle one matches nothing.
-                        let nul_separator = if terminator == Terminator::Nul {
-                            produces_output.then_some(DocSeparatorArgs {
-                                doc_streamed: doc_streamed_ref,
-                                no_doc: $output_config.no_doc,
-                            })
-                        } else {
-                            emit_yaml_doc_separator(
-                                $writer,
-                                doc_streamed_ref,
-                                produces_output,
-                                $output_config.no_doc,
-                                terminator,
-                            )?;
-                            None
-                        };
+                        //
+                        // #1709, #8522: `result.produces_output()` predicts the
+                        // STRUCTURE of the result, not whether a lazy result
+                        // (`map(...)`) will succeed without raising or whether
+                        // a `-0` result will survive the NUL check, so the
+                        // separator is always settled lazily inside
+                        // `stream_maybe_colored`'s sink once real output reaches
+                        // it. Still gated on `produces_output` (#1709): a
+                        // document producing zero results never offers a
+                        // separator opportunity at all.
+                        let separator = produces_output.then_some(DocSeparatorArgs {
+                            doc_streamed: doc_streamed_ref,
+                            no_doc: $output_config.no_doc,
+                        });
                         // #1708: the per-result terminator write runs *inside*
                         // this render callback, so it goes through the sink's
                         // `write_result_terminator`: when colorizing, that
@@ -20472,7 +20485,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             $writer,
                             $use_color,
                             terminator,
-                            nul_separator,
+                            separator,
                             ColorSyntax::Yaml,
                             |out| {
                                 if reordered_head {
@@ -20510,6 +20523,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 Default::default()
                             }
                         };
+                        if stats.count > 0 || stats.truncated {
+                            doc_has_output = true;
+                        }
                         any_truthy |= stats.any_truthy;
                         absorb_stream_stats(&mut sink, &stats);
                         // #1615: an evaluated result can be a *container* holding
@@ -20523,7 +20539,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         if stats.truncated {
                             stream_truncated.set(true);
                         }
-                        if stream_truncated.get() {
+                        if stream_truncated.get()
+                            || sink.halted().is_some()
+                            || sink.ends_run_since(errors_before)
+                        {
                             break;
                         }
                     }
@@ -20587,6 +20606,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // `None`), so there's no ordering constraint here beyond
                     // preceding `stream_json` itself.
                     // #5283: see the YAML arm above.
+                    let errors_before = sink.program_error_count();
                     let branch_results =
                         stream_branch_results(&stream_branches, $cursor, streams_nodes);
                     // #8669: a result sees the nodes an earlier one of this document wrote.
@@ -20649,7 +20669,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         if stats.truncated {
                             stream_truncated.set(true);
                         }
-                        if stream_truncated.get() {
+                        if stream_truncated.get()
+                            || sink.halted().is_some()
+                            || sink.ends_run_since(errors_before)
+                        {
                             break;
                         }
                     }
@@ -23561,6 +23584,133 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "Write error");
+    }
+
+    /// #8522: `stream_maybe_colored`'s pending `---` separator stays silent when a render writes
+    /// nothing (or only empty slices), settles once before the first real byte or result
+    /// terminator across `Direct`, `Colored`, and `NulChecked`, and reports a writer failure
+    /// when emitting the separator itself fails.
+    #[test]
+    fn test_pending_separator_settles_on_first_output_only_8522() {
+        use core::fmt::Write as _;
+        for (use_color, terminator, expected_sep) in [
+            (false, Terminator::Newline, "---\n"),
+            (true, Terminator::Newline, "---\n"),
+            (false, Terminator::Nul, "\n---\n"),
+            (true, Terminator::Nul, "\n---\n"),
+        ] {
+            // A render that writes nothing (or only empty strings) emits no separator and leaves
+            // `doc_streamed` unchanged whether it started `true` or `false`.
+            for initial_streamed in [false, true] {
+                let mut out = Vec::new();
+                let mut doc_streamed = initial_streamed;
+                stream_maybe_colored(
+                    &mut out,
+                    use_color,
+                    terminator,
+                    Some(DocSeparatorArgs {
+                        doc_streamed: &mut doc_streamed,
+                        no_doc: false,
+                    }),
+                    ColorSyntax::Yaml,
+                    |sink| {
+                        sink.write_str("").map_err(StreamFailure::from)?;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    out.is_empty(),
+                    "no-output render wrote separator ({use_color}, {terminator:?}, {initial_streamed}): {out:?}"
+                );
+                assert_eq!(
+                    doc_streamed, initial_streamed,
+                    "no-output render mutated doc_streamed ({use_color}, {terminator:?})"
+                );
+            }
+
+            // A render that emits an empty first document settles `doc_streamed` to `true`
+            // without writing a leading separator.
+            let mut out = Vec::new();
+            let mut doc_streamed = false;
+            stream_maybe_colored(
+                &mut out,
+                use_color,
+                terminator,
+                Some(DocSeparatorArgs {
+                    doc_streamed: &mut doc_streamed,
+                    no_doc: false,
+                }),
+                ColorSyntax::Yaml,
+                |sink| {
+                    sink.write_str("").map_err(StreamFailure::from)?;
+                    sink.write_result_terminator(terminator)
+                        .map_err(StreamFailure::from)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                doc_streamed,
+                "first empty result did not set doc_streamed ({use_color}, {terminator:?})"
+            );
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                terminator.as_str(),
+                "({use_color}, {terminator:?})"
+            );
+
+            // A render that emits an empty result settles the separator on its terminator.
+            let mut out = Vec::new();
+            let mut doc_streamed = true;
+            stream_maybe_colored(
+                &mut out,
+                use_color,
+                terminator,
+                Some(DocSeparatorArgs {
+                    doc_streamed: &mut doc_streamed,
+                    no_doc: false,
+                }),
+                ColorSyntax::Yaml,
+                |sink| {
+                    sink.write_str("").map_err(StreamFailure::from)?;
+                    sink.write_result_terminator(terminator)
+                        .map_err(StreamFailure::from)
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{expected_sep}{}", terminator.as_str()),
+                "({use_color}, {terminator:?})"
+            );
+
+            // A failing writer while settling `---` reports a write error.
+            let mut doc_streamed = true;
+            let err = stream_maybe_colored(
+                &mut FailingWriter,
+                use_color,
+                terminator,
+                Some(DocSeparatorArgs {
+                    doc_streamed: &mut doc_streamed,
+                    no_doc: false,
+                }),
+                ColorSyntax::Yaml,
+                |sink| {
+                    sink.write_str("1").map_err(StreamFailure::from)?;
+                    sink.write_result_terminator(terminator)
+                        .map_err(StreamFailure::from)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Write error",
+                "({use_color}, {terminator:?})"
+            );
+        }
     }
 
     /// #2706: a write followed by a *static* navigation is split into the write and the steps
