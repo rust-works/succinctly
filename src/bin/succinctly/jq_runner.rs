@@ -6624,7 +6624,10 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
             // records, each printed when the run reaches where the reader met it, as jq's main loop
             // prints it between the values it reads.
             let mut notes = notes.into_iter().peekable();
-            for (start, end) in values {
+            let batch_eligible = values.len() >= 2 && slurped.is_none() && !use_identity_fast_path;
+            let mut primary_batch: Option<LazyBatch> = None;
+            let mut primary_batch_limit = LAZY_BATCH_FIRST_BYTES;
+            for (span_idx, &(start, end)) in values.iter().enumerate() {
                 if !finished.next_input(args.on_error, &mut sink, &mut had_output, &mut last_output)
                 {
                     run_stopped = true;
@@ -6681,7 +6684,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 // below jq's 256 parse depth limit). On a hit we write directly and
                 // skip `JsonIndex::build` + `jq_input_depth_fault`; on a decline or
                 // repeated-key object we pass the scan result into
-                // `evaluate_m2_fast_path` so late-failing docs are never scanned twice.
+                // `evaluate_m2_fast_path_cursor` so late-failing docs are never scanned twice.
                 let pre_canonical_scan = if expr.is_identity()
                     && can_json_fast_path
                     && !args.sort_keys
@@ -6709,101 +6712,138 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                     None
                 };
 
+                // Multi-document primary-route batching: amortize `JsonIndex::build` and
+                // `jq_input_depth_fault` across a contiguous run of separated NDJSON documents
+                // instead of building and dropping an index per record.
+                let batched_cursor = if batch_eligible {
+                    let need_new = primary_batch.as_ref().map_or(true, |b| span_idx >= b.end);
+                    if need_new {
+                        drop(primary_batch.take());
+                        held_index = None;
+                        let batch =
+                            LazyBatch::build_primary(raw, &values, span_idx, primary_batch_limit);
+                        primary_batch_limit =
+                            (primary_batch_limit.saturating_mul(2)).min(LAZY_BATCH_MAX_BYTES);
+                        primary_batch = Some(batch);
+                    }
+                    primary_batch
+                        .as_ref()
+                        .and_then(|b| b.root_cursor(raw, span_idx))
+                } else {
+                    None
+                };
+
                 // #7537: a document of 4 GiB or more (a slurp of that much included) is indexed
                 // like any other unless it holds more than 2^31 values; #7425: one no index can
                 // hold is read into a tree without one, and the program runs on the tree. Its
                 // index is boxed, so every other document carries a pointer here and builds its
                 // own in place below.
-                let long_index = if JsonIndex::can_index(json_bytes.len()) {
+                let single_index = if batched_cursor.is_some() {
                     None
                 } else {
-                    // A previous window's last index is given back before this one is built.
-                    held_index = None;
-                    Some(JsonIndex::try_build(json_bytes).map(Box::new))
-                };
-                if let Some(None) = long_index {
-                    let at = ErrorAt::Fixed(locator.at(end));
-                    evaluate_unindexable_document(
-                        json_bytes,
-                        &expr,
-                        &context,
-                        &at,
-                        &mut sink,
-                        &output_config,
-                        &mut |sink, result| {
-                            had_output = true;
-                            let stop = route_write_error(
-                                sink,
-                                &mut out,
-                                || at.resolve(),
-                                |o| write_output_owned_value(o, &result, &output_config),
-                            )?;
-                            if !stop {
-                                observe_exit_status(args.exit_status, &mut last_output, || {
-                                    result.is_truthy()
-                                });
-                            }
-                            Ok(!stop)
-                        },
-                    )?;
-                    if let Some(code) = sink.halted() {
-                        out.flush()?;
-                        return Ok(halt_exit_code(code, open_failed));
-                    }
-                    continue;
-                }
-
-                // Slow path: build index and evaluate expression
-                let index = match long_index.flatten() {
-                    None => RunIndex::build(json_bytes, &mut held_index, is_last_value),
-                    Some(index) => RunIndex::of_built(*index, &mut held_index, is_last_value),
-                };
-                // #5497: jq's parser refuses a document past its depth limit before any filter
-                // runs, and reads nothing after it, this file or any later one.
-                let source = if slurped.is_some() {
-                    jq::InputSource::Slurped
-                } else {
-                    jq::InputSource::Stream
-                };
-                if let Some(message) =
-                    jq::jq_input_depth_fault(json_bytes, index.bp(), source, || {
-                        if let Some((_, origin)) = &window_place {
-                            // Where the window starts in jq's input, which reads the files as one stream.
-                            advance_position(*origin, &raw[..start])
-                        } else {
-                            jq_stream_position(&raw_inputs, idx, start)
+                    let long_index = if JsonIndex::can_index(json_bytes.len()) {
+                        None
+                    } else {
+                        // A previous window's last index is given back before this one is built.
+                        held_index = None;
+                        Some(JsonIndex::try_build(json_bytes).map(Box::new))
+                    };
+                    if let Some(None) = long_index {
+                        let at = ErrorAt::Fixed(locator.at(end));
+                        evaluate_unindexable_document(
+                            json_bytes,
+                            &expr,
+                            &context,
+                            &at,
+                            &mut sink,
+                            &output_config,
+                            &mut |sink, result| {
+                                had_output = true;
+                                let stop = route_write_error(
+                                    sink,
+                                    &mut out,
+                                    || at.resolve(),
+                                    |o| write_output_owned_value(o, &result, &output_config),
+                                )?;
+                                if !stop {
+                                    observe_exit_status(args.exit_status, &mut last_output, || {
+                                        result.is_truthy()
+                                    });
+                                }
+                                Ok(!stop)
+                            },
+                        )?;
+                        if let Some(code) = sink.halted() {
+                            out.flush()?;
+                            return Ok(halt_exit_code(code, open_failed));
                         }
-                    })
-                {
-                    // #6465: that position and column are counted over the substituted text; where
-                    // the substitution changed the stream, jq's parser read the originals.
-                    let reworded = if let Some(reread) = &reread {
-                        // #6920: the file read again, where a window was substituted.
-                        window_substituted.then(|| reread.stream_fault()).flatten()
-                    } else {
-                        originals
-                            .iter()
-                            .any(Option::is_some)
-                            .then(|| {
-                                jq::jq_stream_fault(parser_chunks(&raw_inputs, &originals), 1, 0)
-                            })
-                            .flatten()
+                        continue;
+                    }
+
+                    // Slow path: build index and evaluate expression
+                    let index = match long_index.flatten() {
+                        None => RunIndex::build(json_bytes, &mut held_index, is_last_value),
+                        Some(index) => RunIndex::of_built(*index, &mut held_index, is_last_value),
                     };
-                    let message = reworded
-                        .filter(|read| jq::is_jq_depth_fault(read))
-                        .unwrap_or(message);
-                    // #6628: a slurp joined the documents, so the position is that of the files
-                    // read again as one stream, and the fault is the first jq meets there (stdin
-                    // and a pipe cannot be read again, and keep the bare message).
-                    let message = if source == jq::InputSource::Slurped {
-                        reread_stream_fault(&files).unwrap_or(message)
+                    // #5497: jq's parser refuses a document past its depth limit before any filter
+                    // runs, and reads nothing after it, this file or any later one.
+                    let source = if slurped.is_some() {
+                        jq::InputSource::Slurped
                     } else {
-                        message
+                        jq::InputSource::Stream
                     };
-                    sink.report_parse_error(&message);
-                    run_stopped = true;
-                    break 'files;
-                }
+                    if let Some(message) =
+                        jq::jq_input_depth_fault(json_bytes, index.bp(), source, || {
+                            if let Some((_, origin)) = &window_place {
+                                // Where the window starts in jq's input, which reads the files as one stream.
+                                advance_position(*origin, &raw[..start])
+                            } else {
+                                jq_stream_position(&raw_inputs, idx, start)
+                            }
+                        })
+                    {
+                        // #6465: that position and column are counted over the substituted text; where
+                        // the substitution changed the stream, jq's parser read the originals.
+                        let reworded = if let Some(reread) = &reread {
+                            // #6920: the file read again, where a window was substituted.
+                            window_substituted.then(|| reread.stream_fault()).flatten()
+                        } else {
+                            originals
+                                .iter()
+                                .any(Option::is_some)
+                                .then(|| {
+                                    jq::jq_stream_fault(
+                                        parser_chunks(&raw_inputs, &originals),
+                                        1,
+                                        0,
+                                    )
+                                })
+                                .flatten()
+                        };
+                        let message = reworded
+                            .filter(|read| jq::is_jq_depth_fault(read))
+                            .unwrap_or(message);
+                        // #6628: a slurp joined the documents, so the position is that of the files
+                        // read again as one stream, and the fault is the first jq meets there (stdin
+                        // and a pipe cannot be read again, and keep the bare message).
+                        let message = if source == jq::InputSource::Slurped {
+                            reread_stream_fault(&files).unwrap_or(message)
+                        } else {
+                            message
+                        };
+                        sink.report_parse_error(&message);
+                        run_stopped = true;
+                        break 'files;
+                    }
+                    Some(index)
+                };
+                let doc_cursor = match batched_cursor {
+                    Some(cursor) => cursor,
+                    None => single_index
+                        .as_ref()
+                        .expect("single_index built when batched_cursor is None")
+                        .root(json_bytes),
+                };
                 // #1576: the M2 fast path, mirroring `yq_runner.rs`'s own
                 // (`can_use_m2_streaming`/`GenericResult::stream_json`) but
                 // scoped to jq's own atomicity contract for array
@@ -6830,10 +6870,9 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                         .color_output
                         .then_some(&output_config.color_scheme);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        evaluate_m2_fast_path(
-                            json_bytes,
+                        evaluate_m2_fast_path_cursor(
+                            doc_cursor,
                             &expr,
-                            &index,
                             &mut sink,
                             &mut out,
                             json_indent,
@@ -6923,10 +6962,9 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 // regardless.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut field_scratch: Vec<PreparedField<'_>> = Vec::new();
-                    evaluate_bytes_streaming(
-                        json_bytes,
+                    evaluate_bytes_streaming_cursor(
+                        doc_cursor,
                         &expr,
-                        &index,
                         &at,
                         &mut sink,
                         &mut |sink, result| {
@@ -17385,6 +17423,50 @@ impl LazyBatch {
         }
     }
 
+    /// Primary-route batch builder: extends [`Self::build`] with exact per-span
+    /// root-position verification and a single batch-wide `jq_input_depth_fault`
+    /// check. Falls back to per-document indexing (`indexed: None`) if any span
+    /// fails alignment or if the batch exceeds jq's parse-depth bound.
+    fn build_primary(
+        text: &[u8],
+        spans: &[(usize, usize)],
+        first: usize,
+        max_bytes: usize,
+    ) -> Self {
+        let mut batch = Self::build(text, spans, first, max_bytes);
+        if let Some(indexed) = &batch.indexed {
+            let covered = &text[indexed.text_start..indexed.text_end];
+            let aligned = indexed.roots.iter().enumerate().all(|(i, &bp_pos)| {
+                let cursor = JsonCursor::from_bp_position(&indexed.index, covered, bp_pos);
+                cursor.text_position() == Some(spans[first + i].0 - indexed.text_start)
+            });
+            let depth_ok = aligned
+                && jq::jq_input_depth_fault(
+                    covered,
+                    indexed.index.bp(),
+                    jq::InputSource::Stream,
+                    || (1, 0),
+                )
+                .is_none();
+            if !depth_ok {
+                batch.indexed = None;
+            }
+        }
+        batch
+    }
+
+    /// Root cursor for `spans[at]` inside this batch's shared index, or `None`
+    /// when this batch has no shared index.
+    #[inline]
+    fn root_cursor<'a>(&'a self, text: &'a [u8], at: usize) -> Option<JsonCursor<'a>> {
+        let indexed = self.indexed.as_ref()?;
+        Some(JsonCursor::from_bp_position(
+            &indexed.index,
+            &text[indexed.text_start..indexed.text_end],
+            indexed.roots[at - self.first],
+        ))
+    }
+
     /// The document `spans[at]`, which this batch covers, converted as
     /// [`Delimiters::SerdeValidated`] converts a document indexed on its own; `None` when the
     /// batch has no index of its own.
@@ -22318,10 +22400,9 @@ fn colored_stream_safe(json: &[u8]) -> bool {
 /// (the real writer, not the `FmtWriter` wrapping it) until that one result
 /// is known good.
 #[allow(clippy::too_many_arguments)] // one caller, one gate (`can_json_fast_path`); a struct would hide the 1:1 relationship each param has to a specific CLI flag.
-fn evaluate_m2_fast_path<'a, W: Write>(
-    json_bytes: &'a [u8],
+fn evaluate_m2_fast_path_cursor<'a, W: Write>(
+    cursor: JsonCursor<'a>,
     expr: &jq::Expr,
-    index: &JsonIndex,
     sink: &mut ErrorSink,
     out: &mut W,
     indent: IndentSpec,
@@ -22333,7 +22414,6 @@ fn evaluate_m2_fast_path<'a, W: Write>(
     last_output: &mut Option<OwnedValue>,
     pre_canonical_scan: Option<succinctly::json::light::PreCanonicalScan<'a>>,
 ) -> Result<bool> {
-    let cursor = index.root(json_bytes);
     if let Some(pre_scan) = pre_canonical_scan {
         if color.is_none() && expr.is_identity() {
             let mut writer = FmtWriter::new(out);
@@ -22480,15 +22560,13 @@ fn evaluate_m2_fast_path<'a, W: Write>(
 /// `on_value` returns `false` to stop the generator. `sink` is passed *into*
 /// it rather than captured, so this function can keep its own `&mut` for the
 /// control arms below -- the same shape `evaluate_input_streaming` uses.
-fn evaluate_bytes_streaming<'a>(
-    json_bytes: &'a [u8],
+fn evaluate_bytes_streaming_cursor<'a>(
+    cursor: JsonCursor<'a>,
     expr: &jq::Expr,
-    index: &'a JsonIndex,
     at: &LazyLocation<'_, '_>,
     sink: &mut ErrorSink,
     on_value: &mut JqValueSink<'a, '_>,
 ) -> Result<()> {
-    let cursor = index.root(json_bytes);
     let mut write_err: Option<anyhow::Error> = None;
     let control = jq::eval_generic::eval_each_with_cursor_prechecked::<JqSemantics, _>(
         expr,
@@ -28812,6 +28890,52 @@ mod tests {
         }
         assert_eq!(*ends.last().unwrap(), spans.len());
         assert!(ends.len() > 1 && ends.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn primary_batch_verifies_alignment_and_depth() {
+        // Normal separated NDJSON stream: primary batch produces aligned root cursors.
+        let stream: String = (0..50)
+            .map(|i| format!("{{\"id\":{i},\"name\":\"user_{i}\"}}\n"))
+            .collect();
+        let spans = lazy_json_spans(&stream).expect("clean");
+        let bytes = stream.as_bytes();
+        let batch = LazyBatch::build_primary(bytes, &spans, 0, LAZY_BATCH_MAX_BYTES);
+        assert_eq!(batch.end, spans.len());
+        assert!(batch.indexed.is_some());
+        for (i, &(start, end)) in spans.iter().enumerate() {
+            let cursor = batch.root_cursor(bytes, i).expect("batched cursor");
+            let single = JsonIndex::build(&bytes[start..end]);
+            let batched_val =
+                jq::eval_generic::to_owned_cursor::<jq::JqSemantics, _>(&cursor).unwrap();
+            let single_val = jq::eval_generic::to_owned_cursor::<jq::JqSemantics, _>(
+                &single.root(&bytes[start..end]),
+            )
+            .unwrap();
+            assert_eq!(batched_val.to_json(), single_val.to_json());
+        }
+
+        // Batch containing a document past jq's parse-depth ceiling declines batching
+        // so per-document `jq_input_depth_fault` reports the exact position.
+        let deep = format!(
+            "{{\"ok\":1}}\n{}{}\n{{\"after\":2}}\n",
+            "[".repeat(300),
+            "]".repeat(300)
+        );
+        let deep_bytes = deep.as_bytes();
+        let first_end = deep.find('\n').unwrap();
+        let second_start = first_end + 1;
+        let second_end = deep[second_start..].find('\n').unwrap() + second_start;
+        let third_start = second_end + 1;
+        let third_end = deep.len() - 1;
+        let deep_spans = vec![
+            (0, first_end),
+            (second_start, second_end),
+            (third_start, third_end),
+        ];
+        let deep_batch = LazyBatch::build_primary(deep_bytes, &deep_spans, 0, LAZY_BATCH_MAX_BYTES);
+        assert!(deep_batch.indexed.is_none());
+        assert!(deep_batch.root_cursor(deep_bytes, 0).is_none());
     }
 
     /// #5854: the producer's documents, lines and end are the same with batches as without,
