@@ -25306,19 +25306,16 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             sink,
         ),
 
-        // spine 2416 (walk residue; #2428): `..` over a live node emits every
-        // node as its own cursor, so a stage after it reads `key`/`path`/
-        // `parent` as cursor properties instead of losing them to the
-        // `OwnedValue` round trip the wildcard below would take.
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
+        // spine 2416 (walk residue; #2428): `..` (and yq's `...`, #8718) over a live node
+        // emits every node as its own cursor, so a stage after it reads `key`/`path`/`parent`
+        // as cursor properties instead of losing them to the `OwnedValue` round trip the
+        // wildcard below would take.
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
             if cursor.is_some() =>
         {
-            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), None, false, sink)
-        }
-        // #8718: yq's `...` walks the live cursor tree too, yielding each mapping key cursor
-        // before its value and stopping at alias nodes just as `..` does.
-        Expr::RecursiveDescentWithKeys if cursor.is_some() => {
-            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), None, true, sink)
+            each_bare_recurse_cursor_generic::<S, V>(expr, cursor.expect("guarded"), sink)
         }
         // #3719: jq defines bare `recurse` as `recurse(.[]?)`, so the spelled-out
         // form is the same walk and takes the same cursor route. Without this it
@@ -25327,7 +25324,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::RecurseF(f))
             if cursor.is_some() && crate::jq::eval::is_structural_descent(f, None) =>
         {
-            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), None, false, sink)
+            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), None, sink)
         }
         // #3867: and `recurse(.[]?; cond)` for a `cond` that yields at most one value
         // -- the owned walk's `walk_descendants_gated`, without materializing the
@@ -25337,7 +25334,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::RecurseCond(f, cond))
             if cursor.is_some() && crate::jq::eval::is_gated_structural_descent(f, Some(cond)) =>
         {
-            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), Some(cond), false, sink)
+            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), Some(cond), sink)
         }
 
         // #3850: `path(..)`, `path(recurse)` and `path(recurse(.[]?))` stream their paths from
@@ -26623,7 +26620,31 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
 /// depth error. Children are pushed in reverse so they pop in document order,
 /// and each node's members are listed only once it has been delivered, as
 /// before, so the order of outputs and errors is unchanged.
+#[inline(never)]
+fn each_bare_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    cursor: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    each_recurse_cursor_generic_inner::<S, V>(
+        cursor,
+        None,
+        matches!(expr, Expr::RecursiveDescentWithKeys),
+        sink,
+    )
+}
+
+#[inline(never)]
 fn each_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
+    cursor: V::Cursor,
+    cond: Option<&Expr>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    each_recurse_cursor_generic_inner::<S, V>(cursor, cond, false, sink)
+}
+
+#[inline(never)]
+fn each_recurse_cursor_generic_inner<S: EvalSemantics, V: DocumentValue>(
     cursor: V::Cursor,
     cond: Option<&Expr>,
     with_keys: bool,
@@ -46675,7 +46696,7 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
         _ => None,
     }) {
         let child_detached = step_detached_origin::<S, V>(pos);
-        for (k, v) in map.iter() {
+        for (k, v) in map {
             let key_val = OwnedValue::String(k.clone().into());
             let trail = pos.trail.extend_from(key_val.clone(), &pos.node);
             children.push(PathContextPos {

@@ -6885,8 +6885,9 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
         Expr::Literal(lit) => QueryResult::Owned(literal_to_owned(lit)),
 
-        Expr::RecursiveDescent => eval_recursive_descent::<W, S>(value),
-        Expr::RecursiveDescentWithKeys => eval_recursive_descent_with_keys::<W, S>(value),
+        Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => {
+            eval_recursive_descent::<W, S>(expr, value)
+        }
 
         Expr::Paren(inner) => eval_single::<W, S>(inner, value, optional),
 
@@ -9300,10 +9301,15 @@ fn owned_object_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         .collect()
 }
 
-/// Evaluate recursive descent.
+/// Evaluate recursive descent (`..`, or yq's `...` with mapping keys, #8718).
+#[inline(never)]
 fn eval_recursive_descent<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
     value: StandardJson<'_, W>,
 ) -> QueryResult<'_, W> {
+    if matches!(expr, Expr::RecursiveDescentWithKeys) {
+        return eval_recursive_descent_with_keys::<W, S>(value);
+    }
     let mut results = Vec::new();
     match collect_recursive::<W, S>(&value, &mut results) {
         Ok(()) => QueryResult::Many(results),
@@ -9313,6 +9319,7 @@ fn eval_recursive_descent<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
 /// Evaluate yq's `...` recursive descent over an owned value, yielding each mapping key string
 /// before its value (#7069, #8718).
+#[inline(never)]
 fn eval_recursive_descent_with_keys<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'_, W>,
 ) -> QueryResult<'_, W> {
@@ -9329,12 +9336,12 @@ fn collect_owned_recursive_with_keys(value: &OwnedValue, results: &mut Vec<Owned
     results.push(value.clone());
     match value {
         OwnedValue::Array(items) => {
-            for item in items.iter() {
+            for item in items {
                 collect_owned_recursive_with_keys(item, results);
             }
         }
         OwnedValue::Object(map) => {
-            for (k, v) in map.iter() {
+            for (k, v) in map {
                 results.push(OwnedValue::String(k.clone().into()));
                 collect_owned_recursive_with_keys(v, results);
             }
@@ -60932,7 +60939,7 @@ fn rewrite_select_for_alias(
         }
         Expr::Pipe(stages) => {
             let mut cur_at: Option<Vec<Expr>> = Some(at.to_vec());
-            let mut out = Vec::with_capacity(stages.len());
+            let mut out = vec_with_capacity(stages.len());
             let last = stages.len().saturating_sub(1);
             for (idx, stage) in stages.iter().enumerate() {
                 let stage_bool = bool_ctx && idx == last;
@@ -115795,7 +115802,8 @@ fn yq_del_walk_admitted(expr: &Expr) -> bool {
         ) => true,
         Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted(n),
         Expr::Builtin(Builtin::Select(cond)) => {
-            yq_del_subexpr_admitted(cond)
+            !alias_identity::active()
+                && yq_del_subexpr_admitted(cond)
                 && !yq_condition_reads_differently_on_owned(cond, yq_owned_document::current())
         }
         Expr::Array(inner) => yq_del_subexpr_admitted(inner),
