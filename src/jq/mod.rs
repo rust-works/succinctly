@@ -297,8 +297,9 @@ pub use resolve::{
 };
 pub use stream::{StreamError, StreamStats, StreamableValue};
 pub use value::{
-    assert_value_tree_depth, field_map, format_number_jq_compat, jq_bare_float_display,
-    jq_float_is_scientific, nesting_depth_exceeded_message, ArrayIntoIter, ArrayOf, ArrayVec,
+    assert_value_tree_depth, field_map, format_i64_bytes, format_jq_bare_float_bytes,
+    format_number_jq_compat, format_u64_bytes, jq_bare_float_display, jq_float_is_scientific,
+    nesting_depth_exceeded_message, write_jq_bare_float, ArrayIntoIter, ArrayOf, ArrayVec,
     ArrayVecMut, FieldMap, FlaggedOccurrences, NumberRepr, ObjectMap, ObjectMapEntry,
     ObjectMapIntoIter, ObjectMapOf, OccupiedMapEntry, Occurrences, OwnedValue, ReindexedDoc,
     ScalarKind, SharableLiteral, SharableString, Teardown, VacantMapEntry, JQ_MAX_PRINT_DEPTH,
@@ -318,7 +319,11 @@ pub(crate) use value::index_ceiling_message;
 // detail of `format_number_jq_compat`'s fast path -- not something an
 // external caller has any use for, and not a contract worth freezing on
 // docs.rs.
-pub(crate) use value::{is_jq_canonical_number, jq_canonical_number_prefix};
+// `#[doc(hidden)] pub` so the CLI binary (`jq_runner.rs`) can share the same
+// fast path without freezing it as a documented library API on docs.rs (#2206).
+#[doc(hidden)]
+pub use value::is_jq_canonical_number;
+pub(crate) use value::jq_canonical_number_prefix;
 // `pub(crate)` (#2542): `yaml::light`'s yq-mode float formatters
 // (`format_float_with_fraction`, `format_float_yq_yaml`,
 // `format_float_yq_with`) share this exact-tie correction with

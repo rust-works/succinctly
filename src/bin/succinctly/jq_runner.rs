@@ -16,6 +16,7 @@ use succinctly::jq::document::{
     sorted_effective_keys, DistinctKeyCursors, DocumentCursor, DocumentValue, IndentSpec,
     JsonConvention, PAIRWISE_SPAN_SCAN_LIMIT,
 };
+use succinctly::jq::escape::{write_json_body_jq, write_json_body_jq_ascii};
 use succinctly::jq::eval_generic::{
     check_nesting_depth, depth_guard_panic_message, eval_with_cursor_prechecked,
     to_owned as generic_to_owned, to_owned_checked as generic_to_owned_checked, validate_cursor,
@@ -24,9 +25,10 @@ use succinctly::jq::eval_generic::{
 use succinctly::jq::utf8_document::SubstitutionEdit;
 use succinctly::jq::walk::{map_builtin_subexprs, map_pattern_subexprs, stamp_loc_file};
 use succinctly::jq::{
-    self, format_number_jq_compat, jq_bare_float_display, nonfinite_display_string, Builtin,
-    ErrorKind, EvalError, EvalErrorPayload, Expr, FieldMap, FuncDefBound, JqSemantics, JqValue,
-    MetaObject, MetaValue, OwnedValue, Param, Pattern, Program, StreamStats, MAX_VALUE_TREE_DEPTH,
+    self, format_i64_bytes, format_jq_bare_float_bytes, format_number_jq_compat, format_u64_bytes,
+    is_jq_canonical_number, nonfinite_display_string, Builtin, ErrorKind, EvalError,
+    EvalErrorPayload, Expr, FieldMap, FuncDefBound, JqSemantics, JqValue, MetaObject, MetaValue,
+    OwnedValue, Param, Pattern, Program, StreamStats, MAX_VALUE_TREE_DEPTH,
 };
 use succinctly::json::light::{preceding_gap_ok, JsonCursor, JsonString, StandardJson};
 use succinctly::json::validate::{self, ValidationError};
@@ -36,8 +38,8 @@ use super::m2_gate::can_use_m2_streaming;
 use super::{JqCommand, OnError};
 use crate::cli::jq_reader_profile::JQ_READER;
 use crate::cli::output::{
-    self, escape_json_string, escape_json_string_ascii, exit_codes, flush_then_err, ColorScheme,
-    DiagStyle, ErrorSink, InputLocation, JsonFormatOpts, LoudFlushWriter, StreamFault, Terminator,
+    self, exit_codes, flush_then_err, ColorScheme, DiagStyle, ErrorSink, InputLocation,
+    JsonFormatOpts, LoudFlushWriter, StreamFault, Terminator,
 };
 use reader_model::JQ_LINE_READS;
 
@@ -4141,6 +4143,47 @@ fn write_object_key<Out: Write, W: Clone + AsRef<[u64]>>(
 /// fix, only the non-zero-copy routes (`-a`/`-s`/`-C`, which go through
 /// `escape_json_body`'s own already-correct `uses_jq_escape_table()` check)
 /// agreed with it.
+/// Bridge a `std::io::Write` sink to `core::fmt::Write` so jq's single-definition
+/// string escapers (`write_json_body_jq` / `write_json_body_jq_ascii`) stream
+/// directly into `out` without allocating an intermediate `String`.
+struct IoFmtWriter<'a, Out: Write> {
+    out: &'a mut Out,
+    err: Option<std::io::Error>,
+}
+
+impl<Out: Write> core::fmt::Write for IoFmtWriter<'_, Out> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if let Err(e) = self.out.write_all(s.as_bytes()) {
+            self.err = Some(e);
+            return Err(core::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+/// Stream a JSON-escaped string (with surrounding `"..."`) directly into `out`
+/// with zero intermediate heap allocations.
+#[inline]
+fn write_json_string_escaped<Out: Write>(
+    out: &mut Out,
+    s: &str,
+    ascii_output: bool,
+) -> std::io::Result<()> {
+    out.write_all(b"\"")?;
+    let mut adapter = IoFmtWriter { out, err: None };
+    let res = if ascii_output {
+        write_json_body_jq_ascii(&mut adapter, s)
+    } else {
+        write_json_body_jq(&mut adapter, s)
+    };
+    if let Some(e) = adapter.err {
+        return Err(e);
+    }
+    debug_assert!(res.is_ok());
+    out.write_all(b"\"")
+}
+
 fn write_json_string_zero_copy<Out: Write>(
     out: &mut Out,
     raw: &[u8],
@@ -4152,14 +4195,7 @@ fn write_json_string_zero_copy<Out: Write>(
     if !(config.ascii_output || escaped || has_del && config.convention.uses_jq_escape_table()) {
         out.write_all(raw)?;
     } else if let Ok(decoded) = s.as_str() {
-        out.write_all(b"\"")?;
-        let text = if config.ascii_output {
-            escape_json_string_ascii(&decoded)
-        } else {
-            escape_json_string(&decoded)
-        };
-        out.write_all(text.as_bytes())?;
-        out.write_all(b"\"")?;
+        write_json_string_escaped(out, &decoded, config.ascii_output)?;
     } else {
         out.write_all(raw)?;
     }
@@ -5874,10 +5910,12 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     // rule, recorded there) and this site just reads it.
     let json_numbers = output_config.convention;
 
-    // Set up output writer
-    let mut out = LoudFlushWriter::new(super::output::JqStdout::new());
-    // One record's rendered body, reused across records (#3265).
+    // Set up output writer (64 KiB matches typical OS pipe buffer size and cuts
+    // write(2) syscalls 8x on large outputs; `--unbuffered` still flushes per record).
+    let mut out = LoudFlushWriter::with_capacity(64 * 1024, super::output::JqStdout::new());
+    // One record's rendered body and array validation stack, reused across records (#3265).
     let mut record_scratch = Vec::new();
+    let mut array_scratch: Vec<(usize, usize)> = Vec::new();
 
     // Track last output for exit status: the current top-level input's, and
     // what the inputs before it left behind (#5471).
@@ -6881,29 +6919,27 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 // when either unwinds, and the other three are plain data
                 // regardless.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut on_value =
-                        |sink: &mut ErrorSink, result: OutputItem<'_>| -> Result<bool> {
+                    let mut field_scratch: Vec<PreparedField<'_>> = Vec::new();
+                    evaluate_bytes_streaming(
+                        json_bytes,
+                        &expr,
+                        &index,
+                        &at,
+                        &mut sink,
+                        &mut |sink, result| {
                             had_output = true;
-                            // A malformed document is a data error, not an I/O
-                            // one: it belongs in jq's diagnostic channel (exit 5)
-                            // rather than aborting the process through `anyhow`
-                            // (#1194). Stop emitting results for *this* document,
-                            // but fall through to the halt check below and carry
-                            // on with the rest of the stream (#355) -- real jq
-                            // stops at the first parse error instead, which the
-                            // sink does too when jq's parser also stops on the
-                            // stream (#5576); the rest is a divergence recorded in
-                            // `docs/compliance/jq/limitations.md`.
                             let stop = route_write_error(
                                 sink,
                                 &mut out,
                                 || at.get().clone(),
                                 |o| match &result {
-                                    OutputItem::Lazy(v) => write_output_jq_value_colored(
+                                    OutputItem::Lazy(v) => write_output_jq_value_with_scratch(
                                         o,
                                         v,
                                         &output_config,
                                         &mut record_scratch,
+                                        &mut field_scratch,
+                                        &mut array_scratch,
                                         color_streams,
                                     ),
                                     OutputItem::Owned(v) => {
@@ -6922,14 +6958,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                                 });
                             }
                             Ok(!stop)
-                        };
-                    evaluate_bytes_streaming(
-                        json_bytes,
-                        &expr,
-                        &index,
-                        &at,
-                        &mut sink,
-                        &mut on_value,
+                        },
                     )
                 }));
                 match outcome {
@@ -7051,10 +7080,12 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
         seq_tail_handed_on = !run_stopped
             && (hand_on_seq_pipe_tail(&args) || hand_on_seq_files_tail(&args, past_open_failure));
         // #7332: the last value's index is not given back when the run ends here, see `RunIndex`; a
-        // run that goes on frees it. So is its document (#7697).
+        // run that goes on frees it. So are its document (#7697) and the raw input buffer(s).
+        drop(whole_files);
         if !seq_tail_handed_on {
             std::mem::forget(held_index);
             std::mem::forget(held_document);
+            std::mem::forget(raw_inputs);
         }
     }
     if !lazy_path_taken || seq_tail_handed_on {
@@ -7562,10 +7593,20 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                     );
                 }
             }
+            // Caller ends the process on return (see `run_jq` contract, #5673): skip recursively
+            // dropping the materialized input DOM right before `exit()`.
+            std::mem::forget(inputs);
         }
+        std::mem::forget(locations);
     }
 
     out.flush()?;
+    // Caller ends the process on return (see `run_jq` contract, #5673): skip recursively
+    // dropping `expr` (which embeds substituted `--argjson`/`--slurpfile` literals) and
+    // scratch buffers right before `exit()`.
+    std::mem::forget(expr);
+    std::mem::forget(record_scratch);
+    std::mem::forget(array_scratch);
     Ok(jq_exit_code(
         &args,
         &sink,
@@ -22427,19 +22468,22 @@ fn evaluate_bytes_streaming<'a>(
             // and `halt`/`halt_error` sets `sink.halted()`, so checking both across that call is
             // the signal; what `on_value` reports afterwards is not.
             let reports_before = sink.report_count();
-            let values = generic_result_to_jq_values(result, cursor, at, sink);
-            let stopped = sink.report_count() != reports_before || sink.halted().is_some();
-            for value in values {
+            let mut keep_going = true;
+            emit_generic_result(result, cursor, at, sink, &mut |sink, value| {
+                if !keep_going {
+                    return;
+                }
                 match on_value(sink, value) {
                     Ok(true) => {}
-                    Ok(false) => return false,
+                    Ok(false) => keep_going = false,
                     Err(e) => {
                         write_err = Some(e);
-                        return false;
+                        keep_going = false;
                     }
                 }
-            }
-            !stopped
+            });
+            let stopped = sink.report_count() != reports_before || sink.halted().is_some();
+            keep_going && !stopped
         },
     );
     // Reported *before* any write error is surfaced, for the reason
@@ -22496,129 +22540,76 @@ fn validate_lazy_seq_cursor<Wrd: Clone + AsRef<[u64]>>(
     validate_cursor::<JqSemantics, _>(cursor)
 }
 
+#[cfg(test)]
 fn generic_result_to_jq_values<'a, W: Clone + AsRef<[u64]>>(
     result: GenericResult<StandardJson<'a, W>>,
     cursor: JsonCursor<'a, W>,
     at: &LazyLocation<'_, '_>,
     sink: &mut ErrorSink,
 ) -> Vec<OutputItem<'a, W>> {
+    let mut out = Vec::new();
+    emit_generic_result(result, cursor, at, sink, &mut |_, item| out.push(item));
+    out
+}
+
+/// Convert one `GenericResult` and hand each produced `OutputItem` directly to
+/// `on_item`, avoiding a per-element heap `Vec` allocation on the common
+/// single-output variants (`One`, `OneCursor`, `Owned`, `Lazy*`).
+fn emit_generic_result<'a, W: Clone + AsRef<[u64]>>(
+    result: GenericResult<StandardJson<'a, W>>,
+    cursor: JsonCursor<'a, W>,
+    at: &LazyLocation<'_, '_>,
+    sink: &mut ErrorSink,
+    on_item: &mut impl FnMut(&mut ErrorSink, OutputItem<'a, W>),
+) {
     match result {
         GenericResult::One(v) => match standard_json_to_jq_value(v, &cursor) {
-            Ok(jq_value) => vec![OutputItem::Lazy(jq_value)],
-            Err(e) => {
-                sink.report(DiagStyle::Jq, &e, at.get());
-                vec![]
-            }
+            Ok(jq_value) => on_item(sink, OutputItem::Lazy(jq_value)),
+            Err(e) => sink.report(DiagStyle::Jq, &e, at.get()),
         },
         // OneCursor: directly use the cursor - most memory efficient for unchanged values
-        GenericResult::OneCursor(c) => vec![OutputItem::Lazy(JqValue::Cursor(c))],
-        // Stops at the first element that fails to decode, keeping the
-        // already-converted prefix -- matching how an ordinary `error`/
-        // `break` mid-generator stops the rest of a stream elsewhere in this
-        // evaluator (#1164), not a "skip the bad one and keep going"
-        // semantic (no precedent for that at this granularity).
+        GenericResult::OneCursor(c) => on_item(sink, OutputItem::Lazy(JqValue::Cursor(c))),
         GenericResult::Many(vs) => {
-            let mut out = Vec::new();
             for v in vs {
                 match standard_json_to_jq_value(v, &cursor) {
-                    Ok(jq_value) => out.push(OutputItem::Lazy(jq_value)),
+                    Ok(jq_value) => on_item(sink, OutputItem::Lazy(jq_value)),
                     Err(e) => {
                         sink.report(DiagStyle::Jq, &e, at.get());
                         break;
                     }
                 }
             }
-            out
         }
-        // ManyCursor: same lazy-cursor efficiency as OneCursor, per element.
-        GenericResult::ManyCursor(cs) => cs
-            .into_iter()
-            .map(|c| OutputItem::Lazy(JqValue::Cursor(c)))
-            .collect(),
-        // Stays lazy all the way to output: a bare `keys_unsorted` never
-        // materializes a `Vec<String>` — `write_json`/`print_json` stream
-        // each key's raw bytes straight from `fields`. `JqValue::LazyKeysArray`
-        // is document-order-only (no sort concept in its writer), so a
-        // sorted `keys` result must never be routed there (#683) — it
-        // materializes and sorts here instead, same as eager `Keys` always
-        // did.
-        // #1385: a duplicate key would be emitted twice by a writer that
-        // streams raw key bytes with no collapse step. #1514: the rule
-        // travels with the value instead of being settled here. Probing
-        // first cost a whole extra cons-list walk, `key_str()`-decoding
-        // every field, ahead of the walk that writes the output -- 96 ns
-        // per key on `wide/10mb`, against an 87 ns/key baseline for the
-        // entire query. `LazyKeysArray`'s consumers apply the rule as they
-        // walk, which is sound because "first occurrence wins" needs no
-        // lookahead.
+        GenericResult::ManyCursor(cs) => {
+            for c in cs {
+                on_item(sink, OutputItem::Lazy(JqValue::Cursor(c)));
+            }
+        }
         GenericResult::LazyKeys {
             fields,
             sorted: false,
             collapse,
-        } => vec![OutputItem::Lazy(JqValue::LazyKeysArray {
-            fields,
-            collapse,
-        })],
+        } => on_item(
+            sink,
+            OutputItem::Lazy(JqValue::LazyKeysArray { fields, collapse }),
+        ),
         GenericResult::LazyKeys {
             fields,
             sorted: true,
             collapse,
         } => match sorted_effective_keys(&fields, collapse) {
-            Ok(keys) => {
-                vec![OutputItem::Owned(OwnedValue::Array(
+            Ok(keys) => on_item(
+                sink,
+                OutputItem::Owned(OwnedValue::Array(
                     keys.into_iter().map(OwnedValue::string).collect(),
-                ))]
-            }
-            Err(e) => {
-                sink.report(DiagStyle::Jq, &e, at.get());
-                vec![]
-            }
+                )),
+            ),
+            Err(e) => sink.report(DiagStyle::Jq, &e, at.get()),
         },
-        // Same laziness as `LazyKeys` above, for array `keys`/
-        // `keys_unsorted` (#684): `write_json`/`print_json` write the
-        // `[0,1,...,len-1]` digits directly, no `Vec<OwnedValue::Int>`.
-        GenericResult::LazyIndexRange(len) => vec![OutputItem::Lazy(JqValue::LazyIndexRange(len))],
-        // `JqValue` needs no new variant for a composed `map` chain (#724,
-        // #725): `JqValue::Array` already stores per-element cursors (its
-        // own "Phase 1 Lazy Optimization"). `drain_atomic`, not
-        // `materialize_atomic` (#2066): the latter round-trips every element
-        // through an `IndexMap`-backed `OwnedValue`, collapsing a duplicate
-        // object key inside a moved element (`sort`/`unique`/`reverse`'s own
-        // `LazySource::Cursors` #1687 case) even though `--preserve-input`'s
-        // whole point is not doing that. `drain_atomic` keeps each element's
-        // own cursor identity (or already-owned value, for a `map`-computed
-        // one), matching `ManyCursor`'s own per-element `JqValue::Cursor`
-        // mapping just above.
-        //
-        // `validate_cursor::<JqSemantics, _>(&c)` per `Cursor` element (#3156):
-        // `to_owned_cursor`'s own walk, instantiated to build nothing, so it
-        // answers exactly as `to_owned_cursor` would without the discarded
-        // whole-element copy this arm used to make. Until #3156 it called
-        // `to_owned_cursor` itself (#2066 review, #1793 regression): the
-        // exact function `lazy_elem_to_owned`'s own `Cursor` arm calls, so it re-validates
-        // everything `materialize_atomic`'s per-element walk used to --
-        // `MAX_NESTING_DEPTH` (a panic, still caught by the `catch_unwind`
-        // wrapper a few hundred lines up) *and* the malformed-member/
-        // -delimiter checks `to_owned_cursor_at_depth` also performs (an
-        // `EvalError`, not just depth). An earlier revision of this fix
-        // wrote its own depth-only walk, satisfying the depth-panic-timing
-        // invariant (`catch_unwind`'s own comment: "out's writer is never
-        // mid-record when the stack unwinds") but not the delimiter one --
-        // review found live: `map(.)` on `[1, {"bad": xyz123}]` printed a
-        // garbled `[1,{"bad":` prefix to stdout before erroring, instead of
-        // nothing, because delimiter validation had moved to `print_json`'s
-        // own `Cursor` arm, which runs *while* writing. Reusing
-        // `to_owned_cursor` wholesale closes that gap by construction rather
-        // than by re-deriving its checks a second time -- which
-        // `validate_cursor` keeps, since it is that same walk.
-        //
-        // Every cursor is validated here, a jq-mode `[a, b, ...]`'s included
-        // (#3856): its nodes are not walked when it is built, so this is
-        // where they are read.
+        GenericResult::LazyIndexRange(len) => {
+            on_item(sink, OutputItem::Lazy(JqValue::LazyIndexRange(len)));
+        }
         GenericResult::LazySeq(seq) => {
-            // #5306: `group_by`'s groups print from the document as they stand, each node a
-            // cursor: they were validated when the groups were cut, so there is nothing to
-            // decode and nothing left to fail.
             if let Some(groups) = seq.plain_groups() {
                 let groups = groups
                     .into_iter()
@@ -22626,17 +22617,10 @@ fn generic_result_to_jq_values<'a, W: Clone + AsRef<[u64]>>(
                         JqValue::Array(group.iter().copied().map(JqValue::Cursor).collect())
                     })
                     .collect();
-                return vec![OutputItem::Lazy(JqValue::Array(groups))];
+                on_item(sink, OutputItem::Lazy(JqValue::Array(groups)));
+                return;
             }
             match seq.drain_atomic() {
-                // All-or-nothing, matching `materialize_atomic`'s own atomicity
-                // contract ("real jq's array construction is all-or-nothing:
-                // `[1,2,"x"]|map(.+1)` prints nothing to stdout, only the stderr
-                // diagnostic") -- one `Result`, not a partial `JqValue::Array` of
-                // whatever converted before the first bad element (#2066 review:
-                // an earlier revision's `break`-and-fall-through shape printed an
-                // empty `[]` for a single-element failing array instead of
-                // suppressing it entirely).
                 Ok(elems) => {
                     let converted: Result<Vec<JqValue<'_, W>>, EvalError> = elems
                         .into_iter()
@@ -22648,31 +22632,17 @@ fn generic_result_to_jq_values<'a, W: Clone + AsRef<[u64]>>(
                         })
                         .collect();
                     match converted {
-                        Ok(out) => vec![OutputItem::Lazy(JqValue::Array(out))],
-                        Err(e) => {
-                            sink.report(DiagStyle::Jq, &e, at.get());
-                            vec![]
-                        }
+                        Ok(out) => on_item(sink, OutputItem::Lazy(JqValue::Array(out))),
+                        Err(e) => sink.report(DiagStyle::Jq, &e, at.get()),
                     }
                 }
-                Err(jq::Control::Error(e)) => {
-                    sink.report(DiagStyle::Jq, &e, at.get());
-                    vec![]
-                }
+                Err(jq::Control::Error(e)) => sink.report(DiagStyle::Jq, &e, at.get()),
                 Err(jq::Control::Break(label)) => {
                     sink.report_break(DiagStyle::Jq, &label, at.get());
-                    vec![]
                 }
-                Err(jq::Control::Halt(code)) => {
-                    sink.request_halt(code);
-                    vec![]
-                }
+                Err(jq::Control::Halt(code)) => sink.request_halt(code),
             }
         }
-        // #4044: an object holding document nodes prints each one from the
-        // source, validated up front like a `LazySeq` element, so a node that
-        // fails to decode keeps stdout empty (all-or-nothing, as `jq` builds
-        // the object before printing any of it).
         GenericResult::LazyObject(obj) => {
             let entries = obj.into_entries();
             let mut map: FieldMap<JqValue<'_, W>> = FieldMap::with_capacity(entries.len());
@@ -22689,45 +22659,39 @@ fn generic_result_to_jq_values<'a, W: Clone + AsRef<[u64]>>(
                     }
                     Err(e) => {
                         sink.report(DiagStyle::Jq, &e, at.get());
-                        return vec![];
+                        return;
                     }
                 }
             }
-            vec![OutputItem::Lazy(JqValue::Object(map.into()))]
+            on_item(sink, OutputItem::Lazy(JqValue::Object(map.into())));
         }
-        GenericResult::None => vec![],
-        GenericResult::Error(e) => {
-            sink.report(DiagStyle::Jq, &e, at.get());
-            vec![]
+        GenericResult::None => {}
+        GenericResult::Error(e) => sink.report(DiagStyle::Jq, &e, at.get()),
+        GenericResult::Owned(v) => on_item(sink, OutputItem::Owned(v)),
+        GenericResult::ManyOwned(vs) => {
+            for v in vs {
+                on_item(sink, OutputItem::Owned(v));
+            }
         }
-        GenericResult::Owned(v) => vec![OutputItem::Owned(v)],
-        GenericResult::ManyOwned(vs) => vs.into_iter().map(OutputItem::Owned).collect(),
-        GenericResult::Break(label) => {
-            sink.report_break(DiagStyle::Jq, &label, at.get());
-            vec![]
-        }
-        // `halt`/`halt_error` (#791): not a diagnostic, so no `sink.report*`
-        // call — `request_halt` records the exit code for the loop above to
-        // short-circuit on, without touching `hit`/`report_count`.
-        GenericResult::Halt(code) => {
-            sink.request_halt(code);
-            vec![]
-        }
-        // The outputs already produced no longer vanish behind the failure
-        // (#400, #494). Each one is admitted as it stands, not rebuilt through
-        // `JqValue::from_owned`, which panics past `MAX_VALUE_TREE_DEPTH`: these can be
-        // built by an ordinary recursive `def` now (#1371), and the writer bounds their depth.
+        GenericResult::Break(label) => sink.report_break(DiagStyle::Jq, &label, at.get()),
+        GenericResult::Halt(code) => sink.request_halt(code),
         GenericResult::Partial(vs, jq::Control::Error(e)) => {
             sink.report(DiagStyle::Jq, &e, at.get());
-            vs.into_iter().map(OutputItem::Owned).collect()
+            for v in vs {
+                on_item(sink, OutputItem::Owned(v));
+            }
         }
         GenericResult::Partial(vs, jq::Control::Break(label)) => {
             sink.report_break(DiagStyle::Jq, &label, at.get());
-            vs.into_iter().map(OutputItem::Owned).collect()
+            for v in vs {
+                on_item(sink, OutputItem::Owned(v));
+            }
         }
         GenericResult::Partial(vs, jq::Control::Halt(code)) => {
             sink.request_halt(code);
-            vs.into_iter().map(OutputItem::Owned).collect()
+            for v in vs {
+                on_item(sink, OutputItem::Owned(v));
+            }
         }
     }
 }
@@ -22948,11 +22912,33 @@ fn write_output_jq_value<Out: Write, Wrd: Clone + AsRef<[u64]>>(
 /// this record through `print_json` rather than materializing it: the
 /// caller has proved the record's document is one the two give the same
 /// bytes for (`colored_stream_safe`, #5415).
+#[cfg(test)]
 fn write_output_jq_value_colored<Out: Write, Wrd: Clone + AsRef<[u64]>>(
     out: &mut Out,
     value: &JqValue<'_, Wrd>,
     config: &OutputConfig,
     scratch: &mut Vec<u8>,
+    stream_color: bool,
+) -> Result<()> {
+    write_output_jq_value_with_scratch(
+        out,
+        value,
+        config,
+        scratch,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        stream_color,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_output_jq_value_with_scratch<'a, Out: Write, Wrd: Clone + AsRef<[u64]>>(
+    out: &mut Out,
+    value: &JqValue<'a, Wrd>,
+    config: &OutputConfig,
+    scratch: &mut Vec<u8>,
+    field_scratch: &mut Vec<PreparedField<'a>>,
+    array_scratch: &mut Vec<(usize, usize)>,
     stream_color: bool,
 ) -> Result<()> {
     // Raw-output string, if any -- resolved and NUL-checked before
@@ -23033,9 +23019,18 @@ fn write_output_jq_value_colored<Out: Write, Wrd: Clone + AsRef<[u64]>>(
     // `write_terminator` stays on `out`, so `--unbuffered` still flushes
     // once per record.
     scratch.clear();
+    field_scratch.clear();
+    array_scratch.clear();
     let written = (|| {
         if !is_raw_record(&as_str, config) {
-            render_json_body(scratch, value, config, stream_color)?;
+            render_json_body(
+                scratch,
+                value,
+                config,
+                stream_color,
+                field_scratch,
+                array_scratch,
+            )?;
         }
         if write_output_raw_prologue(out, as_str, config)? {
             return Ok(());
@@ -23047,6 +23042,12 @@ fn write_output_jq_value_colored<Out: Write, Wrd: Clone + AsRef<[u64]>>(
     // including one that rendered most of a large record and then failed.
     if scratch.capacity() > MAX_RETAINED_RECORD_SCRATCH {
         *scratch = Vec::new();
+    }
+    if field_scratch.capacity() > 4096 {
+        *field_scratch = Vec::new();
+    }
+    if array_scratch.capacity() > 4096 {
+        *array_scratch = Vec::new();
     }
     written
 }
@@ -23103,33 +23104,14 @@ const MAX_RETAINED_RECORD_SCRATCH: usize = 8 << 20;
 /// [`write_output_jq_value`]'s JSON body, rendered into the empty `out`
 /// with no prologue or terminator. It can fail after rendering part of the
 /// body, which is why it renders into a buffer rather than stdout (#3265).
-fn render_json_body<Wrd: Clone + AsRef<[u64]>>(
+fn render_json_body<'a, Wrd: Clone + AsRef<[u64]>>(
     out: &mut Vec<u8>,
-    value: &JqValue<'_, Wrd>,
+    value: &JqValue<'a, Wrd>,
     config: &OutputConfig,
     stream_color: bool,
+    field_scratch: &mut Vec<PreparedField<'a>>,
+    array_scratch: &mut Vec<(usize, usize)>,
 ) -> Result<()> {
-    // `JqCompat` uses the jq-compatible formatter (reformats numbers); a
-    // source-preserving convention uses the preserve formatter (keeps the
-    // original number format).
-    //
-    // #2874: stays a static `if` over two monomorphised `print_json`
-    // instantiations rather than a `&dyn LiteralFormatter`. This is the
-    // default `-c` route -- the hottest path in the binary -- and a vtable
-    // call in its per-scalar inner loop is not something to buy for tidiness
-    // (#2603/#595: `[profile.release]` is pinned to cgu=1 + fat LTO because
-    // this path is sensitive to codegen alone).
-    //
-    // #2662: `ascii_output` joins `sort_keys`/`color_output` on the
-    // materialize side here -- `print_json` streams structural + scalar
-    // bytes directly with no escaping hook of its own, where `format_json`
-    // (used by the `else` arm below) already threads `ascii: config.
-    // ascii_output` through `JsonFormatOpts`. Materializing *this one
-    // value* to reuse that existing, already-correct escaping is far
-    // cheaper than teaching `print_json`'s recursive walk a second escaping
-    // mode, and still validates only the value being printed, not the rest
-    // of the document -- the same "materializes what it reads" rule this
-    // issue is generalizing to `-S`/`-C` above.
     if writes_lazily(config) {
         if config.convention.preserves_source_values() {
             print_json(
@@ -23138,8 +23120,8 @@ fn render_json_body<Wrd: Clone + AsRef<[u64]>>(
                 &PreserveFormatter,
                 config,
                 0,
-                &mut Vec::new(),
-                &mut Vec::new(),
+                field_scratch,
+                array_scratch,
                 None,
             )?;
         } else {
@@ -23149,26 +23131,20 @@ fn render_json_body<Wrd: Clone + AsRef<[u64]>>(
                 &JqCompatFormatter,
                 config,
                 0,
-                &mut Vec::new(),
-                &mut Vec::new(),
+                field_scratch,
+                array_scratch,
                 None,
             )?;
         }
     } else if stream_color && streams_colored(config) {
-        // #5415: `-C` renders the uncolored text the same way, with a NaN
-        // spelled as `NAN_COLOR_MARKER` for the colorizer, and the caller
-        // colors it as it copies the record out. The old route built an
-        // `OwnedValue` of the whole record and two whole-output `String`s.
-        // Never under `--preserve-input` (`stream_color` is false there):
-        // that convention echoes number text the old route re-rendered.
         print_json(
             out,
             value,
             &NanMarkingFormatter(JqCompatFormatter),
             config,
             0,
-            &mut Vec::new(),
-            &mut Vec::new(),
+            field_scratch,
+            array_scratch,
             None,
         )?;
     } else {
@@ -23430,22 +23406,45 @@ use std::borrow::Cow;
 
 /// Trait for formatting JSON literals (scalars).
 ///
-/// This separates the concern of how to format individual values from the
-/// structural concerns of printing arrays, objects, and handling indentation.
+/// Streams formatted bytes directly into `out` so canonical numbers, integers,
+/// and floats avoid temporary per-scalar `String` allocations.
 trait LiteralFormatter {
-    /// Format a raw number from source JSON bytes.
-    fn format_raw_number<'a>(&self, raw: &'a [u8]) -> Cow<'a, str>;
+    /// Format a raw number from source JSON bytes (kept for unit tests).
+    #[cfg(test)]
+    fn format_raw_number<'a>(&self, raw: &'a [u8]) -> Cow<'a, str> {
+        let mut buf = Vec::new();
+        let _ = self.write_raw_number(&mut buf, raw);
+        Cow::Owned(String::from_utf8(buf).expect("formatted number is ASCII"))
+    }
 
-    /// Format a computed floating-point number.
-    fn format_float(&self, f: f64) -> String;
+    /// Write a raw number from source JSON bytes directly into `out`.
+    fn write_raw_number<Out: Write>(&self, out: &mut Out, raw: &[u8]) -> std::io::Result<()>;
 
-    /// Format a computed integer.
-    fn format_int(&self, i: i64) -> String;
+    /// Write a computed floating-point number directly into `out`.
+    fn write_float<Out: Write>(&self, out: &mut Out, f: f64) -> std::io::Result<()>;
+
+    /// Write a computed integer directly into `out`.
+    fn write_int<Out: Write>(&self, out: &mut Out, i: i64) -> std::io::Result<()> {
+        let mut buf = [0u8; 20];
+        out.write_all(format_i64_bytes(i, &mut buf))
+    }
 
     /// Whether a NaN is spelled `NAN_COLOR_MARKER` (#5415). A constant per
     /// formatter, so the uncolored printers compile it away.
     fn marks_nan(&self) -> bool {
         false
+    }
+}
+
+/// Write a computed `f64` using jq's bare-float or nonfinite display rule directly
+/// into `out` with zero heap allocations.
+#[inline]
+fn write_jq_float<Out: Write>(out: &mut Out, f: f64) -> std::io::Result<()> {
+    if f.is_finite() {
+        let mut buf = [0u8; 48];
+        out.write_all(format_jq_bare_float_bytes(f, &mut buf))
+    } else {
+        out.write_all(nonfinite_display_string::<JqSemantics>(f).as_bytes())
     }
 }
 
@@ -23457,68 +23456,32 @@ trait LiteralFormatter {
 struct JqCompatFormatter;
 
 impl LiteralFormatter for JqCompatFormatter {
-    fn format_raw_number<'a>(&self, raw: &'a [u8]) -> Cow<'a, str> {
+    #[inline]
+    fn write_raw_number<Out: Write>(&self, out: &mut Out, raw: &[u8]) -> std::io::Result<()> {
+        // Fast path: an already-canonical RFC 8259 integer/decimal (no exponent,
+        // no redundant leading zeros, no `0.000000x` scientific cutoff) echoes
+        // verbatim with zero allocation and a single inline pass (#2206).
+        if is_jq_canonical_number(raw) {
+            return out.write_all(raw);
+        }
         // The semi-index scanner accepts number *spans* more leniently than
         // RFC 8259 (leading zeros, multiple decimal points -- #966).
-        // Sanitize via the same fallback every other "raw bytes -> number"
-        // conversion in this crate uses, instead of echoing invalid text
-        // verbatim and producing invalid JSON output.
         if !validate::is_valid_number(raw) {
-            return Cow::Owned(match OwnedValue::from_number_bytes::<JqSemantics>(raw) {
-                OwnedValue::Int(i) => self.format_int(i),
-                OwnedValue::Float(f) => self.format_float(f),
-                // A leading-dot span (`.5`, `-.5`) is jq-lenient-but-not-
-                // RFC-8259 (#1171): `from_number_bytes` preserves its
-                // spelling as a `NumberLiteral` here instead of degrading
-                // to a plain `Float` (needed so trailing zeros survive,
-                // `.500` -> `0.500` not `0.5`), so route it through the
-                // same jq-compat reformatting a strictly-valid span gets
-                // below via the literal's own text (identical to `raw`
-                // for this shape) rather than falling into the `_` catch
-                // -all and printing `null`.
+            return match OwnedValue::from_number_bytes::<JqSemantics>(raw) {
+                OwnedValue::Int(i) => self.write_int(out, i),
+                OwnedValue::Float(f) => self.write_float(out, f),
                 OwnedValue::NumberLiteral(_, literal) => {
-                    format_number_jq_compat(literal.as_bytes())
+                    out.write_all(format_number_jq_compat(literal.as_bytes()).as_bytes())
                 }
-                _ => "null".to_string(),
-            });
+                _ => out.write_all(b"null"),
+            };
         }
-        // A source literal that overflows to +/-Infinity (e.g. `1e400`) goes
-        // through `format_number_jq_compat` like any other literal (#1087):
-        // it already special-cases a non-finite input via
-        // `format_overflow_literal_mantissa`, giving jq's own mantissa-
-        // preserving renormalized text (`1e400` -> `1E+400`) -- confirmed
-        // live against jq 1.7.1, where `1e400 | .` (identity, no
-        // computation) echoes `1E+400`, not `null` or `DBL_MAX` text; only
-        // an actual *computed* Infinity (`format_float` below) gets the
-        // `DBL_MAX` substitution. RFC 8259's grammar has no NaN spelling,
-        // so no *valid* span reaching this line is a NaN; jq's own `nan`/
-        // `sNaN12` words (#2877) are not `is_valid_number` and take the
-        // sanitizing arm above, where `from_number_bytes` reads them as a
-        // bare `Float` and `format_float` prints jq's `null`.
-        Cow::Owned(format_number_jq_compat(raw))
+        out.write_all(format_number_jq_compat(raw).as_bytes())
     }
 
-    fn format_float(&self, f: f64) -> String {
-        // A computed Infinity (`infinite`, an arithmetic overflow) has no
-        // source literal to echo, so it renders jq's own `DBL_MAX` text
-        // instead of `null` (#1087, confirmed live against jq 1.7.1: `null |
-        // infinite` is `1.7976931348623157e+308`, not `null`). NaN has no
-        // such fallback text in real jq either and stays `null`. Reuses
-        // #1075's `nonfinite_display_string` (the same NaN-vs-Infinity split
-        // already pinned for jq's *text*-format path) rather than a fourth
-        // hand-rolled copy of the same two branches. #2456: the finite arm
-        // used to be a bare `format!("{f}")`, which never switches to
-        // scientific notation past jq's own threshold -- `jq_bare_float_display`
-        // is the same formatter `OwnedValue::to_json` uses.
-        if f.is_finite() {
-            jq_bare_float_display(f)
-        } else {
-            nonfinite_display_string::<JqSemantics>(f).to_string()
-        }
-    }
-
-    fn format_int(&self, i: i64) -> String {
-        format!("{i}")
+    #[inline]
+    fn write_float<Out: Write>(&self, out: &mut Out, f: f64) -> std::io::Result<()> {
+        write_jq_float(out, f)
     }
 }
 
@@ -23528,40 +23491,17 @@ impl LiteralFormatter for JqCompatFormatter {
 struct PreserveFormatter;
 
 impl LiteralFormatter for PreserveFormatter {
-    fn format_raw_number<'a>(&self, raw: &'a [u8]) -> Cow<'a, str> {
-        // #2874: this used to be a hand-rolled `from_utf8`/lossy match,
-        // which is what `String::from_utf8_lossy` already is -- same
-        // `Cow::Borrowed`-when-valid behaviour, so no allocation is added on
-        // this (hot, default `-c`) path. That one call is now the single
-        // spelling of "echo the source number span verbatim" shared with
-        // `jq::stream::real_output_finite_literal`, which is the same call
-        // plus `.into_owned()` for its `fn(&[u8]) -> String` signature.
-        //
-        // Two siblings deliberately stay distinct rather than being churned
-        // onto it: `output::format_json_impl`'s `JqPreserveInput` arm
-        // already holds a `Box<str>`, so its echo is the infallible
-        // `literal.to_string()`; and `json::light::write_json_number`'s
-        // source-preserving arm writes into a `core::fmt::Write` and so
-        // *errors* on invalid UTF-8 where these allocate a lossy
-        // replacement -- it cannot build a `Cow` without changing that
-        // signature.
-        String::from_utf8_lossy(raw)
-    }
-
-    fn format_float(&self, f: f64) -> String {
-        // Same split as `JqCompatFormatter::format_float` above (#1087, and
-        // #2456's finite-arm fix): a computed Infinity has no source literal
-        // for preserve mode to keep either, so both formatters need the
-        // identical jq-real-output rule here, not just the jq_compat one.
-        if f.is_finite() {
-            jq_bare_float_display(f)
-        } else {
-            nonfinite_display_string::<JqSemantics>(f).to_string()
+    #[inline]
+    fn write_raw_number<Out: Write>(&self, out: &mut Out, raw: &[u8]) -> std::io::Result<()> {
+        if raw.is_ascii() {
+            return out.write_all(raw);
         }
+        out.write_all(String::from_utf8_lossy(raw).as_bytes())
     }
 
-    fn format_int(&self, i: i64) -> String {
-        format!("{i}")
+    #[inline]
+    fn write_float<Out: Write>(&self, out: &mut Out, f: f64) -> std::io::Result<()> {
+        write_jq_float(out, f)
     }
 }
 
@@ -23572,22 +23512,22 @@ impl LiteralFormatter for PreserveFormatter {
 struct NanMarkingFormatter<F>(F);
 
 impl<F: LiteralFormatter> LiteralFormatter for NanMarkingFormatter<F> {
-    fn format_raw_number<'a>(&self, raw: &'a [u8]) -> Cow<'a, str> {
-        // No NaN reaches here: `colored_stream_safe` hands a document with a NaN word in it
-        // to the old route, and a computed NaN is a `Float` or, in an owned tree, a literal
-        // `print_owned_json` reads from its repr.
-        self.0.format_raw_number(raw)
+    #[inline]
+    fn write_raw_number<Out: Write>(&self, out: &mut Out, raw: &[u8]) -> std::io::Result<()> {
+        self.0.write_raw_number(out, raw)
     }
 
-    fn format_float(&self, f: f64) -> String {
+    #[inline]
+    fn write_float<Out: Write>(&self, out: &mut Out, f: f64) -> std::io::Result<()> {
         if f.is_nan() {
-            return output::NAN_COLOR_MARKER.to_string();
+            return out.write_all(output::NAN_COLOR_MARKER.as_bytes());
         }
-        self.0.format_float(f)
+        self.0.write_float(out, f)
     }
 
-    fn format_int(&self, i: i64) -> String {
-        self.0.format_int(i)
+    #[inline]
+    fn write_int<Out: Write>(&self, out: &mut Out, i: i64) -> std::io::Result<()> {
+        self.0.write_int(out, i)
     }
 
     fn marks_nan(&self) -> bool {
@@ -24006,11 +23946,62 @@ fn stream_document(
 /// (`compact` plus the three strings it gates) -- one group, not
 /// `#[allow(clippy::too_many_arguments)]`'s usual `scratch`/`array_scratch`
 /// situation of independent buffers that only look related.
+/// Static newline + indentation tables so pretty-printing writes `\n` + indent
+/// in a single `write_all` call with zero heap allocations at any depth.
+const NL_SPACES: &[u8; 65] = b"\n                                                                ";
+const SPACES: &[u8; 64] = b"                                                                ";
+const NL_TABS: &[u8; 65] = b"\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+const TABS: &[u8; 64] = b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+
+/// Write `\n` followed by `indent` repeated `level` times with zero heap allocations.
+#[inline]
+fn write_newline_indent<Out: Write>(
+    out: &mut Out,
+    indent: &str,
+    level: usize,
+) -> std::io::Result<()> {
+    let unit = indent.as_bytes();
+    if level == 0 || unit.is_empty() {
+        return out.write_all(b"\n");
+    }
+    let total = unit.len() * level;
+    if unit[0] == b' ' {
+        if total <= SPACES.len() {
+            return out.write_all(&NL_SPACES[..=total]);
+        }
+        out.write_all(NL_SPACES)?;
+        let mut rem = total - SPACES.len();
+        while rem > 0 {
+            let chunk = rem.min(SPACES.len());
+            out.write_all(&SPACES[..chunk])?;
+            rem -= chunk;
+        }
+        Ok(())
+    } else if unit[0] == b'\t' {
+        if total <= TABS.len() {
+            return out.write_all(&NL_TABS[..=total]);
+        }
+        out.write_all(NL_TABS)?;
+        let mut rem = total - TABS.len();
+        while rem > 0 {
+            let chunk = rem.min(TABS.len());
+            out.write_all(&TABS[..chunk])?;
+            rem -= chunk;
+        }
+        Ok(())
+    } else {
+        out.write_all(b"\n")?;
+        for _ in 0..level {
+            out.write_all(unit)?;
+        }
+        Ok(())
+    }
+}
+
 struct JsonContainerLayout<'a> {
     compact: bool,
-    separator: &'a str,
-    next_indent: &'a str,
-    current_indent: &'a str,
+    indent: &'a str,
+    level: usize,
 }
 
 fn write_json_container<Out, I, T>(
@@ -24028,33 +24019,25 @@ where
     let (open, close) = brackets;
     let JsonContainerLayout {
         compact,
-        separator,
-        next_indent,
-        current_indent,
+        indent,
+        level,
     } = *layout;
     if len == 0 {
         out.write_all(&[open, close])?;
         return Ok(());
     }
     out.write_all(&[open])?;
-    if !compact {
-        out.write_all(separator.as_bytes())?;
-    }
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             out.write_all(b",")?;
-            if !compact {
-                out.write_all(separator.as_bytes())?;
-            }
         }
         if !compact {
-            out.write_all(next_indent.as_bytes())?;
+            write_newline_indent(out, indent, level + 1)?;
         }
         write_item(out, item)?;
     }
     if !compact {
-        out.write_all(separator.as_bytes())?;
-        out.write_all(current_indent.as_bytes())?;
+        write_newline_indent(out, indent, level)?;
     }
     out.write_all(&[close])?;
     Ok(())
@@ -24176,37 +24159,25 @@ where
     // implicitly enabling `--compact-output`"; #7605). jq 1.7.1 printed it compactly, which
     // #3155 had pinned on every route. `format_json` (`output.rs`) reads the same flag.
     let compact = config.compact;
-    let indent = &config.indent_string;
-    let current_indent = if compact {
-        String::new()
-    } else {
-        indent.repeat(level)
-    };
-    let next_indent = if compact {
-        String::new()
-    } else {
-        indent.repeat(level + 1)
-    };
-    let separator = if compact { "" } else { "\n" };
+    let indent = config.indent_string.as_str();
     let space_after_colon = if compact { "" } else { " " };
     let container_layout = JsonContainerLayout {
         compact,
-        separator,
-        next_indent: &next_indent,
-        current_indent: &current_indent,
+        indent,
+        level,
     };
 
     match value {
         JqValue::Null => out.write_all(b"null")?,
         JqValue::Bool(true) => out.write_all(b"true")?,
         JqValue::Bool(false) => out.write_all(b"false")?,
-        JqValue::Int(n) => out.write_all(formatter.format_int(*n).as_bytes())?,
-        JqValue::Float(f) => out.write_all(formatter.format_float(*f).as_bytes())?,
+        JqValue::Int(n) => formatter.write_int(out, *n)?,
+        JqValue::Float(f) => formatter.write_float(out, *f)?,
         JqValue::RawNumber(bytes) => {
-            out.write_all(formatter.format_raw_number(bytes).as_bytes())?;
+            formatter.write_raw_number(out, bytes)?;
         }
         JqValue::NumberLiteral(literal) => {
-            out.write_all(formatter.format_raw_number(literal.as_bytes()).as_bytes())?;
+            formatter.write_raw_number(out, literal.as_bytes())?;
         }
         JqValue::Cursor(c) => {
             use succinctly::json::light::StandardJson;
@@ -24229,8 +24200,8 @@ where
                 // print as the value they stand for, never as a spelling
                 // (#3034) -- the `JqValue::Float` arm above.
                 StandardJson::Number(n) => match n.bridge_value() {
-                    Some(f) => out.write_all(formatter.format_float(f).as_bytes())?,
-                    None => out.write_all(formatter.format_raw_number(n.raw_bytes()).as_bytes())?,
+                    Some(f) => formatter.write_float(out, f)?,
+                    None => formatter.write_raw_number(out, n.raw_bytes())?,
                 },
                 StandardJson::String(s) => {
                     // Zero-copy optimization when the source span needs no
@@ -24347,14 +24318,12 @@ where
                             out.write_all(b"]")?;
                         } else {
                             out.write_all(b"[")?;
-                            out.write_all(separator.as_bytes())?;
                             for i in base..array_scratch.len() {
                                 let (bp, value_start) = array_scratch[i];
                                 if i > base {
                                     out.write_all(b",")?;
-                                    out.write_all(separator.as_bytes())?;
                                 }
-                                out.write_all(next_indent.as_bytes())?;
+                                write_newline_indent(out, indent, level + 1)?;
                                 let child_value = JqValue::Cursor(frame.cursor(bp));
                                 let known_text_pos =
                                     (value_start != usize::MAX).then_some(value_start);
@@ -24369,8 +24338,7 @@ where
                                     known_text_pos,
                                 )?;
                             }
-                            out.write_all(separator.as_bytes())?;
-                            out.write_all(current_indent.as_bytes())?;
+                            write_newline_indent(out, indent, level)?;
                             out.write_all(b"]")?;
                         }
                         array_scratch.truncate(base);
@@ -24550,14 +24518,14 @@ where
                         };
 
                         out.write_all(b"{")?;
-                        out.write_all(separator.as_bytes())?;
                         for i in 0..count {
                             let field = scratch[base + i];
                             if i > 0 {
                                 out.write_all(b",")?;
-                                out.write_all(separator.as_bytes())?;
                             }
-                            out.write_all(next_indent.as_bytes())?;
+                            if !compact {
+                                write_newline_indent(out, indent, level + 1)?;
+                            }
                             write_object_key(out, &frame, &field, config, space_after_colon)?;
                             let child_value = JqValue::Cursor(frame.cursor(field.value_bp));
                             // #1643: `value_start` was already resolved by
@@ -24577,8 +24545,9 @@ where
                                 known_text_pos,
                             )?;
                         }
-                        out.write_all(separator.as_bytes())?;
-                        out.write_all(current_indent.as_bytes())?;
+                        if !compact {
+                            write_newline_indent(out, indent, level)?;
+                        }
                         out.write_all(b"}")?;
                         // Hand this object's slots back to the shared stack.
                         // Without it the buffer would keep every field of
@@ -24606,14 +24575,7 @@ where
             }
         }
         JqValue::String(s) => {
-            out.write_all(b"\"")?;
-            let escaped = if config.ascii_output {
-                escape_json_string_ascii(s)
-            } else {
-                escape_json_string(s)
-            };
-            out.write_all(escaped.as_bytes())?;
-            out.write_all(b"\"")?;
+            write_json_string_escaped(out, s, config.ascii_output)?;
         }
         JqValue::Array(arr) => {
             write_json_container(
@@ -24649,14 +24611,8 @@ where
                 (b'{', b'}'),
                 &container_layout,
                 |out, (k, v)| {
-                    out.write_all(b"\"")?;
-                    let escaped = if config.ascii_output {
-                        escape_json_string_ascii(k)
-                    } else {
-                        escape_json_string(k)
-                    };
-                    out.write_all(escaped.as_bytes())?;
-                    out.write_all(b"\":")?;
+                    write_json_string_escaped(out, k, config.ascii_output)?;
+                    out.write_all(b":")?;
                     out.write_all(space_after_colon.as_bytes())?;
                     // #3909: as the array arm above.
                     if let Some(span) = echoable_span(v, config, level + 1) {
@@ -24746,7 +24702,6 @@ where
                 out.write_all(b"]")?;
             } else {
                 out.write_all(b"[")?;
-                out.write_all(separator.as_bytes())?;
                 // See the compact branch above for why the iterator is kept
                 // alive past the loop (#1194).
                 let mut keys = DistinctKeyCursors::new(fields, *collapse);
@@ -24754,36 +24709,20 @@ where
                 for (i, (key, key_cursor)) in keys.by_ref().enumerate() {
                     if i > 0 {
                         out.write_all(b",")?;
-                        out.write_all(separator.as_bytes())?;
                     }
                     doc_text = Some(key_cursor.text());
-                    out.write_all(next_indent.as_bytes())?;
+                    write_newline_indent(out, indent, level + 1)?;
                     let SJ::String(k) = key else {
-                        // Reachable, and the reason this raise comes after
-                        // the `[` is rendered: the check above it is the
-                        // O(1) `unpaired_tail` one, which catches `{invalid}`
-                        // but says nothing about a key's *type*. Catching
-                        // that before the bracket would need a second walk
-                        // over every key, on a path `scripts/perf-guard.py`
-                        // pins -- so it is caught here instead, after the
-                        // bracket is already out. Raising still beats the
-                        // `[,"b"]` this used to print at exit 0 (#1194); see
-                        // `docs/compliance/jq/limitations.md`.
                         return Err(MalformedJsonError::new(EvalError::malformed_json_text(
                             key_cursor.text(),
                         ))
                         .into());
                     };
-                    // Zero-copy optimization when the source span needs no
-                    // re-encoding under jq's own escape convention -- see
-                    // `write_json_string_zero_copy`'s own doc comment
-                    // (#2591/#2592) for the raw-DEL-byte exception.
                     let (raw, escaped, has_del) = k.raw_and_escaped();
                     write_json_string_zero_copy(out, raw, escaped, has_del, k, config)?;
                 }
                 bail_if_keys_malformed(&keys, doc_text)?;
-                out.write_all(separator.as_bytes())?;
-                out.write_all(current_indent.as_bytes())?;
+                write_newline_indent(out, indent, level)?;
                 out.write_all(b"]")?;
             }
         }
@@ -24791,6 +24730,7 @@ where
         // `Vec<OwnedValue::Int>`/child `JqValue`s ever built, just ASCII
         // digits written straight to `out` (#684).
         JqValue::LazyIndexRange(len) => {
+            let mut num_buf = [0u8; 20];
             if *len == 0 {
                 out.write_all(b"[]")?;
             } else if compact {
@@ -24799,22 +24739,19 @@ where
                     if i > 0 {
                         out.write_all(b",")?;
                     }
-                    write!(out, "{i}")?;
+                    out.write_all(format_u64_bytes(i as u64, &mut num_buf))?;
                 }
                 out.write_all(b"]")?;
             } else {
                 out.write_all(b"[")?;
-                out.write_all(separator.as_bytes())?;
                 for i in 0..*len {
                     if i > 0 {
                         out.write_all(b",")?;
-                        out.write_all(separator.as_bytes())?;
                     }
-                    out.write_all(next_indent.as_bytes())?;
-                    write!(out, "{i}")?;
+                    write_newline_indent(out, indent, level + 1)?;
+                    out.write_all(format_u64_bytes(i as u64, &mut num_buf))?;
                 }
-                out.write_all(separator.as_bytes())?;
-                out.write_all(current_indent.as_bytes())?;
+                write_newline_indent(out, indent, level)?;
                 out.write_all(b"]")?;
             }
         }
@@ -24890,24 +24827,12 @@ where
     // implicitly enabling `--compact-output`"; #7605). jq 1.7.1 printed it compactly, which
     // #3155 had pinned on every route. `format_json` (`output.rs`) reads the same flag.
     let compact = config.compact;
-    let indent = &config.indent_string;
-    let current_indent = if compact {
-        String::new()
-    } else {
-        indent.repeat(level)
-    };
-    let next_indent = if compact {
-        String::new()
-    } else {
-        indent.repeat(level + 1)
-    };
-    let separator = if compact { "" } else { "\n" };
+    let indent = config.indent_string.as_str();
     let space_after_colon = if compact { "" } else { " " };
     let container_layout = JsonContainerLayout {
         compact,
-        separator,
-        next_indent: &next_indent,
-        current_indent: &current_indent,
+        indent,
+        level,
     };
 
     match value {
@@ -24917,8 +24842,8 @@ where
         OwnedValue::Null => out.write_all(b"null")?,
         OwnedValue::Bool(true) => out.write_all(b"true")?,
         OwnedValue::Bool(false) => out.write_all(b"false")?,
-        OwnedValue::Int(n) => out.write_all(formatter.format_int(*n).as_bytes())?,
-        OwnedValue::Float(f) => out.write_all(formatter.format_float(*f).as_bytes())?,
+        OwnedValue::Int(n) => formatter.write_int(out, *n)?,
+        OwnedValue::Float(f) => formatter.write_float(out, *f)?,
         // The `_` on the repr is load-bearing -- see this function's doc.
         //
         // A computed NaN is a literal whose text is `null` and whose repr says
@@ -24929,17 +24854,10 @@ where
             out.write_all(output::NAN_COLOR_MARKER.as_bytes())?;
         }
         OwnedValue::NumberLiteral(_, literal) => {
-            out.write_all(formatter.format_raw_number(literal.as_bytes()).as_bytes())?;
+            formatter.write_raw_number(out, literal.as_bytes())?;
         }
         OwnedValue::String(s) => {
-            out.write_all(b"\"")?;
-            let escaped = if config.ascii_output {
-                escape_json_string_ascii(s)
-            } else {
-                escape_json_string(s)
-            };
-            out.write_all(escaped.as_bytes())?;
-            out.write_all(b"\"")?;
+            write_json_string_escaped(out, s, config.ascii_output)?;
         }
         OwnedValue::Array(arr) => {
             write_json_container(
@@ -24959,14 +24877,8 @@ where
                 (b'{', b'}'),
                 &container_layout,
                 |out, (k, v)| {
-                    out.write_all(b"\"")?;
-                    let escaped = if config.ascii_output {
-                        escape_json_string_ascii(k)
-                    } else {
-                        escape_json_string(k)
-                    };
-                    out.write_all(escaped.as_bytes())?;
-                    out.write_all(b"\":")?;
+                    write_json_string_escaped(out, k, config.ascii_output)?;
+                    out.write_all(b":")?;
                     out.write_all(space_after_colon.as_bytes())?;
                     print_owned_json(out, v, formatter, config, level + 1)
                 },
@@ -35706,5 +35618,21 @@ mod lines_past_u32_tests_7472 {
         assert_eq!(above.per_value().capacity(), plain.capacity());
         assert_eq!(above.per_value().get(0), Some((0, SEED as u64 + 1)));
         assert_eq!(above.per_value().get(1000), Some((0, SEED as u64 + 1002)));
+    }
+
+    #[test]
+    fn write_newline_indent_matches_repeat_across_widths_and_depths() {
+        for indent in ["", " ", "  ", "    ", "\t", "->"] {
+            for level in [0, 1, 2, 16, 40, 70] {
+                let mut got = Vec::new();
+                write_newline_indent(&mut got, indent, level).unwrap();
+                let want = format!("\n{}", indent.repeat(level));
+                assert_eq!(
+                    String::from_utf8(got).unwrap(),
+                    want,
+                    "indent={indent:?} level={level}"
+                );
+            }
+        }
     }
 }

@@ -190,8 +190,20 @@ macro_rules! define_escape_scanner {
             #[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
             #[inline(always)]
             pub(crate) fn x86(bytes: &[u8], start: usize) -> usize {
+                if start >= bytes.len() {
+                    return bytes.len();
+                }
+                let rem = bytes.len() - start;
+                if rem < 16 {
+                    return scalar(bytes, start);
+                }
                 #[cfg(any(test, feature = "std"))]
                 {
+                    if rem < 32 {
+                        // SAFETY: SSE2 is the x86_64 baseline.
+                        return unsafe { sse2(bytes, start) }
+                            .map_or(bytes.len(), |off| start + off);
+                    }
                     dispatch(bytes, start, super::avx2_enabled())
                 }
                 // No runtime detection without std: SSE2 is the x86_64 baseline.
@@ -417,6 +429,62 @@ define_escape_scanner! {
 #[inline(always)]
 pub fn find_json_escape(bytes: &[u8], start: usize) -> usize {
     json_escape::find(bytes, start)
+}
+
+/// NEON match mask for jq's JSON escape predicate (`"`, `\`, `< 0x20`, or `0x7f` DEL).
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "broadword-yaml"),
+    not(feature = "scalar-yaml")
+))]
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn json_jq_neon_mask(chunk: uint8x16_t) -> uint8x16_t {
+    vorrq_u8(json_neon_mask(chunk), vceqq_u8(chunk, vdupq_n_u8(0x7F)))
+}
+
+/// AVX2 match mask for jq's JSON escape predicate (`"`, `\`, `< 0x20`, or `0x7f` DEL).
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "scalar-yaml"),
+    any(test, feature = "std")
+))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn json_jq_avx2_mask(chunk: __m256i) -> __m256i {
+    _mm256_or_si256(
+        json_avx2_mask(chunk),
+        _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(0x7F)),
+    )
+}
+
+/// SSE2 match mask for jq's JSON escape predicate (`"`, `\`, `< 0x20`, or `0x7f` DEL).
+#[cfg(all(target_arch = "x86_64", not(feature = "scalar-yaml")))]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn json_jq_sse2_mask(chunk: __m128i) -> __m128i {
+    _mm_or_si128(
+        json_sse2_mask(chunk),
+        _mm_cmpeq_epi8(chunk, _mm_set1_epi8(0x7F)),
+    )
+}
+
+define_escape_scanner! {
+    /// jq JSON string escape scanner (`"`, `\`, `< 0x20`, or `0x7f` DEL).
+    mod json_escape_jq;
+    scalar: |b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7F;
+    neon_mask: json_jq_neon_mask;
+    avx2_mask: json_jq_avx2_mask;
+    sse2_mask: json_jq_sse2_mask;
+}
+
+/// Find the next jq-escapable JSON byte in `bytes` at or after `start`.
+///
+/// Matches `"`, `\`, C0 controls (`< 0x20`), and DEL (`0x7f`) — the exact byte
+/// set escaped by [`crate::jq::escape::write_json_body_jq`].
+#[inline(always)]
+pub fn find_json_escape_jq(bytes: &[u8], start: usize) -> usize {
+    json_escape_jq::find(bytes, start)
 }
 
 // ---- Carriage-return existence scan -----------------------------------------
@@ -2260,6 +2328,48 @@ mod tests {
                     assert_eq!(super::super::byte_ef::dispatch(c0_sample, 0, true), 38);
                 }
             }
+        }
+
+        #[test]
+        fn find_json_escape_jq_matches_scalar_across_lengths_and_del() {
+            let reference = |bytes: &[u8], start: usize| -> usize {
+                for (i, &b) in bytes.iter().enumerate().skip(start) {
+                    if b == b'"' || b == b'\\' || b < 0x20 || b == 0x7F {
+                        return i;
+                    }
+                }
+                bytes.len()
+            };
+            for len in [0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 97] {
+                let plain = vec![b'a'; len];
+                assert_eq!(
+                    super::super::find_json_escape_jq(&plain, 0),
+                    len,
+                    "plain len={len}"
+                );
+                assert_eq!(
+                    super::super::find_json_escape_jq(&plain, len + 5),
+                    len,
+                    "past-end len={len}"
+                );
+                for special in [b'"', b'\\', 0x00, 0x08, 0x0C, b'\n', 0x1F, 0x7F] {
+                    for pos in [0, len / 2, len.saturating_sub(1)] {
+                        if pos >= len {
+                            continue;
+                        }
+                        let mut buf = vec![b'x'; len];
+                        buf[pos] = special;
+                        assert_eq!(
+                            super::super::find_json_escape_jq(&buf, 0),
+                            reference(&buf, 0),
+                            "len={len} pos={pos} special=0x{special:02x}"
+                        );
+                    }
+                }
+            }
+            // Non-ASCII bytes (>= 0x80) must never trigger jq's escape scan.
+            let utf8 = "café naïve — emoji 🚀 repeated café naïve — emoji 🚀".as_bytes();
+            assert_eq!(super::super::find_json_escape_jq(utf8, 0), utf8.len());
         }
     }
 }

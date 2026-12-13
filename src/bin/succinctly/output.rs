@@ -681,6 +681,11 @@ impl<W: Write> LoudFlushWriter<W> {
     pub fn new(inner: W) -> Self {
         Self(BufWriter::new(inner))
     }
+
+    /// Wrap `inner` in a [`BufWriter`] sized to `capacity` bytes.
+    pub fn with_capacity(capacity: usize, inner: W) -> Self {
+        Self(BufWriter::with_capacity(capacity, inner))
+    }
 }
 
 impl<W: Write> Write for LoudFlushWriter<W> {
