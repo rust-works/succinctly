@@ -16901,8 +16901,15 @@ fn write_result<W: Write>(
         // `--unwrapScalar=false` prints the empty scalar after the header as a node, which ends a
         // line of its own, as yq's encoder does (#8201): `# c` is `# c`, an empty line (see
         // `NO_WRAPPED_EMPTY_LINE`).
-        let header_only = matches!(value, OwnedValue::Null)
-            && comments.meta().spelling() == Some("")
+        // #8790: an unwrapped empty string scalar (a tag-only document such as `# h\n!foo\n# c`,
+        // `---\n!foo\n# c`, or `. tag = "!!str"` over a textless null) writes zero body bytes too,
+        // so the header's own line break already ends it.
+        let empty_unwrapped_scalar = (matches!(value, OwnedValue::Null)
+            && comments.meta().spelling() == Some(""))
+            || (matches!(value, OwnedValue::String(s) if s.is_empty())
+                && body.is_empty()
+                && trailing.is_empty());
+        let header_only = empty_unwrapped_scalar
             && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some())
             && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
                 || NO_WRAPPED_EMPTY_LINE.with(Cell::get));

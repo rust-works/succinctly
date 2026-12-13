@@ -269,34 +269,111 @@ impl YamlIndex<Vec<u64>> {
             let _ = index.yq_header.set((0, false));
             let _ = index.yq_preamble.set((0, 0));
             index.after_bom = true;
-        } else {
-            index.foot_a_null_documents_comments(yaml);
         }
+        index.foot_a_null_documents_comments(yaml);
         Ok(index)
     }
 
-    /// #8682: a first document with no text for its `null` (a lone `&a`, `!!null`, or a `---`
-    /// behind a `%TAG`) keeps the comments yq did not set aside with the header as its *foot*
-    /// comment, as go-yaml reads them, where the parse here records them as its head.
+    /// #8682, #8751, #8790: a textless null or tag-only document (a lone `&a`, `!!null`, `!foo`,
+    /// or a `---` behind a `%TAG`, BOM, or `--header-preprocess=false`) keeps the comments below
+    /// it that yq did not set aside with the header as its *foot* comment, as go-yaml reads them,
+    /// where the parse here records them as its head.
     fn foot_a_null_documents_comments(&mut self, yaml: &[u8]) {
-        if self
-            .comments
-            .get(&FIRST_DOCUMENT_BP)
-            .map_or(true, |c| c.head.is_empty())
-            || !YamlCursor::new(self, yaml, FIRST_DOCUMENT_BP).is_null_without_text()
-        {
+        if self.comments.is_empty() {
             return;
         }
-        let header_end = YamlCursor::new(self, yaml, FIRST_DOCUMENT_BP).header_end();
-        let Some(comments) = self.comments.get_mut(&FIRST_DOCUMENT_BP) else {
-            return;
-        };
-        let ahead = comments
-            .head
-            .partition_point(|&(start, _)| (start as usize) < header_end);
-        let mut foot = comments.head.split_off(ahead);
-        foot.append(&mut comments.foot);
-        comments.foot = foot;
+        let cut_at_marker = self.after_bom;
+        let mut next_doc = self.bp().first_child(0);
+        while let Some(doc_bp) = next_doc {
+            next_doc = self.bp().next_sibling(doc_bp);
+            if self.empty_document_end(doc_bp) == Some(EmptyDocument::MadeUp) {
+                continue;
+            }
+            let Some(existing) = self.comments.get(&doc_bp) else {
+                continue;
+            };
+            if existing.head.is_empty() && existing.foot.is_empty() {
+                continue;
+            }
+            if !YamlCursor::new(self, yaml, doc_bp).is_null_without_text() {
+                continue;
+            }
+            let prop_start = self.property_start(doc_bp);
+            // Non-first documents without properties (e.g. a bare `---` between documents) keep
+            // the parser's own boundary placement (#5053).
+            if doc_bp != FIRST_DOCUMENT_BP && prop_start.is_none() {
+                continue;
+            }
+            let split_at = if doc_bp == FIRST_DOCUMENT_BP {
+                let header_end = YamlCursor::new(self, yaml, doc_bp).header_end();
+                // #8790: after a BOM or `--header-preprocess=false` (`header_end == 0`), a comment
+                // block above a property (`# h\n\n&a\n# c`) stays on the head while comments below
+                // the property move to the foot.
+                prop_start.map_or(header_end, |prop| header_end.max(prop))
+            } else {
+                prop_start.unwrap_or(0)
+            };
+            let Some(comments) = self.comments.get_mut(&doc_bp) else {
+                continue;
+            };
+            // #8790: on a non-first textless document with properties (`a: 1\n---\n# h\n!foo\n# c`),
+            // any comment line recorded before the property is not part of its foot or head.
+            if let Some(prop) = prop_start.filter(|_| doc_bp != FIRST_DOCUMENT_BP) {
+                comments.foot.retain(|&(start, _)| (start as usize) >= prop);
+                let first_real = comments
+                    .foot
+                    .iter()
+                    .position(|&(start, end)| start < end)
+                    .unwrap_or(comments.foot.len());
+                if first_real > 0 {
+                    comments.foot.drain(..first_real);
+                }
+            }
+            let ahead = comments
+                .head
+                .partition_point(|&(start, _)| (start as usize) < split_at);
+            if ahead < comments.head.len() {
+                let moved = comments.head.split_off(ahead);
+                // Preserve blank lines between moved blocks using the same empty-range sentinel
+                // `(start, start)` that `Parser::mark_blank_runs_in_pending` uses (#5052, #8682,
+                // #8790).
+                let mut foot = Vec::with_capacity(moved.len() * 2 + comments.foot.len());
+                let mut prev_end: Option<usize> = None;
+                for (start, end) in moved {
+                    if prev_end.is_some_and(|pe| {
+                        super::light::blank_line_between_head_lines(
+                            yaml,
+                            pe,
+                            start as usize,
+                            cut_at_marker,
+                        )
+                    }) {
+                        foot.push((start, start));
+                    }
+                    foot.push((start, end));
+                    prev_end = Some(end as usize);
+                }
+                if let (Some(pe), Some(&(first_start, first_end))) =
+                    (prev_end, comments.foot.first())
+                {
+                    if first_start < first_end
+                        && super::light::blank_line_between_head_lines(
+                            yaml,
+                            pe,
+                            first_start as usize,
+                            cut_at_marker,
+                        )
+                    {
+                        foot.push((first_start, first_start));
+                    }
+                }
+                foot.append(&mut comments.foot);
+                comments.foot = foot;
+            }
+            if doc_bp != FIRST_DOCUMENT_BP {
+                comments.head.clear();
+            }
+        }
     }
 
     /// [`build_yq`](Self::build_yq) for YAML text whose UTF-8 byte-order mark the caller dropped
@@ -317,6 +394,7 @@ impl YamlIndex<Vec<u64>> {
         // No slurped lines to leave out of `line` and `column`: yq counts every line of the text (#6762).
         let _ = index.yq_preamble.set((0, 0));
         index.after_bom = true;
+        index.foot_a_null_documents_comments(yaml);
         Ok(index)
     }
 

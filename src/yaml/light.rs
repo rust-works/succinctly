@@ -720,22 +720,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if !self.index.has_standalone_comments() {
             return Ok(false);
         }
-        let ranges = self.index.get_foot_comments(bp);
-        // #8682: the block moved from a textless null document's head keeps its blank lines.
-        if bp == FIRST_DOCUMENT_BP
-            && !ranges.is_empty()
-            && YamlCursor::new(self.index, self.text, bp).is_null_without_text()
-        {
-            for line in head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom()) {
-                out.write_char('\n')?;
-                if !line.is_empty() {
-                    out.write_str(indent)?;
-                    out.write_str(&line)?;
-                }
-            }
-            return Ok(true);
-        }
-        write_foot_comment_lines(out, indent, self.text, ranges)
+        write_foot_comment_lines(out, indent, self.text, self.index.get_foot_comments(bp))
     }
 
     /// [`Self::write_head_comments_at`] for a sequence item, reading both
@@ -2163,13 +2148,23 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// nothing to supply the line break and keeps the terminator too (#8664).
     pub fn is_header_only_document(&self) -> bool {
         let self_ = self.resolve_bare_seq_item();
-        self_.is_document_content()
+        if !(self_.is_document_content()
             && self_.bp_pos == FIRST_DOCUMENT_BP
-            && self_.header_end() > 0
-            && matches!(
-                self_.resolve_alias_target_cursor().unwrap_or(self_).value(),
-                YamlValue::Null
-            )
+            && self_.header_end() > 0)
+        {
+            return false;
+        }
+        let resolved = self_.resolve_alias_target_cursor().unwrap_or(self_);
+        match resolved.value() {
+            YamlValue::Null => true,
+            // #8790: a tag-only document (`!foo`, `!!str`, `&a !!str`) or an empty scalar
+            // (`""`, `''`, `|`) writes zero body bytes when unwrapped, so the header's own
+            // line break already ends the document, as for a textless `null`.
+            YamlValue::String(s) => {
+                resolved.is_textless_tagged_scalar() || s.as_str().is_ok_and(|text| text.is_empty())
+            }
+            _ => false,
+        }
     }
 
     /// The head of a document whose own sequence is the result, reordered (#4926): the verbatim
@@ -11552,11 +11547,6 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn foot_comment_raw(&self) -> Vec<String> {
-        // #8682: the block moved here from this document's head keeps its blank lines.
-        if self.bp_pos == FIRST_DOCUMENT_BP && self.is_null_without_text() {
-            let ranges = self.index.get_foot_comments(self.bp_pos);
-            return head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom());
-        }
         YamlCursor::foot_comment_raw(self)
             .map(ToString::to_string)
             .collect()
@@ -13757,7 +13747,12 @@ fn text_has_marker_line(text: &[u8]) -> bool {
 /// byte-order mark, #7084) the gap is cut where a `---` marker line starts: the block above the first
 /// document's marker and the one under it are one head there, and yq drops the blank lines after the
 /// marker where it keeps those before it.
-fn blank_line_between_head_lines(text: &[u8], from: usize, to: usize, cut_at_marker: bool) -> bool {
+pub(super) fn blank_line_between_head_lines(
+    text: &[u8],
+    from: usize,
+    to: usize,
+    cut_at_marker: bool,
+) -> bool {
     let mut upto = to;
     let mut at = from;
     while cut_at_marker && at < to {
