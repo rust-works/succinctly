@@ -7352,7 +7352,9 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
     match super::eval_generic::strip_parens(expr) {
         lit @ Expr::Literal(_) => Some(lit.clone()),
         // #8112: a variable bound outside the expression is a value, as a literal is.
-        outer @ Expr::TrackedVar(_) if reemit_outer_value(outer) => Some(outer.clone()),
+        outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) if reemit_outer_value(outer) => {
+            Some(outer.clone())
+        }
         Expr::Var(name) if scope.bound.contains(&name.as_str()) => Some(Expr::Var(name.clone())),
         // #8044: yq's `variableLoopSingleChild` (`operator_variables.go`, v4.53.3) evaluates the
         // source over the context, then the body over that same context once per source output
@@ -7740,7 +7742,7 @@ fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> b
         // #8112: a variable bound outside the stage is its value, as a literal is. Like a
         // collection it is a stage pipes have after their head (`.a as $v | .users[] | $v`), so
         // it counts only where a collection does.
-        outer @ Expr::TrackedVar(_) => arrays && reemit_outer_value(outer),
+        outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) => arrays && reemit_outer_value(outer),
         Expr::Object(entries) => entries.iter().all(|entry| {
             !matches!(entry.key, ObjectKey::Bare)
                 && match &entry.key {
@@ -7798,7 +7800,7 @@ fn key_can_reemit(key: &Expr, arrays: bool, vars: bool) -> bool {
         Expr::Literal(_) => true,
         Expr::Var(_) => vars,
         // #8112: one bound outside the stage, only where a collection counts, as an interpolation.
-        outer @ Expr::TrackedVar(_) => arrays && reemit_outer_value(outer),
+        outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) => arrays && reemit_outer_value(outer),
         once if reemit_key_built_once(once) => true,
         error if reemit_key_error(error) => true,
         // #8102: only where a collection counts, as an interpolated stage does
@@ -7848,6 +7850,7 @@ fn reemit_key_union(keys: &Expr, errors: bool) -> bool {
 /// writes `k: null` to the other files in yq).
 fn reemit_outer_value(expr: &Expr) -> bool {
     matches!(expr, Expr::TrackedVar(tracked) if tracked.node.is_some())
+        || matches!(expr, Expr::DeferredVar(_))
 }
 
 /// Whether `expr` is an object, or a union of such (through parentheses and commas): the shapes
@@ -8219,7 +8222,7 @@ fn reemit_always_answers(expr: &Expr) -> bool {
     match expr {
         // A variable is one only where an `as` of the rewrite binds it (#8044).
         Expr::Literal(_) | Expr::Array(_) | Expr::Var(_) | Expr::StringInterpolation(_) => true,
-        outer @ Expr::TrackedVar(_) if reemit_outer_value(outer) => true,
+        outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) if reemit_outer_value(outer) => true,
         Expr::Error(message) => message.as_deref().map_or(true, reemit_always_answers),
         Expr::As { expr, body, .. } => reemit_always_answers(expr) && reemit_always_answers(body),
         Expr::Object(entries) => entries

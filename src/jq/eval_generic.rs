@@ -44,7 +44,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 
 use super::deferred_bind::{
-    deferred_bind_cursor, deferred_bind_reads, mentions_var, DeferredReads,
+    deferred_bind_cursor, deferred_bind_reads, deferred_bind_reads_yq, mentions_var, DeferredReads,
 };
 use super::document::{
     checked_cursors_key, checked_cursors_key_lazy, checked_member_key, child_tail_gap_ok,
@@ -16721,12 +16721,11 @@ pub(crate) fn embed_shared_for<S: EvalSemantics, C: DocumentCursor>(
     embed_table::shared_for(cursor.node_id(), cursor.document_token())
 }
 
-/// What a deferred bind holds for the node `cursor` stands at (#4036). jq mode
-/// only, like every read of the table.
+/// What a deferred bind holds for the node `cursor` stands at (#4036, #8743):
+/// filled on the first materialization of that node and shared by any later one
+/// in both jq and yq mode.
 fn embed_lazy<S: EvalSemantics, C: DocumentCursor>(cursor: &C) -> embed_table::LazyHit {
-    if S::TAG != EvalTag::Jq {
-        return embed_table::LazyHit::Absent;
-    }
+    let _ = S::TAG;
     embed_table::lazy_lookup(cursor.node_id(), cursor.document_token())
 }
 
@@ -27950,41 +27949,56 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
             return flow;
         }
     }
-    // #3856: whether the bound node may be left undecoded. Asked once per
-    // bind, and not at all for a bind in yq mode.
+    // #3856, #8743: whether the bound node may be left undecoded. Asked once
+    // per bind, in both jq and yq mode.
     //
-    // - A body that never names `$var` has no use site, so nothing is ever
+    // - A body that never reads `$var` has no use site, so nothing is ever
     //   resolved and nothing needs the value: `. as $root | .users[] | .name`
-    //   used to decode the document for a variable it never read.
+    //   and `. as $d | 1` used to decode the document for a variable they never
+    //   read.
     // - Otherwise only a subtree has a decode worth skipping (a scalar or an
     //   empty container is as cheap to decode as to describe), the node has to
     //   be one of the ambient cursor's own document, because the use site
-    //   resolves it against that cursor, and `deferred_bind_is_sound` has to
-    //   prove every read happens where one is in hand.
-    let mentions = core::cell::OnceCell::new();
-    let names_var = || *mentions.get_or_init(|| mentions_var(body, var));
+    //   resolves it against that cursor, and `deferred_bind_reads` /
+    //   `deferred_bind_reads_yq` has to prove every read happens where one is
+    //   in hand. In yq mode a detached-origin binding (`#8495`) stays eager so
+    //   its `TrackedVar` keeps `detached_origin`.
     // #7471: whether the body reads `$var` at all, answered for a whole chain of binds at once.
     let reads_var = super::eval::as_body_reads_var(body, var);
     let reads = core::cell::OnceCell::new();
-    let body_reads = || *reads.get_or_init(|| deferred_bind_reads(body, var));
+    let body_reads = || {
+        *reads.get_or_init(|| {
+            if S::TAG == EvalTag::Yq {
+                deferred_bind_reads_yq(body, var)
+            } else {
+                deferred_bind_reads(body, var)
+            }
+        })
+    };
+    // #2650: the source reads under the read-only absent-key rule and the body
+    // does not; see `eval::yq_as_source_scope`. #8495: also restore the ambient
+    // detached-origin flag before running the body, combined into one guard.
+    // Captured before `defer` so a bind entered under a detached origin (such
+    // as a root slice followed by an alias dereference that temporarily
+    // re-attaches while evaluating the source) stays eager and keeps
+    // `TrackedVar::detached_origin` (#8743).
+    let previous = node_origin::capture_as_scope::<S>();
     let defer = |bound: &V::Cursor, decode_failed: bool| {
-        S::TAG == EvalTag::Jq
-            && defer_binds_enabled()
+        defer_binds_enabled()
             && may_defer_bind(
                 bound,
                 cursor.as_ref(),
                 decode_failed,
-                || !names_var(),
-                // Asked only once `names_var` has answered yes.
-                || body_reads().is_some(),
+                || !reads_var.reads,
+                // Asked only once `reads_var.reads` is true.
+                || {
+                    !(S::TAG == EvalTag::Yq && ((previous & 2) != 0 || ambient_origin_detached()))
+                        && body_reads().is_some()
+                },
             )
     };
     let bound_any = core::cell::Cell::new(false);
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
-    // #2650: the source reads under the read-only absent-key rule and the body
-    // does not; see `eval::yq_as_source_scope`. #8495: also restore the ambient
-    // detached-origin flag before running the body, combined into one guard.
-    let previous = node_origin::capture_as_scope::<S>();
     let source_scope = super::eval::yq_as_source_scope::<S>();
     let flow = fanout_arg_each_generic_deferring::<S, V, _>(
         expr,
@@ -28043,7 +28057,10 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     bound_any.set(true);
                     #[cfg(test)]
                     DEFERRED_TAKEN.with(|n| n.set(n.get() + 1));
-                    if names_var() {
+                    // Restore read-only scope and outer detached-origin before running the body
+                    // (#2650, #8495, #8743).
+                    let _body_scope = node_origin::restore_as_scope::<S>(previous);
+                    if reads_var.reads {
                         // #4036: the first whole-node read builds the value and the
                         // rest share it, as the eager bind's entry made them. A body
                         // that only reads members never builds one, so it gets no
@@ -31134,7 +31151,7 @@ fn yq_operand_keeps_origin(operand: &Expr) -> bool {
 ///
 /// Allocation-free on purpose: this runs on *every* yq-mode pipe, and only
 /// the ones that answer `true` pay for the flattening.
-fn yq_pipe_has_union(stages: &[Expr]) -> bool {
+pub(super) fn yq_pipe_has_union(stages: &[Expr]) -> bool {
     yq_pipe_has_list_stage(stages, false)
 }
 
@@ -44607,6 +44624,7 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
         // moves the position there (or to a detached copy of its value when
         // the node is another document's).
         Expr::TrackedVar(var) => matches!(var.node, Some(BindOrigin::Node { .. })),
+        Expr::DeferredVar(_) => true,
         // spine 2416 (walk residue): the heads the walk used to refuse, all
         // stepped through `PathNode::Owned` now -- a slice (literal or
         // computed, `?` included), `getpath(p)` and recursive descent
@@ -45328,6 +45346,19 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
                     trail_overrides_cursor_path: false,
                 }),
             }
+            Ok(())
+        }
+        Expr::DeferredVar(node) => {
+            let live = |n: &PathNode<V>| match n {
+                PathNode::At(c) => Some(*c),
+                PathNode::Absent | PathNode::Owned(..) => None,
+            };
+            let anchor =
+                live(&pos.node).or_else(|| pos.trail.links().find_map(|link| live(&link.from)));
+            let Some(c) = anchor.and_then(|a| deferred_bind_cursor(node, &a)) else {
+                return Err(Control::Error(EvalError::new(DEFERRED_BIND_UNRESOLVED)));
+            };
+            out.push(path_context_root_for::<S, V>(c)?);
             Ok(())
         }
         Expr::Paren(inner) => path_context_step_generic::<S, V>(inner, pos, out),
@@ -50329,7 +50360,9 @@ pub(crate) fn path_context_needs_owned_position(exprs: &[Expr]) -> bool {
 fn step_can_yield_absent(expr: &Expr, incoming: bool) -> bool {
     match expr {
         Expr::Field(_) | Expr::Index { .. } => true,
-        Expr::Iterate | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => false,
+        Expr::Iterate
+        | Expr::DeferredVar(_)
+        | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => false,
         // `at_offset`/`at_position` land on a real document node or raise;
         // they never produce an absent position (spine 2416, walk residue).
         Expr::Builtin(Builtin::AtOffset(_) | Builtin::AtPosition(..)) => false,
@@ -50468,7 +50501,11 @@ fn head_passes_through_absent(stages: &[Expr]) -> bool {
 /// values, and end the exact regime for anything after them.
 fn path_context_stage_preserves_node(expr: &Expr) -> bool {
     match expr {
-        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::DeferredVar(_) => true,
         Expr::Builtin(Builtin::Select(_) | Builtin::Parent | Builtin::ParentN(_)) => true,
         // spine 2416 (walk residue): the position-based navigation
         // extensions emit the document node they jumped to, as a cursor, so
@@ -89826,11 +89863,11 @@ mod deferred_bind_tests_3856 {
     }
 
     /// An entry for a body that reads the node once per element counts as a
-    /// binding from its fill, not its first reuse; a yq evaluation never reads
-    /// one (#4036).
+    /// binding from its fill, not its first reuse, in both jq and yq mode
+    /// (#4036, #8743).
     #[cfg(feature = "std")]
     #[test]
-    fn sharing_entry_is_active_from_its_fill_and_jq_only_4036() {
+    fn sharing_entry_is_active_from_its_fill_4036() {
         let doc = br#"{"a":[1,2]}"#;
         let index = JsonIndex::build(doc);
         let root = index.root(doc);
@@ -89841,13 +89878,16 @@ mod deferred_bind_tests_3856 {
         drop(guard);
         assert!(!embed_table_active(), "the guard's drop empties it");
 
-        // A mode that is not jq neither fills nor reads the entry.
-        let _guard = embed_lazy_push(&root, true);
+        // yq mode shares its first materialization through the lazy entry too (#8743).
+        let guard = embed_lazy_push(&root, true);
+        assert!(!embed_table_active(), "nothing built yet");
         let one = to_owned_cursor::<YqSemantics, _>(&root).unwrap();
+        assert!(embed_table_active(), "filled by the first build");
         let two = to_owned_cursor::<YqSemantics, _>(&root).unwrap();
-        assert!(!one.shares_storage_with(&two));
-        assert!(!embed_table_active());
+        assert!(one.shares_storage_with(&two));
         assert_eq!(one, built);
+        drop(guard);
+        assert!(!embed_table_active(), "the guard's drop empties it");
     }
 
     /// Nested and shadowing entries for one node: the first build fills every
@@ -89964,6 +90004,145 @@ mod deferred_bind_tests_3856 {
                 let _ = run(doc, filter);
                 let took = DEFERRED_TAKEN.with(core::cell::Cell::get) - taken;
                 assert_eq!(took, u64::from(defers), "{filter} over {doc}");
+            }
+        }
+    }
+
+    fn run_yq(yaml: &str, filter: &str) -> Outcome {
+        use crate::jq::{parse_with_mode_and_extensions, ParserMode, YqSemantics};
+        let index = crate::yaml::YamlIndex::build_yq(yaml.as_bytes()).expect("valid yaml");
+        let cursor = index
+            .root(yaml.as_bytes())
+            .first_child()
+            .expect("a document");
+        let expr =
+            parse_with_mode_and_extensions(filter, ParserMode::Yq, true).expect("filter parses");
+        let result = eval_with_cursor_using::<YqSemantics, _>(&expr, cursor);
+        let mut out = Vec::new();
+        let control = push_generic_owned_values::<_, YqSemantics>(result, &mut out);
+        (
+            out.iter().map(OwnedValue::to_json).collect(),
+            control.map(ended),
+        )
+    }
+
+    /// #8743: in yq mode, binding the root (or any container) leaves the node
+    /// undecoded when the body never reads it or reads it lazily via cursor
+    /// navigation / metadata / length, and builds no copy for `path(.[$k])`.
+    #[cfg(feature = "std")]
+    #[test]
+    fn yq_deferred_bind_skips_copy_8743() {
+        let seq = "- 10\n- 20\n- 30\n";
+        let map = "a: 1\nb: 2\n";
+        let cases: &[(&str, &str, u64)] = &[
+            (seq, ". as $d | 1", 1),
+            (seq, ". as $d | .[1]", 1),
+            (seq, ". as $d | $d[1]", 1),
+            (seq, ". as $d | 1 as $k | path(.[$k])", 1),
+            (seq, ". as $d | ($d | length)", 1),
+            (seq, ". as $d | ($d | line)", 1),
+            (seq, ". as $d | ($d | path)", 1),
+            (seq, ". as $d | ($d[1] | [path, key, line, column])", 1),
+            (seq, ". as $d | 1 as $d | $d", 1),
+            (seq, ". as $d | $d as $e | $e[1]", 2),
+            (map, ". as $d | 1", 1),
+            (map, ". as $d | .missing", 1),
+            (map, ". as $d | $d.a", 1),
+            (map, ". as $d | ($d.b | [path, key, line, column])", 1),
+        ];
+        for &(doc, filter, min_deferred) in cases {
+            let roots_before = slot_memo::root_built();
+            let taken_before = DEFERRED_TAKEN.with(core::cell::Cell::get);
+            let deferred = run_yq(doc, filter);
+            let took = DEFERRED_TAKEN.with(core::cell::Cell::get) - taken_before;
+            let roots = slot_memo::root_built() - roots_before;
+            let eager = with_eager_binds(|| run_yq(doc, filter));
+            assert_eq!(deferred, eager, "{filter} over {doc:?}");
+            assert!(
+                took >= min_deferred,
+                "{filter}: expected >= {min_deferred} deferred binds, got {took}"
+            );
+            assert_eq!(roots, 0, "{filter}: unexpected root copy");
+        }
+    }
+
+    /// #8743: differential check in yq mode (deferred vs eager) across unused,
+    /// member, whole, repeated, metadata, path, empty-context re-emit, union,
+    /// owned-identity, write, alias, and error-ordering shapes.
+    #[test]
+    fn yq_deferred_bind_matches_eager_8743() {
+        let docs = [
+            "a: 1\nb: 2\n",
+            "[10, 20, 30]\n",
+            "[]\n",
+            "{}\n",
+            "a: &x [1, 2]\nb: *x\n",
+            "a:\n  - x: 1\nb: 2\n",
+            "- &x\n  p:\n    q: 1\n- *x\n",
+            "# doc head\na: 1 # inline\nb:\n  c: [p, q]\n",
+        ];
+        let filters = [
+            ". as $d | 1",
+            ". as $d | .[1]",
+            ". as $d | $d[1]",
+            ". as $d | $d.a",
+            ". as $d | $d",
+            ". as $d | ($d | length)",
+            ". as $d | ($d | line)",
+            ". as $d | ($d | column)",
+            ". as $d | ($d | path)",
+            ". as $d | ($d | [path, key, line, column])",
+            ". as $d | ($d.b | [path, key, line, column])",
+            ". as $d | ($d.missing | path)",
+            ". as $d | ($d | parent)",
+            ". as $d | ($d.b | parent)",
+            ". as $d | ($d | head_comment)",
+            ". as $d | ($d | line_comment)",
+            ". as $d | .missing",
+            ".missing as $d | 1",
+            ". as $d | 1 as $d | $d",
+            ". as $d | $d as $e | $e",
+            ". as $d | [$d, $d]",
+            ". as $d | {\"a\": $d, \"b\": $d}",
+            ". as $d | .[] | {\"r\": $d}",
+            ". as $d | select(false) | $d",
+            ". as $d | select(false) | {\"k\": $d}",
+            ". as $d | select(false) | [$d]",
+            ". as $d | select(false) | $d.a",
+            ". as $d | .[] | select(false) | $d",
+            ". as $d | .[] | select(false) | {\"k\": $d}",
+            ". as $d | .[] | $d",
+            ". as $d | (select(false), select(false)) | $d",
+            ". as $d | ($d, .) | path",
+            ". as $d | ($d + [4]) | path",
+            ". as $d | ($d | length) | path",
+            ". as $d | ($d | length) | line",
+            ". as $d | [$d] | .[0] | path",
+            ". as $d | ($d.a // 1) | path",
+            ". as $d | select(.a == $d.a) | path",
+            ". as $d | .a[] | $d.b as $x | key | path",
+            ". as $d | .a[] | (($d.b == 2) as $ok | key | path)",
+            ". as $d | .a[] | select($d.b == 2 and (key | path) == [\"a\", \"0\"])",
+            ". as $d | .a[] | ($d.b as $x | (. + {}) | path)",
+            ".[1:2][0] | .p as $d | $d | document_index",
+            ". as $d | .a = 9",
+            ". as $d | .a = 9 | $d",
+            ". as $d | .a = $d.b",
+            "(.a, error(\"boom\")) as $d | 1",
+            "(.missing | error(\"boom\")) as $d | 1",
+        ];
+        for doc in docs {
+            for filter in filters {
+                let deferred = run_yq(doc, filter);
+                let eager = with_eager_binds(|| run_yq(doc, filter));
+                assert!(
+                    !deferred
+                        .1
+                        .as_deref()
+                        .is_some_and(|e| e.contains("deferred variable")),
+                    "internal error on {filter} over {doc:?}: {deferred:?}"
+                );
+                assert_eq!(deferred, eager, "{filter} over {doc:?}");
             }
         }
     }
