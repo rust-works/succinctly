@@ -1736,6 +1736,10 @@ fn build_yq_source_with_controls(
             index.mark_read_without_header();
         }
     }
+    // #8790: `-N` drops leading `---` markers from `stream_yaml_as_document` and `to_yaml` too.
+    if NO_DOC.load(std::sync::atomic::Ordering::SeqCst) {
+        index.suppress_header_doc_markers();
+    }
     // #7031: the text a `-p props` run reads records the quoting its transcode chose, where yq's
     // properties nodes have none.
     if transcoded_input() == Some(TranscodedInput::Props) {
@@ -2021,6 +2025,9 @@ static CSV_SEPARATOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// `--unwrapScalar=false` over YAML output (#7093): a scalar result is printed as the node it is, with its
 /// own style and comments, where yq's default unwraps it to its bare text. Set once from the flags.
 static WRAP_SCALARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `-N` / `--no-doc` (#8790): suppresses leading `---` markers in `to_yaml` / `@yaml` as well as
+/// direct document streaming. Set once from the flags.
+static NO_DOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -16831,7 +16838,11 @@ fn write_result<W: Write>(
                     && !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
             });
             if let Some(anchor) = scalar_anchor {
-                format!("&{anchor} {rendered}")
+                if rendered.is_empty() {
+                    format!("&{anchor}")
+                } else {
+                    format!("&{anchor} {rendered}")
+                }
             } else {
                 match (anchor, tag.as_deref()) {
                     (None, None) => rendered,
@@ -16920,11 +16931,13 @@ fn write_result<W: Write>(
                 append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
             (with_own_comment, trailing)
         } else if WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
-            // #7093: a scalar printed as a node keeps its line comment (`x # c`); its foot comment, as
-            // for any scalar root, is still not printed.
+            // #7093, #8790: a scalar printed as a node keeps both its line comment (`x # c`) and
+            // its own foot comment (`# h\n!foo\n# c`, `42\n# f`).
+            let trailing =
+                append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
             (
                 with_trailing_comment(body, &trailing_comment_suffix(comments, "")),
-                String::new(),
+                trailing,
             )
         } else {
             (body, String::new())
@@ -16936,8 +16949,17 @@ fn write_result<W: Write>(
         // `--unwrapScalar=false` prints the empty scalar after the header as a node, which ends a
         // line of its own, as yq's encoder does (#8201): `# c` is `# c`, an empty line (see
         // `NO_WRAPPED_EMPTY_LINE`).
-        let header_only = matches!(value, OwnedValue::Null)
-            && comments.meta().spelling() == Some("")
+        // #8790: an unwrapped empty string scalar (a tag-only document such as `# h\n!foo\n# c`,
+        // `---\n!foo\n# c`, or `. tag = "!!str"` over a textless null) writes zero body bytes too,
+        // so the header's own line break already ends it. Guard both arms on empty `body` and
+        // `trailing` so `-i --unwrapScalar=false` over `# h\n!!null\n# c` / `# h\n&a\n# c` keeps
+        // its final line break.
+        let empty_unwrapped_scalar = ((matches!(value, OwnedValue::Null)
+            && comments.meta().spelling() == Some(""))
+            || matches!(value, OwnedValue::String(s) if s.is_empty()))
+            && body.is_empty()
+            && trailing.is_empty();
+        let header_only = empty_unwrapped_scalar
             && (!comments.meta().head_comment().is_empty() || comments.meta().preamble().is_some())
             && (!WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
                 || NO_WRAPPED_EMPTY_LINE.with(Cell::get));
@@ -19357,6 +19379,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && args.output_format == OutputFormat::Yaml,
         std::sync::atomic::Ordering::SeqCst,
     );
+    NO_DOC.store(args.no_doc, std::sync::atomic::Ordering::SeqCst);
     // #7028: `--split-exp` names its files by the format the user asked for, which the rewrite to a
     // YAML-output run below hides for every encoder format.
     let split_exp_format = args.output_format;
@@ -20728,11 +20751,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 build_yq_source(&yaml_bytes, had_bom)
                     .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?
             };
-            // #2795: `-N` also drops the `---` lines of the first
-            // document's verbatim header, as real yq does.
-            if args.no_doc {
-                index.suppress_header_doc_markers();
-            }
             // #4987: yq's rendering of a mapping expands only an alias `<<` source.
             index.render_merges_through_aliases_only();
             note_synthesized_empty(&mut index); // #5008
@@ -20967,9 +20985,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         return flush_then_err(&mut writer, e);
                     }
                 };
-                if args.no_doc {
-                    index.suppress_header_doc_markers(); // #2795, see the stdin site
-                }
                 index.render_merges_through_aliases_only(); // #4987, see the stdin site
                 note_synthesized_empty(&mut index); // #5008
 
@@ -22002,9 +22017,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     !glue_leading_marker_for(args.eval_all, file_index),
                 )
                 .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
-                if args.no_doc {
-                    index.suppress_header_doc_markers(); // #2795, see the stdin site
-                }
                 index.render_merges_through_aliases_only(); // #4987, see the stdin site
                 note_synthesized_empty(&mut index); // #5008
                 let root = index.root(&input_bytes);

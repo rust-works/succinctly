@@ -2706,6 +2706,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.drain_pending_at_boundary(old_root);
                 return;
             }
+            // #8790: a closing textless null or tag-only document (`%TAG ! t:\n---\n\n# c\n\n---\na: 1`,
+            // `&a\n\n# c\n\n---\na: 1`, `a: 1\n---\n!foo\n\n# c\n\n---\nb: 2`) opened no key/item node
+            // (`last_head_foot_bp.is_none()`). Once no earlier document is waiting to claim a block
+            // flush under its opening `---` (`document_boundary_fallback_bp.is_none()` or a blank line
+            // stood above the block), the block belongs to the closing document's foot, not the next
+            // document's head.
+            if self.last_head_foot_bp.is_none()
+                && (self.document_boundary_fallback_bp.is_none() || self.pending_block.blank_before)
+            {
+                self.drain_pending_at_boundary(old_root);
+                return;
+            }
         }
         self.flush_pending_head_lines(next);
     }
@@ -11973,6 +11985,29 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             if self.peek() == Some(b'#') {
                                 self.defer_line_comment();
                                 self.skip_to_eol();
+                            }
+                            // #8790: a property at document root (`!foo`, `&a`, `!!null`) starts
+                            // this document's own node, so any comment line below it belongs to
+                            // this document rather than reaching back across `---` onto the
+                            // previous document's foot. A comment block above the property that a
+                            // blank line detached from it still lands on that previous document
+                            // (`a: 1\n---\n# h\n\n!foo\n# c`).
+                            let boundary_fallback = (self.type_stack.len() == 1)
+                                .then(|| self.document_boundary_fallback_bp.take())
+                                .flatten();
+                            if let Some(old_root) = boundary_fallback {
+                                if self
+                                    .pending_head_lines
+                                    .last()
+                                    .is_some_and(|&(_, block_end)| {
+                                        self.blank_line_between(
+                                            block_end as usize,
+                                            properties_start,
+                                        )
+                                    })
+                                {
+                                    self.drain_pending_into_foot(old_root);
+                                }
                             }
                             if self.type_stack.len() > 1
                                 && self.line_opens_with_properties_only(properties_start)

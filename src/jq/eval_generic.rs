@@ -23379,21 +23379,48 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 FormatType::YqYaml(n) => crate::jq::stream::yq_to_yaml_indent_width(*n),
                 _ => 2,
             };
-            // #5836: a string node that is not an alias is unwrapped to its own text; an alias node
-            // is still `*name` (the unwrapped root is the alias node), which the node writer gives.
-            let unwrapped = yq_yaml_unwrapped_text(&owned).is_some()
-                && !cursor.as_ref().is_some_and(DocumentCursor::is_alias);
-            let node_text = if !unwrapped {
-                yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, indent, true)
+            // #8790: an unwrapped scalar or null document root keeps its leading header and raw
+            // spelling (`# h\n!foo\n# c` -> `# h\n`, `# h\n!!null\n# c` -> `# h\n`, `!!null\n# c`
+            // -> `\n`), which `stream_yaml_as_document` writes identically to the CLI's identity
+            // path. A header-only document's header already ends in its own `\n`.
+            let unwrapped_doc_scalar = if super::eval::yq_unwraps_scalars()
+                && !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_))
+            {
+                cursor
+                    .as_ref()
+                    .filter(|c| !c.is_alias() && c.is_document_content())
+                    .and_then(|c| {
+                        let mut text = String::new();
+                        c.stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)
+                            .ok()?;
+                        if !c.is_header_only_document() {
+                            text.push('\n');
+                        }
+                        Some(text)
+                    })
             } else {
                 None
             };
-            match node_text {
-                Some(mut text) => {
-                    text.push('\n');
-                    GenericResult::Owned(OwnedValue::String(text.into()))
+            if let Some(text) = unwrapped_doc_scalar {
+                GenericResult::Owned(OwnedValue::String(text.into()))
+            } else {
+                // #5836: a string node that is not an alias is unwrapped to its own text; an alias
+                // node is still `*name` (the unwrapped root is the alias node), which the node
+                // writer gives.
+                let unwrapped = yq_yaml_unwrapped_text(&owned).is_some()
+                    && !cursor.as_ref().is_some_and(DocumentCursor::is_alias);
+                let node_text = if !unwrapped {
+                    yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, indent, true)
+                } else {
+                    None
+                };
+                match node_text {
+                    Some(mut text) => {
+                        text.push('\n');
+                        GenericResult::Owned(OwnedValue::String(text.into()))
+                    }
+                    None => format_result::<S, _>(format_type, &owned, optional),
                 }
-                None => format_result::<S, _>(format_type, &owned, optional),
             }
         }
         // #6922: yq's properties encoder writes each property's comments above it, and the first
