@@ -99,6 +99,43 @@ l:
   - {<<: [*a, *b], w: 4}
 ";
 
+const SHARED_THREE: &str = "\
+a: &a {k: 1, x: 1}
+b: &b {k: 2, y: 2}
+c: &c {k: 3, w: 3}
+l:
+  - {<<: [*a, *b, *c], z: 1}
+  - {<<: [*a, *b, *c], z: 2}
+";
+
+const OWN_AFTER_MULTI: &str = "\
+a: &a {k: 1, p: 1, x: 1}
+b: &b {p: 2, y: 2}
+m:
+  <<: [*a, *b]
+  k: 99
+  z: 3
+";
+
+const OWN_BEFORE_AND_AFTER: &str = "\
+a: &a {k: 1, p: 1, x: 1}
+b: &b {p: 2, y: 2}
+m:
+  k: 10
+  <<: [*a, *b]
+  k: 99
+  z: 3
+";
+
+const OWN_BEFORE_REPLACED: &str = "\
+a: &a {k: 1, p: 1, arr: [1, 2]}
+b: &b {k: 2, p: 2, j: 5}
+m:
+  k: 99
+  <<: [*a, *b]
+  z: 3
+";
+
 fn assert_rows(rows: &[(&str, &str, &str)], args: &[&str]) -> Result<()> {
     for (doc, filter, want) in rows {
         let (out, code) = run_yq_stdin(filter, doc, args)?;
@@ -214,6 +251,38 @@ fn issue_8482_repro_rows_block_and_flow() -> Result<()> {
                 BASE_BLOCK,
                 r#".m = {"z": 3, "k": 1, "j": 5} | del(.b.k)"#,
                 "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5},\"m\":{\"z\":3,\"k\":1,\"j\":5}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m = 5 | del(.b.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5},\"m\":5}\n",
+            ),
+            (
+                BASE_BLOCK,
+                "del(.a) | del(.b.k) | del(.m.z)",
+                "{\"b\":{\"j\":5},\"m\":{\"j\":5,\"k\":1,\"arr\":[1,2]}}\n",
+            ),
+            // Dynamically added own keys on `m` later added to a merge source keep own-key
+            // semantics and do not block reordering.
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .a.new = 88 | del(.b.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2],\"new\":88},\"b\":{\"j\":5},\"m\":{\"j\":5,\"k\":1,\"arr\":[1,2],\"z\":3,\"new\":99}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .b.new = 88 | del(.b.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5,\"new\":88},\"m\":{\"j\":5,\"new\":99,\"k\":1,\"arr\":[1,2],\"z\":3}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .a.new = 88 | .m |= del(.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2],\"new\":88},\"b\":{\"j\":5},\"m\":{\"j\":5,\"k\":1,\"arr\":[1,2],\"z\":3,\"new\":99}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .b.new = 88 | .m |= del(.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5,\"new\":88},\"m\":{\"j\":5,\"new\":99,\"k\":1,\"arr\":[1,2],\"z\":3}}\n",
             ),
         ],
         JSON,
@@ -371,6 +440,38 @@ fn three_sources_interleaved_keys_and_multi_merge_layouts() -> Result<()> {
                 "{\"a\":{\"arr\":[1,2]},\"b\":{\"k\":2,\"j\":5},\"m\":{\"k\":99,\"j\":5,\"arr\":[1,2],\"z\":3}}\n",
             ),
             (
+                OWN_AFTER_MULTI,
+                ".m",
+                "{\"p\":1,\"y\":2,\"x\":1,\"k\":99,\"z\":3}\n",
+            ),
+            (
+                OWN_AFTER_MULTI,
+                "del(.b.p)",
+                "{\"a\":{\"k\":1,\"p\":1,\"x\":1},\"b\":{\"y\":2},\"m\":{\"y\":2,\"p\":1,\"x\":1,\"k\":99,\"z\":3}}\n",
+            ),
+            (
+                OWN_AFTER_MULTI,
+                ".m |= del(.p)",
+                "{\"a\":{\"k\":1,\"p\":1,\"x\":1},\"b\":{\"y\":2},\"m\":{\"y\":2,\"p\":1,\"x\":1,\"k\":99,\"z\":3}}\n",
+            ),
+            (
+                OWN_BEFORE_AND_AFTER,
+                ".m",
+                "{\"p\":1,\"y\":2,\"x\":1,\"k\":99,\"z\":3}\n",
+            ),
+            (
+                OWN_BEFORE_AND_AFTER,
+                "del(.b.p)",
+                "{\"a\":{\"k\":1,\"p\":1,\"x\":1},\"b\":{\"y\":2},\"m\":{\"y\":2,\"p\":1,\"x\":1,\"k\":99,\"z\":3}}\n",
+            ),
+            // An own key placed BEFORE `<<` in non-spec mode is overridden by the merge, so a
+            // wholly replaced mapping that changed its value is not falsely reordered.
+            (
+                OWN_BEFORE_REPLACED,
+                r#".m = {"k": 777, "p": 1, "j": 5, "arr": [1, 2], "z": 3} | del(.b.p)"#,
+                "{\"a\":{\"k\":1,\"p\":1,\"arr\":[1,2]},\"b\":{\"k\":2,\"j\":5},\"m\":{\"k\":777,\"p\":1,\"j\":5,\"arr\":[1,2],\"z\":3}}\n",
+            ),
+            (
                 OWN_BEFORE,
                 "del(.b.k)",
                 "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5},\"m\":{\"k\":1,\"j\":5,\"arr\":[1,2],\"z\":3}}\n",
@@ -401,11 +502,31 @@ fn three_sources_interleaved_keys_and_multi_merge_layouts() -> Result<()> {
                 "del(.alias.k)",
                 "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5},\"s\":{\"j\":5,\"k\":1,\"arr\":[1,2],\"z\":3},\"alias\":{\"j\":5,\"k\":1,\"arr\":[1,2],\"z\":3}}\n",
             ),
-            // Multiple mappings sharing the same merge sources.
+            // Multiple mappings sharing the same merge sources, including sequential body deletes.
             (
                 SHARED_LIST,
                 "del(.b.k)",
                 "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5},\"l\":[{\"j\":5,\"k\":1,\"arr\":[1,2],\"z\":3},{\"j\":5,\"k\":1,\"arr\":[1,2],\"w\":4}]}\n",
+            ),
+            (
+                SHARED_LIST,
+                ".l[] |= del(.k)",
+                "{\"a\":{\"arr\":[1,2]},\"b\":{\"j\":5},\"l\":[{\"j\":5,\"arr\":[1,2],\"z\":3},{\"j\":5,\"arr\":[1,2],\"w\":4}]}\n",
+            ),
+            (
+                SHARED_LIST,
+                "with(.l[]; del(.k))",
+                "{\"a\":{\"arr\":[1,2]},\"b\":{\"j\":5},\"l\":[{\"j\":5,\"arr\":[1,2],\"z\":3},{\"j\":5,\"arr\":[1,2],\"w\":4}]}\n",
+            ),
+            (
+                SHARED_THREE,
+                ".l[] |= del(.k)",
+                "{\"a\":{\"k\":1,\"x\":1},\"b\":{\"y\":2},\"c\":{\"w\":3},\"l\":[{\"w\":3,\"y\":2,\"k\":1,\"x\":1,\"z\":1},{\"w\":3,\"y\":2,\"k\":1,\"x\":1,\"z\":2}]}\n",
+            ),
+            (
+                SHARED_THREE,
+                "with(.l[]; del(.k))",
+                "{\"a\":{\"k\":1,\"x\":1},\"b\":{\"y\":2},\"c\":{\"w\":3},\"l\":[{\"w\":3,\"y\":2,\"k\":1,\"x\":1,\"z\":1},{\"w\":3,\"y\":2,\"k\":1,\"x\":1,\"z\":2}]}\n",
             ),
             // Sequence-shifting `del` rebases merge layouts alongside merged members (#8762 + #8482).
             (
@@ -455,6 +576,78 @@ fn yaml_fix_merge_anchor_to_spec_reorders_after_source_delete() -> Result<()> {
                 BASE_BLOCK,
                 "del(.a, .m.k)",
                 "{\"b\":{\"k\":2,\"j\":5},\"m\":{\"arr\":[1,2],\"k\":2,\"j\":5,\"z\":3}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .a.new = 88 | del(.b.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2],\"new\":88},\"b\":{\"j\":5},\"m\":{\"k\":1,\"arr\":[1,2],\"j\":5,\"z\":3,\"new\":99}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .b.new = 88 | del(.b.k)",
+                "{\"a\":{\"k\":1,\"arr\":[1,2]},\"b\":{\"j\":5,\"new\":88},\"m\":{\"k\":1,\"arr\":[1,2],\"j\":5,\"z\":3,\"new\":99}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .a.new = 88 | .m |= del(.k)",
+                "{\"a\":{\"arr\":[1,2],\"new\":88},\"b\":{\"k\":2,\"j\":5},\"m\":{\"arr\":[1,2],\"k\":2,\"j\":5,\"z\":3,\"new\":99}}\n",
+            ),
+            (
+                BASE_BLOCK,
+                ".m.new = 99 | .b.new = 88 | .m |= del(.k)",
+                "{\"a\":{\"arr\":[1,2]},\"b\":{\"k\":2,\"j\":5,\"new\":88},\"m\":{\"arr\":[1,2],\"k\":2,\"j\":5,\"z\":3,\"new\":99}}\n",
+            ),
+            // Sequential body deletes under spec mode peel sources in forward order.
+            (
+                SHARED_LIST,
+                ".l[] |= del(.k)",
+                "{\"a\":{\"arr\":[1,2]},\"b\":{\"j\":5},\"l\":[{\"arr\":[1,2],\"j\":5,\"z\":3},{\"arr\":[1,2],\"j\":5,\"w\":4}]}\n",
+            ),
+            (
+                SHARED_LIST,
+                "with(.l[]; del(.k))",
+                "{\"a\":{\"arr\":[1,2]},\"b\":{\"j\":5},\"l\":[{\"arr\":[1,2],\"j\":5,\"z\":3},{\"arr\":[1,2],\"j\":5,\"w\":4}]}\n",
+            ),
+            (
+                SHARED_THREE,
+                ".l[] |= del(.k)",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2},\"c\":{\"k\":3,\"w\":3},\"l\":[{\"x\":1,\"y\":2,\"k\":3,\"w\":3,\"z\":1},{\"x\":1,\"y\":2,\"k\":3,\"w\":3,\"z\":2}]}\n",
+            ),
+            (
+                SHARED_THREE,
+                "with(.l[]; del(.k))",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2},\"c\":{\"k\":3,\"w\":3},\"l\":[{\"x\":1,\"y\":2,\"k\":3,\"w\":3,\"z\":1},{\"x\":1,\"y\":2,\"k\":3,\"w\":3,\"z\":2}]}\n",
+            ),
+            // Multi-stage writes/deletes across 3 sources under spec mode promote in forward order.
+            (
+                THREE,
+                "del(.m.p)",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2,\"p\":2},\"c\":{\"z\":3,\"p\":3},\"m\":{\"x\":1,\"y\":2,\"p\":2,\"z\":3,\"own\":4}}\n",
+            ),
+            (
+                THREE,
+                "del(.m.p) | del(.m.p)",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2},\"c\":{\"z\":3,\"p\":3},\"m\":{\"x\":1,\"y\":2,\"z\":3,\"p\":3,\"own\":4}}\n",
+            ),
+            (
+                THREE,
+                "del(.m.p) | del(.m.p) | del(.m.p)",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2},\"c\":{\"z\":3},\"m\":{\"x\":1,\"y\":2,\"z\":3,\"own\":4}}\n",
+            ),
+            (
+                THREE,
+                "del(.m.p) | .m.p = 99",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2,\"p\":99},\"c\":{\"z\":3,\"p\":3},\"m\":{\"x\":1,\"y\":2,\"p\":99,\"z\":3,\"own\":4}}\n",
+            ),
+            (
+                THREE,
+                ".m |= del(.p) | .m |= del(.p)",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2},\"c\":{\"z\":3,\"p\":3},\"m\":{\"x\":1,\"y\":2,\"z\":3,\"p\":3,\"own\":4}}\n",
+            ),
+            (
+                THREE,
+                ".m |= del(.p) | .m.p = 99",
+                "{\"a\":{\"x\":1},\"b\":{\"y\":2,\"p\":99},\"c\":{\"z\":3,\"p\":3},\"m\":{\"x\":1,\"y\":2,\"p\":99,\"z\":3,\"own\":4}}\n",
             ),
         ],
         SPEC_JSON,

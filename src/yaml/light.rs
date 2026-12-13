@@ -7077,11 +7077,11 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             let mut entries: Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>)> =
                 Vec::with_capacity(seen.len() + 1);
             let mut positions = KeyPositions::default();
-            // #6851: the rendering lists a merged member that an own key written after the `<<`
-            // replaces where that own key stands, so the merged copy is left out of the merge, and
-            // so is an own key written before the `<<` under the same name.
+            // #6851 / #8482: the rendering lists an own key written after a `<<` where that own
+            // key stands, so the last source of the `<<` (and any earlier own key of the same name)
+            // leaves it out.
             let replaced = (view != MergeView::Iteration)
-                .then(|| own_keys_after_lone_merge(&field, &rest))
+                .then(|| own_keys_after_merge(&rest))
                 .flatten();
             for (key, value, key_value) in seen {
                 if let Some(replaced) = &replaced {
@@ -7106,13 +7106,16 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             while let Some((field, rest)) = fields.uncons() {
                 let key_value = field.key_cursor.value();
                 if is_merge_key_value(&key_value) {
+                    let later_replaced = (view != MergeView::Iteration)
+                        .then(|| own_keys_after_merge(&rest))
+                        .flatten();
                     views_differ |= merge_key_field(
                         &mut entries,
                         &mut positions,
                         &field,
                         &key_value,
                         view,
-                        None,
+                        later_replaced.as_ref(),
                         memo,
                     );
                 } else {
@@ -7143,25 +7146,20 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
     }
 }
 
-/// The names of the own keys written after a `<<` that merges exactly one source (#6851), or `None`
-/// when it has several sources or no own key follows.
+/// The names of all own (non-merge) keys written after a `<<` (#6851, #8482), or `None` when
+/// no own key follows.
 ///
-/// yq's rendering of `<<: *g` / `a: 9`, where `*g` also has `a`, is `{"b":2,"c":3,"a":9}`: the own
-/// key stands where it was written and the merged member it replaces is not listed. A `<<` with a
-/// sequence of sources folds them in an order of its own (#4983) and is left to that.
-fn own_keys_after_lone_merge<'a, W: AsRef<[u64]>>(
-    merge: &YamlField<'a, W>,
-    rest: &YamlFields<'a, W>,
-) -> Option<BTreeSet<String>> {
-    if merge_sources_tagged(merge.value_cursor).len() != 1 {
-        return None;
-    }
+/// In yq's rendering, the last source expanded for a `<<` (the sole source of `<<: *g`, or `*a`
+/// in `<<: [*a, *b]` walked in reverse) skips any key that appears as a later own key, and any
+/// earlier own key of the same name before the first `<<` is skipped too, so the later own key
+/// stands where it was written (unless an earlier-walked source of a multi-source `<<` already
+/// claimed a slot for it).
+fn own_keys_after_merge<W: AsRef<[u64]>>(rest: &YamlFields<'_, W>) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for field in rest.clone() {
         let key_value = field.key_cursor.value();
         if is_merge_key_value(&key_value) {
-            // A second `<<` makes the order depend on both.
-            return None;
+            continue;
         }
         let (name, is_fallback) = key_value.key_string_kind();
         if !is_fallback {
@@ -7487,7 +7485,9 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
         MergeView::Iteration => {}
     }
     let mut contributed = false;
-    for source in sources {
+    let source_count = sources.len();
+    for (src_idx, source) in sources.into_iter().enumerate() {
+        let is_last_source = src_idx + 1 == source_count;
         // #7201: yq's iteration (`doTraverseMap`) walks a source's own `<<` too, so the source's
         // members stand where its merge puts them and its own keys upsert over them. The
         // rendering takes a source's fields verbatim.
@@ -7506,10 +7506,12 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
         for source_field in YamlFields::raw(source.first_child()) {
             contributed = true;
             let key_value = source_field.key_cursor.value();
-            if let Some(replaced) = replaced {
-                let (name, is_fallback) = key_value.key_string_kind();
-                if !is_fallback && replaced.contains(name.as_ref()) {
-                    continue;
+            if is_last_source {
+                if let Some(replaced) = replaced {
+                    let (name, is_fallback) = key_value.key_string_kind();
+                    if !is_fallback && replaced.contains(name.as_ref()) {
+                        continue;
+                    }
                 }
             }
             upsert_field(
@@ -23970,5 +23972,20 @@ plain: hello
             first_refused_merge_source(field_8670(doc, "m"), false, &mut walked).as_deref(),
             Some("!!int")
         );
+    }
+
+    #[test]
+    fn collect_merged_members_and_empty_merge_slot_8482() {
+        let yaml = "a: &a {k: 1}\nb: &b {k: 2, j: 5}\nm:\n  <<: []\n  <<: [*a, *b]\n  z: 3\n";
+        let index = YamlIndex::build(yaml.as_bytes()).unwrap();
+        let doc = index.root(yaml.as_bytes()).first_child().unwrap();
+        let members = collect_merged_members(doc);
+        assert_eq!(members.len(), 2);
+        let (_, mappings) = collect_merge_info(doc);
+        assert_eq!(mappings.len(), 1);
+        assert!(matches!(
+            mappings[0].slots.first(),
+            Some(crate::jq::MergedSlot::Own(name)) if name == "<<"
+        ));
     }
 }
