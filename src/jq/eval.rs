@@ -19984,7 +19984,7 @@ fn with_entries_owned<S: EvalSemantics>(
 /// Answer `join(sep)` over an owned value in jq mode without reindexing (#8392), matching
 /// [`builtin_join`]: `parts` are collected lazily up to the first container only once `sep`
 /// yields its first value.
-fn join_owned<S: EvalSemantics>(
+pub(crate) fn join_owned<S: EvalSemantics>(
     sep_expr: &Expr,
     input: &OwnedValue,
     reentry: Reentry,
@@ -37565,7 +37565,7 @@ fn builtin_fromjson<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// `x10` silently dropped and `"1 2"` as `1`. `tonumber` needs it to tell
 /// "this is valid JSON but not a number" (`"null"`) from "this is not valid
 /// JSON at all" (`"0x10"`), which jq words differently.
-fn parse_complete_json(s: &str, yq_mode: bool) -> Result<OwnedValue, String> {
+pub(crate) fn parse_complete_json(s: &str, yq_mode: bool) -> Result<OwnedValue, String> {
     // #5312: jq's parser skips one UTF-8 BOM at the front of the text, as it does for its input
     // stream (#5291); a second one, or one behind whitespace, is still refused.
     // #5325: yq's `fromjson` skips two: yq's reader drops one and go-yaml's another, and a third

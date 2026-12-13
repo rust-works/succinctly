@@ -7626,6 +7626,15 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
         return GenericResult::Owned(tostring_owned::<S>(owned));
     }
 
+    // `tojson` in jq mode formats any owned value directly without serializing
+    // and reindexing it (including strings, booleans, and null; yq mode's
+    // `tojson` is `to_json` with its own indentation and refusal rules, #6158).
+    if S::TAG != EvalTag::Yq && matches!(strip_parens(expr), Expr::Builtin(Builtin::ToJson)) {
+        return GenericResult::Owned(OwnedValue::String(
+            crate::jq::eval::owned_value_to_json::<S>(&owned).into(),
+        ));
+    }
+
     // #5601: `floor`, `ceil`, `round`, `trunc`, `sqrt` and `fabs` of an owned number are one libm
     // call; the round trip below would write the number out and index it to make it.
     if let Expr::Builtin(builtin) = strip_parens(expr) {
@@ -7657,10 +7666,6 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
         && !embed_table_active();
     if plain || container {
         match strip_parens(expr) {
-            // (Not in yq mode, where `tojson` is `to_json`, #6158.)
-            Expr::Builtin(Builtin::ToJson) if S::TAG != EvalTag::Yq => {
-                return GenericResult::Owned(tostring_owned::<S>(owned));
-            }
             Expr::Builtin(Builtin::Empty) => return GenericResult::None,
             Expr::Builtin(Builtin::Select(cond)) if !optional => {
                 if let Some(verdict) = crate::jq::eval::owned_select_cond_verdict::<S>(cond, &owned)
@@ -7705,6 +7710,21 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
                     return GenericResult::Owned(answer);
                 }
             }
+            Expr::Builtin(Builtin::Join(sep_expr))
+                if container
+                    && !optional
+                    && (rooted.is_none() || !crate::jq::eval::needs_path_context(sep_expr)) =>
+            {
+                let mut out = Vec::new();
+                let flow = crate::jq::eval::join_owned::<S>(sep_expr, &owned, reentry, &mut |v| {
+                    out.push(v);
+                    Demand::Continue
+                });
+                return match flow {
+                    Flow::Exhausted | Flow::Stopped { .. } => owned_vec_to_generic_result(out),
+                    Flow::Escaped(control) => partial_generic(out, control),
+                };
+            }
             // #5606: `[e]`, `{k: e}` and `. as $x | body` over the number, where `e` and the body
             // are shapes the owned routes answer; see `plain_number_answer`. The embed table gates
             // it as it gates the fast path below: the answer may then be a bound node's own value.
@@ -7748,6 +7768,15 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     // not its `tostring`, and the bridge keeps every other shape.
     if matches!(owned, OwnedValue::String(_)) && !optional && !embed_table_active() {
         match strip_parens(expr) {
+            Expr::Builtin(Builtin::FromJson)
+                if S::TAG == EvalTag::Jq && reentry == Reentry::REBUILT =>
+            {
+                if let OwnedValue::String(ref text) = owned {
+                    if let Ok(parsed) = crate::jq::eval::parse_complete_json(text, false) {
+                        return GenericResult::Owned(parsed);
+                    }
+                }
+            }
             Expr::Builtin(Builtin::Select(cond)) => {
                 if let Some(verdict) = crate::jq::eval::owned_select_cond_verdict::<S>(cond, &owned)
                 {
@@ -9842,16 +9871,14 @@ fn cursor_truthiness<C: DocumentCursor>(c: &C) -> Result<bool, EvalError> {
     c.truthiness()
 }
 
-/// Append one truthiness bit per output of a `GenericResult` stream to
-/// `out`. Mirrors [`super::eval::push_truthiness`] for the generic
-/// evaluator's cursor-aware result type — used to fan `select`'s condition
-/// out over every output instead of only its first (#378).
-fn push_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
+/// Visit one truthiness bit per output of a `GenericResult` stream, calling
+/// `push` for each bit without allocating an intermediate `Vec<bool>`.
+fn for_each_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
     result: GenericResult<V>,
-    out: &mut Vec<bool>,
+    mut push: impl FnMut(bool),
 ) -> Option<Control> {
     match result {
-        GenericResult::One(v) => out.push(push_or_control!(to_owned::<S, _>(&v)).is_truthy()),
+        GenericResult::One(v) => push(push_or_control!(to_owned::<S, _>(&v)).is_truthy()),
         // `DocumentCursor::is_falsy` answers this in O(1) without
         // materializing the value at all -- an arbitrarily deep object/
         // array previously paid a full recursive `to_owned_cursor` copy
@@ -9877,25 +9904,25 @@ fn push_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
             // same way it always has (see `StreamableValue::is_falsy`'s own
             // doc comment for the convention this parameter selects). A token
             // the index could not read raises (#7449).
-            out.push(push_or_control!(cursor_truthiness(&c)));
+            push(push_or_control!(cursor_truthiness(&c)));
         }
         GenericResult::Many(vs) => {
             for v in &vs {
-                out.push(push_or_control!(to_owned::<S, _>(v)).is_truthy());
+                push(push_or_control!(to_owned::<S, _>(v)).is_truthy());
             }
         }
         GenericResult::ManyCursor(cs) => {
             for c in &cs {
-                out.push(push_or_control!(cursor_truthiness(c)));
+                push(push_or_control!(cursor_truthiness(c)));
             }
         }
         // A lazy keys array, materialized or not, sorted or not, is
         // array-shaped and therefore always truthy in jq (only `null`/
         // `false` are falsy) — no need to materialize just to answer this.
-        GenericResult::LazyKeys { .. } => out.push(true),
+        GenericResult::LazyKeys { .. } => push(true),
         // Same reasoning as `LazyKeys` above — the array-index-range result
         // of `keys`/`keys_unsorted` on an array is always truthy.
-        GenericResult::LazyIndexRange(_) => out.push(true),
+        GenericResult::LazyIndexRange(_) => push(true),
         // Unlike `LazyKeys`/`LazyIndexRange` above, a `LazySeq` CAN fail
         // (arbitrary `map(f)`), and that failure must surface here rather
         // than being reported as "truthy" before construction is even known
@@ -9904,23 +9931,29 @@ fn push_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
         // the two variants above on every `select`, undoing their whole
         // point.
         GenericResult::LazySeq(seq) => match seq.materialize_atomic::<S>() {
-            Ok(_array) => out.push(true),
+            Ok(_array) => push(true),
             Err(control) => return Some(control),
         },
         // An object is truthy; reading it validates the nodes it holds, as an
         // array's materialization does (#4044).
         GenericResult::LazyObject(obj) => match obj.materialize_atomic::<S>() {
-            Ok(_object) => out.push(true),
+            Ok(_object) => push(true),
             Err(e) => return Some(Control::Error(e)),
         },
         GenericResult::None => {}
-        GenericResult::Owned(v) => out.push(v.is_truthy()),
-        GenericResult::ManyOwned(vs) => out.extend(vs.iter().map(OwnedValue::is_truthy)),
+        GenericResult::Owned(v) => push(v.is_truthy()),
+        GenericResult::ManyOwned(vs) => {
+            for v in &vs {
+                push(v.is_truthy());
+            }
+        }
         GenericResult::Error(e) => return Some(Control::Error(e)),
         GenericResult::Break(label) => return Some(Control::Break(label)),
         GenericResult::Halt(code) => return Some(Control::Halt(code)),
         GenericResult::Partial(vs, control) => {
-            out.extend(vs.iter().map(OwnedValue::is_truthy));
+            for v in &vs {
+                push(v.is_truthy());
+            }
             return Some(control);
         }
     }
@@ -24726,19 +24759,31 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // consulted, exactly once, by whichever caller collects this arm's
         // `Flow` (`eval_compare_generic`'s `finish_fork_generic` call, or a
         // wrapping consumer's own demand sink).
-        Expr::Compare { op, left, right } => binary_fanout_each_generic::<V, S>(
-            |operand, operand_sink| {
-                eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
-            },
-            left,
-            right,
-            optional,
-            binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
-            |left_val, right_val| {
-                try_compare_op::<S>(*op, &left_val, &right_val).map(OwnedValue::Bool)
-            },
-            sink,
-        ),
+        Expr::Compare { op, left, right } => {
+            if let Some(c) = cursor {
+                if let Some(verdict) = direct_cond_verdict::<S, V>(expr, &c) {
+                    return push_one_generic(GenericItem::Owned(OwnedValue::Bool(verdict)), sink);
+                }
+            }
+            binary_fanout_each_generic::<V, S>(
+                |operand, operand_sink| {
+                    eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
+                },
+                left,
+                right,
+                optional,
+                binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
+                |outer_val, inner_val, outer_is_left| {
+                    let (left_val, right_val) = if outer_is_left {
+                        (outer_val, &inner_val)
+                    } else {
+                        (&inner_val, outer_val)
+                    };
+                    try_compare_op::<S>(*op, left_val, right_val).map(OwnedValue::Bool)
+                },
+                sink,
+            )
+        }
         // #1481: the `Expr::Compare` arm's twin, identical but for the
         // `combine` it supplies -- they share `binary_fanout_each_generic`
         // the same way `eval.rs`'s `Expr::Compare`/`Expr::Arithmetic` arms
@@ -24761,7 +24806,14 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             right,
             optional,
             binary_fanout_rules::<S>(EmptyOperandOp::Arith(*op)),
-            |left_val, right_val| arith_combine::<S>(*op, left_val, right_val),
+            |outer_val, inner_val, outer_is_left| {
+                let (left_val, right_val) = if outer_is_left {
+                    (outer_val.clone(), inner_val)
+                } else {
+                    (inner_val, outer_val.clone())
+                };
+                arith_combine::<S>(*op, left_val, right_val)
+            },
             sink,
         ),
 
@@ -26098,33 +26150,255 @@ fn direct_cond_verdict<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<bool> {
     // Decided before the node is touched: a `cond` with one part outside the grammar goes to the
     // general route whole, and must not first decode the node for the part inside it.
-    if !is_direct_grammar(cond) {
+    if !is_direct_grammar::<S>(cond) {
         return None;
     }
     direct_cond_verdict_with::<S, V>(cond, cursor, &core::cell::OnceCell::new())
 }
 
+/// Whether `expr` is a pure `.field` or `.a.b` navigation chain (with optional parens).
+fn is_direct_field_chain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(_) => true,
+        Expr::Paren(inner) => is_direct_field_chain(inner),
+        Expr::Pipe(stages) if !stages.is_empty() => stages.iter().all(is_direct_field_chain),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is an operand accepted by [`direct_cond_verdict`]'s comparison arm.
+fn is_direct_operand<S: EvalSemantics>(expr: &Expr) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expr::Identity | Expr::Builtin(Builtin::Type)
+    ) || (S::TAG == EvalTag::Jq && is_direct_field_chain(expr))
+}
+
 /// Whether every part of `cond` is in [`direct_cond_verdict`]'s grammar. The twin of its arms: a
 /// shape accepted here that the verdict cannot answer is only a missed shortcut, never a wrong
 /// answer, since the verdict returns `None` for it.
-fn is_direct_grammar(cond: &Expr) -> bool {
-    let is_operand = |e: &Expr| matches!(e, Expr::Identity | Expr::Builtin(Builtin::Type));
+fn is_direct_grammar<S: EvalSemantics>(cond: &Expr) -> bool {
     match cond {
-        Expr::Paren(inner) => is_direct_grammar(inner),
+        Expr::Paren(inner) => is_direct_grammar::<S>(inner),
         Expr::Literal(Literal::Bool(_) | Literal::Null) | Expr::Identity => true,
+        Expr::Field(_) if S::TAG == EvalTag::Jq => true,
         Expr::Pipe(stages) => match &stages[..] {
-            [head, Expr::Not] => is_direct_grammar(head),
-            _ => false,
+            [head, Expr::Not] => is_direct_grammar::<S>(head),
+            _ => {
+                S::TAG == EvalTag::Jq
+                    && !stages.is_empty()
+                    && stages.iter().all(is_direct_field_chain)
+            }
         },
         Expr::And(left, right) | Expr::Or(left, right) => {
-            is_direct_grammar(left) && is_direct_grammar(right)
+            is_direct_grammar::<S>(left) && is_direct_grammar::<S>(right)
         }
         Expr::Compare { left, right, .. } => matches!(
             (&**left, &**right),
-            (operand, Expr::Literal(_)) | (Expr::Literal(_), operand) if is_operand(operand)
+            (operand, Expr::Literal(_)) | (Expr::Literal(_), operand)
+                if is_direct_operand::<S>(operand)
         ),
         _ => false,
     }
+}
+
+/// Outcome of resolving a `.field` / `.a.b` chain in jq mode.
+enum DirectFieldTarget<C> {
+    Cursor(C),
+    Null,
+}
+
+impl<C> DirectFieldTarget<C> {
+    fn as_cursor(&self) -> Option<&C> {
+        match self {
+            Self::Cursor(c) => Some(c),
+            Self::Null => None,
+        }
+    }
+}
+
+/// Resolve a `.field` / `.a.b` chain starting from `cursor` in jq mode.
+///
+/// Returns `Some(Cursor(c))` when the field exists, `Some(Null)` when the field
+/// is missing or accessed on `null` (which evaluates to `null` in jq), or
+/// `None` when an error or non-object/non-null node must be handed to the
+/// general evaluator.
+fn resolve_direct_field_chain_jq<V: DocumentValue>(
+    expr: &Expr,
+    start: DirectFieldTarget<V::Cursor>,
+) -> Option<DirectFieldTarget<V::Cursor>> {
+    match expr {
+        Expr::Paren(inner) => resolve_direct_field_chain_jq::<V>(inner, start),
+        Expr::Field(name) => {
+            let DirectFieldTarget::Cursor(c) = start else {
+                // `null.field` is `null` in jq.
+                return Some(DirectFieldTarget::Null);
+            };
+            let v = c.value();
+            if let Some(fields) = v.as_object() {
+                if empty_fields_tail_gap_ok(&fields, Some(&c)).is_err() {
+                    return None;
+                }
+                match crate::jq::key_index::find_cursor_memoized(&fields, name).ok()? {
+                    Some(found) => Some(DirectFieldTarget::Cursor(found)),
+                    None => Some(DirectFieldTarget::Null),
+                }
+            } else if cursor_is_null(&v, Some(&c)) {
+                Some(DirectFieldTarget::Null)
+            } else {
+                None
+            }
+        }
+        Expr::Pipe(stages) => {
+            let mut cur = start;
+            for stage in stages.as_slice() {
+                cur = resolve_direct_field_chain_jq::<V>(stage, cur)?;
+            }
+            Some(cur)
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation jq-mode comparison of a cursor (or missing-field `None` =
+/// `null`) against a literal AST node. Returns `None` on decode errors, NaN,
+/// bridge tokens, or exact floating-point ties so the general route (and
+/// `cmp_decimal_literals`) remains the single authority for edge cases.
+fn compare_target_with_literal_jq<V: DocumentValue>(
+    op: CompareOp,
+    target: Option<&V::Cursor>,
+    literal: &Literal,
+    target_is_left: bool,
+) -> Option<bool> {
+    use core::cmp::Ordering;
+    const EXACT_F64_INT_MAX: u64 = 1u64 << 53;
+
+    let lit_rank: u8 = match literal {
+        Literal::Null => 0,
+        Literal::Bool(false) => 1,
+        Literal::Bool(true) => 2,
+        Literal::Int(_) => 3,
+        Literal::Float(f) | Literal::NumberLiteral(NumberRepr::Float(f), _) => {
+            if f.is_nan() {
+                return None;
+            }
+            3
+        }
+        Literal::NumberLiteral(NumberRepr::Int(_), _) => 3,
+        Literal::String(_) => 4,
+    };
+
+    let ord = match target {
+        None => 0u8.cmp(&lit_rank),
+        Some(c) => {
+            let node = c.value();
+            if node.is_error() {
+                return None;
+            }
+            if node.as_object().is_some() {
+                6u8.cmp(&lit_rank)
+            } else if node.as_array().is_some() {
+                5u8.cmp(&lit_rank)
+            } else if cursor_is_null(&node, Some(c)) {
+                0u8.cmp(&lit_rank)
+            } else if let Some(b) = node.as_bool() {
+                (if b { 2u8 } else { 1u8 }).cmp(&lit_rank)
+            } else if node.bridge_computed_float().is_some() || node.bridge_computed_int().is_some()
+            {
+                return None;
+            } else if let Some(a_i64) = node.as_i64() {
+                // Check `valid_number_text` for JSON lenient spans; YAML plain integers
+                // return `None` from `number_literal`/`valid_number_text` and are valid
+                // `i64`s (same order as `scalar_to_owned`: numbers before `as_str`, since
+                // YAML plain scalars also answer `as_str`).
+                if V::Cursor::HAS_DELIMITER_CHECKS && node.valid_number_text().is_none() {
+                    return None;
+                }
+                if lit_rank != 3 {
+                    3u8.cmp(&lit_rank)
+                } else {
+                    match literal {
+                        Literal::NumberLiteral(NumberRepr::Int(b_i64), _) => a_i64.cmp(b_i64),
+                        Literal::Int(b_i64)
+                            if a_i64.unsigned_abs() <= EXACT_F64_INT_MAX
+                                && b_i64.unsigned_abs() <= EXACT_F64_INT_MAX =>
+                        {
+                            a_i64.cmp(b_i64)
+                        }
+                        Literal::NumberLiteral(NumberRepr::Float(b_f), _) | Literal::Float(b_f)
+                            if b_f.is_normal() && a_i64.unsigned_abs() <= EXACT_F64_INT_MAX =>
+                        {
+                            let a_f = a_i64 as f64;
+                            if a_f < *b_f {
+                                Ordering::Less
+                            } else if a_f > *b_f {
+                                Ordering::Greater
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            } else if let Some(a_f) = node.as_f64() {
+                if V::Cursor::HAS_DELIMITER_CHECKS && node.valid_number_text().is_none() {
+                    return None;
+                }
+                if lit_rank != 3 {
+                    3u8.cmp(&lit_rank)
+                } else {
+                    if !a_f.is_normal() {
+                        return None;
+                    }
+                    match literal {
+                        Literal::NumberLiteral(NumberRepr::Int(b_i64), _) | Literal::Int(b_i64)
+                            if b_i64.unsigned_abs() <= EXACT_F64_INT_MAX =>
+                        {
+                            let b_f = *b_i64 as f64;
+                            if a_f < b_f {
+                                Ordering::Less
+                            } else if a_f > b_f {
+                                Ordering::Greater
+                            } else {
+                                return None;
+                            }
+                        }
+                        Literal::NumberLiteral(NumberRepr::Float(b_f), _) | Literal::Float(b_f)
+                            if b_f.is_normal() =>
+                        {
+                            if a_f < *b_f {
+                                Ordering::Less
+                            } else if a_f > *b_f {
+                                Ordering::Greater
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            } else {
+                let s = node.as_str()?;
+                if lit_rank != 4 {
+                    4u8.cmp(&lit_rank)
+                } else if let Literal::String(rhs) = literal {
+                    s.as_ref().cmp(rhs.as_str())
+                } else {
+                    return None;
+                }
+            }
+        }
+    };
+
+    let ord = if target_is_left { ord } else { ord.reverse() };
+    Some(match op {
+        CompareOp::Eq => ord == Ordering::Equal,
+        CompareOp::Ne => ord != Ordering::Equal,
+        CompareOp::Lt => ord == Ordering::Less,
+        CompareOp::Le => ord != Ordering::Greater,
+        CompareOp::Gt => ord == Ordering::Greater,
+        CompareOp::Ge => ord != Ordering::Less,
+    })
 }
 
 /// [`direct_cond_verdict`], with the node's owned copy shared by every comparison in `cond`
@@ -26142,40 +26416,93 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
         // A token the index could not read has no verdict: the general route
         // raises it (#7449).
         Expr::Identity => cursor_truthiness(cursor).ok(),
+        Expr::Field(_) if S::TAG == EvalTag::Jq => {
+            match resolve_direct_field_chain_jq::<V>(cond, DirectFieldTarget::Cursor(*cursor))? {
+                DirectFieldTarget::Cursor(tc) => cursor_truthiness(&tc).ok(),
+                DirectFieldTarget::Null => Some(false),
+            }
+        }
         Expr::Pipe(stages) => match &stages[..] {
             [head, Expr::Not] => direct_cond_verdict_with::<S, V>(head, cursor, owned).map(|b| !b),
+            _ if S::TAG == EvalTag::Jq => {
+                match resolve_direct_field_chain_jq::<V>(cond, DirectFieldTarget::Cursor(*cursor))?
+                {
+                    DirectFieldTarget::Cursor(tc) => cursor_truthiness(&tc).ok(),
+                    DirectFieldTarget::Null => Some(false),
+                }
+            }
             _ => None, // patchcov: coverage tolerate-line reason="unreachable: direct_cond_verdict checks is_direct_grammar before this runs, and that grammar admits only the shapes the arms above answer (#4095)"
         },
-        // Both sides are pure, so asking the right one of a falsy `and` (or a truthy `or`) changes
-        // nothing but the work, and `None` from either side sends the whole `cond` the general way.
+        // In jq mode `and`/`or` short-circuit on the left verdict (matching jq's
+        // `false and error("x") == false`), avoiding unneeded right-hand field
+        // lookups. In yq mode both sides are checked as before.
         Expr::And(left, right) => {
-            let (l, r) = (
-                direct_cond_verdict_with::<S, V>(left, cursor, owned)?,
-                direct_cond_verdict_with::<S, V>(right, cursor, owned)?,
-            );
+            let l = direct_cond_verdict_with::<S, V>(left, cursor, owned)?;
+            if !l && S::TAG == EvalTag::Jq {
+                return Some(false);
+            }
+            let r = direct_cond_verdict_with::<S, V>(right, cursor, owned)?;
             Some(l && r)
         }
         Expr::Or(left, right) => {
-            let (l, r) = (
-                direct_cond_verdict_with::<S, V>(left, cursor, owned)?,
-                direct_cond_verdict_with::<S, V>(right, cursor, owned)?,
-            );
+            let l = direct_cond_verdict_with::<S, V>(left, cursor, owned)?;
+            if l && S::TAG == EvalTag::Jq {
+                return Some(true);
+            }
+            let r = direct_cond_verdict_with::<S, V>(right, cursor, owned)?;
             Some(l || r)
         }
         Expr::Compare { op, left, right } => {
-            let is_operand = |e: &Expr| matches!(e, Expr::Identity | Expr::Builtin(Builtin::Type));
             let (operand, literal, operand_is_left) = match (&**left, &**right) {
-                (operand, Expr::Literal(literal)) if is_operand(operand) => {
+                (operand, Expr::Literal(literal)) if is_direct_operand::<S>(operand) => {
                     (operand, literal, true)
                 }
-                (Expr::Literal(literal), operand) if is_operand(operand) => {
+                (Expr::Literal(literal), operand) if is_direct_operand::<S>(operand) => {
                     (operand, literal, false)
                 }
                 _ => return None, // patchcov: coverage tolerate-line reason="unreachable: direct_cond_verdict checks is_direct_grammar before this runs, and that grammar admits only the shapes the arms above answer (#4095)"
             };
+            let op_inner = strip_parens(operand);
+            if S::TAG == EvalTag::Jq {
+                if matches!(op_inner, Expr::Identity) {
+                    if let Some(verdict) = compare_target_with_literal_jq::<V>(
+                        *op,
+                        Some(cursor),
+                        literal,
+                        operand_is_left,
+                    ) {
+                        return Some(verdict);
+                    }
+                } else if is_direct_field_chain(op_inner) {
+                    let resolved = resolve_direct_field_chain_jq::<V>(
+                        op_inner,
+                        DirectFieldTarget::Cursor(*cursor),
+                    )?;
+                    if let Some(verdict) = compare_target_with_literal_jq::<V>(
+                        *op,
+                        resolved.as_cursor(),
+                        literal,
+                        operand_is_left,
+                    ) {
+                        return Some(verdict);
+                    }
+                    // Fall back to `try_compare_op` for exact FP ties / NaN / bridge tokens.
+                    let field_owned = match resolved {
+                        DirectFieldTarget::Cursor(tc) => to_owned_cursor::<S, _>(&tc).ok()?,
+                        DirectFieldTarget::Null => OwnedValue::Null,
+                    };
+                    let lit_owned = crate::jq::eval::literal_to_owned(literal);
+                    let (l, r) = if operand_is_left {
+                        (&field_owned, &lit_owned)
+                    } else {
+                        (&lit_owned, &field_owned)
+                    };
+                    return crate::jq::eval::try_compare_op::<S>(*op, l, r).ok();
+                }
+            }
             let node = cursor.value();
             let type_value;
-            let operand_value: &OwnedValue = if matches!(operand, Expr::Identity) {
+            let operand_value: &OwnedValue = if matches!(op_inner, Expr::Identity) {
                 if node.as_object().is_some() || node.as_array().is_some() {
                     return matches!(op, CompareOp::Eq | CompareOp::Ne)
                         .then_some(matches!(op, CompareOp::Ne));
@@ -29835,7 +30162,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
         // entry to `object_construction_generic`, which collects it.
         ObjectKey::Bare => unreachable!("a bare entry is collected, not streamed"), // patchcov: coverage tolerate-line reason="unreachable: object_construction_sink_generic routes any construction with a bare entry through object_construction_generic first (#2783)"
         ObjectKey::Literal(name) => each_object_value_generic::<S, V>(
-            ObjectKeySlot::Literal(name.clone()),
+            ObjectKeySlot::Literal(name.as_str()),
             &entry.value,
             rest,
             value,
@@ -29881,8 +30208,8 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
 /// computed entry's key is checked once per value output -- see that
 /// function's own call site in [`each_object_entries_generic`] for why the
 /// check cannot run any earlier.
-enum ObjectKeySlot {
-    Literal(String),
+enum ObjectKeySlot<'a> {
+    Literal(&'a str),
     Computed(OwnedValue),
 }
 
@@ -29893,7 +30220,7 @@ enum ObjectKeySlot {
                                      // threaded straight through the recursion, a struct
                                      // would just rename the same fields.
 fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
-    key: ObjectKeySlot,
+    key: ObjectKeySlot<'_>,
     value_expr: &Expr,
     rest: &[ObjectEntry],
     value: V,
@@ -29914,7 +30241,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
-                ObjectKeySlot::Literal(s) => s.clone(),
+                ObjectKeySlot::Literal(s) => (*s).to_owned(),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
                     OwnedValue::String(s) => String::clone(s),
                     _ => match yq_construction_key::<S>(key_owned) {
@@ -33731,8 +34058,13 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             right,
             optional,
             binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
-            |left_val, right_val| {
-                try_compare_op::<S>(*op, &left_val, &right_val).map(OwnedValue::Bool)
+            |outer_val, inner_val, outer_is_left| {
+                let (left_val, right_val) = if outer_is_left {
+                    (outer_val, &inner_val)
+                } else {
+                    (&inner_val, outer_val)
+                };
+                try_compare_op::<S>(*op, left_val, right_val).map(OwnedValue::Bool)
             },
             &mut collect,
         ),
@@ -33744,7 +34076,14 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             right,
             optional,
             binary_fanout_rules::<S>(EmptyOperandOp::Arith(*op)),
-            |left_val, right_val| arith_combine::<S>(*op, left_val, right_val),
+            |outer_val, inner_val, outer_is_left| {
+                let (left_val, right_val) = if outer_is_left {
+                    (outer_val.clone(), inner_val)
+                } else {
+                    (inner_val, outer_val.clone())
+                };
+                arith_combine::<S>(*op, left_val, right_val)
+            },
             &mut collect,
         ),
         // #2549: closed by `yq_list_stage`'s own `_ => {}` -- a stage it does
@@ -34312,7 +34651,7 @@ fn binary_fanout_each_generic<V: DocumentValue, S: EvalSemantics>(
     right: &Expr,
     optional: bool,
     rules: BinaryFanoutRules,
-    combine: impl FnMut(OwnedValue, OwnedValue) -> Result<OwnedValue, EvalError>,
+    combine: impl FnMut(&OwnedValue, OwnedValue, bool) -> Result<OwnedValue, EvalError>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     // #3296: decided once per operator, as in `eval::binary_fanout_each`;
@@ -34349,7 +34688,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
     right: &Expr,
     optional: bool,
     rules: BinaryFanoutRules,
-    mut combine: impl FnMut(OwnedValue, OwnedValue) -> Result<OwnedValue, EvalError>,
+    mut combine: impl FnMut(&OwnedValue, OwnedValue, bool) -> Result<OwnedValue, EvalError>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     // #2470: same wrapper, same rule, same `BinaryFanoutRules::read_only`
@@ -34397,12 +34736,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
             };
-            let (left_val, right_val) = if rules.left_major {
-                (outer_val.clone(), inner_val)
-            } else {
-                (inner_val, outer_val.clone())
-            };
-            match combine(left_val, right_val) {
+            match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = node_origin::enter_detached_for::<S>(left_detached);
                     sink.push(GenericItem::Owned(v))
@@ -34597,6 +34931,39 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    if let Some(c) = cursor {
+        let (operand, literal, operand_is_left) = match (left, right) {
+            (operand, Expr::Literal(literal)) if is_direct_operand::<S>(operand) => {
+                (Some(operand), Some(literal), true)
+            }
+            (Expr::Literal(literal), operand) if is_direct_operand::<S>(operand) => {
+                (Some(operand), Some(literal), false)
+            }
+            _ => (None, None, false),
+        };
+        if let (Some(operand), Some(literal)) = (operand, literal) {
+            let op_inner = strip_parens(operand);
+            if S::TAG == EvalTag::Jq {
+                let target = if matches!(op_inner, Expr::Identity) {
+                    Some(DirectFieldTarget::Cursor(c))
+                } else if is_direct_field_chain(op_inner) {
+                    resolve_direct_field_chain_jq::<V>(op_inner, DirectFieldTarget::Cursor(c))
+                } else {
+                    None
+                };
+                if let Some(resolved) = target {
+                    if let Some(verdict) = compare_target_with_literal_jq::<V>(
+                        op,
+                        resolved.as_cursor(),
+                        literal,
+                        operand_is_left,
+                    ) {
+                        return GenericResult::Owned(OwnedValue::Bool(verdict));
+                    }
+                }
+            }
+        }
+    }
     let mut out: Vec<OwnedValue> = Vec::new();
     // A control raised while converting an item the sink was handed, kept
     // out-of-band because the sink can only answer `Demand` -- same shape as
@@ -34610,7 +34977,14 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
         right,
         optional,
         binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
-        |left_val, right_val| try_compare_op::<S>(op, &left_val, &right_val).map(OwnedValue::Bool),
+        |outer_val, inner_val, outer_is_left| {
+            let (left_val, right_val) = if outer_is_left {
+                (outer_val, &inner_val)
+            } else {
+                (&inner_val, outer_val)
+            };
+            try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
+        },
         &mut |item: GenericItem<V>| {
             // Total, rather than a `GenericItem::Owned` match with an
             // `unreachable!()` fallback: `binary_fanout_each_generic` only
@@ -34724,14 +35098,10 @@ fn eval_boolean_generic<S: EvalSemantics, V: DocumentValue>(
 fn generic_item_truthiness<V: DocumentValue, S: EvalSemantics>(
     item: GenericItem<V>,
 ) -> Result<bool, Control> {
-    let mut bits = Vec::new();
-    match push_generic_truthiness::<_, S>(generic_item_to_result(item), &mut bits) {
+    let mut truthy = false;
+    match for_each_generic_truthiness::<_, S>(generic_item_to_result(item), |b| truthy = b) {
         Some(control) => Err(control),
-        // One item is one output, so exactly one bit -- `false` stands in
-        // for the by-construction-unreachable empty case rather than a
-        // panic, the same defensive choice `binary_fanout_core` makes for
-        // its own impossible `Flow::Stopped`.
-        None => Ok(bits.first().copied().unwrap_or(false)),
+        None => Ok(truthy),
     }
 }
 
@@ -48499,7 +48869,7 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
         return object;
     }
     let mut objects = Vec::new();
-    let mut acc: Vec<(String, OwnedValue)> = Vec::new();
+    let mut acc: Vec<(String, OwnedValue)> = vec_with_capacity(entries.len());
     let built = build_object_entries_generic::<S, V>(
         entries,
         &value,
@@ -48552,7 +48922,14 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return drain_result_generic::<V>(object, sink);
     }
-    let mut acc = Vec::new();
+    if route == super::eval::ObjectRoute::Fanout {
+        if let Some(flow) =
+            single_object_jq_sink_generic::<S, V>(entries, &value, optional, cursor, sink)
+        {
+            return flow;
+        }
+    }
+    let mut acc = vec_with_capacity(entries.len());
     if route == super::eval::ObjectRoute::FanoutThenUnion {
         // #4240: stream the cross product, and take the fold only when it delivered nothing.
         let mut counting = EmittedSink {
@@ -48775,6 +49152,90 @@ fn lazy_object_generic<S: EvalSemantics, V: DocumentValue>(
     Some(GenericResult::Owned(OwnedValue::object_from(object)))
 }
 
+/// Whether `expr` is pure and produces at most one value in jq mode (no
+/// fan-out, no `?//`, no side effects), so a literal-keyed object whose values
+/// all satisfy this builds one object directly without `acc` cloning or
+/// per-entry sink recursion.
+fn object_value_is_single_output_jq(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Literal(_) | Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::Paren(inner) | Expr::Negate(inner) => object_value_is_single_output_jq(inner),
+        Expr::Arithmetic { left, right, .. } | Expr::Compare { left, right, .. } => {
+            object_value_is_single_output_jq(left) && object_value_is_single_output_jq(right)
+        }
+        Expr::Pipe(stages) if !stages.is_empty() => {
+            stages.iter().all(object_value_is_single_output_jq)
+        }
+        Expr::Builtin(
+            Builtin::Length
+            | Builtin::Type
+            | Builtin::ToString
+            | Builtin::ToJson
+            | Builtin::Floor
+            | Builtin::Ceil
+            | Builtin::Round
+            | Builtin::Trunc
+            | Builtin::Abs,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Fast path for [`object_construction_sink_generic`] in jq mode when every
+/// entry has a literal key and a single-valued pure value expression (e.g.
+/// `{id: .id, name: .name, score: (.score + 0.5)}`). Builds one object by move
+/// instead of cloning `acc` at the recursion leaf and avoids `ObjectKeySlot`
+/// clones and per-entry callback closures.
+#[inline(never)]
+fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
+    entries: &[ObjectEntry],
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if S::TAG != EvalTag::Jq || entries.is_empty() {
+        return None;
+    }
+    for entry in entries {
+        if literal_object_key(entry).is_none() || !object_value_is_single_output_jq(&entry.value) {
+            return None;
+        }
+    }
+    let mut pairs: Vec<(String, OwnedValue)> = vec_with_capacity(entries.len());
+    for entry in entries {
+        let name = literal_object_key(entry)?;
+        let val = match eval_single::<S, V>(&entry.value, value.clone(), optional, cursor) {
+            GenericResult::Owned(o) => o,
+            // STYLE-0012: materializing a value cursor raises only unsuppressible
+            // decode errors regardless of `optional`, matching `push_generic_owned_values`.
+            GenericResult::OneCursor(c) => match to_owned_cursor::<S, _>(&c) {
+                Ok(o) => o,
+                Err(e) => return Some(Flow::Escaped(Control::Error(e))),
+            },
+            // STYLE-0012: see the `OneCursor` arm above.
+            GenericResult::One(v) => match to_owned::<S, _>(&v) {
+                Ok(o) => o,
+                Err(e) => return Some(Flow::Escaped(Control::Error(e))),
+            },
+            GenericResult::None => return Some(Flow::Exhausted),
+            GenericResult::Error(e) => return Some(Flow::Escaped(Control::Error(e))),
+            GenericResult::Break(label) => return Some(Flow::Escaped(Control::Break(label))),
+            GenericResult::Halt(code) => return Some(Flow::Escaped(Control::Halt(code))),
+            _ => return None,
+        };
+        pairs.push((name.to_owned(), val));
+    }
+    let object = match super::eval::object_from_pairs::<S>(pairs) {
+        Ok(object) => object,
+        Err(e) => return Some(Flow::Escaped(Control::Error(e))),
+    };
+    Some(push_one_generic(
+        GenericItem::Owned(OwnedValue::Object(object.into())),
+        sink,
+    ))
+}
+
 /// The generic twin of `eval::build_object_entries` (#2416 phase 3): one
 /// object per combination of key and value outputs, keys varying slowest,
 /// every sub-expression evaluated with `cursor` so path-context builtins
@@ -48801,8 +49262,75 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
         return Ok(());
     };
 
+    // Fast path for literal keys: avoids allocating a 1-element `Vec<OwnedValue>`
+    // and double-cloning the key string, and avoids allocating a `Vec<OwnedValue>`
+    // for single-output value expressions (the common case).
+    if let ObjectKey::Literal(name) = &entry.key {
+        let eval_res = eval_single::<S, V>(&entry.value, value.clone(), optional, cursor);
+        match eval_res {
+            GenericResult::Owned(val) => {
+                acc.push((name.clone(), val));
+                let result = build_object_entries_generic::<S, V>(
+                    rest, value, optional, cursor, sole, acc, out,
+                );
+                acc.pop();
+                return result;
+            }
+            GenericResult::OneCursor(c) => {
+                // STYLE-0012: materializing a value cursor raises only unsuppressible
+                // decode errors regardless of `optional`, matching `push_generic_owned_values`.
+                let val = to_owned_cursor::<S, _>(&c)
+                    .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
+                acc.push((name.clone(), val));
+                let result = build_object_entries_generic::<S, V>(
+                    rest, value, optional, cursor, sole, acc, out,
+                );
+                acc.pop();
+                return result;
+            }
+            GenericResult::One(v) => {
+                // STYLE-0012: see the `OneCursor` arm above.
+                let val = to_owned::<S, _>(&v)
+                    .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
+                acc.push((name.clone(), val));
+                let result = build_object_entries_generic::<S, V>(
+                    rest, value, optional, cursor, sole, acc, out,
+                );
+                acc.pop();
+                return result;
+            }
+            GenericResult::None => return Ok(()),
+            GenericResult::Error(e) => {
+                return Err(ObjectEscapeGeneric::Control(Control::Error(e)));
+            }
+            GenericResult::Break(label) => {
+                return Err(ObjectEscapeGeneric::Control(Control::Break(label)));
+            }
+            GenericResult::Halt(code) => {
+                return Err(ObjectEscapeGeneric::Control(Control::Halt(code)));
+            }
+            other => {
+                let mut vals = Vec::new();
+                let val_trailing = push_generic_owned_values::<_, S>(other, &mut vals);
+                let sole = sole && vals.len() == 1;
+                for val in vals {
+                    acc.push((name.clone(), val));
+                    let result = build_object_entries_generic::<S, V>(
+                        rest, value, optional, cursor, sole, acc, out,
+                    );
+                    acc.pop();
+                    result?;
+                }
+                if let Some(control) = val_trailing {
+                    return Err(ObjectEscapeGeneric::Control(control));
+                }
+                return Ok(());
+            }
+        }
+    }
+
     let (keys, key_trailing) = match &entry.key {
-        ObjectKey::Literal(name) => (vec![OwnedValue::String(name.clone().into())], None),
+        ObjectKey::Literal(_) => unreachable!(),
         ObjectKey::Bare => unreachable!("a bare entry is collected, not built"), // patchcov: coverage tolerate-line reason="unreachable: object_construction_generic routes any construction with a bare entry to collect_object_generic first (#2783)"
         ObjectKey::Expr(key_expr) => {
             let mut keys = Vec::new();
@@ -53262,19 +53790,16 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 eval_single::<S, _>(cond, value.clone(), false, cursor)
             };
 
-            let mut bits = Vec::new();
-            let cond_control = push_generic_truthiness::<_, S>(cond_result, &mut bits);
-            // Under `S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY` (yq, #1613), the
-            // republish count collapses to at most one whenever *any* bit is
-            // truthy, rather than one per truthy bit — `cond` is still
-            // walked to completion either way, so a later error/break in
-            // `cond` still escapes via `cond_control` below with a correctly
-            // truncated `Partial` prefix.
-            let truthy_count = if S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY {
-                usize::from(bits.iter().any(|&b| b))
-            } else {
-                bits.iter().filter(|&&b| b).count()
-            };
+            let mut truthy_count = 0usize;
+            let cond_control = for_each_generic_truthiness::<_, S>(cond_result, |b| {
+                if b {
+                    if S::SELECT_EMITS_ONCE_IF_ANY_TRUTHY {
+                        truthy_count = 1;
+                    } else {
+                        truthy_count += 1;
+                    }
+                }
+            });
 
             // `select` never changes position — every truthy output IS the
             // input node, so forward the incoming cursor (if any) rather
@@ -89381,5 +89906,155 @@ mod recurse_cond_owned_route_4095 {
             keeps("length > 0", OwnedValue::Bool(true)),
             Err(Control::Error(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod direct_select_and_object_fastpath_tests {
+    use super::*;
+    use crate::jq::parse;
+    use crate::json::JsonIndex;
+
+    fn run_jq(doc: &str, filter: &str) -> Result<Vec<OwnedValue>, EvalError> {
+        let bytes = doc.as_bytes();
+        let index = JsonIndex::build(bytes);
+        let root = index.root(bytes);
+        let expr = parse(filter).expect("filter parses");
+        let mut out = Vec::new();
+        let mut err = None;
+        let flow = eval_each_generic::<JqSemantics, _>(
+            &expr,
+            root.value(),
+            false,
+            Some(root),
+            &mut |item| match generic_item_into_owned::<_, JqSemantics>(item) {
+                Ok(v) => {
+                    out.push(v);
+                    Demand::Continue
+                }
+                Err(Control::Error(e)) => {
+                    err = Some(e);
+                    Demand::Stop
+                }
+                Err(_) => Demand::Stop,
+            },
+        );
+        if let Some(e) = err {
+            return Err(e);
+        }
+        match flow {
+            Flow::Escaped(Control::Error(e)) => Err(e),
+            _ => Ok(out),
+        }
+    }
+
+    #[test]
+    fn direct_field_select_and_compare_cover_all_types_and_edges() {
+        let doc = r#"[
+            {"id":1,"age":25,"score":42.5,"name":"alice","active":true,"meta":{"tag":"a"},"arr":[1],"obj":{"k":1},"nil":null},
+            {"id":2,"age":60,"score":100.0,"name":"bob","active":false,"meta":null,"arr":null},
+            {"id":3,"age":9007199254740993,"score":0.0,"name":"carol"},
+            null
+        ]"#;
+        // Int/Float/String/Bool/Null/Container comparisons (both operand sides)
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.age > 50) | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+            ])]
+        );
+        assert_eq!(
+            run_jq(doc, "[.[] | select(50 < .age) | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+            ])]
+        );
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.score < 100 and .active) | .name]").unwrap(),
+            vec![OwnedValue::array_from(vec![OwnedValue::String(
+                "alice".into()
+            )])]
+        );
+        assert_eq!(
+            run_jq(
+                doc,
+                "[.[] | select(.score == 100.0 or .name == \"carol\") | .id]"
+            )
+            .unwrap(),
+            vec![OwnedValue::array_from(vec![
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+            ])]
+        );
+        // Nested field chain `.meta.tag`, missing fields, and `null.field`
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.meta.tag == \"a\") | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![OwnedValue::Int(1)])]
+        );
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.meta.tag | not) | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+                OwnedValue::Null,
+            ])]
+        );
+        // Cross-type ordering (`null < bool < number < string < array < object`)
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.arr > \"z\") | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![OwnedValue::Int(1)])]
+        );
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.obj > \"z\") | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![OwnedValue::Int(1)])]
+        );
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.nil == null) | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+                OwnedValue::Null,
+            ])]
+        );
+        // Beyond-2^53 exact integer comparison
+        assert_eq!(
+            run_jq(doc, "[.[] | select(.age == 9007199254740993) | .id]").unwrap(),
+            vec![OwnedValue::array_from(vec![OwnedValue::Int(3)])]
+        );
+        // Short-circuit `and` avoids indexing into non-object on RHS
+        assert_eq!(
+            run_jq(r#"[{"a":false,"b":1}]"#, "[.[] | select(.a and .b.c)]").unwrap(),
+            vec![OwnedValue::array_from(vec![])]
+        );
+        // Non-object field read still raises error
+        assert!(run_jq("[1]", ".[] | select(.a == 1)").is_err());
+    }
+
+    #[test]
+    fn owned_tojson_fromjson_join_and_single_object_fastpaths() {
+        let doc =
+            r#"{"users":[{"id":1,"name":"a\"b","score":10.5},{"id":2,"name":"c","score":20.0}]}"#;
+        // Single-object streaming fast path (`{id: .id, name: .name, score: (.score + 0.5)}`)
+        let built = run_jq(
+            doc,
+            ".users[] | {id: .id, name: .name, score: (.score + 0.5)}",
+        )
+        .unwrap();
+        assert_eq!(built.len(), 2);
+        // Owned `tojson` on string, `fromjson` on string, and `join` on array
+        assert_eq!(
+            run_jq(doc, ".users[0].name | tojson | fromjson").unwrap(),
+            vec![OwnedValue::String("a\"b".into())]
+        );
+        assert_eq!(
+            run_jq(doc, "[.users[].name] | join(\", \")").unwrap(),
+            vec![OwnedValue::String("a\"b, c".into())]
+        );
+        // Eager `build_object_entries_generic` literal-key fast path inside array construction
+        let arr = run_jq(doc, "[.users[] | {id: .id, doubled: (.score * 2)}]").unwrap();
+        assert_eq!(arr.len(), 1);
     }
 }
