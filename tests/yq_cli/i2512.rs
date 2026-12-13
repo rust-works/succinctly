@@ -137,6 +137,12 @@ const ROWS: &[(&str, &str, &str)] = &[
         "del(.arr[0], .arr[1].x)",
         "arr:\n  - y: 4\n  - x: 5 # c2\n    y: 6 # y2\n",
     ),
+    // #8834: later-stage negative index after a `del` resolves against tracked stage lengths.
+    (
+        FLAT,
+        "del(.arr[0]) | del(.arr[-1])",
+        "arr:\n  - \"b\" # cb\n  - c # cc\n  - d # cd\n",
+    ),
 ];
 
 #[test]
@@ -155,13 +161,6 @@ fn a_del_renumbering_another_stages_index_keeps_each_nodes_presentation_2512() -
 fn what_the_stage_order_does_not_resolve_is_pinned_2512() -> Result<()> {
     // (document, filter, succinctly's output, yq's output)
     let rows: &[(&str, &str, &str, &str)] = &[
-        // A negative index into an array a `del` renumbers.
-        (
-            FLAT,
-            "del(.arr[0]) | del(.arr[-1])",
-            "arr:\n  - b # ca\n  - \"c\" # cb\n  - d # cc\n",
-            "arr:\n  - \"b\" # cb\n  - c # cc\n  - d # cd\n",
-        ),
         // An append next to a `del`: the array is longer than its survivors.
         (
             FLAT,

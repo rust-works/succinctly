@@ -8197,13 +8197,13 @@ comment).
 A pipe that deletes an array slot and writes into the same array by a static index is resolved stage by stage.
 Each element keeps its own comment and style, as in yq: `del(.arr[0]) | del(.arr[0])`, `.arr[2] = "Z" | del(.arr[0])` and `del(.arr[0]) | .arr[1].x = 9` all match.
 The paths of one `del` are resolved together against the array as it was, so `del(.arr[0], .arr[1].x)` and `del(.arr[0], .arr[-1].x)` match too (#8481).
+Later-stage negative indices after earlier `del`/`delpaths` stages (`del(.arr[0]) | del(.arr[-1])`) resolve against tracked stage-by-stage array lengths too ([#8834](https://github.com/rust-works/succinctly/issues/8834)).
 Some shapes are not resolved, and print the comment of the slot an element moved into rather than its own.
-A negative index into the array, unless each negative index of the filter is in the `del` that is its first write (`del(.arr[0]) | del(.arr[-1])`), because which slot it names depends on what the earlier writes made of the array.
-The same holds for a `del` that also has a path past the end of an array, which pads it before a later negative index is counted.
+A negative index into an array after an unmodelled length change (such as `.arr += ["Z"] | del(.arr[0]) | del(.arr[-1])` or a path past the end of an array that pads it before a negative index is counted), because which slot it names depends on a length the static tracker cannot know.
 A write at the end of the array next to a `del` (`.arr[5] = "Z" | del(.arr[0])`, and a write further out that pads it with `null`), because the array that comes out is longer than the survivors the walk predicts.
 A `del` that names one slot twice (`del(.arr[0], .arr[0])`), which removes two elements where the walk expects one ([#8551](https://github.com/rust-works/succinctly/issues/8551)).
 Values are right in all of these; only the comments, anchors and styles of the elements differ.
-`tests/yq_cli/i2512.rs` pins the first two kinds with yq's own answer.
+`tests/yq_cli/i2512.rs` pins the append-next-to-`del` case with yq's own answer.
 
 ### A block scalar header's comment ([#5001](https://github.com/rust-works/succinctly/issues/5001))
 
