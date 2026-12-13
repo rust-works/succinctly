@@ -270,7 +270,7 @@ fn writes_left_to_the_whole_document_route_8244() -> Result<()> {
 
 /// A run over several files takes the node-by-node route too (#8259), matching yq v4.53.3.
 #[test]
-fn several_files_keep_the_whole_document_route_8244() -> Result<()> {
+fn several_files_take_the_per_node_route_8244() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let first = dir.path().join("f0.yml");
     let second = dir.path().join("f1.yml");

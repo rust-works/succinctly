@@ -13590,10 +13590,12 @@ fn apply_meta_assign_writes(
                     }
                 }
                 // #6909, #8259: go-yaml quotes a string whose plain spelling it reads as another
-                // type (a timestamp, `1_000`), so clearing the style of a quoted or `!!str`-tagged
-                // string keeps its quotes.
+                // type (a timestamp, `1_000`), so clearing the style of an untagged quoted string
+                // or a `!!str`-tagged string keeps its quotes (never a quoted non-`!!str` tagged
+                // scalar like `!!timestamp "2020-01-01"` or `!foo "123"`).
                 let keeps_quotes = matches!(*style, "" | "flow")
-                    && (is_quoted_string_style(node.meta().style) || dropped_str_tag)
+                    && ((is_quoted_string_style(node.meta().style) && node.meta().tag().is_none())
+                        || dropped_str_tag)
                     && matches!(&*node_value, OwnedValue::String(text)
                         if go_yaml_resolved_tag(text) != "!!str");
                 let final_style: &'static str = if keeps_quotes { "double" } else { *style };
@@ -13648,6 +13650,11 @@ fn restyle_drops_tag(node_value: &OwnedValue, meta: &NodeMeta, style: &str) -> (
                 tag,
                 "!!int" | "!!float" | "!!bool" | "!!null" | "!!timestamp"
             ) {
+                return (false, false);
+            }
+            // A `u64`-only `!!int` (> i64::MAX) is stored as `OwnedValue::String`; dropping
+            // `!!int` would emit it quoted and turn it into `!!str`, so keep the tag explicit.
+            if tag == "!!int" && matches!(scalar, OwnedValue::String(_)) {
                 return (false, false);
             }
             let text = match scalar {
@@ -18311,57 +18318,58 @@ fn emit_tagged_scalar(
                 .or_else(|| plain_scalar_text(value))
                 .map(|text| q(&text))
         };
-        let text = if let (OwnedValue::String(s), "" | "tagged") = (value, comments.style()) {
-            tagged_string_text(
-                s,
-                indent,
-                block_digit(config, indent, owner_indent),
-                in_flow,
-            )?
-        } else if let Some(text) = match comments.style() {
-            // A non-string behind a tag that was quoted in the source
-            // (`!!int "2"`, `!!bool "true"`) stays quoted, as yq keeps it.
-            "double" => quoted(yaml_double_quote_escaped),
-            "single" => quoted(yaml_single_quote_escaped),
-            _ => None,
-        } {
-            text
-        } else if let (Some(spelling), "" | "tagged") = (written, comments.style()) {
-            // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
-            // taken a plain node's place, or flow context.
-            tagged_string_text(
-                spelling,
-                indent,
-                block_digit(config, indent, owner_indent),
-                in_flow,
-            )?
-        } else {
-            // Without the tag (and without a derived one), or it would print twice.
-            let style = if comments.style() == "tagged" {
-                ""
+        let text =
+            if let (OwnedValue::String(s), "" | "flow" | "tagged") = (value, comments.style()) {
+                tagged_string_text(
+                    s,
+                    indent,
+                    block_digit(config, indent, owner_indent),
+                    in_flow,
+                )?
+            } else if let Some(text) = match comments.style() {
+                // A non-string behind a tag that was quoted in the source
+                // (`!!int "2"`, `!!bool "true"`) stays quoted, as yq keeps it.
+                "double" => quoted(yaml_double_quote_escaped),
+                "single" => quoted(yaml_single_quote_escaped),
+                _ => None,
+            } {
+                text
+            } else if let (Some(spelling), "" | "flow" | "tagged") = (written, comments.style()) {
+                // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
+                // taken a plain node's place, or flow context.
+                tagged_string_text(
+                    spelling,
+                    indent,
+                    block_digit(config, indent, owner_indent),
+                    in_flow,
+                )?
             } else {
-                comments.style()
+                // Without the tag (and without a derived one), or it would print twice.
+                let style = if comments.style() == "tagged" {
+                    ""
+                } else {
+                    comments.style()
+                };
+                let bare = CommentTree::leaf(comments.meta().with_tag(None).with_style(style));
+                let text = emit_yaml_value_at_depth(
+                    value,
+                    &bare,
+                    config,
+                    indent,
+                    in_flow,
+                    depth,
+                    owner_indent,
+                );
+                // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
+                // `!!int` a negative hex or octal result does (#3027).
+                match text
+                    .strip_prefix("!!float ")
+                    .or_else(|| text.strip_prefix("!!int "))
+                {
+                    Some(spelling) => spelling.to_string(),
+                    None => text,
+                }
             };
-            let bare = CommentTree::leaf(comments.meta().with_tag(None).with_style(style));
-            let text = emit_yaml_value_at_depth(
-                value,
-                &bare,
-                config,
-                indent,
-                in_flow,
-                depth,
-                owner_indent,
-            );
-            // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
-            // `!!int` a negative hex or octal result does (#3027).
-            match text
-                .strip_prefix("!!float ")
-                .or_else(|| text.strip_prefix("!!int "))
-            {
-                Some(spelling) => spelling.to_string(),
-                None => text,
-            }
-        };
         return Some(join_tag(tag, text));
     }
     // How the node was spelled in the source (`~`, `True`, `.5`), when that still names

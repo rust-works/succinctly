@@ -274,9 +274,16 @@ fn style_assignment_drops_implicit_explicit_tags_8259() -> Result<()> {
         ("s: !!str 123\n", ".s style = \"single\"", "s: '123'\n"),
         ("s: !!str 123\n", ".s style = \"\"", "s: \"123\"\n"),
         ("s: !!str 123\n", ".s style = \"flow\"", "s: \"123\"\n"),
+        ("s: !!str \"123\"\n", ".s style = \"\"", "s: \"123\"\n"),
+        ("s: !!str \"123\"\n", ".s style = \"flow\"", "s: \"123\"\n"),
         ("s: !!str 123\n", ".s style = \"tagged\"", "s: !!str 123\n"),
         (
             "s: !!str 2020-01-01\n",
+            ".s style = \"\"",
+            "s: \"2020-01-01\"\n",
+        ),
+        (
+            "s: !!str \"2020-01-01\"\n",
             ".s style = \"\"",
             "s: \"2020-01-01\"\n",
         ),
@@ -309,6 +316,15 @@ fn style_assignment_drops_implicit_explicit_tags_8259() -> Result<()> {
             "n: !!int abc\n",
             ".n style = \"double\"",
             "n: !!int \"abc\"\n",
+        ),
+        ("n: !!int \"\"\n", ".n style = \"\"", "n: !!int\n"),
+        ("n: !!int \"\"\n", ".n style = \"flow\"", "n: !!int\n"),
+        // u64-only `!!int` (> i64::MAX) is stored as a string here; keeping `!!int` prevents
+        // silently turning it into a quoted `!!str` (yq v4.53.3 emits `n: 18446744073709551615`).
+        (
+            "n: !!int 18446744073709551615\n",
+            ".n style = \"\"",
+            "n: !!int 18446744073709551615\n",
         ),
         ("n: !!float 1.5\n", ".n style = \"\"", "n: 1.5\n"),
         ("n: !!float 1.5\n", ".n style = \"double\"", "n: \"1.5\"\n"),
@@ -346,6 +362,21 @@ fn style_assignment_drops_implicit_explicit_tags_8259() -> Result<()> {
             "t: \"2020-01-01\"\n",
         ),
         (
+            "t: !!timestamp \"2020-01-01\"\n",
+            ".t style = \"\"",
+            "t: 2020-01-01\n",
+        ),
+        (
+            "t: !!timestamp '2020-01-01'\n",
+            ".t style = \"\"",
+            "t: 2020-01-01\n",
+        ),
+        (
+            "t: !!timestamp \"2020-01-01\"\n",
+            ".t style = \"flow\"",
+            "t: 2020-01-01\n",
+        ),
+        (
             "t: !!timestamp abc\n",
             ".t style = \"\"",
             "t: !!timestamp abc\n",
@@ -368,6 +399,15 @@ fn style_assignment_drops_implicit_explicit_tags_8259() -> Result<()> {
         ),
         ("s: !foo hi\n", ".s style = \"double\"", "s: !foo \"hi\"\n"),
         ("s: !foo \"hi\"\n", ".s style = \"\"", "s: !foo hi\n"),
+        ("s: !foo \"123\"\n", ".s style = \"\"", "s: !foo 123\n"),
+        ("s: !foo \"123\"\n", ".s style = \"flow\"", "s: !foo 123\n"),
+        (
+            "s: !foo \"a: b\"\n",
+            ".s style = \"flow\"",
+            "s: !foo 'a: b'\n",
+        ),
+        ("s: !foo \"\"\n", ".s style = \"\"", "s: !foo\n"),
+        ("s: !foo \"\"\n", ".s style = \"flow\"", "s: !foo\n"),
         (
             "b: !!binary aGVsbG8=\n",
             ".b style = \"\"",
@@ -377,6 +417,16 @@ fn style_assignment_drops_implicit_explicit_tags_8259() -> Result<()> {
             "b: !!binary aGVsbG8=\n",
             ".b style = \"double\"",
             "b: !!binary \"aGVsbG8=\"\n",
+        ),
+        (
+            "b: !!binary \"123\"\n",
+            ".b style = \"\"",
+            "b: !!binary 123\n",
+        ),
+        (
+            "b: !!binary \"123\"\n",
+            ".b style = \"flow\"",
+            "b: !!binary 123\n",
         ),
         ("a: !!merge <<\n", ".a style = \"\"", "a: !!merge <<\n"),
         (
