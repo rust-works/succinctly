@@ -60810,7 +60810,7 @@ fn rewrite_select_for_alias(
     match expr {
         Expr::Builtin(Builtin::Tag | Builtin::Type) if at_alias => {
             *changed = true;
-            Expr::Literal(Literal::String(String::new()))
+            Expr::Literal(Literal::String("".into()))
         }
         Expr::Builtin(Builtin::Kind) if at_alias => {
             *changed = true;
