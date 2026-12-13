@@ -440,7 +440,7 @@ fn fallback_clusters_7_and_8_comma_rewrite_and_vivify_prepasses_8825() -> Result
         ),
         (
             r#"{"a":null,"n":"k"}"#,
-            "del(.. | .[.n])",
+            "del(.a[.n], (.. | select(false)))",
             r#"{"a":{},"n":"k"}"#,
         ),
         (
@@ -449,9 +449,14 @@ fn fallback_clusters_7_and_8_comma_rewrite_and_vivify_prepasses_8825() -> Result
             r#"{"a":[{}],"b":[{}],"c":1}"#,
         ),
         (
+            r#"{"a":null,"b":null,"c":1}"#,
+            r#"del((.a, .b)[0]["k"], (.. | select(false)))"#,
+            r#"{"a":[{}],"b":[{}],"c":1}"#,
+        ),
+        (
             r#"{"a":null,"b":1}"#,
-            r#"del(.a[0]["k"] | line)"#,
-            r#"{"a":[{}],"b":1}"#,
+            r#"del(.a[0]["k"], (.b | line))"#,
+            r#"{"a":[{}]}"#,
         ),
     ])
 }
