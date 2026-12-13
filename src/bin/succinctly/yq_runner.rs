@@ -11918,13 +11918,12 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // `eval(..)` runs its program detached from the document, so even the cursor answers
     // `eval("style")` with `""`: a target whose selection holds one refuses.
     let mut inexact = false;
-    // yq's `tag` and `type` of an alias node are `""`, where the owned value answers them from
-    // the anchor's value, so a `del()` that selects by them on a document with aliases is
-    // resolved on the cursor, whatever tag it is compared with (#8480). Not a write: the cursor
-    // route names its targets up front, which a write that moves its own targets cannot take.
-    let aliases = deleting && cursor.index().has_aliases();
     let shape = jq::yq_owned_document::current();
     let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
+    // Owned `bind_select_alias` resolves `tag` and `type` on untouched alias nodes directly
+    // without merge keys or a reader tail (#8718), so only merge-key documents or reader-tailed
+    // targets still need the cursor `alias_tag` route (#8480).
+    let aliases = deleting && cursor.index().has_aliases() && (has_merge_keys || !tail.is_empty());
     let mut alias_tag = false;
     let mut filters = false;
     let mut non_kind_meta = false;

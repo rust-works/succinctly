@@ -60728,13 +60728,48 @@ fn bind_select_is_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
 /// Explicit navigation steps through an alias (`.p == 1`, `.[0] == 1`, `.["p"] == 1`) land on the
 /// anchor's child, which is not an alias unless that child is itself an alias, so they continue to
 /// read through.
+#[inline(never)]
+fn bind_select_alias_at(cond: &Expr, at: &[Expr], doc: &OwnedValue) -> Option<Expr> {
+    let at_alias = alias_identity::is_alias_at(doc, at);
+    let mut changed = false;
+    let rewritten = rewrite_select_for_alias(cond, at, at_alias, doc, true, &mut changed);
+    changed.then_some(rewritten)
+}
+
 fn bind_select_alias(cond: &Expr, frame: &Frame) -> Option<Expr> {
     let at = frame.at.as_ref()?.to_vec();
     let doc = invocation_roots::get(frame.invocation)?;
-    let at_alias = alias_identity::is_alias_at(&doc, &at);
-    let mut changed = false;
-    let rewritten = rewrite_select_for_alias(cond, &at, at_alias, &doc, true, &mut changed);
-    changed.then_some(rewritten)
+    bind_select_alias_at(cond, &at, &doc)
+}
+
+/// [`bind_select_alias_at`] for a live node in yq's `del()` walker (`yq_del_walk_expr_inner`,
+/// #8718). A node carrying a `value_override` from a `CreateReplacement` stage is already a
+/// derived value rather than the alias node itself and runs untouched.
+#[inline(never)]
+fn yq_del_bind_select_alias(cond: &Expr, node: &YqDelNode, doc: &OwnedValue) -> Option<Expr> {
+    let YqDelNode::Live {
+        path,
+        value_override: None,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let mut at = vec_with_capacity(path.len());
+    for step in path {
+        match step {
+            YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name) => {
+                at.push(Expr::Field(name.clone()));
+            }
+            YqDelPathStep::Index(idx) => {
+                at.push(Expr::Index {
+                    idx: i64::try_from(*idx).ok()?,
+                    key: None,
+                });
+            }
+        }
+    }
+    bind_select_alias_at(cond, &at, doc)
 }
 
 fn static_alias_child_steps(expr: &Expr, out: &mut Vec<Expr>, doc: &OwnedValue) -> bool {
@@ -115802,8 +115837,7 @@ fn yq_del_walk_admitted(expr: &Expr) -> bool {
         ) => true,
         Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted(n),
         Expr::Builtin(Builtin::Select(cond)) => {
-            !alias_identity::active()
-                && yq_del_subexpr_admitted(cond)
+            yq_del_subexpr_admitted(cond)
                 && !yq_condition_reads_differently_on_owned(cond, yq_owned_document::current())
         }
         Expr::Array(inner) => yq_del_subexpr_admitted(inner),
@@ -116856,11 +116890,12 @@ fn yq_del_walk_expr_inner(
         }
         Expr::Builtin(Builtin::Select(cond)) => {
             let mut out = Vec::new();
+            let aliases_active = alias_identity::active();
             // Fast path (#8824): when `cond` cannot pad arrays, vivify `null`, read `parent`, or
             // re-emit across an empty-context pipe stage, evaluate directly against `&OwnedValue`
             // under one hoisted read-only scope so hot filters like `del(.users[] | select(.score < 100))`
             // pay zero per-element `YqDelNode` clones.
-            if !yq_del_subexpr_needs_walker(cond) {
+            if !aliases_active && !yq_del_subexpr_needs_walker(cond) {
                 let _scope = yq_as_source_scope::<YqSemantics>();
                 for node in nodes {
                     let (values, escape) =
@@ -116878,12 +116913,33 @@ fn yq_del_walk_expr_inner(
                 return Ok(out);
             }
             for node in nodes {
+                // #8718: on a document with aliases, rewrite `select` conditions standing on (or
+                // statically targeting) an untouched alias node to see yq's alias-node semantics.
+                let alias_bound = aliases_active
+                    .then(|| yq_del_bind_select_alias(cond, &node, doc))
+                    .flatten();
+                let effective_cond = alias_bound.as_ref().unwrap_or(cond);
                 // #6130 / #8824: evaluate `select`'s condition in place over `doc` so array
                 // indexing pads `doc` while missing keys stay empty (read-only absent-key rule).
-                let values = match yq_del_eval_subexpr(cond, &node, doc) {
-                    Ok(vals) => vals,
-                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                    Err(other) => return Err(other),
+                let values = if !yq_del_subexpr_needs_walker(effective_cond) {
+                    let _scope = yq_as_source_scope::<YqSemantics>();
+                    let (vals, escape) = eval_owned_multi_keep_partial::<YqSemantics>(
+                        effective_cond,
+                        node.value(doc),
+                    );
+                    if let Some(esc) = escape {
+                        match esc {
+                            EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                            other => return Err(other),
+                        }
+                    }
+                    vals
+                } else {
+                    match yq_del_eval_subexpr(effective_cond, &node, doc) {
+                        Ok(vals) => vals,
+                        Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                        Err(other) => return Err(other),
+                    }
                 };
                 if values.iter().any(OwnedValue::is_truthy) {
                     out.push(node);
