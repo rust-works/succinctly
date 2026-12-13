@@ -1,8 +1,7 @@
 //! The repetition loop `jq_bench` and `yq_bench` share (#5409, #6417): both tools run in every
 //! repetition, in an alternating order, and a tool that exits non-zero fails its row.
 //!
-//! Not in `bench_runner`, whose module is only built with the `bench-runner` feature: the two
-//! runners are always built.
+//! Built behind the `bench-runner` feature alongside `jq_bench` and `yq_bench` (#7384).
 
 use anyhow::Result;
 

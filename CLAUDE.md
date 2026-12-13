@@ -402,7 +402,7 @@ Both are succinctly's own, not in jq 1.7.1 or yq; examples are in
 | `cli`               | CLI tool (jq, yq, locate, generators)                                                                         |
 | `local-zone`        | System local zone for jq `localtime`/`strflocaltime` via jiff (in `cli`; not Windows)                         |
 | `locale-time`       | Localized `strftime`/`strflocaltime` names via libc `strftime_l` (in `cli`; Apple and Linux libc only; #5754) |
-| `bench-runner`      | Unified benchmark runner (bench list/run)                                                                     |
+| `bench-runner`      | Unified benchmark runner (`bench`, `dev bench`, `dev select-stats`, `dev compare`)                            |
 | `large-tests`       | 1GB bitvector tests                                                                                           |
 | `huge-tests`        | 5GB bitvector tests                                                                                           |
 | `mmap-tests`        | Memory-mapped bitvector tests                                                                                 |

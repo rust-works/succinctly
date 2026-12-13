@@ -1,12 +1,12 @@
 //! Ctrl+C handling for the `dev bench` commands and `bench orchestrate`: on Ctrl+C they write the
 //! results gathered so far, or finish what is in flight, instead of dying with nothing.
 //!
-//! On Unix this is a plain `SIGINT` handler that stores into the caller's flag, through the `libc`
-//! the CLI already depends on. `ctrlc` is a dependency of Windows `bench-runner` builds only: on
-//! Apple targets it brings in `objc2` and links Foundation, which cost every `cli` start ~0.75 ms
-//! and ~4 MB (#5551), and every process of a `bench-runner` binary about 1 ms on an Apple M4 Pro,
-//! the binary `dev compare` times (#7385). A Windows build without `bench-runner` has no handler,
-//! and Ctrl+C takes the default action and ends the process at once.
+//! Built behind the `bench-runner` feature alongside those commands (#7384). On Unix this is a
+//! plain `SIGINT` handler that stores into the caller's flag, through the `libc` the CLI already
+//! depends on. `ctrlc` is a dependency of Windows `bench-runner` builds only: on Apple targets it
+//! brings in `objc2` and links Foundation, which cost every `cli` start ~0.75 ms and ~4 MB (#5551),
+//! and every process of a `bench-runner` binary about 1 ms on an Apple M4 Pro, the binary
+//! `dev compare` times (#7385).
 //!
 //! One suite runs per process: a second [`on_interrupt`] points the handler at the new flag.
 
@@ -76,7 +76,7 @@ mod imp {
     }
 }
 
-#[cfg(all(not(unix), feature = "bench-runner"))]
+#[cfg(not(unix))]
 mod imp {
     use std::sync::atomic::Ordering;
 
@@ -94,18 +94,7 @@ mod imp {
     }
 }
 
-#[cfg(all(not(unix), not(feature = "bench-runner")))]
-mod imp {
-    use super::{Arc, AtomicBool, Result};
-
-    #[allow(clippy::unnecessary_wraps)] // the same signature as the other builds'
-    pub fn on_interrupt(_flag: &Arc<AtomicBool>, _message: &'static str) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Set `flag` and print `message` when the process is interrupted (Unix, or a Windows `bench-runner`
-/// build; otherwise a no-op).
+/// Set `flag` and print `message` when the process is interrupted.
 pub fn on_interrupt(flag: &Arc<AtomicBool>, message: &'static str) -> Result<()> {
     imp::on_interrupt(flag, message)
 }

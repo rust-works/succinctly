@@ -2,10 +2,11 @@
 //!
 //! These spawn the built binary so the `main.rs` dispatch arm and the full
 //! `run()` / `generate_report()` path are exercised through the real process
-//! (and, under cargo-llvm-cov, counted). Gated on `cli` since the binary only
-//! exists with that feature. The working directory for integration tests is the
-//! crate root, so the seed corpus paths resolve as-is.
-#![cfg(feature = "cli")]
+//! (and, under cargo-llvm-cov, counted). Gated on `bench-runner` since
+//! `dev bench corpus-stats` lives behind that feature (#7384). The working
+//! directory for integration tests is the crate root, so the seed corpus paths
+//! resolve as-is.
+#![cfg(feature = "bench-runner")]
 
 use std::process::Command;
 

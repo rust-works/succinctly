@@ -256,13 +256,13 @@ jobs:
             optLevel: 1
             testCmd: |
               skip=$(scripts/deep-recursion-tests.sh skip-args)
-              cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test corpus_stats_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
-          # `tests/orchestrate_cli_tests.rs` is `#![cfg(feature = "bench-runner")]`
-          # and must stay isolated from the cli-gated leg above (#1705): its
-          # `cargo run`-spawned CLI subprocesses would otherwise re-link the
+              cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
+          # `tests/orchestrate_cli_tests.rs` and `tests/corpus_stats_cli_tests.rs` are
+          # `#![cfg(feature = "bench-runner")]` and must stay isolated from the cli-gated leg above
+          # (#1705, #7384): their `cargo run`-spawned CLI subprocesses would otherwise re-link the
           # shared `target/debug/succinctly` binary with a narrower feature
-          # set, dropping the `bench` subcommand out from under this test
-          # target if it ran in the same invocation.
+          # set, dropping the `bench` / `dev bench` subcommands out from under those test
+          # targets if they ran in the same invocation.
           #
           # #3064: combined with the former standalone `sse2-clamped-dispatch`
           # leg below (each individually sub-minute -- ~18-36s and
@@ -293,7 +293,7 @@ jobs:
           # relink `target/debug/succinctly`, so #1705 does not apply.
           - name: bench-runner-and-sse2-dispatch
             testCmd: |
-              cargo test --features cli,bench-runner --test orchestrate_cli_tests
+              cargo test --features cli,bench-runner --test orchestrate_cli_tests --test corpus_stats_cli_tests
               cargo test --features cli,bench-runner --lib cli::
               SUCCINCTLY_SIMD=sse2 cargo test --verbose
               # #7318: the clamp reaches the JSON index builders too, so the SSE2 kernel
@@ -448,11 +448,11 @@ jobs:
           - name: cli-gated
             testCmd: |
               skip=$(scripts/deep-recursion-tests.sh skip-args)
-              cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test corpus_stats_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
+              cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
           # The CLI's `bench-runner` unit tests run here too (#5409; see the x86_64 leg).
           - name: bench-runner-gated
             testCmd: |
-              cargo test --features cli,bench-runner --test orchestrate_cli_tests
+              cargo test --features cli,bench-runner --test orchestrate_cli_tests --test corpus_stats_cli_tests
               cargo test --features cli,bench-runner --lib cli::
           - name: default
             testCmd: cargo test --verbose
@@ -741,7 +741,7 @@ jobs:
             optLevel: 1
             testCmd: |
               skip=$(scripts/deep-recursion-tests.sh skip-args)
-              cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test corpus_stats_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
+              cargo test --features cli --test yq_golden_tests --test yq_path_consistency_tests --test jq_golden_tests --test yaml_bench_suite_coverage --test dsv_cli_tests --test text_cli_tests --test json_validate_tests --test yaml_validate_tests --test cli_golden_tests --test cli_characterization_tests --test deep_nesting_valid_tests --test jq_cli_tests --test serde_tests --test locate_cli_tests --test yq_tonumber_fixture_tests --test jq_path_context_alphabet_tests --test jq_extension_roster_tests --test jq_path_context_streaming_tests --test validate_snippet_multibyte_5988 -- $skip
           # One of three feature-set legs held in `simd-variants` until #3649 (#3655); the other
           # two, `portable-popcount` and `no-std`, have no macOS-only signal (#3655) and run on
           # the Linux ARM64 and x86_64 matrices only (see the comment above `test-macos-arm`).
@@ -1676,7 +1676,7 @@ jobs:
       - name: Verify shape golden matches the seed corpus
         if: needs.gate.outputs.code == 'true'
         run: |
-          cargo run --features cli --bin succinctly -- \
+          cargo run --features cli,bench-runner --bin succinctly -- \
             dev bench corpus-stats \
             --data-dir tests/data/bench-corpus/seed \
             --markdown tests/data/bench-corpus/expected-shape.md \
@@ -1731,7 +1731,7 @@ jobs:
       - name: Verify shape report matches the full corpus
         if: needs.gate.outputs.code == 'true'
         run: |
-          cargo run --features cli --bin succinctly -- \
+          cargo run --features cli,bench-runner --bin succinctly -- \
             dev bench corpus-stats \
             --data-dir data/bench/corpus \
             --markdown docs/benchmarks/corpus-shape.md \
