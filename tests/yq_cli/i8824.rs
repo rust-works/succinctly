@@ -704,7 +704,8 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
             "del(.a | select((.missing == null | parent | .b) == 2))",
             r#"{"a":{"x":1},"b":2}"#,
         ),
-        // Unhandled `_ if subexpr` stages (`reverse`, `unique`) decline `parent` to fallback
+        // Fallback subexpression stages consult `owned_identity_rule`: `Keeps` (`reverse`,
+        // `unique`, `sort`, `flatten`) preserves parent, `Detaches` (`keys`) drops it.
         (
             ab,
             "del(.a | select((reverse | parent | .b) == 2))",
@@ -715,6 +716,17 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
             "del(.a | select((unique | parent | .b) == 2))",
             r#"{"b":2}"#,
         ),
+        (
+            ab,
+            "del(.a | select((sort | parent | .b) == 2))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((flatten | parent | .b) == 2))",
+            r#"{"b":2}"#,
+        ),
+        (ab, "del(.a | select((keys | parent | .b) == 2))", ab),
         // #8020: spelled boolean comparison inside `del(.a | select(...))`
         (
             "a:\n  flag: True\n",

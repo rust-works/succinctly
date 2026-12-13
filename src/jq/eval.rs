@@ -115042,7 +115042,7 @@ fn yq_del_subexpr_preserves_parent(expr: &Expr) -> bool {
             yq_del_subexpr_preserves_parent(target)
         }
         Expr::As { body, .. } => yq_del_subexpr_preserves_parent(body),
-        _ => false,
+        _ => super::eval_generic::yq_stage_keeps_parent(expr).is_some(),
     }
 }
 
@@ -116549,6 +116549,7 @@ fn yq_del_walk_expr_inner(
             Ok(out)
         }
         _ if mode.is_subexpr() => {
+            let keeps_parent = super::eval_generic::yq_stage_keeps_parent(expr) == Some(true);
             let mut out = Vec::new();
             for node in nodes {
                 let (values, escape) = {
@@ -116565,7 +116566,13 @@ fn yq_del_walk_expr_inner(
                         other => return Err(other),
                     }
                 }
-                out.extend(values.into_iter().map(YqDelNode::parentless));
+                if keeps_parent {
+                    for v in values {
+                        out.push(node.clone().replace(v));
+                    }
+                } else {
+                    out.extend(values.into_iter().map(YqDelNode::parentless));
+                }
             }
             Ok(out)
         }

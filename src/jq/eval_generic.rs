@@ -57054,6 +57054,18 @@ fn owned_identity_rule(stage: &Expr) -> Option<OwnedIdentityRule> {
     })
 }
 
+/// Whether a computed yq stage evaluated by fallback keeps its input node's parent/slot
+/// (`CreateReplacement` / `Keeps`) vs detaches to a parentless node (`Detaches`), returning
+/// `None` when the stage needs its own node-preserving walk (`Extremum`, navigation, `Map`,
+/// etc.) (#8824).
+pub(super) fn yq_stage_keeps_parent(stage: &Expr) -> Option<bool> {
+    match owned_identity_rule(stage)? {
+        OwnedIdentityRule::Keeps => Some(true),
+        OwnedIdentityRule::Detaches => Some(false),
+        _ => None,
+    }
+}
+
 /// `((e))` positions its output exactly as `e` does.
 ///
 /// `pub(super)` since #2481: `eval::yq_prepare_assign_targets` asks the same
