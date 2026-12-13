@@ -1,0 +1,39 @@
+{
+  "pre-push": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/pre-push.py",
+            "timeout": 1800
+          }
+        ]
+      }
+    ]
+  },
+  "format-rust": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/format-rust.sh",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  },
+  "check-skill-casing": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/check-skill-casing.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}

@@ -213,6 +213,20 @@ class HookRegistrationTests(unittest.TestCase):
         # The ledger gate builds a release binary.
         self.assertGreaterEqual(entries[0]["timeout"], 900)
 
+    def test_the_checked_in_antigravity_hooks_run_the_hook_on_run_command_with_room_to_build(self):
+        with open(os.path.join(ROOT, ".agents", "hooks.json"), encoding="utf-8") as f:
+            hooks = json.load(f)
+        entries = [
+            h
+            for spec in hooks.values()
+            for group in spec.get("PreToolUse", [])
+            if group.get("matcher") == "run_command"
+            for h in group["hooks"]
+            if h["command"] == "./hooks/pre-push.py"
+        ]
+        self.assertEqual(len(entries), 1)
+        self.assertGreaterEqual(entries[0]["timeout"], 900)
+
 
 class PlanTests(unittest.TestCase):
     def plan(self, paths, tier="fast", arch="x86_64", skip=()):
@@ -597,6 +611,80 @@ class HookTests(unittest.TestCase):
 
     def test_unreadable_input_is_allowed(self):
         self.assertEqual(pre_push.hook(io.StringIO("not json")), 0)
+
+
+class AntigravityPrePushHookTests(unittest.TestCase):
+    """The Antigravity PreToolUse adapter delegates to `scripts/pre_push.py`."""
+
+    ADAPTER = os.path.join(ROOT, ".agents", "hooks", "pre-push.py")
+
+    def setUp(self):
+        patched = mock.patch.dict(os.environ)
+        patched.start()
+        self.addCleanup(patched.stop)
+        os.environ.pop("PRE_PUSH_SKIP", None)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = os.path.realpath(self.dir.name)
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        os.makedirs(os.path.join(self.root, "scripts"))
+
+    def stub(self, exit_code):
+        with open(os.path.join(self.root, "scripts", "pre_push.py"), "w", encoding="utf-8") as f:
+            f.write(f"import sys\nprint('stub gate output')\nsys.exit({exit_code})\n")
+
+    def run_adapter(self, payload):
+        proc = subprocess.run(
+            [sys.executable, self.ADAPTER],
+            input=payload if isinstance(payload, str) else json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_a_failing_gate_denies_with_reason_and_exits_zero(self):
+        self.stub(1)
+        out = self.run_adapter(
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}},
+                "cwd": self.root,
+            }
+        )
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("stub gate output", out["reason"])
+
+    def test_a_passing_gate_allows(self):
+        self.stub(0)
+        out = self.run_adapter(
+            {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}},
+                "cwd": self.root,
+            }
+        )
+        self.assertEqual(out, {"decision": "allow"})
+
+    def test_workspace_paths_fallback_is_used_without_cwd(self):
+        self.stub(1)
+        out = self.run_adapter(
+            {
+                "toolCall": {"name": "run_command", "args": {"command": "git push"}},
+                "workspacePaths": [self.root],
+            }
+        )
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("stub gate output", out["reason"])
+
+    def test_non_push_non_command_and_invalid_json_are_allowed(self):
+        self.stub(1)
+        for payload in (
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "cwd": self.root},
+            {"toolCall": {"name": "edit_file", "args": {"CommandLine": "git push"}}, "cwd": self.root},
+            "not json",
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.run_adapter(payload), {"decision": "allow"})
 
 
 if __name__ == "__main__":
