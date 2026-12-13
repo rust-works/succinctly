@@ -353,7 +353,7 @@ fn readonly_subexpr_padding_as_array_object_keys_bounds_8824() -> Result<()> {
         ),
         (
             ab,
-            r#"del({(.a[3] | tostring): 1})"#,
+            "del({(.a[3] | tostring): 1})",
             r#"{"a":[1,null,null,null],"b":2}"#,
         ),
         (
