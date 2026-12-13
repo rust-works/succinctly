@@ -2897,6 +2897,16 @@ impl<'a> JsonString<'a> {
     }
 }
 
+/// Decode JSON string escape sequences for raw unquoted string bytes.
+///
+/// Exposed for `--stream` so valid escaped strings are unescaped directly
+/// without allocating a quoted copy or building a throwaway [`JsonIndex`].
+#[doc(hidden)]
+#[inline]
+pub fn decode_json_string_escapes(bytes: &[u8]) -> Result<String, JsonError> {
+    decode_escapes(bytes)
+}
+
 /// Decode JSON string escape sequences.
 ///
 /// Handles: \\, \", \/, \b, \f, \n, \r, \t, and \uXXXX (including surrogate pairs)
