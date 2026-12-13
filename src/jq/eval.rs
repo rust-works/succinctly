@@ -203269,7 +203269,7 @@ mod key_span_before_value_8338 {
                     .iter()
                     .map(|v| to_owned::<JqSemantics, _>(v).unwrap().to_json())
                     .collect(),
-                QueryResult::ManyOwned(vs) => vs.iter().map(|v| v.to_json()).collect(),
+                QueryResult::ManyOwned(vs) => vs.iter().map(OwnedValue::to_json).collect(),
                 QueryResult::None => Vec::new(),
                 other => panic!("unexpected result for `{filter}` on `{doc}`: {other:?}"),
             };
