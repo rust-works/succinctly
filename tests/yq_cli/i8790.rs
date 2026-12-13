@@ -182,10 +182,14 @@ fn tag_only_first_doc_after_header_or_marker_prints_no_extra_blank_line_8790() -
     }
     assert_eq!(yq(".", both_doc, &[])?, "# h\n---\n");
     assert_eq!(yq(".", both_doc, &["-N"])?, "# h\n");
-    // `--unwrapScalar=false` still prints the tagged node and its foot comment.
+    // `--unwrapScalar=false` still prints the tagged/anchored node and its foot comment.
     assert_eq!(
         yq(".", head_doc, &["--unwrapScalar=false"])?,
         "# h\n!foo\n# c\n"
+    );
+    assert_eq!(
+        yq(".", "# h\n&a\n# c\n", &["--unwrapScalar=false"])?,
+        "# h\n&a\n# c\n"
     );
     // In-place (`-i`) matches stdout for both head-comment and marker documents, including
     // `--unwrapScalar=false` on `# h\n!!null\n# c\n`, `# h\n&a\n# c\n`, and `# h\n!foo\n# c\n`.

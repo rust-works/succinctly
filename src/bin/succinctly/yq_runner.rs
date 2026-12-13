@@ -16803,7 +16803,11 @@ fn write_result<W: Write>(
                     && !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
             });
             if let Some(anchor) = scalar_anchor {
-                format!("&{anchor} {rendered}")
+                if rendered.is_empty() {
+                    format!("&{anchor}")
+                } else {
+                    format!("&{anchor} {rendered}")
+                }
             } else {
                 match (anchor, tag.as_deref()) {
                     (None, None) => rendered,
