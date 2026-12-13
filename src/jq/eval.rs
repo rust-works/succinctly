@@ -9303,10 +9303,10 @@ fn owned_object_values<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
 /// Evaluate recursive descent (`..`, or yq's `...` with mapping keys, #8718).
 #[inline(never)]
-fn eval_recursive_descent<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+fn eval_recursive_descent<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
-    value: StandardJson<'_, W>,
-) -> QueryResult<'_, W> {
+    value: StandardJson<'a, W>,
+) -> QueryResult<'a, W> {
     if matches!(expr, Expr::RecursiveDescentWithKeys) {
         return eval_recursive_descent_with_keys::<W, S>(value);
     }
