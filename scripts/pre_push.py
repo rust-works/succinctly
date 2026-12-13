@@ -132,6 +132,7 @@ GATES = (
         # and every harness's hook config/scripts exercised by `test_pre_push.py` / `test_skill_hooks.py` (#8851).
         paths=(
             "scripts/*.py",
+            "scripts/*.sh",
             "scripts/lib/*",
             ".agents/hooks.json",
             ".agents/hooks/*",

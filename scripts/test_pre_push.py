@@ -334,6 +334,15 @@ class PlanTests(unittest.TestCase):
         ):
             self.assertIsNotNone(self.plan([path])["script-tests"], path)
 
+    def test_shell_script_edits_run_script_tests_8859(self):
+        for path in (
+            "scripts/ci-apt-install.sh",
+            "scripts/gh-release-download.sh",
+            "scripts/deep-recursion-tests.sh",
+            "scripts/jq-assign-path-oracle-sweep.sh",
+        ):
+            self.assertIsNone(self.plan([path])["script-tests"], path)
+
 
 class GateEnvironmentTests(unittest.TestCase):
     """A harness `PATH` without rustup's directory must not fail every cargo gate (#5901)."""
