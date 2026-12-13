@@ -115087,7 +115087,7 @@ fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
         }
         Expr::Pipe(stages) => {
             let mut intact = true;
-            for stage in stages.iter() {
+            for stage in stages {
                 if !yq_del_subexpr_admitted_in(stage, intact) {
                     return false;
                 }
