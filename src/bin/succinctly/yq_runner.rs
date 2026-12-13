@@ -11048,6 +11048,10 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
             }
         }
         Expr::As { body, .. } => drop_replaced_tagged_text(body, tree),
+        // Metadata writes (`style =`, `line_comment =`, `tag =`, ...) do not replace a scalar's
+        // value during evaluation; wiping tagged spellings here before `apply_meta_assign_writes`
+        // runs would drop `!!int -0`, `!!bool yes`, and `!!null abc` spellings (#8259).
+        Expr::MetaAssign { .. } => {}
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
         Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
