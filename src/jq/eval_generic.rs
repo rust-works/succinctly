@@ -57492,7 +57492,7 @@ fn owned_identity_component_flow<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    if S::TAG == EvalTag::Jq || !needs_path_context(expr) || path_context_absent_resolvable(expr) {
+    if !needs_path_context(expr) || path_context_absent_resolvable(expr) {
         let resolved = match owned_identity_resolve_component::<S, V>(expr, value, id) {
             Ok(e) => e,
             Err(e) => return Flow::Escaped(Control::Error(e)),
@@ -57853,49 +57853,47 @@ fn owned_identity_getpath_step<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     out: &mut Vec<(OwnedValue, OwnedIdentity<V>)>,
 ) -> Result<(), Control> {
-    let (paths, paths_control, values, values_control) = if S::TAG == EvalTag::Jq
-        || !needs_path_context(path_expr)
-        || path_context_absent_resolvable(path_expr)
-    {
-        let path_expr = owned_identity_resolve_component::<S, V>(path_expr, value, id)
-            .map_err(Control::Error)?;
-        let (paths, paths_control) =
-            owned_identity_values::<S>(&path_expr, value, optional, &id.root_witness());
-        let (values, values_control) = owned_identity_values::<S>(
-            &Expr::Builtin(Builtin::GetPath(Box::new(path_expr))),
-            value,
-            optional,
-            &id.root_witness(),
-        );
-        (paths, paths_control, values, values_control)
-    } else {
-        let mut paths = Vec::new();
-        let flow =
-            owned_identity_component_flow::<S, V>(path_expr, value, id, optional, &mut |p| {
-                paths.push(p);
-                Demand::Continue
-            });
-        let paths_control = match flow {
-            Flow::Escaped(control) => Some(control),
-            Flow::Exhausted | Flow::Stopped { .. } => None,
-        };
-        let mut values = Vec::new();
-        let mut values_control = None;
-        for p in &paths {
-            let (vs, ctrl) = owned_identity_values::<S>(
-                &Expr::Builtin(Builtin::GetPath(Box::new(Expr::tracked_value(p.clone())))),
+    let (paths, paths_control, values, values_control) =
+        if !needs_path_context(path_expr) || path_context_absent_resolvable(path_expr) {
+            let path_expr = owned_identity_resolve_component::<S, V>(path_expr, value, id)
+                .map_err(Control::Error)?;
+            let (paths, paths_control) =
+                owned_identity_values::<S>(&path_expr, value, optional, &id.root_witness());
+            let (values, values_control) = owned_identity_values::<S>(
+                &Expr::Builtin(Builtin::GetPath(Box::new(path_expr))),
                 value,
                 optional,
                 &id.root_witness(),
             );
-            values.extend(vs);
-            if ctrl.is_some() {
-                values_control = ctrl;
-                break;
+            (paths, paths_control, values, values_control)
+        } else {
+            let mut paths = Vec::new();
+            let flow =
+                owned_identity_component_flow::<S, V>(path_expr, value, id, optional, &mut |p| {
+                    paths.push(p);
+                    Demand::Continue
+                });
+            let paths_control = match flow {
+                Flow::Escaped(control) => Some(control),
+                Flow::Exhausted | Flow::Stopped { .. } => None,
+            };
+            let mut values = Vec::new();
+            let mut values_control = None;
+            for p in &paths {
+                let (vs, ctrl) = owned_identity_values::<S>(
+                    &Expr::Builtin(Builtin::GetPath(Box::new(Expr::tracked_value(p.clone())))),
+                    value,
+                    optional,
+                    &id.root_witness(),
+                );
+                values.extend(vs);
+                if ctrl.is_some() {
+                    values_control = ctrl;
+                    break;
+                }
             }
-        }
-        (paths, paths_control, values, values_control)
-    };
+            (paths, paths_control, values, values_control)
+        };
     // Zipped for the same reason the `Expr::IndexExpr` arm above is: a
     // non-array argument raises in the owned evaluator, which is where that
     // error text lives, and the surplus components are then unused.

@@ -828,5 +828,30 @@ fn jq_mode_keeps_refusing_null_and_bool_index_keys_8457() -> Result<()> {
     let (stdout, stderr, code) =
         run_jq_stdin_with_stderr("path(.m[null]?)", r#"{"m":{"a":1}}"#, &[])?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+
+    // Built-value computed index and `getpath` with moved `key`/`parent` in jq mode (#8457 + #8611):
+    // must route through `eval_owned_identity_stages` rather than `owned_identity_resolve_component`
+    // (which has no `parent_of` or `prefetch`).
+    for (filter, expected) in [
+        (
+            r#"{"x":{"a":1,"m":{"a":10,"x":99}}} | .x | .m[(.a | key)] | [., key, path]"#,
+            "[10,\"a\",[\"x\",\"m\",\"a\"]]\n",
+        ),
+        (
+            r#"{"x":{"a":1,"m":{"a":10,"x":99}}} | .x | .m[(.a | parent | key)] | [., key, path]"#,
+            "[99,\"x\",[\"x\",\"m\",\"x\"]]\n",
+        ),
+        (
+            r#"{"x":{"a":{"b":7}}} | .x | getpath([(.a | key), (.a.b | key)]) | [., key, path]"#,
+            "[7,\"b\",[\"x\",\"a\",\"b\"]]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_jq_stdin_with_stderr(filter, "null", &["-c"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "jq mode built-value moved path context: {filter}"
+        );
+    }
     Ok(())
 }
