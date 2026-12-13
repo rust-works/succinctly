@@ -10,11 +10,14 @@
 //! one definition, so the two kernels cannot drift apart (#7299 introduced the step
 //! for AVX2; #7305 moved SSE2 onto it).
 
+use alloc::vec::Vec;
+
 use crate::json::standard::{SemiIndex, State, STATES, STEP_CLOSE, STEP_IB, STEP_OPEN, STEP_TABLE};
 use crate::json::BitWriter;
 
 /// The two per-block questions [`build_semi_index_standard`] leaves to the
 /// instruction set.
+#[cfg(any(target_arch = "x86_64", test))]
 pub(super) trait BlockMasks {
     /// Bit `i` is set when `block[i]` is `"` or `\`.
     ///
@@ -81,6 +84,7 @@ fn compact_bp(opens: u32, closes: u32) -> (u64, u32) {
 }
 
 /// Low five bits of a [`STEP_TABLE`] field when the state is `InString`.
+#[cfg(any(target_arch = "x86_64", test))]
 const IN_STRING_SHIFT: u32 = 8 * State::InString as u32;
 
 /// The `b`-th 32-byte block of `json`.
@@ -88,6 +92,7 @@ const IN_STRING_SHIFT: u32 = 8 * State::InString as u32;
 /// # Safety
 ///
 /// `32 * (b + 1) <= json.len()`.
+#[cfg(any(target_arch = "x86_64", test))]
 #[inline(always)]
 unsafe fn block_at(json: &[u8], b: usize) -> &[u8; 32] {
     debug_assert!(32 * (b + 1) <= json.len());
@@ -104,6 +109,7 @@ unsafe fn block_at(json: &[u8], b: usize) -> &[u8; 32] {
 /// # Safety
 ///
 /// `M`'s target features must be available.
+#[cfg(any(target_arch = "x86_64", test))]
 #[inline(always)]
 pub(super) unsafe fn build_semi_index_standard<M: BlockMasks>(json: &[u8]) -> SemiIndex {
     let word_capacity = json.len().div_ceil(64);
@@ -157,6 +163,298 @@ pub(super) unsafe fn build_semi_index_standard<M: BlockMasks>(json: &[u8]) -> Se
     SemiIndex {
         state: STATES[((field >> 3) & 3) as usize],
         ib: ib.finish(),
+        bp: bp.finish(),
+    }
+}
+
+/// Low-nibble lookup table for 64-byte branch-free Standard Cursor classification.
+///
+/// Each byte's class mask is `CLASSIFY_LO[b & 0x0F] & CLASSIFY_HI[b >> 4]`:
+/// - bit 0 (`0x01`): `"` (`0x22`)
+/// - bit 1 (`0x02`): `\` (`0x5C`)
+/// - bit 2 (`0x04`): `{`, `[` (`0x5B`, `0x7B`)
+/// - bit 3 (`0x08`): `}`, `]` (`0x5D`, `0x7D`)
+/// - bit 4 (`0x10`): `0`..=`9` (`0x30`..=`0x39`)
+/// - bit 5 (`0x20`): `+`, `-`, `.` (`0x2B`, `0x2D`, `0x2E`)
+/// - bit 6 (`0x40`): `A`..=`O`, `a`..=`o` (`0x41`..=`0x4F`, `0x61`..=`0x6F`)
+/// - bit 7 (`0x80`): `P`..=`Z`, `p`..=`z` (`0x50`..=`0x5A`, `0x70`..=`0x7A`)
+///
+/// Bits 4..=7 (`0xF0`) partition `is_value_char` with zero overlap or false positives.
+pub(super) const CLASSIFY_LO: [u8; 16] = [
+    0x10 | 0x80,               // 0: digit(0), P/p
+    0x10 | 0x40 | 0x80,        // 1: digit(1), A/a, Q/q
+    0x01 | 0x10 | 0x40 | 0x80, // 2: quote("), digit(2), B/b, R/r
+    0x10 | 0x40 | 0x80,        // 3: digit(3), C/c, S/s
+    0x10 | 0x40 | 0x80,        // 4: digit(4), D/d, T/t
+    0x10 | 0x40 | 0x80,        // 5: digit(5), E/e, U/u
+    0x10 | 0x40 | 0x80,        // 6: digit(6), F/f, V/v
+    0x10 | 0x40 | 0x80,        // 7: digit(7), G/g, W/w
+    0x10 | 0x40 | 0x80,        // 8: digit(8), H/h, X/x
+    0x10 | 0x40 | 0x80,        // 9: digit(9), I/i, Y/y
+    0x40 | 0x80,               // A: J/j, Z/z
+    0x04 | 0x20 | 0x40,        // B: open({/[), '+', K/k
+    0x02 | 0x40,               // C: backslash(\), L/l
+    0x08 | 0x20 | 0x40,        // D: close(}/]), '-', M/m
+    0x20 | 0x40,               // E: '.', N/n
+    0x40,                      // F: O/o
+];
+
+/// High-nibble lookup table paired with [`CLASSIFY_LO`].
+pub(super) const CLASSIFY_HI: [u8; 16] = [
+    0x00,                      // 0x00..0x0F
+    0x00,                      // 0x10..0x1F
+    0x01 | 0x20,               // 0x20..0x2F: quote("), +, -, .
+    0x10,                      // 0x30..0x3F: 0..9
+    0x40,                      // 0x40..0x4F: A..O
+    0x02 | 0x04 | 0x08 | 0x80, // 0x50..0x5F: P..Z, [, \, ]
+    0x40,                      // 0x60..0x6F: a..o
+    0x04 | 0x08 | 0x80,        // 0x70..0x7F: p..z, {, }
+    0x00,                      // 0x80..0x8F
+    0x00,                      // 0x90..0x9F
+    0x00,                      // 0xA0..0xAF
+    0x00,                      // 0xB0..0xBF
+    0x00,                      // 0xC0..0xCF
+    0x00,                      // 0xD0..0xDF
+    0x00,                      // 0xE0..0xEF
+    0x00,                      // 0xF0..0xFF
+];
+
+/// 64-byte SIMD primitives for [`build_semi_index_standard_64`].
+pub(super) trait Block64Masks {
+    /// Returns `true` iff `block` contains no `"` and no `\`.
+    ///
+    /// # Safety
+    ///
+    /// The implementation's target features must be available.
+    unsafe fn no_specials_64(block: &[u8; 64]) -> bool;
+
+    /// Classify 64 bytes into `[quote, backslash, open, close, value]` bitmasks.
+    ///
+    /// # Safety
+    ///
+    /// The implementation's target features must be available.
+    unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5];
+
+    /// Prefix XOR over 64 bits (carryless multiply by `!0u64`).
+    ///
+    /// # Safety
+    ///
+    /// The implementation's target features must be available.
+    #[inline(always)]
+    unsafe fn prefix_xor(mut x: u64) -> u64 {
+        x ^= x << 1;
+        x ^= x << 2;
+        x ^= x << 4;
+        x ^= x << 8;
+        x ^= x << 16;
+        x ^= x << 32;
+        x
+    }
+}
+
+/// The `b`-th 64-byte block of `json`.
+///
+/// # Safety
+///
+/// `64 * (b + 1) <= json.len()`.
+#[inline(always)]
+unsafe fn block_at_64(json: &[u8], b: usize) -> &[u8; 64] {
+    debug_assert!(64 * (b + 1) <= json.len());
+    // SAFETY: caller keeps the 64 bytes inside `json`, and `[u8; 64]` has alignment 1.
+    unsafe { &*json.as_ptr().add(64 * b).cast::<[u8; 64]>() }
+}
+
+/// Compact 64 bytes of `(opens, closes)` into `bp`, skipping empty 32-byte halves.
+#[inline(always)]
+fn write_bp_64(bp: &mut BitWriter, opens: u64, closes: u64) {
+    let lo_o = opens as u32;
+    let lo_c = closes as u32;
+    if (lo_o | lo_c) != 0 {
+        let (bits, len) = compact_bp(lo_o, lo_c);
+        bp.write_bits(bits, len as usize);
+    }
+    let hi_o = (opens >> 32) as u32;
+    let hi_c = (closes >> 32) as u32;
+    if (hi_o | hi_c) != 0 {
+        let (bits, len) = compact_bp(hi_o, hi_c);
+        bp.write_bits(bits, len as usize);
+    }
+}
+
+/// Cold `STEP_TABLE` fallback for a 64-byte block containing malformed JSON constructs
+/// that diverge from the valid-JSON bit-parallel fast path (a backslash outside a string
+/// or a quote immediately following a value character).
+#[cold]
+#[inline(never)]
+fn step_fallback_64(
+    block: &[u8; 64],
+    prev_in_string: u64,
+    prev_in_escape: u64,
+    prev_in_value: u64,
+    ib_words: &mut Vec<u64>,
+    bp: &mut BitWriter,
+) -> (u64, u64, u64) {
+    let mut field: u32 = if prev_in_escape != 0 {
+        8 * State::InEscape as u32
+    } else if prev_in_string != 0 {
+        8 * State::InString as u32
+    } else if prev_in_value != 0 {
+        8 * State::InValue as u32
+    } else {
+        8 * State::InJson as u32
+    };
+    let mut ib_word = 0u64;
+    let mut opens = 0u64;
+    let mut closes = 0u64;
+    for (i, &c) in block.iter().enumerate() {
+        field = STEP_TABLE[c as usize].wrapping_shr(field);
+        let bit = 1u64 << i;
+        if (field >> STEP_IB) & 1 != 0 {
+            ib_word |= bit;
+        }
+        if (field >> STEP_OPEN) & 1 != 0 {
+            opens |= bit;
+        }
+        if (field >> STEP_CLOSE) & 1 != 0 {
+            closes |= bit;
+        }
+    }
+    ib_words.push(ib_word);
+    write_bp_64(bp, opens, closes);
+    match STATES[((field >> 3) & 3) as usize] {
+        State::InJson => (0, 0, 0),
+        State::InString => (!0u64, 0, 0),
+        State::InEscape => (!0u64, 1, 0),
+        State::InValue => (0, 0, 1),
+    }
+}
+
+const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+const ODD_BITS: u64 = !EVEN_BITS;
+
+/// Build a Standard Cursor semi-index 64 bytes at a time using bit-parallel
+/// string/escape/value classification (`Block64Masks`) instead of stepping
+/// `STEP_TABLE` serially one byte at a time.
+///
+/// Exact bit-for-bit match with `build_semi_index_scalar` on all valid and
+/// malformed inputs: any 64-byte block containing an outside-string backslash or
+/// a quote immediately following a value character falls back to [`step_fallback_64`].
+///
+/// # Safety
+///
+/// `M`'s target features must be available.
+#[inline(always)]
+pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) -> SemiIndex {
+    let word_capacity = json.len().div_ceil(64);
+    let mut ib_words: Vec<u64> = Vec::with_capacity(word_capacity);
+    let mut bp = BitWriter::with_capacity(word_capacity);
+
+    let mut prev_in_string: u64 = 0; // 0 or !0u64 (covers InString and InEscape)
+    let mut prev_in_escape: u64 = 0; // 0 or 1
+    let mut prev_in_value: u64 = 0; // 0 or 1
+
+    let blocks = json.len() / 64;
+    let mut b = 0;
+    while b < blocks {
+        let block_idx = b;
+        // SAFETY: `block_idx < blocks`, so the 64-byte block lies inside `json`.
+        let block = unsafe { block_at_64(json, block_idx) };
+        b += 1;
+
+        // Fast skip for runs of blocks wholly inside a string with no quotes or backslashes:
+        // scan the whole run without writing memory, then bulk-zero `ib_words` once.
+        if prev_in_string != 0 && unsafe { M::no_specials_64(block) } {
+            prev_in_escape = 0;
+            while b < blocks && unsafe { M::no_specials_64(block_at_64(json, b)) } {
+                b += 1;
+            }
+            ib_words.resize(b, 0);
+            continue;
+        }
+
+        // SAFETY: caller guarantees `M`'s target features.
+        let [quote, backslash, open, close, val] = unsafe { M::classify_64(block) };
+
+        let (escaped, next_in_escape) = if (backslash | prev_in_escape) == 0 {
+            (0u64, 0u64)
+        } else {
+            let bs = backslash & !prev_in_escape;
+            let starts = bs & !(bs << 1);
+            let even_starts = starts & EVEN_BITS;
+            let even_sum = bs.wrapping_add(even_starts);
+            let odd_runs = even_sum & bs;
+            let even_runs = bs & !odd_runs;
+            let escaped =
+                prev_in_escape | ((even_runs << 1) & ODD_BITS) | ((odd_runs << 1) & EVEN_BITS);
+            (escaped, odd_runs >> 63)
+        };
+
+        let unescaped_quotes = quote & !escaped;
+        // SAFETY: caller guarantees `M`'s target features.
+        let in_string_after = unsafe { M::prefix_xor(unescaped_quotes) } ^ prev_in_string;
+        let inside_before = (in_string_after << 1) | (prev_in_string & 1);
+        let string_starts = unescaped_quotes & !inside_before;
+
+        let outside_val = val & !inside_before;
+        let prev_was_val = (outside_val << 1) | prev_in_value;
+
+        // Invalid-JSON guard: backslash outside a string, or quote directly after a value char.
+        if ((backslash & !inside_before) | (string_starts & prev_was_val)) != 0 {
+            (prev_in_string, prev_in_escape, prev_in_value) = step_fallback_64(
+                block,
+                prev_in_string,
+                prev_in_escape,
+                prev_in_value,
+                &mut ib_words,
+                &mut bp,
+            );
+            continue;
+        }
+
+        let leaves = string_starts | (outside_val & !prev_was_val);
+        let opens = (open & !inside_before) | leaves;
+        let closes = (close & !inside_before) | leaves;
+
+        // In Standard Cursor, IB is identically equal to BP-open for every byte.
+        ib_words.push(opens);
+        write_bp_64(&mut bp, opens, closes);
+
+        prev_in_string = ((in_string_after as i64) >> 63) as u64;
+        prev_in_escape = next_in_escape;
+        prev_in_value = outside_val >> 63;
+    }
+
+    let mut field: u32 = if prev_in_escape != 0 {
+        8 * State::InEscape as u32
+    } else if prev_in_string != 0 {
+        8 * State::InString as u32
+    } else if prev_in_value != 0 {
+        8 * State::InValue as u32
+    } else {
+        8 * State::InJson as u32
+    };
+
+    let tail = &json[64 * blocks..];
+    if !tail.is_empty() {
+        let mut ib_tail = 0u64;
+        for (i, &c) in tail.iter().enumerate() {
+            field = STEP_TABLE[c as usize].wrapping_shr(field);
+            if (field >> STEP_IB) & 1 != 0 {
+                ib_tail |= 1u64 << i;
+            }
+            if (field >> STEP_OPEN) & 1 != 0 {
+                bp.write_1();
+            }
+            if (field >> STEP_CLOSE) & 1 != 0 {
+                bp.write_0();
+            }
+        }
+        ib_words.push(ib_tail);
+    }
+
+    SemiIndex {
+        state: STATES[((field >> 3) & 3) as usize],
+        ib: ib_words,
         bp: bp.finish(),
     }
 }
@@ -542,5 +840,129 @@ mod tests {
     #[test]
     fn test_compact_bp_matches_model() {
         suite::compact_bp_matches_model();
+    }
+
+    struct Portable64;
+
+    impl Block64Masks for Portable64 {
+        unsafe fn no_specials_64(block: &[u8; 64]) -> bool {
+            block.iter().all(|&b| b != b'"' && b != b'\\')
+        }
+
+        unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5] {
+            let mut masks = [0u64; 5];
+            for (i, &b) in block.iter().enumerate() {
+                let bit = 1u64 << i;
+                if b == b'"' {
+                    masks[0] |= bit;
+                } else if b == b'\\' {
+                    masks[1] |= bit;
+                } else if matches!(b, b'{' | b'[') {
+                    masks[2] |= bit;
+                } else if matches!(b, b'}' | b']') {
+                    masks[3] |= bit;
+                } else if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+') {
+                    masks[4] |= bit;
+                }
+            }
+            masks
+        }
+    }
+
+    fn portable_64(json: &[u8]) -> SemiIndex {
+        // SAFETY: `Portable64` needs no target features.
+        unsafe { build_semi_index_standard_64::<Portable64>(json) }
+    }
+
+    #[test]
+    fn test_classify_nibble_tables_exact_all_256_bytes() {
+        for b in 0..=255u8 {
+            let k = CLASSIFY_LO[(b & 0x0F) as usize] & CLASSIFY_HI[(b >> 4) as usize];
+            assert_eq!(k & 0x01 != 0, b == b'"', "quote mismatch for 0x{b:02X}");
+            assert_eq!(k & 0x02 != 0, b == b'\\', "bs mismatch for 0x{b:02X}");
+            assert_eq!(
+                k & 0x04 != 0,
+                matches!(b, b'{' | b'['),
+                "open mismatch for 0x{b:02X}"
+            );
+            assert_eq!(
+                k & 0x08 != 0,
+                matches!(b, b'}' | b']'),
+                "close mismatch for 0x{b:02X}"
+            );
+            let want_val = b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+');
+            assert_eq!(k & 0xF0 != 0, want_val, "val mismatch for 0x{b:02X}");
+        }
+    }
+
+    #[test]
+    fn test_shared_kernel_64_matches_scalar_suite() {
+        suite::every_byte_state_offset(portable_64);
+        suite::byte_pairs_at_block_edges(portable_64);
+        suite::exhaustive_short_strings(portable_64);
+        suite::random_documents(portable_64);
+        suite::no_skip_in_escape_state(portable_64);
+        suite::tail_last_byte(portable_64);
+        suite::open_close_order(portable_64);
+        suite::carried_and_final_state(portable_64);
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(super) unsafe fn assert_masks_64_agree<M: Block64Masks>() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let check = |block: &[u8; 64]| {
+        let mut want = [0u64; 5];
+        for (i, &b) in block.iter().enumerate() {
+            let bit = 1u64 << i;
+            if b == b'"' {
+                want[0] |= bit;
+            } else if b == b'\\' {
+                want[1] |= bit;
+            } else if matches!(b, b'{' | b'[') {
+                want[2] |= bit;
+            } else if matches!(b, b'}' | b']') {
+                want[3] |= bit;
+            } else if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+') {
+                want[4] |= bit;
+            }
+        }
+        let want_no_specials = (want[0] | want[1]) == 0;
+        // SAFETY: caller guarantees `M`'s target features.
+        unsafe {
+            assert_eq!(M::no_specials_64(block), want_no_specials, "{block:?}");
+            assert_eq!(M::classify_64(block), want, "{block:?}");
+        }
+    };
+    for b in 0..=255u8 {
+        check(&[b; 64]);
+        let mut one = [b' '; 64];
+        one[usize::from(b) % 64] = b;
+        check(&one);
+    }
+    for _ in 0..4_000 {
+        let mut block = [0u8; 64];
+        for byte in &mut block {
+            *byte = next() as u8;
+        }
+        check(&block);
+    }
+    for _ in 0..1_000 {
+        let x = next();
+        let mut want = x;
+        want ^= want << 1;
+        want ^= want << 2;
+        want ^= want << 4;
+        want ^= want << 8;
+        want ^= want << 16;
+        want ^= want << 32;
+        // SAFETY: caller guarantees `M`'s target features.
+        assert_eq!(unsafe { M::prefix_xor(x) }, want, "prefix_xor({x:#x})");
     }
 }
