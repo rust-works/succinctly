@@ -115317,9 +115317,9 @@ fn yq_del_step_index(
                     } else {
                         let slot =
                             usize::try_from(idx).map_err(|_| array_too_large(idx as u64, true))?;
-                        let mut arr = Vec::new();
-                        pad_with_nulls(&mut arr, slot, true)?;
-                        let parent_node = parent_shell.with_value(OwnedValue::Array(arr.into()));
+                        let mut arr = ArrayVec::new();
+                        pad_with_nulls(&mut arr.make_vec(), slot, true)?;
+                        let parent_node = parent_shell.with_value(OwnedValue::Array(arr));
                         Ok(Some(YqDelNode::detached(OwnedValue::Null, parent_node)))
                     }
                 }
