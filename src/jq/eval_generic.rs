@@ -49207,10 +49207,13 @@ fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
         let name = literal_object_key(entry)?;
         let val = match eval_single::<S, V>(&entry.value, value.clone(), optional, cursor) {
             GenericResult::Owned(o) => o,
+            // STYLE-0012: materializing a value cursor raises only unsuppressible
+            // decode errors regardless of `optional`, matching `push_generic_owned_values`.
             GenericResult::OneCursor(c) => match to_owned_cursor::<S, _>(&c) {
                 Ok(o) => o,
                 Err(e) => return Some(Flow::Escaped(Control::Error(e))),
             },
+            // STYLE-0012: see the `OneCursor` arm above.
             GenericResult::One(v) => match to_owned::<S, _>(&v) {
                 Ok(o) => o,
                 Err(e) => return Some(Flow::Escaped(Control::Error(e))),
@@ -49274,6 +49277,8 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 return result;
             }
             GenericResult::OneCursor(c) => {
+                // STYLE-0012: materializing a value cursor raises only unsuppressible
+                // decode errors regardless of `optional`, matching `push_generic_owned_values`.
                 let val = to_owned_cursor::<S, _>(&c)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
                 acc.push((name.clone(), val));
@@ -49284,6 +49289,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 return result;
             }
             GenericResult::One(v) => {
+                // STYLE-0012: see the `OneCursor` arm above.
                 let val = to_owned::<S, _>(&v)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
                 acc.push((name.clone(), val));
