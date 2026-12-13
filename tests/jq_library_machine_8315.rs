@@ -1245,3 +1245,314 @@ fn d2b_review_regressions_8611() {
     }
     set_call_machine(true);
 }
+
+/// #8611 Decision D2-b edge-case & error-path parity between the call machine and the shipped
+/// route across `at_offset`/`at_position`, `parent(n)`, `alias`/`filename`/`file_index`,
+/// `delpaths`/`setpath`, `getpath`, slices, `sort_by` errors, `while`/`until`/`repeat`/`recurse`,
+/// `walk`, `paths(f)`, `debug(msg)`, and destructuring error paths.
+#[test]
+fn d2b_edge_coverage_8611() {
+    let _switch = switch();
+    let multiline = "{\n  \"a\": {\n    \"b\": 1\n  },\n  \"x\": [10, 20, 30]\n}";
+    let r = "def r($n): if $n == 0 then . else r($n - 1) end;";
+
+    let cases: &[(&str, String, &[&str])] = &[
+        // at_offset / at_position errors, optional suppression, break, and built-value refusal
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(-1) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} r(1) | try at_offset("bad") catch ."#),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(empty) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(1, 2) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (multiline, format!("{r} r(1) | at_offset(-1)?"), &[]),
+        (
+            multiline,
+            format!("{r} r(1) | try at_offset(99999) catch ."),
+            &[r#""no node at offset 99999""#],
+        ),
+        (multiline, format!("{r} r(1) | at_offset(99999)?"), &[]),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | try at_offset(0) catch ."#),
+            &[r#""at_offset requires document cursor context""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | at_offset(0)?"#),
+            &[],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | label $x | try at_offset(break $x) catch ."),
+            &[r#""at_offset requires a non-negative integer""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_position(0; 1) catch ."),
+            &[r#""at_position requires positive integers for line""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_position(1; 0) catch ."),
+            &[r#""at_position requires positive integers for column""#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try at_position(99; 99) catch ."),
+            &[r#""no node at position line 99 column 99""#],
+        ),
+        (multiline, format!("{r} r(1) | at_position(99; 99)?"), &[]),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | try at_position(1; 1) catch ."#),
+            &[r#""at_position requires document cursor context""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | at_position(1; 1)?"#),
+            &[],
+        ),
+        // parent(n) climbing Pos -> Node -> root, parent(0), past root, and errors
+        (
+            multiline,
+            format!(
+                "{r} .a.missing | r(1) | [(parent(0) | path), (parent(1) | path), (parent(2) | path)]"
+            ),
+            &[r#"[["a","missing"],["a"],[]]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} {{"p":{{"q":1}}}} | .p.q | r(1) | [(parent(0) | path), (parent(1) | path), (parent(2) | path), parent(3)]"#
+            ),
+            &[r#"[["p","q"],["p"],[]]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} r(1) | [(parent(0) | path), parent(1), (try parent(-1) catch .), (try parent("x") catch .)]"#
+            ),
+            &[
+                r#"[[],"parent(n) requires a non-negative integer argument","expected number, got string"]"#,
+            ],
+        ),
+        // file_index / YAML metadata across scalar & container built values
+        (
+            multiline,
+            format!(
+                r#"{r} [((1, 1.5, true, false, null, "hi", [], {{}}) | r(1) | [file_index, anchor, style, line_comment, head_comment, foot_comment])]"#
+            ),
+            &[
+                r#"[[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""],[0,"","","","",""]]"#,
+            ],
+        ),
+        (
+            multiline,
+            format!(
+                "{r} [(.a.b, .x[0], .a) | r(1) | [file_index, anchor, style, line_comment, head_comment, foot_comment]]"
+            ),
+            &[r#"[[0,"","","","",""],[0,"","","","",""],[0,"","","","",""]]"#],
+        ),
+        // delpaths & setpath with position extensions (cursor-backed and built-value)
+        (
+            r#"{"a":1,"b":2}"#,
+            "delpaths([.a | path])".to_string(),
+            &[r#"{"b":2}"#],
+        ),
+        (
+            "null",
+            r#"{"x":1,"y":2} | delpaths([.x | path])"#.to_string(),
+            &[r#"{"y":2}"#],
+        ),
+        (
+            r#"{"x":1}"#,
+            "setpath([.x | key]; 9)".to_string(),
+            &[r#"{"x":9}"#],
+        ),
+        // getpath errors, optional, and index_opt on built values
+        (
+            multiline,
+            format!(r#"{r} r(1) | try getpath("bad") catch ."#),
+            &[r#""Path must be specified as an array""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} 1 | r(1) | try getpath(["a"]) catch ."#),
+            &[r#""Cannot index number with string \"a\"""#],
+        ),
+        (multiline, format!(r#"{r} 1 | r(1) | getpath(["a"])?"#), &[]),
+        (
+            multiline,
+            format!(r#"{r} {{"a":1}} | r(1) | [(.a?, 1[0]?) | [., key]]"#),
+            &[r#"[[1,"a"]]"#],
+        ),
+        // Computed slice bounds fan-out & optional on non-sliceable
+        (
+            multiline,
+            format!("{r} [10, 20, 30] | r(1) | [.[0, 1 : 2] | [., path]]"),
+            &[r#"[[[10,20],[{"start":0,"end":2}]],[[20],[{"start":1,"end":2}]]]"#],
+        ),
+        (multiline, format!("{r} 1 | r(1) | .[0:1]? | path"), &[]),
+        // *_by errors & non-array
+        (
+            multiline,
+            format!(r#"{r} [1, 2] | r(1) | try sort_by(error("e") | line) catch ."#),
+            &[r#""e""#],
+        ),
+        (
+            multiline,
+            format!("{r} 1 | r(1) | try sort_by(line) catch ."),
+            &[r#""Cannot iterate over number (1)""#],
+        ),
+        // while / until / repeat / recurse with positions
+        (
+            multiline,
+            format!(
+                r#"{r} {{"a":{{"b":1}}}} | r(1) | [while(. != null; .a? // .b? // null) | [., path]]"#
+            ),
+            &[r#"[[{"a":{"b":1}},[]],[{"b":1},["a"]],[1,["a","b"]]]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} {{"a":{{"b":1}}}} | r(1) | until(type == "number"; .a? // .b?) | [., key, path]"#
+            ),
+            &[r#"[1,"b",["a","b"]]"#],
+        ),
+        (multiline, format!("{r} r(1) | repeat(empty | key)"), &[]),
+        (
+            multiline,
+            format!("{r} r(1) | [limit(2; repeat(.a | key))]"),
+            &[r#"["a","a"]"#],
+        ),
+        (
+            multiline,
+            format!(
+                r#"{r} {{"a":{{"b":1}}}} | r(1) | [recurse(.[]?; type == "object" or key == "b") | [., path]]"#
+            ),
+            &[r#"[[{"a":{"b":1}},[]],[{"b":1},["a"]],[1,["a","b"]]]"#],
+        ),
+        // walk dropping scalar key (containers are rebuilt as fresh roots before `f` runs) + error
+        (
+            multiline,
+            r#"walk(if (key // null) == "b" then empty else . end)"#.to_string(),
+            &[r#"{"a":{},"x":[10,20,30]}"#],
+        ),
+        (
+            multiline,
+            r#"try walk(if (key // null) == "b" then error("w") else . end) catch ."#.to_string(),
+            &[r#""w""#],
+        ),
+        (
+            multiline,
+            "first(paths(line > 0))".to_string(),
+            &[r#"["a"]"#],
+        ),
+        (
+            multiline,
+            r#"try paths(if (key // null) == "b" then error("p") else true end) catch ."#
+                .to_string(),
+            &[r#"["a"]"#, r#""p""#],
+        ),
+        // debug(msg) error inside msg
+        (
+            multiline,
+            format!(r#"{r} r(1) | try debug(error("d") | line) catch ."#),
+            &[r#""d""#],
+        ),
+        // foreach with ?// fallback & extract, destructuring error paths
+        (
+            multiline,
+            format!(
+                r#"{r} r(1) | [foreach ({{"a":1}}, 2) as {{a: $v}} ?// $v (0; $v; [., key?, path])]"#
+            ),
+            &[r#"[[1,"a",["a"]],[2,[]]]"#],
+        ),
+        (
+            multiline,
+            format!("{r} r(1) | try (1 as [$x] | ($x | key)) catch ."),
+            &[r#""Cannot index number with number""#],
+        ),
+        (
+            multiline,
+            format!(r#"{r} r(1) | try ({{"a":1}} as {{(error("k")): $v}} | ($v | key)) catch ."#),
+            &[r#""k""#],
+        ),
+    ];
+
+    for (doc, filter, want) in cases {
+        let doc_bytes = doc.as_bytes();
+        let doc_index = JsonIndex::build(doc_bytes);
+        let expr = parse(filter).unwrap_or_else(|e| panic!("parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        set_call_machine(true);
+        let on = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            doc_index.root(doc_bytes),
+        ));
+        assert_eq!(on.0, off.0, "machine vs shipped mismatch for `{filter}`");
+        let want_vec: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(on.0, want_vec, "unexpected answer for `{filter}`");
+    }
+
+    // `alias` and `filename` are parsed in yq mode only, but a library caller can pass a
+    // yq-parsed AST into `JqSemantics`: verify machine/shipped parity on scalars, containers,
+    // and document nodes.
+    let yq_ast_doc = r#"{"s":"hi","n":42,"b":true,"z":null,"arr":[1]}"#;
+    let yq_bytes = yq_ast_doc.as_bytes();
+    let yq_index = JsonIndex::build(yq_bytes);
+    for (filter, want) in [
+        (
+            format!(
+                r#"{r} [((1, 1.5, true, false, null, "hi", [], {{}}) | r(1) | [alias, filename])]"#
+            ),
+            r#"[["1",""],["1.5",""],["true",""],["false",""],["null",""],["hi",""],["",""],["",""]]"#,
+        ),
+        (
+            format!("{r} [(.s, .n, .b, .z, .arr) | r(1) | [alias, filename]]"),
+            r#"[["hi",""],["42",""],["true",""],["null",""],["",""]]"#,
+        ),
+    ] {
+        let expr = succinctly::jq::parse_with_mode_and_extensions(
+            &filter,
+            succinctly::jq::ParserMode::Yq,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("yq-mode parse failed for `{filter}`: {e:?}"));
+        set_call_machine(false);
+        let off = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            yq_index.root(yq_bytes),
+        ));
+        set_call_machine(true);
+        let on = from_query(eval::<Vec<u64>, JqSemantics>(
+            &expr,
+            yq_index.root(yq_bytes),
+        ));
+        assert_eq!(on.0, off.0, "machine vs shipped mismatch for `{filter}`");
+        assert_eq!(
+            on.0,
+            vec![want.to_string()],
+            "unexpected answer for `{filter}`"
+        );
+    }
+    set_call_machine(true);
+}
