@@ -725,16 +725,12 @@ QUERY_THRESHOLDS = {
     "arrays_map_iterate": 16.0,
     # PR #8854 + PR #8852: cursor/BP hot-path wins on top of #8854's evaluator wins.
     "doc_select_and_or": 38.0,
-    "nd_select_and_or": 34.0,
     "doc_and_def": 22.0,
     "arrays_map_length_first": 22.0,
     "mid512_map_length_add": 20.0,
     "users_path_walk": 16.0,
     # PR #8858: NEON STEP_TABLE semi-indexer, fused single-pass BP build, 0-alloc 1-word BP,
-    # O(1) max_excess_exceeds, and pre-index canonical identity echo drop instructions across
-    # identity, NDJSON, --seq, and ARM64 indexing rows (restore `seq_name_bad_last` to 3.0,
-    # `nd_id`/`nd_pipe30`/`nd_select_name`/`nd_two_defs`/`nd_obj_interp`/`nd_obj_interp_def`
-    # to 2.0, and remove the rest once main carries #8858).
+    # O(1) max_excess_exceeds, and pre-index canonical identity echo.
     "wide_identity": 24.0,
     "users_identity": 35.0,
     "arrays_identity": 30.0,
@@ -744,17 +740,6 @@ QUERY_THRESHOLDS = {
     "wide_escaped_keys_unsorted": 15.0,
     "wide_length": 20.0,
     "arrays_first_map_inert_iterate": 70.0,
-    "seq_name_bad_last": 30.0,
-    "seq_array_bad_last": 25.0,
-    "seq_keys_bad_last": 25.0,
-    "nd_id": 45.0,
-    "nd_select_name": 35.0,
-    "nd_pipe30": 15.0,
-    "nd_two_defs": 30.0,
-    "nd_e_iterate": 25.0,
-    "nd_iterate": 25.0,
-    "nd_obj_interp": 20.0,
-    "nd_obj_interp_def": 20.0,
     "split2_length": 30.0,
     "split16_length": 20.0,
     "split2_compact": 20.0,
@@ -762,12 +747,25 @@ QUERY_THRESHOLDS = {
     "esc_reduce_inputs": 15.0,
     "esc_inputs_id": 15.0,
     # PR #8857: zero-clap jq argv fast path, lazy ModuleLoader/program_context,
-    # and Cow ColorScheme drop ~350-400K instructions on every jq invocation,
-    # moving the three smallest -n rows past 5% (-13.0%, -12.6%, -11.7% on x86_64;
-    # remove once main carries #8857).
+    # and Cow ColorScheme drop ~350-400K instructions on every jq invocation.
     "fold_def_update": 22.0,
     "fold_foreach": 22.0,
     "fold_bound_getpath": 20.0,
+    # PR #8862: zero-copy SWAR JvParser strings and batched NDJSON semi-indexing
+    # drop instructions across NDJSON and --seq rows (restore tight thresholds once
+    # main carries #8862).
+    "nd_id": 45.0,
+    "nd_select_name": 35.0,
+    "nd_select_and_or": 34.0,
+    "nd_iterate": 32.0,
+    "nd_e_iterate": 32.0,
+    "seq_name_bad_last": 30.0,
+    "nd_two_defs": 30.0,
+    "seq_keys_bad_last": 28.0,
+    "seq_array_bad_last": 26.0,
+    "nd_obj_interp": 20.0,
+    "nd_obj_interp_def": 20.0,
+    "nd_pipe30": 15.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -788,7 +786,6 @@ ONE_OFF_UNTIL = {
     "doc_and_def": 8852,
     "doc_select_and_or": 8852,
     "users_path_walk": 8852,
-    "nd_select_and_or": 8852,
     "fold_def_update": 8857,
     "fold_foreach": 8857,
     "fold_bound_getpath": 8857,
@@ -801,23 +798,24 @@ ONE_OFF_UNTIL = {
     "wide_escaped_keys_unsorted": 8858,
     "wide_length": 8858,
     "arrays_first_map_inert_iterate": 8858,
-    "seq_name_bad_last": 8858,
-    "seq_array_bad_last": 8858,
-    "seq_keys_bad_last": 8858,
-    "nd_id": 8858,
-    "nd_select_name": 8858,
-    "nd_pipe30": 8858,
-    "nd_two_defs": 8858,
-    "nd_e_iterate": 8858,
-    "nd_iterate": 8858,
-    "nd_obj_interp": 8858,
-    "nd_obj_interp_def": 8858,
     "split2_length": 8858,
     "split16_length": 8858,
     "split2_compact": 8858,
     "split16_compact": 8858,
     "esc_reduce_inputs": 8858,
     "esc_inputs_id": 8858,
+    "seq_name_bad_last": 8862,
+    "seq_array_bad_last": 8862,
+    "seq_keys_bad_last": 8862,
+    "nd_id": 8862,
+    "nd_select_name": 8862,
+    "nd_select_and_or": 8862,
+    "nd_pipe30": 8862,
+    "nd_two_defs": 8862,
+    "nd_e_iterate": 8862,
+    "nd_iterate": 8862,
+    "nd_obj_interp": 8862,
+    "nd_obj_interp_def": 8862,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50

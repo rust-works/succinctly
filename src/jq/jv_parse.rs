@@ -228,6 +228,50 @@ fn runs_on() -> bool {
     }
 }
 
+/// Find the offset of the first byte in `bytes` that is `< 0x20` (control byte,
+/// including `\n` and `ASCII_RS`), `b'"'`, or `b'\\'`, using 8-byte SWAR on
+/// full `u64` chunks.
+#[inline]
+fn find_string_special(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SPACE: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const SLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let lt20 = w.wrapping_sub(SPACE) & !w & HI;
+        let q = w ^ QUOTE;
+        let has_q = q.wrapping_sub(LO) & !q & HI;
+        let s = w ^ SLASH;
+        let has_s = s.wrapping_sub(LO) & !s & HI;
+        let mask = lt20 | has_q | has_s;
+        if mask != 0 {
+            return i + (mask.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 /// White space to `scan` (`classify`'s `WHITESPACE`).
 #[inline(always)]
 fn is_white(b: u8) -> bool {
@@ -1339,16 +1383,41 @@ impl<'a, T: Tokens> JvParser<'a, T> {
                 }
             }
             if self.st == St::String && runs_on() {
-                // What `scan` does to each byte of a run inside a string that holds no quote,
-                // backslash, newline or (`--seq`) RS, the bytes it treats apart: a column each,
-                // the byte added to the token, the state left `JV_PARSER_STRING`. Done for the run
-                // at once, as `jq_stream_errors` did since #7260.
+                // Scan a run inside a string for the first control byte (< 0x20, which includes
+                // `\n` and `ASCII_RS`), quote, or backslash using 8-byte SWAR.
                 let rest = &buf[self.pos..];
                 let seq = self.seq;
-                let run = rest
-                    .iter()
-                    .position(|&b| matches!(b, b'"' | b'\\' | b'\n') || (seq && b == ASCII_RS))
-                    .unwrap_or(rest.len());
+                let run = find_string_special(rest);
+                if self.token.is_empty() && rest.get(run) == Some(&b'"') {
+                    // Zero-copy fast path: the entire string lies in `rest[..run]` with no
+                    // control byte (< 0x20) and no escape, so it already satisfies
+                    // `string_token_fault` without copying into `self.token` or rescanning.
+                    let close_at = self.buf_base + self.pos + run;
+                    self.column += run + 1;
+                    self.pos += run + 1;
+                    if seq {
+                        self.last_ch_was_ws = false;
+                    }
+                    let span = Span {
+                        start: self.scalar_start,
+                        end: close_at + 1,
+                    };
+                    match self.t.value(Kind::String, span, &rest[..run]) {
+                        Ok(()) => {
+                            self.st = St::Normal;
+                            self.token_end = close_at + 1;
+                            if let Some(done) = self.t.check_done(self.value_span()) {
+                                msg = Some(Ok(Some(done)));
+                            }
+                        }
+                        Err(what) => {
+                            ch = b'"';
+                            at = close_at;
+                            msg = Some(Err(what));
+                        }
+                    }
+                    continue;
+                }
                 if run > 0 {
                     self.column += run;
                     self.token.extend_from_slice(&rest[..run]);
@@ -2063,5 +2132,38 @@ mod tests {
             }
         }
         assert_eq!(compared, 1500 * 2 * 3);
+    }
+
+    #[test]
+    fn find_string_special_matches_scalar_all_bytes_and_lanes() {
+        let naive = |bytes: &[u8]| -> usize {
+            bytes
+                .iter()
+                .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+                .unwrap_or(bytes.len())
+        };
+        for len in 0..=24 {
+            let plain = vec![b'a'; len];
+            assert_eq!(find_string_special(&plain), len);
+            let high = vec![0x80u8; len];
+            assert_eq!(find_string_special(&high), len);
+            let high_ff = vec![0xffu8; len];
+            assert_eq!(find_string_special(&high_ff), len);
+        }
+        // Exhaustively test every byte value 0..=255 at every lane position 0..17
+        // with both ASCII and high-bit surrounding bytes to verify borrow isolation.
+        for fill in [b'a', 0x20u8, 0x7fu8, 0x80u8, 0xffu8] {
+            for pos in 0..17 {
+                for byte in 0u8..=255 {
+                    let mut buf = vec![fill; 20];
+                    buf[pos] = byte;
+                    assert_eq!(
+                        find_string_special(&buf),
+                        naive(&buf),
+                        "fill=0x{fill:02x} pos={pos} byte=0x{byte:02x}"
+                    );
+                }
+            }
+        }
     }
 }
