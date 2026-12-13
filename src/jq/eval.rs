@@ -115627,6 +115627,30 @@ fn yq_del_eval_slice_bound(
     Ok(resolved.map(SliceBound::rounded))
 }
 
+/// Whether evaluating `expr` as a subexpression inside [`yq_del_walk_expr`] can mutate `doc`
+/// (array padding or `null` vivification), read `parent`/`parent(n)`, or re-emit through an
+/// empty-context pipe stage (#8824). When `false`, `eval_owned_multi_keep_partial` under
+/// [`yq_as_source_scope`] produces the identical values without cloning `YqDelNode`s.
+fn yq_del_subexpr_needs_walker(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| match e {
+        Expr::Index { .. }
+        | Expr::IndexExpr { .. }
+        | Expr::Slice { .. }
+        | Expr::SliceExpr { .. }
+        | Expr::Iterate
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::As { .. }
+        | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
+        Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name).is_some(),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .skip(1)
+            .any(|stage| yq_empty_input_reemit_with_once(stage).is_some()),
+        _ => false,
+    })
+}
+
 fn yq_del_eval_subexpr(
     expr: &Expr,
     node: &YqDelNode,
@@ -115641,6 +115665,16 @@ fn yq_del_eval_subexpr_with(
     doc: &mut OwnedValue,
     absent_field_is_null: bool,
 ) -> Result<Vec<OwnedValue>, EvalEscape> {
+    if !absent_field_is_null && !yq_del_subexpr_needs_walker(expr) {
+        let (values, escape) = {
+            let _scope = yq_as_source_scope::<YqSemantics>();
+            eval_owned_multi_keep_partial::<YqSemantics>(expr, node.value(doc))
+        };
+        return match escape {
+            Some(esc) => Err(esc),
+            None => Ok(values),
+        };
+    }
     let nodes = yq_del_walk_expr_inner(
         expr,
         vec![node.clone()],
@@ -116202,6 +116236,27 @@ fn yq_del_walk_expr_inner(
         }
         Expr::Builtin(Builtin::Select(cond)) => {
             let mut out = Vec::new();
+            // Fast path (#8824): when `cond` cannot pad arrays, vivify `null`, read `parent`, or
+            // re-emit across an empty-context pipe stage, evaluate directly against `&OwnedValue`
+            // under one hoisted read-only scope so hot filters like `del(.users[] | select(.score < 100))`
+            // pay zero per-element `YqDelNode` clones.
+            if !yq_del_subexpr_needs_walker(cond) {
+                let _scope = yq_as_source_scope::<YqSemantics>();
+                for node in nodes {
+                    let (values, escape) =
+                        eval_owned_multi_keep_partial::<YqSemantics>(cond, node.value(doc));
+                    if let Some(esc) = escape {
+                        match esc {
+                            EvalEscape::Error(e) if suppresses(&e, optional) => continue,
+                            other => return Err(other),
+                        }
+                    }
+                    if values.iter().any(OwnedValue::is_truthy) {
+                        out.push(node);
+                    }
+                }
+                return Ok(out);
+            }
             for node in nodes {
                 // #6130 / #8824: evaluate `select`'s condition in place over `doc` so array
                 // indexing pads `doc` while missing keys stay empty (read-only absent-key rule).
