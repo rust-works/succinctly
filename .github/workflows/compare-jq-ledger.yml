@@ -127,9 +127,9 @@ jobs:
             target/compare/jq-1.8.2
           key: ${{ steps.jq-cache.outputs.cache-primary-key }}
 
-      - name: Build succinctly (the manifest's feature set)
+      - name: Build succinctly (harness)
         id: build
-        run: cargo build --release --features cli,simd,regex,serde,bench-runner
+        run: cargo build --release --features cli,bench-runner
 
       - name: Compare
         run: |

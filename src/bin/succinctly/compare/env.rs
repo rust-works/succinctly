@@ -18,7 +18,8 @@ pub struct Env {
     pub succinctly_sha256: String,
     pub succinctly_profile: &'static str,
     pub succinctly_features: Vec<String>,
-    /// The timed binary is a separate `--subject` build, not the harness itself (#5570).
+    /// Whether the measured binary is the harness itself rather than a separate
+    /// `--subject` or `--build-subject` build (#5570, #7385).
     pub subject_is_harness: bool,
     /// The performance rows timed a copy stripped as the release archive's binary is (#7321).
     pub timed_binary_stripped: bool,
@@ -91,6 +92,43 @@ fn features() -> Vec<String> {
     f.into_iter().map(String::from).collect()
 }
 
+fn collect_invalid_reasons(
+    dirty: bool,
+    on_battery: Option<bool>,
+    profile: &str,
+    subject_is_harness: bool,
+    feats: &[String],
+) -> Vec<String> {
+    let mut invalid = vec![];
+    if dirty {
+        invalid.push("dirty working tree".to_string());
+    }
+    if on_battery == Some(true) {
+        invalid.push("running on battery power".to_string());
+    }
+    if profile != "release" {
+        invalid.push("succinctly is not a release build".to_string());
+    }
+    if subject_is_harness {
+        invalid.push(
+            "measured binary is the harness itself (carries `bench-runner`); \
+             pass --build-subject or --subject to measure a separate build"
+                .to_string(),
+        );
+    }
+    for bad in [
+        "scalar-yaml",
+        "portable-popcount",
+        "select-stats",
+        "share-stats",
+    ] {
+        if feats.iter().any(|f| f == bad) {
+            invalid.push(format!("measurement-distorting feature `{bad}` is enabled"));
+        }
+    }
+    invalid
+}
+
 impl Env {
     /// `subject` is the binary under test and its features; `None` times the harness itself.
     pub fn collect(
@@ -105,31 +143,18 @@ impl Env {
         } else {
             "release"
         };
+        let me = std::env::current_exe()?;
         let (subject_exe, feats) = match subject {
             Some((exe, feats)) => (exe.to_path_buf(), feats),
-            None => (std::env::current_exe()?, features()),
+            None => (me.clone(), features()),
         };
-        let subject_is_harness = std::env::current_exe()? == subject_exe;
-        let mut invalid = vec![];
-        if git.dirty {
-            invalid.push("dirty working tree".to_string());
-        }
-        if on_battery == Some(true) {
-            invalid.push("running on battery power".to_string());
-        }
-        if profile != "release" {
-            invalid.push("succinctly is not a release build".to_string());
-        }
-        for bad in [
-            "scalar-yaml",
-            "portable-popcount",
-            "select-stats",
-            "share-stats",
-        ] {
-            if feats.iter().any(|f| f == bad) {
-                invalid.push(format!("measurement-distorting feature `{bad}` is enabled"));
-            }
-        }
+        let me_canon = me.canonicalize().unwrap_or(me);
+        let subject_canon = subject_exe
+            .canonicalize()
+            .unwrap_or_else(|_| subject_exe.clone());
+        let subject_is_harness = me_canon == subject_canon;
+        let invalid =
+            collect_invalid_reasons(git.dirty, on_battery, profile, subject_is_harness, &feats);
         let jq_str = jq.to_string_lossy();
         Ok(Self {
             git,
@@ -148,5 +173,39 @@ impl Env {
                 .unwrap_or_default(),
             invalid_reasons: invalid,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_invalid_reasons;
+
+    #[test]
+    fn measuring_the_harness_itself_invalidates_the_run_7385() {
+        let cli = vec!["cli".to_string()];
+        let harness = collect_invalid_reasons(false, Some(false), "release", true, &cli);
+        assert_eq!(harness.len(), 1, "{harness:?}");
+        assert!(harness[0].contains("harness itself"), "{harness:?}");
+        assert!(harness[0].contains("--build-subject"), "{harness:?}");
+        assert!(harness[0].contains("--subject"), "{harness:?}");
+
+        let separate = collect_invalid_reasons(false, Some(false), "release", false, &cli);
+        assert!(separate.is_empty(), "{separate:?}");
+    }
+
+    #[test]
+    fn host_profile_and_distorting_feature_checks_still_fire() {
+        let reasons = collect_invalid_reasons(
+            true,
+            Some(true),
+            "debug",
+            false,
+            &["cli".into(), "select-stats".into()],
+        );
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("dirty")));
+        assert!(reasons.iter().any(|r| r.contains("battery")));
+        assert!(reasons.iter().any(|r| r.contains("not a release build")));
+        assert!(reasons.iter().any(|r| r.contains("select-stats")));
     }
 }

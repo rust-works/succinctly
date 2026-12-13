@@ -144,7 +144,7 @@ pub struct CompareJqArgs {
         conflicts_with_all = [
             "dimension", "quick", "full", "write_docs", "write_summary", "verify", "ledger_only",
             "allow_system_jq", "control", "query", "build_time", "cachegrind", "build_jq", "jq",
-            "subject",
+            "subject", "build_subject",
         ]
     )]
     render_docs: bool,
@@ -185,14 +185,19 @@ pub struct CompareJqArgs {
     jq: Option<PathBuf>,
 
     /// Time and measure this succinctly binary instead of the harness itself. The harness needs
-    /// `bench-runner`, which the shipped CLI does not carry (#5551), so build a plain `cli` binary
-    /// and pass it here with `--subject-features`
+    /// `bench-runner`, which the shipped CLI does not carry (#5551, #7385), so build a plain `cli`
+    /// binary and pass it here with `--subject-features`, or pass `--build-subject`
     #[arg(long, requires = "subject_features")]
     subject: Option<PathBuf>,
 
     /// The cargo features `--subject` was built with, comma-separated (not detectable from a binary)
     #[arg(long, requires = "subject")]
     subject_features: Option<String>,
+
+    /// Build a separate release subject binary with `manifest.toml`'s `[succinctly].features`
+    /// into `target/subject` and measure it instead of the harness itself (#7385)
+    #[arg(long, conflicts_with_all = ["subject", "subject_features"])]
+    build_subject: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -270,6 +275,89 @@ fn build_reference(root: &std::path::Path, version: &str) -> Result<()> {
         bail!("building jq-{version} failed");
     }
     Ok(())
+}
+
+/// Where `--build-subject` places the separate subject binary under `root`.
+fn built_subject_path(root: &std::path::Path) -> PathBuf {
+    root.join("target/subject/release")
+        .join(format!("succinctly{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Build the separate subject binary with `features` into `target/subject` (#7385).
+fn build_subject(root: &std::path::Path, features: &str) -> Result<PathBuf> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let target_dir = root.join("target/subject");
+    let status = Command::new(&cargo)
+        .args(["build", "--release", "--locked", "--features", features])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .current_dir(root)
+        .status()
+        .with_context(|| format!("running {cargo} build for --build-subject"))?;
+    if !status.success() {
+        bail!("building subject binary (`--features {features}`) failed");
+    }
+    let exe = built_subject_path(root);
+    if !exe.is_file() {
+        bail!("--build-subject succeeded but {} is missing", exe.display());
+    }
+    Ok(exe)
+}
+
+/// Check the measured binary's profile and feature set against `manifest.toml`'s `[succinctly]`
+/// section (#7385). When `subject_is_harness` is true, [`env::Env::collect`] has already marked
+/// the run invalid for measuring the harness itself; checking the harness's compiled features
+/// against the manifest would add a duplicate mismatch (for example, `--features cli,bench-runner`
+/// turns on `regex` and `serde` through `cli`, which `env::features()` lists individually).
+fn validate_manifest_build(env: &mut env::Env, manifest_profile: &str, manifest_features: &str) {
+    if env.subject_is_harness {
+        return;
+    }
+    let mut declared: Vec<String> = manifest_features
+        .split(',')
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let mut built: Vec<String> = env
+        .succinctly_features
+        .iter()
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    declared.sort_unstable();
+    built.sort_unstable();
+    if declared != built || manifest_profile != env.succinctly_profile {
+        env.invalid_reasons.push(format!(
+            "build ({} / {}) differs from the manifest's ({} / {})",
+            env.succinctly_profile,
+            built.join(","),
+            manifest_profile,
+            manifest_features
+        ));
+    }
+}
+
+/// The command line recorded in `results.json` and rendered in the report's "Reproduce" section.
+fn format_command(args: &CompareJqArgs, root: &std::path::Path) -> String {
+    format!(
+        "./target/release/succinctly dev compare jq {}{}{}{}{}{}",
+        if args.full { "--full" } else { "--quick" },
+        if args.huge { " --huge" } else { "" },
+        if args.control { " --control" } else { "" },
+        if args.cachegrind { " --cachegrind" } else { "" },
+        if args.build_time { " --build-time" } else { "" },
+        if args.build_subject {
+            " --build-subject".to_string()
+        } else {
+            match (&args.subject, &args.subject_features) {
+                (Some(p), Some(f)) => format!(
+                    " --subject {} --subject-features {f}",
+                    p.strip_prefix(root).unwrap_or(p).display()
+                ),
+                _ => String::new(),
+            }
+        }
+    )
 }
 
 /// The secondary reference a suite is pinned to, or `None` for a suite that runs against the
@@ -460,25 +548,39 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
         );
     }
 
-    let subject_exe = match &args.subject {
-        Some(p) => Some(
-            p.canonicalize()
-                .with_context(|| format!("--subject {}", p.display()))?,
-        ),
-        None => None,
+    let (subject_exe, subject_features) = if args.build_subject {
+        let exe = build_subject(&root, &manifest.succinctly.features)?;
+        (
+            Some(
+                exe.canonicalize()
+                    .with_context(|| format!("--build-subject {}", exe.display()))?,
+            ),
+            Some(manifest.succinctly.features.clone()),
+        )
+    } else {
+        let exe = match &args.subject {
+            Some(p) => Some(
+                p.canonicalize()
+                    .with_context(|| format!("--subject {}", p.display()))?,
+            ),
+            None => None,
+        };
+        (exe, args.subject_features.clone())
     };
-    let subject_build = subject_exe
-        .as_deref()
-        .zip(args.subject_features.as_deref())
-        .map(|(exe, feats)| {
-            (
-                exe,
-                feats
-                    .split(',')
-                    .map(|f| f.trim().to_string())
-                    .collect::<Vec<_>>(),
-            )
-        });
+    let subject_build =
+        subject_exe
+            .as_deref()
+            .zip(subject_features.as_deref())
+            .map(|(exe, feats)| {
+                (
+                    exe,
+                    feats
+                        .split(',')
+                        .map(|f| f.trim().to_string())
+                        .filter(|f| !f.is_empty())
+                        .collect::<Vec<_>>(),
+                )
+            });
     let mut env = env::Env::collect(&jq, sha256_hex(&std::fs::read(&jq)?), subject_build)?;
     if allow_system_jq && jq != pinned_jq {
         env.invalid_reasons.push(format!(
@@ -486,24 +588,11 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
             jq.display()
         ));
     }
-    let mut declared: Vec<String> = manifest
-        .succinctly
-        .features
-        .split(',')
-        .map(String::from)
-        .collect();
-    let mut built = env.succinctly_features.clone();
-    declared.sort_unstable();
-    built.sort_unstable();
-    if declared != built || manifest.succinctly.profile != env.succinctly_profile {
-        env.invalid_reasons.push(format!(
-            "build ({} / {}) differs from the manifest's ({} / {})",
-            env.succinctly_profile,
-            built.join(","),
-            manifest.succinctly.profile,
-            manifest.succinctly.features
-        ));
-    }
+    validate_manifest_build(
+        &mut env,
+        &manifest.succinctly.profile,
+        &manifest.succinctly.features,
+    );
     let reps = if args.full { 21 } else { 5 };
     let reference = Tool {
         name: primary.id.clone(),
@@ -1061,21 +1150,7 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
     let results = Results {
         schema_version: SCHEMA_VERSION,
         run_id,
-        command: format!(
-            "./target/release/succinctly dev compare jq {}{}{}{}{}{}",
-            if args.full { "--full" } else { "--quick" },
-            if args.huge { " --huge" } else { "" },
-            if args.control { " --control" } else { "" },
-            if args.cachegrind { " --cachegrind" } else { "" },
-            if args.build_time { " --build-time" } else { "" },
-            match (&args.subject, &args.subject_features) {
-                (Some(p), Some(f)) => format!(
-                    " --subject {} --subject-features {f}",
-                    p.strip_prefix(&root).unwrap_or(p).display()
-                ),
-                _ => String::new(),
-            }
-        ),
+        command: format_command(&args, &root),
         reps,
         manifest_sha256,
         env,
@@ -1418,5 +1493,165 @@ mod subset_tests {
         ] {
             assert!(parse(subset).is_subset(), "{subset:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::{built_subject_path, env, format_command, validate_manifest_build, CompareJqArgs};
+    use crate::cli::bench_runner::metadata::{GitInfo, SystemInfo, ToolchainInfo};
+    use clap::Parser;
+    use std::path::Path;
+
+    fn try_parse(flags: &[&str]) -> Result<CompareJqArgs, clap::Error> {
+        CompareJqArgs::try_parse_from(std::iter::once("jq").chain(flags.iter().copied()))
+    }
+
+    fn fake_env(
+        subject_is_harness: bool,
+        profile: &'static str,
+        features: &[&str],
+        invalid_reasons: Vec<String>,
+    ) -> env::Env {
+        env::Env {
+            git: GitInfo {
+                commit: String::new(),
+                commit_short: String::new(),
+                branch: String::new(),
+                dirty: false,
+                untracked_files: 0,
+                modified_files: 0,
+                commit_date: String::new(),
+                commit_message: String::new(),
+            },
+            system: SystemInfo {
+                os: String::new(),
+                os_version: String::new(),
+                arch: String::new(),
+                cpu: String::new(),
+                cpu_cores: 1,
+                ram_gb: 1.0,
+            },
+            toolchain: ToolchainInfo {
+                rustc_version: String::new(),
+                cargo_version: String::new(),
+                target: String::new(),
+            },
+            on_battery: Some(false),
+            load_average_1m: None,
+            succinctly_sha256: String::new(),
+            succinctly_profile: profile,
+            succinctly_features: features.iter().map(|s| (*s).to_string()).collect(),
+            subject_is_harness,
+            timed_binary_stripped: false,
+            jq_sha256: String::new(),
+            jq_version: String::new(),
+            jq_build_configuration: String::new(),
+            invalid_reasons,
+        }
+    }
+
+    #[test]
+    fn build_subject_parses_and_conflicts_with_subject_and_render_docs_7385() {
+        let ok = try_parse(&["--full", "--build-subject", "--write-docs"]).unwrap();
+        assert!(ok.build_subject);
+        assert!(ok.subject.is_none());
+        assert!(ok.subject_features.is_none());
+        assert!(!ok.is_subset());
+
+        for forbidden in [
+            &[
+                "--build-subject",
+                "--subject",
+                "target/subject/release/succinctly",
+                "--subject-features",
+                "cli",
+            ][..],
+            &["--build-subject", "--subject-features", "cli"],
+            &["--build-subject", "--render-docs"],
+        ] {
+            assert!(try_parse(forbidden).is_err(), "{forbidden:?}");
+        }
+    }
+
+    #[test]
+    fn format_command_records_build_subject_and_explicit_subject_7385() {
+        let root = Path::new("/repo");
+        let built = try_parse(&["--full", "--build-subject"]).unwrap();
+        assert_eq!(
+            format_command(&built, root),
+            "./target/release/succinctly dev compare jq --full --build-subject"
+        );
+        let explicit = try_parse(&[
+            "--full",
+            "--subject",
+            "/repo/target/subject/release/succinctly",
+            "--subject-features",
+            "cli",
+        ])
+        .unwrap();
+        assert_eq!(
+            format_command(&explicit, root),
+            "./target/release/succinctly dev compare jq --full \
+             --subject target/subject/release/succinctly --subject-features cli"
+        );
+        let plain = try_parse(&["--quick"]).unwrap();
+        assert_eq!(
+            format_command(&plain, root),
+            "./target/release/succinctly dev compare jq --quick"
+        );
+        assert_eq!(
+            built_subject_path(root),
+            root.join("target/subject/release")
+                .join(format!("succinctly{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[test]
+    fn validate_manifest_build_accepts_separate_cli_and_avoids_duplicate_for_harness_7385() {
+        // A separate `--subject` / `--build-subject` with `cli` matches manifest.toml cleanly.
+        let mut separate_cli = fake_env(false, "release", &["cli"], vec![]);
+        validate_manifest_build(&mut separate_cli, "release", "cli");
+        assert!(
+            separate_cli.invalid_reasons.is_empty(),
+            "{:?}",
+            separate_cli.invalid_reasons
+        );
+
+        // A separate subject with different features is rejected.
+        let mut separate_simd = fake_env(false, "release", &["cli", "simd"], vec![]);
+        validate_manifest_build(&mut separate_simd, "release", "cli");
+        assert_eq!(separate_simd.invalid_reasons.len(), 1);
+        assert!(
+            separate_simd.invalid_reasons[0].contains("release / cli,simd"),
+            "{:?}",
+            separate_simd.invalid_reasons
+        );
+
+        // A separate subject with the wrong profile is rejected.
+        let mut separate_debug = fake_env(false, "debug", &["cli"], vec![]);
+        validate_manifest_build(&mut separate_debug, "release", "cli");
+        assert_eq!(separate_debug.invalid_reasons.len(), 1);
+        assert!(
+            separate_debug.invalid_reasons[0].contains("debug / cli"),
+            "{:?}",
+            separate_debug.invalid_reasons
+        );
+
+        // When measuring the harness itself, `Env::collect` already records why it is invalid;
+        // `validate_manifest_build` must not add a confusing duplicate feature mismatch.
+        let mut harness = fake_env(
+            true,
+            "release",
+            &["cli", "regex", "serde"],
+            vec!["measured binary is the harness itself".into()],
+        );
+        validate_manifest_build(&mut harness, "release", "cli");
+        assert_eq!(
+            harness.invalid_reasons.len(),
+            1,
+            "{:?}",
+            harness.invalid_reasons
+        );
     }
 }

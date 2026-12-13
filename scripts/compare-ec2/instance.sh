@@ -302,10 +302,18 @@ run_user() {
   write_provenance "$src" >"$out/provenance.txt"
   put_status comparing
 
+  # Build the separate subject binary unless the caller already passed --subject or --build-subject
+  # (#7385: the harness carries `bench-runner` while measuring the manifest's `cli` build).
+  local subject_flag=()
+  case " $COMPARE_ARGS " in
+    *" --subject "* | *" --subject="* | *" --build-subject "*) ;;
+    *) subject_flag=(--build-subject) ;;
+  esac
+
   # Word-split COMPARE_ARGS on purpose: it is a flag list such as `--full --huge`.
   local rc=0
   # shellcheck disable=SC2086
-  (cd "$src" && ./target/release/succinctly dev compare jq $COMPARE_ARGS --build-jq --out "$out/run") || rc=$?
+  (cd "$src" && ./target/release/succinctly dev compare jq $COMPARE_ARGS "${subject_flag[@]}" --build-jq --out "$out/run") || rc=$?
   echo "$rc" >"$out/compare-exit-code"
   echo "== dev compare jq exited $rc"
 

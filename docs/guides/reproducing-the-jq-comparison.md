@@ -27,7 +27,8 @@ the rest are on you.
 | Requirement                                                                   | Checked by the harness |
 |-------------------------------------------------------------------------------|------------------------|
 | A clean working tree at the commit being measured                             | yes                    |
-| A release build, without `scalar-yaml`, `portable-popcount`, `select-stats` or `share-stats` | yes     |
+| A release build matching `[succinctly].features` in `manifest.toml` (`cli`), without `scalar-yaml`, `portable-popcount`, `select-stats` or `share-stats` | yes |
+| A separate subject binary (`--build-subject` or `--subject`), not the harness itself | yes |
 | Mains power, not battery                                                      | yes                    |
 | The pinned jq builds (`scripts/compare-jq-build.sh`; their sources are sha256-pinned) | yes (version)   |
 | The generated inputs and the corpus files match their sha256 pins             | yes                    |
@@ -39,14 +40,21 @@ the rest are on you.
 
 ## Which binary a run measures
 
-By default the subject of a run is the harness's own executable: a release build with the manifest's features,
-`cli,simd,regex,serde`, plus `bench-runner`, which holds the harness. `env.json` then says `"subject_is_harness": true`,
-and its `succinctly_features` list leaves `bench-runner` out. All three committed runs measured that build. The release
-archives are built by `.github/workflows/release.yml` with `--features cli` alone, and no committed figure is of that
-build ([#7385](https://github.com/rust-works/succinctly/issues/7385)). The index, each report and each generated block
-name the measured binary.
+[comparison/jq/manifest.toml](../../comparison/jq/manifest.toml) pins `[succinctly] features = "cli"`, matching what
+`.github/workflows/release.yml` ships in the release archives ([#7385](https://github.com/rust-works/succinctly/issues/7385)).
+The comparison harness itself requires `bench-runner`, which the shipped CLI does not carry, so a valid run builds or
+accepts a separate `cli` binary as the subject and keeps `bench-runner` in the harness alone:
 
-`cli` already turns on `regex` and `serde`, so the measured build and the release build differ in two features:
+- Pass `--build-subject` to have the harness build the manifest's release binary into `target/subject` (`cargo build --release --locked --features cli --target-dir target/subject`) and measure it.
+- Or build it yourself and pass `--subject <path> --subject-features cli` (or another feature set to measure a custom build; a feature set that differs from `manifest.toml` is marked **INVALID** and refused by `--write-docs`).
+- Without `--build-subject` or `--subject`, the harness measures its own executable (`"subject_is_harness": true`, carrying `bench-runner`). Quick checks, `--ledger-only` and `--verify` still run, but the run is marked **INVALID** so `--write-docs` refuses to publish harness-binary figures.
+
+The currently committed reports in [docs/compare/](../compare/jq.md) predate this switch and were measured on the prior
+harness build (`cli,simd,regex,serde` plus `bench-runner`) until the next full multi-platform regeneration. The index,
+each report and each generated block name which binary each run measured.
+
+`cli` already turns on `regex` and `serde`, so the old harness build and the shipped `cli` build differed in two
+features:
 
 - **`simd`** gates explicit popcount and balanced-parentheses intrinsics (`src/bits/popcount.rs`, `src/trees/bp.rs`)
   and nothing else; the release build calls `count_ones()` there. Measured on 16 rows at `534c2d02b`, it moved none
@@ -57,8 +65,8 @@ name the measured binary.
 What differs between the harness build and the `cli` build, as far as it has been measured:
 
 - **Size.** An arm64 macOS build of `cd718f9a6` is 16.3 MB stripped (19.0 MB as built) with `cli`, and 17.6 MB
-  (20.6 MB) with `cli,simd,regex,serde,bench-runner`. Section H of a report sizes the measured binary, so the harness
-  build unless `--subject` was given.
+  (20.6 MB) with `cli,simd,regex,serde,bench-runner`. Section H of a report sizes the measured binary, so the separate
+  `cli` build when `--build-subject` or `--subject` is used.
 - **Linked libraries on macOS.** The `cli` build links `libSystem` and `libiconv`. Until #7385 the harness build
   linked `libobjc` and `Foundation.framework` as well, which came in through `ctrlc` (reports committed before then
   list them in section H); it now links the same two as the `cli` build. The Linux builds were not compared.
@@ -73,26 +81,21 @@ What differs between the harness build and the `cli` build, as far as it has bee
   links. `wide_map_values` (10 MB) was 4.2% slower besides, which is not that cost. On an AMD Ryzen 9 7950X, no
   readable row differed. `simd` moved no row on either machine.
 
-To measure another build, build it apart from the harness and pass it as the subject with the features it was built
-with (a binary does not record them):
+To run with a pre-built subject binary (or to measure a non-manifest feature set without `--write-docs`), pass it
+explicitly with the features it was built with (a binary does not record them):
 
 ```bash
-cargo build --release --locked --features cli,simd,regex,serde,bench-runner   # the harness
+cargo build --release --locked --features cli,bench-runner                    # the harness
 cargo build --release --locked --features cli --target-dir target/subject     # what release.yml builds
 ./target/release/succinctly dev compare jq --full --huge \
   --subject target/subject/release/succinctly --subject-features cli
 ```
 
-The reports then name a separate build and its features. Two limits:
-
-- A subject whose features are not the manifest's is marked **INVALID** ("build ... differs from the manifest's"), and
-  `--write-docs` refuses it. So a run of the `cli` build can be read from `data/compare/<run_id>/`, and cannot be
-  committed until [comparison/jq/manifest.toml](../../comparison/jq/manifest.toml) names `cli`, which is the open
-  question of #7385.
-- `--subject-features cli,simd,regex,serde` (the manifest's features without `bench-runner`) is a valid run. The
-  memory figures recorded for [#7412](https://github.com/rust-works/succinctly/issues/7412) in
-  [docs/benchmarks/jq.md](../benchmarks/jq.md#memory) were measured that way, so they are of neither the harness build
-  nor the release build.
+A subject with `--subject-features cli` (or built via `--build-subject`) matches `manifest.toml` and produces a valid
+run that `--write-docs` accepts. A subject whose features differ from the manifest (for example,
+`cli,simd,regex,serde`, which was used for the [#7412](https://github.com/rust-works/succinctly/issues/7412) memory
+figures in [docs/benchmarks/jq.md](../benchmarks/jq.md#memory)) is written to `data/compare/<run_id>/` and marked
+**INVALID** ("build ... differs from the manifest's"), so `--write-docs` refuses it.
 
 ## On a machine you control
 
@@ -104,12 +107,12 @@ scripts/compare-jq-build.sh 1.7.1     # hermetic, sha256-verified builds into ta
 scripts/compare-jq-build.sh 1.8.2
 scripts/sync-bench-corpus.sh          # the six corpus files too large to commit (~1 MB)
 
-cargo build --release --locked --features cli,simd,regex,serde,bench-runner
-./target/release/succinctly dev compare jq --full --huge --write-docs
+cargo build --release --locked --features cli,bench-runner
+./target/release/succinctly dev compare jq --full --huge --build-subject --write-docs
 ```
 
-The feature list is `[succinctly] features` in [comparison/jq/manifest.toml](../../comparison/jq/manifest.toml) plus
-`bench-runner`, which the harness needs. That binary is also the one measured
+The harness is built with `[succinctly] features` in [comparison/jq/manifest.toml](../../comparison/jq/manifest.toml)
+(`cli`) plus `bench-runner`, and `--build-subject` builds the separate `cli` subject binary into `target/subject/`
 ([Which binary a run measures](#which-binary-a-run-measures)). `--full` takes about three hours on a Graviton4 and `--huge` adds about an hour;
 both are single-threaded measurements, so core count barely changes that. The run writes `data/compare/<run_id>/`
 (`env.json`, `results.json`, `report.md`) and, with `--write-docs`, rewrites `docs/compare/jq-<os>-<arch>.{md,json}`
@@ -237,8 +240,9 @@ The run instance, launched with shutdown behaviour **terminate**, runs `instance
    `dnf-makecache.timer` so nothing periodic runs during the timed rows;
 2. as `ec2-user`: updates the Rust toolchain, clones the commit and checks that `HEAD` is exactly it, copies the baked
    jq builds into `target/compare/` and the corpus into `data/bench/corpus/` (re-syncing if the commit's corpus
-   manifest differs), builds with the manifest's features plus `bench-runner` (`--locked`), and runs
-   `succinctly dev compare jq <args> --build-jq` (which builds any pinned jq the image lacks);
+   manifest differs), builds the harness with the manifest's features plus `bench-runner` (`--locked`), and runs
+   `succinctly dev compare jq <args> --build-subject --build-jq` (which builds the separate `cli` subject binary into
+   `target/subject` and any pinned jq the image lacks);
 3. uploads `results.tar.gz` — the harness's output directory, `provenance.txt` (commit, arguments, instance type,
    image, kernel, OS release, the baked `image.txt`, `rustc -vV`, `cargo -V`, the compiler, memory and every installed
    package) and any `docs/compare/jq-<os>-<arch>.{md,json}` that `--write-docs` produced — then powers off, which
