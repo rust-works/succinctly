@@ -144,6 +144,10 @@ struct State {
     /// where the eager bind walked an owned value (#4035), so a navigating
     /// stage after one is refused like `$x.users[$i]` is.
     whole: bool,
+    /// Whether the body is evaluated under yq semantics (#8743): a pipe that
+    /// enters the owned-identity route or the context-list union walk cannot
+    /// resolve a [`Expr::DeferredVar`] and keeps the bind eager.
+    yq: bool,
 }
 
 impl State {
@@ -152,6 +156,12 @@ impl State {
         repeated: false,
         shares: false,
         whole: false,
+        yq: false,
+    };
+
+    const START_YQ: Self = Self {
+        yq: true,
+        ..Self::START
     };
 
     fn join(self, other: Self) -> Self {
@@ -160,6 +170,7 @@ impl State {
             repeated: self.repeated || other.repeated,
             shares: self.shares,
             whole: self.whole || other.whole,
+            yq: self.yq,
         }
     }
 
@@ -197,7 +208,18 @@ pub(crate) fn deferred_bind_is_sound(body: &Expr, var: &str) -> bool {
 /// read and needs no shared copy. Only one it refuses is walked again with
 /// repeated whole-node reads admitted, where they are the sharing's to pay for.
 pub(crate) fn deferred_bind_reads(body: &Expr, var: &str) -> Option<DeferredReads> {
-    if walk(body, var, State::START, false).is_some() {
+    deferred_bind_reads_in(body, var, State::START)
+}
+
+/// [`deferred_bind_reads`] for yq mode (#8743): also keeps a bind eager when
+/// a pipe mentioning `$var` enters the context-list walk or leaves the cursor
+/// domain before a position/metadata read (`eval_owned_identity_pipe`).
+pub(crate) fn deferred_bind_reads_yq(body: &Expr, var: &str) -> Option<DeferredReads> {
+    deferred_bind_reads_in(body, var, State::START_YQ)
+}
+
+fn deferred_bind_reads_in(body: &Expr, var: &str, start: State) -> Option<DeferredReads> {
+    if walk(body, var, start, false).is_some() {
         return Some(if reads_whole_node(body, var) {
             DeferredReads::Whole
         } else {
@@ -206,7 +228,7 @@ pub(crate) fn deferred_bind_reads(body: &Expr, var: &str) -> Option<DeferredRead
     }
     let sharing = State {
         shares: LAZY_SHARES,
-        ..State::START
+        ..start
     };
     (LAZY_SHARES && walk(body, var, sharing, false).is_some()).then_some(DeferredReads::Sharing)
 }
@@ -487,11 +509,59 @@ fn walk(expr: &Expr, var: &str, st: State, piped: bool) -> Option<State> {
     }
 }
 
+/// Whether `stage` reads a node's structural position or cursor metadata in yq
+/// mode (#8743): any stage that can cause an enclosing pipe to enter
+/// `eval_owned_identity_pipe` when preceded by a non-navigational stage.
+fn reads_yq_position_or_metadata(stage: &Expr) -> bool {
+    super::eval::needs_path_context(stage)
+        || any_subexpr(stage, &mut |e| {
+            matches!(
+                e,
+                Expr::Builtin(b)
+                    if super::walk::is_cursor_metadata_builtin(b)
+                        || matches!(b, Builtin::Tag | Builtin::FileIndex | Builtin::Filename)
+            )
+        })
+}
+
+/// Whether `stage` stays strictly inside pure cursor navigation (including
+/// stepping to the deferred variable `$var` itself), so a position/metadata
+/// read after it stays on the cursor walk and never enters
+/// `eval_owned_identity_pipe` (#8743).
+fn is_yq_deferred_cursor_nav(stage: &Expr, var: &str) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Var(name) if name == var => true,
+        Expr::Optional(inner) => is_yq_deferred_cursor_nav(inner, var),
+        Expr::Pipe(inner) => inner.iter().all(|s| is_yq_deferred_cursor_nav(s, var)),
+        _ => false,
+    }
+}
+
 /// [`walk`] over the stages of a pipe. A read of `$var` followed only by field
 /// reads is one read of that field chain (`$x.a.b`), which is what a repeated
 /// ambient admits; a bare `$var`, or any other stage after it, consumes the
 /// whole node.
 fn walk_pipe(stages: &[Expr], var: &str, st: State, piped: bool) -> Option<State> {
+    if st.yq && stages.len() > 1 && stages.iter().any(|s| mentions_var(s, var)) {
+        // A pipe with a union or built-once stage enters `eval_yq_context_pipe`,
+        // whose empty-context re-emit runs over an owned `null` stand-in with
+        // no cursor.
+        if super::eval_generic::yq_pipe_has_union(stages) {
+            return None;
+        }
+        // A position/metadata read after a non-navigational stage enters
+        // `eval_owned_identity_pipe`, which evaluates over `OwnedValue` with
+        // no cursor.
+        if let Some(last_pos) = stages.iter().rposition(reads_yq_position_or_metadata) {
+            if !stages[..last_pos]
+                .iter()
+                .all(|s| is_yq_deferred_cursor_nav(s, var))
+            {
+                return None;
+            }
+        }
+    }
     let mut cur = st;
     let mut i = 0;
     while i < stages.len() {
@@ -925,5 +995,55 @@ mod tests {
         assert_eq!(Ambient::Cursor.join(Ambient::Nav), Ambient::Nav);
         assert_eq!(Ambient::Nav.join(Ambient::Opaque), Ambient::Opaque);
         assert_eq!(Ambient::Cursor.join(Ambient::Cursor), Ambient::Cursor);
+    }
+
+    #[test]
+    fn yq_deferred_bind_admits_cursor_reads_and_refuses_owned_identity_and_union_pipes_8743() {
+        use crate::jq::parse_with_mode;
+        use crate::jq::ParserMode;
+        let yq_reads = |filter: &str| {
+            let Expr::As { var, body, .. } =
+                parse_with_mode(filter, ParserMode::Yq).expect("parses")
+            else {
+                panic!("not an `as` bind: {filter}");
+            };
+            deferred_bind_reads_yq(&body, &var)
+        };
+        // Direct navigation and cursor-walkable position/metadata reads defer.
+        assert_eq!(yq_reads(". as $d | $d.a"), Some(DeferredReads::Members));
+        assert_eq!(yq_reads(". as $d | $d[1]"), Some(DeferredReads::Whole));
+        assert_eq!(
+            yq_reads(". as $d | ($d | line)"),
+            Some(DeferredReads::Whole)
+        );
+        assert_eq!(
+            yq_reads(". as $d | ($d | path)"),
+            Some(DeferredReads::Whole)
+        );
+        assert_eq!(
+            yq_reads(". as $d | ($d.b | [path, key, line, column])"),
+            Some(DeferredReads::Members)
+        );
+        assert_eq!(
+            yq_reads(". as $d | ($d[1] | [path, key, line, column])"),
+            Some(DeferredReads::Whole)
+        );
+        assert_eq!(
+            yq_reads(". as $d | ($d | length)"),
+            Some(DeferredReads::Whole)
+        );
+        // Owned-identity pipes and union pipes stay eager so `DeferredVar` never
+        // enters `eval_owned_identity_pipe` or `reemit_over_empty_context_list`.
+        assert_eq!(yq_reads(". as $d | ($d + [4]) | path"), None);
+        assert_eq!(yq_reads(". as $d | ($d | length) | path"), None);
+        assert_eq!(yq_reads(". as $d | ($d | length) | line"), None);
+        assert_eq!(yq_reads(". as $d | [$d] | .[0] | path"), None);
+        assert_eq!(yq_reads(". as $d | ($d.a // 1) | path"), None);
+        assert_eq!(yq_reads(". as $d | select(.a == $d.a) | path"), None);
+        assert_eq!(
+            yq_reads(". as $d | (select(false), select(false)) | $d"),
+            None
+        );
+        assert_eq!(yq_reads(". as $d | ($d, .) | path"), None);
     }
 }
