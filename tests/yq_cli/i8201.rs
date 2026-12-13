@@ -120,16 +120,17 @@ fn a_later_files_blank_line_is_not_printed_under_unwrap_scalar_false_8201() -> R
     )
 }
 
-/// A known difference: `-i` keeps the bytes main writes, with no empty line (yq writes `# h` and an
-/// empty line). yq's `-i` over several files writes every result to the first and leaves a file as it
-/// was when a later one fails to read, where `succinctly yq` writes each file before reading the
-/// next, so the line would change a file yq does not write.
+/// Single-file `-i` writes the empty line under `--unwrapScalar=false`, as yq does (#8259); a
+/// failing multi-file run writes no file (#8252). A file after the first in a plain multi-file
+/// `-i` keeps main's bytes without the extra line: yq's `-i` over several files writes every
+/// result to the first and leaves later files untouched, where `succinctly yq` writes each file
+/// back to itself.
 #[test]
 fn inplace_keeps_mains_bytes_8201() -> Result<()> {
-    // yq writes `# h` and an empty line, and an empty line.
+    // Single-file `-i` matches yq v4.53.3: `# h` and an empty line, and an empty line.
     for (flags, text, written) in [
-        (&["-i", WRAP][..], "# h\n", "# h\n"),
-        (&["-i", "-N", WRAP][..], "---\n", ""),
+        (&["-i", WRAP][..], "# h\n", "# h\n\n"),
+        (&["-i", "-N", WRAP][..], "---\n", "\n"),
     ] {
         let ran = run(flags, ".", &[text])?;
         assert_eq!(

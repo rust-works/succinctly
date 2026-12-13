@@ -1304,11 +1304,12 @@ thread_local! {
     static MARKED_FRONT_MATTERS: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Whether a document with no content of the file being printed prints no empty line of its own
-    /// under `--unwrapScalar=false` (#8201), set when a run starts: a later file of an `--eval-all`
-    /// run ([`glue_leading_marker_for`]), whose such document took the header route only to print
-    /// its comments (#8154), and every file of an `-i` run, which keeps the bytes main wrote. yq's
-    /// `-i` over several files writes every result to the first and leaves a file alone when a
-    /// later one fails to read, where `succinctly yq` writes each file before reading the next.
+    /// under `--unwrapScalar=false` (#8201, #8259), cleared when a run starts: a later file of an
+    /// `--eval-all` run ([`glue_leading_marker_for`]), whose such document took the header route
+    /// only to print its comments (#8154), and an `-i` file after the first, which yq does not
+    /// write (its `-i` over several files writes every result to the first), so its bytes stay as
+    /// main wrote them. Single-file `-i` and the first file of a multi-file `-i` print the empty
+    /// line as yq does (a failed run writes no file since #8252).
     static NO_WRAPPED_EMPTY_LINE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -11073,6 +11074,7 @@ fn drop_tagged_text(tree: &mut CommentTree) {
             match meta.tag() {
                 Some("!!bool") => !matches!(resolved, ResolvedScalar::Bool(_)),
                 Some("!!null") => !matches!(resolved, ResolvedScalar::Null),
+                Some("!!int") => !matches!(resolved, ResolvedScalar::Int(_)),
                 _ => false,
             }
         })
@@ -13566,6 +13568,10 @@ fn apply_meta_assign_writes(
                 node.meta_mut().comment.clone_from(text);
             }
             MetaEffect::Style(style) => {
+                // #8259: setting a style other than `"tagged"` clears go-yaml's `TaggedStyle`,
+                // dropping any explicit tag that matches the node's implicit/resolved tag
+                // (`!!seq` on a sequence, `!!map` on a mapping, `!!str` on a scalar, etc.).
+                let (drop_tag, dropped_str_tag) = restyle_drops_tag(node_value, node.meta(), style);
                 if matches!(*style, "double" | "single" | "literal" | "folded") {
                     // The text the node was written with (`~`, `0x1F`, `True`, #3028), else
                     // the value's own spelling.
@@ -13579,13 +13585,22 @@ fn apply_meta_assign_writes(
                         *node_value = OwnedValue::String(plain.into());
                     }
                 }
-                // #6909: go-yaml quotes a string whose plain spelling it reads as another type (a
-                // timestamp, `1_000`), so clearing the style of a quoted one keeps its quotes.
-                let keeps_quotes = style.is_empty()
-                    && is_quoted_string_style(node.meta().style)
+                // #6909, #8259: go-yaml quotes a string whose plain spelling it reads as another
+                // type (a timestamp, `1_000`), so clearing the style of an untagged quoted string
+                // or a `!!str`-tagged string keeps its quotes (never a quoted non-`!!str` tagged
+                // scalar like `!!timestamp "2020-01-01"` or `!foo "123"`).
+                let keeps_quotes = matches!(*style, "" | "flow")
+                    && ((is_quoted_string_style(node.meta().style) && node.meta().tag().is_none())
+                        || dropped_str_tag)
                     && matches!(&*node_value, OwnedValue::String(text)
                         if go_yaml_resolved_tag(text) != "!!str");
-                node.meta_mut().style = if keeps_quotes { "double" } else { style };
+                let final_style: &'static str = if keeps_quotes { "double" } else { style };
+                if drop_tag {
+                    let updated = node.meta().with_tag(None).with_style(final_style);
+                    *node.meta_mut() = updated;
+                } else {
+                    node.meta_mut().style = final_style;
+                }
             }
             MetaEffect::Anchor(name) => {
                 node.meta_mut().anchor = name.clone().map(AnchorMark::Declares);
@@ -13602,6 +13617,58 @@ fn apply_meta_assign_writes(
         }
     }
     Ok(())
+}
+
+/// Whether `style = <style>` (other than `"tagged"`) causes go-yaml's encoder to drop an explicit
+/// tag on `(node_value, meta)`, returning `(drop_tag, dropped_str_tag)` (#8259).
+///
+/// In go-yaml (`yaml.v3`), assigning a style overwrites `node.Style`, clearing `yaml.TaggedStyle`.
+/// Without `TaggedStyle`, go-yaml omits `node.Tag` whenever it matches the node's implicit tag
+/// (`!!seq` on a sequence, `!!map` on a mapping, `!!str` on a scalar, or `!!int`/`!!float`/
+/// `!!bool`/`!!null`/`!!timestamp` when `go_yaml_resolved_tag` of the scalar's spelling matches).
+/// Custom tags (`!foo`), `!!binary`, `!!merge`, `!!set`, `!!omap`, and mismatched core tags
+/// (`!!float 1`, `!!int -0`, `!!int abc`, `!!bool yes`, `!!map [1]`) stay explicit.
+fn restyle_drops_tag(node_value: &OwnedValue, meta: &NodeMeta, style: &str) -> (bool, bool) {
+    if style == "tagged" {
+        return (false, false);
+    }
+    let Some(tag) = meta.tag() else {
+        return (false, false);
+    };
+    match node_value {
+        OwnedValue::Array(_) => (tag == "!!seq", false),
+        OwnedValue::Object(_) => (tag == "!!map", false),
+        scalar => {
+            if tag == "!!str" {
+                return (true, true);
+            }
+            if !matches!(
+                tag,
+                "!!int" | "!!float" | "!!bool" | "!!null" | "!!timestamp"
+            ) {
+                return (false, false);
+            }
+            // A `u64`-only `!!int` (> i64::MAX) is stored as `OwnedValue::String`; dropping
+            // `!!int` would emit it quoted and turn it into `!!str`, so keep the tag explicit.
+            if tag == "!!int" && matches!(scalar, OwnedValue::String(_)) {
+                return (false, false);
+            }
+            let text = match scalar {
+                OwnedValue::String(s) => Some(s.to_string()),
+                other => meta
+                    .spelling()
+                    .filter(|spelling| spelling_names_value(spelling, other))
+                    .or_else(|| tagged_spelling(meta, other))
+                    .map(str::to_string)
+                    .or_else(|| plain_scalar_text(other)),
+            };
+            (
+                text.as_deref()
+                    .is_some_and(|t| go_yaml_resolved_tag(t) == tag),
+                false,
+            )
+        }
+    }
 }
 
 /// The scalar a string typed by a source `!!str` reads as once that tag is gone: what its text
@@ -14802,7 +14869,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         // answers, as the document that node is ([`filtering_nav_route`] says when). A run that
         // reports anything (`.x = 1` on a sequence) is dropped for the route below, which reports
         // it as it always has: yq prints none of the outputs before the failure.
-        if FILTERING_NAV_ROUTE_OPEN.with(Cell::get) && FILTERING_NAV_ROUTE_ALLOWED.with(Cell::get) {
+        if FILTERING_NAV_ROUTE_OPEN.with(Cell::get) {
             if let Some((rest, navigated)) = filtering_nav_route(cursor, expr) {
                 let mut scratch = ErrorSink::silent();
                 let mut out = Vec::with_capacity(navigated.len());
@@ -14915,10 +14982,6 @@ thread_local! {
     /// Whether the node-by-node route of #8244 may answer the documents of the current run: one
     /// run takes it for every document or for none ([`close_filtering_nav_route_unless_all`]).
     static FILTERING_NAV_ROUTE_OPEN: Cell<bool> = const { Cell::new(true) };
-    /// Whether this program may take that route at all: not over several input files, which yq
-    /// answers as one run (`-i` writes them together, and a file it leaves when another fails is
-    /// one the route would write).
-    static FILTERING_NAV_ROUTE_ALLOWED: Cell<bool> = const { Cell::new(true) };
 }
 
 /// Keeps [`FILTERING_NAV_ROUTE_OPEN`] as one run of documents set it, and opens it again when the
@@ -14940,13 +15003,12 @@ fn close_filtering_nav_route_unless_all<'a, W: AsRef<[u64]> + Clone + 'a>(
     need_comments: bool,
     documents: impl IntoIterator<Item = YamlCursor<'a, W>>,
 ) -> FilteringNavRouteScope {
-    let open = FILTERING_NAV_ROUTE_ALLOWED.with(Cell::get)
-        && (split_leading_filtering_nav(expr).is_none()
-            || documents.into_iter().all(|document| {
-                let program = program_for_document(document, expr, need_comments);
-                (need_comments || writes_tag(&program))
-                    && filtering_nav_route(document, &program).is_some()
-            }));
+    let open = split_leading_filtering_nav(expr).is_none()
+        || documents.into_iter().all(|document| {
+            let program = program_for_document(document, expr, need_comments);
+            (need_comments || writes_tag(&program))
+                && filtering_nav_route(document, &program).is_some()
+        });
     FILTERING_NAV_ROUTE_OPEN.with(|cell| cell.set(open));
     FilteringNavRouteScope
 }
@@ -14978,9 +15040,7 @@ fn program_for_document<W: AsRef<[u64]> + Clone>(
 /// answers on `cursor`, when the node-by-node route of #8244 answers this document: the shape
 /// [`split_leading_filtering_nav`] takes, on a document with no alias, with every node
 /// [`navigated_nodes`] accepts, and with no right side that reads the node it writes into
-/// ([`writes_only_closed_values`]). Not a `style` write on a document with an explicit tag: yq
-/// stops printing a `!!seq` or `!!map` it sets a style on, which no route here follows, so it stays
-/// refused as before.
+/// ([`writes_only_closed_values`]).
 fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'a, W>,
     expr: &Expr,
@@ -14989,18 +15049,7 @@ fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
         return None;
     }
     let (nav, rest) = split_leading_filtering_nav(expr)?;
-    let restyles = || {
-        jq::walk::any_subexpr(&rest, &mut |e| {
-            matches!(
-                e,
-                Expr::MetaAssign {
-                    slot: MetaSlot::Style,
-                    ..
-                }
-            )
-        })
-    };
-    if !writes_only_closed_values(&rest) || (cursor.index().has_explicit_tags() && restyles()) {
+    if !writes_only_closed_values(&rest) {
         return None;
     }
     let nodes = navigated_nodes(&nav, cursor)?;
@@ -18268,57 +18317,58 @@ fn emit_tagged_scalar(
                 .or_else(|| plain_scalar_text(value))
                 .map(|text| q(&text))
         };
-        let text = if let (OwnedValue::String(s), "" | "tagged") = (value, comments.style()) {
-            tagged_string_text(
-                s,
-                indent,
-                block_digit(config, indent, owner_indent),
-                in_flow,
-            )?
-        } else if let Some(text) = match comments.style() {
-            // A non-string behind a tag that was quoted in the source
-            // (`!!int "2"`, `!!bool "true"`) stays quoted, as yq keeps it.
-            "double" => quoted(yaml_double_quote_escaped),
-            "single" => quoted(yaml_single_quote_escaped),
-            _ => None,
-        } {
-            text
-        } else if let (Some(spelling), "" | "tagged") = (written, comments.style()) {
-            // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
-            // taken a plain node's place, or flow context.
-            tagged_string_text(
-                spelling,
-                indent,
-                block_digit(config, indent, owner_indent),
-                in_flow,
-            )?
-        } else {
-            // Without the tag (and without a derived one), or it would print twice.
-            let style = if comments.style() == "tagged" {
-                ""
+        let text =
+            if let (OwnedValue::String(s), "" | "flow" | "tagged") = (value, comments.style()) {
+                tagged_string_text(
+                    s,
+                    indent,
+                    block_digit(config, indent, owner_indent),
+                    in_flow,
+                )?
+            } else if let Some(text) = match comments.style() {
+                // A non-string behind a tag that was quoted in the source
+                // (`!!int "2"`, `!!bool "true"`) stays quoted, as yq keeps it.
+                "double" => quoted(yaml_double_quote_escaped),
+                "single" => quoted(yaml_single_quote_escaped),
+                _ => None,
+            } {
+                text
+            } else if let (Some(spelling), "" | "flow" | "tagged") = (written, comments.style()) {
+                // Quoted where the syntax needs it: text written quoted (`!!null "[x"`) may have
+                // taken a plain node's place, or flow context.
+                tagged_string_text(
+                    spelling,
+                    indent,
+                    block_digit(config, indent, owner_indent),
+                    in_flow,
+                )?
             } else {
-                comments.style()
+                // Without the tag (and without a derived one), or it would print twice.
+                let style = if comments.style() == "tagged" {
+                    ""
+                } else {
+                    comments.style()
+                };
+                let bare = CommentTree::leaf(comments.meta().with_tag(None).with_style(style));
+                let text = emit_yaml_value_at_depth(
+                    value,
+                    &bare,
+                    config,
+                    indent,
+                    in_flow,
+                    depth,
+                    owner_indent,
+                );
+                // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
+                // `!!int` a negative hex or octal result does (#3027).
+                match text
+                    .strip_prefix("!!float ")
+                    .or_else(|| text.strip_prefix("!!int "))
+                {
+                    Some(spelling) => spelling.to_string(),
+                    None => text,
+                }
             };
-            let bare = CommentTree::leaf(comments.meta().with_tag(None).with_style(style));
-            let text = emit_yaml_value_at_depth(
-                value,
-                &bare,
-                config,
-                indent,
-                in_flow,
-                depth,
-                owner_indent,
-            );
-            // The explicit tag replaces the `!!float` a nested whole float adds itself, and the
-            // `!!int` a negative hex or octal result does (#3027).
-            match text
-                .strip_prefix("!!float ")
-                .or_else(|| text.strip_prefix("!!int "))
-            {
-                Some(spelling) => spelling.to_string(),
-                None => text,
-            }
-        };
         return Some(join_tag(tag, text));
     }
     // How the node was spelled in the source (`~`, `True`, `.5`), when that still names
@@ -18415,10 +18465,12 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     }
 }
 
-/// The text a `!!bool` or `!!null` node was written with, while the node still holds that type
-/// (#8524). Under these tags any text is a value (`!!bool maybe` is false, `!!null zzz` is
-/// null), and yq writes it back as it was for a node it did not write, where the value alone
-/// would print `false` and `null`. A spelling that names the other boolean is a stale one.
+/// The text a `!!bool`, `!!null`, or `!!int -0` node was written with, while the node still holds
+/// that type (#8524, #8259). Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
+/// `!!null zzz` is null), and `!!int -0` resolves to `Int(0)` (normalized to
+/// `NumberLiteral(Int(0), "0")` through the reindex bridge) while `source_spelling` keeps `"-0"`
+/// (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names the other
+/// boolean is a stale one.
 fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str> {
     let spelling = meta.spelling()?;
     let holds = match (meta.tag()?, value) {
@@ -18427,6 +18479,11 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             resolve_plain_sourced(spelling, false),
             ResolvedScalar::Bool(other) if other != *b
         ),
+        ("!!int", OwnedValue::Int(0) | OwnedValue::NumberLiteral(NumberRepr::Int(0), _))
+            if spelling == "-0" =>
+        {
+            true
+        }
         _ => false,
     };
     holds.then_some(spelling)
@@ -19435,11 +19492,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
     // Get input files (with --from-file, the filter positional is an input file)
     let input_files = get_input_files(&args);
-    // #8244: the node-by-node write route answers one file's documents; a run over several files
-    // (one yq run, which `-i` writes and separates as a whole) keeps the whole-document route.
-    if input_files.len() > 1 {
-        FILTERING_NAV_ROUTE_ALLOWED.with(|allowed| allowed.set(false));
-    }
 
     // #7027: yq refuses files beside `-n` (`yq -n . d.yaml`), where this ignored them.
     if args.null_input && !input_files.is_empty() {
@@ -19451,7 +19503,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-n` reads nothing, so it has no file to name. Held for the whole run:
     // each per-file loop below picks its own entry.
     EMPTY_DOCUMENT_RUN.with(|run| run.set(false));
-    NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(args.inplace));
+    NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(false));
     let _file_names_scope = jq::enter_file_names_scope(if args.null_input {
         Vec::new()
     } else if input_files.is_empty() {
@@ -21927,6 +21979,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // #5721: entered once the file is read, which is when the run learns whether
             // its document is the synthesized empty one (that has no file to name).
             let _file_index_scope = file_index_scope_for(file_index);
+            // #8201, #8259: single-file `-i` and the first file write the empty line as yq does
+            // (a failed run writes no file since #8252); files after the first keep main's bytes
+            // because yq's `-i` over several files writes every result to the first and leaves
+            // later files untouched.
+            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(file_index > 0));
             // #8172: where this file's documents start in `--doc`'s run-wide count.
             let first_doc_of_file = global_doc_index;
             let (input_bytes, format, front_matter_body) = apply_front_matter(
@@ -22569,7 +22626,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let later = input_sources
                 .get(file_idx)
                 .is_some_and(|source| !glue_leading_marker_for(args.eval_all, source.4));
-            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(later || args.inplace));
+            NO_WRAPPED_EMPTY_LINE.with(|cell| cell.set(later));
             // Per-file `OutputConfig` (#978/#1398's `json_sourced_floats`,
             // #1493's `Auto` resolution) -- both need this specific
             // source's own `InputFormat`, not the invocation-wide default,
