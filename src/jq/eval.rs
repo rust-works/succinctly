@@ -60643,21 +60643,84 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
     bind(cond, &key)
 }
 
+/// Binds `is_key` in a yq `select` / `if` condition when the path resolver stands on a mapping
+/// key node yielded by `...` (`frame.at_key == true`, #8718). On non-key nodes the owned evaluator
+/// already answers `is_key` with `false`.
+fn bind_select_is_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
+    if !frame.at_key || !contains_builtin(cond, |b| matches!(b, Builtin::IsKey)) {
+        return None;
+    }
+    fn bind(expr: &Expr) -> Option<Expr> {
+        if !contains_builtin(expr, |b| matches!(b, Builtin::IsKey)) {
+            return Some(expr.clone());
+        }
+        match expr {
+            Expr::Builtin(Builtin::IsKey) => Some(Expr::Literal(Literal::Bool(true))),
+            Expr::Pipe(stages) => {
+                let mut out = vec_with_capacity(stages.len());
+                let mut at_self = true;
+                for stage in stages {
+                    if !at_self {
+                        if contains_builtin(stage, |b| matches!(b, Builtin::IsKey)) {
+                            return None;
+                        }
+                        out.push(stage.clone());
+                        continue;
+                    }
+                    if matches!(unwrap_paren(stage), Expr::Identity) {
+                        out.push(stage.clone());
+                        continue;
+                    }
+                    out.push(bind(stage)?);
+                    at_self = false;
+                }
+                Some(Expr::pipe(out))
+            }
+            Expr::Paren(_)
+            | Expr::Optional(_)
+            | Expr::Negate(_)
+            | Expr::Comma(_)
+            | Expr::Compare { .. }
+            | Expr::Arithmetic { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Alternative(..)
+            | Expr::As { .. }
+            | Expr::If { .. }
+            | Expr::Builtin(Builtin::Select(_)) => {
+                let mut whole = true;
+                let bound = map_subexprs(expr, &mut |child| {
+                    bind(child).unwrap_or_else(|| {
+                        whole = false;
+                        child.clone()
+                    })
+                });
+                whole.then_some(bound)
+            }
+            _ => None,
+        }
+    }
+    bind(cond)
+}
+
 /// Rewrites a `select` / `if` condition in yq mode over a document with aliases so that tests
 /// standing on (or navigating statically to) an untouched alias node see yq's alias-node semantics
 /// rather than the anchor's expanded value (#8718):
 ///
 /// - `tag` / `type` -> `""`
 /// - `kind` -> `"alias"`
-/// - `has(_)` -> `false`
+/// - `has(arg)` -> `false` (preserving evaluation of non-literal `arg` so errors/empty propagate)
 /// - `length` -> `0`
 /// - `not` -> `false` (an alias node is always truthy in yq, even when its anchor is `false`/`null`)
 /// - `==` / `!=` where either operand is a static path to an active alias -> `false` / `true`
+///   (preserving evaluation of a non-literal other operand)
+/// - `left // right` where `left` is a static path to an active alias -> `left` (truthy in yq)
 /// - a static path to an active alias in boolean context (`select(.)`, `select(. and ...)`,
-///   `select(. // false)`) -> `true`
+///   `select(. // false)`, terminal `select(...)`) -> `true`
 ///
-/// Explicit navigation steps through an alias (`.p == 1`, `.[0] == 1`) land on the anchor's child,
-/// which is not an alias unless that child is itself an alias, so they continue to read through.
+/// Explicit navigation steps through an alias (`.p == 1`, `.[0] == 1`, `.["p"] == 1`) land on the
+/// anchor's child, which is not an alias unless that child is itself an alias, so they continue to
+/// read through.
 fn bind_select_alias(cond: &Expr, frame: &Frame) -> Option<Expr> {
     let at = frame.at.as_ref()?.to_vec();
     let doc = invocation_roots::get(frame.invocation)?;
@@ -60667,27 +60730,69 @@ fn bind_select_alias(cond: &Expr, frame: &Frame) -> Option<Expr> {
     changed.then_some(rewritten)
 }
 
-fn static_alias_child_steps(expr: &Expr, out: &mut Vec<Expr>) -> bool {
+fn static_alias_child_steps(expr: &Expr, out: &mut Vec<Expr>, doc: &OwnedValue) -> bool {
     match expr {
         Expr::Identity => true,
         Expr::Field(_) | Expr::Index { key: None, .. } => {
             out.push(expr.clone());
             true
         }
-        Expr::Paren(inner) | Expr::Optional(inner) => static_alias_child_steps(inner, out),
+        Expr::IndexExpr { target, key } => {
+            if let Some((target, name)) = expr.literal_bracket_key() {
+                if !static_alias_child_steps(target, out, doc) {
+                    return false;
+                }
+                out.push(Expr::Field(String::from(name)));
+                true
+            } else if let Expr::Literal(
+                Literal::Int(idx) | Literal::NumberLiteral(NumberRepr::Int(idx), _),
+            ) = unwrap_paren(key)
+            {
+                if !static_alias_child_steps(target, out, doc) {
+                    return false;
+                }
+                out.push(Expr::Index {
+                    idx: *idx,
+                    key: None,
+                });
+                true
+            } else {
+                false
+            }
+        }
+        Expr::Alternative(left, _) => {
+            let mut candidate = out.clone();
+            if static_alias_child_steps(left, &mut candidate, doc)
+                && alias_identity::is_alias_at(doc, &candidate)
+            {
+                *out = candidate;
+                true
+            } else {
+                false
+            }
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) => static_alias_child_steps(inner, out, doc),
         Expr::Pipe(stages) => stages
             .iter()
-            .all(|stage| static_alias_child_steps(stage, out)),
+            .all(|stage| static_alias_child_steps(stage, out, doc)),
         _ => false,
     }
 }
 
 fn static_target_is_alias(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> bool {
     let mut path = at.to_vec();
-    if !static_alias_child_steps(expr, &mut path) {
+    if !static_alias_child_steps(expr, &mut path, doc) {
         return false;
     }
     alias_identity::is_alias_at(doc, &path)
+}
+
+fn fold_to_bool_preserving(operand: Expr, result: bool) -> Expr {
+    if matches!(unwrap_paren(&operand), Expr::Literal(_)) {
+        Expr::Literal(Literal::Bool(result))
+    } else {
+        Expr::pipe(vec![operand, Expr::Literal(Literal::Bool(result))])
+    }
 }
 
 fn rewrite_select_for_alias(
@@ -60711,13 +60816,24 @@ fn rewrite_select_for_alias(
             *changed = true;
             Expr::Literal(Literal::String("alias".into()))
         }
-        Expr::Builtin(Builtin::Has(_)) if at_alias => {
+        Expr::Builtin(Builtin::Has(arg)) if at_alias => {
             *changed = true;
-            Expr::Literal(Literal::Bool(false))
+            let new_arg = rewrite_select_for_alias(arg, at, at_alias, doc, false, changed);
+            fold_to_bool_preserving(new_arg, false)
         }
         Expr::Builtin(Builtin::Length) if at_alias => {
             *changed = true;
             Expr::Literal(Literal::Int(0))
+        }
+        Expr::Builtin(Builtin::Select(inner_cond)) => {
+            let new_cond = rewrite_select_for_alias(inner_cond, at, at_alias, doc, true, changed);
+            let sel = Expr::Builtin(Builtin::Select(Box::new(new_cond)));
+            if bool_ctx && at_alias {
+                *changed = true;
+                Expr::pipe(vec![sel, Expr::Literal(Literal::Bool(true))])
+            } else {
+                sel
+            }
         }
         Expr::Not if at_alias => {
             *changed = true;
@@ -60725,16 +60841,24 @@ fn rewrite_select_for_alias(
         }
         Expr::Compare { op, left, right } => {
             if matches!(op, CompareOp::Eq | CompareOp::Ne) {
-                let is_pure_non_empty = |e: &Expr| {
-                    has_no_effect(e) && !contains_builtin(e, |b| matches!(b, Builtin::Empty))
-                };
+                let is_ne = matches!(op, CompareOp::Ne);
                 let left_alias = static_target_is_alias(left, at, doc);
                 let right_alias = static_target_is_alias(right, at, doc);
-                if (left_alias && is_pure_non_empty(right))
-                    || (right_alias && is_pure_non_empty(left))
-                {
+                if left_alias && right_alias {
                     *changed = true;
-                    return Expr::Literal(Literal::Bool(matches!(op, CompareOp::Ne)));
+                    return Expr::Literal(Literal::Bool(is_ne));
+                }
+                if left_alias {
+                    *changed = true;
+                    let new_right =
+                        rewrite_select_for_alias(right, at, at_alias, doc, false, changed);
+                    return fold_to_bool_preserving(new_right, is_ne);
+                }
+                if right_alias {
+                    *changed = true;
+                    let new_left =
+                        rewrite_select_for_alias(left, at, at_alias, doc, false, changed);
+                    return fold_to_bool_preserving(new_left, is_ne);
                 }
             }
             let new_left = rewrite_select_for_alias(left, at, at_alias, doc, false, changed);
@@ -60756,9 +60880,9 @@ fn rewrite_select_for_alias(
             Expr::Or(Box::new(new_left), Box::new(new_right))
         }
         Expr::Alternative(left, right) => {
-            if bool_ctx && static_target_is_alias(left, at, doc) {
+            if static_target_is_alias(left, at, doc) {
                 *changed = true;
-                return Expr::Literal(Literal::Bool(true));
+                return rewrite_select_for_alias(left, at, at_alias, doc, bool_ctx, changed);
             }
             let new_left = rewrite_select_for_alias(left, at, at_alias, doc, bool_ctx, changed);
             let new_right = rewrite_select_for_alias(right, at, at_alias, doc, bool_ctx, changed);
@@ -60816,17 +60940,26 @@ fn rewrite_select_for_alias(
                     out.push(stage.clone());
                     continue;
                 };
+                let pos_alias = alias_identity::is_alias_at(doc, pos);
                 let mut next_path = pos.clone();
-                if !stage_bool && static_alias_child_steps(stage, &mut next_path) {
-                    out.push(stage.clone());
+                if !stage_bool && static_alias_child_steps(stage, &mut next_path, doc) {
+                    let rewritten_stage =
+                        rewrite_select_for_alias(stage, pos, pos_alias, doc, false, changed);
+                    out.push(rewritten_stage);
                     cur_at = Some(next_path);
                     continue;
                 }
-                let pos_alias = alias_identity::is_alias_at(doc, pos);
                 if let Expr::Builtin(Builtin::Select(inner_cond)) = unwrap_paren(stage) {
                     let new_cond =
                         rewrite_select_for_alias(inner_cond, pos, pos_alias, doc, true, changed);
-                    out.push(Expr::Builtin(Builtin::Select(Box::new(new_cond))));
+                    let sel = Expr::Builtin(Builtin::Select(Box::new(new_cond)));
+                    if stage_bool && pos_alias {
+                        *changed = true;
+                        out.push(Expr::pipe(vec![sel, Expr::Literal(Literal::Bool(true))]));
+                        cur_at = None;
+                    } else {
+                        out.push(sel);
+                    }
                     continue;
                 }
                 let rewritten =
@@ -65048,6 +65181,11 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             // the condition alone (evaluated off the value) cannot see.
             let bound = bind_select_key(cond, frame);
             let cond: &Expr = bound.as_ref().unwrap_or(cond);
+            // #8718: in yq mode, `is_key` reads whether `...` landed on a mapping key node.
+            let is_key_bound = (S::TAG == EvalTag::Yq)
+                .then(|| bind_select_is_key(cond, frame))
+                .flatten();
+            let cond: &Expr = is_key_bound.as_ref().unwrap_or(cond);
             // #8718: in yq mode over a document with aliases, a selection standing on (or testing
             // a child path landing on) an untouched alias node must see yq's alias-node semantics.
             let alias_bound = (S::TAG == EvalTag::Yq && alias_identity::active() && !frame.at_key)
@@ -65103,6 +65241,10 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             then_branch,
             else_branch,
         } => {
+            let is_key_bound = (S::TAG == EvalTag::Yq)
+                .then(|| bind_select_is_key(cond, frame))
+                .flatten();
+            let cond: &Expr = is_key_bound.as_ref().unwrap_or(cond);
             let alias_bound = (S::TAG == EvalTag::Yq && alias_identity::active() && !frame.at_key)
                 .then(|| bind_select_alias(cond, frame))
                 .flatten();
@@ -94282,14 +94424,11 @@ fn yq_reader_del_target_from_root(stages: &[Expr], split: usize) -> Option<Expr>
     }
     let rest = &stages[1..];
     match unwrap_paren(&stages[0]) {
-        Expr::RecursiveDescent => {
-            let below = [
-                Expr::Optional(Box::new(Expr::Iterate)),
-                Expr::RecursiveDescent,
-            ]
-            .into_iter()
-            .chain(stages[1..split].iter().cloned())
-            .collect();
+        descent @ (Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys) => {
+            let below = [Expr::Optional(Box::new(Expr::Iterate)), descent.clone()]
+                .into_iter()
+                .chain(stages[1..split].iter().cloned())
+                .collect();
             Some(Expr::Comma(vec![
                 Expr::pipe(rest.to_vec()),
                 Expr::pipe(below),
@@ -114684,7 +114823,7 @@ fn vivify_steps<'e>(expr: &'e Expr, next_context: &mut usize, out: &mut Vec<Vivi
         Expr::Field(name) => out.push(VivifyStep::Field(name)),
         Expr::Index { idx, .. } => out.push(VivifyStep::Index(*idx)),
         Expr::Iterate => out.push(VivifyStep::Iterate),
-        Expr::RecursiveDescent => out.push(VivifyStep::Recurse),
+        Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => out.push(VivifyStep::Recurse),
         Expr::IndexExpr { target, key } if is_literal_bracket_key(key) => {
             vivify_steps(target, next_context, out);
             out.push(VivifyStep::Bracket { key, context: None });

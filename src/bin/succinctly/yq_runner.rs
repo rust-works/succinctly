@@ -11785,9 +11785,17 @@ fn resolve_metadata_write_targets_in<W: AsRef<[u64]> + Clone>(
         },
         write => {
             let deleting = is_del(write);
+            let is_meta_assign = matches!(strip_parens(write), Expr::MetaAssign { .. });
             let decline_empty = wrapped && !deleting;
             retarget_write(write, &mut |target| {
-                cursor_metadata_target(cursor, target, defs, decline_empty, deleting)
+                cursor_metadata_target(
+                    cursor,
+                    target,
+                    defs,
+                    decline_empty,
+                    deleting,
+                    is_meta_assign,
+                )
             })
         }
     }
@@ -11828,6 +11836,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     defs: &[&Expr],
     decline_empty: bool,
     deleting: bool,
+    is_meta_assign: bool,
 ) -> Option<Expr> {
     fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
         match strip_parens(expr) {
@@ -11843,8 +11852,14 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         let members = members
             .iter()
             .map(|member| {
-                let resolved =
-                    cursor_metadata_target(cursor, member, defs, decline_empty, deleting);
+                let resolved = cursor_metadata_target(
+                    cursor,
+                    member,
+                    defs,
+                    decline_empty,
+                    deleting,
+                    is_meta_assign,
+                );
                 changed |= resolved.is_some();
                 resolved.unwrap_or_else(|| member.clone())
             })
@@ -11908,10 +11923,15 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // resolved on the cursor, whatever tag it is compared with (#8480). Not a write: the cursor
     // route names its targets up front, which a write that moves its own targets cannot take.
     let aliases = deleting && cursor.index().has_aliases();
+    let shape = jq::yq_owned_document::current();
+    let has_merge_keys = succinctly::yaml::may_hold_merge_keys(cursor);
     let mut alias_tag = false;
-    let filters = navigation.iter().any(|stage| {
+    let mut filters = false;
+    let mut non_kind_meta = false;
+    let mut non_alias_inexact = false;
+    for stage in navigation {
         if answers_without_selecting(stage, &is_reader) {
-            return false;
+            continue;
         }
         let beyond_values = jq::walk::any_subexpr(stage, &mut |e| match e {
             Expr::Builtin(Builtin::Select(cond)) | Expr::If { cond, .. } => {
@@ -11927,11 +11947,38 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                 // The cursor reads a scalar's value and through an alias as the owned value does,
                 // so a condition that yq answers from the text or the alias node itself
                 // (`. == true` on `True`, `has("p")` on `*x`) is not resolved there either.
-                inexact |= detached
-                    || jq::yq_condition_reads_differently_on_owned(
-                        cond,
-                        jq::yq_owned_document::current(),
-                    );
+                let needs = jq::yq_condition_shape_needs(cond);
+                let spelled_diff = (needs.spelled_bools && shape.spelled_bools)
+                    || (needs.spelled_nulls && shape.spelled_nulls);
+                let alias_or_merge_diff =
+                    needs.aliases_or_merge_keys && shape.aliases_or_merge_keys;
+                inexact |= detached || spelled_diff || alias_or_merge_diff;
+                // Owned evaluation with `alias_identity` active (`bind_select_alias`) resolves
+                // `kind`, `tag`, `type`, `has`, `length`, `not`, `==`, `!=` on alias nodes
+                // without merge keys (#8718). Any other cause of `inexact` still refuses.
+                let unhandled_alias_builtin = jq::walk::contains_builtin(cond, |b| {
+                    matches!(
+                        b,
+                        Builtin::ToString
+                            | Builtin::Keys
+                            | Builtin::KeysUnsorted
+                            | Builtin::Contains(_)
+                            | Builtin::Test(_)
+                            | Builtin::TestFlags(..)
+                            | Builtin::Startswith(_)
+                            | Builtin::Endswith(_)
+                            | Builtin::AsciiDowncase
+                            | Builtin::AsciiUpcase
+                            | Builtin::Downcase
+                            | Builtin::Upcase
+                    )
+                });
+                if detached
+                    || spelled_diff
+                    || (alias_or_merge_diff && (has_merge_keys || unhandled_alias_builtin))
+                {
+                    non_alias_inexact = true;
+                }
                 alias_tag |= aliases
                     && jq::walk::any_subexpr(cond, &mut |e| {
                         matches!(e, Expr::Builtin(Builtin::Tag | Builtin::Type))
@@ -11943,8 +11990,21 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
             }
             _ => false,
         });
-        beyond_values || selects_by_node_metadata(stage) || (explicit_tags && selects_by_tag(stage))
-    });
+        let stage_explicit_tag = explicit_tags && selects_by_tag(stage);
+        let stage_meta = selects_by_node_metadata(stage);
+        if beyond_values || stage_meta || stage_explicit_tag {
+            filters = true;
+            let stage_non_kind_meta = beyond_values
+                || stage_explicit_tag
+                || jq::walk::uses_cursor_metadata_builtins(stage)
+                || jq::walk::any_subexpr(stage, &mut |e| {
+                    matches!(e, Expr::Builtin(Builtin::FileIndex | Builtin::Filename))
+                });
+            if stage_non_kind_meta {
+                non_kind_meta = true;
+            }
+        }
+    }
     if effectful {
         return None;
     }
@@ -11967,12 +12027,27 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     });
     let tail_needs_cursor = !tail.is_empty()
         && descends
-        && jq::yq_owned_document::current().aliases_or_merge_keys
+        && shape.aliases_or_merge_keys
         && navigation.iter().all(|stage| is_pure_navigation(stage));
     // Where only the alias-node tag asks for the cursor, a target it cannot resolve runs as
     // written, as it did before, instead of refusing.
     let only_alias_tag = !(filters || tail_needs_cursor);
     if (only_alias_tag && !alias_tag) || fresh_start {
+        return None;
+    }
+    // When `kind` is the only metadata read on a non-meta-assign write/`del` over an alias-only
+    // document (no merge keys), let the owned route run as written (#8718): `bind_select_alias` +
+    // `builtin_kind` resolve `kind` together with `has`, `length`, `==`/`!=`, `not`, and truthiness
+    // on alias nodes, whereas the cursor route reads through aliases for value comparisons.
+    let owned_handles_alias_kind = !is_meta_assign
+        && filters
+        && !non_kind_meta
+        && !tail_needs_cursor
+        && tail.is_empty()
+        && !has_merge_keys
+        && !non_alias_inexact
+        && cursor.index().has_aliases();
+    if owned_handles_alias_kind {
         return None;
     }
     let navigation_expr = Expr::pipe(navigation.iter().map(|stage| (*stage).clone()).collect());

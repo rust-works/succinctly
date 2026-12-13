@@ -507,8 +507,9 @@ pub enum Expr {
     RecursiveDescent,
 
     /// yq's `...`: recursive descent that also visits the *key* nodes of every mapping
-    /// (#2796). Only ever parsed as the target of a metadata assignment
-    /// (`... comments = ""`); the value tree sees it as [`Self::RecursiveDescent`].
+    /// (#2796, #8718). Handled directly across read, path-context, metadata-assignment,
+    /// and write/`del` evaluators so mapping keys carry key provenance and alias nodes
+    /// stop descent without expanding through their anchors.
     RecursiveDescentWithKeys,
 
     /// Parenthesized expression (for grouping)

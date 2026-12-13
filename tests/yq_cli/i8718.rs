@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 
-use crate::{run_jq_stdin, run_yq_stdin};
+use crate::{run_jq_stdin, run_yq_stdin, run_yq_stdin_with_stderr};
 
 const SCALAR: &str = "x: &a 1\ny: *a\n";
 const STR: &str = "x: &a hello\ny: *a\n";
@@ -18,8 +18,14 @@ const NEST: &str = "i: &i 1\nb: &b {p: *i, q: 2}\nc: *b\n";
 const TAGS: &str = "x: &a [1, 2]\ny: *a\nz: [3]\n";
 const SEQ: &str = "x: &a [1, 2, 3]\ny: *a\n";
 const SEQ6: &str = "x: &a [1, 2, 3, 4, 5, 6]\ny: *a\n";
+const DEEP: &str = "x: &a [[1, 2], 3]\ny: *a\n";
 const DEEP6: &str = "x: &a [[1, 2, 3, 4, 5], 9]\ny: *a\n";
 const NESTED: &str = "x: &o {p: &i [1, 2], q: 3}\ny: *o\nz: *i\n";
+const TREE: &str = "a:\n  b: 1\n  c: 2\n";
+const ALIAS_MAP: &str = "a: &a {p: 1}\nb: *a\n";
+const DUP: &str = "a: 1\na: 2\nb: 3\n";
+const AB: &str = "a: 1\nb: 2\n";
+const ANULL: &str = "a: null\n";
 
 /// `(document, filter, yq v4.53.3 -o=json -I=0 output)`.
 const JSON_ROWS: &[(&str, &str, &str)] = &[
@@ -328,6 +334,178 @@ const JSON_ROWS: &[(&str, &str, &str)] = &[
         "del(.. | .. | select(. == 1))",
         r#"{"x":{"p":[],"q":3},"y":{"p":[],"q":3},"z":[]}"#,
     ),
+    // 5. Self-comparisons, `//` outside boolean context, terminal `select`, multi-output operands.
+    (SCALAR, "del(.[] | select(. == .))", r#"{"y":1}"#),
+    (SCALAR, "del(.[] | select(. != .))", r#"{"x":1}"#),
+    (SCALAR, "del(.y | select(. == (1, 2)))", r#"{"x":1,"y":1}"#),
+    (SCALAR, "del(.y | select(. != (1, 2)))", r#"{"x":1}"#),
+    (BOOL_F, "del(.[] | select((. // 9) == 9))", r#"{"y":false}"#),
+    (
+        BOOL_F,
+        "del(.[] | select((. // false) | not))",
+        r#"{"y":false}"#,
+    ),
+    (
+        BOOL_F,
+        r#"del(.[] | select(. | select(tag == "")))"#,
+        r#"{"x":false}"#,
+    ),
+    (
+        BOOL_F,
+        r#"del(.[] | select(select(tag == "")))"#,
+        r#"{"x":false}"#,
+    ),
+    (
+        BOOL_F,
+        r#"del(.[] | select(. | select(tag == "!!bool")))"#,
+        r#"{"x":false,"y":false}"#,
+    ),
+    (
+        BOOL_F,
+        "(.[] | select((. // 9) == 9)) = 5",
+        r#"{"x":5,"y":5}"#,
+    ),
+    (
+        BOOL_F,
+        r#"del(.y | select((. // error("boom")) | not))"#,
+        r#"{"x":false,"y":false}"#,
+    ),
+    (NULL_A, "del(.[] | select((. // 9) == 9))", r#"{"y":null}"#),
+    (
+        NULL_A,
+        "del(.[] | select((. // false) | not))",
+        r#"{"y":null}"#,
+    ),
+    (
+        NULL_A,
+        r#"del(.[] | select(. | select(tag == "")))"#,
+        r#"{"x":null}"#,
+    ),
+    (SCALAR, "del(.[] | select((. // 9) == 1))", r#"{"y":1}"#),
+    // 6. `...` with `is_key`, reader tails, vivify, edge inputs, and M2 streaming.
+    (TREE, "del(... | select(is_key))", "{}"),
+    (TREE, "del(.. | select(is_key))", r#"{"a":{"b":1,"c":2}}"#),
+    (TREE, "del(... | select(is_key | not))", ""),
+    (
+        TREE,
+        r#"del(... | select(is_key and . == "b"))"#,
+        r#"{"a":{"c":2}}"#,
+    ),
+    (TREE, "del(... | select(. | is_key))", "{}"),
+    (ALIAS_MAP, "del(... | select(is_key))", "{}"),
+    (
+        ALIAS_MAP,
+        r#"del(... | select(is_key and . == "b"))"#,
+        r#"{"a":{"p":1}}"#,
+    ),
+    (
+        ALIAS_MAP,
+        r#"del(... | select(is_key and . == "p"))"#,
+        r#"{"a":{},"b":{}}"#,
+    ),
+    (AB, "del(... | line)", "{}"),
+    (AB, "del(... | key)", "{}"),
+    (ANULL, "del(... | .a[0])", r#"{"a":[]}"#),
+    (DUP, "...", "{\"a\":1,\"a\":2,\"b\":3}\n\"a\"\n2\n\"b\"\n3"),
+    (
+        SEQ,
+        "...",
+        "{\"x\":[1,2,3],\"y\":[1,2,3]}\n\"x\"\n[1,2,3]\n1\n2\n3\n\"y\"\n[1,2,3]",
+    ),
+    (
+        SEQ,
+        r#"... | select(tag == "!!int") |= . + 1"#,
+        "{\"x\":[2,3,4],\"y\":[2,3,4]}\n\"x\"\n[2,3,4]\n2\n3\n4\n\"y\"\n[2,3,4]",
+    ),
+    ("{}\n", "[...]", "[{}]"),
+    ("[]\n", "[...]", "[[]]"),
+    ("42\n", "[...]", "[42]"),
+    ("null\n", "[...]", "[null]"),
+    ("{}\n", "del(... | select(. == 1))", "{}"),
+    ("[]\n", "del(... | select(. == 1))", "[]"),
+    ("42\n", "del(... | select(. == 1))", "42"),
+    ("null\n", "del(... | select(. == 1))", "null"),
+    // 7. `kind` combined with `has`/`length`/value tests, piped `length`/`tag`, bracket keys, `.y | ..`.
+    (
+        TAGS,
+        r#"(.[] | select(kind == "alias")) = 5"#,
+        r#"{"x":[1,2],"y":5,"z":[3]}"#,
+    ),
+    (
+        TAGS,
+        r#"del(.[] | select(kind == "alias"))"#,
+        r#"{"x":[1,2],"z":[3]}"#,
+    ),
+    (
+        MAP,
+        r#"del(.[] | select(kind == "map" and has("p")))"#,
+        r#"{"c":{"p":1,"q":2}}"#,
+    ),
+    (
+        MAP,
+        r#"(.[] | select(kind == "map" and has("p"))) = 5"#,
+        r#"{"b":5,"c":5}"#,
+    ),
+    (
+        MAP,
+        r#"del(.[] | select(kind == "alias" and length == 0))"#,
+        r#"{"b":{"p":1,"q":2}}"#,
+    ),
+    (
+        MAP,
+        r#"(.[] | select(kind == "alias" and length == 0)) = 5"#,
+        r#"{"b":{"p":1,"q":2},"c":5}"#,
+    ),
+    (
+        SCALAR,
+        r#"del(.[] | select(kind == "alias" and . == 1))"#,
+        r#"{"x":1,"y":1}"#,
+    ),
+    (
+        SCALAR,
+        r#"del(.[] | select(kind == "alias" and . != 1))"#,
+        r#"{"x":1}"#,
+    ),
+    (
+        BOOL_F,
+        r#"del(.[] | select(kind == "alias" and not))"#,
+        r#"{"x":false,"y":false}"#,
+    ),
+    (
+        BOOL_F,
+        r#"del(.[] | select(kind == "alias" and .))"#,
+        r#"{"x":false}"#,
+    ),
+    (
+        MAP,
+        "del(.[] | select((. | length) == 0))",
+        r#"{"b":{"p":1,"q":2}}"#,
+    ),
+    (
+        TAGS,
+        r#"(.[] | select((. | tag) == "")) = 5"#,
+        r#"{"x":[1,2],"y":5,"z":[3]}"#,
+    ),
+    (
+        SEQ,
+        "del(.y | .. | select(. == 9))",
+        r#"{"x":[1,2,3],"y":[1,2,3]}"#,
+    ),
+    (
+        SEQ,
+        "del(.y | .. | select(. == 2))",
+        r#"{"x":[1,2,3],"y":[1,2,3]}"#,
+    ),
+    (
+        DEEP,
+        "del(.y[0] | .. | select(. == 1))",
+        r#"{"x":[[2],3],"y":[[2],3]}"#,
+    ),
+    (
+        NEST,
+        r#"del(.[] | select(.["p"] == 1))"#,
+        r#"{"i":1,"b":{"p":1,"q":2},"c":{"p":1,"q":2}}"#,
+    ),
 ];
 
 /// `(document, filter, YAML output matching yq v4.53.3)`.
@@ -408,6 +586,62 @@ fn jq_mode_descents_are_untouched_8718() -> Result<()> {
             (out.trim_end(), code),
             (expected, 0),
             "jq {filter} over {doc:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn alias_selection_error_propagation_matches_yq_8718() -> Result<()> {
+    for (doc, filter) in [
+        (SCALAR, r#"del(.y | select(. == error("boom")))"#),
+        (SCALAR, r#"del(.y | select(. != error("boom")))"#),
+        (SCALAR, r#"del(.y | select(error("boom") == .))"#),
+        (SCALAR, r#"del(.y | select(has(error("boom"))))"#),
+        (SCALAR, r#"(.y | select(. == error("boom"))) = 9"#),
+    ] {
+        let (_out, err, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+        assert_ne!(code, 0, "{filter} should fail");
+        assert!(
+            err.contains("boom"),
+            "{filter} stderr should contain boom, got: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn alias_if_and_is_key_jq_extensions_8718() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            TAGS,
+            r#"(.[] | if tag != "!!seq" then . else empty end) = 5"#,
+            r#"{"x":[1,2],"y":5,"z":[3]}"#,
+        ),
+        (
+            SCALAR,
+            "del(.[] | if . == 1 then . else empty end)",
+            r#"{"y":1}"#,
+        ),
+        (TREE, "del(... | if is_key then . else empty end)", "{}"),
+        (
+            BOOL_F,
+            "del(.[] | select(if . then true else false end))",
+            r#"{"x":false}"#,
+        ),
+        (SCALAR, "del(.y | select(. == empty))", r#"{"x":1,"y":1}"#),
+        (SCALAR, "del(.y | select(. != empty))", r#"{"x":1,"y":1}"#),
+        (
+            MAP,
+            "del(.c | select(has(empty)))",
+            r#"{"b":{"p":1,"q":2},"c":{"p":1,"q":2}}"#,
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (out.trim_end(), code),
+            (expected, 0),
+            "--jq-extensions {filter} over {doc:?}"
         );
     }
     Ok(())

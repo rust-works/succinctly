@@ -8103,10 +8103,8 @@ An assignment after `..` in a pipe (`.. | select(tag == "!!int") |= . + 1`) writ
 It is read here as one update per node of the list over that node's own subtree, so it covers one `..` with navigation before it and `select`s after it, and `|=`, or `=` and the compound forms with a literal right side.
 An assignment after another fan-out (`.[]`, a union, `map`) or with a right side that reads the node (`.. | select(...) = .a`) still runs per node, which differs from yq only where the targets of different nodes overlap.
 
-A write through `..` reaches an anchored node once too (#4223): `(.. | select(tag=="!!int")) |= . + 1`
-is `p: 2, q: 3` in yq and was `p: 3, q: 4` here, the shared node incremented twice. The paths a `..`
-resolves below an alias position that is still its anchor's copy are not targets
-(`alias_identity::drop_below_alias`); explicit paths through an alias are, as before (yq's rule 6).
+A write through `..` reaches an anchored node once too (#4223): `(.. | select(tag=="!!int")) |= . + 1` is `p: 2, q: 3` in yq and was `p: 3, q: 4` here, the shared node incremented twice.
+Paths below an untouched alias position are not visited during descent (`alias_identity::is_alias_at`); explicit paths through an alias still are, as before (yq's rule 6).
 A `del` follows the same rule, and an explicit step before the `..` or after it still follows an alias (#8480).
 A `del` or write whose `select` or `if` condition tests `tag`, `type`, `kind`, `has`, `length`, truthiness (`not`, `.`), or `==`/`!=` reads an untouched alias node itself rather than its anchor's value ([#8718](https://github.com/rust-works/succinctly/issues/8718)): `del(.. | select(. == 1))` leaves `y: 1`, `del(.. | select(has("p")))` leaves `c`, and `(.[] | select(tag != "!!seq")) = 5` writes `y` only.
 Every recursive descent in a `del` or write target — including `...`, commas before `..` (`del((.y, .x) | .. | select(. == 2))`), and targets with multiple `..` or `...` stages (`del(.. | .. | select(. == 2))`) — stops directly at an untouched alias node during path resolution (`alias_identity::is_alias_at`).

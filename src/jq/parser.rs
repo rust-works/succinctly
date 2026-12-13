@@ -601,6 +601,7 @@ fn yq_may_answer_several(stage: &Expr) -> bool {
         }
         Expr::Iterate
         | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
         | Expr::Comma(_)
         | Expr::FuncCall { .. }
         | Expr::Foreach { .. }
@@ -3722,9 +3723,12 @@ fn yq_assignment_over_list(stage: &Expr, retarget: impl FnOnce(&Expr) -> Expr) -
 fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     // `A | .. | B`: the index of the one `..`, with navigation before it and `select`s after it.
     fn descent_prefix(prefix: &[Expr]) -> Option<usize> {
-        let at = prefix
-            .iter()
-            .position(|stage| matches!(stage, Expr::RecursiveDescent))?;
+        let at = prefix.iter().position(|stage| {
+            matches!(
+                stage,
+                Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys
+            )
+        })?;
         let shaped = prefix[..at].iter().all(is_navigation_expr)
             && prefix[at + 1..].iter().all(|stage| {
                 matches!(stage, Expr::Builtin(Builtin::Select(cond)) if reads_only_the_value(cond))
