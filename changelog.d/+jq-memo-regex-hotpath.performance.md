@@ -1,0 +1,1 @@
+- Add 64-bit Bloom filter and in-place MRU hits to `key_index`/`array_index` memos, eliminate redundant input string copies across regex and date builtins, and add span-only / literal-replacement fast paths for `sub`/`gsub`/`scan`/`split`/`splits` (up to 1.40x faster on regex substitution and splitting).

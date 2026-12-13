@@ -407,12 +407,22 @@ pub(crate) mod memo {
 
     thread_local! {
         static MEMO: RefCell<Option<State>> = const { RefCell::new(None) };
-        /// Whether the open scope holds any entry. A plain `Cell` with a
-        /// constant initializer needs no destructor registration, so the
-        /// test every lookup makes costs a load, where reaching into `MEMO`
-        /// (a `Vec` inside, so a lazily registered destructor) cost about
-        /// 60 instructions per lookup of a small object.
-        static ARMED: Cell<bool> = const { Cell::new(false) };
+        /// 64-bit Bloom filter of the head node ids held in `entries` (one bit
+        /// per head, from [`bit`]): zero while the scope holds none, which is
+        /// the one load every lookup of an evaluation that has seen no wide
+        /// object makes, and a cheap reject for the small objects read after one
+        /// has.
+        static BLOOM: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The filter bit of the object whose first key has node id `id`.
+    #[inline(always)]
+    fn bit(id: usize) -> u64 {
+        1 << ((id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+    }
+
+    fn bloom_of(entries: &[Entry]) -> u64 {
+        entries.iter().fold(0, |b, e| b | bit(e.head))
     }
 
     // What the memo did, for the tests that pin its cost: indexes built, and
@@ -450,7 +460,7 @@ pub(crate) mod memo {
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Restore::Previous(previous) = std::mem::replace(&mut self.0, Restore::Nothing) {
-                ARMED.with(|a| a.set(previous.as_ref().is_some_and(|s| !s.entries.is_empty())));
+                BLOOM.with(|b| b.set(previous.as_ref().map_or(0, |s| bloom_of(&s.entries))));
                 MEMO.with(|m| *m.borrow_mut() = previous);
             }
         }
@@ -464,7 +474,7 @@ pub(crate) mod memo {
                 MEMO.with(|m| {
                     let mut m = m.borrow_mut();
                     std::mem::swap(&mut *m, held);
-                    ARMED.with(|a| a.set(m.as_ref().is_some_and(|s| !s.entries.is_empty())));
+                    BLOOM.with(|b| b.set(m.as_ref().map_or(0, |s| bloom_of(&s.entries))));
                 });
             }
         }
@@ -478,7 +488,7 @@ pub(crate) mod memo {
             if m.as_ref().is_some_and(|s| s.document == document) {
                 return Guard(Restore::Nothing);
             }
-            ARMED.with(|a| a.set(false));
+            BLOOM.with(|b| b.set(0));
             Guard(Restore::Previous(m.replace(State {
                 document,
                 entries: Vec::new(),
@@ -491,7 +501,7 @@ pub(crate) mod memo {
     /// the memo instead of a walk (#7260).
     #[inline]
     pub(crate) fn armed() -> bool {
-        ARMED.with(Cell::get)
+        BLOOM.with(Cell::get) != 0
     }
 
     /// Answer a lookup from the memo: `None` means "walk" (nothing remembered
@@ -503,49 +513,72 @@ pub(crate) mod memo {
     ) -> Option<Result<Option<F::Cursor>, EvalError>> {
         // The common case -- an evaluation that has seen no wide object --
         // costs this one test.
-        if !ARMED.with(Cell::get) {
+        let bloom = BLOOM.with(Cell::get);
+        if bloom == 0 {
             return None;
         }
-        answer_armed(fields, |index, head| index.lookup(head, name))
+        answer_armed(fields, bloom, |index, head| index.lookup(head, name))
     }
 
     /// [`answer`] for `has(name)` (#4002): whether the object holds the key,
     /// or `None` to walk.
     #[inline]
     pub(crate) fn answer_has<F: DocumentFields>(fields: &F, name: &str) -> Option<bool> {
-        if !ARMED.with(Cell::get) {
+        let bloom = BLOOM.with(Cell::get);
+        if bloom == 0 {
             return None;
         }
-        answer_armed(fields, |index, head| index.contains(fields, head, name))
+        answer_armed(fields, bloom, |index, head| {
+            index.contains(fields, head, name)
+        })
     }
 
     #[inline(never)]
     fn answer_armed<F: DocumentFields, R>(
         fields: &F,
+        bloom: u64,
         probe: impl FnOnce(&KeyIndex, &F::Cursor) -> Option<R>,
     ) -> Option<R> {
         let head = fields.head_key_cursor()?;
         let id = head.node_id();
+        if bloom & bit(id) == 0 {
+            return None;
+        }
         let document = head.document_token();
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let state = m.as_mut().filter(|s| s.document == document)?;
-            let at = state.entries.iter().position(|e| e.head == id)?;
-            let mut entry = state.entries.remove(at);
-            if matches!(entry.kind, Kind::Seen) {
-                // The second lookup of a wide object: build. Room by count
-                // first, so the indexes held while this one is built are
-                // INDEXES - 1 at most; by members once its size is known.
-                make_room(&mut state.entries, 1, 0);
-                entry.kind = match KeyIndex::build(fields) {
-                    Some(index) => {
-                        note_build();
-                        make_room(&mut state.entries, 1, index.len());
-                        Kind::Indexed(index)
-                    }
-                    None => Kind::Refused,
-                };
+            let at = state.entries.iter().rposition(|e| e.head == id)?;
+            let last = state.entries.len() - 1;
+            if let Kind::Indexed(index) = &state.entries[at].kind {
+                let found = probe(index, &head);
+                if found.is_some() {
+                    note_hit();
+                }
+                if at != last {
+                    state.entries[at..].rotate_left(1);
+                }
+                return found;
             }
+            if matches!(state.entries[at].kind, Kind::Refused) {
+                if at != last {
+                    state.entries[at..].rotate_left(1);
+                }
+                return None;
+            }
+            let mut entry = state.entries.remove(at);
+            // The second lookup of a wide object: build. Room by count
+            // first, so the indexes held while this one is built are
+            // INDEXES - 1 at most; by members once its size is known.
+            make_room(&mut state.entries, 1, 0);
+            entry.kind = match KeyIndex::build(fields) {
+                Some(index) => {
+                    note_build();
+                    make_room(&mut state.entries, 1, index.len());
+                    Kind::Indexed(index)
+                }
+                None => Kind::Refused,
+            };
             let found = match &entry.kind {
                 Kind::Indexed(index) => {
                     let found = probe(index, &head);
@@ -721,17 +754,24 @@ pub(crate) mod memo {
             let Some(state) = m.as_mut().filter(|s| s.document == document) else {
                 return;
             };
-            if state.entries.iter().any(|e| e.head == id) {
+            if state.entries.iter().rev().any(|e| e.head == id) {
                 return;
             }
-            if state.entries.len() >= ENTRIES {
+            let evicted = state.entries.len() >= ENTRIES;
+            if evicted {
                 state.entries.remove(0);
             }
             state.entries.push(Entry {
                 head: id,
                 kind: Kind::Seen,
             });
-            ARMED.with(|a| a.set(true));
+            BLOOM.with(|b| {
+                b.set(if evicted {
+                    bloom_of(&state.entries)
+                } else {
+                    b.get() | bit(id)
+                });
+            });
         });
     }
 
@@ -1358,6 +1398,105 @@ mod tests {
                 assert!(matches!(find_cursor_memoized(&other, "k9"), Ok(None)));
                 assert!(matches!(find_cursor_memoized(&other, "zz"), Ok(Some(_))));
             }
+        }
+
+        #[test]
+        fn bloom_rejects_small_objects_and_in_place_mru_rotates_and_evicts() {
+            // Mix wide indexed objects, wide refused (clustered) objects, and small objects
+            // in one document to exercise bloom rejects, MRU in-place hits, non-MRU rotations,
+            // and bloom recomputation when entries evict past `ENTRIES`.
+            let mut entries_json = Vec::new();
+            for i in 0..18 {
+                let mut members = Vec::with_capacity(WIDE_MEMBERS * 2);
+                for k in 0..(WIDE_MEMBERS * 2) {
+                    members.push(format!("\"k{k}\":{}", i * 1000 + k));
+                }
+                entries_json.push(format!("{{{}}}", members.join(",")));
+            }
+            // One clustered object (all identical keys) -> Refused.
+            let clustered = format!(
+                "{{{}}}",
+                (0..WIDE_MEMBERS * 2)
+                    .map(|i| format!("\"dup\":{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            entries_json.push(clustered);
+            // Small objects that must miss the Bloom filter once the memo is armed.
+            for i in 0..8 {
+                entries_json.push(format!("{{\"s\":{i},\"t\":{}}}", i + 1));
+            }
+            let doc = format!("[{}]", entries_json.join(","));
+            let index = JsonIndex::build(doc.as_bytes());
+            let root = index.root(doc.as_bytes());
+            let _scope = memo::enter(root.document_token());
+
+            let elems: Vec<_> = match root.value() {
+                crate::json::light::StandardJson::Array(mut a) => {
+                    let mut out = Vec::new();
+                    while let Some((v, next)) = a.uncons() {
+                        out.push(v.as_object().expect("object element"));
+                        a = next;
+                    }
+                    out
+                }
+                _ => panic!("expected array"),
+            };
+
+            // Build indexes for objects 0 and 1, then ping-pong (non-MRU rotate) and repeat (MRU in-place).
+            for _ in 0..3 {
+                assert!(matches!(
+                    find_cursor_memoized(&elems[0], "k10"),
+                    Ok(Some(_))
+                ));
+                assert!(matches!(
+                    find_cursor_memoized(&elems[1], "k11"),
+                    Ok(Some(_))
+                ));
+            }
+            // Repeated MRU hit on elems[1], then non-MRU hit on elems[0], plus `has` (`answer_has`).
+            assert!(matches!(
+                find_cursor_memoized(&elems[1], "k12"),
+                Ok(Some(_))
+            ));
+            assert!(matches!(
+                find_cursor_memoized(&elems[0], "k13"),
+                Ok(Some(_))
+            ));
+            assert!(contains_memoized(&elems[0], "k13").unwrap());
+            assert!(!contains_memoized(&elems[1], "missing").unwrap());
+
+            // Register and hit the refused clustered object (MRU + non-MRU after rotating away).
+            for _ in 0..3 {
+                assert!(matches!(
+                    find_cursor_memoized(&elems[18], "dup"),
+                    Ok(Some(_))
+                ));
+            }
+            assert!(matches!(
+                find_cursor_memoized(&elems[0], "k14"),
+                Ok(Some(_))
+            ));
+            assert!(matches!(
+                find_cursor_memoized(&elems[18], "dup"),
+                Ok(Some(_))
+            ));
+
+            // Small objects read while memo is armed (exercises bloom reject path).
+            for small in &elems[19..] {
+                assert!(matches!(find_cursor_memoized(small, "s"), Ok(Some(_))));
+                assert!(contains_memoized(small, "t").unwrap());
+            }
+
+            // Register > ENTRIES (16) wide objects to trigger eviction and bloom recomputation.
+            for obj in &elems[2..18] {
+                assert!(matches!(find_cursor_memoized(obj, "k9"), Ok(Some(_))));
+            }
+            // Previously evicted object 0 still answers accurately via walk/re-registration.
+            assert!(matches!(
+                find_cursor_memoized(&elems[0], "k10"),
+                Ok(Some(_))
+            ));
         }
     }
 }

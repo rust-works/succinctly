@@ -39507,6 +39507,27 @@ impl OnigEngine {
         Ok(Some(RegexCaptures::Onig { groups, raw }))
     }
 
+    /// Whole-match span and raw library `(raw_start, raw_end)` from byte `start`,
+    /// without allocating a capture-group `Vec` for patterns that have groups.
+    fn find_span_at(&self, input: &str, start: usize) -> Result<Option<SpanHit>, EvalError> {
+        let mut scratch = self.scratch.borrow_mut();
+        if !self
+            .re
+            .search_in(&mut scratch, input.as_bytes(), start)
+            .map_err(Self::failure)?
+        {
+            return Ok(None);
+        }
+        let raw = scratch.span(0).expect("group 0 holds the whole match");
+        let whole = Self::group(input, raw.0, raw.1);
+        Ok(Some(SpanHit {
+            start: whole.start,
+            end: whole.end,
+            raw,
+            is_onig_step: true,
+        }))
+    }
+
     /// The byte span `beg..end` Oniguruma reported, as jq 1.7.1's `f_match` reads it (#7965).
     ///
     /// jq counts characters by walking lead bytes from the start of the text. An empty span is at
@@ -39670,6 +39691,17 @@ impl<'r> Iterator for RegexCaptureNames<'r> {
     }
 }
 
+/// One whole-match span returned by [`JqRegex::find_span_at`], avoiding
+/// `RegexCaptures` and capture-group `Vec` allocations for span-only callers.
+#[cfg(feature = "regex")]
+#[derive(Clone, Copy)]
+struct SpanHit {
+    start: usize,
+    end: usize,
+    raw: (usize, usize),
+    is_onig_step: bool,
+}
+
 #[cfg(feature = "regex")]
 impl JqRegex {
     fn is_match(&self, input: &str) -> Result<bool, EvalError> {
@@ -39704,6 +39736,28 @@ impl JqRegex {
             RegexEngine::Onig(engine) => engine.captures_at(input, start),
             RegexEngine::Literal(engine) => Ok(engine.captures_at(input, start)),
             RegexEngine::Std(re) => Ok(re.captures_at(input, start).map(RegexCaptures::Std)),
+        }
+    }
+
+    /// Whole-match span at or after byte offset `start`,
+    /// without allocating `regex::Captures` or capture-group `Vec`s.
+    fn find_span_at(&self, input: &str, start: usize) -> Result<Option<SpanHit>, EvalError> {
+        match &self.engine {
+            RegexEngine::Onig(engine) => engine.find_span_at(input, start),
+            RegexEngine::Literal(engine) => {
+                Ok(engine.find_at(input, start).map(|(s, e)| SpanHit {
+                    start: s,
+                    end: e,
+                    raw: (s, e),
+                    is_onig_step: true,
+                }))
+            }
+            RegexEngine::Std(re) => Ok(re.find_at(input, start).map(|m| SpanHit {
+                start: m.start(),
+                end: m.end(),
+                raw: (m.start(), m.end()),
+                is_onig_step: false,
+            })),
         }
     }
 
@@ -40428,7 +40482,7 @@ fn builtin_match<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // Get the input string
             let input = match &value {
                 StandardJson::String(s) => match s.as_str() {
-                    Ok(cow) => cow.into_owned(),
+                    Ok(cow) => cow,
                     Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
                 },
                 _ if optional => return QueryResult::None,
@@ -40648,6 +40702,87 @@ fn global_captures<'h, S: EvalSemantics>(
         start = next_start;
     }
     Ok(results)
+}
+
+/// Span-only twin of [`next_match_step`]: returns `(accepted, next_start, m_start, m_end)`
+/// without constructing [`RegexCaptures`].
+#[cfg(feature = "regex")]
+fn next_span_step(
+    re: &JqRegex,
+    input: &str,
+    start: usize,
+) -> Result<Option<(bool, usize, usize, usize)>, EvalError> {
+    if start > input.len() {
+        return Ok(None);
+    }
+    let Some(hit) = re.find_span_at(input, start)? else {
+        return Ok(None);
+    };
+    let (m_start, m_end) = (hit.start, hit.end);
+    if hit.is_onig_step {
+        let (raw_start, raw_end) = hit.raw;
+        let backward_repeat = raw_start < start && raw_end <= start;
+        let next_start = if raw_end > raw_start && !backward_repeat {
+            raw_end
+        } else {
+            raw_end.max(start) + 1
+        };
+        return Ok(Some((!backward_repeat, next_start, m_start, m_end)));
+    }
+    let backward_repeat = m_start < start && m_end <= start;
+    let accepted = !backward_repeat && (!re.suppress_empty || m_end > m_start);
+    let next_start = if m_end > m_start && !backward_repeat {
+        m_end
+    } else {
+        let from = m_end.max(start);
+        match input[from..].chars().next() {
+            Some(c) => from + c.len_utf8(),
+            None => from + 1,
+        }
+    };
+    Ok(Some((accepted, next_start, m_start, m_end)))
+}
+
+/// First accepted whole-match span `(m_start, m_end)`, without constructing [`RegexCaptures`].
+#[cfg(feature = "regex")]
+fn first_match_span(re: &JqRegex, input: &str) -> Result<Option<(usize, usize)>, EvalError> {
+    if !re.suppress_empty {
+        return Ok(re.find_span_at(input, 0)?.map(|h| (h.start, h.end)));
+    }
+    let mut start = 0usize;
+    while let Some((accepted, next_start, m_start, m_end)) = next_span_step(re, input, start)? {
+        if accepted {
+            return Ok(Some((m_start, m_end)));
+        }
+        start = next_start;
+    }
+    Ok(None)
+}
+
+/// Span-only twin of [`global_captures`], streaming each accepted `(m_start, m_end)` span into
+/// `on_match` without allocating `RegexCaptures` or a match `Vec`.
+#[cfg(feature = "regex")]
+fn for_each_match_span<S: EvalSemantics>(
+    re: &JqRegex,
+    input: &str,
+    mut on_match: impl FnMut(usize, usize),
+) -> Result<(), EvalError> {
+    let mut start = 0usize;
+    let mut last_match_end: Option<usize> = None;
+    while let Some((accepted, next_start, m_start, m_end)) = next_span_step(re, input, start)? {
+        if accepted {
+            let is_empty_match = m_start == m_end;
+            let repeats_previous_match_end = last_match_end == Some(m_start);
+            let go_style_skip =
+                S::TAG == EvalTag::Yq && is_empty_match && repeats_previous_match_end;
+            if !go_style_skip {
+                last_match_end = Some(m_end);
+                on_match(m_start, m_end);
+            }
+        }
+        start = next_start;
+    }
+    Ok(())
 }
 
 /// Count of codepoints in a `str`, computed in one pass over its bytes by
@@ -40898,25 +41033,22 @@ fn build_match_object_yq(re: &JqRegex, caps: &RegexCaptures) -> OwnedValue {
 /// (it also fixes the same trailing-zero-width-match gap for split/replace,
 /// not just match(;"g")).
 #[cfg(feature = "regex")]
-fn stitch_split(input: &str, matches: &[RegexCaptures]) -> Vec<String> {
+fn stitch_split(input: &str, matches: &[(usize, usize)]) -> Vec<String> {
     let mut parts = vec_with_capacity(matches.len() + 1);
     let mut last_end = 0;
-    for caps in matches {
-        let m = caps
-            .get(0)
-            .expect("capture group 0 is always present on a match");
+    for &(m_start, m_end) in matches {
         // `matches` is monotonic for a single regex, but `split`/`splits`
         // concatenate one match list per flags value (#1279), which can hand
         // this the same span twice. jq slices with `$s[.[0]:.[1]]`, and a jq
         // string slice whose start is past its end is `""` -- reproduced here
-        // rather than letting `input[last_end..m.start()]` panic on a reversed
+        // rather than letting `input[last_end..m_start]` panic on a reversed
         // range.
-        parts.push(if last_end >= m.start() {
+        parts.push(if last_end >= m_start {
             String::new()
         } else {
-            input[last_end..m.start()].to_string()
+            input[last_end..m_start].to_string()
         });
-        last_end = m.end();
+        last_end = m_end;
     }
     parts.push(input[last_end..].to_string());
     parts
@@ -41480,7 +41612,7 @@ fn builtin_test_with_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // Get the input string
             let input = match &value {
                 StandardJson::String(s) => match s.as_str() {
-                    Ok(cow) => cow.into_owned(),
+                    Ok(cow) => cow,
                     Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
                 },
                 _ if optional => return QueryResult::None,
@@ -41555,7 +41687,7 @@ fn builtin_capture_with_flags<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // Get the input string
             let input = match &value {
                 StandardJson::String(s) => match s.as_str() {
-                    Ok(cow) => cow.into_owned(),
+                    Ok(cow) => cow,
                     Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
                 },
                 _ if optional => return QueryResult::None,
@@ -41774,7 +41906,7 @@ fn yq_sub_arity3_empty_replace<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // arms below that ignore `optional`, not via these guards.
             let input = match &value {
                 StandardJson::String(s) => match s.as_str() {
-                    Ok(cow) => cow.into_owned(),
+                    Ok(cow) => cow,
                     Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
                 },
                 _ if optional => return QueryResult::None,
@@ -41791,25 +41923,26 @@ fn yq_sub_arity3_empty_replace<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => return e.into(),
             };
 
-            let matches = match global_captures::<S>(&re, &input) {
-                Ok(matches) => matches,
+            let mut out: Option<String> = None;
+            let mut last_end = 0;
+            match for_each_match_span::<S>(&re, &input, |m_start, m_end| {
+                let buf = out.get_or_insert_with(|| string_with_capacity(input.len()));
+                if let Some(gap) = input.get(last_end..m_start) {
+                    buf.push_str(gap);
+                }
+                last_end = m_end;
+            }) {
+                Ok(()) => {}
                 Err(_e) if optional => return QueryResult::None,
                 Err(e) => return e.into(),
-            };
-            if matches.is_empty() {
-                return QueryResult::Owned(OwnedValue::String(input.into()));
             }
-            let mut out = string_with_capacity(input.len());
-            let mut last_end = 0;
-            for caps in &matches {
-                let m = caps
-                    .get(0)
-                    .expect("capture group 0 is always present on a match");
-                out.push_str(&input[last_end..m.start()]);
-                last_end = m.end();
+            match out {
+                None => QueryResult::Owned(OwnedValue::String(input.into_owned().into())),
+                Some(mut buf) => {
+                    buf.push_str(&input[last_end..]);
+                    QueryResult::Owned(OwnedValue::String(buf.into()))
+                }
             }
-            out.push_str(&input[last_end..]);
-            QueryResult::Owned(OwnedValue::String(out.into()))
         },
     )
 }
@@ -41846,7 +41979,7 @@ fn sub_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // Get the input string
     let input = match &value {
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => cow.into_owned(),
+            Ok(cow) => cow,
             Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if optional => return QueryResult::None,
@@ -41895,6 +42028,50 @@ fn sub_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // place that distinction is made.
     let global = flags.is_some_and(|f| f.contains('g')) || is_bare_sub;
 
+    // Fast path: literal string replacement without a yq template needs only
+    // whole-match byte spans — skip `RegexCaptures`, capture-group `Vec`s,
+    // match `Vec`, capture-object construction, and per-match filter eval.
+    if yq_template.is_none() {
+        if let Some(rep) = literal_string_expr(replacement_expr) {
+            if !global {
+                let first = match first_match_span(&re, &input) {
+                    Ok(span) => span,
+                    Err(_e) if optional => return QueryResult::None,
+                    Err(e) => return e.into(),
+                };
+                let Some((m_start, m_end)) = first else {
+                    return QueryResult::Owned(OwnedValue::string(input.into_owned()));
+                };
+                let mut out = string_with_capacity(input.len() - (m_end - m_start) + rep.len());
+                out.push_str(&input[..m_start]);
+                out.push_str(rep);
+                out.push_str(&input[m_end..]);
+                return QueryResult::Owned(OwnedValue::string(out));
+            }
+            let mut out: Option<String> = None;
+            let mut last_end = 0;
+            match for_each_match_span::<JqSemantics>(&re, &input, |m_start, m_end| {
+                let buf = out.get_or_insert_with(|| string_with_capacity(input.len()));
+                if let Some(gap) = input.get(last_end..m_start) {
+                    buf.push_str(gap);
+                }
+                buf.push_str(rep);
+                last_end = m_end;
+            }) {
+                Ok(()) => {}
+                Err(_e) if optional => return QueryResult::None,
+                Err(e) => return e.into(),
+            }
+            return match out {
+                None => QueryResult::Owned(OwnedValue::string(input.into_owned())),
+                Some(mut buf) => {
+                    buf.push_str(&input[last_end..]);
+                    QueryResult::Owned(OwnedValue::string(buf))
+                }
+            };
+        }
+    }
+
     // Both arities share one stitcher (#1279): non-global `sub` is the
     // one-match case of the same transpose, and its two former special cases
     // fall out of it -- no match at all, and a zero-output replacement on the
@@ -41936,6 +42113,20 @@ fn sub_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     match stitch_replacement_rows::<W, S>(replacement_expr, &re, &input, &matches, optional) {
         Ok(rows) => owned_vec_to_result(rows.into_iter().map(OwnedValue::string).collect()),
         Err(qr) => qr,
+    }
+}
+
+/// If `expr` (after stripping any grouping parentheses) is a plain string
+/// literal, return its text so `sub`/`gsub` can stitch replacements directly
+/// without building per-match capture objects or evaluating a filter per match.
+#[cfg(feature = "regex")]
+fn literal_string_expr(mut expr: &Expr) -> Option<&str> {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Literal(Literal::String(s)) => Some(s.as_str()),
+        _ => None,
     }
 }
 
@@ -42321,7 +42512,7 @@ fn scan_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // Get the input string
     let input = match &value {
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => cow.into_owned(),
+            Ok(cow) => cow,
             Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if optional => return QueryResult::None,
@@ -42348,33 +42539,43 @@ fn scan_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut results = Vec::new();
     let capture_count = re.captures_len();
 
-    let matches = match global_captures::<JqSemantics>(&re, &input) {
-        Ok(matches) => matches,
-        Err(_e) if optional => return QueryResult::None,
-        Err(e) => return e.into(),
-    };
-    for caps in matches {
-        if capture_count > 1 {
-            // Has capture groups - return array of captured strings
-            let mut captured = Vec::new();
-            for i in 1..capture_count {
-                // #5363: a group that took no part in the match is `null` in its place. jq's
-                // `scan` reads `match`'s captures, so an empty match makes a group that took part
-                // `""` (#5502) and leaves one that did not `null` (#7520); yq has no `scan`, and
-                // its extension keeps Go's `null`.
-                let group = if S::TAG == EvalTag::Yq {
-                    caps.get(i)
-                } else {
-                    caps.jq_group(i)
-                };
-                captured.push(group.map_or(OwnedValue::Null, |m| {
-                    OwnedValue::String(m.as_str().to_string().into())
-                }));
-            }
-            results.push(OwnedValue::array_from(captured));
-        } else {
-            // No capture groups - return the matched string
-            if let Some(m) = caps.get(0) {
+    // When there are no capture groups and `input` is ASCII (so every byte
+    // offset is a char boundary and group 0's text is always `&input[s..e]`),
+    // stream spans directly without allocating `Vec<RegexCaptures>`.
+    if capture_count <= 1 && input.is_ascii() {
+        match for_each_match_span::<JqSemantics>(&re, &input, |m_start, m_end| {
+            results.push(OwnedValue::string(&input[m_start..m_end]));
+        }) {
+            Ok(()) => {}
+            Err(_e) if optional => return QueryResult::None,
+            Err(e) => return e.into(),
+        }
+    } else {
+        let matches = match global_captures::<JqSemantics>(&re, &input) {
+            Ok(matches) => matches,
+            Err(_e) if optional => return QueryResult::None,
+            Err(e) => return e.into(),
+        };
+        for caps in matches {
+            if capture_count > 1 {
+                // Has capture groups - return array of captured strings
+                let mut captured = vec_with_capacity(capture_count - 1);
+                for i in 1..capture_count {
+                    // #5363: a group that took no part in the match is `null` in its place. jq's
+                    // `scan` reads `match`'s captures, so an empty match makes a group that took part
+                    // `""` (#5502) and leaves one that did not `null` (#7520); yq has no `scan`, and
+                    // its extension keeps Go's `null`.
+                    let group = if S::TAG == EvalTag::Yq {
+                        caps.get(i)
+                    } else {
+                        caps.jq_group(i)
+                    };
+                    captured.push(group.map_or(OwnedValue::Null, |m| {
+                        OwnedValue::String(m.as_str().to_string().into())
+                    }));
+                }
+                results.push(OwnedValue::array_from(captured));
+            } else if let Some(m) = caps.get(0) {
                 results.push(OwnedValue::String(m.as_str().to_string().into()));
             }
         }
@@ -42501,7 +42702,7 @@ fn split_regex_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // Get the input string
     let input = match value {
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => cow.into_owned(),
+            Ok(cow) => cow,
             Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if global_flags.is_empty() => {
@@ -42520,15 +42721,15 @@ fn split_regex_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // One match list per flags value, concatenated in flags order -- see
     // `fanout_regex_pattern_with_collected_flags` for why `flags` collects
     // rather than fanning out.
-    let mut matches = Vec::new();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
     for flags in global_flags {
         let re = match build_regex::<S>(pattern, Some(flags)) {
             Ok(r) => r,
             Err(_e) if optional => return QueryResult::None,
             Err(e) => return e.into(),
         };
-        match global_captures::<JqSemantics>(&re, &input) {
-            Ok(found) => matches.extend(found),
+        match for_each_match_span::<JqSemantics>(&re, &input, |s, e| matches.push((s, e))) {
+            Ok(()) => {}
             Err(_e) if optional => return QueryResult::None,
             Err(e) => return e.into(),
         }
@@ -42649,7 +42850,7 @@ fn splits_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // Get the input string
     let input = match &value {
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => cow.into_owned(),
+            Ok(cow) => cow,
             Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if global_flags.is_empty() => {
@@ -42670,15 +42871,15 @@ fn splits_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // One match list per flags value, concatenated in flags order -- jq's
     // `[match($re; "g" + flags) | ...]` collects them into a single array
     // because `flags` is a plain (non-`$`) parameter (#1279).
-    let mut matches = Vec::new();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
     for flags in global_flags {
         let re = match build_regex::<S>(pattern, Some(flags)) {
             Ok(r) => r,
             Err(_e) if optional => return QueryResult::None,
             Err(e) => return e.into(),
         };
-        match global_captures::<JqSemantics>(&re, &input) {
-            Ok(found) => matches.extend(found),
+        match for_each_match_span::<JqSemantics>(&re, &input, |s, e| matches.push((s, e))) {
+            Ok(()) => {}
             Err(_e) if optional => return QueryResult::None,
             Err(e) => return e.into(),
         }
@@ -119030,7 +119231,7 @@ fn builtin_strptime<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // Value should be a string
             let input = match &value {
                 StandardJson::String(s) => match s.as_str() {
-                    Ok(cow) => cow.into_owned(),
+                    Ok(cow) => cow,
                     Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
                 },
                 _ if optional => return QueryResult::None,
@@ -119042,9 +119243,9 @@ fn builtin_strptime<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // #6324: jq hands the input and the format to libc as C strings, so a NUL byte ends
             // each (`"2015-03-05T23:51:47Z\u0000junk" | fromdate` parses, and the error text of a
             // failure shows the string cut there).
-            let cut = |s: &str| String::from(s.split('\0').next().unwrap_or_default());
-            let (input, fmt) = (cut(&input), cut(&fmt));
-            match parse_strptime(&input, &fmt) {
+            let input = input.split('\0').next().unwrap_or_default();
+            let fmt = fmt.split('\0').next().unwrap_or_default();
+            match parse_strptime(input, fmt) {
                 Ok((t, remainder)) => {
                     let mut result = vec![
                         OwnedValue::Int(t.year),
@@ -119062,7 +119263,7 @@ fn builtin_strptime<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     QueryResult::Owned(OwnedValue::array_from(result))
                 }
                 Err(_) if optional => QueryResult::None,
-                Err(_) => QueryResult::Error(EvalError::strptime_no_match(&input, &fmt)),
+                Err(_) => QueryResult::Error(EvalError::strptime_no_match(input, fmt)),
             }
         },
     )
@@ -120191,7 +120392,7 @@ fn builtin_fromdate<W: Clone + AsRef<[u64]>>(
 ) -> QueryResult<'_, W> {
     let input = match &value {
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => cow.into_owned(),
+            Ok(cow) => cow,
             Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if optional => return QueryResult::None,
@@ -120219,7 +120420,7 @@ fn builtin_fromdateiso8601<W: Clone + AsRef<[u64]>>(
 ) -> QueryResult<'_, W> {
     let input = match &value {
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => cow.into_owned(),
+            Ok(cow) => cow,
             Err(e) => return QueryResult::Error(EvalError::decode_failure(e.message())),
         },
         _ if optional => return QueryResult::None,
@@ -120227,11 +120428,11 @@ fn builtin_fromdateiso8601<W: Clone + AsRef<[u64]>>(
     };
     const FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
     // #6324: the string reaches libc as a C string, as for `strptime`.
-    let input = String::from(input.split('\0').next().unwrap_or_default());
-    let t = match parse_strptime(&input, FORMAT) {
+    let input = input.split('\0').next().unwrap_or_default();
+    let t = match parse_strptime(input, FORMAT) {
         Ok((t, _)) => t,
         Err(_) if optional => return QueryResult::None,
-        Err(_) => return QueryResult::Error(EvalError::strptime_no_match(&input, FORMAT)),
+        Err(_) => return QueryResult::Error(EvalError::strptime_no_match(input, FORMAT)),
     };
     // ...then `mktime`'s own conversion, `-1`, `-2` (#7722) and the dates before 1900 it refuses
     // included.
@@ -202293,5 +202494,131 @@ mod key_span_before_value_8338 {
                 .collect();
             assert_eq!(got, want, "object_values mismatch for {doc}");
         }
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn regex_span_and_literal_replacement_fast_paths() {
+        let run_jq = |expr_str: &str, json: &str| -> Vec<String> {
+            let expr = crate::jq::parse(expr_str).expect("parse jq");
+            let index = crate::json::JsonIndex::build(json.as_bytes());
+            let cursor = index.root(json.as_bytes());
+            match eval::<Vec<u64>, JqSemantics>(&expr, cursor) {
+                QueryResult::One(v) => vec![to_owned::<JqSemantics, _>(&v).unwrap().to_json()],
+                QueryResult::OneCursor(c) => {
+                    vec![to_owned::<JqSemantics, _>(&c.value()).unwrap().to_json()]
+                }
+                QueryResult::Owned(o) => vec![o.to_json()],
+                QueryResult::ManyOwned(v) => v.into_iter().map(|o| o.to_json()).collect(),
+                other => panic!("unexpected result for `{expr_str}` on `{json}`: {other:?}"),
+            }
+        };
+        let run_yq = |expr_str: &str, json: &str| -> Vec<String> {
+            let expr = crate::jq::parse(expr_str).expect("parse yq");
+            let index = crate::json::JsonIndex::build(json.as_bytes());
+            let cursor = index.root(json.as_bytes());
+            match eval::<Vec<u64>, YqSemantics>(&expr, cursor) {
+                QueryResult::Owned(o) => vec![o.to_json()],
+                QueryResult::ManyOwned(v) => v.into_iter().map(|o| o.to_json()).collect(),
+                other => panic!("unexpected yq result for `{expr_str}` on `{json}`: {other:?}"),
+            }
+        };
+
+        // Literal-engine and Oniguruma-with-groups sub/gsub (single, global, paren, no-match).
+        assert_eq!(
+            run_jq(r#"sub("foo"; "X")"#, r#""a-foo-b-foo""#),
+            vec![r#""a-X-b-foo""#]
+        );
+        assert_eq!(
+            run_jq(r#"sub("foo"; ("X"))"#, r#""a-foo-b-foo""#),
+            vec![r#""a-X-b-foo""#]
+        );
+        assert_eq!(
+            run_jq(r#"sub("zzz"; "X")"#, r#""a-foo-b""#),
+            vec![r#""a-foo-b""#]
+        );
+        assert_eq!(
+            run_jq(r#"gsub("foo"; "X")"#, r#""a-foo-b-foo""#),
+            vec![r#""a-X-b-X""#]
+        );
+        assert_eq!(
+            run_jq(r#"gsub("zzz"; "X")"#, r#""a-foo-b""#),
+            vec![r#""a-foo-b""#]
+        );
+        assert_eq!(
+            run_jq(r#"gsub("(foo|bar)"; "X")"#, r#""foo-bar-baz-foo""#),
+            vec![r#""X-X-baz-X""#]
+        );
+        assert_eq!(
+            run_jq(r#"sub("(foo|bar)"; "X")"#, r#""foo-bar-baz""#),
+            vec![r#""X-bar-baz""#]
+        );
+        // Non-literal replacement still evaluates capture object per match.
+        assert_eq!(
+            run_jq(r#"gsub("(?<w>foo|bar)"; "[\(.w)]")"#, r#""foo-bar""#),
+            vec![r#""[foo]-[bar]""#]
+        );
+        // Zero-width global match + empty match advancing.
+        assert_eq!(run_jq(r#"gsub(""; "|")"#, r#""ab""#), vec![r#""|a|b|""#]);
+
+        // scan: ASCII 0-group span fast path, non-ASCII, and capture-group path.
+        assert_eq!(
+            run_jq(r#"[scan("[0-9]+")]"#, r#""a1b22c333""#),
+            vec![r#"["1","22","333"]"#]
+        );
+        assert_eq!(
+            run_jq(r#"[scan("([a-z]+)([0-9]+)")]"#, r#""a1b22""#),
+            vec![r#"[["a","1"],["b","22"]]"#]
+        );
+        assert_eq!(run_jq(r#"[scan("é")]"#, "\"aébéc\""), vec![r#"["é","é"]"#]);
+
+        // split/splits via span fast path (LiteralEngine and OnigEngine with groups).
+        assert_eq!(
+            run_jq(r#"split("-"; "")"#, r#""a-b-c""#),
+            vec![r#"["a","b","c"]"#]
+        );
+        assert_eq!(
+            run_jq(r#"[splits("(,|;)")]"#, r#""a,b;c""#),
+            vec![r#"["a","b","c"]"#]
+        );
+
+        // yq mode: RegexEngine::Std span paths (`gsub`, `sub` with `n` flag suppress_empty,
+        // 3-arg empty replace).
+        assert_eq!(
+            run_yq(r#"gsub("a+"; "X")"#, r#""baabaa""#),
+            vec![r#""bXbX""#]
+        );
+        assert_eq!(
+            run_yq(r#"gsub("z+"; "X")"#, r#""baabaa""#),
+            vec![r#""baabaa""#]
+        );
+        assert_eq!(
+            run_yq(r#"sub("a"; "X"; "g")"#, r#""abaca""#),
+            vec![r#""bc""#]
+        );
+        assert_eq!(
+            run_yq(r#"sub("z"; "X"; "g")"#, r#""abaca""#),
+            vec![r#""abaca""#]
+        );
+        assert_eq!(
+            run_yq(r#"gsub("a*"; "X"; "n")"#, r#""baab""#),
+            vec![r#""bXb""#]
+        );
+        assert_eq!(
+            run_yq(r#"sub("a*"; "X"; "n")"#, r#""baab""#),
+            vec![r#""bb""#]
+        );
+        // Date parsing zero-copy borrow + NUL truncation.
+        assert_eq!(
+            run_jq("fromdateiso8601", r#""2026-03-01T00:00:00Z""#),
+            vec!["1772323200"]
+        );
+        assert_eq!(
+            run_jq(
+                r#"strptime("%Y-%m-%d")[0:3]"#,
+                r#""2026-03-01\u0000trailing""#
+            ),
+            vec!["[2026,2,1]"]
+        );
     }
 }
