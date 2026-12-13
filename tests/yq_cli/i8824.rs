@@ -727,16 +727,27 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
             r#"{"b":2}"#,
         ),
         (ab, "del(.a | select((keys | parent | .b) == 2))", ab),
-        // #8020: spelled boolean comparison inside `del(.a | select(...))`
+        // #8020: spelled-boolean `select(...)` inside `del()` (direct and nested in `[...]`)
+        // declines the owned walker rather than falsely deleting `flag: True` as `true`.
         (
             "a:\n  flag: True\n",
-            r#"del(.a | select(.flag == "True"))"#,
-            "{}",
+            "del(.a | select(.flag == true) | tostring)",
+            r#"{"a":{"flag":true}}"#,
         ),
         (
             "a:\n  flag: true\n",
-            r#"del(.a | select(.flag == "True"))"#,
+            "del(.a | select(.flag == true) | tostring)",
+            "{}",
+        ),
+        (
+            "a:\n  flag: True\n",
+            "del(.a | [select(.flag == true)] | select(length == 1))",
             r#"{"a":{"flag":true}}"#,
+        ),
+        (
+            "a:\n  flag: true\n",
+            "del(.a | [select(.flag == true)] | select(length == 1))",
+            "{}",
         ),
         // Plain multi-doc `parent` inside `IndexExpr.key`
         (
