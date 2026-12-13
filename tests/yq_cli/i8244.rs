@@ -89,6 +89,12 @@ const KEPT: &[(&str, &str, &[&str], &str)] = &[
         "{b: 1}\n[2]\n",
     ),
     (
+        ".[] | . style = \"flow\"",
+        "s: !!seq [1, 2]\n",
+        &[],
+        "[1, 2]\n",
+    ),
+    (
         ".. | select(tag==\"!!seq\") | .[0] tag = \"!!str\"",
         "a: [1]\n",
         &[],
@@ -177,9 +183,7 @@ fn an_effect_is_not_repeated_8244() -> Result<()> {
 /// writes them in place, so the outer one shows the inner writes), and a sequence item with a
 /// comment after its `-`. So do a right side that reads the node it writes into (`.w = .`), and
 /// every document of a run where one document is such a shape: a run never mixes the two routes,
-/// so `-i` writes either yq's output or the earlier one. A restyle of a node with a core tag
-/// (`!!seq`) stays refused, since yq
-/// stops printing the tag it sets a style on.
+/// so `-i` writes either yq's output or the earlier one.
 #[test]
 fn the_shapes_left_on_the_old_route_8244() -> Result<()> {
     let unchanged: &[(&str, &str, &str)] = &[
@@ -218,17 +222,11 @@ fn the_shapes_left_on_the_old_route_8244() -> Result<()> {
             "{filter} over {input:?}"
         );
     }
-    for (filter, input) in [
-        (".[] | . style = \"flow\"", "s: !!seq [1, 2]\n"),
-        (
-            "..|select(tag==\"!!map\") | .x line_comment = \"c\"",
-            "a: [1]\n---\na: {b: 1}\n---\n- [1]\n- {c: 2}\n",
-        ),
-    ] {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
-        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
-        assert!(stderr.contains("metadata assignment"), "{filter}: {stderr}");
-    }
+    let filter = "..|select(tag==\"!!map\") | .x line_comment = \"c\"";
+    let input = "a: [1]\n---\na: {b: 1}\n---\n- [1]\n- {c: 2}\n";
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+    assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
+    assert!(stderr.contains("metadata assignment"), "{filter}: {stderr}");
     Ok(())
 }
 
@@ -270,7 +268,7 @@ fn writes_left_to_the_whole_document_route_8244() -> Result<()> {
     Ok(())
 }
 
-/// A run over several files keeps the whole-document route for all of them.
+/// A run over several files takes the node-by-node route too (#8259), matching yq v4.53.3.
 #[test]
 fn several_files_keep_the_whole_document_route_8244() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -281,7 +279,7 @@ fn several_files_keep_the_whole_document_route_8244() -> Result<()> {
     let (stdout, stderr, code) = run_yq_files(".[] | .x = 1", &[&first, &second], &[])?;
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
-        ("b: 1\nx: 1\n---\nd: 2\nx: 1\n", "", 0)
+        ("{b: 1, x: 1}\n---\n{d: 2, x: 1}\n", "", 0)
     );
     Ok(())
 }
