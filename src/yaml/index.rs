@@ -287,6 +287,12 @@ impl YamlIndex<Vec<u64>> {
         while let Some(doc_bp) = next_doc {
             next_doc = self.bp().next_sibling(doc_bp);
             if self.empty_document_end(doc_bp) == Some(EmptyDocument::MadeUp) {
+                // #8790: after a BOM, a comment-only input has no header and no document content,
+                // so yq discards its comments completely (`BOM + "# only\n"` with `.a = 1` prints
+                // `a: 1\n`, not `# only\na: 1\n`).
+                if self.after_bom {
+                    self.comments.remove(&doc_bp);
+                }
                 continue;
             }
             let Some(existing) = self.comments.get(&doc_bp) else {

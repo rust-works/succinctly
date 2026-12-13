@@ -1701,6 +1701,10 @@ fn build_yq_source_with_controls(
             index.mark_read_without_header();
         }
     }
+    // #8790: `-N` drops leading `---` markers from `stream_yaml_as_document` and `to_yaml` too.
+    if NO_DOC.load(std::sync::atomic::Ordering::SeqCst) {
+        index.suppress_header_doc_markers();
+    }
     // #7031: the text a `-p props` run reads records the quoting its transcode chose, where yq's
     // properties nodes have none.
     if transcoded_input() == Some(TranscodedInput::Props) {
@@ -1986,6 +1990,9 @@ static CSV_SEPARATOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// `--unwrapScalar=false` over YAML output (#7093): a scalar result is printed as the node it is, with its
 /// own style and comments, where yq's default unwraps it to its bare text. Set once from the flags.
 static WRAP_SCALARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `-N` / `--no-doc` (#8790): suppresses leading `---` markers in `to_yaml` / `@yaml` as well as
+/// direct document streaming. Set once from the flags.
+static NO_DOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static TSV_AUTO_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -16885,11 +16892,13 @@ fn write_result<W: Write>(
                 append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
             (with_own_comment, trailing)
         } else if WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
-            // #7093: a scalar printed as a node keeps its line comment (`x # c`); its foot comment, as
-            // for any scalar root, is still not printed.
+            // #7093, #8790: a scalar printed as a node keeps both its line comment (`x # c`) and
+            // its own foot comment (`# h\n!foo\n# c`, `42\n# f`).
+            let trailing =
+                append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
             (
                 with_trailing_comment(body, &trailing_comment_suffix(comments, "")),
-                String::new(),
+                trailing,
             )
         } else {
             (body, String::new())
@@ -19323,6 +19332,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && args.output_format == OutputFormat::Yaml,
         std::sync::atomic::Ordering::SeqCst,
     );
+    NO_DOC.store(args.no_doc, std::sync::atomic::Ordering::SeqCst);
     // #7028: `--split-exp` names its files by the format the user asked for, which the rewrite to a
     // YAML-output run below hides for every encoder format.
     let split_exp_format = args.output_format;
