@@ -26567,19 +26567,6 @@ pub(crate) fn keys_have_nan(keys: &[OwnedValue]) -> bool {
     keys.iter().any(value_has_nan)
 }
 
-/// Sort `items` as jq sorts, which differs from a plain `sort_by(compare)` for NaN (#6008).
-///
-/// jq orders a NaN before every number and before another NaN (`jv_cmp` answers -1 for `nan`
-/// against `nan` both ways, see [`compare_values`]), and its sort returns that comparison, or the
-/// difference of the two positions when it is 0: so two items that each compare `Less` than the
-/// other are a tie that keeps input order, as glibc's merge sort leaves them (`[3,1,2] |
-/// sort_by(nan)` is `[3,1,2]`). Rust's stable merge takes the right item when it compares `Less`,
-/// which reverses them. A pair that compares `Less` in both directions is therefore treated as
-/// equal, which makes the comparator a total preorder; the second comparison is made only if
-/// `has_nan` finds a NaN in `items`.
-///
-/// Apple's `qsort`, which the pinned jq 1.7.1 runs on macOS, leaves such ties in input order up to
-/// six items and permutes longer runs, which is its algorithm and not a rule.
 /// Index-returning core of [`sort_like_jq`]: returns a permutation of `0..len`
 /// stably sorted with jq's NaN-tie handling (#6008, #7384), routed through the
 /// single crate-wide [`crate::util::sort::sort_indices_stable`] instantiation.
@@ -26602,6 +26589,19 @@ pub(crate) fn sort_indices_like_jq(
     }
 }
 
+/// Sort `items` as jq sorts, which differs from a plain `sort_by(compare)` for NaN (#6008).
+///
+/// jq orders a NaN before every number and before another NaN (`jv_cmp` answers -1 for `nan`
+/// against `nan` both ways, see [`compare_values`]), and its sort returns that comparison, or the
+/// difference of the two positions when it is 0: so two items that each compare `Less` than the
+/// other are a tie that keeps input order, as glibc's merge sort leaves them (`[3,1,2] |
+/// sort_by(nan)` is `[3,1,2]`). Rust's stable merge takes the right item when it compares `Less`,
+/// which reverses them. A pair that compares `Less` in both directions is therefore treated as
+/// equal, which makes the comparator a total preorder; the second comparison is made only if
+/// `has_nan` finds a NaN in `items`.
+///
+/// Apple's `qsort`, which the pinned jq 1.7.1 runs on macOS, leaves such ties in input order up to
+/// six items and permutes longer runs, which is its algorithm and not a rule.
 pub(crate) fn sort_like_jq<T>(
     items: &mut [T],
     compare: impl Fn(&T, &T) -> core::cmp::Ordering,
