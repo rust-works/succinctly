@@ -204,27 +204,32 @@ fn yq_lazy_root_binding_eval_all_shapes_8743() -> Result<()> {
 fn yq_lazy_root_binding_absent_path_and_reattached_alias_edge_cases_8743() -> Result<()> {
     // Review regression 1: `$var` at or after a position-reading stage in a pipe
     // that may enter `eval_owned_identity_pipe` via `try_path_context_absent_sink`.
-    let nested = "a:\n  - x: 1\nb: 2\n";
+    let nested_map = "a:\n  k: 1\nb: 2\n";
+    let nested_seq = "a:\n  - x: 1\nb: 2\n";
     let json_args = &["-o=json", "-I=0"];
-    for (filter, expected) in [
+    for (doc, filter, expected) in [
         (
+            nested_map,
             ". as $d | .a[] | $d.b as $x | key | path",
-            "[\"a\",\"0\"]\n",
+            "[\"a\",\"k\"]\n",
         ),
         (
+            nested_map,
             ". as $d | .a[] | (($d.b == 2) as $ok | key | path)",
-            "[\"a\",\"0\"]\n",
+            "[\"a\",\"k\"]\n",
         ),
         (
-            ". as $d | .a[] | select($d.b == 2 and (key | path) == [\"a\", \"0\"])",
-            "",
+            nested_map,
+            ". as $d | .a[] | select($d.b == 2 and (key | path)[1] == \"k\")",
+            "1\n",
         ),
         (
+            nested_seq,
             ". as $d | .a[] | ($d.b as $x | (. + {}) | path)",
             "[\"a\",0]\n",
         ),
     ] {
-        let (out, code) = run_yq_stdin(filter, nested, json_args)?;
+        let (out, code) = run_yq_stdin(filter, doc, json_args)?;
         assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
     }
 
