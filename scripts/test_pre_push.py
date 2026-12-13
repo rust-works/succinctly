@@ -314,6 +314,24 @@ class PlanTests(unittest.TestCase):
         order = [g.cost for g, _ in pre_push.plan([], "full", "x86_64", set())]
         self.assertEqual(order, sorted(order))
 
+    def test_hook_config_and_script_edits_run_script_tests_8851(self):
+        for path in (
+            ".agents/hooks.json",
+            ".agents/hooks/pre-push.py",
+            ".agents/hooks/check-skill-casing.sh",
+            ".claude/settings.json",
+            ".claude/hooks/check-skill-casing.sh",
+            ".codex/hooks.json",
+            ".codex/hooks/check-skill-casing.sh",
+        ):
+            self.assertIsNone(self.plan([path])["script-tests"], path)
+        for path in (
+            "docs/guides/x.md",
+            ".claude/skills/testing/SKILL.md",
+            "src/lib.rs",
+        ):
+            self.assertIsNotNone(self.plan([path])["script-tests"], path)
+
 
 class GateEnvironmentTests(unittest.TestCase):
     """A harness `PATH` without rustup's directory must not fail every cargo gate (#5901)."""

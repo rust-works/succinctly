@@ -128,11 +128,16 @@ GATES = (
             'for t in scripts/test_*.py; do out=$(python3 "$t" 2>&1) || {{ echo "$t:"; echo "$out"; exit 1; }}; done',
         ),
         (r"^python3 scripts/test_\w+\.py",),
-        # The call machine's golden corpus, which `test_call_machine.py` checks against its cases.
+        # The call machine's golden corpus, which `test_call_machine.py` checks against its cases,
+        # and every harness's hook config/scripts exercised by `test_pre_push.py` / `test_skill_hooks.py` (#8851).
         paths=(
             "scripts/*.py",
             ".agents/hooks.json",
             ".agents/hooks/*",
+            ".claude/settings.json",
+            ".claude/hooks/*",
+            ".codex/hooks.json",
+            ".codex/hooks/*",
             ".github/workflows/*",
             "tests/data/call-machine-corpus-7977.json",
         ),
