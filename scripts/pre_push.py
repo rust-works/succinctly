@@ -121,7 +121,13 @@ GATES = (
         ),
         (r"^python3 scripts/test_\w+\.py",),
         # The call machine's golden corpus, which `test_call_machine.py` checks against its cases.
-        paths=("scripts/*.py", ".github/workflows/*", "tests/data/call-machine-corpus-7977.json"),
+        paths=(
+            "scripts/*.py",
+            ".agents/hooks.json",
+            ".agents/hooks/*",
+            ".github/workflows/*",
+            "tests/data/call-machine-corpus-7977.json",
+        ),
         cost=0,
     ),
     Gate(
