@@ -11074,6 +11074,7 @@ fn drop_tagged_text(tree: &mut CommentTree) {
             match meta.tag() {
                 Some("!!bool") => !matches!(resolved, ResolvedScalar::Bool(_)),
                 Some("!!null") => !matches!(resolved, ResolvedScalar::Null),
+                Some("!!int") => !matches!(resolved, ResolvedScalar::Int(_)),
                 _ => false,
             }
         })
@@ -18453,10 +18454,11 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     }
 }
 
-/// The text a `!!bool` or `!!null` node was written with, while the node still holds that type
-/// (#8524). Under these tags any text is a value (`!!bool maybe` is false, `!!null zzz` is
-/// null), and yq writes it back as it was for a node it did not write, where the value alone
-/// would print `false` and `null`. A spelling that names the other boolean is a stale one.
+/// The text a `!!bool`, `!!null`, or `!!int -0` node was written with, while the node still holds
+/// that type (#8524, #8259). Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
+/// `!!null zzz` is null), and `!!int -0` resolves to `OwnedValue::Int(0)` while `source_spelling`
+/// keeps `"-0"` (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names
+/// the other boolean is a stale one.
 fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str> {
     let spelling = meta.spelling()?;
     let holds = match (meta.tag()?, value) {
@@ -18465,6 +18467,7 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             resolve_plain_sourced(spelling, false),
             ResolvedScalar::Bool(other) if other != *b
         ),
+        ("!!int", OwnedValue::Int(0)) if spelling == "-0" => true,
         _ => false,
     };
     holds.then_some(spelling)
