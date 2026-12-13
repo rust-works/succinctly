@@ -323,6 +323,8 @@ class PlanTests(unittest.TestCase):
             ".claude/hooks/check-skill-casing.sh",
             ".codex/hooks.json",
             ".codex/hooks/check-skill-casing.sh",
+            "scripts/lib/agent-hooks.sh",
+            "tests/data/antigravity-hooks/pre_tool_use_run_command.json",
         ):
             self.assertIsNone(self.plan([path])["script-tests"], path)
         for path in (
@@ -632,9 +634,10 @@ class HookTests(unittest.TestCase):
 
 
 class AntigravityPrePushHookTests(unittest.TestCase):
-    """The Antigravity PreToolUse adapter delegates to `scripts/pre_push.py`."""
+    """The Antigravity PreToolUse adapter delegates to `scripts/pre_push.py` (#8403)."""
 
     ADAPTER = os.path.join(ROOT, ".agents", "hooks", "pre-push.py")
+    FIXTURE = os.path.join(ROOT, "tests", "data", "antigravity-hooks", "pre_tool_use_run_command.json")
 
     def setUp(self):
         patched = mock.patch.dict(os.environ)
@@ -646,6 +649,15 @@ class AntigravityPrePushHookTests(unittest.TestCase):
         self.root = os.path.realpath(self.dir.name)
         subprocess.run(["git", "init", "-q", self.root], check=True)
         os.makedirs(os.path.join(self.root, "scripts"))
+
+    def fixture(self, command="git push origin HEAD", cwd=None):
+        with open(self.FIXTURE, encoding="utf-8") as f:
+            payload = json.load(f)
+        target_cwd = self.root if cwd is None else cwd
+        payload["cwd"] = target_cwd
+        payload["workspacePaths"] = [target_cwd]
+        payload["toolCall"]["args"]["CommandLine"] = command
+        return payload
 
     def stub(self, exit_code):
         with open(os.path.join(self.root, "scripts", "pre_push.py"), "w", encoding="utf-8") as f:
@@ -664,45 +676,95 @@ class AntigravityPrePushHookTests(unittest.TestCase):
 
     def test_a_failing_gate_denies_with_reason_and_exits_zero(self):
         self.stub(1)
-        out = self.run_adapter(
-            {
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}},
-                "cwd": self.root,
-            }
-        )
+        out = self.run_adapter(self.fixture())
         self.assertEqual(out["decision"], "deny")
         self.assertIn("stub gate output", out["reason"])
 
     def test_a_passing_gate_allows(self):
         self.stub(0)
-        out = self.run_adapter(
-            {
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}},
-                "cwd": self.root,
-            }
-        )
-        self.assertEqual(out, {"decision": "allow"})
+        self.assertEqual(self.run_adapter(self.fixture()), {"decision": "allow"})
 
-    def test_workspace_paths_fallback_is_used_without_cwd(self):
+    def test_worktree_variable_assignment_and_unresolved_variable_match_claude_hook(self):
         self.stub(1)
-        out = self.run_adapter(
-            {
-                "toolCall": {"name": "run_command", "args": {"command": "git push"}},
-                "workspacePaths": [self.root],
-            }
-        )
+        out = self.run_adapter(self.fixture(f'WT={self.root}; git -C "$WT" push -u origin b', cwd="/"))
         self.assertEqual(out["decision"], "deny")
         self.assertIn("stub gate output", out["reason"])
 
-    def test_non_push_non_command_and_invalid_json_are_allowed(self):
+        self.stub(0)
+        self.assertEqual(
+            self.run_adapter(self.fixture(f'WT={self.root}; git -C "$WT" push -u origin b', cwd="/")),
+            {"decision": "allow"},
+        )
+
+        # Unresolved shell variable fails closed even when the gate would pass.
+        unresolved = self.run_adapter(self.fixture('git -C "$WT" push'))
+        self.assertEqual(unresolved["decision"], "deny")
+        self.assertIn("names a shell variable", unresolved["reason"])
+
+    def test_pre_push_skip_prefix_reaches_gate(self):
+        with open(os.path.join(self.root, "scripts", "pre_push.py"), "w", encoding="utf-8") as f:
+            f.write("import os, sys\nsys.exit(0 if 'fmt' in os.environ.get('PRE_PUSH_SKIP', '').split() else 1)\n")
+        self.assertEqual(self.run_adapter(self.fixture("git push"))["decision"], "deny")
+        self.assertEqual(self.run_adapter(self.fixture("PRE_PUSH_SKIP=fmt git push")), {"decision": "allow"})
+
+    def test_workspace_paths_fallback_and_args_cwd_override(self):
+        self.stub(1)
+        payload = self.fixture()
+        payload.pop("cwd")
+        payload["toolCall"]["args"] = {"command": "git push"}
+        out = self.run_adapter(payload)
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("stub gate output", out["reason"])
+
+        override = self.fixture("git push", cwd="/")
+        override["toolCall"]["args"]["Cwd"] = self.root
+        out_override = self.run_adapter(override)
+        self.assertEqual(out_override["decision"], "deny")
+        self.assertIn("stub gate output", out_override["reason"])
+
+    def test_non_push_commands_and_other_tools_are_allowed(self):
         self.stub(1)
         for payload in (
-            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "cwd": self.root},
-            {"toolCall": {"name": "edit_file", "args": {"CommandLine": "git push"}}, "cwd": self.root},
-            "not json",
+            self.fixture("git status"),
+            self.fixture("git push --delete origin b"),
+            self.fixture("git push --dry-run"),
+            {"toolCall": {"name": "edit_file", "args": {"Path": "/tmp/x.rs"}}, "cwd": self.root},
         ):
             with self.subTest(payload=payload):
                 self.assertEqual(self.run_adapter(payload), {"decision": "allow"})
+
+    def test_malformed_or_unexpected_payloads_fail_closed(self):
+        self.stub(0)
+        for payload in (
+            "not json",
+            "",
+            "null",
+            "[]",
+            "123",
+            '"git push"',
+            {},
+            {"toolCall": None},
+            {"toolCall": "run_command"},
+            {"toolCall": {}},
+            {"toolCall": {"name": 42}},
+            {"toolCall": {"name": "run_command"}},
+            {"toolCall": {"name": "run_command", "args": None}},
+            {"toolCall": {"name": "run_command", "args": "git push"}},
+            {"toolCall": {"name": "run_command", "args": {}}},
+            {"toolCall": {"name": "run_command", "args": {"cmd": "git push"}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": ""}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "   "}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": ["git", "push"]}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": ""}}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "cwd": ""},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "cwd": 123},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "workspacePaths": "/tmp"},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}, "workspacePaths": [""]},
+        ):
+            with self.subTest(payload=payload):
+                out = self.run_adapter(payload)
+                self.assertEqual(out["decision"], "deny")
+                self.assertTrue(out.get("reason"))
 
 
 if __name__ == "__main__":

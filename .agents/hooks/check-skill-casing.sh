@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Antigravity Stop hook: block the agent from ending its turn if any skill
-# manifest is not named exactly SKILL.md.
+# manifest is not named exactly SKILL.md (#189).
 #
-# A lowercase (or mixed-case) skill.md is not discovered by skill loaders on
-# case-sensitive Linux CI — see issue #189. Emits {"decision":"continue",
-# "reason":...} on stdout and exits 0 per Antigravity's Stop hook contract.
+# Emits {"decision":"continue","reason":...} on stdout and exits 0 per
+# Antigravity's Stop hook contract.
 set -u
+
+# shellcheck source=../../scripts/lib/agent-hooks.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/lib/agent-hooks.sh"
 
 input="$(cat)"
 
@@ -27,26 +29,12 @@ if [ -z "$root" ] || [ ! -d "$root" ]; then
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fi
 
-cd "$root" || {
-  printf '{"decision":"allow"}\n'
-  exit 0
-}
-
-bad="$(find .claude/skills -maxdepth 2 -iname 'skill.md' ! -name 'SKILL.md' 2>/dev/null)"
-if [ -d .agents/skills ] && [ ! -L .agents/skills ]; then
-  bad_agents="$(find .agents/skills -maxdepth 2 -iname 'skill.md' ! -name 'SKILL.md' 2>/dev/null)"
-  if [ -n "$bad_agents" ]; then
-    bad="${bad:+$bad$'\n'}$bad_agents"
-  fi
-fi
-
+bad="$(agent_find_bad_skill_manifests "$root")"
 if [ -z "$bad" ]; then
   printf '{"decision":"allow"}\n'
   exit 0
 fi
 
-msg="Skill manifests must be named exactly SKILL.md (lowercase is not discovered on Linux CI — see #189). Rename via git mv:
-$(printf '%s\n' "$bad" | sed 's/^/  - /')"
-
+msg="$(agent_skill_casing_message "$bad")"
 jq -n --arg reason "$msg" '{decision: "continue", reason: $reason}'
 exit 0

@@ -10,12 +10,13 @@ skill's frontmatter, size or links. This reads files only and checks that:
   skill's directory name and holds neither `claude` nor `anthropic`;
 - `description` is at most 1024 characters (Codex's limit as well as Claude's);
 - every frontmatter key is one the hosts read (`KNOWN_KEYS`): a misspelt key is silently ignored;
-- the body of `SKILL.md` is at most 500 lines (longer detail belongs in a file the skill links to);
+- the body of `SKILL.md` is at most 500 lines and at most 24,000 UTF-8 bytes (Google Antigravity's
+  limit; longer detail belongs in a file the skill links to);
 - every relative link in a skill's Markdown files resolves to a file or directory that exists.
 
-`.agents/skills` is a symlink to `.claude/skills` (#5956), so Codex reads the same files: the
-Claude-only keys (`user-invocable`, `argument-hint`, ...) are accepted there, which is why they
-are in `KNOWN_KEYS` and not a warning.
+`.agents/skills` is a symlink to `.claude/skills` (#5956), so Codex and Google Antigravity read the
+same files: the Claude-only keys (`user-invocable`, `argument-hint`, ...) are accepted there, which
+is why they are in `KNOWN_KEYS` and not a warning.
 
     python3 scripts/skill_lint.py                  # every skill under .claude/skills
     python3 scripts/skill_lint.py DIR...           # the named skill directories
@@ -36,6 +37,7 @@ SKILLS_DIR = os.path.join(ROOT, ".claude", "skills")
 MAX_NAME = 64
 MAX_DESCRIPTION = 1024
 MAX_BODY_LINES = 500
+MAX_BODY_BYTES = 24_000
 RESERVED_WORDS = ("claude", "anthropic")
 
 # Keys a host reads. The first group is the cross-host set; the second is read by Claude Code
@@ -171,6 +173,9 @@ def lint_skill(directory):
     body_lines = len(body.rstrip("\n").split("\n")) if body.strip() else 0
     if body_lines > MAX_BODY_LINES:
         add("error", manifest, f"SKILL.md body is {body_lines} lines (limit {MAX_BODY_LINES}): move detail into a file it links to")
+    body_bytes = len(body.encode("utf-8"))
+    if body_bytes > MAX_BODY_BYTES:
+        add("error", manifest, f"SKILL.md body is {body_bytes} bytes (limit {MAX_BODY_BYTES}): move detail into a file it links to")
 
     for dirpath, dirnames, filenames in os.walk(directory):
         dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", "results"))

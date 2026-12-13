@@ -1,0 +1,18 @@
+{
+  "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000",
+  "continuationActive": false,
+  "conversationId": "00000000-0000-0000-0000-000000000000",
+  "cwd": "/workspace/repo",
+  "error": "",
+  "executionNum": 0,
+  "fullyIdle": true,
+  "hookEventName": "Stop",
+  "lastUserInput": "Edit probe.rs.",
+  "modelName": "gemini-4-neon-high",
+  "rootConversationId": "00000000-0000-0000-0000-000000000000",
+  "terminationReason": "NO_TOOL_CALL",
+  "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/repo"
+  ]
+}

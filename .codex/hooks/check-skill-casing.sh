@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Keep skill manifests discoverable on case-sensitive filesystems.
+# Keep skill manifests discoverable on case-sensitive filesystems (#189).
 set -u
+
+# shellcheck source=../../scripts/lib/agent-hooks.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/lib/agent-hooks.sh"
 
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || { printf '{}\n'; exit 0; }
 input="$(cat)"
@@ -11,19 +14,11 @@ if jq -e '.stop_hook_active == true' <<<"$input" >/dev/null 2>&1; then
   exit 0
 fi
 
-# `.agents/skills` is a symlink to `.claude/skills` (#5956); the trailing slash
-# makes `find` descend into it, which it does not for a bare symlink argument.
-skills_dir="$root/.agents/skills"
-[ -d "$skills_dir" ] || { printf '{}\n'; exit 0; }
-
-bad="$(find "$skills_dir/" -maxdepth 2 -iname 'skill.md' ! -name 'SKILL.md')"
+bad="$(agent_find_bad_skill_manifests "$root")"
 if [ -z "$bad" ]; then
   printf '{}\n'
   exit 0
 fi
 
-{
-  echo "Skill manifests must be named exactly SKILL.md:"
-  echo "$bad" | sed 's/^/  - /'
-} >&2
+agent_skill_casing_message "$bad" >&2
 exit 2

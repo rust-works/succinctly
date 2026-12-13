@@ -55,6 +55,8 @@ Learn the basics:
 
 ### AI-Assisted Development
 - [CLAUDE.md](../CLAUDE.md) - Comprehensive guide for AI assistants
+- [AGENTS.md](../AGENTS.md) - Shared guidance for Codex, Google Antigravity, and other `AGENTS.md`-compatible tools
+- [Google Antigravity Guide](guides/antigravity.md) - Workspace hooks, skills, setup, and smoke validation for Antigravity (`agy` CLI and app)
 
 ---
 
