@@ -17,7 +17,7 @@ use alloc::string::String;
 
 use core::fmt::Write;
 
-use crate::util::simd::escape::find_json_escape;
+use crate::util::simd::escape::{find_json_escape, find_json_escape_jq};
 
 /// Lowercase hex digits, for the `\u00xx` forms.
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -25,9 +25,15 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// Write `\u00xx` for a byte in `0x00..=0xff`.
 #[inline]
 fn write_short_u_escape<W: Write>(out: &mut W, b: u8) -> core::fmt::Result {
-    out.write_str("\\u00")?;
-    out.write_char(HEX[(b >> 4) as usize] as char)?;
-    out.write_char(HEX[(b & 0xf) as usize] as char)
+    let buf = [
+        b'\\',
+        b'u',
+        b'0',
+        b'0',
+        HEX[(b >> 4) as usize],
+        HEX[(b & 0xf) as usize],
+    ];
+    out.write_str(core::str::from_utf8(&buf).unwrap_or(""))
 }
 
 /// Write `\uXXXX`, or a surrogate pair for a code point above the BMP.
@@ -46,11 +52,15 @@ fn write_u_escape<W: Write>(out: &mut W, c: char) -> core::fmt::Result {
 /// Write `\uXXXX` for a value that fits the BMP.
 #[inline]
 fn write_bmp_u_escape<W: Write>(out: &mut W, cp: u32) -> core::fmt::Result {
-    out.write_str("\\u")?;
-    for shift in [12, 8, 4, 0] {
-        out.write_char(HEX[((cp >> shift) & 0xF) as usize] as char)?;
-    }
-    Ok(())
+    let buf = [
+        b'\\',
+        b'u',
+        HEX[((cp >> 12) & 0xF) as usize],
+        HEX[((cp >> 8) & 0xF) as usize],
+        HEX[((cp >> 4) & 0xF) as usize],
+        HEX[(cp & 0xF) as usize],
+    ];
+    out.write_str(core::str::from_utf8(&buf).unwrap_or(""))
 }
 
 /// Escape `s` into `out` as a JSON string **body** — no surrounding quotes —
@@ -81,49 +91,49 @@ fn write_bmp_u_escape<W: Write>(out: &mut W, cp: u32) -> core::fmt::Result {
 /// below U+0020; jq escapes DEL as well, which is why the predicate here is
 /// `< 0x20 || == 0x7f` rather than either `is_control()` or a bare `< 0x20`.
 pub fn write_json_body_jq<W: Write>(out: &mut W, s: &str) -> core::fmt::Result {
-    // Every byte jq escapes is ASCII, so a hit is always a `char` boundary and the text between two
-    // hits is copied whole (#5675): the per-`char` `write_char` this replaced paid an encode and a
-    // capacity check for every character of a string that, almost always, holds no escape at all.
+    // Every byte jq escapes (`"`, `\`, `< 0x20`, `0x7f`) is ASCII, so a hit is
+    // always a `char` boundary and safe spans between hits are copied whole via
+    // `find_json_escape_jq` (SIMD for >= 16 bytes, scalar for short strings).
     let bytes = s.as_bytes();
-    let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if !is_jq_escaped_byte(b) {
-            continue;
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let escape_pos = find_json_escape_jq(bytes, i);
+        if i < escape_pos {
+            out.write_str(&s[i..escape_pos])?;
         }
-        debug_assert!(
-            b < 0x80,
-            "an escaped byte must be ASCII to sit on a char boundary"
-        );
-        if start < i {
-            out.write_str(&s[start..i])?;
+        i = escape_pos;
+        if i < len {
+            let b = bytes[i];
+            debug_assert!(
+                b < 0x80,
+                "an escaped byte must be ASCII to sit on a char boundary"
+            );
+            match b {
+                b'"' => out.write_str("\\\"")?,
+                b'\\' => out.write_str("\\\\")?,
+                0x08 => out.write_str("\\b")?,
+                0x0c => out.write_str("\\f")?,
+                b'\n' => out.write_str("\\n")?,
+                b'\r' => out.write_str("\\r")?,
+                b'\t' => out.write_str("\\t")?,
+                b => write_short_u_escape(out, b)?,
+            }
+            i += 1;
         }
-        match b {
-            b'"' => out.write_str("\\\"")?,
-            b'\\' => out.write_str("\\\\")?,
-            0x08 => out.write_str("\\b")?,
-            0x0c => out.write_str("\\f")?,
-            b'\n' => out.write_str("\\n")?,
-            b'\r' => out.write_str("\\r")?,
-            b'\t' => out.write_str("\\t")?,
-            b => write_short_u_escape(out, b)?,
-        }
-        start = i + 1;
-    }
-    if start < bytes.len() {
-        out.write_str(&s[start..])?;
     }
     Ok(())
 }
 
-/// Whether [`write_json_body_jq`] writes `b` as an escape: `"`, `\`, and the C0 controls and DEL
-/// [`is_jq_escaped_control`] names. A byte of a multi-byte character is `>= 0x80`, so never.
+/// Whether [`write_json_body_jq`] escapes `b`: `"`, `\`, C0 controls, and DEL.
+#[cfg(test)]
 #[inline]
 const fn is_jq_escaped_byte(b: u8) -> bool {
     b == b'"' || b == b'\\' || is_jq_escaped_control_byte(b)
 }
 
-/// The control bytes jq escapes: C0 and DEL. The one definition [`is_jq_escaped_byte`] and
-/// [`is_jq_escaped_control`] both read, so the `char` writers and the span writer cannot disagree.
+/// The control bytes jq escapes: C0 and DEL.
+#[cfg(test)]
 #[inline]
 const fn is_jq_escaped_control_byte(b: u8) -> bool {
     b < 0x20 || b == 0x7f
@@ -132,19 +142,40 @@ const fn is_jq_escaped_control_byte(b: u8) -> bool {
 /// [`write_json_body_jq`], plus `\uXXXX` for every non-ASCII character — jq's
 /// `--ascii-output` (`-a`) mode.
 pub fn write_json_body_jq_ascii<W: Write>(out: &mut W, s: &str) -> core::fmt::Result {
-    for c in s.chars() {
-        match c {
-            '"' => out.write_str("\\\"")?,
-            '\\' => out.write_str("\\\\")?,
-            '\x08' => out.write_str("\\b")?,
-            '\x0c' => out.write_str("\\f")?,
-            '\n' => out.write_str("\\n")?,
-            '\r' => out.write_str("\\r")?,
-            '\t' => out.write_str("\\t")?,
-            c if is_jq_escaped_control(c) => write_short_u_escape(out, c as u8)?,
-            c if !c.is_ascii() => write_u_escape(out, c)?,
-            c => out.write_char(c)?,
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut start = 0;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
         }
+        if start < i {
+            out.write_str(&s[start..i])?;
+        }
+        if b < 0x80 {
+            match b {
+                b'"' => out.write_str("\\\"")?,
+                b'\\' => out.write_str("\\\\")?,
+                0x08 => out.write_str("\\b")?,
+                0x0c => out.write_str("\\f")?,
+                b'\n' => out.write_str("\\n")?,
+                b'\r' => out.write_str("\\r")?,
+                b'\t' => out.write_str("\\t")?,
+                b => write_short_u_escape(out, b)?,
+            }
+            i += 1;
+        } else {
+            let c = s[i..].chars().next().expect("valid UTF-8 at char boundary");
+            write_u_escape(out, c)?;
+            i += c.len_utf8();
+        }
+        start = i;
+    }
+    if start < len {
+        out.write_str(&s[start..])?;
     }
     Ok(())
 }
@@ -290,6 +321,7 @@ pub fn write_json_body_yq_ascii<W: Write>(out: &mut W, s: &str) -> core::fmt::Re
 /// The controls jq escapes as `\u00xx` once the short forms are taken: C0 minus
 /// `\b \f \n \r \t`, plus DEL. Deliberately **not** `char::is_control()`, which
 /// also covers C1 — see [`write_json_body_jq`].
+#[cfg(test)]
 #[inline]
 const fn is_jq_escaped_control(c: char) -> bool {
     c.is_ascii() && is_jq_escaped_control_byte(c as u8)

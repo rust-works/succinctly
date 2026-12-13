@@ -826,7 +826,7 @@ fn strip_insignificant_leading_zero_and_plus(s: &str) -> String {
 /// applies squarely to a fast-path predicate that restates a formatter's
 /// rules.
 #[must_use]
-pub(crate) fn is_jq_canonical_number(raw: &[u8]) -> bool {
+pub fn is_jq_canonical_number(raw: &[u8]) -> bool {
     // One pass that answers *both* questions the writer needs -- "is this a
     // valid RFC 8259 number" and "would the formatter hand back these exact
     // bytes" -- so a `true` lets the caller skip `is_valid_number` *and*
@@ -1371,28 +1371,225 @@ fn format_number_jq_compat_at(raw: &[u8], mantissa_digit_cap: Option<usize>) -> 
 /// `f` must be finite, like [`jq_float_is_scientific`] -- NaN/Infinity have
 /// no JSON spelling here and must be special-cased by the caller (every
 /// current call site already does, via `is_nan()`/`is_infinite()` upstream).
+/// Two-digit decimal lookup table for fast stack integer formatting.
+const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Format an unsigned 64-bit integer into `buf` without heap allocation, returning the slice of
+/// formatted ASCII decimal bytes.
+#[inline]
+pub fn format_u64_bytes(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut pos = buf.len();
+    while n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n >= 10 {
+        let d = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (n as u8);
+    }
+    &buf[pos..]
+}
+
+/// Format a signed 64-bit integer into `buf` without heap allocation, returning the slice of
+/// formatted ASCII decimal bytes.
+#[inline]
+pub fn format_i64_bytes(n: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    let mut pos = buf.len();
+    while mag >= 100 {
+        let d = ((mag % 100) as usize) * 2;
+        mag /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if mag >= 10 {
+        let d = (mag as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[d];
+        buf[pos + 1] = DEC_DIGITS_LUT[d + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (mag as u8);
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+/// Fixed-capacity stack buffer implementing [`core::fmt::Write`] for zero-allocation float formatting.
+struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmt<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    #[inline]
+    fn push_zeros(&mut self, count: usize) {
+        self.buf[self.len..self.len + count].fill(b'0');
+        self.len += count;
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).expect("StackFmt only stores ASCII bytes")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackFmt<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(core::fmt::Error);
+        }
+        self.push_bytes(bytes);
+        Ok(())
+    }
+}
+
+/// Format a finite `f64` as Rust's `{f:e}` onto the stack and split it into
+/// `(mantissa_len, exponent)` inside `buf`.
+#[inline]
+fn format_sci_on_stack(f: f64, buf: &mut StackFmt<40>) -> (usize, i64) {
+    use core::fmt::Write as _;
+    debug_assert!(
+        f.is_finite(),
+        "format_sci_on_stack requires a finite value; NaN/Infinity must be special-cased by the caller"
+    );
+    let _ = write!(buf, "{f:e}");
+    let sci = buf.as_str();
+    let e_pos = sci
+        .find('e')
+        .expect("Rust's exponential formatter always includes a lowercase 'e'");
+    let exp: i64 = sci[e_pos + 1..]
+        .parse()
+        .expect("exponent from Rust's exponential formatter is always a valid i64");
+    (e_pos, exp)
+}
+
+/// Format a finite `f64` into `buf` (at most 48 bytes) using jq's bare-float convention,
+/// running `flt2dec` only once and with zero heap allocations.
+pub fn format_jq_bare_float_bytes(f: f64, out_buf: &mut [u8; 48]) -> &[u8] {
+    let mut sci_buf = StackFmt::<40>::new();
+    let (mantissa_len, exp) = format_sci_on_stack(f, &mut sci_buf);
+    let is_sci = jq_float_is_scientific_from_digits(&sci_buf.as_str()[..mantissa_len], exp);
+
+    if is_sci {
+        if shortest_decimal_is_wrong_tie(f, &sci_buf.as_str()[..mantissa_len], exp) {
+            sci_buf.buf[mantissa_len - 1] -= 1;
+        }
+        let mut len = mantissa_len;
+        out_buf[..len].copy_from_slice(&sci_buf.buf[..mantissa_len]);
+        out_buf[len] = b'e';
+        len += 1;
+        out_buf[len] = if exp < 0 { b'-' } else { b'+' };
+        len += 1;
+        let abs = exp.unsigned_abs();
+        if abs < 10 {
+            out_buf[len] = b'0';
+            out_buf[len + 1] = b'0' + (abs as u8);
+            len += 2;
+        } else {
+            let mut exp_buf = [0u8; 20];
+            let exp_bytes = format_u64_bytes(abs, &mut exp_buf);
+            out_buf[len..len + exp_bytes.len()].copy_from_slice(exp_bytes);
+            len += exp_bytes.len();
+        }
+        return &out_buf[..len];
+    }
+
+    // Non-scientific fixed-point rendering derived directly from the single `{f:e}` digits.
+    let mantissa = &sci_buf.buf[..mantissa_len];
+    let mut fixed = StackFmt::<48>::new();
+    let (neg, mag) = if mantissa.first() == Some(&b'-') {
+        (true, &mantissa[1..])
+    } else {
+        (false, mantissa)
+    };
+    if neg {
+        fixed.push_byte(b'-');
+    }
+    // `mag` is either `"d"` (1 digit) or `"d.ddd..."` (`mag.len() - 1` digits).
+    let first_digit = mag[0];
+    let rest_digits = if mag.len() > 2 { &mag[2..] } else { &[] };
+    let ndigits = 1 + rest_digits.len();
+    let decpt = exp + 1;
+    if decpt <= 0 {
+        fixed.push_bytes(b"0.");
+        fixed.push_zeros((-decpt) as usize);
+        fixed.push_byte(first_digit);
+        fixed.push_bytes(rest_digits);
+    } else {
+        let decpt_u = decpt as usize;
+        if decpt_u >= ndigits {
+            fixed.push_byte(first_digit);
+            fixed.push_bytes(rest_digits);
+            fixed.push_zeros(decpt_u - ndigits);
+        } else {
+            fixed.push_byte(first_digit);
+            let before_dot = decpt_u - 1;
+            fixed.push_bytes(&rest_digits[..before_dot]);
+            fixed.push_byte(b'.');
+            fixed.push_bytes(&rest_digits[before_dot..]);
+        }
+    }
+    if shortest_decimal_is_wrong_tie(f, fixed.as_str(), 0) {
+        fixed.buf[fixed.len - 1] -= 1;
+    }
+    out_buf[..fixed.len].copy_from_slice(&fixed.buf[..fixed.len]);
+    &out_buf[..fixed.len]
+}
+
+/// Write a finite `f64` using jq's bare-float convention directly into `out` with zero heap
+/// allocations.
+#[inline]
+pub fn write_jq_bare_float<W: core::fmt::Write>(out: &mut W, f: f64) -> core::fmt::Result {
+    let mut buf = [0u8; 48];
+    let bytes = format_jq_bare_float_bytes(f, &mut buf);
+    out.write_str(core::str::from_utf8(bytes).expect("float digits are ASCII"))
+}
+
 #[must_use]
 pub fn jq_bare_float_display(f: f64) -> String {
-    // Parsed once and reused for both the threshold decision and the
-    // eventual render -- `jq_float_is_scientific` alone would need this same
-    // `format!("{f:e}")` a second time on every value that actually takes
-    // the scientific branch.
-    let (mantissa, exp) = jq_float_digits(f);
-    if !jq_float_is_scientific_from_digits(&mantissa, exp) {
-        return correct_shortest_decimal_tiebreak(f, f.to_string(), 0);
-    }
-    // The mantissa is a plain decimal string (`f`'s digits normalized to one
-    // leading digit) representing `mantissa * 10^exp` -- `exp` is exactly
-    // the `extra_exp10` shift `correct_shortest_decimal_tiebreak` needs to
-    // find the *same* tie this shares with the non-scientific branch above
-    // (Rust's `{f:e}` and `f.to_string()` are both `core::num::flt2dec`
-    // underneath, so the identical away-from-zero tie-break bug reaches
-    // both -- #2542, confirmed live against `/usr/bin/jq` 1.7.1 with
-    // `1.0 * 2.9802322387695313e-8`, which real jq prints ending `...12e-08`
-    // and this branch, unfixed, printed `...13e-08`).
-    let mantissa = correct_shortest_decimal_tiebreak(f, mantissa, exp);
-    let sign = if exp < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exp.unsigned_abs())
+    let mut buf = [0u8; 48];
+    let bytes = format_jq_bare_float_bytes(f, &mut buf);
+    String::from(core::str::from_utf8(bytes).expect("float digits are ASCII"))
 }
 
 /// Corrects the rare exact-tie case where Rust's shortest-round-trip `f64`
@@ -1614,52 +1811,11 @@ fn is_exact_midpoint(m: u128, e: i64, q: i64, n: u128) -> Option<bool> {
     Some(lhs == rhs)
 }
 
-/// Splits `f`'s shortest round-tripping decimal (via Rust's own exponential
-/// formatter) into its normalized mantissa text and base-10 exponent --
-/// shared by [`jq_bare_float_display`] and [`jq_float_is_scientific`] so
-/// they agree on the same underlying digits by construction, not by two
-/// independent implementations kept in sync by hand.
-///
-/// `f` must be finite -- NaN/Infinity render as `"NaN"`/`"inf"` here, which
-/// contain no `'e'` and would panic the `split_once` below regardless of
-/// build profile, not just under `debug_assert`.
-fn jq_float_digits(f: f64) -> (String, i64) {
-    debug_assert!(
-        f.is_finite(),
-        "jq_float_digits requires a finite value; NaN/Infinity have no JSON \
-         spelling here and must be special-cased by the caller"
-    );
-    let sci = format!("{f:e}");
-    let (mantissa, exp_str) = sci
-        .split_once('e')
-        .expect("Rust's exponential formatter always includes a lowercase 'e'");
-    let exp: i64 = exp_str
-        .parse()
-        .expect("exponent from Rust's exponential formatter is always a valid i64");
-    (mantissa.to_string(), exp)
-}
-
-/// Whether real jq would spell a computed `f64` in scientific notation
-/// rather than decimally, when printing it bare ([`jq_bare_float_display`]).
-///
-/// Unlike yq's own threshold ([`crate::yaml::yq_float_is_scientific`], a
-/// fixed magnitude range), jq's C `dtoa`/`g_fmt`-derived formatter
-/// (`jv_dtoa.c`/`jv_print.c` in the reference implementation) decides by
-/// digit count: writing `f`'s shortest round-tripping decimal as
-/// `d.ddd...e{exp}` (`ndigits` significant digits, decimal point at position
-/// `decpt = exp + 1`), scientific notation is used exactly when
-/// `decpt <= -4` or `decpt > ndigits + 15`. Oracle-verified against jq 1.7.1
-/// across a matrix of magnitudes and digit counts straddling both boundaries
-/// (`1e15`/`1e16`, `1e-4`/`1e-5`, and multi-digit mantissas at each) --
-/// pinned by `test_jq_float_scientific_threshold_matches_pinned_oracle_2456`
-/// (via [`jq_bare_float_display`], which shares this exact decision).
-///
-/// `f` must be finite; 0.0 always takes the ordinary branch (`{:e}` renders
-/// it `0e0`, `ndigits = 1`, `decpt = 1`, well inside the ordinary range).
 #[must_use]
 pub fn jq_float_is_scientific(f: f64) -> bool {
-    let (mantissa, exp) = jq_float_digits(f);
-    jq_float_is_scientific_from_digits(&mantissa, exp)
+    let mut sci_buf = StackFmt::<40>::new();
+    let (mantissa_len, exp) = format_sci_on_stack(f, &mut sci_buf);
+    jq_float_is_scientific_from_digits(&sci_buf.as_str()[..mantissa_len], exp)
 }
 
 /// The threshold decision itself, taking [`jq_float_digits`]'s own output
@@ -11320,6 +11476,53 @@ mod tests {
             }
         }
         assert!(checked > 20_000);
+    }
+
+    #[test]
+    fn test_format_int_and_write_jq_bare_float() {
+        let mut buf = [0u8; 20];
+        for n in [
+            i64::MIN,
+            -100_000,
+            -100,
+            -10,
+            -9,
+            -1,
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            i64::MAX,
+        ] {
+            let got = core::str::from_utf8(format_i64_bytes(n, &mut buf)).unwrap();
+            assert_eq!(got, n.to_string(), "i64 {n}");
+        }
+        for n in [0u64, 1, 9, 10, 99, 100, 9999, u64::MAX] {
+            let got = core::str::from_utf8(format_u64_bytes(n, &mut buf)).unwrap();
+            assert_eq!(got, n.to_string(), "u64 {n}");
+        }
+        for f in [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            core::f64::consts::PI,
+            0.0001,
+            -0.0001,
+            0.00001,
+            1e15,
+            1e16,
+            1e100,
+            -1e-100,
+            1.0 * 98617071468694.62,
+            1.0 * 2.9802322387695313e-8,
+        ] {
+            let mut streamed = String::new();
+            write_jq_bare_float(&mut streamed, f).unwrap();
+            assert_eq!(streamed, jq_bare_float_display(f), "f={f:e}");
+        }
     }
 
     /// #7730: the gap test itself, at the two ties next to the boundary (`q` and `e` of `2^-24`

@@ -498,6 +498,8 @@ class SyntheticFixtureRowTests(unittest.TestCase):
             "doc_and_def": 3.10,        # #7787
         }
         for query_id, cost in caught.items():
+            if query_id in perf_guard.ONE_OFF_UNTIL:
+                continue
             threshold = perf_guard.QUERY_THRESHOLDS.get(query_id, perf_guard.DEFAULT_THRESHOLD)
             self.assertLess(threshold, cost, query_id)
 

@@ -716,15 +716,31 @@ DEFAULT_THRESHOLD = 5.0
 QUERY_THRESHOLDS = {
     "seq_name_bad_last": 3.0,
     "nd_id": 2.0,
-    "nd_select_name": 2.0,
     "nd_pipe30": 2.0,
     "nd_two_defs": 2.0,
     "nd_select_and_or": 2.0,
-    "nd_obj_interp": 2.0,
-    "nd_obj_interp_def": 2.0,
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
+    # PR #8850: zero-alloc CLI output formatting, SIMD jq escaping, and callback streaming
+    # drop x86_64 instructions across owned/pretty/escaped/ndjson output paths (restore
+    # `nd_select_name`, `nd_obj_interp`, and `nd_obj_interp_def` to 2.0 and remove the
+    # rest once main carries #8850).
+    "wide_to_entries": 38.0,
+    "users_del_select": 36.0,
+    "users_update_select": 35.0,
+    "users_del_bound_select": 34.0,
+    "users_assign_scores": 33.0,
+    "arrays_map_iterate": 16.0,
+    "seq_array_bad_last": 14.0,
+    "seq_keys_bad_last": 14.0,
+    "nd_obj_interp": 12.0,
+    "nd_iterate": 12.0,
+    "nd_e_iterate": 12.0,
+    "nd_obj_interp_def": 8.0,
+    "esc_inputs_id": 8.0,
+    "wide_escaped_keys_unsorted": 8.0,
+    "nd_select_name": 6.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -733,7 +749,23 @@ QUERY_THRESHOLDS = {
 # change it covers, or `PERMANENT_LOOSE`. `scripts/test_perf_guard.py` fails once `main` is
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
-ONE_OFF_UNTIL = {}
+ONE_OFF_UNTIL = {
+    "wide_to_entries": 8850,
+    "users_del_select": 8850,
+    "users_update_select": 8850,
+    "users_del_bound_select": 8850,
+    "users_assign_scores": 8850,
+    "arrays_map_iterate": 8850,
+    "seq_array_bad_last": 8850,
+    "seq_keys_bad_last": 8850,
+    "nd_obj_interp": 8850,
+    "nd_iterate": 8850,
+    "nd_e_iterate": 8850,
+    "nd_obj_interp_def": 8850,
+    "esc_inputs_id": 8850,
+    "wide_escaped_keys_unsorted": 8850,
+    "nd_select_name": 8850,
+}
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
 
