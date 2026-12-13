@@ -2561,14 +2561,15 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
         if p == 0 {
             return 0;
         }
-        let p = p.min(self.len);
+        if p >= self.len {
+            return self.total_ones;
+        }
 
         let words = self.words.as_ref();
         let word_idx = p / 64;
         let bit_idx = p % 64;
 
-        // Handle boundary case: word_idx beyond actual words
-        // This happens when p == len and len is a multiple of 64
+        // Defensive guard for borrowed slices shorter than `len.div_ceil(64)`.
         if word_idx >= words.len() {
             return self.rank1_slow(p);
         }
@@ -2798,9 +2799,6 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                     if excess + min_e <= 0 {
                         state = State::CheckL0;
                     } else if pos < self.len {
-                        if self.is_close(pos) && excess <= 1 {
-                            return Some(pos);
-                        }
                         let l1_excess = self.l1_block_excess[l1_idx] as i32;
                         excess += l1_excess;
                         pos += 64 * FACTOR_L1;
@@ -2820,9 +2818,6 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
                     if excess + min_e <= 0 {
                         state = State::CheckL1;
                     } else if pos < self.len {
-                        if self.is_close(pos) && excess <= 1 {
-                            return Some(pos);
-                        }
                         let l2_excess = self.l2_block_excess[l2_idx];
                         excess += l2_excess;
                         pos += 64 * FACTOR_L1 * FACTOR_L2;
@@ -2881,7 +2876,10 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
             return None;
         }
 
-        find_open(self.words.as_ref(), self.len, p)
+        // Scanning backward from `p - 1` starting at excess 0 until excess == +1
+        // is algebraically identical to starting at excess -1 (for the close at `p`)
+        // until excess == 0, so `enclose_indexed` skips balanced L0/L1/L2 blocks in O(log n).
+        self.enclose_indexed(p)
     }
 
     /// Find enclosing open parenthesis (parent node).
@@ -3001,8 +2999,25 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
     }
 
     /// Navigate to next sibling in tree.
+    #[inline]
     pub fn next_sibling(&self, p: usize) -> Option<usize> {
-        if !self.is_open(p) {
+        if p >= self.len {
+            return None;
+        }
+        let bit_idx = p % 64;
+        if bit_idx <= 61 && p + 2 < self.len {
+            let word_idx = p / 64;
+            let words = self.words.as_ref();
+            if word_idx < words.len() {
+                let triple = (words[word_idx] >> bit_idx) & 0b111;
+                if (triple & 1) == 0 {
+                    return None;
+                }
+                if (triple & 0b10) == 0 {
+                    return if triple == 0b101 { Some(p + 2) } else { None };
+                }
+            }
+        } else if !self.is_open(p) {
             return None;
         }
         let close = self.find_close(p)?;
@@ -5793,5 +5808,54 @@ mod max_excess_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_rank1_at_word_aligned_len_and_indexed_find_open_and_leaf_sibling() {
+        // Multi-L1/L2 tree whose total length is a multiple of 64 (4096 bits = 2048 pairs).
+        // Mixes deep containers and flat leaf runs across word boundaries.
+        let mut s = String::with_capacity(4096);
+        s.push('(');
+        for _ in 0..60 {
+            s.push_str("((()())(()()()()))");
+        }
+        while s.len() + 1 < 4096 {
+            s.push_str("()");
+        }
+        s.push(')');
+        assert_eq!(s.len(), 4096);
+
+        let tree = bp(&s);
+        assert_eq!(tree.rank1(tree.len()), 2048);
+        assert_eq!(tree.rank1(tree.len() + 100), 2048);
+
+        // Verify find_open (now routed through enclose_indexed) agrees with find_close
+        // across word, L0, and L1 boundaries.
+        for p in 0..tree.len() {
+            if tree.is_open(p) {
+                let c = tree.find_close(p).expect("balanced open has close");
+                assert_eq!(
+                    tree.find_open(c),
+                    Some(p),
+                    "find_open mismatch at close={c}"
+                );
+                // Verify leaf next_sibling fast path matches general definition at all bit offsets.
+                let expected_sib = if c + 1 < tree.len() && tree.is_open(c + 1) {
+                    Some(c + 1)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    tree.next_sibling(p),
+                    expected_sib,
+                    "next_sibling mismatch at p={p} (bit {})",
+                    p % 64
+                );
+            } else {
+                assert_eq!(tree.next_sibling(p), None);
+            }
+        }
+        assert_eq!(tree.find_open(0), None);
+        assert_eq!(tree.find_open(tree.len()), None);
     }
 }

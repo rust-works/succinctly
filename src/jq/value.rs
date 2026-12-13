@@ -2974,6 +2974,15 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn push(&mut self, value: V) {
+        if let Some((mut vec, start, len)) = self.unique_parts() {
+            let end = *start + *len;
+            if end < vec.len() {
+                vec.truncate(end);
+            }
+            vec.push(value);
+            *len += 1;
+            return;
+        }
         self.extend(core::iter::once(value));
     }
 
@@ -3033,8 +3042,10 @@ impl<V: Teardown + Clone> ArrayOf<V> {
         };
         *start = 0;
         *len = 0;
-        vec.truncate(window.end);
-        vec.drain(0..window.start);
+        if window.start > 0 || window.end < vec.len() {
+            vec.truncate(window.end);
+            vec.drain(0..window.start);
+        }
         let (block, _) = self.into_block();
         match block.try_into_vec() {
             Ok(vec) => vec,

@@ -45,7 +45,7 @@ pub(crate) fn select1_from(
     let hi;
 
     if hint_rank <= k32 {
-        // k is at or after hint - search forward with exponential expansion
+        // k is strictly past word `hint` - search forward with exponential expansion
         let mut bound = 1usize;
         let mut prev = hint;
 
@@ -54,8 +54,9 @@ pub(crate) fn select1_from(
             probes += 1;
             let next = (hint + bound).min(n);
             if next >= n || ib_rank[next + 1] > k32 {
-                // Found the range: [prev, next]
-                lo = prev;
+                // `ib_rank[prev + 1] <= k32`, so the answer is in `[prev + 1, next]`.
+                // For the common `next == hint + 1` step, `lo == hi == next` skips bisect!
+                lo = prev + 1;
                 hi = next;
                 break;
             }
@@ -63,17 +64,36 @@ pub(crate) fn select1_from(
             bound *= 2;
         }
     } else {
-        // k is before hint - search backward with exponential expansion
-        let mut bound = 1usize;
-        let mut prev = hint;
+        // Exact-hit fast path: `ib_rank[hint] <= k32 < ib_rank[hint + 1]`.
+        probes += 1;
+        let lo_rank = ib_rank[hint];
+        if lo_rank <= k32 {
+            let remaining = k - lo_rank as usize;
+            let bit_pos = select_in_word(words[hint], remaining as u32) as usize;
+            let result = hint * 64 + bit_pos;
+            return if result < ib_len {
+                Some((result, probes))
+            } else {
+                None
+            };
+        }
+
+        // k is strictly before word `hint` - search backward with exponential expansion
+        let mut bound = 2usize;
+        let mut prev = hint - 1;
 
         // Gallop backward
         loop {
-            probes += 1;
             let next = hint.saturating_sub(bound);
-            if next == 0 || ib_rank[next + 1] <= k32 {
-                // Found the range: [next, prev]
-                lo = next;
+            if next == 0 {
+                lo = 0;
+                hi = prev;
+                break;
+            }
+            probes += 1;
+            if ib_rank[next + 1] <= k32 {
+                // `ib_rank[next + 1] <= k32`, so the answer is in `[next + 1, prev]`.
+                lo = next + 1;
                 hi = prev;
                 break;
             }
