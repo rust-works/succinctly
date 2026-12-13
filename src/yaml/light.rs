@@ -2569,7 +2569,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             .into_iter()
                             .map(|field| (field.key().key_string(), field))
                             .collect();
-                        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                        crate::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
                         items = keyed.into_iter().map(|(_, field)| field).collect();
                     }
                     // #6334: as for a flow sequence, an entry's own comment is laid out after its
@@ -2647,7 +2647,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             .into_iter()
                             .map(|field| (field.key().key_string(), field))
                             .collect();
-                        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                        crate::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
                         items = keyed.into_iter().map(|(_, field)| field).collect();
                     }
                     // Standalone comments live on the *key* of a mapping
@@ -3383,7 +3383,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         .into_iter()
                         .map(|field| (field.key().key_string(), field))
                         .collect();
-                    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                    crate::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
                     items = keyed.into_iter().map(|(_, field)| field).collect();
                 }
                 for field in items {

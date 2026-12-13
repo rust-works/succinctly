@@ -210,7 +210,7 @@ pub fn glue_after_leading_marker_text(text: &[u8]) -> Option<Vec<u8>> {
     if cuts.is_empty() {
         return None;
     }
-    cuts.sort_by_key(|span| span.start);
+    crate::util::sort::sort_slice_by_key(&mut cuts, |span| span.start);
     let mut out = Vec::with_capacity(text.len());
     let mut from = 0;
     for span in cuts {

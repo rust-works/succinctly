@@ -5,6 +5,7 @@
 
 pub(crate) mod broadword;
 pub(crate) mod gallop;
+pub(crate) mod sort;
 pub(crate) mod table;
 
 // Scan-length instrumentation for the select word-scan loops (#40). Always

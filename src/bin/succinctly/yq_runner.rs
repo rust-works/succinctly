@@ -5552,7 +5552,7 @@ fn resolve_stage_order(
         }
     }
     for removals in stages.values_mut() {
-        removals.sort_by_key(|(array, _)| array.len());
+        crate::util::sort::sort_slice_by_key(removals, |(array, _)| array.len());
         for (_, removed) in removals {
             *removed = effective_removals(removed);
         }
@@ -7917,7 +7917,7 @@ fn enforce_anchor_soundness_from(
             _ => None,
         })
         .collect();
-    merges.sort_by_key(|path| core::cmp::Reverse(path.len()));
+    crate::util::sort::sort_slice_by_key(&mut merges, |path| core::cmp::Reverse(path.len()));
     merges
 }
 
@@ -16158,7 +16158,7 @@ impl<'a> ObjectEntries<'a> {
         }
         // Sorting is stable, so a key's entries keep their document order.
         if sort_keys {
-            entries.sort_by(|a, b| a.0.cmp(b.0));
+            crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
         }
         entries
     }

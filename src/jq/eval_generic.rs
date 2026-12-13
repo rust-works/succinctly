@@ -5696,7 +5696,7 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
         // just to make that static rather than structural: `into_lazy_items`
         // and every caller up to `materialize_lazy_keys` would need it too,
         // for an invariant already enforced one layer up, at compile time.
-        keys.sort_by(compare_values::<JqSemantics>);
+        crate::util::sort::sort_slice_by(&mut keys, compare_values::<JqSemantics>);
     }
     Ok(OwnedValue::array_from(keys))
 }
@@ -21331,7 +21331,7 @@ fn each_lazy_keys_iterate_sink<S: EvalSemantics, V: DocumentValue>(
         Ok(keys) => keys,
         Err(e) => return Flow::Escaped(Control::Error(e)),
     };
-    keys.sort_by(compare_values::<S>);
+    crate::util::sort::sort_slice_by(&mut keys, compare_values::<S>);
     drive_pipe_elements_generic::<S, V>(
         keys.into_iter().map(|k| Ok(GenericItem::Owned(k))),
         rest,
@@ -42092,7 +42092,7 @@ fn group_by_array_generic<S: EvalSemantics, V: DocumentValue>(
 fn sort_keyed_elements<S: EvalSemantics, V: DocumentValue>(keyed: &mut [(SortKey, V::Cursor)]) {
     if S::TAG == EvalTag::Yq {
         // #2799: yq's comparator and sort -- see `eval::yq_sort_by`.
-        yq_sort_by::<_, S>(keyed, |(key, _)| key.as_key_slice());
+        yq_sort_by(keyed, |(key, _)| key.as_key_slice());
         return;
     }
     sort_like_jq(

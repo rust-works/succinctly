@@ -18224,7 +18224,7 @@ fn relocate_elements<S: EvalSemantics>(
                 items = yq_first_of_each_key(keyed);
             } else if S::TAG == EvalTag::Yq {
                 // #2799: yq's `sort`: its comparator and its sort -- see `yq_sort_by`.
-                yq_sort_by::<_, S>(&mut items, core::slice::from_ref);
+                yq_sort_by(&mut items, core::slice::from_ref);
             } else {
                 // jq mode: sort, then drop adjacent equals (`unique`). yq's `unique` took the
                 // first-occurrence arm above and yq's `sort` the arm just before this one.
@@ -26580,20 +26580,45 @@ pub(crate) fn keys_have_nan(keys: &[OwnedValue]) -> bool {
 ///
 /// Apple's `qsort`, which the pinned jq 1.7.1 runs on macOS, leaves such ties in input order up to
 /// six items and permutes longer runs, which is its algorithm and not a rule.
+/// Index-returning core of [`sort_like_jq`]: returns a permutation of `0..len`
+/// stably sorted with jq's NaN-tie handling (#6008, #7384), routed through the
+/// single crate-wide [`crate::util::sort::sort_indices_stable`] instantiation.
+pub(crate) fn sort_indices_like_jq(
+    len: usize,
+    compare: impl Fn(usize, usize) -> core::cmp::Ordering,
+    has_nan: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    use core::cmp::Ordering;
+    if len <= 1 {
+        return (0..len).collect();
+    }
+    if (0..len).any(has_nan) {
+        crate::util::sort::sort_indices_stable(len, &mut |a, b| match compare(a, b) {
+            Ordering::Less if compare(b, a) == Ordering::Less => Ordering::Equal,
+            ordering => ordering,
+        })
+    } else {
+        crate::util::sort::sort_indices_stable(len, &mut |a, b| compare(a, b))
+    }
+}
+
 pub(crate) fn sort_like_jq<T>(
     items: &mut [T],
     compare: impl Fn(&T, &T) -> core::cmp::Ordering,
     has_nan: impl Fn(&T) -> bool,
 ) {
-    use core::cmp::Ordering;
-    if items.iter().any(has_nan) {
-        items.sort_by(|a, b| match compare(a, b) {
-            Ordering::Less if compare(b, a) == Ordering::Less => Ordering::Equal,
-            ordering => ordering,
-        });
-    } else {
-        items.sort_by(compare);
+    if items.len() <= 1 {
+        return;
     }
+    let mut order = {
+        let slice: &[T] = items;
+        sort_indices_like_jq(
+            slice.len(),
+            |a, b| compare(&slice[a], &slice[b]),
+            |i| has_nan(&slice[i]),
+        )
+    };
+    crate::util::sort::apply_permutation(items, &mut order);
 }
 
 /// jq's `min`/`min_by` choice among `items` (`minmax_by` in `builtin.c`): an item replaces the one
@@ -26654,7 +26679,7 @@ pub(crate) fn jq_max_by<T>(
 /// Divergence, recorded in `docs/compliance/yq/limitations.md`: yq **panics** on a NaN or an
 /// infinity here (`strconv.ParseFloat: parsing ".nan"`), and this orders NaN before every other
 /// number and the infinities by value, rather than reproduce a crash.
-pub(crate) fn yq_compare_values<S: EvalSemantics>(
+pub(crate) fn yq_compare_values(
     left: &OwnedValue,
     right: &OwnedValue,
     times: Option<(super::go_time::Instant, super::go_time::Instant)>,
@@ -26685,7 +26710,7 @@ pub(crate) fn yq_compare_values<S: EvalSemantics>(
     if let Some((a, b)) = times {
         return a.cmp(&b);
     }
-    yq_sort_text::<S>(left).cmp(&yq_sort_text::<S>(right))
+    yq_sort_text(left).cmp(&yq_sort_text(right))
 }
 
 /// An integer node's value (`!!int`), for [`yq_compare_values`].
@@ -26705,8 +26730,8 @@ fn yq_sort_float(value: &OwnedValue) -> Option<f64> {
 }
 
 /// The text yq's fall-back `strings.Compare` sees: a scalar's, or the empty text of a container.
-fn yq_sort_text<S: EvalSemantics>(value: &OwnedValue) -> Cow<'_, str> {
-    yq_scalar_text::<S>(value).unwrap_or(Cow::Borrowed(""))
+fn yq_sort_text(value: &OwnedValue) -> Cow<'_, str> {
+    yq_scalar_text::<YqSemantics>(value).unwrap_or(Cow::Borrowed(""))
 }
 
 /// What a value is to [`yq_compare_values`], as a bit for [`yq_sort_by`]'s fast-path test.
@@ -26766,11 +26791,14 @@ fn yq_sort_is_total(flags: u8) -> bool {
 ///
 /// `keys` yields the `[f]` sort key of an item (for `sort`, the item itself as a one-element
 /// key). When [`yq_sort_is_total`] holds at every key position the comparator is a total
-/// preorder, so every stable sort gives one and the same answer and the fast `slice::sort_by` is
-/// used. Otherwise the comparator is not a strict weak order and the answer depends on the
-/// algorithm, so that goes through [`go_sort::stable_sort_by`], Go's `sort.Stable`, which is what
-/// yq runs.
-pub(crate) fn yq_sort_by<T, S: EvalSemantics>(items: &mut [T], keys: impl Fn(&T) -> &[OwnedValue]) {
+/// preorder, so every stable sort gives one and the same answer and the fast
+/// [`crate::util::sort::sort_indices_stable`] is used. Otherwise the comparator is not a strict
+/// weak order and the answer depends on the algorithm, so that goes through
+/// [`super::go_sort::sort_indices_go_stable`], Go's `sort.Stable`, which is what yq runs.
+pub(crate) fn yq_sort_by<T>(items: &mut [T], keys: impl Fn(&T) -> &[OwnedValue]) {
+    if items.len() <= 1 {
+        return;
+    }
     let mut flags: Vec<u8> = Vec::new();
     // #7058: the instant of every key that reads as a timestamp, read once here, so the kind flag
     // below and the comparison agree on which keys are timestamps. Empty until one is found.
@@ -26800,63 +26828,30 @@ pub(crate) fn yq_sort_by<T, S: EvalSemantics>(items: &mut [T], keys: impl Fn(&T)
         }
     }
     let total = flags.iter().all(|&position| yq_sort_is_total(position));
-    if !instants.is_empty() {
-        yq_sort_by_instants::<T, S>(items, &keys, &instants, total);
-        return;
-    }
-    let compare = |a: &T, b: &T| yq_compare_key_arrays::<S>(keys(a), keys(b), &[], &[]);
-    if total {
-        items.sort_by(compare);
-    } else {
-        super::go_sort::stable_sort_by(items, compare);
-    }
-}
-
-/// [`yq_sort_by`] for keys of which some read as timestamps (#7058): the indices are sorted by the
-/// instants the caller read, and `items` is permuted to match, so a comparison costs no parse.
-fn yq_sort_by_instants<T, S: EvalSemantics>(
-    items: &mut [T],
-    keys: &impl Fn(&T) -> &[OwnedValue],
-    instants: &[Vec<Option<super::go_time::Instant>>],
-    total: bool,
-) {
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    {
-        let sorted: &[T] = items;
-        let compare = |&a: &usize, &b: &usize| {
-            yq_compare_key_arrays::<S>(
-                keys(&sorted[a]),
-                keys(&sorted[b]),
-                &instants[a],
-                &instants[b],
-            )
+    let mut order = {
+        let slice: &[T] = items;
+        let has_instants = !instants.is_empty();
+        let mut compare = |a: usize, b: usize| {
+            let (a_times, b_times) = if has_instants {
+                (instants[a].as_slice(), instants[b].as_slice())
+            } else {
+                (&[][..], &[][..])
+            };
+            yq_compare_key_arrays(keys(&slice[a]), keys(&slice[b]), a_times, b_times)
         };
         if total {
-            order.sort_by(compare);
+            crate::util::sort::sort_indices_stable(slice.len(), &mut compare)
         } else {
-            super::go_sort::stable_sort_by(&mut order, compare);
+            super::go_sort::sort_indices_go_stable(slice.len(), &mut compare)
         }
-    }
-    // `items[i]` becomes the old `items[order[i]]`, following each cycle of the permutation.
-    let mut placed = vec![false; order.len()];
-    for start in 0..order.len() {
-        if placed[start] {
-            continue;
-        }
-        let mut at = start;
-        while order[at] != start {
-            items.swap(at, order[at]);
-            placed[at] = true;
-            at = order[at];
-        }
-        placed[at] = true;
-    }
+    };
+    crate::util::sort::apply_permutation(items, &mut order);
 }
 
 /// [`yq_compare_values`] over two `[f]` sort keys, lexicographically and then by length -- the
 /// yq-mode twin of [`compare_key_arrays`]. `a_times` and `b_times` are the keys' instants where
 /// the sort read them (empty for a sort with no timestamp).
-pub(crate) fn yq_compare_key_arrays<S: EvalSemantics>(
+pub(crate) fn yq_compare_key_arrays(
     a: &[OwnedValue],
     b: &[OwnedValue],
     a_times: &[Option<super::go_time::Instant>],
@@ -26870,7 +26865,7 @@ pub(crate) fn yq_compare_key_arrays<S: EvalSemantics>(
             (Some(p), Some(q)) => Some((p, q)),
             _ => None,
         };
-        match yq_compare_values::<S>(x, y, times) {
+        match yq_compare_values(x, y, times) {
             core::cmp::Ordering::Equal => continue,
             other => return other,
         }
@@ -28108,7 +28103,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // #5426 (ADR-0027 P4): every entry of a repeated key is kept, stable-sorted
                     // (`a:1, a:2, b:3`); yq copies the last value over the earlier entries.
                     let mut sorted: Vec<(String, OwnedValue)> = obj.into_occurrences();
-                    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                    crate::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(&b.0));
                     let mut sorted_map = ObjectMap::new();
                     for (key, value) in sorted {
                         sorted_map.push_occurrence(key, value);
@@ -32364,7 +32359,7 @@ fn yq_sort_mapping<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let sort_key = sort_key.unwrap_or_else(|| vec![owned.clone()]);
         keyed.push((sort_key, (key, is_fallback, owned)));
     }
-    yq_sort_by::<_, S>(&mut keyed, |(key, _)| key.as_slice());
+    yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
     let mut sorted = FieldMap::with_capacity(keyed.len());
     let mut guard = DisplayKeyGuard::default();
     for (_, (key, is_fallback, value)) in keyed {
@@ -32390,7 +32385,7 @@ fn builtin_sort<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let mut items = to_owned_vec_or_suppress!(elements, optional);
             if S::TAG == EvalTag::Yq {
                 // #2799: yq's comparator and sort -- see `yq_sort_by`.
-                yq_sort_by::<_, S>(&mut items, core::slice::from_ref);
+                yq_sort_by(&mut items, core::slice::from_ref);
             } else {
                 sort_like_jq(&mut items, compare_values::<S>, value_has_nan);
             }
@@ -32458,7 +32453,7 @@ fn builtin_sort_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // Sort by key
             if S::TAG == EvalTag::Yq {
                 // #2799: yq's comparator and sort -- see `yq_sort_by`.
-                yq_sort_by::<_, S>(&mut keyed, |(key, _)| key.as_slice());
+                yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
             } else {
                 sort_like_jq(
                     &mut keyed,
@@ -54855,7 +54850,7 @@ fn delpaths_owned<S: EvalSemantics>(
         .into_iter()
         .map(|path| OwnedValue::Array(path.into()))
         .collect();
-    paths.sort_by(compare_values::<S>);
+    crate::util::sort::sort_slice_by(&mut paths, compare_values::<S>);
     let paths: Vec<&[OwnedValue]> = paths
         .iter()
         .map(|path| match path {
@@ -112529,7 +112524,9 @@ fn delete_trie_array(
                     (*step, slot)
                 })
                 .collect();
-            keyed.sort_by(|(a, _), (b, _)| jq_delpaths_array_step_cmp(trie, a, b));
+            crate::util::sort::sort_slice_by(&mut keyed, |(a, _), (b, _)| {
+                jq_delpaths_array_step_cmp(trie, a, b)
+            });
             sorted_index_groups = keyed.into_iter().map(|(_, slot)| slot).collect::<Vec<_>>();
             &sorted_index_groups
         } else {
@@ -122566,7 +122563,7 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // time instead of handing the whole (sorted) batch to
     // `delete_paths_sorted` in one call.
     if S::TAG != EvalTag::Yq {
-        paths.sort_by(compare_values::<S>);
+        crate::util::sort::sort_slice_by(&mut paths, compare_values::<S>);
     }
 
     // Every survivor of the `retain` is an array, so this only re-borrows.
@@ -166388,6 +166385,110 @@ mod tests {
         assert!(value_has_nan(&deep));
         assert!(!value_has_nan(&clean));
         // Dropping 200,000 levels is the owned value's own iterative teardown.
+    }
+
+    #[test]
+    fn test_sort_like_jq_edge_cases_and_stability() {
+        // Empty and len-1 slices are no-ops.
+        let mut empty: Vec<OwnedValue> = vec![];
+        sort_like_jq(&mut empty, compare_values::<JqSemantics>, value_has_nan);
+        assert_eq!(empty, Vec::<OwnedValue>::new());
+
+        let mut single = vec![OwnedValue::Float(f64::NAN)];
+        sort_like_jq(&mut single, compare_values::<JqSemantics>, value_has_nan);
+        assert_eq!(single.len(), 1);
+        assert!(value_has_nan(&single[0]));
+
+        // Duplicate keys and NaN ties keep original order across multi-cycle permutations.
+        let mut keyed: Vec<(OwnedValue, usize)> = vec![
+            (OwnedValue::Int(2), 0),
+            (OwnedValue::Float(f64::NAN), 1),
+            (OwnedValue::Int(1), 2),
+            (OwnedValue::Float(f64::NAN), 3),
+            (OwnedValue::Int(2), 4),
+            (OwnedValue::Int(1), 5),
+            (OwnedValue::Float(f64::NAN), 6),
+        ];
+        sort_like_jq(
+            &mut keyed,
+            |a, b| compare_values::<JqSemantics>(&a.0, &b.0),
+            |item| value_has_nan(&item.0),
+        );
+        let order: Vec<usize> = keyed.iter().map(|(_, idx)| *idx).collect();
+        assert_eq!(order, vec![1, 3, 6, 2, 5, 0, 4]);
+    }
+
+    #[test]
+    fn test_yq_sort_by_total_intransitive_and_timestamps() {
+        // Empty and single-element slices.
+        let mut empty: Vec<OwnedValue> = vec![];
+        yq_sort_by(&mut empty, core::slice::from_ref);
+        assert_eq!(empty, Vec::<OwnedValue>::new());
+
+        let mut single = vec![OwnedValue::Int(7)];
+        yq_sort_by(&mut single, core::slice::from_ref);
+        assert_eq!(single, vec![OwnedValue::Int(7)]);
+
+        // Total-preorder path: nulls < bools < numbers, preserving tie order.
+        let mut total_items: Vec<(OwnedValue, usize)> = vec![
+            (OwnedValue::Int(2), 0),
+            (OwnedValue::Bool(true), 1),
+            (OwnedValue::Null, 2),
+            (OwnedValue::Int(2), 3),
+            (OwnedValue::Bool(false), 4),
+            (OwnedValue::Int(-1), 5),
+        ];
+        yq_sort_by(&mut total_items, |(k, _)| core::slice::from_ref(k));
+        let total_order: Vec<usize> = total_items.iter().map(|(_, idx)| *idx).collect();
+        assert_eq!(total_order, vec![2, 4, 1, 5, 0, 3]);
+
+        // Mixed-type intransitive go_sort fallback: `[2, "10", 3]` -> `["10", 2, 3]`.
+        let mut mixed = vec![
+            OwnedValue::Int(2),
+            OwnedValue::string("10"),
+            OwnedValue::Int(3),
+        ];
+        yq_sort_by(&mut mixed, core::slice::from_ref);
+        assert_eq!(
+            mixed,
+            vec![
+                OwnedValue::string("10"),
+                OwnedValue::Int(2),
+                OwnedValue::Int(3),
+            ]
+        );
+
+        // Timestamps: pure timestamp total path orders by instant (respecting TZ offsets).
+        let mut times = vec![
+            OwnedValue::string("2024-01-01T12:00:00Z"),
+            OwnedValue::string("2024-01-01T13:00:00+02:00"), // 11:00Z
+            OwnedValue::string("2024-01-01T10:00:00-03:00"), // 13:00Z
+        ];
+        yq_sort_by(&mut times, core::slice::from_ref);
+        assert_eq!(
+            times,
+            vec![
+                OwnedValue::string("2024-01-01T13:00:00+02:00"),
+                OwnedValue::string("2024-01-01T12:00:00Z"),
+                OwnedValue::string("2024-01-01T10:00:00-03:00"),
+            ]
+        );
+
+        // Mixed timestamps + plain strings exercise the non-total go_sort + instants path.
+        let mut mixed_times = vec![
+            OwnedValue::string("2024-01-02T00:00:00Z"),
+            OwnedValue::string("alpha"),
+            OwnedValue::string("2024-01-01T00:00:00Z"),
+        ];
+        yq_sort_by(&mut mixed_times, core::slice::from_ref);
+        assert_eq!(
+            mixed_times,
+            vec![
+                OwnedValue::string("2024-01-01T00:00:00Z"),
+                OwnedValue::string("2024-01-02T00:00:00Z"),
+                OwnedValue::string("alpha"),
+            ]
+        );
     }
 
     #[test]

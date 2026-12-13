@@ -244,7 +244,7 @@ fn benchmark_file(file_path: &Path, config: &BenchConfig) -> Result<BenchmarkRes
         valid = config.engine.validate(&data);
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    crate::util::sort::sort_slice_by(&mut times, |a, b| a.partial_cmp(b).unwrap());
     let median = times[times.len() / 2];
 
     // Calculate throughput in MiB/s

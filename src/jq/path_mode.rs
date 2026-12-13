@@ -7746,7 +7746,6 @@ fn sort_by_keys(
             "cannot be sorted, as they are not both arrays",
         ));
     }
-    let mut order: Vec<usize> = (0..items.len()).collect();
     // Each key is `[f]`, so its elements are compared in place (`compare_key_arrays`, as the
     // shipped sort family does), not through the array that holds them (#8311).
     let slices: Option<Vec<&[OwnedValue]>> = ks
@@ -7756,17 +7755,19 @@ fn sort_by_keys(
             _ => None,
         })
         .collect();
-    let has_nan = |&i: &usize| super::eval::value_has_nan(&ks[i]);
-    match (&slices, mode) {
-        (Some(slices), EvalTag::Jq) => super::eval::sort_like_jq(
-            &mut order,
-            |&a, &b| super::eval::compare_key_arrays::<JqSemantics>(slices[a], slices[b]),
+    let has_nan = |i: usize| super::eval::value_has_nan(&ks[i]);
+    let order = match (&slices, mode) {
+        (Some(slices), EvalTag::Jq) => super::eval::sort_indices_like_jq(
+            items.len(),
+            |a, b| super::eval::compare_key_arrays::<JqSemantics>(slices[a], slices[b]),
             has_nan,
         ),
-        _ => {
-            super::eval::sort_like_jq(&mut order, |&a, &b| order_in(mode, &ks[a], &ks[b]), has_nan);
-        }
-    }
+        _ => super::eval::sort_indices_like_jq(
+            items.len(),
+            |a, b| order_in(mode, &ks[a], &ks[b]),
+            has_nan,
+        ),
+    };
     if !group {
         return Ok(OwnedValue::Array(
             order.iter().map(|&i| items[i].clone()).collect(),
@@ -7798,17 +7799,14 @@ fn sort_by_keys(
 /// [`compare_key_arrays`](super::eval::compare_key_arrays), and one run while
 /// [`same_group`] holds, jq's `==` with its identity test (#8413).
 fn unique_of(mode: EvalTag, items: &[OwnedValue]) -> OwnedValue {
-    let mut order: Vec<usize> = (0..items.len()).collect();
     let key = |i: usize| core::slice::from_ref(&items[i]);
     let cmp = |a: usize, b: usize| match mode {
         EvalTag::Jq => super::eval::compare_key_arrays::<JqSemantics>(key(a), key(b)),
         EvalTag::Yq => super::eval::compare_key_arrays::<YqSemantics>(key(a), key(b)),
     };
-    super::eval::sort_like_jq(
-        &mut order,
-        |&a, &b| cmp(a, b),
-        |&i| super::eval::value_has_nan(&items[i]),
-    );
+    let order = super::eval::sort_indices_like_jq(items.len(), cmp, |i| {
+        super::eval::value_has_nan(&items[i])
+    });
     let mut out: Vec<OwnedValue> = Vec::new();
     let mut first: Option<usize> = None;
     for &i in &order {
@@ -8436,7 +8434,7 @@ fn emit_c_builtin(
         (Builtin::Keys | Builtin::KeysUnsorted, [], OwnedValue::Object(map)) => {
             let mut keys: Vec<&SharableString> = map.iter_stored().map(|(k, _)| k).collect();
             if matches!(builtin, Builtin::Keys) {
-                keys.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                crate::util::sort::sort_slice_by(&mut keys, |a, b| a.as_bytes().cmp(b.as_bytes()));
             }
             let keys: Vec<OwnedValue> = keys.into_iter().map(object_key).collect();
             return sink(OwnedValue::Array(keys.into()), reg.clone());

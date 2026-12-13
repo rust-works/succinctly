@@ -488,7 +488,9 @@ fn select_median(mut results: Vec<ToolResult>) -> ToolResult {
     if results.is_empty() {
         panic!("No results to select from");
     }
-    results.sort_by(|a, b| a.wall_time_ms.partial_cmp(&b.wall_time_ms).unwrap());
+    crate::util::sort::sort_slice_by(&mut results, |a, b| {
+        a.wall_time_ms.partial_cmp(&b.wall_time_ms).unwrap()
+    });
     results.remove(results.len() / 2)
 }
 
@@ -807,7 +809,7 @@ fn generate_pattern_tables(results: &[BenchmarkResult], memory_mode: bool) -> St
 
         // Sort by size (largest first)
         let mut sorted = pattern_results.clone();
-        sorted.sort_by(|a, b| {
+        crate::util::sort::sort_slice_by(&mut sorted, |a, b| {
             let idx_a = size_order.iter().position(|s| *s == a.size).unwrap_or(999);
             let idx_b = size_order.iter().position(|s| *s == b.size).unwrap_or(999);
             idx_a.cmp(&idx_b)
