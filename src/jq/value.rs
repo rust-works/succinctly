@@ -4048,14 +4048,16 @@ impl PartialEq<SharableString> for String {
 /// `OwnedValue` at 32 bytes.
 const INLINE_LITERAL_CAP: usize = 14;
 
-/// A single-allocation thin pointer to an immutable UTF-8 string (`usize` length header
+/// A single-allocation thin pointer to an immutable UTF-8 string (`u32` length header
 /// followed immediately by `len` UTF-8 bytes).
 ///
 /// Keeping the heap-owned arm of [`SharableLiteral`] to one machine word (instead of
 /// `Box<str>`'s two-word fat pointer) lets the inline arm occupy 15 bytes inside the same
 /// 16-byte enum without paying a second heap allocation for literals longer than 14 bytes.
+/// Using a 4-byte `u32` length header keeps 15..=20-byte spellings (17-digit floats and
+/// 19/20-digit `i64`s) inside a 32-byte glibc chunk, matching `Box<str>`.
 struct ThinBoxStr {
-    ptr: core::ptr::NonNull<usize>,
+    ptr: core::ptr::NonNull<u32>,
 }
 
 // SAFETY: `ThinBoxStr` has unique ownership of its immutable heap buffer, identical to `Box<str>`.
@@ -4068,31 +4070,33 @@ unsafe impl Sync for ThinBoxStr {}
 impl ThinBoxStr {
     #[inline]
     fn layout_for(len: usize) -> alloc::alloc::Layout {
-        let total = core::mem::size_of::<usize>()
+        let total = core::mem::size_of::<u32>()
             .checked_add(len)
             .expect("literal length overflow");
-        alloc::alloc::Layout::from_size_align(total, core::mem::align_of::<usize>())
+        alloc::alloc::Layout::from_size_align(total, core::mem::align_of::<u32>())
             .expect("valid ThinBoxStr layout")
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     #[allow(unsafe_code)] // single-allocation thin UTF-8 string for `SharableLiteral::Owned`
     fn from_str(s: &str) -> Self {
         let bytes = s.as_bytes();
+        let len_u32 = u32::try_from(bytes.len()).expect("literal length exceeds u32::MAX");
         let len = bytes.len();
         let layout = Self::layout_for(len);
-        // SAFETY: `layout.size() >= size_of::<usize>() > 0`. On null we invoke `handle_alloc_error`.
-        // The buffer has `size_of::<usize>() + len` bytes aligned to `align_of::<usize>()`, so
-        // writing `len` at offset 0 and copying `len` UTF-8 bytes at offset `size_of::<usize>()`
+        // SAFETY: `layout.size() >= size_of::<u32>() > 0`. On null we invoke `handle_alloc_error`.
+        // The buffer has `size_of::<u32>() + len` bytes aligned to `align_of::<u32>()`, so
+        // writing `len_u32` at offset 0 and copying `len` UTF-8 bytes at offset `size_of::<u32>()`
         // is strictly in-bounds and properly aligned.
         unsafe {
             let raw = alloc::alloc::alloc(layout);
             if raw.is_null() {
                 alloc::alloc::handle_alloc_error(layout);
             }
-            let header = raw.cast::<usize>();
-            header.write(len);
-            let data = raw.add(core::mem::size_of::<usize>());
+            let header = raw.cast::<u32>();
+            header.write(len_u32);
+            let data = raw.add(core::mem::size_of::<u32>());
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, len);
             Self {
                 ptr: core::ptr::NonNull::new_unchecked(header),
@@ -4101,14 +4105,14 @@ impl ThinBoxStr {
     }
 
     #[inline]
-    #[allow(unsafe_code)] // reads the immutable `[len: usize, utf8: [u8; len]]` allocation built in `from_str`
+    #[allow(unsafe_code)] // reads the immutable `[len: u32, utf8: [u8; len]]` allocation built in `from_str`
     fn as_str(&self) -> &str {
         // SAFETY: `self.ptr` points to a live allocation initialized by `from_str` with `len`
         // followed by `len` valid UTF-8 bytes.
         unsafe {
             let header = self.ptr.as_ptr();
-            let len = *header;
-            let data = header.cast::<u8>().add(core::mem::size_of::<usize>());
+            let len = *header as usize;
+            let data = header.cast::<u8>().add(core::mem::size_of::<u32>());
             let bytes = core::slice::from_raw_parts(data, len);
             core::str::from_utf8_unchecked(bytes)
         }
@@ -4116,21 +4120,23 @@ impl ThinBoxStr {
 }
 
 impl Clone for ThinBoxStr {
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn clone(&self) -> Self {
         Self::from_str(self.as_str())
     }
 }
 
 impl Drop for ThinBoxStr {
-    #[inline]
+    #[cold]
+    #[inline(never)]
     #[allow(unsafe_code)] // releases the single allocation created by `from_str`
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated with `Self::layout_for(len)` in `from_str` and is
         // uniquely owned by `self`.
         unsafe {
             let header = self.ptr.as_ptr();
-            let len = *header;
+            let len = *header as usize;
             let layout = Self::layout_for(len);
             alloc::alloc::dealloc(header.cast::<u8>(), layout);
         }

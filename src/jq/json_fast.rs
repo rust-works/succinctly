@@ -321,7 +321,10 @@ impl Skip<'_> {
         loop {
             // The run of ordinary bytes up to the next quote, backslash or control byte.
             let run = self.bytes.get(self.at..)?;
-            self.at += find_string_special(run).unwrap_or(run.len());
+            self.at += run
+                .iter()
+                .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+                .unwrap_or(run.len());
             match *self.bytes.get(self.at)? {
                 b'"' => {
                     self.at += 1;
@@ -658,8 +661,10 @@ impl<'a> Reader<'a> {
                     // A run of ordinary bytes, copied whole (the text is UTF-8, and a quote or a
                     // backslash is never a continuation byte).
                     let run = at;
-                    let rel = find_string_special(self.bytes.get(at..)?)?;
-                    at += rel;
+                    while matches!(self.bytes.get(at), Some(b) if *b != b'"' && *b != b'\\' && *b >= 0x20)
+                    {
+                        at += 1;
+                    }
                     out.push_str(self.slice(run, at)?);
                 }
             }
