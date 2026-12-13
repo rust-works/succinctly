@@ -6,20 +6,22 @@ Succinctly uses SIMD acceleration across all parsing modules, with platform-spec
 
 ## Platform Support
 
-| Extension     | Width   | Platform | Used In                                              |
-|---------------|---------|----------|------------------------------------------------------|
-| AVX2          | 256-bit | x86_64   | JSON, DSV, YAML block scalars, YAML anchors          |
-| BMI2          | 64-bit  | x86_64   | DSV quote masking (PDEP/PEXT)                        |
-| SSE2          | 128-bit | x86_64   | JSON character classification, DSV baseline          |
-| NEON          | 128-bit | ARM64    | JSON, DSV, YAML, BP RangeMin, escape scanning        |
-| PMULL         | 64-bit  | ARM64    | DSV prefix XOR                                       |
-| SVE2-BITPERM  | varies  | ARM64    | JSON, DSV (BDEP/BEXT)                                |
+| Extension    | Width   | Platform | Used In                                                    |
+|--------------|---------|----------|------------------------------------------------------------|
+| AVX2         | 256-bit | x86_64   | JSON (64B stage-1), jq escaping, DSV, YAML scalars/anchors |
+| PCLMULQDQ    | 128-bit | x86_64   | JSON 64-byte stage-1 string-interior prefix-XOR (#8870)    |
+| BMI2         | 64-bit  | x86_64   | DSV quote masking (PDEP/PEXT)                              |
+| SSE2         | 128-bit | x86_64   | JSON character classification, DSV baseline                |
+| NEON         | 128-bit | ARM64    | JSON (64B stage-1), jq escaping, DSV, YAML, BP RangeMin    |
+| PMULL        | 64-bit  | ARM64    | DSV prefix XOR                                             |
+| SVE2-BITPERM | varies  | ARM64    | JSON, DSV (BDEP/BEXT)                                      |
 
 ## Per-Module SIMD Usage
 
 ### JSON ([src/json/simd/](../../src/json/simd/))
-- **Character classification**: AVX2 processes 32 bytes/iteration identifying structural characters (`{}[]:,"`); SSE2 is the 16-byte/iteration fallback
-- **Result**: ~880 MiB/s indexing throughput
+- **64-byte bit-parallel stage-1 Standard Cursor (#8870)**: AVX2+PCLMULQDQ and ARM64 NEON classify 64 bytes/iteration via 8-bit nibble lookup (`CLASSIFY_LO`/`CLASSIFY_HI`), compute escape parity in 8 scalar ops, derive string-interior masks via `_mm_clmulepi64_si128` (or 6 barrel-shifted `xor`s on NEON), and skip long string runs without inner-loop memory writes (`step.rs`); SSE2 keeps the 32-byte `STEP_TABLE` fallback (#7305)
+- **SIMD jq string escaping (#8850)**: AVX2 and NEON scan output strings for bytes requiring JSON escaping (`"`, `\`, `< 0x20`) in bulk before copying verbatim spans
+- **Result**: ~880+ MiB/s indexing throughput; #8870 alone adds 1.138x geomean on Apple M6 and 1.081x on Ryzen 9 7950X
 
 ### DSV ([src/dsv/simd/](../../src/dsv/simd/))
 - **Quote state tracking**: BMI2 `PDEP` + carry propagation computes running XOR in one chain (10x vs scalar)
