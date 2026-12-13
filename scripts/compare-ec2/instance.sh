@@ -313,7 +313,7 @@ run_user() {
   # Word-split COMPARE_ARGS on purpose: it is a flag list such as `--full --huge`.
   local rc=0
   # shellcheck disable=SC2086
-  (cd "$src" && ./target/release/succinctly dev compare jq $COMPARE_ARGS "${subject_flag[@]}" --build-jq --out "$out/run") || rc=$?
+  (cd "$src" && ./target/release/succinctly dev compare jq $COMPARE_ARGS ${subject_flag[@]+"${subject_flag[@]}"} --build-jq --out "$out/run") || rc=$?
   echo "$rc" >"$out/compare-exit-code"
   echo "== dev compare jq exited $rc"
 

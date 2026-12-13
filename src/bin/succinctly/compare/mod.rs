@@ -337,6 +337,15 @@ fn validate_manifest_build(env: &mut env::Env, manifest_profile: &str, manifest_
     }
 }
 
+/// Parse a comma-separated cargo feature list into trimmed, non-empty names.
+fn parse_feature_list(features: &str) -> Vec<String> {
+    features
+        .split(',')
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect()
+}
+
 /// The command line recorded in `results.json` and rendered in the report's "Reproduce" section.
 fn format_command(args: &CompareJqArgs, root: &std::path::Path) -> String {
     format!(
@@ -351,8 +360,9 @@ fn format_command(args: &CompareJqArgs, root: &std::path::Path) -> String {
         } else {
             match (&args.subject, &args.subject_features) {
                 (Some(p), Some(f)) => format!(
-                    " --subject {} --subject-features {f}",
-                    p.strip_prefix(root).unwrap_or(p).display()
+                    " --subject {} --subject-features {}",
+                    p.strip_prefix(root).unwrap_or(p).display(),
+                    parse_feature_list(f).join(",")
                 ),
                 _ => String::new(),
             }
@@ -567,20 +577,10 @@ pub fn run(args: CompareJqArgs) -> Result<i32> {
         };
         (exe, args.subject_features.clone())
     };
-    let subject_build =
-        subject_exe
-            .as_deref()
-            .zip(subject_features.as_deref())
-            .map(|(exe, feats)| {
-                (
-                    exe,
-                    feats
-                        .split(',')
-                        .map(|f| f.trim().to_string())
-                        .filter(|f| !f.is_empty())
-                        .collect::<Vec<_>>(),
-                )
-            });
+    let subject_build = subject_exe
+        .as_deref()
+        .zip(subject_features.as_deref())
+        .map(|(exe, feats)| (exe, parse_feature_list(feats)));
     let mut env = env::Env::collect(&jq, sha256_hex(&std::fs::read(&jq)?), subject_build)?;
     if allow_system_jq && jq != pinned_jq {
         env.invalid_reasons.push(format!(
@@ -1594,6 +1594,19 @@ mod subject_tests {
             format_command(&explicit, root),
             "./target/release/succinctly dev compare jq --full \
              --subject target/subject/release/succinctly --subject-features cli"
+        );
+        let spaced = try_parse(&[
+            "--full",
+            "--subject",
+            "/repo/target/subject/release/succinctly",
+            "--subject-features",
+            "cli, simd , ",
+        ])
+        .unwrap();
+        assert_eq!(
+            format_command(&spaced, root),
+            "./target/release/succinctly dev compare jq --full \
+             --subject target/subject/release/succinctly --subject-features cli,simd"
         );
         let plain = try_parse(&["--quick"]).unwrap();
         assert_eq!(
