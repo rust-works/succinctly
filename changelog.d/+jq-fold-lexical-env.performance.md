@@ -1,0 +1,1 @@
+- Eliminate per-iteration AST cloning (`substitute_fold_step`) in jq-mode `reduce` and `foreach` loops by resolving loop variables through a zero-allocation thread-local lexical fold environment when the step body has no nested binders, defs/calls, or path builtins.

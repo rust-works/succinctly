@@ -750,7 +750,6 @@ QUERY_THRESHOLDS = {
     # and Cow ColorScheme drop ~350-400K instructions on every jq invocation.
     "fold_def_update": 22.0,
     "fold_foreach": 22.0,
-    "fold_bound_getpath": 20.0,
     # PR #8862: zero-copy SWAR JvParser strings and batched NDJSON semi-indexing
     # drop instructions across NDJSON and --seq rows (restore tight thresholds once
     # main carries #8862).
@@ -769,6 +768,10 @@ QUERY_THRESHOLDS = {
     # PR #8866: inline SSO SharableLiteral + 8-byte SWAR plain-string scan in json_fast
     # drops argjson_objects by -6.0% on ARM64-Linux (-3.6% on x86_64); remove once main carries #8866.
     "argjson_objects": 12.0,
+    # PR #8868: zero-AST-clone lexical fold environment drops fold_append (-9.5% on x86_64)
+    # and fold_bound_getpath (-25.1% on x86_64); remove once main carries #8868.
+    "fold_append": 18.0,
+    "fold_bound_getpath": 35.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -791,7 +794,8 @@ ONE_OFF_UNTIL = {
     "users_path_walk": 8852,
     "fold_def_update": 8857,
     "fold_foreach": 8857,
-    "fold_bound_getpath": 8857,
+    "fold_append": 8868,
+    "fold_bound_getpath": 8868,
     "wide_identity": 8858,
     "users_identity": 8858,
     "arrays_identity": 8858,

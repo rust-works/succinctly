@@ -6991,6 +6991,11 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
         Expr::As { expr, var, body } => eval_as::<W, S>(expr, var, body, value, optional),
         Expr::Var(name) => {
+            if S::TAG == EvalTag::Jq {
+                if let Some(val) = fold_env_lookup(name) {
+                    return QueryResult::Owned(val);
+                }
+            }
             // Variable references without context should error
             // In practice, variables are resolved by eval_as which substitutes them
             if S::UNBOUND_VARIABLE_YIELDS_NOTHING {
@@ -20558,7 +20563,8 @@ fn shared_value_ask<S: EvalSemantics>(
     if written / BRIDGE_SHARING_RATIO < held {
         return SharedAsk::Never;
     }
-    match super::path_mode::shared_value_code(expr) {
+    let expr = fold_env_materialize(expr);
+    match super::path_mode::shared_value_code(&expr) {
         Some(code) => SharedAsk::Shared(Box::new(code)),
         None => SharedAsk::Never,
     }
@@ -21808,6 +21814,7 @@ fn owned_assign_shape(expr: &Expr) -> bool {
 fn closed_expr_shape(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::TrackedVar(_) => true,
+        Expr::Var(name) => fold_env_contains(name),
         Expr::Paren(inner) => closed_expr_shape(inner),
         Expr::Array(inner) => match inner.as_ref() {
             Expr::Builtin(Builtin::Empty) => true,
@@ -21879,6 +21886,11 @@ fn closed_expr_to_owned<S: EvalSemantics>(expr: &Expr) -> Option<OwnedValue> {
     // needs none of the recursive walk's setup.
     if let Expr::Literal(lit) = expr {
         return Some(literal_to_owned(lit));
+    }
+    if S::TAG == EvalTag::Jq {
+        if let Expr::Var(name) = expr {
+            return fold_env_lookup(name);
+        }
     }
     let mut escaped = false;
     let value = closed_expr_to_owned_at_depth::<S>(expr, 0, &mut escaped)?;
@@ -21954,6 +21966,7 @@ fn yields_once_whatever_the_demand(expr: &Expr) -> bool {
     match expr {
         Expr::Array(_) | Expr::Literal(_) => true,
         Expr::TrackedVar(marker) => marker.fold_share,
+        Expr::Var(name) => fold_env_contains(name),
         Expr::Paren(inner) => yields_once_whatever_the_demand(inner),
         Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
             StringPart::Literal(_) => true,
@@ -22414,6 +22427,9 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
     assert_value_tree_depth(depth);
     match expr {
         Expr::Literal(lit) => Some(literal_to_owned(lit)),
+        // Active lexical fold-step variable (zero-AST-clone reduce/foreach): reads the loop
+        // variable's bound value directly without rewriting the AST on every step.
+        Expr::Var(name) if S::TAG == EvalTag::Jq => fold_env_lookup(name),
         // #4005: a loop variable a fold marked so that `==`/`!=` sees jq's identity
         // short-circuit (#3896), read for its value: the clone shares the marker's
         // storage, which is all `apply_compare_op` needs. A marker is always a
@@ -23317,6 +23333,7 @@ fn owned_state_expr_shape_in(expr: &Expr, calls: bool) -> bool {
         // it replaced was; without it a state-reading filter that stores the loop variable
         // (`(. // []) + [$r]`) left the owned route and copied the accumulator on every step.
         Expr::TrackedVar(marker) => marker.fold_share,
+        Expr::Var(name) => fold_env_contains(name),
         // A call to a `def` with no parameters, whose body is itself one of these. Inside a
         // `def`'s own body a call is not followed, so a definition that reaches itself, or
         // another, is never one of them, whatever a later pass does to the bodies.
@@ -97102,13 +97119,24 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
                 }
                 outcome = None;
                 let inert = update.inert;
+                let can_use_env = update.uses_env;
                 let (update, reentry) = update.against::<S>(&state);
                 // #5499: jq mode only. An unmarked loop variable is never read in path position
                 // there; yq has no marker, so it cannot say.
                 // #5745: an UPDATE that reads no loop variable runs as it stands, not as a copy
                 // rebuilt per step.
+                // When the UPDATE is eligible for the lexical fold environment (no nested binders,
+                // defs, calls, or path builtins; jq mode; unmarked; no embed table), bind the loop
+                // variables in thread-local storage and run UPDATE without cloning the AST per step.
+                let is_jq = S::TAG == EvalTag::Jq;
+                let use_env = !inert
+                    && can_use_env
+                    && is_jq
+                    && mark_loop_vars != LoopVarSplice::Path
+                    && !super::eval_generic::embed_table_active();
+                let _env_guard = use_env.then(|| fold_env::enter(bindings, all_var_names));
                 let rebuilt;
-                let substituted: &Expr = if inert {
+                let substituted: &Expr = if inert || use_env {
                     update
                 } else {
                     rebuilt = substitute_fold_step(
@@ -97398,6 +97426,7 @@ pub(crate) fn eval_owned_fast_path<S: EvalSemantics>(
         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => {
             eval_owned_navigation::<S>(expr, input, optional)
         }
+        Expr::Var(name) if S::TAG == EvalTag::Jq => fold_env_lookup(name).map(|v| Ok(Some(v))),
         // #6258, #8598: a slice with literal bounds of an owned value is answered directly by
         // `slice_owned_value_read` (whose `ArrayOf::slice` matches jq's `jvp_array_slice` and the
         // bridge's #8413 window identity, and which handles strings, null, yq objects/scalars and
@@ -97562,6 +97591,10 @@ struct FoldOperand<'e> {
     /// copy of itself, so the step runs the operand as it stands. Settled once per fork by
     /// [`FoldOperand::inert_for`]; `false` until then.
     inert: bool,
+    /// Whether this operand can read the fold's loop variables from the thread-local lexical
+    /// [`fold_env`] instead of deep-cloning the AST via [`substitute_fold_step`] on every step.
+    /// Settled once per fold alongside [`FoldOperand::inert`] in [`FoldOperand::inert_for`].
+    uses_env: bool,
     /// An EXTRACT whose constructor [`owned_constructor_step`] may build on the owned tree
     /// ([`extract_constructor_eligible`], #6629): decided once per fold by
     /// [`FoldOperand::constructor_for`], where a step used to walk the expression again to ask.
@@ -97591,6 +97624,7 @@ impl<'e> FoldOperand<'e> {
             hoisted,
             as_written: rerootable.then_some(expr),
             inert: false,
+            uses_env: false,
             by_value: false,
             declines: None,
         }
@@ -97637,13 +97671,19 @@ impl<'e> FoldOperand<'e> {
         }
     }
 
-    /// This operand with [`FoldOperand::inert`] decided against the fold's loop variable `names`.
+    /// This operand with [`FoldOperand::inert`] and [`FoldOperand::uses_env`] decided against
+    /// the fold's loop variable `names`.
     fn inert_for(self, names: &[String]) -> Self {
+        let inert = fold_operand_is_inert(self.hoisted, names)
+            && self
+                .as_written
+                .map_or(true, |e| fold_operand_is_inert(e, names));
+        let uses_env = !inert
+            && fold_operand_can_use_env(self.hoisted)
+            && self.as_written.map_or(true, fold_operand_can_use_env);
         Self {
-            inert: fold_operand_is_inert(self.hoisted, names)
-                && self
-                    .as_written
-                    .map_or(true, |e| fold_operand_is_inert(e, names)),
+            inert,
+            uses_env,
             ..self
         }
     }
@@ -99052,6 +99092,11 @@ fn owned_if_step<S: EvalSemantics>(
     match unwrap_paren(branch) {
         Expr::Identity => return Ok(OwnedStep::Handled(Ok(state))),
         Expr::Literal(lit) => return Ok(OwnedStep::Handled(Ok(literal_to_owned(lit)))),
+        Expr::Var(name) => {
+            if let Some(value) = fold_env_lookup(name) {
+                return Ok(OwnedStep::Handled(Ok(value)));
+            }
+        }
         _ => {}
     }
     Ok(match owned_update_step::<S>(branch, state) {
@@ -99489,6 +99534,8 @@ fn eval_owned_pure_in<S: EvalSemantics>(
         }
         // `eval_single`'s own `Expr::Literal` arm, verbatim.
         Expr::Literal(lit) => Some(Ok(literal_to_owned(lit))),
+        // Active lexical fold-step variable (zero-AST-clone reduce/foreach).
+        Expr::Var(name) if S::TAG == EvalTag::Jq => fold_env_lookup(name).map(Ok),
         // `eval_single`'s own `Expr::TrackedVar` arm, verbatim (#2042). The
         // bridge returns this same clone as `QueryResult::Owned`, which
         // `detach_from_temp_document` passes through untouched, so unlike
@@ -102783,10 +102830,19 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                 }
                 outcome = None;
                 let update_inert = update.inert;
+                let update_can_use_env = update.uses_env;
                 let (update, update_reentry) = update.against::<S>(&state);
+                let env_eligible = S::TAG == EvalTag::Jq
+                    && mark_loop_vars != LoopVarSplice::Path
+                    && !super::eval_generic::embed_table_active();
+                let update_uses_env = !update_inert && update_can_use_env && env_eligible;
+                let extract_uses_env =
+                    extract.is_some_and(|ext| !ext.inert && ext.uses_env && env_eligible);
+                let _env_guard = (update_uses_env || extract_uses_env)
+                    .then(|| fold_env::enter(bindings, all_var_names));
                 // #5745: an operand that reads no loop variable runs as it stands.
                 let update_rebuilt;
-                let substituted_update: &Expr = if update_inert {
+                let substituted_update: &Expr = if update_inert || update_uses_env {
                     update
                 } else {
                     update_rebuilt = substitute_fold_step(
@@ -102804,7 +102860,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                 // the embed table witnesses.
                 let extract_rebuilt;
                 let substituted_extract: Option<&Expr> = match extract {
-                    Some(ext) if ext.inert => Some(ext.hoisted),
+                    Some(ext) if ext.inert || extract_uses_env => Some(ext.hoisted),
                     Some(ext) => {
                         extract_rebuilt = substitute_fold_step(
                             ext.hoisted,
@@ -103666,6 +103722,252 @@ fn fold_operand_is_inert(expr: &Expr, names: &[String]) -> bool {
         Expr::DefCall { .. } | Expr::FuncDef { .. } | Expr::Shared(_) => true,
         _ => false,
     })
+}
+
+/// Whether `expr` can read a jq-mode fold's loop variables from [`fold_env`] instead of
+/// deep-cloning `expr` via [`substitute_fold_step`] on every step.
+///
+/// Declines any node that introduces a new lexical scope, defines/calls a function or opaque
+/// shared argument, or invokes a path-mode builtin (`path`, `del`, `pick`, `eval`).
+fn fold_operand_can_use_env(expr: &Expr) -> bool {
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = expr;
+        false
+    }
+    #[cfg(feature = "std")]
+    {
+        !any_subexpr(expr, &mut |n| {
+            matches!(
+                n,
+                Expr::FuncDef { .. }
+                    | Expr::DefCall { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::NamespacedCall { .. }
+                    | Expr::Shared(_)
+                    | Expr::As { .. }
+                    | Expr::AsPattern { .. }
+                    | Expr::Reduce { .. }
+                    | Expr::Foreach { .. }
+                    | Expr::Builtin(Builtin::Path(_) | Builtin::Del(_) | Builtin::Pick(_))
+            )
+        })
+    }
+}
+
+/// Thread-local lexical environment for active jq-mode `reduce`/`foreach` loop variables.
+///
+/// Avoids deep-cloning the fold's UPDATE / EXTRACT AST via [`substitute_fold_step`] on every
+/// iteration for operands accepted by [`fold_operand_can_use_env`]. Frames are pushed/popped in
+/// strict LIFO order via RAII [`Guard`]s (including on unwind) and hold borrowed slices whose
+/// lifetime is tied to the guard.
+#[cfg(feature = "std")]
+mod fold_env {
+    use alloc::borrow::Cow;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+    use core::marker::PhantomData;
+
+    use super::{substitute_var, Expr, OwnedValue};
+
+    struct Frame {
+        bindings: *const [(String, OwnedValue)],
+        all_names: *const [String],
+    }
+
+    std::thread_local! {
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+        static STACK: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Guard<'a> {
+        _bindings: PhantomData<&'a [(String, OwnedValue)]>,
+        _names: PhantomData<&'a [String]>,
+    }
+
+    impl Drop for Guard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get() - 1));
+            STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn enter<'a>(
+        bindings: &'a [(String, OwnedValue)],
+        all_names: &'a [String],
+    ) -> Guard<'a> {
+        STACK.with(|stack| {
+            stack.borrow_mut().push(Frame {
+                bindings: bindings as *const [(String, OwnedValue)],
+                all_names: all_names as *const [String],
+            });
+        });
+        DEPTH.with(|d| d.set(d.get() + 1));
+        Guard {
+            _bindings: PhantomData,
+            _names: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(name: &str) -> bool {
+        if DEPTH.with(Cell::get) == 0 {
+            return false;
+        }
+        contains_slow(name)
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    fn contains_slow(name: &str) -> bool {
+        STACK.with(|stack| {
+            let stack = stack.borrow();
+            for frame in stack.iter().rev() {
+                // SAFETY: Every frame on `STACK` belongs to a live `Guard<'a>` higher on this
+                // thread's call stack, so `frame.bindings` and `frame.all_names` remain valid
+                // immutable slices until that guard drops.
+                let bindings = unsafe { &*frame.bindings };
+                if bindings.iter().any(|(k, _)| k == name) {
+                    return true;
+                }
+                // SAFETY: Same lifetime invariant as `frame.bindings` above.
+                let all_names = unsafe { &*frame.all_names };
+                if all_names.iter().any(|k| k == name) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    #[inline]
+    pub(super) fn lookup(name: &str) -> Option<OwnedValue> {
+        if DEPTH.with(Cell::get) == 0 {
+            return None;
+        }
+        lookup_slow(name)
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    fn lookup_slow(name: &str) -> Option<OwnedValue> {
+        STACK.with(|stack| {
+            let stack = stack.borrow();
+            for frame in stack.iter().rev() {
+                // SAFETY: Every frame on `STACK` belongs to a live `Guard<'a>` higher on this
+                // thread's call stack, so `frame.bindings` and `frame.all_names` remain valid
+                // immutable slices until that guard drops.
+                let bindings = unsafe { &*frame.bindings };
+                for (k, v) in bindings {
+                    if k == name {
+                        return Some(v.clone());
+                    }
+                }
+                // SAFETY: Same lifetime invariant as `frame.bindings` above.
+                let all_names = unsafe { &*frame.all_names };
+                if all_names.iter().any(|k| k == name) {
+                    return Some(OwnedValue::Null);
+                }
+            }
+            None
+        })
+    }
+
+    /// Cold helper for `shared_value_ask`: materializes any active `fold_env` variables into
+    /// `expr` so bytecode compilation (`shared_value_code`) sees a self-contained expression.
+    #[cold]
+    #[inline(never)]
+    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    pub(super) fn materialize(expr: &Expr) -> Cow<'_, Expr> {
+        if DEPTH.with(Cell::get) == 0 {
+            return Cow::Borrowed(expr);
+        }
+        STACK.with(|stack| {
+            let stack = stack.borrow();
+            let mut seen: Vec<&str> = Vec::new();
+            let mut rebuilt: Option<Expr> = None;
+            let null_val = OwnedValue::Null;
+            for frame in stack.iter().rev() {
+                // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
+                let bindings = unsafe { &*frame.bindings };
+                for (k, v) in bindings {
+                    if !seen.contains(&k.as_str()) {
+                        seen.push(k.as_str());
+                        let cur = rebuilt.as_ref().unwrap_or(expr);
+                        rebuilt = Some(substitute_var(cur, k, v));
+                    }
+                }
+                // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
+                let all_names = unsafe { &*frame.all_names };
+                for k in all_names {
+                    if !seen.contains(&k.as_str()) {
+                        seen.push(k.as_str());
+                        let cur = rebuilt.as_ref().unwrap_or(expr);
+                        rebuilt = Some(substitute_var(cur, k, &null_val));
+                    }
+                }
+            }
+            match rebuilt {
+                Some(e) => Cow::Owned(e),
+                None => Cow::Borrowed(expr),
+            }
+        })
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod fold_env {
+    use alloc::borrow::Cow;
+    use alloc::string::String;
+
+    use super::{Expr, OwnedValue};
+
+    pub(super) struct Guard<'a>(core::marker::PhantomData<&'a ()>);
+
+    #[inline]
+    pub(super) fn enter<'a>(
+        _bindings: &'a [(String, OwnedValue)],
+        _all_names: &'a [String],
+    ) -> Guard<'a> {
+        Guard(core::marker::PhantomData)
+    }
+
+    #[inline]
+    pub(super) fn contains(_name: &str) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(super) fn lookup(_name: &str) -> Option<OwnedValue> {
+        None
+    }
+
+    #[inline]
+    pub(super) fn materialize(expr: &Expr) -> Cow<'_, Expr> {
+        Cow::Borrowed(expr)
+    }
+}
+
+/// Whether `name` is bound in the active jq-mode fold lexical environment.
+#[inline]
+fn fold_env_contains(name: &str) -> bool {
+    fold_env::contains(name)
+}
+
+/// Look up a variable in the active jq-mode fold lexical environment, if any.
+#[inline]
+pub(crate) fn fold_env_lookup(name: &str) -> Option<OwnedValue> {
+    fold_env::lookup(name)
+}
+
+#[inline]
+fn fold_env_materialize(expr: &Expr) -> Cow<'_, Expr> {
+    fold_env::materialize(expr)
 }
 
 /// Whether `expr` mentions one of `names` as a variable anywhere.
@@ -201132,20 +201434,21 @@ mod fold_operand_inert_tests_5745 {
             .unwrap()
     }
 
-    /// #5745: the step loops consult the flag. An inert operand is never rebuilt; every other
-    /// operand is rebuilt once per step (a test that cannot fail if the fast path stops firing,
-    /// or fires for an operand that reads the variable, would only compare outputs).
+    /// #5745 + lexical fold env: inert operands and operands eligible for the thread-local
+    /// lexical fold environment (`fold_operand_can_use_env`) execute with zero AST rebuilds;
+    /// operands holding nested binders, defs/calls, or nested folds still rebuild via
+    /// `substitute_fold_step`.
     #[cfg(feature = "std")]
     #[test]
     fn test_fold_steps_rebuild_only_operands_that_read_a_loop_variable_5745() {
         for (program, rebuilds) in [
             ("reduce range(5) as $i (0; .+1)", 0),
-            ("reduce range(5) as $i (0; .+$i)", 5),
+            ("reduce range(5) as $i (0; .+$i)", 0),
             ("reduce range(4) as $i (0; def f: .+1; f)", 4),
             ("[foreach range(3) as $i (0; .+1)]", 0),
             ("[foreach range(3) as $i (0; .+1; .*2)]", 0),
-            ("[foreach range(3) as $i (0; .+$i)]", 3),
-            ("[foreach range(3) as $i (0; .+1; .+$i)]", 3),
+            ("[foreach range(3) as $i (0; .+$i)]", 0),
+            ("[foreach range(3) as $i (0; .+1; .+$i)]", 0),
             ("[foreach range(3) as $i ((0,10); .+1)]", 0),
             (
                 "reduce range(3) as $i (0; reduce range(2) as $j (.; .+$i))",
@@ -201154,6 +201457,52 @@ mod fold_operand_inert_tests_5745 {
         ] {
             let (_, counted) = run_and_count_rebuilds(program);
             assert_eq!(counted, rebuilds, "{program}");
+        }
+    }
+
+    /// Lexical fold env produces identical values with zero AST rebuilds across arithmetic,
+    /// object/array updates, `?//` pattern alternatives with null-fill, `foreach` extract,
+    /// `fold_append`, `fold_bound_getpath`, and shared-DAG fold steps.
+    #[cfg(feature = "std")]
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // STYLE-0004: jq object literals, not format strings
+    fn test_fold_lexical_env_zero_rebuilds_and_semantics() {
+        for (program, want_rebuilds, want_substr) in [
+            ("reduce range(10) as $i (0; . + $i)", 0, "Int(45)"),
+            (
+                "reduce ([{k:\"a\",v:2},{k:\"b\",v:3},{k:\"a\",v:5}][]) as $r ({}; .[$r.k] += $r.v) | [.a, .b]",
+                0,
+                "Int(7)",
+            ),
+            (
+                "[foreach ([[1],{b:2}][]) as [$a] ?// {b:$b} (0; . + ($a // 0) + ($b // 0); [$a, $b, .])]",
+                0,
+                "Int(3)",
+            ),
+            (
+                "reduce range(0; 20) as $t ([]; . + [$t | tostring | split(\"\")]) | length",
+                0,
+                "Int(20)",
+            ),
+            (
+                "[range(10)] as $a | reduce range(10) as $i (0; . + ($a | getpath([$i])))",
+                0,
+                "Int(45)",
+            ),
+            (
+                "reduce range(5) as $i ([1]; [., ., $i]) | length",
+                0,
+                "Int(3)",
+            ),
+            // Inner shadowing `as` declines fold_env and preserves exact shadowing semantics.
+            ("reduce range(3) as $i (0; (10 as $i | . + $i))", 3, "Int(30)"),
+        ] {
+            let (out, counted) = run_and_count_rebuilds(program);
+            assert_eq!(counted, want_rebuilds, "{program}");
+            assert!(
+                out.contains(want_substr),
+                "{program}: expected {want_substr} in {out}"
+            );
         }
     }
 
@@ -201168,6 +201517,7 @@ mod fold_operand_inert_tests_5745 {
                 hoisted,
                 as_written,
                 inert: false,
+                uses_env: false,
                 by_value: false,
                 declines: None,
             }

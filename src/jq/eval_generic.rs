@@ -23320,6 +23320,12 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // to the shared conversion now instead.
         Expr::Literal(lit) => GenericResult::Owned(literal_to_owned(lit)),
 
+        // Active lexical fold-step variable (zero-AST-clone reduce/foreach).
+        Expr::Var(name) if S::TAG == EvalTag::Jq => match crate::jq::eval::fold_env_lookup(name) {
+            Some(val) => GenericResult::Owned(val),
+            None => bridge_to_full_evaluator::<S, _>(expr, value, cursor, optional),
+        },
+
         // A bound variable (#2072): the node it was bound from when the
         // binding could tell and it belongs to this cursor's document --
         // emitted as that live cursor, so every cursor property (`key`,
