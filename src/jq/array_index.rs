@@ -1228,11 +1228,12 @@ pub(crate) mod memo {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let kept = &mut m.as_mut().filter(|s| s.document == document)?.whole;
-            let at = kept.iter().position(|k| k.head == id)?;
-            let hit = kept.remove(at);
-            let items = hit.items.clone();
-            kept.push(hit);
-            Some(items)
+            let at = kept.iter().rposition(|k| k.head == id)?;
+            let last = kept.len() - 1;
+            if at != last {
+                kept[at..].rotate_left(1);
+            }
+            Some(kept[last].items.clone())
         })
     }
 
@@ -1406,15 +1407,17 @@ pub(crate) mod memo {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let state = m.as_mut().filter(|s| s.document == document)?;
-            let at = state.entries.iter().position(|e| e.head == id)?;
-            let entry = state.entries.remove(at);
-            let found = match &entry.kind {
+            let at = state.entries.iter().rposition(|e| e.head == id)?;
+            let last = state.entries.len() - 1;
+            let found = match &state.entries[at].kind {
                 Kind::Indexed(index) => index.range(elements, range),
                 // Only an index answers a range: a prefix is a run of reads a
                 // walk is serving, and a slice must not start or extend one.
                 Kind::Seen { .. } | Kind::Prefix(_) | Kind::Refused => None,
             };
-            state.entries.push(entry);
+            if at != last {
+                state.entries[at..].rotate_left(1);
+            }
             if found.is_some() {
                 note_hit();
             }
@@ -1431,7 +1434,22 @@ pub(crate) mod memo {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let state = m.as_mut().filter(|s| s.document == document)?;
-            let at = state.entries.iter().position(|e| e.head == id)?;
+            let at = state.entries.iter().rposition(|e| e.head == id)?;
+            let last = state.entries.len() - 1;
+            if let Kind::Indexed(index) = &state.entries[at].kind {
+                let len = index.len();
+                if at != last {
+                    state.entries[at..].rotate_left(1);
+                }
+                note_hit();
+                return Some(len);
+            }
+            if matches!(state.entries[at].kind, Kind::Refused) {
+                if at != last {
+                    state.entries[at..].rotate_left(1);
+                }
+                return None;
+            }
             let mut entry = state.entries.remove(at);
             let mut built = false;
             match entry.kind {
@@ -1504,9 +1522,30 @@ pub(crate) mod memo {
             let Some(state) = m.as_mut().filter(|s| s.document == document) else {
                 return Read::Walk;
             };
-            let Some(at) = state.entries.iter().position(|e| e.head == id) else {
+            let Some(at) = state.entries.iter().rposition(|e| e.head == id) else {
                 return unregistered(index);
             };
+            let last = state.entries.len() - 1;
+            let in_place = match &mut state.entries[at].kind {
+                Kind::Indexed(ix) => Some(ix.get(elements, index)),
+                Kind::Prefix(prefix) if index < prefix.len() || prefix.is_complete() => {
+                    Some(prefix.get(elements, index))
+                }
+                Kind::Refused => Some(None),
+                _ => None,
+            };
+            if let Some(found) = in_place {
+                if at != last {
+                    state.entries[at..].rotate_left(1);
+                }
+                return match found {
+                    Some(element) => {
+                        note_hit();
+                        Read::Answered(element)
+                    }
+                    None => Read::Walk,
+                };
+            }
             let mut entry = state.entries.remove(at);
             if let Kind::Seen {
                 lookups,
