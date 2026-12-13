@@ -305,6 +305,7 @@ fn style_assignment_drops_implicit_explicit_tags_8259() -> Result<()> {
         ("n: !!int \"1\"\n", ".n style = \"double\"", "n: \"1\"\n"),
         ("n: !!int 0x10\n", ".n style = \"\"", "n: 0x10\n"),
         ("n: !!int 0x10\n", ".n style = \"double\"", "n: \"0x10\"\n"),
+        ("n: !!int 0\n", ".n style = \"\"", "n: 0\n"),
         ("n: !!int -0\n", ".n style = \"\"", "n: !!int -0\n"),
         (
             "n: !!int -0\n",

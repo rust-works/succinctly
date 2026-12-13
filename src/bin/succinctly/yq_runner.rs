@@ -11048,10 +11048,6 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
             }
         }
         Expr::As { body, .. } => drop_replaced_tagged_text(body, tree),
-        // Metadata writes (`style =`, `line_comment =`, `tag =`, ...) do not replace a scalar's
-        // value during evaluation; wiping tagged spellings here before `apply_meta_assign_writes`
-        // runs would drop `!!int -0`, `!!bool yes`, and `!!null abc` spellings (#8259).
-        Expr::MetaAssign { .. } => {}
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
         Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
@@ -13598,7 +13594,7 @@ fn apply_meta_assign_writes(
                         || dropped_str_tag)
                     && matches!(&*node_value, OwnedValue::String(text)
                         if go_yaml_resolved_tag(text) != "!!str");
-                let final_style: &'static str = if keeps_quotes { "double" } else { *style };
+                let final_style: &'static str = if keeps_quotes { "double" } else { style };
                 if drop_tag {
                     let updated = node.meta().with_tag(None).with_style(final_style);
                     *node.meta_mut() = updated;
@@ -18468,9 +18464,10 @@ fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
 
 /// The text a `!!bool`, `!!null`, or `!!int -0` node was written with, while the node still holds
 /// that type (#8524, #8259). Under `!!bool`/`!!null` any text is a value (`!!bool maybe` is false,
-/// `!!null zzz` is null), and `!!int -0` resolves to `OwnedValue::Int(0)` while `source_spelling`
-/// keeps `"-0"` (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names
-/// the other boolean is a stale one.
+/// `!!null zzz` is null), and `!!int -0` resolves to `Int(0)` (normalized to
+/// `NumberLiteral(Int(0), "0")` through the reindex bridge) while `source_spelling` keeps `"-0"`
+/// (which resolves to `!!float`, so restyling keeps `!!int`). A spelling that names the other
+/// boolean is a stale one.
 fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str> {
     let spelling = meta.spelling()?;
     let holds = match (meta.tag()?, value) {
@@ -18479,7 +18476,11 @@ fn tagged_spelling<'m>(meta: &'m NodeMeta, value: &OwnedValue) -> Option<&'m str
             resolve_plain_sourced(spelling, false),
             ResolvedScalar::Bool(other) if other != *b
         ),
-        ("!!int", OwnedValue::Int(0)) if spelling == "-0" => true,
+        ("!!int", OwnedValue::Int(0) | OwnedValue::NumberLiteral(NumberRepr::Int(0), _))
+            if spelling == "-0" =>
+        {
+            true
+        }
         _ => false,
     };
     holds.then_some(spelling)
