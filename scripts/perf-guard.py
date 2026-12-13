@@ -749,6 +749,13 @@ QUERY_THRESHOLDS = {
     "nd_e_iterate": 14.0,
     "seq_name_bad_last": 12.0,
     "nd_obj_interp_def": 10.0,
+    # PR #8857: zero-clap jq argv fast path, lazy ModuleLoader/program_context,
+    # and Cow ColorScheme drop ~350-400K instructions on every jq invocation,
+    # moving the three smallest -n rows past 5% (-13.0%, -12.6%, -11.7% on x86_64;
+    # remove once main carries #8857).
+    "fold_def_update": 22.0,
+    "fold_foreach": 22.0,
+    "fold_bound_getpath": 20.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -785,6 +792,9 @@ ONE_OFF_UNTIL = {
     "nd_e_iterate": 8852,
     "seq_name_bad_last": 8852,
     "nd_obj_interp_def": 8852,
+    "fold_def_update": 8857,
+    "fold_foreach": 8857,
+    "fold_bound_getpath": 8857,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50

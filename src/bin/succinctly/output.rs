@@ -1337,29 +1337,30 @@ mod default_colors {
 /// Can be customized via JQ_COLORS environment variable.
 #[derive(Clone)]
 pub struct ColorScheme {
-    reset: String,
-    null: String,
-    false_: String,
-    true_: String,
-    number: String,
-    string: String,
-    array: String,
-    object: String,
-    key: String,
+    reset: std::borrow::Cow<'static, str>,
+    null: std::borrow::Cow<'static, str>,
+    false_: std::borrow::Cow<'static, str>,
+    true_: std::borrow::Cow<'static, str>,
+    number: std::borrow::Cow<'static, str>,
+    string: std::borrow::Cow<'static, str>,
+    array: std::borrow::Cow<'static, str>,
+    object: std::borrow::Cow<'static, str>,
+    key: std::borrow::Cow<'static, str>,
 }
 
 impl Default for ColorScheme {
     fn default() -> Self {
+        use std::borrow::Cow;
         Self {
-            reset: default_colors::RESET.to_string(),
-            null: default_colors::NULL.to_string(),
-            false_: default_colors::FALSE.to_string(),
-            true_: default_colors::TRUE.to_string(),
-            number: default_colors::NUMBER.to_string(),
-            string: default_colors::STRING.to_string(),
-            array: default_colors::ARRAY.to_string(),
-            object: default_colors::OBJECT.to_string(),
-            key: default_colors::KEY.to_string(),
+            reset: Cow::Borrowed(default_colors::RESET),
+            null: Cow::Borrowed(default_colors::NULL),
+            false_: Cow::Borrowed(default_colors::FALSE),
+            true_: Cow::Borrowed(default_colors::TRUE),
+            number: Cow::Borrowed(default_colors::NUMBER),
+            string: Cow::Borrowed(default_colors::STRING),
+            array: Cow::Borrowed(default_colors::ARRAY),
+            object: Cow::Borrowed(default_colors::OBJECT),
+            key: Cow::Borrowed(default_colors::KEY),
         }
     }
 }
@@ -1396,7 +1397,7 @@ impl ColorScheme {
     /// default scheme (#5750, #5751).
     fn from_spec(spec: &str) -> Option<Self> {
         let mut scheme = Self::default();
-        let fields: [&mut String; JQ_COLORS_FIELDS] = [
+        let fields: [&mut std::borrow::Cow<'static, str>; JQ_COLORS_FIELDS] = [
             &mut scheme.null,
             &mut scheme.false_,
             &mut scheme.true_,
@@ -1416,7 +1417,7 @@ impl ColorScheme {
             if sgr.len() > JQ_COLORS_FIELD_MAX || !is_valid_sgr(sgr) {
                 return None;
             }
-            *field = format!("\x1b[{sgr}m");
+            *field = std::borrow::Cow::Owned(format!("\x1b[{sgr}m"));
             rest = tail;
         }
 

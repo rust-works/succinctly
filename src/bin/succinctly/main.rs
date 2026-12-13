@@ -2654,6 +2654,20 @@ pub fn main() -> Result<()> {
     // #7847: SIGPIPE is blocked here while that thread runs, so that macOS, which raises a write's
     // SIGPIPE on the whole process, hands it to the thread that wrote rather than to this one.
     // Lifted again before this thread runs or writes anything itself.
+    // Release fast path: simple non-recursive `jq` / `sjq` runs with `-n` or
+    // small regular files (`< 64 KiB`, whose JSON depth is iteratively bounded
+    // at 256 by `jq_input_depth_fault` before evaluation) run directly on the
+    // main thread (8 MiB stack on macOS, up to 64 MiB on Linux) with
+    // `with_stack_budget`, skipping `pthread_create` + 256 MiB stack mmap/munmap
+    // and the SIGPIPE mask dance. Recursive filters (`def`, `recurse`, `..`,
+    // `walk`, `while`, `until`, `repeat`, `reduce`, `foreach`), long filters,
+    // `--stream`, stdin/pipes, larger files, and debug builds keep the
+    // 256 MiB / 2 GiB evaluation thread.
+    #[cfg(not(debug_assertions))]
+    if let Some(result) = try_fast_jq_on_main_thread() {
+        return result;
+    }
+
     sigpipe::block_on_main_thread();
     let child = match spawn_eval_thread() {
         Ok(child) => child,
@@ -2722,7 +2736,248 @@ const YQ_SUBCOMMAND_ABOUT: &str = "Command-line YAML processor (jq-compatible sy
 /// jq's grammar is not clap's (#7438, #7494): [`read_jq_argv`] reads argv as jq does, refusing what
 /// jq refuses, and clap then parses only the options it found, so no positional word (`-1`, `-.a`)
 /// ever reaches clap. One definition serves both, built once.
+/// Parse common `jq` command lines directly in a single pass without building
+/// clap's `Command` schema (~50 options + help strings). Returns `None` for any
+/// option or edge case not handled here (`--help`, `--version`, `--arg*`, `-L`,
+/// `--on-error`, `--input-dsv`, unknown flags, invalid `--indent`, etc.), so
+/// [`parse_jq`] falls back to clap with byte-identical behavior.
+fn try_parse_jq_fast(argv: &[std::ffi::OsString]) -> Option<JqCommand> {
+    let mut cmd = JqCommand {
+        filter: None,
+        files: Vec::new(),
+        null_input: false,
+        raw_input: false,
+        input_dsv: None,
+        slurp: false,
+        validate: false,
+        compact_output: false,
+        raw_output: false,
+        join_output: false,
+        raw_output0: false,
+        ascii_output: false,
+        color_output: false,
+        monochrome_output: false,
+        sort_keys: false,
+        preserve_input: false,
+        tab: false,
+        indent: None,
+        from_file: false,
+        program_file: None,
+        arg: Vec::new(),
+        argjson: Vec::new(),
+        slurpfile: Vec::new(),
+        rawfile: Vec::new(),
+        args: Vec::new(),
+        jsonargs: Vec::new(),
+        positional_words: Vec::new(),
+        named_order: Vec::new(),
+        checked_json: jq_runner::CheckedJson::default(),
+        positional_mode: false,
+        library_path: Vec::new(),
+        seq: false,
+        stream: false,
+        stream_errors: false,
+        binary: false,
+        exit_status: false,
+        on_error: None,
+        unbuffered: false,
+        version: false,
+        build_configuration: false,
+        run_tests: false,
+    };
+
+    let mut options_ended = false;
+    let mut i = 1;
+    while i < argv.len() {
+        let word = argv[i].as_os_str();
+        let bytes = os_word_bytes(word);
+        i += 1;
+        let is_option = bytes.len() > 1
+            && bytes[0] == b'-'
+            && (bytes[1] == b'-' || bytes[1].is_ascii_alphabetic());
+        if options_ended || !is_option {
+            if cmd.filter.is_none() {
+                cmd.filter = Some(word.to_owned());
+            } else {
+                cmd.files.push(word.to_owned());
+            }
+            continue;
+        }
+        if *bytes == *b"--" {
+            options_ended = true;
+            continue;
+        }
+        if bytes[1] == b'-' {
+            let name = std::str::from_utf8(&bytes[2..]).ok()?;
+            match name {
+                "null-input" => cmd.null_input = true,
+                "raw-input" => cmd.raw_input = true,
+                "slurp" => cmd.slurp = true,
+                "validate" => cmd.validate = true,
+                "compact-output" => {
+                    cmd.compact_output = true;
+                    cmd.tab = false;
+                    cmd.indent = None;
+                }
+                "raw-output" => cmd.raw_output = true,
+                "join-output" => cmd.join_output = true,
+                "raw-output0" => cmd.raw_output0 = true,
+                "ascii-output" => cmd.ascii_output = true,
+                "color-output" => cmd.color_output = true,
+                "monochrome-output" => cmd.monochrome_output = true,
+                "sort-keys" => cmd.sort_keys = true,
+                "preserve-input" => cmd.preserve_input = true,
+                "tab" => {
+                    cmd.tab = true;
+                    cmd.compact_output = false;
+                    cmd.indent = None;
+                }
+                "indent" => {
+                    let val = argv.get(i)?;
+                    i += 1;
+                    let n = parse_jq_indent(&jq_word_text(val.as_os_str())).ok()?;
+                    cmd.indent = Some(n);
+                    cmd.compact_output = false;
+                    cmd.tab = false;
+                }
+                "from-file" => cmd.from_file = true,
+                "seq" => cmd.seq = true,
+                "stream" => cmd.stream = true,
+                "stream-errors" => cmd.stream_errors = true,
+                "binary" => cmd.binary = true,
+                "exit-status" => cmd.exit_status = true,
+                "unbuffered" => cmd.unbuffered = true,
+                _ => return None,
+            }
+            continue;
+        }
+        for &letter in &bytes[1..] {
+            match letter {
+                b'n' => cmd.null_input = true,
+                b'R' => cmd.raw_input = true,
+                b's' => cmd.slurp = true,
+                b'c' => {
+                    cmd.compact_output = true;
+                    cmd.tab = false;
+                    cmd.indent = None;
+                }
+                b'r' => cmd.raw_output = true,
+                b'j' => cmd.join_output = true,
+                b'a' => cmd.ascii_output = true,
+                b'C' => cmd.color_output = true,
+                b'M' => cmd.monochrome_output = true,
+                b'S' => cmd.sort_keys = true,
+                b'f' => cmd.from_file = true,
+                b'b' => cmd.binary = true,
+                b'e' => cmd.exit_status = true,
+                _ => return None,
+            }
+        }
+    }
+    Some(cmd)
+}
+
+/// Whether `filter` is too long or contains any construct that can recurse or
+/// construct nesting deeply enough to need more than the main thread's native
+/// stack (8 MiB on macOS, up to 64 MiB on Linux).
+#[cfg(any(test, not(debug_assertions)))]
+fn filter_may_recurse_deeply(filter: &str) -> bool {
+    filter.len() > 512
+        || filter.contains("def")
+        || filter.contains("include")
+        || filter.contains("import")
+        || filter.contains("recurse")
+        || filter.contains("..")
+        || filter.contains("walk")
+        || filter.contains("while")
+        || filter.contains("until")
+        || filter.contains("repeat")
+        || filter.contains("reduce")
+        || filter.contains("foreach")
+}
+
+/// Run simple, non-recursive `jq` / `sjq` invocations directly on the main
+/// thread in release builds, avoiding `pthread_create` and 256 MiB stack
+/// reservation/teardown on small runs.
+#[cfg(not(debug_assertions))]
+fn try_fast_jq_on_main_thread() -> Option<Result<()>> {
+    // Stay strictly below the 64 KiB windowed-file threshold so larger files
+    // still take the windowed route and report its telemetry unchanged.
+    const MAX_MAIN_THREAD_FILE_BYTES: u64 = 64 * 1024 - 1;
+
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next()?;
+    let bin_name = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|n| n.to_str());
+    let argv: Vec<std::ffi::OsString> = match bin_name {
+        Some("sjq" | "jq") => std::iter::once(argv0).chain(raw_args).collect(),
+        _ => {
+            let sub = raw_args.next()?;
+            if sub.to_str() != Some("jq") {
+                return None;
+            }
+            let mut name = argv0;
+            name.push(" jq");
+            std::iter::once(name).chain(raw_args).collect()
+        }
+    };
+
+    let args = try_parse_jq_fast(&argv)?;
+    if args.from_file
+        || args.stream
+        || args.stream_errors
+        || args.slurp
+        || args.raw_input
+        || args.seq
+        || args.validate
+        || args.input_dsv.is_some()
+    {
+        return None;
+    }
+    let filter_str = match &args.filter {
+        Some(f) => f.to_str()?,
+        None => ".",
+    };
+    if filter_may_recurse_deeply(filter_str) {
+        return None;
+    }
+    if !args.null_input {
+        if args.files.len() != 1 {
+            return None;
+        }
+        let path = &args.files[0];
+        if path.as_os_str() == "-" {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_MAIN_THREAD_FILE_BYTES {
+            return None;
+        }
+    }
+
+    let stack = main_thread_stack::available()?;
+    if stack < 4 * 1024 * 1024 {
+        return None;
+    }
+    let stack = match address_space::cap() {
+        Some(cap) => stack.min(cap / 4),
+        None => stack,
+    }
+    .min(EVAL_STACK_SIZE);
+
+    succinctly::jq::snapshot_environment();
+    let result = succinctly::jq::with_stack_budget(stack, || jq_runner::run_jq(args));
+    match result {
+        Ok(exit_code) => exit_after_run(exit_code),
+        Err(e) => Some(Err(e)),
+    }
+}
+
 fn parse_jq(argv: Vec<std::ffi::OsString>, about: Option<&'static str>) -> JqCommand {
+    if let Some(cmd) = try_parse_jq_fast(&argv) {
+        return cmd;
+    }
     use clap::{CommandFactory, FromArgMatches};
     let mut command = JqCommand::command();
     if let Some(about) = about {
@@ -4970,5 +5225,138 @@ mod popcnt_required_tests_5035 {
             !cpuid_ecx_reports_popcnt(!(1u32 << 23)),
             "every other bit set"
         );
+    }
+}
+
+#[cfg(test)]
+mod jq_startup_fast_path_tests {
+    use super::{filter_may_recurse_deeply, try_parse_jq_fast};
+
+    fn fast(words: &[&str]) -> Option<super::JqCommand> {
+        let argv: Vec<std::ffi::OsString> = words.iter().map(Into::into).collect();
+        try_parse_jq_fast(&argv)
+    }
+
+    #[test]
+    fn try_parse_jq_fast_handles_common_flags_and_last_wins_output_format() {
+        let cmd = fast(&[
+            "jq",
+            "-nRscrjaCMfb",
+            "-S",
+            "-e",
+            "--tab",
+            "--indent",
+            "4",
+            "--compact-output",
+            "--raw-output0",
+            "--preserve-input",
+            "--validate",
+            "--seq",
+            "--stream",
+            "--stream-errors",
+            "--unbuffered",
+            "--",
+            "-1",
+            "a.json",
+        ])
+        .expect("common flags succeed on fast path");
+        assert!(cmd.null_input);
+        assert!(cmd.raw_input);
+        assert!(cmd.slurp);
+        assert!(cmd.compact_output);
+        assert!(!cmd.tab);
+        assert_eq!(cmd.indent, None);
+        assert!(cmd.raw_output);
+        assert!(cmd.join_output);
+        assert!(cmd.raw_output0);
+        assert!(cmd.ascii_output);
+        assert!(cmd.color_output);
+        assert!(cmd.monochrome_output);
+        assert!(cmd.sort_keys);
+        assert!(cmd.preserve_input);
+        assert!(cmd.validate);
+        assert!(cmd.from_file);
+        assert!(cmd.seq);
+        assert!(cmd.stream);
+        assert!(cmd.stream_errors);
+        assert!(cmd.binary);
+        assert!(cmd.exit_status);
+        assert!(cmd.unbuffered);
+        assert_eq!(cmd.filter.as_deref(), Some(std::ffi::OsStr::new("-1")));
+        assert_eq!(cmd.files, vec![std::ffi::OsString::from("a.json")]);
+
+        // Long aliases and last-wins `--tab` / `--indent`.
+        let cmd2 = fast(&[
+            "jq",
+            "--null-input",
+            "--raw-input",
+            "--slurp",
+            "--raw-output",
+            "--join-output",
+            "--ascii-output",
+            "--color-output",
+            "--monochrome-output",
+            "--sort-keys",
+            "--from-file",
+            "--binary",
+            "--exit-status",
+            "-c",
+            "--tab",
+            ".",
+        ])
+        .expect("long flags succeed");
+        assert!(cmd2.tab && !cmd2.compact_output && cmd2.indent.is_none());
+
+        let cmd3 = fast(&["jq", "-c", "--indent", "3", "-1"]).expect("indent wins");
+        assert_eq!(cmd3.indent, Some(3));
+        assert!(!cmd3.compact_output && !cmd3.tab);
+        assert_eq!(cmd3.filter.as_deref(), Some(std::ffi::OsStr::new("-1")));
+    }
+
+    #[test]
+    fn try_parse_jq_fast_falls_back_to_clap_for_special_or_invalid_options() {
+        for argv in [
+            &["jq", "--help"][..],
+            &["jq", "-h"][..],
+            &["jq", "-V"][..],
+            &["jq", "--version"][..],
+            &["jq", "--arg", "x", "1", "."][..],
+            &["jq", "-L", "lib", "."][..],
+            &["jq", "--indent", "99", "."][..],
+            &["jq", "--indent"][..],
+            &["jq", "--unknown", "."][..],
+            &["jq", "-cz", "."][..],
+        ] {
+            assert!(
+                fast(argv).is_none(),
+                "expected fallback to clap for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recursion_guard_classifies_safe_vs_deep_filters() {
+        assert!(!filter_may_recurse_deeply(
+            ".users[] | select(.age > 30) | .name"
+        ));
+        for recursive in [
+            "def f: f; f",
+            "include \"m\"; .",
+            "import \"m\" as m; .",
+            "recurse(.next?)",
+            ".. | numbers",
+            "walk(.)",
+            "while(. < 10; . + 1)",
+            "until(. == 0; . - 1)",
+            "repeat(.)",
+            "reduce .[] as $x (0; . + $x)",
+            "foreach .[] as $x (0; . + $x)",
+        ] {
+            assert!(
+                filter_may_recurse_deeply(recursive),
+                "expected recursive detection for `{recursive}`"
+            );
+        }
+        assert!(filter_may_recurse_deeply(&".".repeat(513)));
     }
 }
