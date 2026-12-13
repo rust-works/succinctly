@@ -203,6 +203,55 @@ struct Skip<'a> {
     at: usize,
 }
 
+/// Return the offset of the first byte in `bytes` that is `< 0x20`, `"` (`0x22`),
+/// or `\` (`0x5c`), or `None` if every byte is an ordinary unescaped JSON string byte.
+///
+/// Uses an 8-byte SWAR loop before the scalar tail so plain strings and unescaped
+/// runs advance 8 bytes per iteration on both x86_64 and ARM64.
+#[inline]
+fn find_string_special(bytes: &[u8]) -> Option<usize> {
+    const LO_ONES: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    const QUOTE_SPLAT: u64 = 0x2222_2222_2222_2222;
+    const SLASH_SPLAT: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    const CTRL_SUB: u64 = 0x2020_2020_2020_2020;
+
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        // Byte < 0x20: (word - 0x20..20) borrows into the high bit iff byte < 0x20
+        // (and high bit of original byte was 0, so non-ASCII >= 0x80 is excluded).
+        let ctrl = word.wrapping_sub(CTRL_SUB) & !word & HI_BITS;
+        let q = word ^ QUOTE_SPLAT;
+        let quote = q.wrapping_sub(LO_ONES) & !q & HI_BITS;
+        let s = word ^ SLASH_SPLAT;
+        let slash = s.wrapping_sub(LO_ONES) & !s & HI_BITS;
+        let mask = ctrl | quote | slash;
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl Skip<'_> {
     #[inline]
     fn space(&mut self) {
@@ -541,18 +590,16 @@ impl<'a> Reader<'a> {
     fn string(&mut self) -> Option<String> {
         self.at += 1;
         let start = self.at;
-        // The common string has no escape: one scan for the closing quote.
-        let mut at = start;
-        loop {
-            match *self.bytes.get(at)? {
-                b'"' => {
-                    self.at = at + 1;
-                    return self.slice(start, at).map(String::from);
-                }
-                b'\\' => break,
-                0..=0x1f => return None,
-                _ => at += 1,
+        // The common string has no escape: one SWAR scan for the closing quote.
+        let rel = find_string_special(self.bytes.get(start..)?)?;
+        let mut at = start + rel;
+        match self.bytes[at] {
+            b'"' => {
+                self.at = at + 1;
+                return self.slice(start, at).map(String::from);
             }
+            b'\\' => {}
+            _ => return None,
         }
         let mut out = String::from(self.slice(start, at)?);
         loop {
