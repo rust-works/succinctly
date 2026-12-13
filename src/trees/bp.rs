@@ -5321,7 +5321,7 @@ mod tests {
         }
 
         let words = beyond_i16_l2_words();
-        let num_words = words.len().min(len.div_ceil(64));
+        let num_words = words.len();
         let (l0_min, l0_excess) = build_l0_index(&words, num_words * 64, num_words);
         let num_l1 = num_words.div_ceil(FACTOR_L1);
         let num_l2 = num_l1.div_ceil(FACTOR_L2);
@@ -5342,7 +5342,7 @@ mod tests {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     fn test_neon_l2_matches_scalar_beyond_i16() {
         let words = beyond_i16_l2_words();
-        let num_words = words.len().min(len.div_ceil(64));
+        let num_words = words.len();
         let (l0_min, l0_excess) = build_l0_index(&words, num_words * 64, num_words);
         let num_l1 = num_words.div_ceil(FACTOR_L1);
         let num_l2 = num_l1.div_ceil(FACTOR_L2);
