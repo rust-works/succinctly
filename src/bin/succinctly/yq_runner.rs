@@ -14462,6 +14462,14 @@ fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
     ))
 }
 
+/// Leading filtering navigation split off from a write pipeline (#8244, #8491), together with any
+/// outer synthetic `%key context N` bindings that `#8491` wrapped around the pipe.
+struct FilteringNavSplit<'a> {
+    binds: Vec<(&'a str, &'a Expr)>,
+    nav: Expr,
+    rest: Expr,
+}
+
 /// `expr` as a navigation that may answer several nodes (`.[]`, `..`, `select(c)`, through pipes
 /// and commas) followed by a pipeline that holds a write, split into any outer `%key context`
 /// bindings, the navigation and the rest (#8244, #8491); `None` for any other shape, and for one
@@ -14470,7 +14478,7 @@ fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
 /// Each node the navigation answers is the document the rest runs on, as for a static navigation,
 /// so the written node keeps the presentation it has in the source (a flow sequence stays flow).
 /// The rest is held to the same rules as there.
-fn split_leading_filtering_nav(expr: &Expr) -> Option<(Vec<(&str, &Expr)>, Expr, Expr)> {
+fn split_leading_filtering_nav(expr: &Expr) -> Option<FilteringNavSplit<'_>> {
     let (binds, inner) = peel_yq_key_context_binds(expr);
     if split_leading_static_nav(inner).is_some() {
         return None;
@@ -14493,7 +14501,7 @@ fn split_leading_filtering_nav(expr: &Expr) -> Option<(Vec<(&str, &Expr)>, Expr,
     let nav = pipe_of(&nav);
     let repeats = |part: &Expr| condition_has_effect(part) || calls_a_def(part);
     (!repeats(&nav) && !repeats(&rest) && !binds.iter().any(|(_, source)| repeats(source)))
-        .then_some((binds, nav, rest))
+        .then_some(FilteringNavSplit { binds, nav, rest })
 }
 
 /// `expr`'s plain-pipe stages split after its leading run of stages `is_nav` accepts, when that
@@ -15127,7 +15135,7 @@ fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     if cursor.index().has_aliases() {
         return None;
     }
-    let (binds, nav, rest) = split_leading_filtering_nav(expr)?;
+    let FilteringNavSplit { binds, nav, rest } = split_leading_filtering_nav(expr)?;
     if !writes_only_closed_values(&rest) {
         return None;
     }

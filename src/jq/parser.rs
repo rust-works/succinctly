@@ -556,7 +556,7 @@ fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
 /// fan-out to (#8439, #8491). Cannot be written in a filter, so it shadows no user variable.
 const YQ_KEY_CONTEXT_PREFIX: &str = "%key context ";
 
-/// Whether `var` is a synthetic first-node key-context variable created by [`yq_first_node_key`]
+/// Whether `var` is a synthetic first-node key-context variable created by `yq_first_node_key`
 /// (#8439, #8491).
 pub fn is_yq_key_context_var(var: &str) -> bool {
     var.starts_with(YQ_KEY_CONTEXT_PREFIX)
