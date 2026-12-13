@@ -660,7 +660,7 @@ fn yq_fail_key_context_var(expr: Expr, var: &str) -> Expr {
         Expr::IndexExpr { target, key } => {
             let target = yq_fail_key_context_var(*target, var);
             let matches_var = matches!(
-                &*key,
+                key.as_ref(),
                 Expr::Pipe(stages) if matches!(stages.first(), Some(Expr::Var(v)) if v == var)
             );
             let key = if matches_var {
@@ -8960,24 +8960,25 @@ impl<'a> Parser<'a> {
                             // token; it also applies postfix itself (e.g.
                             // `env.PATH`, `keys[0]`) on whichever `Expr` it
                             // ends up returning.
+                            // A shadowed name may resolve to the user's definition, which
+                            // `wrap_shadowable_call` reads back from the builtin's shape;
+                            // leave that call as written.
+                            let call = if shadow_candidate {
+                                Expr::Builtin(builtin)
+                            } else if self.mode == ParserMode::Yq {
+                                yq_builtin_call(
+                                    builtin,
+                                    self.in_path_arg == 0,
+                                    self.jq_extensions,
+                                    &mut self.yq_key_context_seq,
+                                )
+                            } else {
+                                bind_value_args(builtin)
+                            };
                             self.zero_arity_or_wrong_arity_call(
                                 keyword_start,
                                 shadow_candidate.then_some(name.as_str()),
-                                // A shadowed name may resolve to the user's definition, which
-                                // `wrap_shadowable_call` reads back from the builtin's shape;
-                                // leave that call as written.
-                                if shadow_candidate {
-                                    Expr::Builtin(builtin)
-                                } else if self.mode == ParserMode::Yq {
-                                    yq_builtin_call(
-                                        builtin,
-                                        self.in_path_arg == 0,
-                                        self.jq_extensions,
-                                        &mut self.yq_key_context_seq,
-                                    )
-                                } else {
-                                    bind_value_args(builtin)
-                                },
+                                call,
                             )
                         }
                         // Not recognized as any builtin at all -- ordinary
