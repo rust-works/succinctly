@@ -89759,11 +89759,11 @@ mod deferred_bind_tests_3856 {
     }
 
     /// An entry for a body that reads the node once per element counts as a
-    /// binding from its fill, not its first reuse; a yq evaluation never reads
-    /// one (#4036).
+    /// binding from its fill, not its first reuse, in both jq and yq mode
+    /// (#4036, #8743).
     #[cfg(feature = "std")]
     #[test]
-    fn sharing_entry_is_active_from_its_fill_and_jq_only_4036() {
+    fn sharing_entry_is_active_from_its_fill_4036() {
         let doc = br#"{"a":[1,2]}"#;
         let index = JsonIndex::build(doc);
         let root = index.root(doc);
@@ -89774,13 +89774,16 @@ mod deferred_bind_tests_3856 {
         drop(guard);
         assert!(!embed_table_active(), "the guard's drop empties it");
 
-        // A mode that is not jq neither fills nor reads the entry.
-        let _guard = embed_lazy_push(&root, true);
+        // yq mode shares its first materialization through the lazy entry too (#8743).
+        let guard = embed_lazy_push(&root, true);
+        assert!(!embed_table_active(), "nothing built yet");
         let one = to_owned_cursor::<YqSemantics, _>(&root).unwrap();
+        assert!(embed_table_active(), "filled by the first build");
         let two = to_owned_cursor::<YqSemantics, _>(&root).unwrap();
-        assert!(!one.shares_storage_with(&two));
-        assert!(!embed_table_active());
+        assert!(one.shares_storage_with(&two));
         assert_eq!(one, built);
+        drop(guard);
+        assert!(!embed_table_active(), "the guard's drop empties it");
     }
 
     /// Nested and shadowing entries for one node: the first build fills every
