@@ -2,8 +2,8 @@
 //!
 //! Pinned `yq` v4.53.3 (`go-yaml v3`) rejects `{: ...}` at root, in mapping values,
 //! and on every line after line 0, and accepts it only on 0-indexed line 0 (after
-//! `--header-preprocess`) when preceded by a non-value token (`-`, `[`, `?`, `&a`,
-//! `!t`, or an outer `{`) due to a `go-yaml v3` uninitialized-mark quirk.
+//! `--header-preprocess`) when preceded by a non-value token (`-`, `[`, `,`, `?`,
+//! `&a`, `!t`, or an outer `{`) due to a `go-yaml v3` uninitialized-mark quirk.
 //!
 //! `succinctly yq` intentionally keeps `#4558`'s uniform rejection of implicit
 //! empty-key flow mappings across all lines and containers until `#8838` moves the
@@ -25,18 +25,14 @@ fn run(doc: &str, args: &[&str]) -> Result<String> {
 
 fn assert_rejected(doc: &str, args: &[&str]) -> Result<()> {
     let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", doc, args)?;
-    assert_ne!(
-        code, 0,
-        "expected non-zero exit for {args:?} over {doc:?}, got stdout={stdout:?} stderr={stderr:?}"
-    );
     assert_eq!(
-        stdout, "",
-        "expected empty stdout for {args:?} over {doc:?}"
+        (stdout.as_str(), code),
+        ("", 1),
+        "expected exit 1 with empty stdout for {args:?} over {doc:?}, got stderr={stderr:?}"
     );
-    assert_ne!(
-        stderr.trim(),
-        "",
-        "expected diagnostic on stderr for {args:?} over {doc:?}"
+    assert!(
+        stderr.contains("YAML parse error"),
+        "expected YAML parse error for {args:?} over {doc:?}, got stderr={stderr:?}"
     );
     Ok(())
 }
@@ -136,6 +132,10 @@ fn explicit_empty_key_and_later_colon_keys_still_accepted_8842() -> Result<()> {
         ("{? : x}\n", "{\"\":\"x\"}\n"),
         ("- {? : x}\n", "[{\"\":\"x\"}]\n"),
         ("k: {? : x}\n", "{\"k\":{\"\":\"x\"}}\n"),
+        (
+            "- {? : \"b # c\"}: |2-\n    x\n  c: 1\n",
+            "[{\"\":\"x\",\"c\":1}]\n",
+        ),
         (
             "- {? :\"b # c\"}: |2-\n    x\n  c: 1\n",
             "[{\"\":\"x\",\"c\":1}]\n",
