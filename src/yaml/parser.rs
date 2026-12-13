@@ -6685,6 +6685,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     let end_pos = match self.peek() {
                         Some(b'"') => {
                             self.parse_double_quoted()?;
+                            self.reject_content_after_quoted_value()?;
                             self.reject_deeper_line_after_value()?;
                             self.pos
                         }
@@ -6701,6 +6702,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                                 return Err(self.err_json_strict_single_quote());
                             }
                             self.parse_single_quoted()?;
+                            self.reject_content_after_quoted_value()?;
                             self.reject_deeper_line_after_value()?;
                             self.pos
                         }
@@ -12037,11 +12039,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             let end_pos = match self.peek() {
                                 Some(b'"') => {
                                     self.parse_double_quoted()?;
+                                    self.reject_content_after_quoted_value()?;
                                     self.reject_deeper_line_after_value()?;
                                     self.pos
                                 }
                                 Some(b'\'') => {
                                     self.parse_single_quoted()?;
+                                    self.reject_content_after_quoted_value()?;
                                     self.reject_deeper_line_after_value()?;
                                     self.pos
                                 }
@@ -12154,6 +12158,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     let end_pos = match self.peek() {
                         Some(b'"') => {
                             self.parse_double_quoted()?;
+                            self.reject_content_after_quoted_value()?;
                             self.reject_deeper_line_after_value()?;
                             self.pos
                         }
@@ -12167,6 +12172,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // full scalar-grammar validation (`True` vs `true`).
                         Some(b'\'') => {
                             self.parse_single_quoted()?;
+                            self.reject_content_after_quoted_value()?;
                             self.reject_deeper_line_after_value()?;
                             self.pos
                         }
