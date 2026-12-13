@@ -282,12 +282,6 @@ pub struct ModuleLoader {
     /// The note a `module not found` on [`Self::search_path`] or [`Self::lib_dirs`] carries: jq
     /// cannot expand the `~/` of `~/.jq` or of a `-L` entry with `HOME` unset, and says so (#7608).
     default_note: Option<String>,
-    /// The `-L` entries as given, kept so the directories can be worked out again once the
-    /// program and jq origins are known (#7430): a `~/` and a `$ORIGIN/` entry names no
-    /// directory until then.
-    cli_dirs: Vec<PathBuf>,
-    /// The `JQ_LIBRARY_PATH` directories that exist, in the order listed
-    env_dirs: Vec<PathBuf>,
     /// The directory a relative `search` entry in the main program's own directives is
     /// relative to: the working directory, or the `-f` file's directory (#5338)
     prog_origin: PathBuf,
@@ -2006,8 +2000,13 @@ impl FailureWalk<'_> {
 }
 
 impl ModuleLoader {
-    /// Create a new module loader with the given search paths.
-    pub fn new(library_paths: &[PathBuf]) -> Self {
+    /// Create a new module loader with the given search paths and origins,
+    /// computing `library_dirs` once.
+    pub fn new_with_origins(
+        library_paths: &[PathBuf],
+        prog_origin: Option<&str>,
+        jq_origin: Option<&str>,
+    ) -> Self {
         let mut auto_loaded_defs = Vec::new();
         let mut dot_jq = None;
         let mut dot_jq_path = None;
@@ -2086,6 +2085,9 @@ impl ModuleLoader {
             // [`library_dirs`] adds when no `-L` was given (#7428).
         }
 
+        let prog_origin = prog_origin.map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let jq_origin = jq_origin.map_or_else(|| PathBuf::from("."), PathBuf::from);
+
         // #5327: jq 1.7.1 prepends the current directory to the list of every
         // `import`/`include` that carries no `search` metadata, ahead of the
         // `-L` directories -- for the main program and for a module's own nested
@@ -2094,19 +2096,16 @@ impl ModuleLoader {
         // directory and next to the module, the current directory's wins).
         // `get_search_list` reports the `-L` list alone, so this does
         // not belong in the CLI facts it reads.
-        let cli_dirs = library_paths.to_vec();
-        let lib_dirs = library_dirs(&cli_dirs, &env_dirs, Path::new("."), Path::new("."));
+        let lib_dirs = library_dirs(library_paths, &env_dirs, &prog_origin, &jq_origin);
         let mut search_path = vec![PathBuf::from(".")];
         search_path.extend(lib_dirs.iter().cloned());
 
         Self {
             search_path,
             lib_dirs,
-            default_note: library_note(&cli_dirs),
-            cli_dirs,
-            env_dirs,
-            prog_origin: PathBuf::from("."),
-            jq_origin: PathBuf::from("."),
+            default_note: library_note(library_paths),
+            prog_origin,
+            jq_origin,
             loaded_modules: BTreeMap::new(),
             reachable_calls: BTreeMap::new(),
             auto_loaded_defs,
@@ -2122,23 +2121,10 @@ impl ModuleLoader {
         }
     }
 
-    /// Tell the loader where the program and jq itself live, for the `search` metadata of
-    /// the main program's directives (#5338). Absent values leave the working directory.
-    pub fn set_origins(&mut self, prog_origin: Option<&str>, jq_origin: Option<&str>) {
-        if let Some(dir) = prog_origin {
-            self.prog_origin = PathBuf::from(dir);
-        }
-        if let Some(dir) = jq_origin {
-            self.jq_origin = PathBuf::from(dir);
-        }
-        self.lib_dirs = library_dirs(
-            &self.cli_dirs,
-            &self.env_dirs,
-            &self.prog_origin,
-            &self.jq_origin,
-        );
-        self.search_path = vec![PathBuf::from(".")];
-        self.search_path.extend(self.lib_dirs.iter().cloned());
+    /// Create a new module loader with the given search paths.
+    #[cfg(test)]
+    pub fn new(library_paths: &[PathBuf]) -> Self {
+        Self::new_with_origins(library_paths, None, None)
     }
 
     /// `path` as a [`Target`] for a directive of the main program, or of the module whose
@@ -5470,8 +5456,6 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
         return Ok(exit_codes::SUCCESS);
     }
 
-    jq::cli_context::set_program(program_context(&args));
-
     // Build evaluation context from arguments. A bad --argjson/--slurpfile/
     // --rawfile is jq's own usage error (exit 2, a single `jq: ...` line),
     // not the generic `anyhow`-reported exit 1 every other `Other` failure
@@ -5570,80 +5554,62 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
         }
     };
 
-    // Create module loader and process imports/includes.
-    //
-    // The third compile-error kind, and it left the same way as the parse
-    // failure above (#1473): jq exits 3 for an unresolvable `include`/`import`
-    // (verified against 1.7.1), where routing through `anyhow` gave exit 1 and
-    // a stray `Error: module error` line. Leaving this one behind would make
-    // the runner disagree with itself -- a filter that fails to parse, one
-    // that names an undefined function, and one that includes a missing module
-    // are all "jq could not compile this program".
-    let mut module_loader = ModuleLoader::new(&args.library_path);
-    let program_ctx = program_context(&args);
-    module_loader.set_origins(
-        program_ctx.prog_origin.as_deref(),
-        program_ctx.jq_origin.as_deref(),
-    );
-    let module_lib_dirs = module_loader.lib_dirs().to_vec();
-    let module_lib_note = module_loader.default_note.clone();
-    jq::cli_context::set_module_resolver(move |name| {
-        module_meta_outcome(&module_lib_dirs, module_lib_note.as_deref(), name)
-    });
+    // Create module loader and process imports/includes only when the program
+    // actually uses modules, `~/.jq` exists as a file, or the filter mentions
+    // `modulemeta` / `get_search_list` / `get_jq_origin` / `get_prog_origin`.
+    // In the overwhelmingly common case (a plain jq filter with no imports and
+    // no `~/.jq` file), this avoids `current_dir()`, `canonicalize()`,
+    // `library_dirs()`, and `ModuleLoader` allocation entirely.
+    let needs_module_or_origin = !program.includes.is_empty()
+        || !program.imports.is_empty()
+        || filter_str.contains("modulemeta")
+        || filter_str.contains("get_search_list")
+        || filter_str.contains("get_jq_origin")
+        || filter_str.contains("get_prog_origin")
+        || std::env::var_os("HOME").is_some_and(|h| PathBuf::from(h).join(".jq").is_file());
 
-    // #2395: re-parse the filter once the module-sourced def names are known,
-    // so a `def` arriving through `include` or `~/.jq` can shadow a builtin
-    // exactly as one written in the filter itself already does (#2036).
-    //
-    // The shadow-candidate set is a scan of the text being parsed, so the
-    // parse above -- the only one that can tell us *which* modules to load --
-    // is necessarily blind to their contents. Rather than rewrite the
-    // assembled tree afterwards (which would need a `Builtin` -> name map the
-    // crate does not have, and could not recover `range`'s arity, whose sugar
-    // marker is itself emitted only for a shadow candidate), feed the names
-    // back into a second parse.
-    //
-    // Skipped entirely when no module contributes a name -- including every
-    // filter with no `include` and no `~/.jq`, which is the overwhelmingly
-    // common case and pays nothing.
-    let module_def_names = match module_loader.unqualified_def_names(&program) {
-        Ok(names) => names,
-        Err(e) => {
-            report_module_load_error(&e);
-            return Ok(exit_codes::COMPILE_ERROR);
-        }
-    };
-    let program = if module_def_names.is_empty() {
-        program
+    let (expr, module_loader) = if !needs_module_or_origin {
+        let expr = if filter_str.contains("::") {
+            rewrite_namespaced_calls(program.expr)
+        } else {
+            program.expr
+        };
+        (expr, None)
     } else {
-        // Widening the candidate set cannot make a program stop parsing, so
-        // this second parse succeeds whenever the first did.
-        //
-        // At a name the set newly covers, the parser's dedicated parse still
-        // runs first and, on success, is merely wrapped as a fallback -- no
-        // token is consumed differently and `pos` does not move. The only
-        // other outcome is that the dedicated parse *fails*, and there the
-        // widening is what rescues it: a candidate retries as a generic call
-        // (`retry_shadow_candidate_as_generic_call`) where a non-candidate
-        // propagates the error outright -- meaning the first parse would have
-        // failed at that same site. `SHADOW_RETRY_BUDGET` cannot flip the
-        // conclusion either, since it is charged only at those failing sites,
-        // which are therefore the identical set in both parses.
-        //
-        // The arm below is kept rather than unwrapped anyway: if that
-        // reasoning is ever wrong, falling back to the already-parsed program
-        // costs only this filter's module-sourced shadowing -- exactly the
-        // behavior before this fix -- where an error would reject a filter
-        // that compiles today and that real jq accepts.
-        parse_filter(&module_def_names).unwrap_or(program) // patchcov: coverage tolerate-line reason="unreachable: widening the shadow-candidate set never rejects a program the first parse accepted -- a newly covered name only wraps an already-successful dedicated parse, and a failing one would have propagated its error in the first parse too, so the retry budget is charged at the identical sites in both (#2395)"
-    };
+        let program_ctx = program_context(&args);
+        let mut module_loader = ModuleLoader::new_with_origins(
+            &args.library_path,
+            program_ctx.prog_origin.as_deref(),
+            program_ctx.jq_origin.as_deref(),
+        );
+        jq::cli_context::set_program(program_ctx);
+        let module_lib_dirs = module_loader.lib_dirs().to_vec();
+        let module_lib_note = module_loader.default_note.clone();
+        jq::cli_context::set_module_resolver(move |name| {
+            module_meta_outcome(&module_lib_dirs, module_lib_note.as_deref(), name)
+        });
 
-    let expr = match module_loader.process_program(&program) {
-        Ok(expr) => expr,
-        Err(e) => {
-            report_module_load_error(&e);
-            return Ok(exit_codes::COMPILE_ERROR);
-        }
+        let module_def_names = match module_loader.unqualified_def_names(&program) {
+            Ok(names) => names,
+            Err(e) => {
+                report_module_load_error(&e);
+                return Ok(exit_codes::COMPILE_ERROR);
+            }
+        };
+        let program = if module_def_names.is_empty() {
+            program
+        } else {
+            parse_filter(&module_def_names).unwrap_or(program) // patchcov: coverage tolerate-line reason="unreachable: widening the shadow-candidate set never rejects a program the first parse accepted -- a newly covered name only wraps an already-successful dedicated parse, and a failing one would have propagated its error in the first parse too, so the retry budget is charged at the identical sites in both (#2395)"
+        };
+
+        let expr = match module_loader.process_program(&program) {
+            Ok(expr) => expr,
+            Err(e) => {
+                report_module_load_error(&e);
+                return Ok(exit_codes::COMPILE_ERROR);
+            }
+        };
+        (expr, Some(module_loader))
     };
 
     // Build the $ARGS special variable, only for a program that uses it (#5713): the object
@@ -5718,7 +5684,9 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     // hides every one in a `def` or call argument below it.
     let compile_errors = jq::resolve_all_jq(&mut expr);
     if !compile_errors.is_empty() {
-        report_compile_errors(&compile_errors, &filter_str, &module_loader);
+        let loader = module_loader
+            .unwrap_or_else(|| ModuleLoader::new_with_origins(&args.library_path, None, None));
+        report_compile_errors(&compile_errors, &filter_str, &loader);
         return Ok(exit_codes::COMPILE_ERROR);
     }
     // #5233: a dynamic path target beside a succinctly extension the path-mode

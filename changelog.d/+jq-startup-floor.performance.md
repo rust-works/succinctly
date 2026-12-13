@@ -1,0 +1,1 @@
+- Reduce `succinctly jq` startup floor via a zero-clap single-pass fast path for common jq flags, lazy `ModuleLoader` / single `program_context` initialization, `Cow<'static, str>` `ColorScheme`, and a release main-thread fast path for shallow non-recursive invocations.
