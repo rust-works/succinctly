@@ -68,7 +68,7 @@ RUST_PATHS = ("*.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain*", "clippy.tom
 # manifest counts as theirs; jq-reader-oracle (#7970) does not.
 NESTED_LOCK_PATHS = ("Cargo.toml", "fuzz/Cargo.*", "bench-compare/Cargo.*", "jq-reader-oracle/Cargo.*")
 
-RELEASE_FEATURES = "cli,simd,regex,serde,bench-runner"  # comparison/jq/manifest.toml
+RELEASE_FEATURES = "cli,bench-runner"  # comparison/jq/manifest.toml + bench-runner
 
 # What release.yml's `windows` leg builds (#7388): its target and its `rustflags`. `cargo check` for
 # it needs only the rustup target (`rustup target add x86_64-pc-windows-msvc`), no linker.

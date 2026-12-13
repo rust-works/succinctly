@@ -97,9 +97,10 @@ pub const SUBJECT_GUIDE_LINK: &str =
 pub const SUBJECT_GUIDE_PATH: &str = "`docs/guides/reproducing-the-jq-comparison.md`";
 
 /// Which binary a run measured, as the rest of one sentence (#7385). The harness is the subject
-/// unless `--subject` named another build, and the harness always carries `bench-runner`, which
-/// `env.json`'s feature list leaves out; neither is what the release archives hold unless a
-/// `--subject` build was made with [`RELEASE_FEATURES`]. `guide` is how the caller cites the guide.
+/// unless `--build-subject` or `--subject` provided another build, and the harness always carries
+/// `bench-runner`, which `env.json`'s feature list leaves out; neither is what the release
+/// archives hold unless a separate build was made with [`RELEASE_FEATURES`]. `guide` is how the
+/// caller cites the guide.
 pub fn subject_note(is_harness: bool, features: &str, guide: &str) -> String {
     if is_harness {
         format!(
@@ -109,12 +110,12 @@ pub fn subject_note(is_harness: bool, features: &str, guide: &str) -> String {
         )
     } else if features == RELEASE_FEATURES {
         format!(
-            "a separate build (`{features}`, the features of the release archives) passed with \
-             `--subject`, not the harness (#5570)"
+            "a separate build (`{features}`, the features of the release archives), not the \
+             harness (#5570, #7385)"
         )
     } else {
         format!(
-            "a separate build (`{features}`) passed with `--subject`, not the harness (#5570). \
+            "a separate build (`{features}`), not the harness (#5570). \
              The release archives are built with `{RELEASE_FEATURES}` alone, and no figure here \
              is of that build ({guide})"
         )
@@ -123,10 +124,9 @@ pub fn subject_note(is_harness: bool, features: &str, guide: &str) -> String {
 
 /// A report's "Reproduce" section down to its closing fence: the builds a run needs, then the
 /// command it ran. The harness is built with the features the run measured plus `bench-runner`,
-/// which holds the harness and which the recorded list leaves out: for a valid run those are the
-/// manifest's features, since a run whose build differs from the manifest is marked invalid.
-/// `--features bench-runner` alone, as this section used to say, builds without `simd` and is such
-/// a run. A `--subject` run also builds the subject, with the features it was given.
+/// which holds the harness and which the recorded list leaves out. A `--subject` run also builds
+/// the subject with the features it was given; a `--build-subject` run builds the subject itself,
+/// so no second `cargo build` line is needed.
 pub fn reproduce_section(is_harness: bool, features: &str, command: &str) -> String {
     let harness: Vec<&str> = features
         .split(',')
@@ -137,7 +137,7 @@ pub fn reproduce_section(is_harness: bool, features: &str, command: &str) -> Str
         "\n## Reproduce\n\n```bash\ncargo build --release --features {}\n",
         harness.join(",")
     );
-    if !is_harness {
+    if !is_harness && !command.split_whitespace().any(|t| t == "--build-subject") {
         s.push_str(&format!(
             "cargo build --release --features {features} --target-dir target/subject\n"
         ));
@@ -156,8 +156,8 @@ fn features_of(v: &Value) -> String {
 }
 
 /// A report's count of Rust dependencies, as a sentence. The count is of the manifest's feature
-/// set (`operational::collect` is given it), which is not the release archives'
-/// [`RELEASE_FEATURES`] alone, so it is not called the shipped one.
+/// set (`operational::collect` is given it); reports predating #7385 counted the prior manifest's
+/// features rather than [`RELEASE_FEATURES`] alone.
 pub fn dependencies_note(count: Option<usize>) -> String {
     format!(
         "Rust dependencies of the manifest's feature set (`cargo tree -e normal`): {}.",
@@ -197,10 +197,23 @@ fn subject_brief(runs: &[(String, Value)]) -> String {
                 named.join(",")
             )
         }
+        Some(((_, first), rest))
+            if !harness(first)
+                && features_of(first) == RELEASE_FEATURES
+                && rest
+                    .iter()
+                    .all(|(_, v)| !harness(v) && features_of(v) == RELEASE_FEATURES) =>
+        {
+            format!(
+                "The measured binary is a separate `{RELEASE_FEATURES}` build (the release \
+                 archives' feature set, without `bench-runner`): \
+                 [docs/compare/jq.md](docs/compare/jq.md)."
+            )
+        }
         _ => format!(
-            "Which binary each platform measured (the comparison harness's own build, or one \
-             passed with `--subject`; the release archives are built with `{RELEASE_FEATURES}`): \
-             [docs/compare/jq.md](docs/compare/jq.md)."
+            "Which binary each platform measured (the comparison harness's own build, or a \
+             separate build via `--build-subject` / `--subject`; the release archives are built \
+             with `{RELEASE_FEATURES}`): [docs/compare/jq.md](docs/compare/jq.md)."
         ),
     }
 }
@@ -398,7 +411,7 @@ pub fn perf_block(platform: &str, v: &Value) -> String {
         if harness {
             "the harness itself"
         } else {
-            "a separate build passed with `--subject`, not the harness"
+            "a separate build (not the harness)"
         },
         // Absent from a run that predates #7321, whose rows timed the unstripped build.
         if v["env"]["timed_binary_stripped"].as_bool() == Some(true) {
@@ -921,20 +934,20 @@ mod tests {
         v["env"]["subject_is_harness"] = json!(false);
         let separate = perf_block("p", &v);
         assert!(separate.contains(
-            "a separate build passed with `--subject`, not the harness, built with `cli,simd`. \
+            "a separate build (not the harness), built with `cli,simd`. \
              The release archives are built with `cli` alone"
         ));
         assert!(!separate.contains("bench-runner"), "{separate}");
-        // A `--subject` build with the release's own features is what ships: no caveat.
+        // A separate build with the release's own features is what ships: no caveat.
         v["env"]["succinctly_features"] = json!(["cli"]);
         let shipped = perf_block("p", &v);
-        assert!(shipped.contains("not the harness, built with `cli`.\n"));
+        assert!(shipped.contains("a separate build (not the harness), built with `cli`.\n"));
         assert!(!shipped.contains("release archives are built"), "{shipped}");
     }
 
     /// The index and every report say which binary the figures are of (#7385): the harness
     /// carries `bench-runner`, which `env.json`'s feature list does not name, and neither it nor
-    /// a `--subject` build with other features is what the release archives hold.
+    /// a separate build with other features is what the release archives hold.
     #[test]
     fn the_index_and_the_report_line_name_the_measured_binary() {
         let harness = subject_note(true, "cli,simd,regex,serde", "G");
@@ -946,11 +959,11 @@ mod tests {
         );
         assert_eq!(
             subject_note(false, "cli", "G"),
-            "a separate build (`cli`, the features of the release archives) passed with \
-             `--subject`, not the harness (#5570)"
+            "a separate build (`cli`, the features of the release archives), not the harness \
+             (#5570, #7385)"
         );
         let other = subject_note(false, "cli,simd,regex,serde", "G");
-        assert!(other.starts_with("a separate build (`cli,simd,regex,serde`) passed with"));
+        assert!(other.starts_with("a separate build (`cli,simd,regex,serde`), not the harness"));
         assert!(
             other.ends_with("no figure here is of that build (G)"),
             "{other}"
@@ -987,8 +1000,29 @@ mod tests {
         let mut separate = perf_run();
         separate["env"]["subject_is_harness"] = json!(false);
         let differing = [("a".to_string(), perf_run()), ("b".to_string(), separate)];
-        assert!(summary_block(&differing).contains("Which binary each platform measured"));
-        assert!(!summary_block(&differing).contains("The measured binary is"));
+        let mixed_summary = summary_block(&differing);
+        assert!(mixed_summary.contains("Which binary each platform measured"));
+        assert!(mixed_summary.contains("`--build-subject` / `--subject`"));
+        assert!(!mixed_summary.contains("The measured binary is"));
+
+        // When every platform measured a separate `cli` build (the release archives' features),
+        // the root blocks say so in one sentence without the harness caveat (#7385).
+        let mut shipped_a = perf_run();
+        shipped_a["env"]["subject_is_harness"] = json!(false);
+        shipped_a["env"]["succinctly_features"] = json!(["cli"]);
+        let shipped_b = shipped_a.clone();
+        let shipped_runs = [("a".to_string(), shipped_a), ("b".to_string(), shipped_b)];
+        let shipped_brief = "The measured binary is a separate `cli` build (the release archives' \
+                             feature set, without `bench-runner`): \
+                             [docs/compare/jq.md](docs/compare/jq.md).";
+        assert!(
+            summary_block(&shipped_runs).contains(&format!("do not edit.\n\n{shipped_brief}\n\n|"))
+        );
+        assert!(identity_block(&shipped_runs).ends_with(shipped_brief));
+        assert!(index(&shipped_runs).contains(&format!(
+            "**Measured binary** (every platform): {}.\n\n| Platform |",
+            subject_note(false, "cli", SUBJECT_GUIDE_LINK)
+        )));
     }
 
     /// The generated text states the release's features, so it must follow `release.yml`; and
@@ -1025,26 +1059,51 @@ mod tests {
         )
     }
 
-    /// The "Reproduce" section builds what the run measured: the features it recorded, which a
-    /// valid run shares with the manifest, plus `bench-runner` for the harness. `bench-runner`
-    /// alone has no `simd`, so the run it gives differs from the manifest and is marked invalid.
+    /// The "Reproduce" section builds what the run measured: `manifest.toml`'s features match
+    /// `release.yml`'s (`RELEASE_FEATURES`), plus `bench-runner` for the harness (#7385).
     #[test]
     fn the_reproduce_section_builds_the_measured_features() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let (manifest, _) = super::super::manifest::Manifest::load(root).unwrap();
         let features = manifest.succinctly.features.as_str();
-        assert!(features.split(',').any(|f| f == "simd"), "{features}");
+        assert_eq!(features, RELEASE_FEATURES);
         assert_eq!(
-            reproduce_section(true, features, "./target/release/succinctly dev compare jq --full"),
-            format!(
-                "\n## Reproduce\n\n```bash\ncargo build --release --features {features},bench-runner\n\
-                 ./target/release/succinctly dev compare jq --full\n```\n"
-            )
+            reproduce_section(
+                true,
+                "cli,simd,regex,serde",
+                "./target/release/succinctly dev compare jq --full"
+            ),
+            "\n## Reproduce\n\n```bash\ncargo build --release --features cli,simd,regex,serde,bench-runner\n\
+             ./target/release/succinctly dev compare jq --full\n```\n"
         );
         assert_eq!(
-            reproduce_section(false, "cli", "C"),
+            reproduce_section(false, features, "C"),
             "\n## Reproduce\n\n```bash\ncargo build --release --features cli,bench-runner\n\
              cargo build --release --features cli --target-dir target/subject\nC\n```\n"
+        );
+        // `--build-subject` builds the subject itself, so no redundant second `cargo build` line.
+        assert_eq!(
+            reproduce_section(
+                false,
+                features,
+                "./target/release/succinctly dev compare jq --full --build-subject"
+            ),
+            "\n## Reproduce\n\n```bash\ncargo build --release --features cli,bench-runner\n\
+             ./target/release/succinctly dev compare jq --full --build-subject\n```\n"
+        );
+        // Only a standalone `--build-subject` token skips the manual subject build line: a
+        // `--subject` path that happens to contain the substring still keeps it.
+        assert_eq!(
+            reproduce_section(
+                false,
+                features,
+                "./target/release/succinctly dev compare jq --full \
+                 --subject target/--build-subject/succinctly --subject-features cli"
+            ),
+            "\n## Reproduce\n\n```bash\ncargo build --release --features cli,bench-runner\n\
+             cargo build --release --features cli --target-dir target/subject\n\
+             ./target/release/succinctly dev compare jq --full \
+             --subject target/--build-subject/succinctly --subject-features cli\n```\n"
         );
         // Never `bench-runner` twice, and never an empty feature before it.
         assert!(reproduce_section(true, "cli,bench-runner", "C")
@@ -1057,6 +1116,8 @@ mod tests {
         );
         v["env"]["subject_is_harness"] = json!(false);
         assert!(reproduce_section_of(&v).contains("--target-dir target/subject\n"));
+        v["command"] = json!("./target/release/succinctly dev compare jq --full --build-subject");
+        assert!(!reproduce_section_of(&v).contains("--target-dir target/subject"));
 
         assert_eq!(
             dependencies_note(Some(52)),

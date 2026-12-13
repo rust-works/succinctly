@@ -1015,7 +1015,7 @@ A change that adopts jq 1.8.2 also needs CI's full ledger comparison, on Linux. 
 gate (#7613) catches unlisted divergences locally across `smoke`, `features`, `cli`, `input` and `differential`, while
 `fuzz`, `robustness` and Linux-only entries still require the full `Ledger drift` run (historically #7583 and #7584 failed
 in CI before `ledger-unlisted` existed). Before handing the branch over, run CI's Compare step on a Linux box, against source builds of
-both jq versions (`scripts/compare-jq-build.sh`) and a `cli,simd,regex,serde,bench-runner` release build:
+both jq versions (`scripts/compare-jq-build.sh`) and a `cli,bench-runner` release build:
 
 ```bash
 ./target/release/succinctly dev compare jq --quick --dimension smoke --dimension features --dimension cli \

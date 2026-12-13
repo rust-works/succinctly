@@ -4,8 +4,8 @@ Inputs for `succinctly dev compare jq` (#5409). The harness never uses the `jq` 
 
 ```bash
 scripts/compare-jq-build.sh 1.7.1                     # sha256-verified source build into target/compare/
-cargo build --release --features cli,simd,regex,serde,bench-runner
-./target/release/succinctly dev compare jq --quick    # or --full; --build-jq builds the reference if missing
+cargo build --release --features cli,bench-runner
+./target/release/succinctly dev compare jq --quick    # or --full --build-subject; --build-jq builds the reference if missing
 ```
 
 `--ledger-only` runs just the probes the ledger (`divergences/`) lists for this OS and exits 1 on an entry that no longer
@@ -37,8 +37,8 @@ Writes `env.json`, `results.json` (schema-versioned) and `report.md` to `data/co
 Reproducing the committed per-platform reports (what makes a run valid, running every platform at one commit, the
 scripted EC2 pipeline in `scripts/compare-ec2/`, merging with `--render-docs`) is
 [docs/guides/reproducing-the-jq-comparison.md](../../docs/guides/reproducing-the-jq-comparison.md).
-A dirty tree, battery power, a non-release build or a feature set that differs from `manifest.toml`
-marks the run **INVALID** in the report. A query whose output or exit status differs from jq's is
+A dirty tree, battery power, a non-release build, measuring the harness itself (without `--build-subject` or
+`--subject`) or a feature set that differs from `manifest.toml` marks the run **INVALID** in the report. A query whose output or exit status differs from jq's is
 reported as a correctness row and gets no timing; the command exits 1 on it.
 
 | File                  | Role                                                     |
@@ -104,20 +104,21 @@ core, and licence / `no_std` / CI-runner facts read from the repository. `--buil
 # Re-run the deterministic dimensions and spot-check 5 timing rows against a recorded run (exit 1 on any difference)
 ./target/release/succinctly dev compare jq --verify docs/compare/jq-<platform>.json
 # Regenerate the committed report from a complete, valid run on a clean checkout (refused otherwise)
-./target/release/succinctly dev compare jq --quick --write-docs
+./target/release/succinctly dev compare jq --full --build-subject --write-docs
 ```
 
 The harness needs `bench-runner`, which the shipped CLI does not carry. On Unix it no longer pulls in `ctrlc`, which linked Foundation on macOS and cost every timed process about 1 ms on an Apple M4 Pro (#5551, #7385).
-By default the harness measures itself, so the committed reports are of a `cli,simd,regex,serde` build plus `bench-runner`, where the release archives are built with `cli` alone (#7385).
-To measure a build without the harness instead, build it separately and pass it in; the report records that the timed binary is not the harness:
+`manifest.toml` pins `[succinctly] features = "cli"`, matching what `.github/workflows/release.yml` ships (#7385).
+Pass `--build-subject` to have the harness build that separate `cli` binary into `target/subject/` and measure it, or build it yourself and pass it with `--subject`:
 
 ```bash
-cargo build --release --features cli,simd,regex,serde --target-dir target/subject
-./target/release/succinctly dev compare jq --quick --subject target/subject/release/succinctly --subject-features cli,simd,regex,serde
+cargo build --release --locked --features cli --target-dir target/subject
+./target/release/succinctly dev compare jq --full --subject target/subject/release/succinctly --subject-features cli
 ```
 
-That subject has the manifest's features, so the run is valid; it is still not the release build.
-`--features cli` with `--subject-features cli` measures what `release.yml` builds, and the run is then marked **INVALID** for differing from `manifest.toml`, so `--write-docs` refuses it.
+Either form measures the release-shaped `cli` binary without `bench-runner` and produces a valid run that `--write-docs` accepts.
+Running without `--build-subject` or `--subject` measures the harness itself (`"subject_is_harness": true`), which is marked **INVALID** so `--write-docs` refuses to publish harness-binary figures (`--quick`, `--ledger-only` and `--verify` still run as before).
+The currently committed reports in `docs/compare/` predate this switch and remain from the prior harness run (`cli,simd,regex,serde` plus `bench-runner`) until the next full multi-platform re-run.
 [Which binary a run measures](../../docs/guides/reproducing-the-jq-comparison.md#which-binary-a-run-measures) lists what is known to differ between the builds.
 
 `--write-docs` writes `docs/compare/jq-<platform>.{md,json}` and the index `docs/compare/jq.md`, and regenerates the `<!-- compare:jq-<platform> -->` block of `docs/benchmarks/jq.md` from that json.

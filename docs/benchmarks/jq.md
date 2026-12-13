@@ -63,13 +63,14 @@ They compare against the `jq` on `PATH`; `dev bench jq --jq target/compare/jq-1.
 The *Harness comparison* blocks come from `succinctly dev compare jq` instead ([comparison/jq/README.md](../../comparison/jq/README.md)). It builds jq 1.7.1 and 1.8.2 from source, interleaves the tools within each repetition, and times a row only when the outputs are identical. `--write-docs` regenerates a platform's block with its report, and `--render-docs` re-renders every block from the committed runs without measuring anything:
 
 ```bash
-cargo build --release --features cli,simd,regex,serde,bench-runner
-# clean checkout, idle machine, on AC power; --build-jq builds the pinned jqs on first use
-./target/release/succinctly dev compare jq --quick --build-jq --write-docs
-# or time a build without the harness (`bench-runner`) instead, passed as the subject (#5551)
-cargo build --release --features cli,simd,regex,serde --target-dir target/subject
-./target/release/succinctly dev compare jq --quick --build-jq --write-docs \
-  --subject target/subject/release/succinctly --subject-features cli,simd,regex,serde
+cargo build --release --features cli,bench-runner
+# clean checkout, idle machine, on AC power; --build-subject builds the release `cli` binary into target/subject,
+# and --build-jq builds the pinned jqs on first use
+./target/release/succinctly dev compare jq --full --build-subject --build-jq --write-docs
+# or build the release `cli` subject separately and pass it explicitly (#5551, #7385)
+cargo build --release --locked --features cli --target-dir target/subject
+./target/release/succinctly dev compare jq --full --build-jq --write-docs \
+  --subject target/subject/release/succinctly --subject-features cli
 ```
 
 Each block names the binary it timed. All three committed blocks timed the harness's own build (`cli,simd,regex,serde` plus `bench-runner`), and none measured the binary of a release archive, which `release.yml` builds with `cli` alone: [Which binary a run measures](../guides/reproducing-the-jq-comparison.md#which-binary-a-run-measures) says what differs and how to measure another build. `--write-docs` refuses, before measuring anything, on a machine whose CPU is not the one named on the `**CPU**:` line of the section holding its platform's block: the M1 Max and the M4 Pro are both `macos-aarch64`.

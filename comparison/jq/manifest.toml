@@ -23,10 +23,12 @@ role = "secondary"
 source_url = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz"
 source_sha256 = "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af"
 
-# The build under test. `--all-features` is not a superset build (CLAUDE.md, #3006).
+# The build under test: matches `.github/workflows/release.yml` (#7385), so the harness carries
+# `bench-runner` while measuring a separate subject binary built with these features
+# (`--build-subject` or `--subject`). `--all-features` is not a superset build (CLAUDE.md, #3006).
 [succinctly]
 profile = "release"
-features = "cli,simd,regex,serde"
+features = "cli"
 
 [corpus]
 manifest = "tests/data/bench-corpus/manifest.json"
