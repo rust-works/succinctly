@@ -19003,7 +19003,13 @@ fn stream_branch_results<C: DocumentCursor + Copy>(
     if let [only] = branches {
         return BranchResults::One(Some(eval(only)));
     }
-    let mut results: Vec<_> = branches.iter().map(|branch| eval(branch)).collect();
+    // #8522: settle any `LazySeq` branch (such as `map(...)`) before checking `is_failure()`
+    // so a later branch that raises while draining (`a, map(.x.y)`) suppresses earlier branches
+    // of the same document too, matching yq without touching the single-branch hot path above.
+    let mut results: Vec<_> = branches
+        .iter()
+        .map(|branch| eval(branch).settle_lazy_seq())
+        .collect();
     if let Some(at) = results.iter().position(GenericResult::is_failure) {
         results = vec![results.swap_remove(at)];
     }
@@ -23594,9 +23600,40 @@ mod tests {
             (true, Terminator::Nul, "\n---\n"),
         ] {
             // A render that writes nothing (or only empty strings) emits no separator and leaves
-            // `doc_streamed` unchanged.
+            // `doc_streamed` unchanged whether it started `true` or `false`.
+            for initial_streamed in [false, true] {
+                let mut out = Vec::new();
+                let mut doc_streamed = initial_streamed;
+                stream_maybe_colored(
+                    &mut out,
+                    use_color,
+                    terminator,
+                    Some(DocSeparatorArgs {
+                        doc_streamed: &mut doc_streamed,
+                        no_doc: false,
+                    }),
+                    ColorSyntax::Yaml,
+                    |sink| {
+                        sink.write_str("").map_err(StreamFailure::from)?;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    out.is_empty(),
+                    "no-output render wrote separator ({use_color}, {terminator:?}, {initial_streamed}): {out:?}"
+                );
+                assert_eq!(
+                    doc_streamed, initial_streamed,
+                    "no-output render mutated doc_streamed ({use_color}, {terminator:?})"
+                );
+            }
+
+            // A render that emits an empty first document settles `doc_streamed` to `true`
+            // without writing a leading separator.
             let mut out = Vec::new();
-            let mut doc_streamed = true;
+            let mut doc_streamed = false;
             stream_maybe_colored(
                 &mut out,
                 use_color,
@@ -23608,14 +23645,20 @@ mod tests {
                 ColorSyntax::Yaml,
                 |sink| {
                     sink.write_str("").map_err(StreamFailure::from)?;
-                    Ok(())
+                    sink.write_result_terminator(terminator)
+                        .map_err(StreamFailure::from)
                 },
             )
             .unwrap()
             .unwrap();
             assert!(
-                out.is_empty(),
-                "no-output render wrote separator ({use_color}, {terminator:?}): {out:?}"
+                doc_streamed,
+                "first empty result did not set doc_streamed ({use_color}, {terminator:?})"
+            );
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                terminator.as_str(),
+                "({use_color}, {terminator:?})"
             );
 
             // A render that emits an empty result settles the separator on its terminator.

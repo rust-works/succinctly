@@ -102,6 +102,24 @@ fn a_lazy_map_that_raises_writes_no_separator_8522() -> Result<()> {
         }
     }
 
+    // `-o=json -C` also prints only the surviving first document with color intact.
+    let (json_colored_ok, _, ok_code) =
+        run_yq_stdin_with_stderr("map(.a.b)", "- a: {b: 1}\n", &["-o=json", "-C"])?;
+    assert_eq!(ok_code, 0);
+    assert!(
+        json_colored_ok.contains('\u{1b}'),
+        "expected ANSI color in {json_colored_ok:?}"
+    );
+    for input in [fail_first, fail_second] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr("map(.a.b)", input, &["-o=json", "-C"])?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (json_colored_ok.as_str(), 1),
+            "stderr={stderr:?}"
+        );
+    }
+
     // `.[] | .a.b` over a multi-element failing second document also stops before writing `---`
     // or the surviving first element of doc 2 (yq v4.53.3 evaluates doc 2 before printing).
     for &(flags, expected) in &[(&[][..], "1\n"), (&["-C"], "1\n"), (&["-0"], "1\0")] {
@@ -160,8 +178,9 @@ fn a_lazy_map_under_on_error_continue_writes_no_stray_separator_8522() -> Result
     Ok(())
 }
 
-/// A comma expression whose lazy branch raises on doc 2 writes no stray `---` and stops before
-/// later branches of that document, matching yq v4.53.3 across YAML and JSON output.
+/// A comma expression whose lazy branch raises on doc 2 writes no stray `---` and suppresses
+/// all branches of that document regardless of branch order, matching yq v4.53.3 across YAML
+/// and JSON output.
 #[test]
 fn a_comma_with_failing_lazy_branch_writes_no_separator_8522() -> Result<()> {
     let input = "- a: {b: 1}\n---\n- a: [1, 2]\n";
@@ -172,6 +191,29 @@ fn a_comma_with_failing_lazy_branch_writes_no_separator_8522() -> Result<()> {
     let (stdout, _, code) =
         run_yq_stdin_with_stderr("map(.a.b), .[0].a", input, &["-o=json", "-I=0"])?;
     assert_eq!((stdout.as_str(), code), ("[1]\n{\"b\":1}\n", 1));
+
+    // Symmetric order: an earlier succeeding branch must not print (or write `---`) when a later
+    // lazy `map` branch raises on the same document.
+    let (stdout, _, code) = run_yq_stdin_with_stderr(".[0].a, map(.a.b)", input, &[])?;
+    assert_eq!((stdout.as_str(), code), ("{b: 1}\n- 1\n", 1));
+
+    let (stdout, _, code) = run_yq_stdin_with_stderr(".[0].a, map(.a.b)", input, &["-C"])?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        (
+            "{\u{1b}[36mb\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m}\n-\u{1b}[95m 1\u{1b}[0m\n",
+            1
+        )
+    );
+
+    let (stdout, _, code) =
+        run_yq_stdin_with_stderr(".[0].a, map(.a.b)", input, &["-o=json", "-I=0"])?;
+    assert_eq!((stdout.as_str(), code), ("{\"b\":1}\n[1]\n", 1));
+
+    // A node-only `LazySeq` (`reverse`) alongside a failing `map` exercises both arms of
+    // `LazySeq::settle_atomic`.
+    let (stdout, _, code) = run_yq_stdin_with_stderr("reverse, map(.a.b)", input, &[])?;
+    assert_eq!((stdout.as_str(), code), ("- a: {b: 1}\n- 1\n", 1));
 
     let (stdout, _, code) = run_yq_stdin_with_stderr("select(false), map(.a.b)", input, &[])?;
     assert_eq!((stdout.as_str(), code), ("- 1\n", 1));
@@ -212,19 +254,36 @@ fn empty_scalar_and_empty_document_still_get_separators_8522() -> Result<()> {
         );
     }
 
+    for filter in [".", "select(true)"] {
+        for &(flags, expected) in &[
+            (&[][..], "a: 1\n---\n\n"),
+            (
+                &["-C"],
+                "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\n---\n\n",
+            ),
+            (&["-0"], "a: 1\0\n---\n\0"),
+            (
+                &["-0", "-C"],
+                "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0\n---\n\0",
+            ),
+        ] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\n---\n\n", flags)?;
+            assert_eq!(
+                (stdout.as_str(), code),
+                (expected, 0),
+                "filter={filter}, flags={flags:?}, stderr={stderr:?}"
+            );
+        }
+    }
+
+    // Evaluated header-only document exercises `ColorSink::end_header_only_result`.
     for &(flags, expected) in &[
-        (&[][..], "a: 1\n---\n\n"),
-        (
-            &["-C"],
-            "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\n---\n\n",
-        ),
-        (&["-0"], "a: 1\0\n---\n\0"),
-        (
-            &["-0", "-C"],
-            "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0\n---\n\0",
-        ),
+        (&[][..], "# c\n"),
+        (&["-C"], "\u{1b}[90m# c\n\u{1b}[0m"),
+        (&["-0"], "# c\0"),
+        (&["-0", "-C"], "\u{1b}[90m# c\n\u{1b}[0m\0"),
     ] {
-        let (stdout, stderr, code) = run_yq_stdin_with_stderr(".", "a: 1\n---\n\n", flags)?;
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr("select(true)", "# c\n", flags)?;
         assert_eq!(
             (stdout.as_str(), code),
             (expected, 0),
