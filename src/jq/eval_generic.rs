@@ -27916,6 +27916,14 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
             }
         })
     };
+    // #2650: the source reads under the read-only absent-key rule and the body
+    // does not; see `eval::yq_as_source_scope`. #8495: also restore the ambient
+    // detached-origin flag before running the body, combined into one guard.
+    // Captured before `defer` so a bind entered under a detached origin (such
+    // as a root slice followed by an alias dereference that temporarily
+    // re-attaches while evaluating the source) stays eager and keeps
+    // `TrackedVar::detached_origin` (#8743).
+    let previous = node_origin::capture_as_scope::<S>();
     let defer = |bound: &V::Cursor, decode_failed: bool| {
         defer_binds_enabled()
             && may_defer_bind(
@@ -27924,15 +27932,14 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                 decode_failed,
                 || !reads_var.reads,
                 // Asked only once `reads_var.reads` is true.
-                || !(S::TAG == EvalTag::Yq && ambient_origin_detached()) && body_reads().is_some(),
+                || {
+                    !(S::TAG == EvalTag::Yq && ((previous & 2) != 0 || ambient_origin_detached()))
+                        && body_reads().is_some()
+                },
             )
     };
     let bound_any = core::cell::Cell::new(false);
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
-    // #2650: the source reads under the read-only absent-key rule and the body
-    // does not; see `eval::yq_as_source_scope`. #8495: also restore the ambient
-    // detached-origin flag before running the body, combined into one guard.
-    let previous = node_origin::capture_as_scope::<S>();
     let source_scope = super::eval::yq_as_source_scope::<S>();
     let flow = fanout_arg_each_generic_deferring::<S, V, _>(
         expr,
@@ -89973,6 +89980,8 @@ mod deferred_bind_tests_3856 {
             "[]\n",
             "{}\n",
             "a: &x [1, 2]\nb: *x\n",
+            "a:\n  - x: 1\nb: 2\n",
+            "- &x\n  p:\n    q: 1\n- *x\n",
             "# doc head\na: 1 # inline\nb:\n  c: [p, q]\n",
         ];
         let filters = [
@@ -90014,6 +90023,11 @@ mod deferred_bind_tests_3856 {
             ". as $d | [$d] | .[0] | path",
             ". as $d | ($d.a // 1) | path",
             ". as $d | select(.a == $d.a) | path",
+            ". as $d | .a[] | $d.b as $x | key | path",
+            ". as $d | .a[] | (($d.b == 2) as $ok | key | path)",
+            ". as $d | .a[] | select($d.b == 2 and (key | path) == [\"a\", \"0\"])",
+            ". as $d | .a[] | ($d.b as $x | (. + {}) | path)",
+            ".[1:2][0] | .p as $d | $d | document_index",
             ". as $d | .a = 9",
             ". as $d | .a = 9 | $d",
             ". as $d | .a = $d.b",

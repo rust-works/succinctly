@@ -552,11 +552,13 @@ fn walk_pipe(stages: &[Expr], var: &str, st: State, piped: bool) -> Option<State
         }
         // A position/metadata read after a non-navigational stage enters
         // `eval_owned_identity_pipe`, which evaluates over `OwnedValue` with
-        // no cursor.
+        // no cursor; likewise, `$var` appearing at or after `last_pos` can be
+        // handed to `eval_owned_identity_pipe` via `try_path_context_absent_sink`.
         if let Some(last_pos) = stages.iter().rposition(reads_yq_position_or_metadata) {
             if !stages[..last_pos]
                 .iter()
                 .all(|s| is_yq_deferred_cursor_nav(s, var))
+                || stages[last_pos..].iter().any(|s| mentions_var(s, var))
             {
                 return None;
             }
@@ -1040,6 +1042,19 @@ mod tests {
         assert_eq!(yq_reads(". as $d | [$d] | .[0] | path"), None);
         assert_eq!(yq_reads(". as $d | ($d.a // 1) | path"), None);
         assert_eq!(yq_reads(". as $d | select(.a == $d.a) | path"), None);
+        assert_eq!(yq_reads(". as $d | .a[] | $d.b as $x | key | path"), None);
+        assert_eq!(
+            yq_reads(". as $d | .a[] | (($d.b == 2) as $ok | key | path)"),
+            None
+        );
+        assert_eq!(
+            yq_reads(". as $d | .a[] | select($d.b == 2 and (key | path) == [\"a\", \"0\"])"),
+            None
+        );
+        assert_eq!(
+            yq_reads(". as $d | .a[] | ($d.b as $x | (. + {}) | path)"),
+            None
+        );
         assert_eq!(
             yq_reads(". as $d | (select(false), select(false)) | $d"),
             None

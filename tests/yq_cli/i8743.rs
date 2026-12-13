@@ -186,6 +186,10 @@ fn yq_lazy_root_binding_eval_all_shapes_8743() -> Result<()> {
     for (filter, expected) in [
         (". as $d | $d", "{\"a\":1,\"b\":2}\n{\"a\":3,\"c\":4}\n"),
         (
+            ". as $d | select(false) | $d",
+            "{\"a\":1,\"b\":2}\n{\"a\":3,\"c\":4}\n",
+        ),
+        (
             ". as $item ireduce ({}; . * $item)",
             "{\"a\":3,\"b\":2,\"c\":4}\n",
         ),
@@ -193,5 +197,52 @@ fn yq_lazy_root_binding_eval_all_shapes_8743() -> Result<()> {
         let (out, code) = run_yq_stdin(filter, MULTI, args)?;
         assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
     }
+    Ok(())
+}
+
+#[test]
+fn yq_lazy_root_binding_absent_path_and_reattached_alias_edge_cases_8743() -> Result<()> {
+    // Review regression 1: `$var` at or after a position-reading stage in a pipe
+    // that may enter `eval_owned_identity_pipe` via `try_path_context_absent_sink`.
+    let nested = "a:\n  - x: 1\nb: 2\n";
+    let json_args = &["-o=json", "-I=0"];
+    for (filter, expected) in [
+        (
+            ". as $d | .a[] | $d.b as $x | key | path",
+            "[\"a\",\"0\"]\n",
+        ),
+        (
+            ". as $d | .a[] | (($d.b == 2) as $ok | key | path)",
+            "[\"a\",\"0\"]\n",
+        ),
+        (
+            ". as $d | .a[] | select($d.b == 2 and (key | path) == [\"a\", \"0\"])",
+            "",
+        ),
+        (
+            ". as $d | .a[] | ($d.b as $x | (. + {}) | path)",
+            "[\"a\",0]\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, nested, json_args)?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
+    }
+
+    // Review regression 2: detached root slice followed by an alias dereference
+    // whose bind temporarily re-attaches origin while evaluating its source.
+    let multi_alias = "- &x\n  p:\n    q: 1\n- *x\n---\n- &y\n  p:\n    q: 2\n- *y\n";
+    let (out, code) = run_yq_stdin(
+        ".[1:2][0] | .p as $d | $d | document_index",
+        multi_alias,
+        &[],
+    )?;
+    assert_eq!((out.as_str(), code), ("0\n---\n1\n", 0));
+
+    let (out, code) = run_yq_stdin(
+        ".[1:2][0] | .p as $d | $d | document_index",
+        multi_alias,
+        json_args,
+    )?;
+    assert_eq!((out.as_str(), code), ("0\n1\n", 0));
     Ok(())
 }
