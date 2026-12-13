@@ -8,12 +8,12 @@ Semi-index for JSON documents. Builds a structural index (19-38% of the input, s
 
 `JsonIndex` scans a JSON document once, producing:
 
-| Component                  | Purpose                          | Size                                     |
-|----------------------------|----------------------------------|------------------------------------------|
-| Interest Bits (IB)         | Mark structural byte positions   | 12.5% of input (one bit per byte)        |
-| IB rank (`ib_rank`)        | O(1) rank/select on IB           | 6.25% of input (a `u32` per 64-bit word) |
-| Balanced Parentheses (BP)  | Encode tree structure            | 2 bits per node (a key or a value)       |
-| BP directories             | O(1) navigation on BP            | ~58% of the BP bits                      |
+| Component                 | Purpose                        | Size                                     |
+|---------------------------|--------------------------------|------------------------------------------|
+| Interest Bits (IB)        | Mark structural byte positions | 12.5% of input (one bit per byte)        |
+| IB rank (`ib_rank`)       | O(1) rank/select on IB         | 6.25% of input (a `u32` per 64-bit word) |
+| Balanced Parentheses (BP) | Encode tree structure          | 2 bits per node (a key or a value)       |
+| BP directories            | O(1) navigation on BP          | ~58% of the BP bits                      |
 
 The whole index is 18.75% of the input plus about 0.4 bytes per node: 19-38% on the generator's
 patterns, more the denser the nodes.
@@ -42,11 +42,11 @@ Based on [Mytkowicz et al. 2014](https://dl.acm.org/doi/10.1145/2597917.2597946)
 
 Before the state machine runs, SIMD identifies structural characters in parallel:
 
-| Platform | Width              | Throughput                             |
-|----------|--------------------|----------------------------------------|
-| AVX2     | 32 bytes/iteration | ~880 MiB/s                             |
-| SSE2     | 32 bytes/iteration | —                                      |
-| NEON     | 16 bytes/iteration | —                                      |
+| Platform | Width              | Throughput                         |
+|----------|--------------------|------------------------------------|
+| AVX2     | 64 bytes/iteration | ~880+ MiB/s (PCLMULQDQ prefix-XOR) |
+| SSE2     | 32 bytes/iteration | -                                  |
+| NEON     | 64 bytes/iteration | -                                  |
 
 Based on [simdjson](https://arxiv.org/abs/1902.08318) (Langdale & Lemire 2019).
 
@@ -67,6 +67,30 @@ no faster than the scalar PFSM builder. On a Ryzen 9 7950X the shared kernel is 
 Both instruction sets read the three masks as two 16-byte halves, and a run of blocks
 inside a string is skipped with one write for the whole run. Together those make the AVX2
 kernel 9-18% faster than #7299's on every generated pattern and size.
+
+In #8858 the ARM64 NEON Standard Cursor builder adopted the shared `STEP_TABLE` kernel, and
+`JsonIndex` construction gained a fused single-pass BP build, zero-allocation 1-word BP for
+tiny documents, O(1) `max_excess_exceeds`, and a pre-index canonical identity echo for `-c .`.
+
+In #8870 both ARM64 NEON and x86_64 AVX2 Standard Cursor builders replaced the per-byte
+serial `STEP_TABLE` loop with a 64-byte bit-parallel SIMD nibble-lookup + carryless
+prefix-XOR kernel (`build_semi_index_standard_64` in `src/json/simd/step.rs`):
+- **8-bit nibble classification (`CLASSIFY_LO` / `CLASSIFY_HI`)**: partitions all 256 byte
+  values into `[quote, backslash, open, close, value]` with zero false positives.
+- **Branch-free escape & string masking**: computes escaped-byte masks in 8 scalar ops and
+  string-interior masks via `_mm_clmulepi64_si128` (AVX2+PCLMULQDQ) or 6 barrel-shifted
+  `xor`s (NEON and non-PCLMULQDQ AVX2). Because `IB == BP_OPEN` in Standard Cursor, each
+  64-byte block writes one `u64` IB word directly and compacts BP only for non-empty 32-byte
+  halves.
+- **Zero-write long-string skip**: consecutive 64-byte blocks wholly inside a string scan
+  with `vmaxvq_u8` (NEON) / `_mm256_testz_si256` (AVX2) without writing memory inside the
+  loop, bulk-zeroing `ib_words` once per run.
+- **Exact malformed-JSON fallback**: any block with an outside-string backslash or a quote
+  immediately following a value character falls back to `step_fallback_64` (`STEP_TABLE`),
+  preserving bit-for-bit parity with `build_semi_index_scalar`.
+- **Measured wall-time gain (#8870 alone)**: 1.138x geomean (-12.1%, 12/12 faster, up to
+  1.46x on `numbers10m`) on Apple M6 and 1.081x geomean (-7.5%, 11/11 readable rows faster)
+  on AMD Ryzen 9 7950X.
 
 ## Interest Bits and BP Encoding
 
@@ -131,6 +155,6 @@ IB is a plain `W: AsRef<[u64]>` plus a cumulative-rank `Vec<u32>`, not a
 ## Source & Docs
 
 - Implementation: [src/json/](../../src/json/) (mod.rs, pfsm_optimized.rs, bit_writer.rs, validate.rs)
-- SIMD variants: [src/json/simd/](../../src/json/simd/) (avx2.rs, x86.rs, neon.rs, sve2.rs)
+- SIMD variants: [src/json/simd/](../../src/json/simd/) (step.rs, avx2.rs, x86.rs, neon.rs, sve2.rs)
 - Parsing doc: [json.md](json.md)
 - Benchmark: [benchmarks/jq.md](../benchmarks/jq.md), [benchmarks/rust-parsers.md](../benchmarks/rust-parsers.md)

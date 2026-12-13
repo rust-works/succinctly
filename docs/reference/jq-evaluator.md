@@ -40,10 +40,10 @@ The evaluator is generic over a `Document` trait, which is implemented by both `
 
 ### Evaluation Semantics
 
-| Mode           | Used By      | Behavior                                            |
-|----------------|--------------|-----------------------------------------------------|
-| `JqSemantics`  | `sjq` (JSON) | Standard jq behavior                                |
-| `YqSemantics`  | `syq` (YAML) | Preserves YAML types (quoted strings stay strings)  |
+| Mode          | Used By      | Behavior                                           |
+|---------------|--------------|----------------------------------------------------|
+| `JqSemantics` | `sjq` (JSON) | Standard jq behavior                               |
+| `YqSemantics` | `syq` (YAML) | Preserves YAML types (quoted strings stay strings) |
 
 ### Owned values and long number literals
 
@@ -95,6 +95,49 @@ walkers. See [ADR-0026](../adrs/adr-0026.md) for the decision and the
 ### Streaming
 
 For large outputs, the evaluator supports streaming via `StreamableValue`, writing results incrementally without buffering the entire output. The YAML identity query (`yq '.'`) uses direct cursor-to-JSON streaming (P9 optimization).
+
+### Optimization milestones (#8850–#8870)
+
+Eleven focused optimization PRs landed across the full `succinctly jq` stack (from `2453f0419` to `7eca99981`), with `scripts/perf-guard.py` tight thresholds restored in `#8871`:
+
+| PR    | Layer / Optimization                                                                                                         |
+|-------|------------------------------------------------------------------------------------------------------------------------------|
+| #8850 | Zero-alloc CLI output formatting, SIMD jq string escaping, and callback streaming                                            |
+| #8852 | `select_in_word`, `ib_select1_sequential`, BP navigation, and `ArrayOf` hot paths                                            |
+| #8854 | Zero-alloc truthiness, direct field-compare `select`, owned `tojson`/`fromjson`/`join`, and single-object fast path          |
+| #8855 | Memo bloom/MRU in-place hits, zero-copy regex/date inputs, and span-only `sub`/`gsub`/`scan`/`split`                         |
+| #8857 | Zero-clap `jq` argv fast path, lazy `ModuleLoader`/`program_context`, `Cow` `ColorScheme`, and main-thread fast path         |
+| #8858 | NEON `STEP_TABLE` semi-indexer, fused single-pass BP build, 0-alloc 1-word BP, O(1) `max_excess_exceeds`, identity echo      |
+| #8861 | Homogeneous scalar sort, inline `SortKey`, stack-16 object compare, O(N+M) array sub/`contains`, lazy `paths(f)`, `--stream` |
+| #8862 | Zero-copy SWAR `JvParser` strings and batched NDJSON semi-indexing                                                           |
+| #8866 | 14-byte inline SSO in `SharableLiteral` (cold out-of-line heap clone/drop), fast `parse_i64_exact`, SWAR `json_fast`         |
+| #8868 | Zero-AST-clone thread-local lexical fold environment for `reduce`/`foreach` loop variables                                   |
+| #8870 | 64-byte bit-parallel SIMD/CLMUL stage-1 Standard Cursor semi-indexer (NEON + AVX2/PCLMULQDQ)                                 |
+
+Cumulative interleaved A/A'/B wall-time impact (`2453f0419` to `7eca99981`, 7 reps, byte-identical output; rows with `|A/A'| > 1.5%` excluded and marked `-`):
+
+| Workload                  |  Apple M6 (ARM64) | M6 Speedup | Ryzen 9 7950X (x86_64) | 7950X Speedup |
+|---------------------------|------------------:|-----------:|-----------------------:|--------------:|
+| `array_sub 15k-8k ints`   | 194.17 -> 3.55 ms | **54.72x** |      287.33 -> 2.77 ms |   **103.59x** |
+| `ndjson50k -c .`          |  16.49 -> 6.03 ms |  **2.74x** |       20.53 -> 6.73 ms |     **3.05x** |
+| `arrays10m length`        |  15.15 -> 7.94 ms |  **1.91x** |      16.66 -> 13.03 ms |     **1.28x** |
+| `users10m .users[0].name` |  13.27 -> 8.24 ms |  **1.61x** |      15.91 -> 13.18 ms |     **1.21x** |
+| `users10m -c .`           | 18.51 -> 11.64 ms |  **1.59x** |      22.92 -> 16.89 ms |     **1.36x** |
+| `users10m select+map`     | 51.65 -> 34.44 ms |  **1.50x** |                      - |             - |
+| `numbers10m length`       |                 - |          - |      29.62 -> 20.13 ms |     **1.47x** |
+| `ndjson50k select+obj`    | 37.01 -> 25.76 ms |  **1.44x** |      60.53 -> 37.42 ms |     **1.62x** |
+| `reduce obj_update 20k`   |   8.20 -> 5.82 ms |  **1.41x** |        9.65 -> 6.70 ms |     **1.44x** |
+| `reduce sum 100k`         |  11.50 -> 8.20 ms |  **1.40x** |      15.89 -> 12.56 ms |     **1.27x** |
+| `users5m \|= update`      | 43.47 -> 31.78 ms |  **1.37x** |      92.68 -> 72.08 ms |     **1.29x** |
+| `users5m del(select)`     | 38.03 -> 28.13 ms |  **1.35x** |      65.37 -> 56.42 ms |     **1.16x** |
+| `users5m sort_by(.score)` | 29.08 -> 22.39 ms |  **1.30x** |      48.57 -> 33.26 ms |     **1.46x** |
+| `wide5m to_entries`       | 35.93 -> 28.15 ms |  **1.28x** |      68.49 -> 57.80 ms |     **1.18x** |
+| `escaped5m -c .`          |   7.94 -> 6.28 ms |  **1.26x** |       11.53 -> 8.08 ms |     **1.43x** |
+| `users5m group_by(.age)`  | 28.34 -> 22.65 ms |  **1.25x** |      46.26 -> 32.90 ms |     **1.41x** |
+| `users10m . (pretty)`     | 29.90 -> 26.07 ms |  **1.15x** |                      - |             - |
+| `wide5m keys_unsorted`    | 11.54 -> 10.22 ms |  **1.13x** |                      - |             - |
+| `startup 50x (-nc 1+1)`   |                 - |          - |      51.01 -> 43.39 ms |     **1.18x** |
+| **Geomean (readable)**    |    **17/19 rows** | **1.788x** |         **16/19 rows** |    **1.841x** |
 
 ## Supported Syntax
 

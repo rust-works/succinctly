@@ -2,6 +2,18 @@
 
 Tracks updates to the knowledge wiki pages in `docs/`.
 
+## 2026-12-14 — Full-stack `succinctly jq` optimization series (#8850–#8871)
+
+**Sources ingested:**
+- Merged optimization PRs #8850, #8852, #8854, #8855, #8857, #8858, #8861, #8862, #8866, #8868, #8870, and #8871 (`2453f0419` to `b6d2195e2`)
+- `src/json/simd/step.rs` (`build_semi_index_standard_64`), `src/json/simd/neon.rs`, `src/json/simd/avx2.rs`, `src/jq/value.rs` (inline SSO `SharableLiteral`), `src/jq/eval.rs` (`fold_env`), `src/jq/json_fast.rs`, and `src/bin/succinctly/jq_runner.rs`
+- Interleaved A/A'/B cumulative benchmarks (`2453f0419` vs `7eca99981`, 19 workloads x 7 reps) on Apple M6 (ARM64 macOS, 17/19 readable rows, 1.788x geomean) and AMD Ryzen 9 7950X (x86_64 Linux via `terminus` under exclusive `benchlock.py`, 16/19 readable rows, 1.841x geomean)
+
+**Pages updated:**
+- [parsing/json-index.md](parsing/json-index.md) — documented #8858 (NEON `STEP_TABLE`, fused BP build, 0-alloc 1-word BP, canonical identity echo) and #8870 (64-byte bit-parallel SIMD/CLMUL Standard Cursor kernel in `src/json/simd/step.rs`)
+- [optimizations/simd-strategy.md](optimizations/simd-strategy.md) — added PCLMULQDQ to the Platform Support table and updated the JSON SIMD section for #8870 and #8850
+- [reference/jq-evaluator.md](reference/jq-evaluator.md) — added optimization milestones summary for #8850–#8870 and the cumulative cross-architecture benchmark table
+
 ## 2026-11-23 — The bug-hunting guide covers the hunt's second round
 
 **Sources ingested:**
