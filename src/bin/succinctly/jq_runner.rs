@@ -6624,7 +6624,14 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
             // records, each printed when the run reaches where the reader met it, as jq's main loop
             // prints it between the values it reads.
             let mut notes = notes.into_iter().peekable();
-            let batch_eligible = values.len() >= 2 && slurped.is_none() && !use_identity_fast_path;
+            // Cursor metadata builtins (`line`, `column`, `at_offset`, `at_position`, etc.)
+            // report positions relative to the single document's own text (`cursor.text()`),
+            // so programs using them must keep per-document indexes rather than sharing a
+            // multi-document batch buffer.
+            let batch_eligible = values.len() >= 2
+                && slurped.is_none()
+                && !use_identity_fast_path
+                && !jq::walk::uses_cursor_metadata_builtins(&expr);
             let mut primary_batch: Option<LazyBatch> = None;
             let mut primary_batch_limit = LAZY_BATCH_FIRST_BYTES;
             for (span_idx, &(start, end)) in values.iter().enumerate() {
@@ -17424,9 +17431,13 @@ impl LazyBatch {
     }
 
     /// Primary-route batch builder: extends [`Self::build`] with exact per-span
-    /// root-position verification and a single batch-wide `jq_input_depth_fault`
-    /// check. Falls back to per-document indexing (`indexed: None`) if any span
-    /// fails alignment or if the batch exceeds jq's parse-depth bound.
+    /// root-position verification and a single batch-wide BP depth check.
+    ///
+    /// Falls back to per-document indexing (`indexed: None`) if any span fails
+    /// alignment or if the batch's balanced-parentheses excess exceeds half of
+    /// [`jq::JQ_MAX_PARSING_DEPTH`], so any document deep enough to approach jq's
+    /// parse-depth limit takes the per-document `jq_input_depth_fault` path and
+    /// reports its exact stream position.
     fn build_primary(
         text: &[u8],
         spans: &[(usize, usize)],
@@ -17441,13 +17452,10 @@ impl LazyBatch {
                 cursor.text_position() == Some(spans[first + i].0 - indexed.text_start)
             });
             let depth_ok = aligned
-                && jq::jq_input_depth_fault(
-                    covered,
-                    indexed.index.bp(),
-                    jq::InputSource::Stream,
-                    || (1, 0),
-                )
-                .is_none();
+                && !indexed
+                    .index
+                    .bp()
+                    .max_excess_exceeds(jq::JQ_MAX_PARSING_DEPTH / 2);
             if !depth_ok {
                 batch.indexed = None;
             }
@@ -28915,24 +28923,12 @@ mod tests {
             assert_eq!(batched_val.to_json(), single_val.to_json());
         }
 
-        // Batch containing a document past jq's parse-depth ceiling declines batching
-        // so per-document `jq_input_depth_fault` reports the exact position.
-        let deep = format!(
-            "{{\"ok\":1}}\n{}{}\n{{\"after\":2}}\n",
-            "[".repeat(300),
-            "]".repeat(300)
-        );
+        // Batch containing a document past jq's parse-depth ceiling (even after earlier
+        // scalar documents like `1 2 [[[...]]] 3`, #7470) declines batching so per-document
+        // `jq_input_depth_fault` reports the exact position.
+        let deep = format!("1 2 {}{} 3", "[".repeat(300), "]".repeat(300));
         let deep_bytes = deep.as_bytes();
-        let first_end = deep.find('\n').unwrap();
-        let second_start = first_end + 1;
-        let second_end = deep[second_start..].find('\n').unwrap() + second_start;
-        let third_start = second_end + 1;
-        let third_end = deep.len() - 1;
-        let deep_spans = vec![
-            (0, first_end),
-            (second_start, second_end),
-            (third_start, third_end),
-        ];
+        let deep_spans = vec![(0, 1), (2, 3), (4, 4 + 600), (605, 606)];
         let deep_batch = LazyBatch::build_primary(deep_bytes, &deep_spans, 0, LAZY_BATCH_MAX_BYTES);
         assert!(deep_batch.indexed.is_none());
         assert!(deep_batch.root_cursor(deep_bytes, 0).is_none());
