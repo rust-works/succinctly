@@ -6441,10 +6441,8 @@ ruled out), even though real yq supports every one of them:
 - **`...` as a value is the walk** ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069.rs`): the node, then each mapping key before its value and each sequence element, depth first, so `[...] | length` is 7 over `a:` / `  b: thing` / `  c: something` where `[..] | length` is 4, and `... | select(tag == "!!str")` names the keys too.
   It was a parse error outside a metadata assignment.
   Checked against pinned v4.53.3 on 32 rows over a mapping, a nested one and a sequence (`[...]`, `[... | tag]`, `map(...)`, `.a | [...]`, `select` and `length` over it).
-  A key is a string here and nothing more: `[... | key]`, `[... | path]` and `[... | line]` over the nodes answer `[]`, empty paths and line 0 where yq answers each node's own (`[... | path]` is `[[], ["a"], ["a"], ["a", "b"], ...]`, `[... | line]` the lines of the nodes), and a key's style, tag and comment are not there.
-  A key keeps the type of its spelling in yq and is a string here (`1: a` is the int `1` and `true: b` the bool there, `"1"` and `"true"` here), and a `<<` merge key is walked as its members here, where yq walks the `!!merge` key and the alias.
-  A value that is an alias is walked into, where yq stops at it (`b: *x` over `a: &x {p: 1}` is 9 nodes here and 7 in yq), as `..` does (#4223).
-  `(... | select(...)) |= f` is refused (`Invalid path expression`): the walk is not a path expression, and yq writes through it.
+  Since [#8718](https://github.com/rust-works/succinctly/issues/8718), `...` is evaluated natively as a key-and-value descent rather than desugared through `to_entries`, so cursor reads (`[...]`, `[... | path]`, `[... | tag]`, `[... | is_key]`) yield real key cursors (keeping typed keys and `<<` merge entries) and stop at alias nodes just as `..` does.
+  `del(... | select(...))` and value writes `(... | select(...)) = v` now resolve paths through `...` and stop at untouched alias nodes; writing directly to a key node matched by `...` (which renames the key in yq: `(... | select(. == "a")) = "z"`) is still a no-op here.
 - **A metadata assignment in a `with` or `|=` body is a stage of the filter with the path in front of it** ([#7069](https://github.com/rust-works/succinctly/issues/7069), `tests/yq_cli/i7069.rs`): `with(.a.b; . = "new" | . style="double")` and `.a.b |= (. = "new" | . style="double")` are `.a.b = "new" | .a.b style="double"`, and `with(.a; .b line_comment="x")` is `.a.b line_comment="x"`, in the order written, whether the path exists or not.
   Both spellings were refused (`metadata assignment ... is only supported as a pipe stage`).
   yq answers the stage form and the two bodies alike on all 2,815 rows of a probe over eight documents, thirteen paths (a key, an index, `?`, `[]`, a missing one) and fourteen bodies.
@@ -8110,9 +8108,9 @@ is `p: 2, q: 3` in yq and was `p: 3, q: 4` here, the shared node incremented twi
 resolves below an alias position that is still its anchor's copy are not targets
 (`alias_identity::drop_below_alias`); explicit paths through an alias are, as before (yq's rule 6).
 A `del` follows the same rule, and an explicit step before the `..` or after it still follows an alias (#8480).
-A `del` that selects by `tag` or `type` reads an alias node's own tag, `""`.
-A write that selects by them, and a `del` or write that selects by the node's value or members (`. == 1`, `has("p")`), still reads through the alias position `..` or `.[]` lists, so it can delete or write an alias key that yq leaves.
-A `del` also still goes into an alias for `...`, and where the target holds more than one `..` or a comma or other stage in the same pipe as the `..` (`del((.y, .x) | .. | select(. == 2))`).
+A `del` or write whose `select` or `if` condition tests `tag`, `type`, `kind`, `has`, `length`, truthiness (`not`, `.`), or `==`/`!=` reads an untouched alias node itself rather than its anchor's value ([#8718](https://github.com/rust-works/succinctly/issues/8718)): `del(.. | select(. == 1))` leaves `y: 1`, `del(.. | select(has("p")))` leaves `c`, and `(.[] | select(tag != "!!seq")) = 5` writes `y` only.
+Every recursive descent in a `del` or write target — including `...`, commas before `..` (`del((.y, .x) | .. | select(. == 2))`), and targets with multiple `..` or `...` stages (`del(.. | .. | select(. == 2))`) — stops directly at an untouched alias node during path resolution (`alias_identity::is_alias_at`).
+Ordering comparisons (`. < 2`), `tostring`, `keys`, `contains`, and regex/string predicates inside a `select` on an alias node still read through the anchor rather than reproducing yq's alias-node text or errors.
 
 Still diverging: a `..` write behind a navigation stage
 (`.y | (.. | select(tag == "!!int")) |= . + 5`) still goes into an alias node inside the navigated

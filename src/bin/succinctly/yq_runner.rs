@@ -11497,7 +11497,8 @@ fn is_navigation_stage(stage: &Expr) -> bool {
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
-        | Expr::RecursiveDescent => true,
+        | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys => true,
         // A spelled integer key (`.[0x1]`, #7999) is a field or an index.
         Expr::IndexExpr { .. } => stage.spelled_int_bracket().is_some(),
         // `Paren`, `Optional` and `Pipe` never reach here: `flatten_pipe_stages` has already
@@ -12164,7 +12165,10 @@ fn is_key_or_index(stage: &Expr) -> bool {
 /// is given.
 fn may_answer_root(stage: &Expr) -> bool {
     match strip_parens(stage) {
-        Expr::Identity | Expr::RecursiveDescent | Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Identity
+        | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Select(_)) => true,
         Expr::Pipe(stages) => stages.iter().all(may_answer_root),
         Expr::Comma(items) => items.iter().all(may_answer_root),
         _ => false,
@@ -12281,7 +12285,8 @@ fn answers_without_selecting(stage: &Expr, is_reader: &dyn Fn(&Expr) -> bool) ->
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
-        | Expr::RecursiveDescent => true,
+        | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys => true,
         Expr::Optional(inner)
         | Expr::FirstExpr(inner)
         | Expr::LastExpr(inner)
@@ -12328,6 +12333,7 @@ fn navigates_and_filters_only(target: &Expr) -> bool {
         | Expr::Slice { .. }
         | Expr::Iterate
         | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
         | Expr::Builtin(Builtin::Select(_)) => true,
         // yq's `first(f)`/`last(f)` pick a child of the context (`first(.[]? | select(f))`).
         Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {

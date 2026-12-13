@@ -2677,45 +2677,18 @@ pub mod alias_identity {
         });
     }
 
-    /// The paths among `paths` of a recursive descent that lie strictly *below* an alias position
-    /// that is still its anchor's untouched copy (#4223): yq's `..` visits an alias node and does
-    /// not go into it, so `(.. | select(tag == "!!int")) |= . + 1` over `base: &b {p: 1}` /
-    /// `copy: *b` adds one to `p`. The paths a descent resolves here are the expanded copy's,
-    /// which [`redirect_paths`] would send to the anchor's node once each: the same node written
-    /// twice. The alias position itself is not among them (`.. |= f` still reaches the alias
-    /// node).
+    /// Whether `components` (a path from the document root) currently stands at an active alias
+    /// position — i.e., an alias slot that is still its anchor's untouched copy (#8718).
     ///
-    /// Not [`redirect_paths`]: an explicit path through an alias (`.copy.p`, `.[] .p`) is yq's
-    /// rule 6 and accumulates; only the paths a `..` produced are the descent's to drop, so the
-    /// caller hands in exactly those.
-    ///
-    /// `walked` is the `(before, after)` of the target's explicit steps around its `..` (#8480):
-    /// yq follows an alias on an explicit step (`.copy.k | ..`, `.. | .[0]`), so only an alias
-    /// at depth `before` or below, with a step of the descent's own still after it, hides a path.
-    pub(crate) fn below_alias(
-        paths: &[Expr],
-        doc: &OwnedValue,
-        walked: (usize, usize),
-    ) -> Vec<Expr> {
-        with_table(|table| {
-            // Alias positions as byte keys, so each path is walked once instead of compared
-            // against every alias at every step.
-            let anchors: std::collections::HashMap<Vec<u8>, &[OwnedValue]> = table
-                .groups
-                .iter()
-                .flat_map(|(def, aliases)| {
-                    aliases
-                        .iter()
-                        .filter_map(move |alias| Some((position_key(alias)?, def.as_slice())))
-                })
-                .collect();
-            paths
-                .iter()
-                .filter(|path| is_below_alias(path, doc, &anchors, walked))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    /// Intermediate alias steps along `components` are followed to their anchors (matching yq's
+    /// explicit-step rule, #8480), so an alias *inside* an anchor reached through an earlier
+    /// alias (`.y.k.q` on `i: &i [1, 2] / o: &o {k: {q: *i}} / y: *o`) is recognised too, while a
+    /// non-alias child reached through an alias (`.y[0]`, `.y.k`) returns `false`.
+    pub(crate) fn is_alias_at(doc: &OwnedValue, components: &[Expr]) -> bool {
+        if components.is_empty() {
+            return false;
+        }
+        with_table(|table| is_alias_at_in_table(doc, components, table)).unwrap_or(false)
     }
 
     /// `position`'s steps as one key: a tag byte and the step, so a `String` and an `Int` never
@@ -2746,16 +2719,10 @@ pub mod alias_identity {
         Some(())
     }
 
-    fn is_below_alias(
-        path: &Expr,
-        doc: &OwnedValue,
-        anchors: &std::collections::HashMap<Vec<u8>, &[OwnedValue]>,
-        (before, after): (usize, usize),
-    ) -> bool {
-        let mut components = Vec::new();
-        push_path_components(&mut components, path);
-        // The depth the descent's own part of the path ends at.
-        let walked_to = components.len().saturating_sub(after);
+    fn is_alias_at_in_table(doc: &OwnedValue, components: &[Expr], table: &AliasTable) -> bool {
+        if table.alias_group.is_empty() {
+            return false;
+        }
         let mut prefix: Vec<OwnedValue> = Vec::new();
         let mut key: Vec<u8> = Vec::new();
         for (i, component) in components.iter().enumerate() {
@@ -2763,7 +2730,6 @@ pub mod alias_identity {
                 Expr::Field(name) => OwnedValue::String(name.clone().into()),
                 Expr::Index { idx, .. } if *idx >= 0 => OwnedValue::Int(*idx),
                 Expr::Index { idx, .. } => {
-                    // A negative index names the slot counted from the end of the array it indexes now.
                     let Some(OwnedValue::Array(arr)) = get_value_at_path(doc, &prefix) else {
                         return false;
                     };
@@ -2779,28 +2745,28 @@ pub mod alias_identity {
                 return false;
             }
             prefix.push(step);
-            let depth = i + 1;
-            if depth >= walked_to {
-                break;
-            }
-            let Some(def) = anchors.get(&key) else {
-                continue;
-            };
-            if !same_node(doc, &prefix, def) {
-                continue;
-            }
-            if depth >= before {
-                return true;
-            }
-            // An explicit step goes through this alias. The table names the aliases inside the
-            // anchor's node by the anchor's position, so the rest of the path is read from there.
-            prefix = def.to_vec();
-            key.clear();
-            if !def
-                .iter()
-                .all(|step| push_step_key(&mut key, step).is_some())
-            {
-                return false;
+            for _ in 0..table.hop_bound() {
+                let Some(&group_idx) = table.alias_group.get(&key) else {
+                    break;
+                };
+                let def = &table.groups[group_idx].0;
+                if !same_node(doc, &prefix, def) {
+                    break;
+                }
+                if i + 1 == components.len() {
+                    return true;
+                }
+                // An explicit step goes through this alias. The table names aliases inside the
+                // anchor's node by the anchor's position, so the rest of the path is read there.
+                prefix.clear();
+                prefix.extend_from_slice(def);
+                key.clear();
+                if !def
+                    .iter()
+                    .all(|step| push_step_key(&mut key, step).is_some())
+                {
+                    return false;
+                }
             }
         }
         false
@@ -4121,12 +4087,8 @@ pub mod alias_identity {
         Err(paths)
     }
 
-    pub(crate) fn below_alias(
-        _paths: &[Expr],
-        _doc: &OwnedValue,
-        _walked: (usize, usize),
-    ) -> Vec<Expr> {
-        Vec::new()
+    pub(crate) fn is_alias_at(_doc: &OwnedValue, _components: &[Expr]) -> bool {
+        false
     }
 
     pub(crate) fn redirect_concrete_path(
@@ -6923,9 +6885,8 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
         Expr::Literal(lit) => QueryResult::Owned(literal_to_owned(lit)),
 
-        Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => {
-            eval_recursive_descent::<W, S>(value)
-        }
+        Expr::RecursiveDescent => eval_recursive_descent::<W, S>(value),
+        Expr::RecursiveDescentWithKeys => eval_recursive_descent_with_keys::<W, S>(value),
 
         Expr::Paren(inner) => eval_single::<W, S>(inner, value, optional),
 
@@ -9347,6 +9308,38 @@ fn eval_recursive_descent<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     match collect_recursive::<W, S>(&value, &mut results) {
         Ok(()) => QueryResult::Many(results),
         Err(e) => QueryResult::Error(e),
+    }
+}
+
+/// Evaluate yq's `...` recursive descent over an owned value, yielding each mapping key string
+/// before its value (#7069, #8718).
+fn eval_recursive_descent_with_keys<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    value: StandardJson<'_, W>,
+) -> QueryResult<'_, W> {
+    let owned = match to_owned::<S, _>(&value) {
+        Ok(v) => v,
+        Err(e) => return QueryResult::Error(e),
+    };
+    let mut results = Vec::new();
+    collect_owned_recursive_with_keys(&owned, &mut results);
+    QueryResult::ManyOwned(results)
+}
+
+fn collect_owned_recursive_with_keys(value: &OwnedValue, results: &mut Vec<OwnedValue>) {
+    results.push(value.clone());
+    match value {
+        OwnedValue::Array(items) => {
+            for item in items.iter() {
+                collect_owned_recursive_with_keys(item, results);
+            }
+        }
+        OwnedValue::Object(map) => {
+            for (k, v) in map.iter() {
+                results.push(OwnedValue::String(k.clone().into()));
+                collect_owned_recursive_with_keys(v, results);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -15095,7 +15088,9 @@ fn yq_stage_stays_at_doc_root(stage: &Expr) -> bool {
 fn yq_stage_first_item_is_doc_root(stage: &Expr) -> bool {
     matches!(
         unwrap_paren(stage),
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
+        Expr::RecursiveDescent
+            | Expr::RecursiveDescentWithKeys
+            | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
     )
 }
 
@@ -50155,6 +50150,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             matches!(
                 e,
                 Expr::RecursiveDescent
+                    | Expr::RecursiveDescentWithKeys
                     | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown | Builtin::RecurseF(_))
             )
         })
@@ -52004,6 +52000,7 @@ fn yq_detach_safe(path_expr: &Expr) -> bool {
             matches!(
                 e,
                 Expr::RecursiveDescent
+                    | Expr::RecursiveDescentWithKeys
                     | Expr::Builtin(
                         Builtin::Select(_)
                             | Builtin::Recurse
@@ -59579,6 +59576,9 @@ fn slice_bound_component_value(bound: Option<i64>, key: Option<&SliceBoundKey>) 
 pub(crate) struct Frame {
     invocation: u64,
     at: Option<Rc<PathPrefix>>,
+    /// Whether the current position stands on a mapping key node emitted by yq's `...` (#8718),
+    /// rather than on the value at `at` (which may be an alias).
+    at_key: bool,
     register: Option<Rc<OwnedValue>>,
     register_loss: RegisterLoss,
     live_non_null: bool,
@@ -59633,6 +59633,7 @@ impl Frame {
         Self {
             invocation,
             at,
+            at_key: false,
             register: None,
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
@@ -59645,6 +59646,7 @@ impl Frame {
         Self {
             invocation,
             at: Some(path),
+            at_key: false,
             register: None,
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
@@ -59656,6 +59658,7 @@ impl Frame {
         Self {
             invocation: self.invocation,
             at: None,
+            at_key: false,
             register: None,
             register_loss: self.register_loss.clone(),
             live_non_null: false,
@@ -59683,6 +59686,7 @@ impl Frame {
         Self {
             invocation: self.invocation,
             at: self.at.clone(),
+            at_key: self.at_key,
             // Structural sharing (#2999) makes this clone a refcount bump
             // for a container, and the register is nearly always one.
             register: register.map(|value| Rc::new(value.clone())),
@@ -59733,6 +59737,7 @@ impl Frame {
         Self {
             invocation: self.invocation,
             at,
+            at_key: path.depth() == 0 && self.at_key,
             // A moved position is a different node; only an empty `path`
             // keeps the register (#3133).
             register: if path.depth() == 0 {
@@ -60636,6 +60641,203 @@ fn bind_select_key(cond: &Expr, frame: &Frame) -> Option<Expr> {
         }
     }
     bind(cond, &key)
+}
+
+/// Rewrites a `select` / `if` condition in yq mode over a document with aliases so that tests
+/// standing on (or navigating statically to) an untouched alias node see yq's alias-node semantics
+/// rather than the anchor's expanded value (#8718):
+///
+/// - `tag` / `type` -> `""`
+/// - `kind` -> `"alias"`
+/// - `has(_)` -> `false`
+/// - `length` -> `0`
+/// - `not` -> `false` (an alias node is always truthy in yq, even when its anchor is `false`/`null`)
+/// - `==` / `!=` where either operand is a static path to an active alias -> `false` / `true`
+/// - a static path to an active alias in boolean context (`select(.)`, `select(. and ...)`,
+///   `select(. // false)`) -> `true`
+///
+/// Explicit navigation steps through an alias (`.p == 1`, `.[0] == 1`) land on the anchor's child,
+/// which is not an alias unless that child is itself an alias, so they continue to read through.
+fn bind_select_alias(cond: &Expr, frame: &Frame) -> Option<Expr> {
+    let at = frame.at.as_ref()?.to_vec();
+    let doc = invocation_roots::get(frame.invocation)?;
+    let at_alias = alias_identity::is_alias_at(&doc, &at);
+    let mut changed = false;
+    let rewritten = rewrite_select_for_alias(cond, &at, at_alias, &doc, true, &mut changed);
+    changed.then_some(rewritten)
+}
+
+fn static_alias_child_steps(expr: &Expr, out: &mut Vec<Expr>) -> bool {
+    match expr {
+        Expr::Identity => true,
+        Expr::Field(_) | Expr::Index { key: None, .. } => {
+            out.push(expr.clone());
+            true
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) => static_alias_child_steps(inner, out),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .all(|stage| static_alias_child_steps(stage, out)),
+        _ => false,
+    }
+}
+
+fn static_target_is_alias(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> bool {
+    let mut path = at.to_vec();
+    if !static_alias_child_steps(expr, &mut path) {
+        return false;
+    }
+    alias_identity::is_alias_at(doc, &path)
+}
+
+fn rewrite_select_for_alias(
+    expr: &Expr,
+    at: &[Expr],
+    at_alias: bool,
+    doc: &OwnedValue,
+    bool_ctx: bool,
+    changed: &mut bool,
+) -> Expr {
+    if bool_ctx && static_target_is_alias(expr, at, doc) {
+        *changed = true;
+        return Expr::Literal(Literal::Bool(true));
+    }
+    match expr {
+        Expr::Builtin(Builtin::Tag | Builtin::Type) if at_alias => {
+            *changed = true;
+            Expr::Literal(Literal::String(String::new()))
+        }
+        Expr::Builtin(Builtin::Kind) if at_alias => {
+            *changed = true;
+            Expr::Literal(Literal::String("alias".into()))
+        }
+        Expr::Builtin(Builtin::Has(_)) if at_alias => {
+            *changed = true;
+            Expr::Literal(Literal::Bool(false))
+        }
+        Expr::Builtin(Builtin::Length) if at_alias => {
+            *changed = true;
+            Expr::Literal(Literal::Int(0))
+        }
+        Expr::Not if at_alias => {
+            *changed = true;
+            Expr::Literal(Literal::Bool(false))
+        }
+        Expr::Compare { op, left, right } => {
+            if matches!(op, CompareOp::Eq | CompareOp::Ne) {
+                let is_pure_non_empty = |e: &Expr| {
+                    has_no_effect(e) && !contains_builtin(e, |b| matches!(b, Builtin::Empty))
+                };
+                let left_alias = static_target_is_alias(left, at, doc);
+                let right_alias = static_target_is_alias(right, at, doc);
+                if (left_alias && is_pure_non_empty(right))
+                    || (right_alias && is_pure_non_empty(left))
+                {
+                    *changed = true;
+                    return Expr::Literal(Literal::Bool(matches!(op, CompareOp::Ne)));
+                }
+            }
+            let new_left = rewrite_select_for_alias(left, at, at_alias, doc, false, changed);
+            let new_right = rewrite_select_for_alias(right, at, at_alias, doc, false, changed);
+            Expr::Compare {
+                op: *op,
+                left: Box::new(new_left),
+                right: Box::new(new_right),
+            }
+        }
+        Expr::And(left, right) => {
+            let new_left = rewrite_select_for_alias(left, at, at_alias, doc, true, changed);
+            let new_right = rewrite_select_for_alias(right, at, at_alias, doc, true, changed);
+            Expr::And(Box::new(new_left), Box::new(new_right))
+        }
+        Expr::Or(left, right) => {
+            let new_left = rewrite_select_for_alias(left, at, at_alias, doc, true, changed);
+            let new_right = rewrite_select_for_alias(right, at, at_alias, doc, true, changed);
+            Expr::Or(Box::new(new_left), Box::new(new_right))
+        }
+        Expr::Alternative(left, right) => {
+            if bool_ctx && static_target_is_alias(left, at, doc) {
+                *changed = true;
+                return Expr::Literal(Literal::Bool(true));
+            }
+            let new_left = rewrite_select_for_alias(left, at, at_alias, doc, bool_ctx, changed);
+            let new_right = rewrite_select_for_alias(right, at, at_alias, doc, bool_ctx, changed);
+            Expr::Alternative(Box::new(new_left), Box::new(new_right))
+        }
+        Expr::Paren(inner) => {
+            let new_inner = rewrite_select_for_alias(inner, at, at_alias, doc, bool_ctx, changed);
+            Expr::Paren(Box::new(new_inner))
+        }
+        Expr::Optional(inner) => {
+            let new_inner = rewrite_select_for_alias(inner, at, at_alias, doc, bool_ctx, changed);
+            Expr::Optional(Box::new(new_inner))
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let new_cond = rewrite_select_for_alias(cond, at, at_alias, doc, true, changed);
+            let new_then =
+                rewrite_select_for_alias(then_branch, at, at_alias, doc, bool_ctx, changed);
+            let new_else =
+                rewrite_select_for_alias(else_branch, at, at_alias, doc, bool_ctx, changed);
+            Expr::If {
+                cond: Box::new(new_cond),
+                then_branch: Box::new(new_then),
+                else_branch: Box::new(new_else),
+            }
+        }
+        Expr::Comma(items) => {
+            let new_items = items
+                .iter()
+                .map(|item| rewrite_select_for_alias(item, at, at_alias, doc, bool_ctx, changed))
+                .collect();
+            Expr::Comma(new_items)
+        }
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            let new_left = rewrite_select_for_alias(left, at, at_alias, doc, false, changed);
+            let new_right = rewrite_select_for_alias(right, at, at_alias, doc, false, changed);
+            Expr::arithmetic(*op, new_left, new_right)
+        }
+        Expr::Negate(inner) => {
+            let new_inner = rewrite_select_for_alias(inner, at, at_alias, doc, false, changed);
+            Expr::Negate(Box::new(new_inner))
+        }
+        Expr::Pipe(stages) => {
+            let mut cur_at: Option<Vec<Expr>> = Some(at.to_vec());
+            let mut out = Vec::with_capacity(stages.len());
+            let last = stages.len().saturating_sub(1);
+            for (idx, stage) in stages.iter().enumerate() {
+                let stage_bool = bool_ctx && idx == last;
+                let Some(pos) = cur_at.as_ref() else {
+                    out.push(stage.clone());
+                    continue;
+                };
+                let mut next_path = pos.clone();
+                if !stage_bool && static_alias_child_steps(stage, &mut next_path) {
+                    out.push(stage.clone());
+                    cur_at = Some(next_path);
+                    continue;
+                }
+                let pos_alias = alias_identity::is_alias_at(doc, pos);
+                if let Expr::Builtin(Builtin::Select(inner_cond)) = unwrap_paren(stage) {
+                    let new_cond =
+                        rewrite_select_for_alias(inner_cond, pos, pos_alias, doc, true, changed);
+                    out.push(Expr::Builtin(Builtin::Select(Box::new(new_cond))));
+                    continue;
+                }
+                let rewritten =
+                    rewrite_select_for_alias(stage, pos, pos_alias, doc, stage_bool, changed);
+                out.push(rewritten);
+                cur_at = None;
+            }
+            Expr::pipe(out)
+        }
+        _ => expr.clone(),
+    }
 }
 
 /// Whether resolving `expr` can bind a variable from a navigated position
@@ -61927,6 +62129,9 @@ struct PathBranch<'a> {
     /// `null` target (#8458): `path` ends with `Expr::Iterate`, which creates
     /// `[]` at the target while yielding zero children to downstream steps.
     vivify_empty: bool,
+    /// Whether this branch stands on a mapping key node emitted by yq's `...` (#8718),
+    /// rather than on the value at `path` (which may be an alias).
+    key_node: bool,
     /// Whether this branch's value is a *frozen variable snapshot* rather
     /// than something freshly constructed (#1466).
     ///
@@ -62005,12 +62210,19 @@ impl<'a> PathBranch<'a> {
             value,
             trackable,
             vivify_empty: false,
+            key_node: false,
             snapshot: Snapshot::No,
             // A navigation step's own value is the register (or it is
             // untracked with no register knowledge to pass on) — either
             // way nothing extra to record here (#1573).
             register: BranchRegister::None,
         }
+    }
+
+    /// Marks this branch as standing on a mapping key node emitted by yq's `...` (#8718).
+    fn with_key_node(mut self, key_node: bool) -> Self {
+        self.key_node = key_node;
+        self
     }
 
     /// Build a vivify-only empty-iterate branch for a yq empty-key index over
@@ -62021,6 +62233,7 @@ impl<'a> PathBranch<'a> {
             value: Cow::Owned(OwnedValue::Null),
             trackable: true,
             vivify_empty: true,
+            key_node: false,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
         }
@@ -62057,6 +62270,7 @@ impl<'a> PathBranch<'a> {
             value,
             trackable,
             vivify_empty: false,
+            key_node: false,
             snapshot: if trackable { Snapshot::No } else { snapshot },
             // #1573: `passthrough` hands a value straight through without
             // navigating, so a live register would survive it — but every
@@ -62080,6 +62294,7 @@ impl<'a> PathBranch<'a> {
             value,
             trackable: false,
             vivify_empty: false,
+            key_node: false,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
         }
@@ -62094,6 +62309,7 @@ impl<'a> PathBranch<'a> {
             value,
             trackable: false,
             vivify_empty: false,
+            key_node: false,
             snapshot: Snapshot::Marked(origin),
             register: BranchRegister::None,
         }
@@ -62115,6 +62331,7 @@ impl<'a> PathBranch<'a> {
             value,
             trackable: false,
             vivify_empty: false,
+            key_node: false,
             snapshot: Snapshot::At(origin),
             register: BranchRegister::None,
         }
@@ -62201,6 +62418,7 @@ impl<'a> PathBranch<'a> {
             value: Cow::Owned(self.value.into_owned()),
             trackable: self.trackable,
             vivify_empty: self.vivify_empty,
+            key_node: self.key_node,
             snapshot: self.snapshot,
             // Same reason as `value`: a borrowed register would cap this
             // branch at the borrow it is escaping (#1573/#668).
@@ -64830,6 +65048,12 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             // the condition alone (evaluated off the value) cannot see.
             let bound = bind_select_key(cond, frame);
             let cond: &Expr = bound.as_ref().unwrap_or(cond);
+            // #8718: in yq mode over a document with aliases, a selection standing on (or testing
+            // a child path landing on) an untouched alias node must see yq's alias-node semantics.
+            let alias_bound = (S::TAG == EvalTag::Yq && alias_identity::active() && !frame.at_key)
+                .then(|| bind_select_alias(cond, frame))
+                .flatten();
+            let cond: &Expr = alias_bound.as_ref().unwrap_or(cond);
             resolve_cond_fork_stream::<S>(cond, value, trackable, true, |truthy| {
                 if select_emits::<S>(truthy, &mut already_emitted) {
                     emit_passthrough(value, trackable, snapshot, sink)
@@ -64878,15 +65102,21 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             cond,
             then_branch,
             else_branch,
-        } => resolve_cond_fork_stream::<S>(cond, value, trackable, false, |truthy| {
-            let branch = if truthy { then_branch } else { else_branch };
-            // #3914: the branch that runs starts from the register the `if` was entered
-            // with (the condition is a subexp), so a by-value branch states it as a
-            // `//` alternate does ([`carry_frame_register`]).
-            resolve_node_sink::<S>(branch, value, trackable, snapshot, frame, keep, &mut |b| {
-                sink(carry_frame_register(branch, b, frame))
+        } => {
+            let alias_bound = (S::TAG == EvalTag::Yq && alias_identity::active() && !frame.at_key)
+                .then(|| bind_select_alias(cond, frame))
+                .flatten();
+            let cond: &Expr = alias_bound.as_ref().unwrap_or(cond);
+            resolve_cond_fork_stream::<S>(cond, value, trackable, false, |truthy| {
+                let branch = if truthy { then_branch } else { else_branch };
+                // #3914: the branch that runs starts from the register the `if` was entered
+                // with (the condition is a subexp), so a by-value branch states it as a
+                // `//` alternate does ([`carry_frame_register`]).
+                resolve_node_sink::<S>(branch, value, trackable, snapshot, frame, keep, &mut |b| {
+                    sink(carry_frame_register(branch, b, frame))
+                })
             })
-        }),
+        }
         // `E?` (bare postfix `?`, sugar for `try E`, #2235): streams through
         // `resolve_node_sink` rather than collecting via `resolve_node`
         // first, so a `?`-wrapped generator (`.[]?`, `(f)?`) interleaves its
@@ -64910,6 +65140,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // intact, via each walk's own seed) rather than being refused here
         // before `f`/`cond` are ever evaluated.
         Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
         | Expr::Builtin(
             Builtin::Recurse
             | Builtin::RecurseDown
@@ -64924,7 +65155,21 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // requires the queue to run — see `resolve_recursive_descent_sink`'s
         // own doc comment for the full mechanism and what it closes.
         Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => {
-            resolve_recursive_descent_sink(value, trackable, snapshot, sink)
+            resolve_recursive_descent_sink::<S>(value, trackable, snapshot, frame, false, sink)
+        }
+        // #8718: yq's `...` visits mapping keys before values and stops at alias nodes just as
+        // `..` does.
+        Expr::RecursiveDescentWithKeys => {
+            resolve_recursive_descent_sink::<S>(value, trackable, snapshot, frame, true, sink)
+        }
+        // `recurse(.[]?)` is `..` (#3719); in yq mode with active aliases, run it through
+        // `resolve_recursive_descent_sink` so it stops at alias nodes identically to `..` (#8718).
+        Expr::Builtin(Builtin::RecurseF(f))
+            if S::TAG == EvalTag::Yq
+                && alias_identity::active()
+                && is_structural_descent(f, None) =>
+        {
+            resolve_recursive_descent_sink::<S>(value, trackable, snapshot, frame, false, sink)
         }
         // `recurse(f)`/`recurse(f; cond)` (#2235): the parameterised
         // spellings have no static shortcut the way bare `..`/`recurse` do
@@ -66721,6 +66966,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         value,
         trackable,
         vivify_empty,
+        key_node,
         snapshot,
         register,
     } = branch;
@@ -66731,6 +66977,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
             register,
             trackable,
             vivify_empty,
+            key_node,
             snapshot,
         };
     }
@@ -66764,6 +67011,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         register,
         trackable,
         vivify_empty,
+        key_node,
         snapshot,
     }
 }
@@ -69486,10 +69734,12 @@ fn recurse_family_root_seed<'a>(
 /// `resolve_recursive_descent_sink_panics_past_nesting_depth_limit_1021`
 /// pins the panic itself (retargeted from the deleted
 /// `push_recursive_branches`).
-fn resolve_recursive_descent_sink<'a>(
+fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
     value: &'a OwnedValue,
     trackable: bool,
     snapshot: &Snapshot,
+    frame: &Frame,
+    with_keys: bool,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     // Same invariant [`resolve_recurse_sink`] asserts, and the same reason
@@ -69503,6 +69753,12 @@ fn resolve_recursive_descent_sink<'a>(
         "resolve_recursive_descent_sink called with trackable=false, snapshot=false; the \
          untracked recurse-family guard in resolve_node_sink should have caught this first"
     );
+    // #8718: in yq mode with active aliases, `..` and `...` yield an alias node and stop there
+    // rather than descending into the expanded copy. Stopping during resolution handles arbitrary
+    // shapes (`...`, `(.y, .x) | ..`, `.. | ..`, `.. | .[0] | ..`) uniformly without post-filtering.
+    let alias_root = (S::TAG == EvalTag::Yq && alias_identity::active() && !frame.at_key)
+        .then(|| invocation_roots::get(frame.invocation))
+        .flatten();
     // The branch to deliver next: the root seed first, then whatever the
     // innermost frame with a child left yields.
     let mut next: Option<PathBranch<'a>> =
@@ -69528,6 +69784,7 @@ fn resolve_recursive_descent_sink<'a>(
             value: current,
             trackable: node_trackable,
             vivify_empty: _,
+            key_node: node_key_node,
             snapshot: node_snapshot,
             // #3580: the seed's own statement (`AtEntry`); every child is
             // built by `DescentFrame::next_child`, which states nothing.
@@ -69539,14 +69796,19 @@ fn resolve_recursive_descent_sink<'a>(
             value: current.clone(),
             trackable: node_trackable,
             vivify_empty: false,
+            key_node: node_key_node,
             snapshot: node_snapshot,
             register,
         }) == Demand::Stop
         {
             return ResolveFlow::Stopped;
         }
+        // Key nodes emitted by yq's `...` are leaf scalars and never descended into.
+        if node_key_node {
+            continue;
+        }
         // Deferred past the `sink` call above (needed only for the
-        // descent below, not to deliver `current` itself) -- every branch
+        // descent below, not to deliver `current` itself) -- every non-key branch
         // delivered here was built from a `Cow::Borrowed`, by the seed above
         // or by `DescentFrame::next_child`, so structural descent never
         // computes a new value and this unwraps unconditionally, the same
@@ -69557,7 +69819,14 @@ fn resolve_recursive_descent_sink<'a>(
                 unreachable!("resolve_recursive_descent_sink never produces an owned value")
             }
         };
-        if let Some(children) = RecursiveChildren::of(current) {
+        if let Some(children) = RecursiveChildren::of(current, with_keys) {
+            if let (Some(root), Some(base)) = (alias_root.as_ref(), frame.at.as_ref()) {
+                let mut full = base.to_vec();
+                full.extend(prefix.to_vec());
+                if alias_identity::is_alias_at(root, &full) {
+                    continue;
+                }
+            }
             stack.push(DescentFrame {
                 prefix,
                 trackable: node_trackable,
@@ -69572,18 +69841,26 @@ fn resolve_recursive_descent_sink<'a>(
 /// ([`resolve_recursive_descent_sink`], #2895).
 enum RecursiveChildren<'a> {
     Array(core::iter::Enumerate<core::slice::Iter<'a, OwnedValue>>),
-    Object(super::value::field_map::Iter<'a, OwnedValue>),
+    Object {
+        fields: super::value::field_map::Iter<'a, OwnedValue>,
+        pending_value: Option<(String, &'a OwnedValue)>,
+        with_keys: bool,
+    },
 }
 
 impl<'a> RecursiveChildren<'a> {
     /// `value`'s children, or `None` for a scalar or an empty container
     /// (nothing to descend into, so no frame is kept for it).
-    fn of(value: &'a OwnedValue) -> Option<Self> {
+    fn of(value: &'a OwnedValue, with_keys: bool) -> Option<Self> {
         match value {
             OwnedValue::Array(items) if !items.is_empty() => {
                 Some(Self::Array(items.iter().enumerate()))
             }
-            OwnedValue::Object(map) if !map.is_empty() => Some(Self::Object(map.iter())),
+            OwnedValue::Object(map) if !map.is_empty() => Some(Self::Object {
+                fields: map.iter(),
+                pending_value: None,
+                with_keys,
+            }),
             _ => None,
         }
     }
@@ -69603,27 +69880,54 @@ impl<'a> DescentFrame<'a> {
     /// component (so the prefix's depth is still the walk's depth), or `None`
     /// once this node's children are exhausted.
     fn next_child(&mut self) -> Option<PathBranch<'a>> {
-        let (component, child) = match &mut self.children {
+        match &mut self.children {
             RecursiveChildren::Array(items) => {
                 let (i, item) = items.next()?;
-                (
-                    Expr::Index {
-                        idx: i as i64,
-                        key: None,
-                    },
-                    item,
-                )
+                Some(PathBranch::new(
+                    PathPrefix::extend(
+                        &self.prefix,
+                        Expr::Index {
+                            idx: i as i64,
+                            key: None,
+                        },
+                    ),
+                    Cow::Borrowed(item),
+                    self.trackable,
+                ))
             }
-            RecursiveChildren::Object(fields) => {
+            RecursiveChildren::Object {
+                fields,
+                pending_value,
+                with_keys,
+            } => {
+                if let Some((k, v)) = pending_value.take() {
+                    return Some(PathBranch::new(
+                        PathPrefix::extend(&self.prefix, Expr::Field(k)),
+                        Cow::Borrowed(v),
+                        self.trackable,
+                    ));
+                }
                 let (k, v) = fields.next()?;
-                (Expr::Field(k.clone()), v)
+                if *with_keys {
+                    *pending_value = Some((k.clone(), v));
+                    return Some(
+                        PathBranch::new(
+                            PathPrefix::extend(&self.prefix, Expr::Field(k.clone())),
+                            Cow::Owned(OwnedValue::String(k.clone().into())),
+                            // Deleting a key node in yq deletes the mapping entry at `k`; outside
+                            // `del()`, a key node is not a value target (writing it would rename).
+                            self.trackable && yq_delete_context::active(),
+                        )
+                        .with_key_node(true),
+                    );
+                }
+                Some(PathBranch::new(
+                    PathPrefix::extend(&self.prefix, Expr::Field(k.clone())),
+                    Cow::Borrowed(v),
+                    self.trackable,
+                ))
             }
-        };
-        Some(PathBranch::new(
-            PathPrefix::extend(&self.prefix, component),
-            Cow::Borrowed(child),
-            self.trackable,
-        ))
+        }
     }
 }
 
@@ -74043,6 +74347,7 @@ fn is_fold_source_navigation(e: &Expr) -> bool {
             | Expr::ArrayKey(_)
             | Expr::Iterate
             | Expr::RecursiveDescent
+            | Expr::RecursiveDescentWithKeys
             | Expr::Builtin(
                 Builtin::Recurse
                     | Builtin::RecurseDown
@@ -88660,6 +88965,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             value: current,
             trackable: node_trackable,
             vivify_empty: _,
+            key_node: _,
             snapshot: node_snapshot,
             register: _,
         } = node;
@@ -88686,6 +88992,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                     register: BranchRegister::None,
                     trackable: node_trackable && child.trackable,
                     vivify_empty: child.vivify_empty && node_trackable && child.trackable,
+                    key_node: child.key_node,
                     snapshot: child.snapshot,
                 };
                 let end = match cond {
@@ -88774,6 +89081,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             // open risk.
             trackable: node.trackable,
             vivify_empty: node.vivify_empty,
+            key_node: node.key_node,
             // Carried, not assumed `false` (#1591): this is the value the
             // caller actually observes, so it is the one whose provenance a
             // downstream `FoldRegister` reads.
@@ -88834,6 +89142,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             value: current,
             trackable: node_trackable,
             vivify_empty: _,
+            key_node: _,
             snapshot: node_snapshot,
             // #1573: the recurse family walks *into* the document, so every
             // node it visits is reached by navigation and carries no
@@ -88901,6 +89210,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             value: child_value,
             trackable: child_trackable,
             vivify_empty: child_vivify_empty,
+            key_node: child_key_node,
             snapshot: child_snapshot,
             register: _,
         } in children
@@ -88927,6 +89237,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             register: BranchRegister::None,
                             trackable: node_trackable && child_trackable,
                             vivify_empty: child_vivify_empty && node_trackable && child_trackable,
+                            key_node: child_key_node,
                             // `f`'s own mark, propagated (#1591). Unlike
                             // `trackable` this is not `&&`-ed with the
                             // parent's: `snapshot` says "this value came
@@ -88965,6 +89276,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             register: BranchRegister::None,
                             trackable: node_trackable && child_trackable,
                             vivify_empty: child_vivify_empty && node_trackable && child_trackable,
+                            key_node: child_key_node,
                             // Same propagation as the `None` arm above
                             // (#1591); `cond` gates whether the child is
                             // queued, not where its value came from.
@@ -91251,6 +91563,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         value: current,
         trackable,
         vivify_empty: _,
+        key_node,
         snapshot,
         register,
     } = branch;
@@ -91304,6 +91617,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         // reachable when `trackable` held; an empty one changes nothing.
         trackable,
         vivify_empty: false,
+        key_node: tail.is_empty() && key_node,
         // An empty tail hands `current` straight back, so a frozen
         // variable snapshot survives it unchanged; a non-empty one
         // navigated *into* the value and so produced a different one,
@@ -92028,6 +92342,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
         // (see #989).
         trackable: branch_trackable,
         vivify_empty: _,
+        key_node: branch_key_node,
         snapshot: branch_snapshot,
         // The path register as it stands *entering* this stage (#1573).
         //
@@ -92077,7 +92392,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     // nested in this stage (under `try`/`if`/`,`) or its `catch` handler can
     // seed itself with it -- see `Frame::register`. Independent of `at`:
     // the frame may know the register's value without a provable position.
-    let stage_frame =
+    let mut stage_frame =
         frame
             .extend(&prefix)
             .with_register(if branch_trackable || S::TAG != EvalTag::Jq {
@@ -92085,6 +92400,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             } else {
                 carried_register.as_deref()
             });
+    stage_frame.at_key = branch_key_node;
     // Whether this stage can carry a live path register across itself
     // at all (#1573). `false` is the answer for every stage this
     // resolver cannot see inside, because jq's register moves on any
@@ -92198,6 +92514,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             value: resulting,
             trackable: step_trackable,
             vivify_empty: step_vivify_empty,
+            key_node: step_key_node,
             snapshot: step_snapshot,
             register: step_register,
         } = step;
@@ -92421,6 +92738,11 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             // `reestablishes_register`.
             trackable,
             vivify_empty: step_vivify_empty && trackable,
+            key_node: if facts.navigated {
+                step_key_node
+            } else {
+                branch_key_node || step_key_node
+            },
             // Unlike `trackable`, this comes from the *step* alone:
             // the value leaving this stage is the step's own output,
             // so `.a | $x` still hands back the frozen snapshot
@@ -92714,7 +93036,13 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     // and the document `path()`/`=`/`|=`/`del()` were actually called on is
     // always fully trackable (the untracked marker, #843, exists only for
     // the value `resolve_catch` synthesizes for a `catch` handler).
-    let frame = Frame::enter(expr);
+    let mut frame = Frame::enter(expr);
+    // #8718: in yq mode with active aliases, track the resolver's position from the document root
+    // so `..`/`...` stop at untouched alias nodes and `select`/`if` conditions read alias-node
+    // semantics directly during path resolution.
+    if S::TAG == EvalTag::Yq && alias_identity::active() && frame.at.is_none() {
+        frame.at = Some(PathPrefix::root());
+    }
     // #3134: an anchored marker is certified by navigating from this
     // invocation's own root, so record it for as long as the invocation runs.
     // #3464: [`same_frame_position`] navigates the same root to compare two
@@ -93829,7 +94157,7 @@ pub fn yq_target_selects_by_node_metadata(target: &Expr, with_calls: bool) -> bo
 pub(crate) fn yq_del_walk_removes_last(target: &Expr) -> Option<bool> {
     fn root(expr: &Expr) -> bool {
         match expr {
-            Expr::Identity | Expr::RecursiveDescent => true,
+            Expr::Identity | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => true,
             Expr::Paren(inner) => root(inner),
             Expr::Pipe(stages) => stages.iter().all(root),
             _ => false,
@@ -94472,98 +94800,7 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
 /// which is also where #1651's document-root short-circuit and #1764's
 /// no-`Untracked::Skip` exception now live. Everything below therefore
 /// always takes the `path()`/`=`/`|=` reading of both.
-fn resolve_dynamic_indexes<S: EvalSemantics>(
-    expr: &Expr,
-    input: &OwnedValue,
-    defer_trailing_iterate: bool,
-) -> Result<Vec<Expr>, (Vec<Expr>, EvalEscape)> {
-    let mut resolved = resolve_dynamic_indexes_all::<S>(expr, input, defer_trailing_iterate);
-    // #4223: yq's `..` does not go into an alias node, so what it resolves below one is not a
-    // target. Checked only when a write installed an alias table, and then only for a target
-    // that holds a recursive descent.
-    if S::TAG == EvalTag::Yq && alias_identity::active() && holds_recursive_descent(expr) {
-        let dropped =
-            descent_paths_below_alias::<S>(expr, input, defer_trailing_iterate, Some((0, 0)));
-        if !dropped.is_empty() {
-            let (Ok(paths) | Err((paths, _))) = &mut resolved;
-            remove_first_occurrences(paths, &dropped, |path| Cow::Borrowed(path));
-        }
-    }
-    resolved
-}
-
-/// The multiset of [`remove_first_occurrences`]: hashed where `std` is there, ordered in the
-/// `no_std` build.
-#[cfg(feature = "std")]
-type PathCounts = std::collections::HashMap<Vec<u8>, usize>;
-#[cfg(not(feature = "std"))]
-type PathCounts = BTreeMap<Vec<u8>, usize>;
-
-/// Removes from `paths` the first equal entry for each of `gone`, in one pass (#6883): the
-/// quadratic spelling, a scan and a shift per dropped path, took minutes for a descent below
-/// thousands of aliases. A path of field and index steps is matched by a byte key counted in a
-/// multiset, so a path that is listed twice loses one entry per mention, as the scan did; any
-/// other shape is matched by equality, which stays a scan (the paths a `..` resolves are all of
-/// the first kind).
-fn remove_first_occurrences<T>(
-    items: &mut Vec<T>,
-    gone: &[Expr],
-    path_of: fn(&T) -> Cow<'_, Expr>,
-) {
-    let mut keyed = PathCounts::default();
-    let mut unkeyed: Vec<&Expr> = Vec::new();
-    for path in gone {
-        match static_path_key(path) {
-            Some(key) => *keyed.entry(key).or_insert(0) += 1,
-            None => unkeyed.push(path),
-        }
-    }
-    let keyed_any = !keyed.is_empty();
-    items.retain(|item| {
-        let path = &*path_of(item);
-        if keyed_any {
-            if let Some(count) = static_path_key(path).and_then(|key| keyed.get_mut(&key)) {
-                if *count > 0 {
-                    *count -= 1;
-                    return false;
-                }
-            }
-        }
-        if let Some(at) = unkeyed.iter().position(|p| *p == path) {
-            unkeyed.swap_remove(at);
-            return false;
-        }
-        true
-    });
-}
-
-/// A byte key for a path made of field and index steps (`None` for any other step): two such
-/// paths have the same key exactly when they name the same steps with the same optional marks.
-/// A group or a nested pipe around a step names no step of its own and is not part of the key.
-fn static_path_key(path: &Expr) -> Option<Vec<u8>> {
-    let mut components = Vec::new();
-    push_path_components(&mut components, path);
-    let mut key = Vec::new();
-    for component in &components {
-        let (step, optional) = unwrap_path_component(component);
-        key.push(u8::from(optional));
-        match step {
-            Expr::Field(name) => {
-                key.push(b'k');
-                key.extend_from_slice(&(name.len() as u64).to_le_bytes());
-                key.extend_from_slice(name.as_bytes());
-            }
-            Expr::Index { idx, key: None } => {
-                key.push(b'i');
-                key.extend_from_slice(&idx.to_le_bytes());
-            }
-            _ => return None,
-        }
-    }
-    Some(key)
-}
-
-/// Whether a pipe stage is a recursion (`..`, any `recurse`), bare or under a wrapper that only
+/// Whether a pipe stage is a recursion (`..`, `...`, any `recurse`), bare or under a wrapper that only
 /// bounds or guards it (`first(..)`, `limit(n; ..)`, `..?`): the one stage whose results extend
 /// one another's chains, so the one [`resolve_seq_stage`] grafts (#7789). Asked once per stage
 /// run, so it stays a shape match rather than a walk.
@@ -94571,6 +94808,7 @@ fn is_descent_stage(element: &Expr) -> bool {
     matches!(
         peel_register_transparent(element),
         Expr::RecursiveDescent
+            | Expr::RecursiveDescentWithKeys
             | Expr::Builtin(
                 Builtin::Recurse
                     | Builtin::RecurseDown
@@ -94580,77 +94818,7 @@ fn is_descent_stage(element: &Expr) -> bool {
     )
 }
 
-/// Whether `expr` holds a recursive descent that yq's alias rule applies to: `..`, bare
-/// `recurse`, and the `recurse(.[]?)` spelling of the same walk (#3719).
-fn holds_recursive_descent(expr: &Expr) -> bool {
-    crate::jq::walk::any_subexpr(expr, &mut |e| match e {
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
-        Expr::Builtin(Builtin::RecurseF(f)) => is_structural_descent(f, None),
-        _ => false,
-    })
-}
-
-/// The `(before, after)` counts of explicit path steps around the one recursive descent of
-/// `target` (#8480), for [`alias_identity::below_alias`]. `None` for any other shape: only
-/// field, index and iterate steps and `select`s can be counted on either side of the descent.
-fn descent_explicit_steps(target: &Expr) -> Option<(usize, usize)> {
-    let mut components = Vec::new();
-    push_path_components(&mut components, target);
-    let (mut before, mut after, mut descents) = (0, 0, 0);
-    for component in &components {
-        let (step, _) = unwrap_path_component(component);
-        if is_descent_stage(step) && holds_recursive_descent(step) {
-            descents += 1;
-            continue;
-        }
-        match step {
-            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
-                if descents == 0 {
-                    before += 1;
-                } else {
-                    after += 1;
-                }
-            }
-            Expr::Identity | Expr::Builtin(Builtin::Select(_)) => {}
-            _ => return None,
-        }
-    }
-    (descents == 1).then_some((before, after))
-}
-
-/// The paths a recursive descent in `expr` resolves below an alias position (#4223), one entry
-/// per path, so that the caller removes exactly those from the combined list. A comma is taken
-/// member by member: an explicit path beside a `..` (`(.copy.p, ..) |= f`) is not the descent's.
-///
-/// `uncounted` is the answer for a member whose explicit steps cannot be counted
-/// ([`descent_explicit_steps`]): the steps to assume, or `None` to drop none of its paths.
-fn descent_paths_below_alias<S: EvalSemantics>(
-    expr: &Expr,
-    input: &OwnedValue,
-    defer_trailing_iterate: bool,
-    uncounted: Option<(usize, usize)>,
-) -> Vec<Expr> {
-    if let Expr::Comma(members) = unwrap_paren(expr) {
-        return members
-            .iter()
-            .flat_map(|member| {
-                descent_paths_below_alias::<S>(member, input, defer_trailing_iterate, uncounted)
-            })
-            .collect();
-    }
-    if !holds_recursive_descent(expr) {
-        return Vec::new();
-    }
-    let Some(walked) = descent_explicit_steps(expr).or(uncounted) else {
-        return Vec::new();
-    };
-    match resolve_dynamic_indexes_all::<S>(expr, input, defer_trailing_iterate) {
-        Ok(paths) => alias_identity::below_alias(&paths, input, walked),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn resolve_dynamic_indexes_all<S: EvalSemantics>(
+fn resolve_dynamic_indexes<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
     defer_trailing_iterate: bool,
@@ -117189,26 +117357,13 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *before* they are flattened, and both of the flag-shaped exceptions it
     // used to ask its sibling for (#1651's document-root short-circuit,
     // #1764's no-`Untracked::Skip` rule) live there now.
-    let mut resolved = match resolve_del_path_branches::<S>(path_expr, &result) {
+    let resolved = match resolve_del_path_branches::<S>(path_expr, &result) {
         Ok(resolved) => resolved,
         // `?` swallows only a genuine error; a halt always escapes — see the
         // matching comment in `eval_assign` (#791).
         Err(EvalEscape::Error(_)) if optional => return QueryResult::None,
         Err(escape) => return escape.into(),
     };
-    // #8480: yq's `..` does not go into an alias node, so what it resolves below one is not
-    // deleted, as it is not written (#4223): `del(.. | select(. == 2))` over `x: &a [1, 2, 3]`
-    // / `y: *a` removes `2` once, not once more through `y`.
-    if S::TAG == EvalTag::Yq && alias_identity::active() && holds_recursive_descent(path_expr) {
-        if let DelPaths::Branches(branches) = &mut resolved {
-            let dropped = descent_paths_below_alias::<S>(path_expr, &result, false, None);
-            if !dropped.is_empty() {
-                remove_first_occurrences(branches, &dropped, |branch| {
-                    Cow::Owned(Expr::pipe(branch.path.to_vec()))
-                });
-            }
-        }
-    }
     // No path at all -- `del(empty)`, or yq's all-identical-literal no-op
     // (#3207): the input comes back unchanged. Said here rather than left to
     // the per-path walk below.
@@ -188436,17 +188591,32 @@ mod tests {
         use crate::jq::value::MAX_VALUE_TREE_DEPTH;
 
         let under = linear_array_nest(MAX_VALUE_TREE_DEPTH - 1);
+        let frame = Frame::enter(&Expr::RecursiveDescent);
         let mut out = Vec::new();
-        let flow = resolve_recursive_descent_sink(&under, true, &Snapshot::No, &mut |branch| {
-            out.push(branch);
-            Demand::Continue
-        });
+        let flow = resolve_recursive_descent_sink::<JqSemantics>(
+            &under,
+            true,
+            &Snapshot::No,
+            &frame,
+            false,
+            &mut |branch| {
+                out.push(branch);
+                Demand::Continue
+            },
+        );
         assert!(matches!(flow, ResolveFlow::Exhausted), "{flow:?}");
         assert_eq!(out.len(), MAX_VALUE_TREE_DEPTH);
 
         let over = linear_array_nest(MAX_VALUE_TREE_DEPTH);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            resolve_recursive_descent_sink(&over, true, &Snapshot::No, &mut |_| Demand::Continue)
+            resolve_recursive_descent_sink::<JqSemantics>(
+                &over,
+                true,
+                &Snapshot::No,
+                &frame,
+                false,
+                &mut |_| Demand::Continue,
+            )
         }));
         assert!(
             result.is_err(),
@@ -188521,11 +188691,19 @@ mod tests {
     #[test]
     fn resolve_recursive_descent_sink_stops_after_first_demand_2696() {
         let value = linear_array_nest(1000);
+        let frame = Frame::enter(&Expr::RecursiveDescent);
         let mut calls = 0usize;
-        let flow = resolve_recursive_descent_sink(&value, true, &Snapshot::No, &mut |_| {
-            calls += 1;
-            Demand::Stop
-        });
+        let flow = resolve_recursive_descent_sink::<JqSemantics>(
+            &value,
+            true,
+            &Snapshot::No,
+            &frame,
+            false,
+            &mut |_| {
+                calls += 1;
+                Demand::Stop
+            },
+        );
         assert!(matches!(flow, ResolveFlow::Stopped), "{flow:?}");
         assert_eq!(calls, 1);
     }
@@ -188547,22 +188725,30 @@ mod tests {
                     .into(),
             ),
         ] {
+            let frame = Frame::enter(&Expr::RecursiveDescent);
             let mut root_prefix = None;
             let mut calls = 0usize;
             let mut alive_at_second = 0usize;
-            let flow = resolve_recursive_descent_sink(&value, true, &Snapshot::No, &mut |branch| {
-                calls += 1;
-                if calls == 1 {
-                    root_prefix = Some(Rc::clone(&branch.path));
-                    Demand::Continue
-                } else {
-                    // The root prefix itself, the seed's reference, this child's
-                    // own and, under `std`, the thread's cached root (#4226): anything
-                    // past a handful is a sibling.
-                    alive_at_second = Rc::strong_count(root_prefix.as_ref().unwrap());
-                    Demand::Stop
-                }
-            });
+            let flow = resolve_recursive_descent_sink::<JqSemantics>(
+                &value,
+                true,
+                &Snapshot::No,
+                &frame,
+                false,
+                &mut |branch| {
+                    calls += 1;
+                    if calls == 1 {
+                        root_prefix = Some(Rc::clone(&branch.path));
+                        Demand::Continue
+                    } else {
+                        // The root prefix itself, the seed's reference, this child's
+                        // own and, under `std`, the thread's cached root (#4226): anything
+                        // past a handful is a sibling.
+                        alive_at_second = Rc::strong_count(root_prefix.as_ref().unwrap());
+                        Demand::Stop
+                    }
+                },
+            );
             assert!(matches!(flow, ResolveFlow::Stopped), "{flow:?}");
             assert_eq!(calls, 2);
             assert!(
@@ -188614,23 +188800,31 @@ mod tests {
             ),
             ("c", OwnedValue::String("s".into())),
         ]);
+        let frame = Frame::enter(&Expr::RecursiveDescent);
         let mut paths = Vec::new();
-        let flow = resolve_recursive_descent_sink(&value, true, &Snapshot::No, &mut |branch| {
-            paths.push(
-                branch
-                    .path
-                    .to_vec()
-                    .iter()
-                    .map(|c| match c {
-                        Expr::Field(k) => format!("\"{k}\""),
-                        Expr::Index { idx, .. } => idx.to_string(),
-                        other => format!("{other:?}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            Demand::Continue
-        });
+        let flow = resolve_recursive_descent_sink::<JqSemantics>(
+            &value,
+            true,
+            &Snapshot::No,
+            &frame,
+            false,
+            &mut |branch| {
+                paths.push(
+                    branch
+                        .path
+                        .to_vec()
+                        .iter()
+                        .map(|c| match c {
+                            Expr::Field(k) => format!("\"{k}\""),
+                            Expr::Index { idx, .. } => idx.to_string(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                Demand::Continue
+            },
+        );
         assert!(matches!(flow, ResolveFlow::Exhausted), "{flow:?}");
         // jq 1.7.1: `[path(..)]` on the same document.
         assert_eq!(
@@ -195911,37 +196105,40 @@ mod tests {
             assert_eq!(post, json(r#"{"a":{"p":5,"q":5},"b":{"p":5,"q":5}}"#));
         }
 
-        /// #6883: the descent paths below an alias are removed one entry per mention, in one pass,
-        /// as the scan did: a path listed twice loses one entry for one mention, a path of any
-        /// other shape is matched by equality, and the order of what stays is kept.
+        /// #8718: `alias_identity::is_alias_at` recognises an untouched alias slot, follows
+        /// intermediate explicit steps to the anchor so nested aliases inside an anchor are also
+        /// recognised, and returns `false` once an alias slot has been rebound.
         #[test]
-        fn dropped_descent_paths_lose_one_entry_each_in_order_6883() {
-            let field = |name: &str| Expr::Field(name.into());
-            let at = |idx: i64| Expr::Index { idx, key: None };
-            let path = |steps: Vec<Expr>| Expr::pipe(steps);
-            let a0 = path(vec![field("a"), at(0)]);
-            let a1 = path(vec![field("a"), at(1)]);
-            let b = path(vec![field("b")]);
-            let optional_b = Expr::Optional(Box::new(field("b")));
-            // An iteration has no key and falls back to equality.
-            let dynamic = path(vec![field("c"), Expr::Iterate]);
-            let mut paths = vec![
-                a0.clone(),
-                b.clone(),
-                a0.clone(),
-                optional_b.clone(),
-                dynamic.clone(),
-                a1.clone(),
-                dynamic.clone(),
-                b.clone(),
-            ];
-            remove_first_occurrences(
-                &mut paths,
-                &[a0.clone(), b.clone(), dynamic.clone()],
-                |path| Cow::Borrowed(path),
-            );
-            // One `a[0]`, the first `b` (not the optional one) and the first dynamic path went.
-            assert_eq!(paths, vec![a0, optional_b, a1, dynamic, b]);
+        fn is_alias_at_follows_explicit_steps_and_stops_at_nested_aliases_8718() {
+            let doc = json(r#"{"i":[1,2],"o":{"k":{"q":[1,2]}},"y":{"k":{"q":[1,2]}}}"#);
+            let table = alias_identity::AliasTable::from_groups(vec![
+                (
+                    vec![OwnedValue::string("i")],
+                    vec![vec![
+                        OwnedValue::string("o"),
+                        OwnedValue::string("k"),
+                        OwnedValue::string("q"),
+                    ]],
+                ),
+                (
+                    vec![OwnedValue::string("o")],
+                    vec![vec![OwnedValue::string("y")]],
+                ),
+            ]);
+            let _guard = alias_identity::enter(table);
+            let f = |name: &str| Expr::Field(name.into());
+            let idx = |i: i64| Expr::Index { idx: i, key: None };
+            assert!(!alias_identity::is_alias_at(&doc, &[]));
+            assert!(!alias_identity::is_alias_at(&doc, &[f("o")]));
+            assert!(alias_identity::is_alias_at(&doc, &[f("y")]));
+            assert!(!alias_identity::is_alias_at(&doc, &[f("y"), f("k")]));
+            assert!(alias_identity::is_alias_at(&doc, &[f("y"), f("k"), f("q")]));
+            assert!(!alias_identity::is_alias_at(
+                &doc,
+                &[f("y"), f("k"), f("q"), idx(0)]
+            ));
+            let rebound = json(r#"{"i":[1,2],"o":{"k":{"q":[1,2]}},"y":{"k":{"q":[9]}}}"#);
+            assert!(!alias_identity::is_alias_at(&rebound, &[f("y")]));
         }
 
         /// #6839: the table names positions from the root, so a write an update body makes below
