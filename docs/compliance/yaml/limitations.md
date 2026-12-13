@@ -699,6 +699,7 @@ and `[a, ? : x]` (yq rejects), `[&x :]` (yq: an empty key with a null value) and
 (yq rejects a bare `:` value). Pinned by
 `test_yaml_flow_colon_before_a_flow_indicator_is_content_4558` and
 `test_yaml_validate_rejects_a_second_pair_colon_in_a_flow_item_4558`.
+`yq` v4.53.3 accepts `{: ...}` only on 0-indexed line 0 after a non-value token (a `go-yaml v3` uninitialized-mark quirk), while rejecting it at root, in mapping values, and on line 1+; `succinctly yq` keeps `#4558`'s uniform rejection until [#8838](https://github.com/rust-works/succinctly/issues/8838) moves to `yq` v4.54.3 (see [yq limitations](../yq/limitations.md), [#8842](https://github.com/rust-works/succinctly/issues/8842)).
 
 The same change made `? ` a node marker in flow mappings rather than key text — `{? k : v}`
 used to key on `? k` — and stopped a space before a line break from aborting the key scan, so

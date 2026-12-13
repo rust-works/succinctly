@@ -1079,6 +1079,17 @@ The YAML spec does not allow a block mapping on a marker line, and yq refuses on
 Reading it as yq does means subtracting the marker prefix in the parser's indent stack, in the block scalar's base indent (`src/yaml/parser.rs` and `src/yaml/light.rs`) and in the gap checks, a change to indentation tracking for input the spec forbids and no real document holds, so the refusal is recorded here rather than fixed (#6996).
 A deeper line under the same header is the scalar's text, as in yq: `--- - x: >` / blank / `      b: 2` is `[{"x":"b: 2\n"}]`.
 
+### Implicit empty-key flow mappings (`{: x}`) — rejected uniformly where `yq` v4.53.3 accepts them only on line 0 ([#8842](https://github.com/rust-works/succinctly/issues/8842))
+
+`succinctly yq` rejects every implicit empty-key flow mapping whose first entry opens with `:` (`{: x}`, `{:}`, `{:x}`, `{:"b # c"}`), following [#4558](https://github.com/rust-works/succinctly/issues/4558) uniformly across root, mapping-value, sequence-item, and flow-nested positions.
+In pinned `yq` v4.53.3 (`go-yaml v3`), whether `{: ...}` is accepted depends on a line-0 uninitialized-mark quirk in `go-yaml v3`'s scanner rather than nesting depth.
+At root (`{: x}`, `  {: x}`, `---\n{: x}`, `{: x}: 1`) and in mapping-value positions (`k: {: x}`, `k: {:}`, `k: {:"b # c"}`, `{a: {: x}}`, `- {a: 1, b: {: x}}`, `? k\n: {: x}`), `yq` v4.53.3 rejects `{: ...}` just as `succinctly yq` does.
+On 0-indexed line 0 (after `--header-preprocess`) when preceded by a non-value token (`-`, `[`, `?`, `&a`, `!t`, or an outer flow-mapping `{`), `yq` v4.53.3 accepts `{: ...}` as an empty-key mapping — including glued `{:x}` (`- {: x}` and `- {:x}` both read as `[{"":"x"}]`, `- {:}` as `[{"":null}]`, `- {:"b # c"}: |2-\n    x\n  c: 1\n` as `[{"":"x","c":1}]`, `[{: x}, {: y}]` as `[{"":"x"},{"":"y"}]`, `k: [{: x}]` as `{"k":[{"":"x"}]}`, `&a {: x}` as `{"":"x"}`, `{{: x}: 1}` as `{"":1}`, and `? {: x}\n: 1` as `{"":1}`).
+On line 1 or later — even in the exact same containers — `yq` v4.53.3 rejects every one of them with `did not find expected node content` (`- 1\n- {: x}`, `- {: x}\n- {: y}`, `k:\n  - {: x}`, `[\n  {: x}\n]`, `-\n  {: x}`, `- {\n  : x}`, and `a: 1\n---\n- {: x}`).
+Leading blank or comment lines (`\n- {: x}`, `# c\n- {: x}`) only pass under default `--header-preprocess` because header preprocessing strips them and shifts `- {: x}` onto line 0; under `--header-preprocess=false` `yq` v4.53.3 rejects both at line 1.
+Reproducing that line-0-only `go-yaml v3` bug would require parser state coupled to line 0, the preceding token kind, and `--header-preprocess`, solely for a quirk that upstream `go-yaml v4` removed, so `succinctly yq` keeps `#4558`'s uniform rejection until [#8838](https://github.com/rust-works/succinctly/issues/8838) moves the pinned reference to `yq` v4.54.3.
+Explicit empty keys (`{? : x}`, `- {? : x}`, `k: {? : x}`, `- {? :"b # c"}: |2-\n    x\n  c: 1\n`) and non-first colon-prefixed keys (`{a: 1, :x}`, `- {a: 1, :x}`, `- {a: 1, :}`) are accepted identically in both `yq` v4.53.3 and `succinctly yq`, and provide the portable workaround.
+
 ## Open divergences (bugs, not decisions)
 
 Representative cases, each live-verified. These are gaps to close, listed here so they are
