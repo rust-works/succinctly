@@ -598,11 +598,7 @@ fn build_l0_index(words: &[u64], len: usize, num_words: usize) -> (Vec<i8>, Vec<
     let mut l0_word_excess = Vec::with_capacity(num_words);
 
     // Process all full words with unrolled optimization
-    let full_words = if len % 64 == 0 {
-        num_words
-    } else {
-        num_words - 1
-    };
+    let full_words = (len / 64).min(num_words);
 
     for &word in words.iter().take(full_words) {
         let (min_e, total_e) = word_min_excess_unrolled(word);
@@ -1825,7 +1821,7 @@ fn build_bp_index(
         );
     }
 
-    let num_words = words.len();
+    let num_words = words.len().min(len.div_ceil(64));
     let num_l1 = num_words.div_ceil(FACTOR_L1);
     let num_l2 = num_l1.div_ceil(FACTOR_L2);
     let num_rank_blocks = num_words.div_ceil(WORDS_PER_RANK_BLOCK);
@@ -1983,7 +1979,7 @@ fn build_bp_index(
     // word is the last word overall, so strays could only ever leak into
     // cumulative_rank, fixed here.
     let tail_bits = len % 64;
-    let last_word_idx = num_words - 1;
+    let partial_word_idx = len / 64;
 
     for block_idx in 0..num_rank_blocks {
         let block_start = block_idx * WORDS_PER_RANK_BLOCK;
@@ -2002,7 +1998,7 @@ fn build_bp_index(
                 l2_packed |= (block_cumulative as u64) << ((i - 1) * 9);
             }
             let mut word = words[word_idx];
-            if word_idx == last_word_idx && tail_bits != 0 {
+            if word_idx == partial_word_idx && tail_bits != 0 {
                 word &= (1u64 << tail_bits) - 1;
             }
             block_cumulative += word.count_ones() as u16;
@@ -2028,10 +2024,17 @@ fn build_bp_index(
 /// Clear bits at or above `len` in the final word (same canonicalization as
 /// `BitVec::with_config`), so stray 1-bits cannot skew counting (#188).
 fn mask_final_word_in_place(words: &mut [u64], len: usize) {
-    if len % 64 != 0 {
-        if let Some(last) = words.last_mut() {
-            *last &= (1u64 << (len % 64)) - 1;
+    let full_words = len / 64;
+    let tail_bits = len % 64;
+    if tail_bits != 0 {
+        if let Some(word) = words.get_mut(full_words) {
+            *word &= (1u64 << tail_bits) - 1;
         }
+        if full_words + 1 < words.len() {
+            words[full_words + 1..].fill(0);
+        }
+    } else if full_words < words.len() {
+        words[full_words..].fill(0);
     }
 }
 
@@ -5318,7 +5321,7 @@ mod tests {
         }
 
         let words = beyond_i16_l2_words();
-        let num_words = words.len();
+        let num_words = words.len().min(len.div_ceil(64));
         let (l0_min, l0_excess) = build_l0_index(&words, num_words * 64, num_words);
         let num_l1 = num_words.div_ceil(FACTOR_L1);
         let num_l2 = num_l1.div_ceil(FACTOR_L2);
@@ -5339,7 +5342,7 @@ mod tests {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
     fn test_neon_l2_matches_scalar_beyond_i16() {
         let words = beyond_i16_l2_words();
-        let num_words = words.len();
+        let num_words = words.len().min(len.div_ceil(64));
         let (l0_min, l0_excess) = build_l0_index(&words, num_words * 64, num_words);
         let num_l1 = num_words.div_ceil(FACTOR_L1);
         let num_l2 = num_l1.div_ceil(FACTOR_L2);
@@ -5857,5 +5860,20 @@ mod max_excess_tests {
         }
         assert_eq!(tree.find_open(0), None);
         assert_eq!(tree.find_open(tree.len()), None);
+
+        // Trailing extra words beyond `len.div_ceil(64)` (e.g. truncated/malformed
+        // documents) must not inflate `total_ones` or `rank1(len)` / `excess(len - 1)`.
+        let word0 = 0x5555_5555_5555_5555u64; // 32 opens, 32 closes
+        let owned_exact = BalancedParens::new(vec![word0, u64::MAX], 64);
+        assert_eq!(owned_exact.total_ones(), 32);
+        assert_eq!(owned_exact.rank1(64), 32);
+        assert_eq!(owned_exact.excess(63), 0);
+        let owned_partial = BalancedParens::new(vec![word0, u64::MAX], 60);
+        assert_eq!(owned_partial.total_ones(), 30);
+        assert_eq!(owned_partial.rank1(60), 30);
+        let borrowed_exact = BalancedParens::from_words([word0, u64::MAX], 64);
+        assert_eq!(borrowed_exact.total_ones(), 32);
+        assert_eq!(borrowed_exact.rank1(64), 32);
+        assert_eq!(borrowed_exact.excess(63), 0);
     }
 }
