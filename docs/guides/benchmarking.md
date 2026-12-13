@@ -672,7 +672,7 @@ succinctly dev bench jq  --data-dir data/bench/corpus/json
 succinctly dev bench dsv --data-dir data/bench/corpus/dsv
 ```
 
-The `dev bench` commands write their partial results on Ctrl+C. On Unix every build handles it with a `SIGINT` handler over `libc` (#5551); on Windows only a `--features bench-runner` build does, through `ctrlc`, and a plain `cli` build ends the run at once.
+The `dev bench` commands require `--features bench-runner` (#7384) and write their partial results on Ctrl+C (a `SIGINT` handler over `libc` on Unix, #5551; `ctrlc` on Windows).
 
 ### Shape-statistics lookup
 
@@ -724,7 +724,7 @@ each scan actually traverse?** It walks the corpus through the same cursor APIs
 `jq`/`yq` use and reads counters compiled in by the `select-stats` feature.
 
 ```bash
-cargo run --release --features cli,select-stats -- \
+cargo run --release --features bench-runner,select-stats -- \
   dev select-stats --data-dir data/bench/corpus
 ```
 

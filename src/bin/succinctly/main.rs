@@ -220,8 +220,10 @@ struct DevCommand {
 #[derive(Debug, Subcommand)]
 enum DevSubcommand {
     /// Run benchmarks
+    #[cfg(feature = "bench-runner")]
     Bench(BenchCommand),
     /// Report how many words the select word scans traverse (#40)
+    #[cfg(feature = "bench-runner")]
     SelectStats(SelectStatsArgs),
     /// Run a jq filter through the #5223 path-mode interpreter (dev-only)
     #[command(hide = true)]
@@ -247,9 +249,10 @@ enum CompareSubcommand {
 
 /// Arguments for the select scan-length report.
 ///
-/// Needs a binary built with the `select-stats` feature; without it the
-/// counters are compiled out and the command exits non-zero rather than
+/// Needs a binary built with the `bench-runner` and `select-stats` features; without
+/// `select-stats` the counters are compiled out and the command exits non-zero rather than
 /// printing zeros that look like a finding.
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct SelectStatsArgs {
     /// Corpus root directory to traverse (recursively, by file extension)
@@ -297,12 +300,14 @@ enum BenchRunnerSubcommand {
 /// Default alias names installed by `install-aliases`.
 const MULTICALL_ALIASES: &[&str] = &["sjq", "syq", "sjq-locate", "syq-locate"];
 
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct BenchCommand {
     #[command(subcommand)]
     command: BenchSubcommand,
 }
 
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Subcommand)]
 enum BenchSubcommand {
     /// Benchmark succinctly jq vs system jq
@@ -318,6 +323,7 @@ enum BenchSubcommand {
 }
 
 /// Arguments for the real-workload corpus shape-statistics report.
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct BenchCorpusStatsArgs {
     /// Corpus root directory to scan (recursively, by file extension)
@@ -338,6 +344,7 @@ struct BenchCorpusStatsArgs {
 }
 
 /// Arguments for jq benchmark
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct BenchJqArgs {
     /// Directory containing generated JSON files
@@ -392,6 +399,7 @@ struct BenchJqArgs {
 }
 
 /// Arguments for yq benchmark
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct BenchYqArgs {
     /// Directory containing generated YAML files
@@ -442,6 +450,7 @@ struct BenchYqArgs {
 }
 
 /// Arguments for DSV benchmark
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct BenchDsvArgs {
     /// Directory containing generated DSV files
@@ -490,6 +499,7 @@ struct BenchDsvArgs {
 }
 
 /// Arguments for UTF-8 validation benchmark
+#[cfg(feature = "bench-runner")]
 #[derive(Debug, Parser)]
 struct BenchUtf8Args {
     /// Directory containing generated UTF-8 files
@@ -2993,6 +3003,7 @@ fn run_main() -> Result<()> {
             }
         },
         Command::Dev(dev_cmd) => match dev_cmd.command {
+            #[cfg(feature = "bench-runner")]
             DevSubcommand::Bench(bench_cmd) => match bench_cmd.command {
                 BenchSubcommand::Jq(args) => run_jq_benchmark(args),
                 BenchSubcommand::Yq(args) => run_yq_benchmark(args),
@@ -3008,6 +3019,7 @@ fn run_main() -> Result<()> {
                     std::process::exit(exit_code);
                 }
             },
+            #[cfg(feature = "bench-runner")]
             DevSubcommand::SelectStats(args) => {
                 let exit_code = select_stats_report::run(&args.data_dir, args.markdown.as_ref())?;
                 std::process::exit(exit_code);
@@ -3120,6 +3132,7 @@ fn install_aliases(args: InstallAliasesArgs) -> Result<()> {
 }
 
 /// Run jq benchmark
+#[cfg(feature = "bench-runner")]
 fn run_jq_benchmark(args: BenchJqArgs) -> Result<()> {
     let all_patterns = vec![
         "arrays",
@@ -3232,6 +3245,7 @@ fn run_jq_benchmark(args: BenchJqArgs) -> Result<()> {
 }
 
 /// Run yq benchmark
+#[cfg(feature = "bench-runner")]
 fn run_yq_benchmark(args: BenchYqArgs) -> Result<()> {
     let all_patterns = vec![
         "comprehensive",
@@ -3322,6 +3336,7 @@ fn run_yq_benchmark(args: BenchYqArgs) -> Result<()> {
 }
 
 /// Run DSV benchmark
+#[cfg(feature = "bench-runner")]
 fn run_dsv_benchmark(args: BenchDsvArgs) -> Result<()> {
     let all_patterns = vec![
         "tabular",
@@ -3389,6 +3404,7 @@ fn run_dsv_benchmark(args: BenchDsvArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "bench-runner")]
 fn run_utf8_benchmark(args: BenchUtf8Args) -> Result<()> {
     let all_patterns = vec![
         "ascii",
@@ -3938,12 +3954,15 @@ fn format_bytes(bytes: usize) -> String {
 }
 
 mod address_space;
+#[cfg(feature = "bench-runner")]
 mod bench_reps;
 #[cfg(feature = "bench-runner")]
 mod bench_runner;
 #[cfg(feature = "bench-runner")]
 mod compare;
+#[cfg(feature = "bench-runner")]
 mod corpus_stats;
+#[cfg(feature = "bench-runner")]
 mod dsv_bench;
 mod dsv_generators;
 mod env_config;
@@ -3952,7 +3971,9 @@ mod error_snippet;
 mod exit_status;
 mod front_matter;
 mod generators;
+#[cfg(feature = "bench-runner")]
 mod interrupt;
+#[cfg(feature = "bench-runner")]
 mod jq_bench;
 mod jq_locate;
 mod jq_path_mode;
@@ -3967,16 +3988,19 @@ mod malloc_arena;
 mod output;
 mod process_memory;
 mod relocation_pages;
+#[cfg(feature = "bench-runner")]
 mod select_stats_report;
 mod sigpipe;
 mod stdin_access;
 mod stdin_offset;
 mod text_generators;
 mod text_validate;
+#[cfg(feature = "bench-runner")]
 mod utf8_bench;
 mod yaml_generators;
 mod yaml_pattern_registry;
 mod yaml_validate;
+#[cfg(feature = "bench-runner")]
 mod yq_bench;
 mod yq_locate;
 mod yq_result_document;
@@ -4375,6 +4399,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "bench-runner")]
     fn bench_jq_args(patterns: &str, sizes: &str, queries: &str, binary: &str) -> BenchJqArgs {
         BenchJqArgs {
             data_dir: PathBuf::from("data/bench/generated"),
@@ -4391,6 +4416,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_jq_benchmark_rejects_invalid_queries() {
         // Fails during argument parsing, before any jq/succinctly subprocess
@@ -4408,6 +4434,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_jq_benchmark_rejects_a_partly_unknown_query_list() {
         let args = bench_jq_args("users", "1kb", "identity,users_sortby", "./nonexistent");
@@ -4419,6 +4446,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_jq_benchmark_rejects_users_queries_on_other_patterns() {
         // `users_mix` combines with other names, and is refused off the `users` pattern
@@ -4430,6 +4458,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_jq_benchmark_builds_config_for_all_queries() {
         // "all" must resolve to a non-empty query list and reach the
@@ -4450,6 +4479,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_jq_benchmark_rejects_zero_runs() {
         let mut args = bench_jq_args("arrays", "1kb", "identity", "./nonexistent");
@@ -4463,6 +4493,7 @@ mod tests {
 
     /// #5409: `--jq` reaches the benchmark, which refuses a jq it cannot run before timing
     /// anything (the old runner always ran the `jq` on `PATH`).
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_jq_benchmark_uses_the_given_jq() {
         let mut args = bench_jq_args("arrays", "1kb", "identity", "./nonexistent");
@@ -4475,6 +4506,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bench-runner")]
     fn bench_yq_args(binary: &str) -> BenchYqArgs {
         BenchYqArgs {
             data_dir: PathBuf::from("data/bench/generated/yaml"),
@@ -4493,6 +4525,7 @@ mod tests {
 
     /// #6417: `--yq` reaches the benchmark, which refuses a yq it cannot run before timing anything
     /// (the old runner always ran the `yq` on `PATH`), and `--runs 0` is a usage error.
+    #[cfg(feature = "bench-runner")]
     #[test]
     fn test_run_yq_benchmark_uses_the_given_yq() {
         let mut args = bench_yq_args("./nonexistent");

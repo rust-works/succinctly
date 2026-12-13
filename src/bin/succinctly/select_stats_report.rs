@@ -7,12 +7,12 @@
 //! traversing real corpus files through the same cursor APIs `jq`/`yq` use and
 //! reading the counters that [`succinctly::select_stats`] records.
 //!
-//! Requires the `select-stats` feature; without it the counters are never
-//! written and the command says so rather than printing a misleading table of
-//! zeros.
+//! Requires the `bench-runner` and `select-stats` features; without `select-stats`
+//! the counters are never written and the command says so rather than printing a
+//! misleading table of zeros.
 //!
 //! ```text
-//! cargo run --release --features cli,select-stats -- \
+//! cargo run --release --features bench-runner,select-stats -- \
 //!     dev select-stats --data-dir data/bench/corpus
 //! ```
 
@@ -239,7 +239,7 @@ pub fn generate_report(data_dir: &Path) -> Result<String> {
         out.push_str(
             "> **No data: built without the `select-stats` feature.** The counters are\n\
              > compiled out, so every row below would read zero. Rebuild with\n\
-             > `--features cli,select-stats` and re-run.\n\n",
+             > `--features bench-runner,select-stats` and re-run.\n\n",
         );
     }
 
