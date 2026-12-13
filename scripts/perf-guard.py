@@ -717,10 +717,6 @@ QUERY_THRESHOLDS = {
     "seq_name_bad_last": 3.0,
     "nd_id": 2.0,
     "nd_pipe30": 2.0,
-    "nd_two_defs": 2.0,
-    "nd_select_and_or": 2.0,
-    "doc_select_and_or": 2.0,
-    "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
     # PR #8850: zero-alloc CLI output formatting, SIMD jq escaping, and callback streaming
     # drop x86_64 instructions across owned/pretty/escaped/ndjson output paths (restore
@@ -740,7 +736,15 @@ QUERY_THRESHOLDS = {
     "nd_obj_interp_def": 8.0,
     "esc_inputs_id": 8.0,
     "wide_escaped_keys_unsorted": 8.0,
-    "nd_select_name": 6.0,
+    # PR #8854: direct field-compare select/Compare, zero-alloc truthiness, and
+    # jq short-circuit and/or drop x86_64 instructions across 5 rows (restore
+    # `doc_select_and_or`, `nd_select_and_or`, `doc_and_def`, `nd_select_name`,
+    # `nd_two_defs`, and `nd_obj_interp` to 2.0 once main carries #8854).
+    "doc_select_and_or": 38.0,
+    "nd_select_and_or": 34.0,
+    "doc_and_def": 22.0,
+    "nd_select_name": 20.0,
+    "nd_two_defs": 20.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -758,13 +762,17 @@ ONE_OFF_UNTIL = {
     "arrays_map_iterate": 8850,
     "seq_array_bad_last": 8850,
     "seq_keys_bad_last": 8850,
-    "nd_obj_interp": 8850,
+    "nd_obj_interp": 8854,
     "nd_iterate": 8850,
     "nd_e_iterate": 8850,
     "nd_obj_interp_def": 8850,
     "esc_inputs_id": 8850,
     "wide_escaped_keys_unsorted": 8850,
-    "nd_select_name": 8850,
+    "doc_select_and_or": 8854,
+    "nd_select_and_or": 8854,
+    "doc_and_def": 8854,
+    "nd_select_name": 8854,
+    "nd_two_defs": 8854,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
