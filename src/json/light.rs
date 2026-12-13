@@ -255,13 +255,25 @@ fn fill_ib_rank(rank: &mut Vec<u32>, words: &[u64]) {
 /// Precompute `floor((words << 16) / ones)` so [`JsonIndex::seed_word`]
 /// extrapolates with a single integer multiply-shift instead of a 64-bit
 /// division on every non-adjacent `ib_select1_sequential` call.
+///
+/// Tiny documents (`words <= 4`, <= 256 bytes, e.g. NDJSON records) skip the
+/// division entirely: same-word/next-word checks and a 1-2 probe gallop from
+/// word 0 already cover the whole index without paying a divide per record.
 #[inline]
 fn compute_words_per_one_fp(words: usize, ib_rank: &[u32]) -> u32 {
-    let ones = *ib_rank.last().unwrap_or(&0);
-    if words == 0 || ones == 0 {
+    if words <= 4 {
         return 0;
     }
-    (((words as u128) << 16) / u128::from(ones)).min(u128::from(u32::MAX)) as u32
+    let ones = *ib_rank.last().unwrap_or(&0);
+    if ones == 0 {
+        return 0;
+    }
+    let w = words as u64;
+    if w < (1u64 << 48) {
+        ((w << 16) / u64::from(ones)).min(u64::from(u32::MAX)) as u32
+    } else {
+        (((words as u128) << 16) / u128::from(ones)).min(u128::from(u32::MAX)) as u32
+    }
 }
 
 /// Whether `words` has more set bits than [`JsonIndex::MAX_COUNT`] (#7537): counted in `u64`, for a
