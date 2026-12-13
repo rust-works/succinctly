@@ -6638,10 +6638,10 @@ fn write_reindented_at<Out: core::fmt::Write + ?Sized>(
     let line = |out: &mut Out, depth: usize| -> core::fmt::Result {
         let count = depth * width;
         if unit == ' ' && count < NEWLINE_SPACES.len() {
-            return out.write_str(&NEWLINE_SPACES[..count + 1]);
+            return out.write_str(&NEWLINE_SPACES[..=count]);
         }
         if unit == '\t' && count < NEWLINE_TABS.len() {
-            return out.write_str(&NEWLINE_TABS[..count + 1]);
+            return out.write_str(&NEWLINE_TABS[..=count]);
         }
         out.write_char('\n')?;
         write_json_indent(out, count, unit)

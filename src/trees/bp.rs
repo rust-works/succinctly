@@ -578,26 +578,23 @@ fn word_max_excess(word: u64) -> i64 {
     -i64::from(min_neg)
 }
 
-/// Build L0 index (per-word min excess and total excess).
-///
-/// Uses the unrolled scalar optimization which provides ~17-21% speedup
-/// over a naive loop on x86_64. This is a pure scalar optimization that
-/// benefits from loop unrolling and batched table lookups.
-#[cfg(test)]
+/// Build L0 index (per-word min excess and total excess) for SIMD L1/L2 unit tests.
+#[cfg(all(
+    test,
+    feature = "simd",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn build_l0_index(words: &[u64], len: usize, num_words: usize) -> (Vec<i8>, Vec<i16>) {
     let mut l0_min_excess = Vec::with_capacity(num_words);
     let mut l0_word_excess = Vec::with_capacity(num_words);
 
-    // Process all full words with unrolled optimization
     let full_words = (len / 64).min(num_words);
-
     for &word in words.iter().take(full_words) {
         let (min_e, total_e) = word_min_excess_unrolled(word);
         l0_min_excess.push(min_e);
         l0_word_excess.push(total_e);
     }
 
-    // Handle last partial word with generic code (handles partial bit counts)
     if full_words < num_words {
         let valid_bits = len % 64;
         let (min_e, total_e) = word_min_excess(words[num_words - 1], valid_bits);
