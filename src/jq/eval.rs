@@ -1901,6 +1901,40 @@ pub struct MergedMember {
     pub fallbacks: Vec<Vec<OwnedValue>>,
 }
 
+/// One source mapping referenced by a `<<` merge slot (#8482).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedSource {
+    /// Current document path to the source mapping (`["b"]`), or `None` when the source has no
+    /// independent home in the document (inline `<<: {k: 1}`, or a source mapping already removed
+    /// by an earlier `del`).
+    pub path: Option<Vec<OwnedValue>>,
+    /// The source mapping's key order as last seen in the document, used when `path` is detached
+    /// (`del(.a, .m.k)`, `del(.a) | del(.b.k)`).
+    pub keys: Vec<String>,
+}
+
+/// One slot in a merging mapping's raw YAML layout (#8482).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergedSlot {
+    /// An own (non-merge) key of the mapping, by its decoded name.
+    Own(String),
+    /// A `<<` merge entry's source mappings in rendering walk order (reverse listed order in
+    /// default yq mode, forward listed order under `--yaml-fix-merge-anchor-to-spec`).
+    Merge(Vec<MergedSource>),
+}
+
+/// The raw merge layout of one mapping that holds a `<<` key (#8482), so writes or deletions on
+/// merge sources keep the mapping's key order aligned with yq's merge-key rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedMapping {
+    /// Path to the merging mapping (`["m"]`).
+    pub mapping: Vec<OwnedValue>,
+    /// Raw field slots of `mapping` in document order.
+    pub slots: Vec<MergedSlot>,
+    /// Whether this layout was collected under `--yaml-fix-merge-anchor-to-spec`.
+    pub spec_mode: bool,
+}
+
 /// One atomic deletion recorded while applying `del()` or `delpaths()` so [`alias_identity`]
 /// can rebase tracked anchor, alias and merged-member positions past removed items (#8762).
 /// Every container path and index is in pre-delete coordinates of the deletion step that produced
@@ -1967,10 +2001,11 @@ pub mod alias_identity {
         array_slot, index_component_value, yq_field_name_as_index, yq_scalar_text, YqSemantics,
     };
     use super::{
-        assert_value_tree_depth, get_value_at_path, propagate_anchor_writes,
+        assert_value_tree_depth, existing_slot_mut, get_value_at_path, propagate_anchor_writes,
         propagate_merged_members, push_path_components, remove_existing_at_path,
-        replace_existing_at_path, unwrap_path_component, vec_with_capacity, Expr, MergeFlags,
-        MergedMember, NumberRepr, ObjectMap, OwnedValue,
+        reorder_merged_mappings, replace_existing_at_path, unwrap_path_component,
+        vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
+        NumberRepr, ObjectMap, OwnedValue, RemovalOp,
     };
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -1996,6 +2031,8 @@ pub mod alias_identity {
         alias_count: usize,
         /// The members a `<<` merge brought into a mapping (#6785).
         merged: Vec<MergedMember>,
+        /// Raw merge layouts of mappings that hold a `<<` key (#8482).
+        merged_mappings: Vec<MergedMapping>,
         /// `merged` by the member's position (as [`position_key`] spells it), so a path prefix
         /// finds its member without a scan of the document's merges.
         merged_by_member: std::collections::HashMap<Vec<u8>, usize>,
@@ -2047,6 +2084,7 @@ pub mod alias_identity {
                 alias_prefixes,
                 alias_count,
                 merged: Vec::new(),
+                merged_mappings: Vec::new(),
                 merged_by_member: std::collections::HashMap::new(),
                 merged_prefixes: std::collections::HashSet::new(),
                 pristine: None,
@@ -2059,7 +2097,7 @@ pub mod alias_identity {
         /// removals `ops` (#8762). A group whose anchor was removed is dropped (its declaration is
         /// gone, matching #2501's detached-node rule); surviving aliases whose anchor survived
         /// shift to their post-delete indices.
-        fn rebase(&self, ops: &[super::RemovalOp]) -> Self {
+        fn rebase(&self, ops: &[super::RemovalOp], pre: &OwnedValue, post: &OwnedValue) -> Self {
             let mut new_groups = vec_with_capacity(self.groups.len());
             for (def, aliases) in &self.groups {
                 let Some(new_def) = rebase_path(def, ops) else {
@@ -2102,9 +2140,12 @@ pub mod alias_identity {
                     }
                 };
                 // Likewise for `write_home`: fall back only when only the key was removed from a
-                // surviving source mapping. If the whole `write_home` mapping was removed, keep
-                // `write_home == member` so writes through `member` do not corrupt another source
-                // mapping while reads still follow a surviving `render_home` (#8762).
+                // surviving source mapping. Under `--yaml-fix-merge-anchor-to-spec` (`spec_mode`),
+                // writes follow forward listed order (`render_home`); in default mode they follow
+                // reverse listed order (`fallbacks.last()`). If the whole `write_home` mapping was
+                // removed, keep `write_home == member` so writes through `member` do not corrupt
+                // another source mapping while reads still follow a surviving `render_home` (#8762).
+                let spec_mode = self.spec_mode();
                 let write_home = match rebase_path(&m.write_home, ops) {
                     Some(home) => home,
                     None => {
@@ -2114,10 +2155,14 @@ pub mod alias_identity {
                             .and_then(|(_, parent)| rebase_path(parent, ops))
                             .is_some();
                         if parent_survived {
-                            fallbacks
-                                .last()
-                                .cloned()
-                                .unwrap_or_else(|| render_home.clone())
+                            if spec_mode {
+                                render_home.clone()
+                            } else {
+                                fallbacks
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| render_home.clone())
+                            }
                         } else {
                             member.clone()
                         }
@@ -2130,7 +2175,72 @@ pub mod alias_identity {
                     fallbacks,
                 });
             }
-            let mut table = Self::from_groups(new_groups).with_merged(new_merged);
+            let mut new_mappings = vec_with_capacity(self.merged_mappings.len());
+            for mm in &self.merged_mappings {
+                let Some(new_mapping) = rebase_path(&mm.mapping, ops) else {
+                    continue;
+                };
+                let mut new_slots = vec_with_capacity(mm.slots.len());
+                for slot in &mm.slots {
+                    match slot {
+                        MergedSlot::Own(key) => {
+                            let mut key_path = mm.mapping.clone();
+                            key_path.push(OwnedValue::String(key.clone().into()));
+                            if rebase_path(&key_path, ops).is_some() {
+                                new_slots.push(MergedSlot::Own(key.clone()));
+                            }
+                        }
+                        MergedSlot::Merge(sources) => {
+                            let mut rebased_sources = vec_with_capacity(sources.len());
+                            for src in sources {
+                                let (new_path, keys) = match src.path.as_deref() {
+                                    Some(p) => match rebase_path(p, ops) {
+                                        Some(rebased_p) => {
+                                            let keys = get_value_at_path(post, &rebased_p)
+                                                .and_then(|v| match v {
+                                                    OwnedValue::Object(obj) => {
+                                                        Some(obj.keys().cloned().collect())
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .unwrap_or_else(|| src.keys.clone());
+                                            (Some(rebased_p), keys)
+                                        }
+                                        None => {
+                                            // Whole source mapping was removed; snapshot its
+                                            // pre-delete key order so the detached node still
+                                            // orders the mapping's surviving keys (#8482).
+                                            let keys = get_value_at_path(pre, p)
+                                                .and_then(|v| match v {
+                                                    OwnedValue::Object(obj) => {
+                                                        Some(obj.keys().cloned().collect())
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .unwrap_or_else(|| src.keys.clone());
+                                            (None, keys)
+                                        }
+                                    },
+                                    None => (None, src.keys.clone()),
+                                };
+                                rebased_sources.push(MergedSource {
+                                    path: new_path,
+                                    keys,
+                                });
+                            }
+                            new_slots.push(MergedSlot::Merge(rebased_sources));
+                        }
+                    }
+                }
+                new_mappings.push(MergedMapping {
+                    mapping: new_mapping,
+                    slots: new_slots,
+                    spec_mode: mm.spec_mode,
+                });
+            }
+            let mut table = Self::from_groups(new_groups)
+                .with_merged(new_merged)
+                .with_merged_mappings(new_mappings);
             table.wrote.set(true);
             table.rebased = true;
             table
@@ -2170,6 +2280,19 @@ pub mod alias_identity {
             }
             self.merged = merged;
             self
+        }
+
+        /// Adds the raw merge layouts of mappings that hold a `<<` key (#8482).
+        #[must_use]
+        pub fn with_merged_mappings(mut self, merged_mappings: Vec<MergedMapping>) -> Self {
+            self.merged_mappings = merged_mappings;
+            self
+        }
+
+        /// Whether this table's merge layouts were collected under
+        /// `--yaml-fix-merge-anchor-to-spec` (#8482).
+        fn spec_mode(&self) -> bool {
+            self.merged_mappings.iter().any(|m| m.spec_mode)
         }
 
         /// The member at exactly `prefix`, when it is still the untouched copy of the node its
@@ -3183,12 +3306,25 @@ pub mod alias_identity {
     /// before this write" test exact mid-pipe.
     pub(crate) fn mirror_after_write(pre: &OwnedValue, post: &mut OwnedValue) {
         // Merged members first: a mapping that is itself aliased copies the member's new value
-        // on to its alias slots in the pass after (#6785).
-        with_table(|table| {
+        // (and any updated merge key order, #8482) on to its alias slots in the pass after (#6785).
+        let updated_mappings = with_table(|table| {
             propagate_merged_members(pre, post, &table.merged);
+            reorder_merged_mappings(pre, post, &table.merged_mappings, None);
             propagate_anchor_writes(pre, post, &table.groups);
             table.wrote.set(true);
-        });
+            super::added_own_key_updates(pre, post, &table.merged_mappings)
+        })
+        .flatten();
+        if let Some(new_mappings) = updated_mappings {
+            TABLE.with(|t| {
+                let mut borrow = t.borrow_mut();
+                if let Some(cur) = borrow.as_ref() {
+                    let mut next = (**cur).clone();
+                    next.merged_mappings = new_mappings;
+                    *borrow = Some(Rc::new(next));
+                }
+            });
+        }
     }
 
     /// Apply a simultaneous batch of pre-delete [`RemovalOp`]s to `path` (#8762).
@@ -3251,8 +3387,9 @@ pub mod alias_identity {
             return;
         };
         super::propagate_merged_members_rebased(pre, post, &table.merged, ops);
+        reorder_merged_mappings(pre, post, &table.merged_mappings, Some(ops));
         super::propagate_anchor_writes_rebased(pre, post, &table.groups, ops);
-        let rebased = Rc::new(table.rebase(ops));
+        let rebased = Rc::new(table.rebase(ops, pre, post));
         TABLE.with(|t| *t.borrow_mut() = Some(rebased));
     }
 
@@ -3261,6 +3398,7 @@ pub mod alias_identity {
     pub(crate) fn mirror_pad(pre: &OwnedValue, post: &mut OwnedValue) {
         with_table(|table| {
             propagate_merged_members(pre, post, &table.merged);
+            reorder_merged_mappings(pre, post, &table.merged_mappings, None);
             propagate_anchor_writes(pre, post, &table.groups);
         });
     }
@@ -3297,11 +3435,13 @@ pub mod alias_identity {
         pre: &OwnedValue,
         post: &mut OwnedValue,
         targets: &[Expr],
-    ) {
+    ) -> Vec<RemovalOp> {
+        let mut removals = Vec::new();
         with_table(|table| {
             if table.merged.is_empty() {
                 return;
             }
+            let spec_mode = table.spec_mode();
             // The targets as byte keys, so a member finds the target above it by its own prefixes
             // and not by a scan of every target (a fan-out names one per element).
             let targets: std::collections::HashSet<Vec<u8>> = targets
@@ -3309,10 +3449,15 @@ pub mod alias_identity {
                 .filter_map(|target| concrete_steps(target, pre))
                 .filter_map(|steps| position_key(&steps))
                 .collect();
-            // The source nodes this update has already written: the first mapping to write one
-            // decides what every mapping shows (`.x = .i` over two mappings leaves each with the
-            // first's `x` in yq).
+            // The source nodes this update has already value-written: the first mapping to write
+            // one decides what every mapping shows (`.x = .i` over two mappings leaves each with
+            // the first's `x` in yq).
             let mut written: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            // Body deletions across multiple targeted mappings (`.l[] |= del(.k)`) peel off one
+            // source per mapping in yq's write order; after all deletions run, any mapping whose
+            // member still has a surviving source restores its slot so the mirror and reorderer
+            // place it from that source (#8482).
+            let mut deleted_slots: Vec<(&MergedMember, OwnedValue)> = Vec::new();
             for member in &table.merged {
                 let mut key = Vec::new();
                 let below_target = member.member.split_last().is_some_and(|(_, parents)| {
@@ -3343,10 +3488,50 @@ pub mod alias_identity {
                 if !slot_pre.identical(&render_pre) {
                     continue;
                 }
+                let Some(slot_post) = slot_post else {
+                    let mapping_is_there = member
+                        .member
+                        .split_last()
+                        .and_then(|(_, parent)| get_value_at_path(post, parent))
+                        .is_some_and(|v| matches!(v, OwnedValue::Object(_)));
+                    if !mapping_is_there {
+                        continue;
+                    }
+                    // Delete the first surviving source in yq's write order: forward listed order
+                    // under `--yaml-fix-merge-anchor-to-spec`, reverse listed order in default
+                    // mode.
+                    let removed_home = if spec_mode {
+                        core::iter::once(&member.render_home)
+                            .chain(member.fallbacks.iter())
+                            .find(|home| remove_existing_at_path(post, home))
+                    } else {
+                        core::iter::once(&member.write_home)
+                            .chain(
+                                member
+                                    .fallbacks
+                                    .iter()
+                                    .rev()
+                                    .filter(|fb| *fb != &member.write_home),
+                            )
+                            .chain(
+                                core::iter::once(&member.render_home)
+                                    .filter(|rh| *rh != &member.write_home),
+                            )
+                            .find(|home| remove_existing_at_path(post, home))
+                    };
+                    if let Some(home) = removed_home {
+                        if let Some((OwnedValue::String(k), parent)) = home.split_last() {
+                            removals
+                                .push(RemovalOp::ObjectKeys(parent.to_vec(), vec![k.to_string()]));
+                        }
+                    }
+                    deleted_slots.push((member, slot_pre));
+                    continue;
+                };
                 let home_key = position_key(&member.write_home);
                 if home_key.as_ref().is_some_and(|k| written.contains(k)) {
                     // Another mapping's body got to the node first, so this one shows it.
-                    if slot_post.is_some() && member.write_home == member.render_home {
+                    if member.write_home == member.render_home {
                         if let Some(shown) = get_value_at_path(post, &member.render_home) {
                             replace_existing_at_path(post, &member.member, shown);
                         }
@@ -3359,23 +3544,6 @@ pub mod alias_identity {
                 {
                     continue;
                 }
-                let Some(slot_post) = slot_post else {
-                    // The body deleted the key from a mapping that is still there: yq's `del(.x)`
-                    // found the source's node. (Not when another source holds the key too, which
-                    // keeps showing through.)
-                    let mapping_is_there = member
-                        .member
-                        .split_last()
-                        .and_then(|(_, parent)| get_value_at_path(post, parent))
-                        .is_some_and(|v| matches!(v, OwnedValue::Object(_)));
-                    if mapping_is_there
-                        && member.write_home == member.render_home
-                        && remove_existing_at_path(post, &member.write_home)
-                    {
-                        written.extend(home_key);
-                    }
-                    continue;
-                };
                 if replace_existing_at_path(post, &member.write_home, slot_post) {
                     written.extend(home_key);
                 }
@@ -3384,7 +3552,22 @@ pub mod alias_identity {
                     replace_existing_at_path(post, &member.member, slot_pre);
                 }
             }
+            for (member, slot_pre) in deleted_slots {
+                if get_value_at_path(post, &member.render_home).is_some()
+                    || member
+                        .fallbacks
+                        .iter()
+                        .any(|fb| get_value_at_path(post, fb).is_some())
+                {
+                    if let Some((OwnedValue::String(key), parent)) = member.member.split_last() {
+                        if let Some(OwnedValue::Object(entries)) = existing_slot_mut(post, parent) {
+                            entries.insert(key.to_string(), slot_pre);
+                        }
+                    }
+                }
+            }
         });
+        removals
     }
 
     /// Split a comma `del`'s paths, already redirected, in two when some move what other positions
@@ -4036,7 +4219,8 @@ pub mod alias_identity {
         _pre: &OwnedValue,
         _post: &mut OwnedValue,
         _targets: &[Expr],
-    ) {
+    ) -> Vec<super::RemovalOp> {
+        Vec::new()
     }
 }
 
@@ -49322,10 +49506,16 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     if let Some(pre) = &pre {
         // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
-        if writes_only_below_target(filter_expr) {
-            alias_identity::adopt_body_member_edits(pre, &mut result, &paths);
+        let body_removals = if writes_only_below_target(filter_expr) {
+            alias_identity::adopt_body_member_edits(pre, &mut result, &paths)
+        } else {
+            Vec::new()
+        };
+        if body_removals.is_empty() {
+            alias_identity::mirror_after_write(pre, &mut result);
+        } else {
+            alias_identity::mirror_and_rebase_after_del(pre, &mut result, &body_removals);
         }
-        alias_identity::mirror_after_write(pre, &mut result);
     }
 
     if defer_deletes {
@@ -109336,6 +109526,427 @@ pub fn sync_merged_members(
     merged: &[MergedMember],
 ) {
     propagate_merged_members(pristine, result, merged);
+}
+
+/// Reorder the keys of every live merging mapping whose merge sources changed key set or order
+/// between `pre` and `post`, matching yq's merge-key rendering (#8482).
+fn reorder_merged_mappings(
+    pre: &OwnedValue,
+    post: &mut OwnedValue,
+    mappings: &[MergedMapping],
+    ops: Option<&[RemovalOp]>,
+) {
+    for mm in mappings {
+        let post_mapping_path: alloc::borrow::Cow<'_, [OwnedValue]> = match ops {
+            #[cfg(feature = "std")]
+            Some(ops) => {
+                let Some(rebased) = alias_identity::rebase_path(&mm.mapping, ops) else {
+                    continue;
+                };
+                alloc::borrow::Cow::Owned(rebased)
+            }
+            #[cfg(not(feature = "std"))]
+            Some(_) => continue,
+            None => {
+                if holds_a_moved_item(pre, post, &mm.mapping) {
+                    continue;
+                }
+                alloc::borrow::Cow::Borrowed(&mm.mapping)
+            }
+        };
+        let Some(OwnedValue::Object(m_pre)) = get_value_at_path(pre, &mm.mapping) else {
+            continue;
+        };
+        let Some(OwnedValue::Object(m_post)) = get_value_at_path(post, &post_mapping_path) else {
+            continue;
+        };
+
+        let mut pre_sources: Vec<Vec<Vec<String>>> = Vec::new();
+        let mut post_sources: Vec<Vec<Vec<String>>> = Vec::new();
+        let mut any_source_changed = false;
+        for slot in &mm.slots {
+            let MergedSlot::Merge(sources) = slot else {
+                continue;
+            };
+            let mut slot_pre = vec_with_capacity(sources.len());
+            let mut slot_post = vec_with_capacity(sources.len());
+            for src in sources {
+                let keys_pre: Vec<String> = src
+                    .path
+                    .as_deref()
+                    .and_then(|p| get_value_at_path(pre, p))
+                    .and_then(|v| match v {
+                        OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| src.keys.clone());
+                let keys_post: Vec<String> = src
+                    .path
+                    .as_deref()
+                    .and_then(|p| {
+                        let p_post: alloc::borrow::Cow<'_, [OwnedValue]> = match ops {
+                            #[cfg(feature = "std")]
+                            Some(ops) => {
+                                alloc::borrow::Cow::Owned(alias_identity::rebase_path(p, ops)?)
+                            }
+                            #[cfg(not(feature = "std"))]
+                            Some(_) => return None,
+                            None => {
+                                if holds_a_moved_item(pre, post, p) {
+                                    return None;
+                                }
+                                alloc::borrow::Cow::Borrowed(p)
+                            }
+                        };
+                        match get_value_at_path(post, &p_post)? {
+                            OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| keys_pre.clone());
+                if keys_pre != keys_post {
+                    any_source_changed = true;
+                }
+                slot_pre.push(keys_pre);
+                slot_post.push(keys_post);
+            }
+            pre_sources.push(slot_pre);
+            post_sources.push(slot_post);
+        }
+        if !any_source_changed {
+            continue;
+        }
+
+        // Guard against a mapping that an earlier stage replaced wholly (`.m = {...}`):
+        // `m_pre`'s key order and live merged values must match the layout against `pre`.
+        let pre_expected = compute_merged_layout_order(mm, &pre_sources, &m_pre);
+        if m_pre.len() != pre_expected.len()
+            || !m_pre.keys().zip(pre_expected.iter()).all(|(a, b)| a == b)
+        {
+            continue;
+        }
+        if !live_merged_values_match_pre(mm, &pre_sources, pre, &m_pre) {
+            continue;
+        }
+
+        let post_expected = compute_merged_layout_order(mm, &post_sources, &m_post);
+        if m_post.len() == post_expected.len()
+            && m_post.keys().zip(post_expected.iter()).all(|(a, b)| a == b)
+        {
+            continue;
+        }
+
+        if let Some(OwnedValue::Object(entries)) = existing_slot_mut(post, &post_mapping_path) {
+            reorder_object_map(entries, &post_expected);
+        }
+    }
+}
+
+/// Detects brand-new own keys written directly onto a live merging mapping during a write stage
+/// (e.g. `.m.new = 99`) and returns updated layouts with `MergedSlot::Own(key)` appended so a
+/// later write adding the same key to a merge source (`.a.new = 88`, `.b.new = 88`) treats it as
+/// an own key of `m` (#8482). Returns `None` when no layout changed.
+#[cfg(feature = "std")]
+fn added_own_key_updates(
+    pre: &OwnedValue,
+    post: &OwnedValue,
+    mappings: &[MergedMapping],
+) -> Option<Vec<MergedMapping>> {
+    let mut updated: Option<Vec<MergedMapping>> = None;
+    for (idx, mm) in mappings.iter().enumerate() {
+        if holds_a_moved_item(pre, post, &mm.mapping) {
+            continue;
+        }
+        let (Some(OwnedValue::Object(m_pre)), Some(OwnedValue::Object(m_post))) = (
+            get_value_at_path(pre, &mm.mapping),
+            get_value_at_path(post, &mm.mapping),
+        ) else {
+            continue;
+        };
+        if m_post.len() <= m_pre.len() || !m_pre.keys().all(|k| m_post.contains_key(k.as_str())) {
+            continue;
+        }
+        let mut post_source_keys: alloc::collections::BTreeSet<String> =
+            alloc::collections::BTreeSet::new();
+        for slot in &mm.slots {
+            let MergedSlot::Merge(sources) = slot else {
+                continue;
+            };
+            for src in sources {
+                if let Some(OwnedValue::Object(obj)) = src
+                    .path
+                    .as_deref()
+                    .filter(|p| !holds_a_moved_item(pre, post, p))
+                    .and_then(|p| get_value_at_path(post, p))
+                {
+                    post_source_keys.extend(obj.keys().cloned());
+                } else {
+                    post_source_keys.extend(src.keys.iter().cloned());
+                }
+            }
+        }
+        let last_merge_idx = mm
+            .slots
+            .iter()
+            .rposition(|slot| matches!(slot, MergedSlot::Merge(_)))
+            .unwrap_or(0);
+        let new_own: Vec<String> = m_post
+            .keys()
+            .filter(|k| {
+                !m_pre.contains_key(k.as_str())
+                    && !post_source_keys.contains(k.as_str())
+                    && !mm.slots[last_merge_idx..].iter().any(
+                        |slot| matches!(slot, MergedSlot::Own(existing) if existing == k.as_str()),
+                    )
+            })
+            .cloned()
+            .collect();
+        if new_own.is_empty() {
+            continue;
+        }
+        let pre_sources: Vec<Vec<Vec<String>>> = mm
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                MergedSlot::Merge(sources) => Some(
+                    sources
+                        .iter()
+                        .map(|src| {
+                            src.path
+                                .as_deref()
+                                .and_then(|p| get_value_at_path(pre, p))
+                                .and_then(|v| match v {
+                                    OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| src.keys.clone())
+                        })
+                        .collect(),
+                ),
+                MergedSlot::Own(_) => None,
+            })
+            .collect();
+        let pre_expected = compute_merged_layout_order(mm, &pre_sources, &m_pre);
+        if m_pre.len() != pre_expected.len()
+            || !m_pre.keys().zip(pre_expected.iter()).all(|(a, b)| a == b)
+            || !live_merged_values_match_pre(mm, &pre_sources, pre, &m_pre)
+        {
+            continue;
+        }
+        let target = updated.get_or_insert_with(|| mappings.to_vec());
+        for key in new_own {
+            target[idx].slots.push(MergedSlot::Own(key));
+        }
+    }
+    updated
+}
+
+/// Computes the key order yq renders for `mm` given each `Merge` slot's current source key lists,
+/// restricted to keys currently present in `present` (with any extra own keys appended at the end).
+fn compute_merged_layout_order(
+    mm: &MergedMapping,
+    source_keys: &[Vec<Vec<String>>],
+    present: &ObjectMap,
+) -> Vec<String> {
+    let mut order = vec_with_capacity(present.len());
+    let mut emitted: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+    let mut emit = |key: &str| {
+        if present.contains_key(key) && !emitted.contains(key) {
+            emitted.insert(key.to_string());
+            order.push(key.to_string());
+        }
+    };
+
+    if mm.spec_mode {
+        let own_names: alloc::collections::BTreeSet<&str> = mm
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                MergedSlot::Own(k) if present.contains_key(k.as_str()) => Some(k.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut merge_idx = 0usize;
+        for slot in &mm.slots {
+            match slot {
+                MergedSlot::Own(k) => emit(k.as_str()),
+                MergedSlot::Merge(_) => {
+                    for keys in &source_keys[merge_idx] {
+                        for k in keys {
+                            if !own_names.contains(k.as_str()) {
+                                emit(k.as_str());
+                            }
+                        }
+                    }
+                    merge_idx += 1;
+                }
+            }
+        }
+    } else {
+        let mut merge_idx = 0usize;
+        for (slot_idx, slot) in mm.slots.iter().enumerate() {
+            match slot {
+                MergedSlot::Own(k) => {
+                    // An own key before a `<<` that is written again as an own key after it is
+                    // deferred to that later own key, matching `resolve_merge_keys_memo` (#6851).
+                    let repeated_later = mm.slots[slot_idx + 1..]
+                        .iter()
+                        .any(|later| matches!(later, MergedSlot::Own(name) if name == k));
+                    if !repeated_later {
+                        emit(k.as_str());
+                    }
+                }
+                MergedSlot::Merge(_) => {
+                    let own_after: alloc::collections::BTreeSet<&str> = mm.slots[slot_idx + 1..]
+                        .iter()
+                        .filter_map(|later| match later {
+                            MergedSlot::Own(k) if present.contains_key(k.as_str()) => {
+                                Some(k.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let slot_sources = &source_keys[merge_idx];
+                    merge_idx += 1;
+                    for (src_idx, keys) in slot_sources.iter().enumerate() {
+                        let is_last = src_idx + 1 == slot_sources.len();
+                        for k in keys {
+                            if is_last && own_after.contains(k.as_str()) {
+                                continue;
+                            }
+                            emit(k.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for key in present.keys() {
+        if !emitted.contains(key.as_str()) {
+            emitted.insert(key.clone());
+            order.push(key.clone());
+        }
+    }
+    order
+}
+
+/// Returns whether every merged key in `m_pre` whose winning merge source is still live in `pre`
+/// holds an identical value to that source in `pre`.
+fn live_merged_values_match_pre(
+    mm: &MergedMapping,
+    pre_sources: &[Vec<Vec<String>>],
+    pre: &OwnedValue,
+    m_pre: &ObjectMap,
+) -> bool {
+    let mut winner: alloc::collections::BTreeMap<&str, Option<&[OwnedValue]>> =
+        alloc::collections::BTreeMap::new();
+    let mut merge_idx = 0usize;
+    if mm.spec_mode {
+        let own_names: alloc::collections::BTreeSet<&str> = mm
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                MergedSlot::Own(k) => Some(k.as_str()),
+                MergedSlot::Merge(_) => None,
+            })
+            .collect();
+        for slot in &mm.slots {
+            let MergedSlot::Merge(sources) = slot else {
+                continue;
+            };
+            let slot_keys = &pre_sources[merge_idx];
+            merge_idx += 1;
+            for (src, keys) in sources.iter().zip(slot_keys.iter()) {
+                for key in keys {
+                    if !own_names.contains(key.as_str()) {
+                        winner.entry(key.as_str()).or_insert(src.path.as_deref());
+                    }
+                }
+            }
+        }
+    } else {
+        // In default yq mode, slots overwrite earlier ones in document order: an `Own(k)` written
+        // BEFORE `<<` is overridden by the merge, whereas an `Own(k)` written AFTER `<<` overrides
+        // the merged value.
+        for slot in &mm.slots {
+            match slot {
+                MergedSlot::Own(k) => {
+                    winner.remove(k.as_str());
+                }
+                MergedSlot::Merge(sources) => {
+                    let slot_keys = &pre_sources[merge_idx];
+                    merge_idx += 1;
+                    for (src, keys) in sources.iter().zip(slot_keys.iter()) {
+                        for key in keys {
+                            winner.insert(key.as_str(), src.path.as_deref());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (key, m_val) in m_pre {
+        let Some(Some(src_path)) = winner.get(key.as_str()) else {
+            continue;
+        };
+        let Some(OwnedValue::Object(src_obj)) = get_value_at_path(pre, src_path) else {
+            continue;
+        };
+        if let Some(src_val) = src_obj.get(key.as_str()) {
+            if !m_val.identical(src_val) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Rebuilds `entries` with its keys in `order`, preserving duplicate-key shadows when present.
+fn reorder_object_map(entries: &mut ObjectMap, order: &[String]) {
+    if !entries.has_shadows() {
+        let mut old = core::mem::take(entries);
+        let mut next = ObjectMap::with_capacity(order.len());
+        for key in order {
+            if let Some(value) = old.swap_remove(key.as_str()) {
+                next.insert(key.clone(), value);
+            }
+        }
+        for (key, value) in old {
+            next.insert(key, value);
+        }
+        *entries = next;
+    } else {
+        let old = core::mem::take(entries);
+        let mut by_key: alloc::collections::BTreeMap<String, Vec<OwnedValue>> =
+            alloc::collections::BTreeMap::new();
+        for (k, v) in old.into_occurrences() {
+            by_key.entry(k).or_default().push(v);
+        }
+        let mut next = ObjectMap::with_capacity(order.len());
+        for key in order {
+            if let Some(values) = by_key.remove(key.as_str()) {
+                for value in values {
+                    next.push_occurrence(key.clone(), value);
+                }
+            }
+        }
+        for (key, values) in by_key {
+            for value in values {
+                next.push_occurrence(key.clone(), value);
+            }
+        }
+        *entries = next;
+    }
+}
+
+/// Reorder merged mappings across a whole pipe, paired with [`sync_merged_members`] (#8482).
+pub fn sync_merged_mappings(
+    result: &mut OwnedValue,
+    pristine: &OwnedValue,
+    mappings: &[MergedMapping],
+) {
+    reorder_merged_mappings(pristine, result, mappings, None);
 }
 
 /// Propagate a write through a YAML anchor to every alias sharing it (#711).
@@ -193465,6 +194076,72 @@ mod tests {
                 )],
             );
             assert_eq!(post_m3, json(r#"{"s":[{"k":9},{}]}"#));
+        }
+
+        #[test]
+        fn reorder_merged_mappings_and_object_map_shadows_8482() {
+            let s = |name: &str| OwnedValue::String(name.into());
+            // `sync_merged_mappings` reorders when a source lost a key without needing an active
+            // `AliasTable`, and preserves duplicate-key shadows when present.
+            let pre = json(
+                r#"{"a":{"k":1,"arr":[1,2]},"b":{"k":2,"j":5},"m":{"k":1,"j":5,"arr":[1,2],"z":3}}"#,
+            );
+            let mut post = json(
+                r#"{"a":{"k":1,"arr":[1,2]},"b":{"j":5},"m":{"k":1,"j":5,"arr":[1,2],"z":3}}"#,
+            );
+            let mapping = MergedMapping {
+                mapping: vec![s("m")],
+                slots: vec![
+                    MergedSlot::Merge(vec![
+                        MergedSource {
+                            path: Some(vec![s("b")]),
+                            keys: vec!["k".into(), "j".into()],
+                        },
+                        MergedSource {
+                            path: Some(vec![s("a")]),
+                            keys: vec!["k".into(), "arr".into()],
+                        },
+                    ]),
+                    MergedSlot::Own("z".into()),
+                ],
+                spec_mode: false,
+            };
+            sync_merged_mappings(&mut post, &pre, core::slice::from_ref(&mapping));
+            let keys: Vec<String> = match get_value_at_path(&post, &[s("m")]) {
+                Some(OwnedValue::Object(obj)) => obj.keys().cloned().collect(),
+                other => panic!("expected object, got {other:?}"),
+            };
+            assert_eq!(keys, vec!["j", "k", "arr", "z"]);
+
+            // Plain `ObjectMap` reordering with a partial order preserves trailing keys.
+            let mut plain = ObjectMap::new();
+            plain.insert("k".into(), OwnedValue::Int(1));
+            plain.insert("j".into(), OwnedValue::Int(5));
+            plain.insert("extra".into(), OwnedValue::Int(99));
+            reorder_object_map(&mut plain, &["j".into(), "k".into()]);
+            assert_eq!(
+                plain.keys().cloned().collect::<Vec<_>>(),
+                vec!["j", "k", "extra"]
+            );
+
+            // Shadowed `ObjectMap` reordering preserves every shadow occurrence.
+            let mut shadowed = ObjectMap::new();
+            shadowed.push_occurrence("k".into(), OwnedValue::Int(1));
+            shadowed.push_occurrence("j".into(), OwnedValue::Int(5));
+            shadowed.push_occurrence("k".into(), OwnedValue::Int(10));
+            shadowed.push_occurrence("extra".into(), OwnedValue::Int(99));
+            assert!(shadowed.has_shadows());
+            reorder_object_map(&mut shadowed, &["j".into(), "k".into()]);
+            let occs: Vec<(String, OwnedValue)> = shadowed.into_occurrences();
+            assert_eq!(
+                occs,
+                vec![
+                    ("j".into(), OwnedValue::Int(5)),
+                    ("k".into(), OwnedValue::Int(1)),
+                    ("k".into(), OwnedValue::Int(10)),
+                    ("extra".into(), OwnedValue::Int(99)),
+                ]
+            );
         }
 
         #[test]

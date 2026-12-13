@@ -7077,11 +7077,11 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             let mut entries: Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>)> =
                 Vec::with_capacity(seen.len() + 1);
             let mut positions = KeyPositions::default();
-            // #6851: the rendering lists a merged member that an own key written after the `<<`
-            // replaces where that own key stands, so the merged copy is left out of the merge, and
-            // so is an own key written before the `<<` under the same name.
+            // #6851 / #8482: the rendering lists an own key written after a `<<` where that own
+            // key stands, so the last source of the `<<` (and any earlier own key of the same name)
+            // leaves it out.
             let replaced = (view != MergeView::Iteration)
-                .then(|| own_keys_after_lone_merge(&field, &rest))
+                .then(|| own_keys_after_merge(&rest))
                 .flatten();
             for (key, value, key_value) in seen {
                 if let Some(replaced) = &replaced {
@@ -7106,13 +7106,16 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             while let Some((field, rest)) = fields.uncons() {
                 let key_value = field.key_cursor.value();
                 if is_merge_key_value(&key_value) {
+                    let later_replaced = (view != MergeView::Iteration)
+                        .then(|| own_keys_after_merge(&rest))
+                        .flatten();
                     views_differ |= merge_key_field(
                         &mut entries,
                         &mut positions,
                         &field,
                         &key_value,
                         view,
-                        None,
+                        later_replaced.as_ref(),
                         memo,
                     );
                 } else {
@@ -7143,25 +7146,20 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
     }
 }
 
-/// The names of the own keys written after a `<<` that merges exactly one source (#6851), or `None`
-/// when it has several sources or no own key follows.
+/// The names of all own (non-merge) keys written after a `<<` (#6851, #8482), or `None` when
+/// no own key follows.
 ///
-/// yq's rendering of `<<: *g` / `a: 9`, where `*g` also has `a`, is `{"b":2,"c":3,"a":9}`: the own
-/// key stands where it was written and the merged member it replaces is not listed. A `<<` with a
-/// sequence of sources folds them in an order of its own (#4983) and is left to that.
-fn own_keys_after_lone_merge<'a, W: AsRef<[u64]>>(
-    merge: &YamlField<'a, W>,
-    rest: &YamlFields<'a, W>,
-) -> Option<BTreeSet<String>> {
-    if merge_sources_tagged(merge.value_cursor).len() != 1 {
-        return None;
-    }
+/// In yq's rendering, the last source expanded for a `<<` (the sole source of `<<: *g`, or `*a`
+/// in `<<: [*a, *b]` walked in reverse) skips any key that appears as a later own key, and any
+/// earlier own key of the same name before the first `<<` is skipped too, so the later own key
+/// stands where it was written (unless an earlier-walked source of a multi-source `<<` already
+/// claimed a slot for it).
+fn own_keys_after_merge<W: AsRef<[u64]>>(rest: &YamlFields<'_, W>) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for field in rest.clone() {
         let key_value = field.key_cursor.value();
         if is_merge_key_value(&key_value) {
-            // A second `<<` makes the order depend on both.
-            return None;
+            continue;
         }
         let (name, is_fallback) = key_value.key_string_kind();
         if !is_fallback {
@@ -7487,7 +7485,9 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
         MergeView::Iteration => {}
     }
     let mut contributed = false;
-    for source in sources {
+    let source_count = sources.len();
+    for (src_idx, source) in sources.into_iter().enumerate() {
+        let is_last_source = src_idx + 1 == source_count;
         // #7201: yq's iteration (`doTraverseMap`) walks a source's own `<<` too, so the source's
         // members stand where its merge puts them and its own keys upsert over them. The
         // rendering takes a source's fields verbatim.
@@ -7506,10 +7506,12 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
         for source_field in YamlFields::raw(source.first_child()) {
             contributed = true;
             let key_value = source_field.key_cursor.value();
-            if let Some(replaced) = replaced {
-                let (name, is_fallback) = key_value.key_string_kind();
-                if !is_fallback && replaced.contains(name.as_ref()) {
-                    continue;
+            if is_last_source {
+                if let Some(replaced) = replaced {
+                    let (name, is_fallback) = key_value.key_string_kind();
+                    if !is_fallback && replaced.contains(name.as_ref()) {
+                        continue;
+                    }
                 }
             }
             upsert_field(
@@ -8361,6 +8363,14 @@ pub fn holds_spelled_scalars<W: AsRef<[u64]> + Clone>(
 pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
 ) -> Vec<crate::jq::MergedMember> {
+    collect_merge_info(cursor).0
+}
+
+/// Collects both the merged members ([`collect_merged_members`], #6785) and the raw merge layouts
+/// of every merging mapping (#8482) in a single walk of `cursor`.
+pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+) -> (Vec<crate::jq::MergedMember>, Vec<crate::jq::MergedMapping>) {
     use crate::jq::OwnedValue;
 
     struct Pending {
@@ -8371,23 +8381,125 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
         holders: Vec<usize>,
     }
 
+    struct PendingSource {
+        bp_pos: usize,
+        keys: Vec<String>,
+    }
+
+    enum PendingSlot {
+        Own(String),
+        Merge(Vec<PendingSource>),
+    }
+
+    struct PendingMapping {
+        mapping: Vec<OwnedValue>,
+        slots: Vec<PendingSlot>,
+    }
+
     fn step(key: &YamlField<'_, impl AsRef<[u64]>>) -> OwnedValue {
         OwnedValue::String(key.key().key_string().into_owned().into())
     }
 
-    fn walk<W: AsRef<[u64]> + Clone>(
-        cursor: YamlCursor<'_, W>,
+    fn source_key_order<'a, W: AsRef<[u64]>>(
+        source: YamlCursor<'a, W>,
+        spec_mode: bool,
+        spec_resolved: &mut SpecResolved<'a, W>,
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut seen = BTreeSet::new();
+        if spec_mode {
+            let fields = spec_source_fields(source, MergeView::Rendering, 0, spec_resolved);
+            for &(key, _) in fields.iter() {
+                let (name, is_fallback) = key.value().key_string_kind();
+                if !is_fallback {
+                    let owned = name.into_owned();
+                    if seen.insert(owned.clone()) {
+                        keys.push(owned);
+                    }
+                }
+            }
+        } else {
+            for field in YamlFields::raw(source.first_child()) {
+                let (name, is_fallback) = field.key().key_string_kind();
+                if !is_fallback {
+                    let owned = name.into_owned();
+                    if seen.insert(owned.clone()) {
+                        keys.push(owned);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'a, W: AsRef<[u64]> + Clone>(
+        cursor: YamlCursor<'a, W>,
         path: &mut Vec<OwnedValue>,
         homes: &mut BTreeMap<usize, Vec<OwnedValue>>,
         pending: &mut Vec<Pending>,
+        pending_mappings: &mut Vec<PendingMapping>,
         by_name: &mut BTreeMap<usize, BTreeMap<String, usize>>,
+        spec_mode: bool,
+        spec_resolved: &mut SpecResolved<'a, W>,
     ) {
         match cursor.value() {
             YamlValue::Mapping(fields) => {
+                // Record the raw merge layout of any mapping holding a real `<<` merge (#8482).
+                let mut raw_slots: Vec<PendingSlot> = Vec::new();
+                let mut has_merge_slot = false;
+                for raw_field in fields.listed() {
+                    let key_value = raw_field.key();
+                    let is_merge = if spec_mode {
+                        is_spec_merge_key(&raw_field.key_cursor, &key_value)
+                    } else {
+                        is_merge_key_value(&key_value)
+                    };
+                    if is_merge {
+                        let srcs: Vec<YamlCursor<'a, W>> = if spec_mode {
+                            spec_merge_sources(raw_field.value_cursor)
+                                .into_iter()
+                                .flatten()
+                                .collect()
+                        } else {
+                            let mut s: Vec<_> = merge_sources_tagged(raw_field.value_cursor)
+                                .into_iter()
+                                .map(|(src, _)| src)
+                                .collect();
+                            s.reverse();
+                            s
+                        };
+                        if srcs.is_empty() {
+                            raw_slots.push(PendingSlot::Own("<<".into()));
+                        } else {
+                            has_merge_slot = true;
+                            let pending_srcs = srcs
+                                .into_iter()
+                                .map(|src| PendingSource {
+                                    bp_pos: src.bp_pos,
+                                    keys: source_key_order(src, spec_mode, spec_resolved),
+                                })
+                                .collect();
+                            raw_slots.push(PendingSlot::Merge(pending_srcs));
+                        }
+                    } else {
+                        let (name, is_fallback) = key_value.key_string_kind();
+                        if !is_fallback {
+                            raw_slots.push(PendingSlot::Own(name.into_owned()));
+                        }
+                    }
+                }
+                if has_merge_slot {
+                    pending_mappings.push(PendingMapping {
+                        mapping: path.clone(),
+                        slots: raw_slots,
+                    });
+                }
+
                 // The rendering reads each key from another source than the iteration does only
                 // where a `<<` lists several, so it is built for those mappings alone.
                 let mut rendered: Option<BTreeMap<String, usize>> = None;
-                let mut sources: Option<Vec<YamlCursor<'_, W>>> = None;
+                let mut sources: Option<Vec<YamlCursor<'a, W>>> = None;
                 for field in fields.clone() {
                     let value = field.value_cursor();
                     path.push(step(&field));
@@ -8434,7 +8546,16 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
                         }
                     } else {
                         homes.entry(value.bp_pos).or_insert_with(|| path.clone());
-                        walk(value, path, homes, pending, by_name);
+                        walk(
+                            value,
+                            path,
+                            homes,
+                            pending,
+                            pending_mappings,
+                            by_name,
+                            spec_mode,
+                            spec_resolved,
+                        );
                     }
                     path.pop();
                 }
@@ -8445,7 +8566,16 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
                 while let Some((element, next)) = rest.uncons_resolved_cursor() {
                     path.push(OwnedValue::Int(idx));
                     homes.entry(element.bp_pos).or_insert_with(|| path.clone());
-                    walk(element, path, homes, pending, by_name);
+                    walk(
+                        element,
+                        path,
+                        homes,
+                        pending,
+                        pending_mappings,
+                        by_name,
+                        spec_mode,
+                        spec_resolved,
+                    );
                     path.pop();
                     idx += 1;
                     rest = next;
@@ -8456,20 +8586,26 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
     }
 
     if !cursor.index.may_have_merge_keys(cursor.text) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let spec_mode = merge_anchor_to_spec();
     let mut homes = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut pending_mappings = Vec::new();
     homes.insert(cursor.bp_pos, Vec::new());
     let mut by_name = BTreeMap::new();
+    let mut spec_resolved = BTreeMap::new();
     walk(
         cursor,
         &mut Vec::new(),
         &mut homes,
         &mut pending,
+        &mut pending_mappings,
         &mut by_name,
+        spec_mode,
+        &mut spec_resolved,
     );
-    pending
+    let members = pending
         .into_iter()
         .filter_map(|p| {
             let write_home = homes.get(&p.write_node)?.clone();
@@ -8495,7 +8631,30 @@ pub fn collect_merged_members<W: AsRef<[u64]> + Clone>(
                 fallbacks,
             })
         })
-        .collect()
+        .collect();
+    let mappings = pending_mappings
+        .into_iter()
+        .map(|pm| crate::jq::MergedMapping {
+            mapping: pm.mapping,
+            slots: pm
+                .slots
+                .into_iter()
+                .map(|slot| match slot {
+                    PendingSlot::Own(k) => crate::jq::MergedSlot::Own(k),
+                    PendingSlot::Merge(srcs) => crate::jq::MergedSlot::Merge(
+                        srcs.into_iter()
+                            .map(|src| crate::jq::MergedSource {
+                                path: homes.get(&src.bp_pos).cloned(),
+                                keys: src.keys,
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect(),
+            spec_mode,
+        })
+        .collect();
+    (members, mappings)
 }
 
 // ============================================================================
@@ -23813,5 +23972,20 @@ plain: hello
             first_refused_merge_source(field_8670(doc, "m"), false, &mut walked).as_deref(),
             Some("!!int")
         );
+    }
+
+    #[test]
+    fn collect_merged_members_and_empty_merge_slot_8482() {
+        let yaml = "a: &a {k: 1}\nb: &b {k: 2, j: 5}\nm:\n  <<: []\n  <<: [*a, *b]\n  z: 3\n";
+        let index = YamlIndex::build(yaml.as_bytes()).unwrap();
+        let doc = index.root(yaml.as_bytes()).first_child().unwrap();
+        let members = collect_merged_members(doc);
+        assert_eq!(members.len(), 2);
+        let (_, mappings) = collect_merge_info(doc);
+        assert_eq!(mappings.len(), 1);
+        assert!(matches!(
+            mappings[0].slots.first(),
+            Some(crate::jq::MergedSlot::Own(name)) if name == "<<"
+        ));
     }
 }

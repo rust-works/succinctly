@@ -404,7 +404,7 @@ const UNSOUND_IN_YQ: &[(usize, bool, &str, &str)] = &[
     (2, true, ".t1", "{c: 24, c: 82, a: 76, d: 31, b: 61}\n"),
     (2, false, ".t1", "{c: 50, a: 76, d: 31, b: 61}\n"),
     (2, true, ".t2", "{e: 51, b: 46, a: 76, d: 31, c: 93}\n"),
-    (2, false, ".t2", "{e: 51, c: 93, b: 46, a: 2, d: 31}\n"),
+    (2, false, ".t2", "{e: 51, b: 46, a: 2, d: 31, c: 93}\n"),
     (2, true, ".t3", "{c: 50, b: 46, a: 76, d: 31, z: 1, e: 5}\n"),
     (2, false, ".t3", "{c: 50, b: 46, a: 23, d: 31, e: 5}\n"),
     (2, true, ".t4", "x: 1\na: 23\ne: 5\nnested:\n  c: 50\n  b: 46\n  d: 31\n  a: 0\n"),
