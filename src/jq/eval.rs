@@ -43472,16 +43472,30 @@ pub(crate) fn yq_literal_index_text<S: EvalSemantics>(
     yq_mapping_index_text::<S>(&index_component_value(idx, key))
 }
 
-/// yq (#4087): a boolean or `null` index into an absent (`null`) container reads as `null` and, on
-/// the write side, builds a mapping keyed by the key's text (`.a[true] = 1` on a document with no
-/// `a` is `a: {true: 1}`), where jq raises `Cannot index null with boolean`. A numeric key builds
-/// an array instead and already had its own arms.
-pub(crate) fn yq_bool_null_key_into_null<S: EvalSemantics>(key: &OwnedValue) -> bool {
-    S::TAG == EvalTag::Yq && matches!(key, OwnedValue::Bool(_) | OwnedValue::Null)
+/// yq (#4087, #8490): the static key text for a non-string, non-numeric index key (boolean,
+/// `null`, array, or object). In yq's `matchKey`, scalars compare by their text (`"true"`,
+/// `"false"`, `"null"`) and collection nodes (sequence/mapping) have empty `node.Value` (`""`).
+/// Against a mapping, this finds or writes that key; against an absent (`null`) container, a read
+/// answers `null` (or nothing in a read-only context) and a write builds a mapping keyed by it,
+/// where jq raises `Cannot index null/object with ...`. Returns `None` outside yq mode and for
+/// strings or numbers (which have their own dispatch arms).
+pub(crate) fn yq_non_numeric_mapping_key_text<S: EvalSemantics>(
+    key: &OwnedValue,
+) -> Option<&'static str> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    match key {
+        OwnedValue::Bool(true) => Some("true"),
+        OwnedValue::Bool(false) => Some("false"),
+        OwnedValue::Null => Some("null"),
+        OwnedValue::Array(_) | OwnedValue::Object(_) => Some(""),
+        _ => None,
+    }
 }
 
 /// Whether an index key is a number: a numeric miss on a mapping falls through to the array
-/// rules (#4079), while a boolean or `null` key that finds no member is `null`.
+/// rules (#4079), while a non-numeric key that finds no member is `null` (or empty when read-only).
 pub(crate) fn yq_index_key_is_numeric(key: &OwnedValue) -> bool {
     matches!(
         key,
@@ -43490,21 +43504,23 @@ pub(crate) fn yq_index_key_is_numeric(key: &OwnedValue) -> bool {
 }
 
 /// The text real yq's `matchKey` compares a mapping's keys with when the index is a number, a
-/// boolean or `null` (#4079): `.[1]` finds the `1:` member, `.[true]` the `true:` one, `.[1.5]` the
-/// `1.5:` one, where jq has no such key. `None` outside yq mode, for a string (the ordinary
-/// lookup), for a container and for a NaN, which has no spelling. A miss still reads as
+/// boolean, `null`, an array, or an object (#4079, #8490): `.[1]` finds the `1:` member,
+/// `.[true]` the `true:` one, `.[1.5]` the `1.5:` one, and a collection key matches `""` (empty
+/// `node.Value`), where jq has no such key. `None` outside yq mode, for a string (the ordinary
+/// lookup), and for a NaN, which has no spelling. A miss still reads as
 /// [`yq_numeric_index_on_object_is_null`] says: the callers fall back to it.
 pub(crate) fn yq_mapping_index_text<S: EvalSemantics>(key: &OwnedValue) -> Option<String> {
+    if let Some(text) = yq_non_numeric_mapping_key_text::<S>(key) {
+        return Some(String::from(text));
+    }
     if S::TAG != EvalTag::Yq {
         return None;
     }
     match key {
         OwnedValue::Float(f) if f.is_nan() => None,
-        OwnedValue::Int(_)
-        | OwnedValue::Float(_)
-        | OwnedValue::NumberLiteral(..)
-        | OwnedValue::Bool(_)
-        | OwnedValue::Null => yq_scalar_text::<S>(key).map(Cow::into_owned),
+        OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
+            yq_scalar_text::<S>(key).map(Cow::into_owned)
+        }
         _ => None,
     }
 }
@@ -43559,7 +43575,11 @@ fn index_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(Some(v)) => return QueryResult::One(v),
             Ok(None) => {
                 if !yq_index_key_is_numeric(key) {
-                    return QueryResult::One(StandardJson::Null);
+                    return if yq_absent_key_read_is_empty::<S>() {
+                        QueryResult::None
+                    } else {
+                        QueryResult::One(StandardJson::Null)
+                    };
                 }
             }
             Err(e) => return QueryResult::Error(e),
@@ -43642,9 +43662,16 @@ fn index_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         {
             QueryResult::None
         }
-        // #4087: yq reads a boolean or `null` key on `null` as `null`.
-        _ if matches!(target, StandardJson::Null) && yq_bool_null_key_into_null::<S>(key) => {
-            QueryResult::One(StandardJson::Null)
+        // #4087/#8490: yq reads a boolean, `null`, array, or object key on `null` as `null`
+        // (or nothing in a read-only context).
+        _ if matches!(target, StandardJson::Null)
+            && yq_non_numeric_mapping_key_text::<S>(key).is_some() =>
+        {
+            if yq_absent_key_read_is_empty::<S>() {
+                QueryResult::None
+            } else {
+                QueryResult::One(StandardJson::Null)
+            }
         }
         _ if optional => QueryResult::None,
         _ => QueryResult::Error(EvalError::cannot_index(type_name(&target), key)),
@@ -43814,8 +43841,10 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
         // `.[true]`/`.[[1]]` on `null` still raise "Cannot index null with
         // boolean/array". Confirmed live against jq 1.7.1 (#2872 review).
         (OwnedValue::Object(_), OwnedValue::Null) => Ok(Some(OwnedValue::Null)),
-        // #4087: yq reads a boolean or `null` key on `null` as `null` too.
-        (_, OwnedValue::Null) if yq_bool_null_key_into_null::<S>(key) => Ok(Some(OwnedValue::Null)),
+        // #4087/#8490: yq reads a boolean, `null`, array, or object key on `null` as `null` too.
+        (_, OwnedValue::Null) if yq_non_numeric_mapping_key_text::<S>(key).is_some() => {
+            Ok(Some(OwnedValue::Null))
+        }
         _ if optional => Ok(None),
         _ => Err(EvalError::cannot_index(owned_type_name(target), key)),
     }
@@ -43952,6 +43981,18 @@ pub(crate) fn yq_array_number_key_error() -> EvalError {
     EvalError::cannot_index_with_type("array", "number")
 }
 
+/// Whether `key` misses in `map` under yq's key-text matching rules (string, number, boolean,
+/// `null`, or collection key spelled `""`).
+fn yq_owned_object_key_absent<S: EvalSemantics>(
+    map: &FieldMap<OwnedValue>,
+    key: &OwnedValue,
+) -> bool {
+    match key {
+        OwnedValue::String(s) => map.get(s.as_str()).is_none(),
+        _ => yq_mapping_index_text::<S>(key).is_some_and(|text| map.get(text.as_str()).is_none()),
+    }
+}
+
 /// [`index_one_owned`] for a *read*: yq answers nothing, not jq's `Cannot index <type> with
 /// <key>`, when the owned target is a scalar (#4319).
 ///
@@ -43973,6 +44014,22 @@ pub(crate) fn index_one_owned_read<S: EvalSemantics>(
         )
     {
         return Ok(None);
+    }
+    // #2470/#8490: in a yq read-only context an absent mapping key or a non-numeric key against
+    // `null` produces no output rather than `null`, matching `index_one_generic`.
+    if yq_absent_key_read_is_empty::<S>() {
+        match target {
+            OwnedValue::Object(map) if yq_owned_object_key_absent::<S>(map, key) => {
+                return Ok(None);
+            }
+            OwnedValue::Null
+                if matches!(key, OwnedValue::String(_))
+                    || yq_non_numeric_mapping_key_text::<S>(key).is_some() =>
+            {
+                return Ok(None);
+            }
+            _ => {}
+        }
     }
     // #4274: an array read by a string key spells its index.
     if matches!(target, OwnedValue::Array(_)) {
@@ -44005,14 +44062,7 @@ pub(crate) fn index_one_owned_read_of<S: EvalSemantics>(
 ) -> Result<Option<OwnedValue>, EvalError> {
     if sum_or_merge {
         if let OwnedValue::Object(map) = target {
-            let absent = match key {
-                OwnedValue::String(s) => map.get(s.as_str()).is_none(),
-                // #5460: a mapping holds no key that is itself a container.
-                OwnedValue::Object(_) | OwnedValue::Array(_) => true,
-                _ => yq_mapping_index_text::<S>(key)
-                    .is_some_and(|text| map.get(text.as_str()).is_none()),
-            };
-            if absent {
+            if yq_owned_object_key_absent::<S>(map, key) {
                 return Ok(None);
             }
         }
@@ -58178,16 +58228,14 @@ fn key_to_path_component<S: EvalSemantics>(
     if let (OwnedValue::Object(_), Some(text)) = (container, yq_mapping_index_text::<S>(key)) {
         return Ok(Expr::Field(text));
     }
-    // #4087: and into an absent container, which the write then builds as a mapping, or onto a
-    // scalar, where yq's write is the same no-op as for a numeric key (#1181).
-    if yq_bool_null_key_into_null::<S>(key) {
+    // #4087/#8490: and into an absent container, which the write then builds as a mapping, or onto
+    // a scalar, where yq's write is the same no-op as for a numeric key (#1181).
+    if let Some(text) = yq_non_numeric_mapping_key_text::<S>(key) {
         if scalar_noop {
             return Ok(Expr::Index { idx: 0, key: None });
         }
         if matches!(container, OwnedValue::Null) {
-            if let Some(text) = yq_mapping_index_text::<S>(key) {
-                return Ok(Expr::Field(text));
-            }
+            return Ok(Expr::Field(String::from(text)));
         }
     }
     // #4404: yq reads a string key against an array as the integer it spells, in a write as in a
@@ -165807,6 +165855,82 @@ mod tests {
                 }
                 .to_string()),
                 "jq mode: {filter}"
+            );
+        }
+    }
+
+    /// #8490: yq matches collection (array/object) computed keys against mappings and `null` by
+    /// their empty `node.Value` (`""`) on the eager route too -- `index_one`, `index_one_owned`,
+    /// `index_one_owned_read`, `index_one_owned_read_of`, and `key_to_path_component` -- including
+    /// read-only absent contexts (`- 1`). jq mode keeps raising.
+    #[test]
+    fn test_yq_collection_key_index_on_the_eager_route_8490() {
+        for (doc, filter, expected) in [
+            (
+                r#"{"k0":1,"k1":2,"a":[0,1]}"#,
+                ".zz[first(.[])] = 5",
+                r#"{"k0":1,"k1":2,"a":[0,1],"zz":{"":5}}"#,
+            ),
+            (r#"{"k0":1,"k1":2,"a":[0,1]}"#, ".zz[first(.[])]", "null"),
+            (
+                r#"{"a":[0,1]}"#,
+                ".m[[0,1]] = 5",
+                r#"{"a":[0,1],"m":{"":5}}"#,
+            ),
+            (
+                r#"{"a":{"x":1}}"#,
+                ".m[.a] = 5",
+                r#"{"a":{"x":1},"m":{"":5}}"#,
+            ),
+            (r#"{"":99,"a":[0,1]}"#, ".[[0,1]]", "99"),
+            (r#"{"":99,"a":{"x":1}}"#, ".[.a]", "99"),
+            (r#"{"a":[0,1]}"#, ".[[0,1]]", "null"),
+            ("null", ".[[0,1]]", "null"),
+            ("null", ".[[0,1]] = 5", r#"{"":5}"#),
+            ("null", r#".[{"x":1}] = 5"#, r#"{"":5}"#),
+            (r#"{"":99,"a":[0,1]}"#, "(. + {})[.a]", "99"),
+            (r#"{"x":1,"a":[0,1]}"#, "(. + {})[.a]", ""),
+            (
+                r#"{"s":"hi","a":[0,1]}"#,
+                ".s[.a] = 5",
+                r#"{"s":"hi","a":[0,1]}"#,
+            ),
+        ] {
+            assert_eq!(
+                yq_outcome(doc.as_bytes(), filter),
+                Ok(expected.to_string()),
+                "{filter} on {doc}"
+            );
+        }
+        // `yq_read_only_context` uses a `thread_local!` under `std` and stubs to `false` under
+        // `no_std`, so the read-only absent-key arithmetic rows are `std`-only.
+        #[cfg(feature = "std")]
+        for (doc, filter, expected) in [
+            (r#"{"a":[0,1]}"#, ".[[0,1]] - 1", ""),
+            ("null", ".[[0,1]] - 1", ""),
+            (r#"{"x":1,"a":[0,1]}"#, "(. | .)[.a] - 1", ""),
+            (r#"{"d":null,"a":[0,1]}"#, "(.d | .)[.a] - 1", ""),
+        ] {
+            assert_eq!(
+                yq_outcome(doc.as_bytes(), filter),
+                Ok(expected.to_string()),
+                "{filter} on {doc}"
+            );
+        }
+        for (doc, filter, err) in [
+            ("null", ".[[0,1]]", "Cannot index null with array"),
+            ("null", ".[[0,1]] = 5", "Cannot index null with array"),
+            (r#"{"":99}"#, ".[[0,1]]", "Cannot index object with array"),
+            (
+                r#"{"":99}"#,
+                r#".[{"x":1}]"#,
+                "Cannot index object with object",
+            ),
+        ] {
+            assert_eq!(
+                outcome(doc.as_bytes(), filter),
+                Err(err.to_string()),
+                "jq mode: {filter} on {doc}"
             );
         }
     }

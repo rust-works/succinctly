@@ -3736,17 +3736,15 @@ create the `9:` key that yq's `//` leaves behind as `null`, and a grouped `del()
 scalar (`del(.a[1].b[0], .l[0])`, `del(.a.x.y[0], .l[0])`) raises `Cannot index number with number`
 where the single-path form and yq no-op.
 
-**A boolean or `null` index into an absent container ([#4087](https://github.com/rust-works/succinctly/issues/4087)).**
-yq reads `.a[true]` and `.a[null]` on a document with no `a` as `null`, and a write builds a
-*mapping* keyed by the key's text (`.a[true] = 1` is `a: {true: 1}`, `.a[null] |= 5` is
-`a: {null: 5}`, `.a[true][0] = 1` is `a: {true: [1]}`; a numeric key builds an array), where
-`Cannot index null with boolean` was raised. `eval::yq_bool_null_key_into_null` is the one
-predicate behind the eager and cursor reads and the path component; jq mode keeps raising. One
-residue: a `del()` through such a key on an *explicit* `null` (`d: ~` / `del(.d[true])`, or a
-`null` root) vivifies it to `{}` in yq, as it does to `[null]` for a numeric key (#2323), and leaves
-it `null` here. A boolean or `null` key on a
-scalar target takes the same no-op a numeric key does (`a: 5` / `.a[true] = 1` is unchanged).
-A computed key whose source field is absent (`.a[.b]` with no `b`) is no key since #8439, as in yq, so `.a[.b]` is nothing and `.x[.b]` over `x: {y: 1}` is `1`.
+**A boolean, `null`, or collection index into a mapping or absent container ([#4087](https://github.com/rust-works/succinctly/issues/4087), [#8490](https://github.com/rust-works/succinctly/issues/8490)).**
+yq's `matchKey` compares mapping keys by `node.Value` — `"true"`, `"false"`, `"null"` for booleans and `null`, and `""` for sequence or mapping nodes (such as `first(.[])` over a mapping whose first matching member is a sequence or mapping).
+On an absent (`null`) container, `.a[true]`, `.a[null]`, `.zz[first(.[])]`, and `.zz[.obj]` read as `null` (or nothing in a read-only context such as `- 1`), and writes build a *mapping* keyed by that text (`.a[true] = 1` is `a: {true: 1}`, `.a[null] |= 5` is `a: {null: 5}`, `.a[true][0] = 1` is `a: {true: [1]}`, `.zz[first(.[])] = 5` is `{"zz":{"":5}}` under `-o=json -I=0`; a numeric key builds an array), where `Cannot index null/object with ...` was raised.
+On an existing mapping, a collection key matches or updates `""` (`.m_empty[first(.[])]` reads `99` and `del(.m_empty[first(.[])])` deletes `""` over `m_empty: {"": 99}`); scalar targets take the same no-op as a numeric key (`a: 5` / `.a[true] = 1`, `.s[first(.[])] = 5` are unchanged), and array targets keep raising.
+`eval::yq_non_numeric_mapping_key_text` is the single helper behind the eager, owned, cursor, and `path`-context reads and the write path component; jq mode keeps raising.
+Two known residuals remain:
+- **YAML output of a newly written collection key:** `OwnedValue::Object` holds only string keys, so `.zz[first(.[])] = 5` prints `zz:\n  '': 5` in YAML where yq prints an explicit collection key (`zz:\n  ? [0, 1]\n  : 5`); both produce `{"zz":{"":5}}` under `-o=json` and read back identically under `.zz[first(.[])]`. A literal `{}` key (`yq` sets `node.Value = "{}"` on its empty-map constructor) is also spelled `""` here, the same as a parsed `{}`.
+- **`key` on an absent non-string/non-numeric lookup:** `.zz[first(.[])] | path` and `.zz[true] | path` match yq (`["zz",""]`, `["zz","true"]`), and `key` on a matching member matches (`""`, `true`, `"false"`), while `key` on a miss reports the text (`""`, `"true"`, `"null"`) where yq reports the uncoerced lookup key (`[0,1]`, `true`, `null`).
+A computed key whose source field is absent (`.a[.b]` with no `b`, or `first(.[])` over an all-scalar mapping) is no key since #8439, as in yq, so `.a[.b]` is nothing and `.x[.b]` over `x: {y: 1}` is `1`.
 Since [#8458](https://github.com/rust-works/succinctly/issues/8458), its write `.a[.b] = 1` creates the absent container (`a: []`), matching yq v4.53.3; pinned by `test_yq_computed_null_key_from_an_absent_field_creates_empty_container_4087` and `tests/yq_cli/i8458.rs`.
 
 ### `=`'s multi-output RHS: real yq takes only the last value, no fan-out
@@ -4301,7 +4299,7 @@ target keeps its own structural error.
 The same flag explains `(A + B)["k"]` and `(A * B)["k"]`: the arithmetic operator leaves its result in a context that does not auto-create, so a key the mapping lacks answers nothing where `(A + B).k` and `(A + B) | .["k"]` answer `null`.
 It is a property of the bracket spelling directly after the operator, so the parser keeps a string key there as a computed key instead of folding it into a field (as for a `del()` argument, #2126), and both evaluators read it through `index_one_owned_read_of`.
 A write through the same spelling (`(A + B)["k"] = 1`) is unchanged: an assignment target is folded back to the field it always was.
-A whole-number key (`(A + B)[0]`, `[-1]`, `[1.0]`) is kept as a computed key the same way (#5460), and an object-valued or array-valued key (`(A + B)[.a]`, `[[0]]`) reads nothing on a mapping instead of raising `Cannot index object with object`.
+A whole-number key (`(A + B)[0]`, `[-1]`, `[1.0]`) is kept as a computed key the same way (#5460), and an object-valued or array-valued key (`(A + B)[.a]`, `[[0]]`) matches `""` when the mapping holds it and reads nothing when it lacks it (#8490) instead of raising `Cannot index object with object`.
 An array head reads as before (`([1,2] + [3])[9]` is `null`, `[-1]` is `3`).
 A `del()` argument, an assignment target (`=`, `|=`, the compound operators, `style =`, `tag =`, `anchor =`) and a `with()` path, comma lists of them included, are folded back to the path step they always were, so each stays the no-op it is in yq.
 Not matched, all as before: `del((A + B)[.k])` with a computed key, `del((A + B)[0] | select(.))` with the key piped into another stage, and a write through a whole-number key past 2^63 (`(A + B)[9.3e18] = 1`) fail with `Invalid path expression` where yq leaves the document alone.
