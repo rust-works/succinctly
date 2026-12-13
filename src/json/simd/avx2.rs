@@ -7,7 +7,9 @@
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+#[cfg(test)]
 use super::step::BlockMasks;
+use super::step::{Block64Masks, CLASSIFY_HI, CLASSIFY_LO};
 use crate::json::simple::{SemiIndex as SimpleSemiIndex, State as SimpleState};
 use crate::json::standard::SemiIndex;
 use crate::json::BitWriter;
@@ -80,8 +82,10 @@ unsafe fn classify_chars(chunk: __m256i) -> CharClass {
 /// The AVX2 answers to the shared kernel's per-block questions: one 32-byte
 /// compare and `movemask` for the skip test, and the SSE2 kernel's two 16-byte
 /// halves for the field masks.
+#[cfg(test)]
 struct Avx2;
 
+#[cfg(test)]
 impl BlockMasks for Avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -152,6 +156,136 @@ fn avx2_available() -> bool {
     }
 }
 
+/// 64-byte AVX2 bit-parallel character classifier for [`super::step::build_semi_index_standard_64`].
+#[cfg(target_arch = "x86_64")]
+struct Avx2_64;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn no_specials_64_avx2(block: &[u8; 64]) -> bool {
+    unsafe {
+        let v_quote = _mm256_set1_epi8(DOUBLE_QUOTE);
+        let v_bs = _mm256_set1_epi8(BACKSLASH);
+        let ptr = block.as_ptr();
+        let lo = _mm256_loadu_si256(ptr.cast::<__m256i>());
+        let hi = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+        let s_lo = _mm256_or_si256(_mm256_cmpeq_epi8(lo, v_quote), _mm256_cmpeq_epi8(lo, v_bs));
+        let s_hi = _mm256_or_si256(_mm256_cmpeq_epi8(hi, v_quote), _mm256_cmpeq_epi8(hi, v_bs));
+        let any = _mm256_or_si256(s_lo, s_hi);
+        _mm256_testz_si256(any, any) != 0
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn classify_64_avx2(block: &[u8; 64]) -> [u64; 5] {
+    unsafe {
+        let lo_tbl =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(CLASSIFY_LO.as_ptr().cast::<__m128i>()));
+        let hi_tbl =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(CLASSIFY_HI.as_ptr().cast::<__m128i>()));
+        let mask_0f = _mm256_set1_epi8(0x0F);
+        let mask_f0 = _mm256_set1_epi8(0xF0u8 as i8);
+        let zero = _mm256_setzero_si256();
+
+        let ptr = block.as_ptr();
+        let c0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+        let c1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+
+        let k0 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(c0, mask_0f)),
+            _mm256_shuffle_epi8(
+                hi_tbl,
+                _mm256_and_si256(_mm256_srli_epi16::<4>(c0), mask_0f),
+            ),
+        );
+        let k1 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(c1, mask_0f)),
+            _mm256_shuffle_epi8(
+                hi_tbl,
+                _mm256_and_si256(_mm256_srli_epi16::<4>(c1), mask_0f),
+            ),
+        );
+
+        let quote = u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<7>(k0)) as u32)
+            | (u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<7>(k1)) as u32) << 32);
+        let backslash = u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<6>(k0)) as u32)
+            | (u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<6>(k1)) as u32) << 32);
+        let open = u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<5>(k0)) as u32)
+            | (u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<5>(k1)) as u32) << 32);
+        let close = u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<4>(k0)) as u32)
+            | (u64::from(_mm256_movemask_epi8(_mm256_slli_epi16::<4>(k1)) as u32) << 32);
+        let val_lo =
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(k0, mask_f0), zero)) as u32);
+        let val_hi =
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(k1, mask_f0), zero)) as u32);
+        let val = u64::from(val_lo) | (u64::from(val_hi) << 32);
+
+        [quote, backslash, open, close, val]
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Block64Masks for Avx2_64 {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn no_specials_64(block: &[u8; 64]) -> bool {
+        unsafe { no_specials_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5] {
+        unsafe { classify_64_avx2(block) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct Avx2Pclmul64;
+
+#[cfg(target_arch = "x86_64")]
+impl Block64Masks for Avx2Pclmul64 {
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq")]
+    unsafe fn no_specials_64(block: &[u8; 64]) -> bool {
+        unsafe { no_specials_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq")]
+    unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5] {
+        unsafe { classify_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq")]
+    unsafe fn prefix_xor(x: u64) -> u64 {
+        let v = _mm_clmulepi64_si128(_mm_cvtsi64_si128(x as i64), _mm_set1_epi8(-1), 0);
+        _mm_cvtsi128_si64(v) as u64
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn pclmulqdq_available() -> bool {
+    #[cfg(any(test, feature = "std"))]
+    {
+        is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(not(any(test, feature = "std")))]
+    {
+        cfg!(target_feature = "pclmulqdq")
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq")]
+unsafe fn build_semi_index_standard_avx2_pclmul(json: &[u8]) -> SemiIndex {
+    unsafe { super::step::build_semi_index_standard_64::<Avx2Pclmul64>(json) }
+}
+
 /// [`build_semi_index_standard`] without the AVX2 check, for the dispatcher in
 /// `json::simd`, which has already made it.
 ///
@@ -161,8 +295,12 @@ fn avx2_available() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn build_semi_index_standard_avx2(json: &[u8]) -> SemiIndex {
-    // SAFETY: this function's own `avx2` feature is `Avx2`'s.
-    unsafe { super::step::build_semi_index_standard::<Avx2>(json) }
+    if pclmulqdq_available() {
+        // SAFETY: caller guarantees AVX2 and `pclmulqdq_available()` checked PCLMULQDQ.
+        return unsafe { build_semi_index_standard_avx2_pclmul(json) };
+    }
+    // SAFETY: this function's own `avx2` feature is `Avx2_64`'s.
+    unsafe { super::step::build_semi_index_standard_64::<Avx2_64>(json) }
 }
 
 // ============================================================================
@@ -564,6 +702,12 @@ mod tests {
         }
         // SAFETY: AVX2 was detected above.
         unsafe { crate::json::simd::step::suite::masks_agree::<Avx2>() };
+        // SAFETY: AVX2 was detected above.
+        unsafe { crate::json::simd::step::assert_masks_64_agree::<Avx2_64>() };
+        if is_x86_feature_detected!("pclmulqdq") {
+            // SAFETY: AVX2 and PCLMULQDQ were detected above.
+            unsafe { crate::json::simd::step::assert_masks_64_agree::<Avx2Pclmul64>() };
+        }
     }
 
     // ========================================================================

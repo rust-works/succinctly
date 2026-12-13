@@ -8,9 +8,13 @@
 
 use core::arch::aarch64::*;
 
+#[cfg(test)]
 use super::step::BlockMasks;
+use super::step::{Block64Masks, CLASSIFY_HI, CLASSIFY_LO};
 use crate::json::simple::{SemiIndex as SimpleSemiIndex, State as SimpleState};
-use crate::json::standard::{SemiIndex, STEP_CLOSE, STEP_IB, STEP_OPEN};
+use crate::json::standard::SemiIndex;
+#[cfg(test)]
+use crate::json::standard::{STEP_CLOSE, STEP_IB, STEP_OPEN};
 use crate::json::BitWriter;
 
 // Nibble lookup tables for character classification.
@@ -86,6 +90,7 @@ const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 
 
 /// Pack two 16-byte `0x00`/`0xFF` comparison vectors into a single 32-bit mask
 /// where bit `i` is set iff byte `i` of `(lo, hi)` is `0xFF`.
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn neon_movemask_32(lo: uint8x16_t, hi: uint8x16_t) -> u32 {
@@ -103,8 +108,10 @@ unsafe fn neon_movemask_32(lo: uint8x16_t, hi: uint8x16_t) -> u32 {
 /// The NEON answers to the shared branch-free kernel's per-block questions
 /// (`json::simd::step`): quote/backslash skip detection and packed extraction
 /// of bits 7, 6, and 5 (`[IB, BP open, BP close]`) from 32 stored step fields.
+#[cfg(test)]
 struct Neon;
 
+#[cfg(test)]
 impl BlockMasks for Neon {
     #[inline]
     #[target_feature(enable = "neon")]
@@ -156,8 +163,127 @@ impl BlockMasks for Neon {
     }
 }
 
-/// Build a semi-index from JSON bytes using the branch-free NEON Standard Cursor
-/// kernel (`json::simd::step`, shared with the x86_64 AVX2 and SSE2 builders).
+/// Pack two 4-chunk 16-byte `0x00`/`0xFF` masks into a pair of 64-bit masks `(mask_a, mask_b)`
+/// using paired `vpaddq_u8` reductions (7 instructions per pair after masking with `weights`).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn neon_pack_pair_64(a: [uint8x16_t; 4], b: [uint8x16_t; 4]) -> (u64, u64) {
+    let ap0 = vpaddq_u8(a[0], a[1]);
+    let ap1 = vpaddq_u8(a[2], a[3]);
+    let ap2 = vpaddq_u8(ap0, ap1);
+    let bp0 = vpaddq_u8(b[0], b[1]);
+    let bp1 = vpaddq_u8(b[2], b[3]);
+    let bp2 = vpaddq_u8(bp0, bp1);
+    let both = vreinterpretq_u64_u8(vpaddq_u8(ap2, bp2));
+    (vgetq_lane_u64::<0>(both), vgetq_lane_u64::<1>(both))
+}
+
+/// 64-byte NEON bit-parallel character classifier for [`super::step::build_semi_index_standard_64`].
+struct Neon64;
+
+impl Block64Masks for Neon64 {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn no_specials_64(block: &[u8; 64]) -> bool {
+        unsafe {
+            let v_quote = vdupq_n_u8(b'"');
+            let v_bs = vdupq_n_u8(b'\\');
+            let ptr = block.as_ptr();
+            let c0 = vld1q_u8(ptr);
+            let c1 = vld1q_u8(ptr.add(16));
+            let c2 = vld1q_u8(ptr.add(32));
+            let c3 = vld1q_u8(ptr.add(48));
+            let s0 = vorrq_u8(vceqq_u8(c0, v_quote), vceqq_u8(c0, v_bs));
+            let s1 = vorrq_u8(vceqq_u8(c1, v_quote), vceqq_u8(c1, v_bs));
+            let s2 = vorrq_u8(vceqq_u8(c2, v_quote), vceqq_u8(c2, v_bs));
+            let s3 = vorrq_u8(vceqq_u8(c3, v_quote), vceqq_u8(c3, v_bs));
+            let any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+            vmaxvq_u8(any) == 0
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5] {
+        unsafe {
+            let lo_tbl = vld1q_u8(CLASSIFY_LO.as_ptr());
+            let hi_tbl = vld1q_u8(CLASSIFY_HI.as_ptr());
+            let mask_0f = vdupq_n_u8(0x0F);
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+
+            let ptr = block.as_ptr();
+            let c0 = vld1q_u8(ptr);
+            let c1 = vld1q_u8(ptr.add(16));
+            let c2 = vld1q_u8(ptr.add(32));
+            let c3 = vld1q_u8(ptr.add(48));
+
+            let k0 = vandq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(c0, mask_0f)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(c0)),
+            );
+            let k1 = vandq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(c1, mask_0f)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(c1)),
+            );
+            let k2 = vandq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(c2, mask_0f)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(c2)),
+            );
+            let k3 = vandq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(c3, mask_0f)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(c3)),
+            );
+
+            let f_quote = vdupq_n_u8(0x01);
+            let f_bs = vdupq_n_u8(0x02);
+            let f_open = vdupq_n_u8(0x04);
+            let f_close = vdupq_n_u8(0x08);
+            let f_val = vdupq_n_u8(0xF0);
+
+            let (quote, backslash) = neon_pack_pair_64(
+                [
+                    vandq_u8(vtstq_u8(k0, f_quote), weights),
+                    vandq_u8(vtstq_u8(k1, f_quote), weights),
+                    vandq_u8(vtstq_u8(k2, f_quote), weights),
+                    vandq_u8(vtstq_u8(k3, f_quote), weights),
+                ],
+                [
+                    vandq_u8(vtstq_u8(k0, f_bs), weights),
+                    vandq_u8(vtstq_u8(k1, f_bs), weights),
+                    vandq_u8(vtstq_u8(k2, f_bs), weights),
+                    vandq_u8(vtstq_u8(k3, f_bs), weights),
+                ],
+            );
+            let (open, close) = neon_pack_pair_64(
+                [
+                    vandq_u8(vtstq_u8(k0, f_open), weights),
+                    vandq_u8(vtstq_u8(k1, f_open), weights),
+                    vandq_u8(vtstq_u8(k2, f_open), weights),
+                    vandq_u8(vtstq_u8(k3, f_open), weights),
+                ],
+                [
+                    vandq_u8(vtstq_u8(k0, f_close), weights),
+                    vandq_u8(vtstq_u8(k1, f_close), weights),
+                    vandq_u8(vtstq_u8(k2, f_close), weights),
+                    vandq_u8(vtstq_u8(k3, f_close), weights),
+                ],
+            );
+            let v0 = vandq_u8(vtstq_u8(k0, f_val), weights);
+            let v1 = vandq_u8(vtstq_u8(k1, f_val), weights);
+            let v2 = vandq_u8(vtstq_u8(k2, f_val), weights);
+            let v3 = vandq_u8(vtstq_u8(k3, f_val), weights);
+            let vp0 = vpaddq_u8(v0, v1);
+            let vp1 = vpaddq_u8(v2, v3);
+            let vp2 = vpaddq_u8(vp0, vp1);
+            let vp3 = vreinterpretq_u64_u8(vpaddq_u8(vp2, vp2));
+            let val = vgetq_lane_u64::<0>(vp3);
+
+            [quote, backslash, open, close, val]
+        }
+    }
+}
+
+/// Build a semi-index from JSON bytes using the 64-byte bit-parallel NEON Standard Cursor kernel.
 pub fn build_semi_index_standard(json: &[u8]) -> SemiIndex {
     // SAFETY: NEON is mandatory on aarch64.
     unsafe { build_semi_index_standard_neon(json) }
@@ -166,7 +292,7 @@ pub fn build_semi_index_standard(json: &[u8]) -> SemiIndex {
 #[target_feature(enable = "neon")]
 unsafe fn build_semi_index_standard_neon(json: &[u8]) -> SemiIndex {
     // SAFETY: NEON is enabled by `#[target_feature(enable = "neon")]`.
-    unsafe { super::step::build_semi_index_standard::<Neon>(json) }
+    unsafe { super::step::build_semi_index_standard_64::<Neon64>(json) }
 }
 
 /// Extract a bitmask from the high bit of each byte in a NEON vector.
@@ -820,5 +946,11 @@ mod tests {
 
         assert_eq!(simd_result.state, scalar_result.state);
         assert_eq!(simd_result.state, SimpleState::InEscape);
+    }
+
+    #[test]
+    fn test_neon64_masks_agree_with_portable() {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { crate::json::simd::step::assert_masks_64_agree::<Neon64>() };
     }
 }
