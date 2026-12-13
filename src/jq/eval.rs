@@ -18228,7 +18228,7 @@ fn relocate_elements<S: EvalSemantics>(
             } else {
                 // jq mode: sort, then drop adjacent equals (`unique`). yq's `unique` took the
                 // first-occurrence arm above and yq's `sort` the arm just before this one.
-                sort_like_jq(&mut items, compare_values::<S>, value_has_nan);
+                sort_owned_values_jq::<S>(&mut items);
                 if matches!(builtin, Builtin::Unique) {
                     items.dedup_by(|a, b| owned_value_eq::<S>(a, b));
                 }
@@ -25459,6 +25459,13 @@ fn arith_sub<S: EvalSemantics>(
         // remove the float (#950 review). Split out of the numeric match
         // below (#1199) since an array is never `is_number()`.
         (OwnedValue::Array(a), OwnedValue::Array(b)) => {
+            if S::TAG == EvalTag::Jq
+                && !a.is_empty()
+                && !b.is_empty()
+                && a.len().saturating_mul(b.len()) >= 256
+            {
+                return Ok(OwnedValue::array_from(jq_array_subtract::<S>(&a, &b)));
+            }
             let result: Vec<_> = a
                 .into_iter()
                 .filter(|x| !b.iter().any(|y| array_subtract_elements_equal::<S>(x, y)))
@@ -26539,18 +26546,19 @@ pub(crate) fn compare_values<S: EvalSemantics>(
     compare_values_at_depth::<S>(left, right, 0)
 }
 
-/// Whether `value` is, or holds anywhere, a NaN: the scan [`sort_like_jq`] makes first, so that
-/// the second comparison it needs for a pair of NaN-bearing keys is paid only by data that has
-/// one.
-///
-/// Walked with a stack of its own, not by recursion: a key can be as deep as the comparator
-/// refuses to follow, and this scan runs before the comparator's depth guard does.
-pub(crate) fn value_has_nan(value: &OwnedValue) -> bool {
+/// Whether `value` is, or holds anywhere, a NaN, reusing `pending` as the DFS
+/// stack across calls so a sort over containers makes at most one stack
+/// allocation instead of one per element.
+pub(crate) fn value_has_nan_with_stack<'a>(
+    value: &'a OwnedValue,
+    pending: &mut Vec<&'a OwnedValue>,
+) -> bool {
     // A scalar, which is nearly every sort key, needs no stack.
     if !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
         return value.as_f64().is_some_and(f64::is_nan);
     }
-    let mut pending = vec![value];
+    pending.clear();
+    pending.push(value);
     while let Some(next) = pending.pop() {
         match next {
             OwnedValue::Array(items) => pending.extend(items.iter()),
@@ -26562,9 +26570,494 @@ pub(crate) fn value_has_nan(value: &OwnedValue) -> bool {
     false
 }
 
-/// Whether any of the `[f]` keys of a sort is, or holds, a NaN.
-pub(crate) fn keys_have_nan(keys: &[OwnedValue]) -> bool {
-    keys.iter().any(value_has_nan)
+/// Whether `value` is, or holds anywhere, a NaN: the scan [`sort_like_jq`] makes first, so that
+/// the second comparison it needs for a pair of NaN-bearing keys is paid only by data that has
+/// one.
+///
+/// Walked with a stack of its own, not by recursion: a key can be as deep as the comparator
+/// refuses to follow, and this scan runs before the comparator's depth guard does.
+pub(crate) fn value_has_nan(value: &OwnedValue) -> bool {
+    let mut pending = Vec::new();
+    value_has_nan_with_stack(value, &mut pending)
+}
+
+/// Whether any of the `[f]` keys of a sort is, or holds, a NaN, reusing `pending`.
+pub(crate) fn keys_have_nan_with_stack<'a>(
+    keys: &'a [OwnedValue],
+    pending: &mut Vec<&'a OwnedValue>,
+) -> bool {
+    keys.iter().any(|k| value_has_nan_with_stack(k, pending))
+}
+
+/// Homogeneous scalar key class detected in a single zero-allocation scan
+/// before falling back to the general `OwnedValue` comparator.
+enum HomogeneousScalarKind {
+    /// All keys are `Int` or `NumberLiteral(Int)` and compare directly by `i64`.
+    Int,
+    /// All keys are finite numbers (`Int`/`NumberLiteral(Int)` within `2^53`,
+    /// `Float`, or `NumberLiteral(Float)`), sorted first by canonicalized `f64`.
+    /// When `has_float_literal` is true, equal-double runs are refined by
+    /// `compare_values::<S>` so exact decNumber literal ties are preserved.
+    FiniteFloat { has_float_literal: bool },
+    /// All keys are `OwnedValue::String`.
+    Str,
+}
+
+#[inline]
+fn canonical_sort_f64(f: f64) -> f64 {
+    if f == 0.0 {
+        0.0
+    } else {
+        f
+    }
+}
+
+/// Classify `items`'s single-value sort keys in one zero-allocation pass.
+/// Returns `None` on the first non-homogeneous, non-scalar, NaN, infinite,
+/// or out-of-range mixed int/float key.
+fn classify_homogeneous_jq_keys<T>(
+    items: &[T],
+    key_slice: &impl Fn(&T) -> &[OwnedValue],
+) -> Option<HomogeneousScalarKind> {
+    enum State {
+        Int {
+            saw_bare: bool,
+            saw_lit: bool,
+            all_exact_f64: bool,
+        },
+        FiniteFloat {
+            has_float_literal: bool,
+        },
+        Str,
+    }
+    let first_slice = key_slice(items.first()?);
+    if first_slice.len() != 1 {
+        return None;
+    }
+    let first = &first_slice[0];
+    let mut state = match first {
+        OwnedValue::Int(n) => State::Int {
+            saw_bare: true,
+            saw_lit: false,
+            all_exact_f64: jq_int_within_exact_f64_range(*n),
+        },
+        OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => State::Int {
+            saw_bare: false,
+            saw_lit: true,
+            all_exact_f64: jq_int_within_exact_f64_range(*n),
+        },
+        OwnedValue::Float(f) if f.is_finite() => State::FiniteFloat {
+            has_float_literal: false,
+        },
+        OwnedValue::NumberLiteral(NumberRepr::Float(f), _) if f.is_finite() => State::FiniteFloat {
+            has_float_literal: true,
+        },
+        OwnedValue::String(_) => State::Str,
+        _ => return None,
+    };
+
+    for item in &items[1..] {
+        let slice = key_slice(item);
+        if slice.len() != 1 {
+            return None;
+        }
+        let key = &slice[0];
+        match (&mut state, key) {
+            (
+                State::Int {
+                    saw_bare,
+                    all_exact_f64,
+                    ..
+                },
+                OwnedValue::Int(n),
+            ) => {
+                *saw_bare = true;
+                if !jq_int_within_exact_f64_range(*n) {
+                    *all_exact_f64 = false;
+                }
+            }
+            (
+                State::Int {
+                    saw_lit,
+                    all_exact_f64,
+                    ..
+                },
+                OwnedValue::NumberLiteral(NumberRepr::Int(n), _),
+            ) => {
+                *saw_lit = true;
+                if !jq_int_within_exact_f64_range(*n) {
+                    *all_exact_f64 = false;
+                }
+            }
+            (State::Int { all_exact_f64, .. }, OwnedValue::Float(f))
+                if *all_exact_f64 && f.is_finite() =>
+            {
+                state = State::FiniteFloat {
+                    has_float_literal: false,
+                };
+            }
+            (
+                State::Int { all_exact_f64, .. },
+                OwnedValue::NumberLiteral(NumberRepr::Float(f), _),
+            ) if *all_exact_f64 && f.is_finite() => {
+                state = State::FiniteFloat {
+                    has_float_literal: true,
+                };
+            }
+            (
+                State::FiniteFloat { .. },
+                OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _),
+            ) if jq_int_within_exact_f64_range(*n) => {}
+            (State::FiniteFloat { .. }, OwnedValue::Float(f)) if f.is_finite() => {}
+            (
+                State::FiniteFloat { has_float_literal },
+                OwnedValue::NumberLiteral(NumberRepr::Float(f), _),
+            ) if f.is_finite() => {
+                *has_float_literal = true;
+            }
+            (State::Str, OwnedValue::String(_)) => {}
+            _ => return None,
+        }
+    }
+
+    match state {
+        State::Int {
+            saw_bare,
+            saw_lit,
+            all_exact_f64,
+        } => {
+            if saw_bare && saw_lit && !all_exact_f64 {
+                None
+            } else {
+                Some(HomogeneousScalarKind::Int)
+            }
+        }
+        State::FiniteFloat { has_float_literal } => {
+            Some(HomogeneousScalarKind::FiniteFloat { has_float_literal })
+        }
+        State::Str => Some(HomogeneousScalarKind::Str),
+    }
+}
+
+/// Stably sort `items` under jq's ordering, taking a monomorphic zero-merge-buffer
+/// fast path when every element's single sort key is a homogeneous `Int`, finite
+/// `Float`/`NumberLiteral`, or `String` (no NaN scan, no per-comparison `OwnedValue`
+/// dispatch, no indirect comparator closure). Falls back to [`sort_like_jq`] with
+/// a single reusable NaN-scan stack for heterogeneous, container, multi-key, NaN,
+/// or non-finite inputs.
+pub(crate) fn sort_by_owned_key_jq<S: EvalSemantics, T>(
+    items: &mut [T],
+    key_slice: impl Fn(&T) -> &[OwnedValue],
+    fallback_cmp: impl Fn(&T, &T) -> core::cmp::Ordering,
+) {
+    if items.len() <= 1 {
+        return;
+    }
+    if S::TAG == EvalTag::Jq && u32::try_from(items.len()).is_ok() {
+        if let Some(kind) = classify_homogeneous_jq_keys(items, &key_slice) {
+            match kind {
+                HomogeneousScalarKind::Int => {
+                    let mut pairs: Vec<(i64, u32)> = vec_with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let n = match &key_slice(item)[0] {
+                            OwnedValue::Int(n)
+                            | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => *n,
+                            _ => unreachable!("classified as HomogeneousScalarKind::Int"),
+                        };
+                        pairs.push((n, idx as u32));
+                    }
+                    crate::util::sort::sort_i64_pairs(&mut pairs);
+                    crate::util::sort::apply_permutation_pairs(items, &mut pairs);
+                    return;
+                }
+                HomogeneousScalarKind::FiniteFloat { has_float_literal } => {
+                    let mut pairs: Vec<(f64, u32)> = vec_with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let f = match &key_slice(item)[0] {
+                            OwnedValue::Int(n)
+                            | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => *n as f64,
+                            OwnedValue::Float(f)
+                            | OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => *f,
+                            _ => unreachable!("classified as HomogeneousScalarKind::FiniteFloat"),
+                        };
+                        pairs.push((canonical_sort_f64(f), idx as u32));
+                    }
+                    crate::util::sort::sort_f64_pairs(&mut pairs);
+                    if has_float_literal {
+                        let mut i = 0;
+                        while i < pairs.len() {
+                            let val = pairs[i].0;
+                            let mut j = i + 1;
+                            while j < pairs.len() && pairs[j].0 == val {
+                                j += 1;
+                            }
+                            if j - i > 1 {
+                                let run = &mut pairs[i..j];
+                                crate::util::sort::sort_slice_by(run, |a, b| {
+                                    let ka = &key_slice(&items[a.1 as usize])[0];
+                                    let kb = &key_slice(&items[b.1 as usize])[0];
+                                    compare_values::<S>(ka, kb).then_with(|| a.1.cmp(&b.1))
+                                });
+                            }
+                            i = j;
+                        }
+                    }
+                    crate::util::sort::apply_permutation_pairs(items, &mut pairs);
+                    return;
+                }
+                HomogeneousScalarKind::Str => {
+                    let mut order: Vec<u32> = {
+                        let mut pairs: Vec<(&str, u32)> = vec_with_capacity(items.len());
+                        for (idx, item) in items.iter().enumerate() {
+                            let s = match &key_slice(item)[0] {
+                                OwnedValue::String(s) => s.as_str(),
+                                _ => unreachable!("classified as HomogeneousScalarKind::Str"),
+                            };
+                            pairs.push((s, idx as u32));
+                        }
+                        crate::util::sort::sort_str_pairs(&mut pairs);
+                        pairs.into_iter().map(|(_, idx)| idx).collect()
+                    };
+                    crate::util::sort::apply_permutation_u32(items, &mut order);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Fallback: single reusable NaN-scan stack across all elements.
+    let mut order = {
+        let slice: &[T] = items;
+        let mut nan_stack: Vec<&OwnedValue> = Vec::new();
+        let any_nan = slice
+            .iter()
+            .any(|item| keys_have_nan_with_stack(key_slice(item), &mut nan_stack));
+        if any_nan {
+            crate::util::sort::sort_indices_stable(slice.len(), &mut |a, b| match fallback_cmp(
+                &slice[a], &slice[b],
+            ) {
+                core::cmp::Ordering::Less
+                    if fallback_cmp(&slice[b], &slice[a]) == core::cmp::Ordering::Less =>
+                {
+                    core::cmp::Ordering::Equal
+                }
+                ordering => ordering,
+            })
+        } else {
+            crate::util::sort::sort_indices_stable(slice.len(), &mut |a, b| {
+                fallback_cmp(&slice[a], &slice[b])
+            })
+        }
+    };
+    crate::util::sort::apply_permutation(items, &mut order);
+}
+
+/// Convenience wrapper over [`sort_by_owned_key_jq`] for bare `OwnedValue` slices
+/// (`sort`, `unique`).
+pub(crate) fn sort_owned_values_jq<S: EvalSemantics>(items: &mut [OwnedValue]) {
+    sort_by_owned_key_jq::<S, OwnedValue>(items, core::slice::from_ref, compare_values::<S>);
+}
+
+/// Key for hashing non-NaN jq scalars consistently with [`owned_value_eq`].
+///
+/// Every non-NaN jq number (`Int`, `Float`, `NumberLiteral(Int|Float)`) has a
+/// well-defined monotone double (jq's 17-digit rounding for literals; see
+/// [`jq_numeric_cmp`]), and two numbers can only compare equal if their doubles
+/// match after canonicalizing `-0.0` to `+0.0`. Hash collisions between
+/// distinct high-precision `NumberLiteral`s that share a double are resolved
+/// via exact [`owned_value_eq`] on probe.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum JqScalarHashKey<'a> {
+    Null,
+    Bool(bool),
+    NumBits(u64),
+    Str(&'a str),
+}
+
+#[inline]
+fn jq_scalar_hash_key(v: &OwnedValue) -> Option<JqScalarHashKey<'_>> {
+    match v {
+        OwnedValue::Null => Some(JqScalarHashKey::Null),
+        OwnedValue::Bool(b) => Some(JqScalarHashKey::Bool(*b)),
+        OwnedValue::String(s) => Some(JqScalarHashKey::Str(s.as_str())),
+        OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => {
+            let f = jq_literal_int_to_f64(*n);
+            let bits = if f == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            Some(JqScalarHashKey::NumBits(bits))
+        }
+        OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
+            if !f.is_nan() =>
+        {
+            let bits = if *f == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            Some(JqScalarHashKey::NumBits(bits))
+        }
+        _ => None,
+    }
+}
+
+/// Obtain a `no_std`-compatible seeded hasher state from `IndexMap` (same trick
+/// as `FieldMap` in `src/jq/value/field_map.rs`).
+trait JqHashStateOf {
+    type State;
+}
+impl<K, V, S> JqHashStateOf for IndexMap<K, V, S> {
+    type State = S;
+}
+type JqHashState = <IndexMap<(), ()> as JqHashStateOf>::State;
+
+#[inline]
+fn jq_new_hash_state() -> JqHashState {
+    IndexMap::<(), ()>::new().hasher().clone()
+}
+
+/// O(N + M) jq-mode array subtraction (`a - b`) using a `hashbrown::HashTable`
+/// for all non-NaN scalars and a partitioned fallback list for containers.
+fn jq_array_subtract<S: EvalSemantics>(
+    a: &crate::jq::ArrayVec,
+    b: &crate::jq::ArrayVec,
+) -> Vec<OwnedValue> {
+    use core::hash::BuildHasher;
+    let state = jq_new_hash_state();
+    let hash_val =
+        |v: &OwnedValue| -> Option<u64> { jq_scalar_hash_key(v).map(|k| state.hash_one(k)) };
+
+    let mut scalar_table: hashbrown::HashTable<&OwnedValue> =
+        hashbrown::HashTable::with_capacity(b.len());
+    let mut b_containers: Vec<&OwnedValue> = Vec::new();
+    for y in b {
+        if let Some(h) = hash_val(y) {
+            if scalar_table
+                .find(h, |&existing| existing.identical(y))
+                .is_none()
+            {
+                scalar_table.insert_unique(h, y, |&entry| {
+                    hash_val(entry).expect("scalar_table only holds hashable scalars")
+                });
+            }
+        } else if matches!(
+            y,
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::SpelledScalar(..)
+        ) {
+            b_containers.push(y);
+        }
+        // Scalar NaN matches nothing in jq (`owned_value_eq(x, NaN) == false`).
+    }
+
+    let mut result: Vec<OwnedValue> = vec_with_capacity(a.len());
+    for x in a {
+        let excluded = if let Some(h) = hash_val(x) {
+            scalar_table
+                .find(h, |&entry| owned_value_eq::<S>(x, entry))
+                .is_some()
+        } else if matches!(
+            x,
+            OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::SpelledScalar(..)
+        ) {
+            b_containers.iter().any(|y| owned_value_eq::<S>(x, y))
+        } else {
+            // Scalar NaN never equals anything in `b`.
+            false
+        };
+        if !excluded {
+            result.push(x.clone());
+        }
+    }
+    result
+}
+
+/// O(N + M) jq-mode array containment (`a | contains(b)`) at `child_depth`:
+/// hashes all non-NaN scalars of `a`, checks exact string matches in O(1)
+/// before falling back to substring scans on miss, and partitions array/object
+/// elements so scalars never scan containers.
+fn jq_array_contains_at_depth<S: EvalSemantics>(
+    a_arr: &crate::jq::ArrayVec,
+    b_arr: &crate::jq::ArrayVec,
+    child_depth: usize,
+) -> bool {
+    use core::hash::BuildHasher;
+    assert_value_tree_depth(child_depth);
+    let state = jq_new_hash_state();
+    let hash_val =
+        |v: &OwnedValue| -> Option<u64> { jq_scalar_hash_key(v).map(|k| state.hash_one(k)) };
+
+    let mut scalar_table: hashbrown::HashTable<&OwnedValue> =
+        hashbrown::HashTable::with_capacity(a_arr.len());
+    let mut a_strings: Vec<&str> = Vec::new();
+    let mut a_arrays: Vec<&OwnedValue> = Vec::new();
+    let mut a_objects: Vec<&OwnedValue> = Vec::new();
+    let mut a_spelled: Vec<&OwnedValue> = Vec::new();
+
+    for a_elem in a_arr {
+        if let OwnedValue::String(s) = a_elem {
+            a_strings.push(s.as_str());
+        }
+        if let Some(h) = hash_val(a_elem) {
+            if scalar_table
+                .find(h, |&existing| existing.identical(a_elem))
+                .is_none()
+            {
+                scalar_table.insert_unique(h, a_elem, |&entry| {
+                    hash_val(entry).expect("scalar_table only holds hashable scalars")
+                });
+            }
+        } else {
+            match a_elem {
+                OwnedValue::Array(_) => a_arrays.push(a_elem),
+                OwnedValue::Object(_) => a_objects.push(a_elem),
+                OwnedValue::SpelledScalar(..) => a_spelled.push(a_elem),
+                _ => {}
+            }
+        }
+    }
+
+    for b_elem in b_arr {
+        let matched = match b_elem {
+            OwnedValue::String(bs) => {
+                if bs.is_empty() {
+                    !a_strings.is_empty()
+                } else {
+                    let h = state.hash_one(JqScalarHashKey::Str(bs.as_str()));
+                    scalar_table
+                        .find(h, |&entry| owned_value_eq::<S>(entry, b_elem))
+                        .is_some()
+                        || a_strings.iter().any(|a_s| a_s.contains(bs.as_str()))
+                }
+            }
+            OwnedValue::Array(_) => a_arrays
+                .iter()
+                .any(|a_e| owned_contains_at_depth::<S>(a_e, b_elem, child_depth)),
+            OwnedValue::Object(_) => a_objects
+                .iter()
+                .any(|a_e| owned_contains_at_depth::<S>(a_e, b_elem, child_depth)),
+            OwnedValue::SpelledScalar(..) => a_arr
+                .iter()
+                .any(|a_e| owned_contains_at_depth::<S>(a_e, b_elem, child_depth)),
+            _ => match hash_val(b_elem) {
+                Some(h) => {
+                    scalar_table
+                        .find(h, |&entry| owned_value_eq::<S>(entry, b_elem))
+                        .is_some()
+                        || a_spelled
+                            .iter()
+                            .any(|a_e| owned_contains_at_depth::<S>(a_e, b_elem, child_depth))
+                }
+                // Scalar NaN matches nothing in jq.
+                None => false,
+            },
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 /// Index-returning core of [`sort_like_jq`]: returns a permutation of `0..len`
@@ -26934,17 +27427,70 @@ fn compare_values_at_depth<S: EvalSemantics>(
         }
         (OwnedValue::Object(a), OwnedValue::Object(b)) => {
             // jq compares the sorted key arrays first, then values in
-            // sorted-key order.
-            let mut a_keys: Vec<&String> = a.keys().collect();
-            let mut b_keys: Vec<&String> = b.keys().collect();
-            a_keys.sort();
-            b_keys.sort();
-            match a_keys.cmp(&b_keys) {
+            // sorted-key order. Carrying `(&str, &OwnedValue)` pairs avoids
+            // secondary hash/scan lookups after sorting, and objects with up to
+            // 16 fields sort on the stack with zero heap allocations.
+            let a_len = a.len();
+            let b_len = b.len();
+            if a_len == 0 || b_len == 0 {
+                return a_len.cmp(&b_len);
+            }
+            if a_len == 1 && b_len == 1 {
+                if let (Some((ak, av)), Some((bk, bv))) = (a.iter().next(), b.iter().next()) {
+                    return ak
+                        .cmp(bk)
+                        .then_with(|| compare_values_at_depth::<S>(av, bv, depth + 1));
+                }
+            }
+            if a_len <= 16 && b_len <= 16 {
+                let mut a_buf: [(&str, &OwnedValue); 16] = [("", &OwnedValue::Null); 16];
+                let mut b_buf: [(&str, &OwnedValue); 16] = [("", &OwnedValue::Null); 16];
+                for (slot, (k, v)) in a_buf.iter_mut().zip(a.iter()) {
+                    *slot = (k.as_str(), v);
+                }
+                for (slot, (k, v)) in b_buf.iter_mut().zip(b.iter()) {
+                    *slot = (k.as_str(), v);
+                }
+                let a_pairs = &mut a_buf[..a_len];
+                let b_pairs = &mut b_buf[..b_len];
+                a_pairs.sort_unstable_by(|x, y| x.0.cmp(y.0));
+                b_pairs.sort_unstable_by(|x, y| x.0.cmp(y.0));
+                for ((ak, _), (bk, _)) in a_pairs.iter().zip(b_pairs.iter()) {
+                    match ak.cmp(bk) {
+                        Ordering::Equal => {}
+                        other => return other,
+                    }
+                }
+                match a_len.cmp(&b_len) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+                for ((_, av), (_, bv)) in a_pairs.iter().zip(b_pairs.iter()) {
+                    match compare_values_at_depth::<S>(av, bv, depth + 1) {
+                        Ordering::Equal => continue,
+                        other => return other,
+                    }
+                }
+                return Ordering::Equal;
+            }
+            let mut a_pairs: Vec<(&str, &OwnedValue)> =
+                a.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut b_pairs: Vec<(&str, &OwnedValue)> =
+                b.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            a_pairs.sort_unstable_by(|x, y| x.0.cmp(y.0));
+            b_pairs.sort_unstable_by(|x, y| x.0.cmp(y.0));
+            for ((ak, _), (bk, _)) in a_pairs.iter().zip(b_pairs.iter()) {
+                match ak.cmp(bk) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+            }
+            match a_len.cmp(&b_len) {
                 Ordering::Equal => {}
                 other => return other,
             }
-            for k in a_keys {
-                match compare_values_at_depth::<S>(&a[k], &b[k], depth + 1) {
+            for ((_, av), (_, bv)) in a_pairs.iter().zip(b_pairs.iter()) {
+                match compare_values_at_depth::<S>(av, bv, depth + 1) {
                     Ordering::Equal => continue,
                     other => return other,
                 }
@@ -31365,11 +31911,20 @@ fn owned_contains_at_depth<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
         // String contains string
         (OwnedValue::String(a_str), OwnedValue::String(b_str)) => a_str.contains(b_str.as_str()),
         // Array contains: all elements of b must be contained in a
-        (OwnedValue::Array(a_arr), OwnedValue::Array(b_arr)) => b_arr.iter().all(|b_elem| {
-            a_arr
-                .iter()
-                .any(|a_elem| owned_contains_at_depth::<S>(a_elem, b_elem, depth + 1))
-        }),
+        (OwnedValue::Array(a_arr), OwnedValue::Array(b_arr)) => {
+            if S::TAG == EvalTag::Jq
+                && !a_arr.is_empty()
+                && !b_arr.is_empty()
+                && a_arr.len().saturating_mul(b_arr.len()) >= 256
+            {
+                return jq_array_contains_at_depth::<S>(a_arr, b_arr, depth + 1);
+            }
+            b_arr.iter().all(|b_elem| {
+                a_arr
+                    .iter()
+                    .any(|a_elem| owned_contains_at_depth::<S>(a_elem, b_elem, depth + 1))
+            })
+        }
         // Object contains: all keys in b must exist in a with matching values
         // yq reads a repeated key's *earliest* entry (#5426, captured against v4.53.3:
         // `a: 1 / a: 2` is `contains({"a":1})` = true and `contains({"a":2})` = false);
@@ -32002,10 +32557,10 @@ fn builtin_group_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
 
             // Sort by key
-            sort_like_jq(
+            sort_by_owned_key_jq::<S, _>(
                 &mut keyed,
+                |(key, _)| key.as_slice(),
                 |(a, _), (b, _)| compare_key_arrays::<S>(a, b),
-                |(key, _)| keys_have_nan(key),
             );
 
             // Group consecutive items with same key
@@ -32097,7 +32652,7 @@ fn builtin_unique<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
 
             // Sort first (jq's unique returns sorted unique values)
-            sort_like_jq(&mut items, compare_values::<S>, value_has_nan);
+            sort_owned_values_jq::<S>(&mut items);
 
             // Remove consecutive duplicates. `owned_value_eq::<S>`, not
             // `compare_values(..) == Equal` (#950 review, same reasoning
@@ -32194,10 +32749,10 @@ fn builtin_unique_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
 
             // Sort by key
-            sort_like_jq(
+            sort_by_owned_key_jq::<S, _>(
                 &mut keyed,
+                |(key, _)| key.as_slice(),
                 |(a, _), (b, _)| compare_key_arrays::<S>(a, b),
-                |(key, _)| keys_have_nan(key),
             );
 
             // Remove consecutive duplicates by key. `owned_value_eq::<S>`,
@@ -32387,7 +32942,7 @@ fn builtin_sort<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // #2799: yq's comparator and sort -- see `yq_sort_by`.
                 yq_sort_by(&mut items, core::slice::from_ref);
             } else {
-                sort_like_jq(&mut items, compare_values::<S>, value_has_nan);
+                sort_owned_values_jq::<S>(&mut items);
             }
             QueryResult::Owned(OwnedValue::array_from(items))
         }
@@ -32455,10 +33010,10 @@ fn builtin_sort_by<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // #2799: yq's comparator and sort -- see `yq_sort_by`.
                 yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
             } else {
-                sort_like_jq(
+                sort_by_owned_key_jq::<S, _>(
                     &mut keyed,
+                    |(key, _)| key.as_slice(),
                     |(a, _), (b, _)| compare_key_arrays::<S>(a, b),
-                    |(key, _)| keys_have_nan(key),
                 );
             }
 
@@ -32815,62 +33370,79 @@ fn builtin_with_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // entry.
     let f = demote_for_reentry(f, &RootWitness::Owned);
     let f: &Expr = &f;
-    let mut transformed: Vec<OwnedValue> = Vec::new();
-    for entry in entries {
-        // `reindexed`, not `to_json`: this round-trip is purely internal,
-        // so an overflowed `NumberLiteral`/`Float` must keep its ±Infinity
-        // rather than being silently substituted with JSON's `"null"` (#561).
-        let entry_doc = match entry.reindexed::<S>() {
-            Ok(doc) => doc,
-            Err(e) => return QueryResult::Error(e), // patchcov: coverage tolerate-line reason="unreachable: entry is one of to_entries's already-materialized {key,value} pairs, so its depth here is provably no deeper than whatever earlier check let it exist -- a document-decoded entry is already <256 deep (MAX_NESTING_DEPTH, stricter than this 384 guard), and a filter-constructed one already survived becoming a cursor via its own whole-object reindex, which is strictly deeper than any single field extracted from it could be (unwrapping only reduces depth); the whole-object bridge applies the same bound one step earlier, so it never fails here (#3261, #5554)"
-        };
-        let cursor = entry_doc.root();
-
-        // #1755: to_owned, not to_owned_lossy -- an undecodable output
-        // of `f` must raise, not silently become "" and get folded into
-        // the object as if it were the real value. Not reachable via any
-        // query today: `entry_doc` comes from `OwnedValue::reindexed`,
-        // which serializes into a Rust `String` (always valid UTF-8 by
-        // the type system) before ever building the cursor `f` evaluates
-        // against, so `v` can never carry an undecodable string here --
-        // fixed anyway for the same structural-consistency reason as
-        // `collect_rhs_outputs`'s masked fix (#1778).
-        let mut outputs = eval_single::<Vec<u64>, S>(f, cursor.value(), optional);
-        // #8002: yq runs `f` on each entry as a context of its own, so a literal or `error` after
-        // a stage that matched nothing still runs (`with_entries(select(false) | error("x"))`
-        // raises `x`), as in a pipe (#6943).
-        if S::TAG == EvalTag::Yq && query_result_is_empty(&outputs) {
-            let entry = [cursor.value()];
-            if let Some(reemitted) = yq_reemit_over_values::<Vec<u64>, S>(f, &entry, optional) {
-                outputs = eval_single::<Vec<u64>, S>(&reemitted, StandardJson::Null, optional);
+    let mut transformed: Vec<OwnedValue> = vec_with_capacity(entries.len());
+    if S::TAG == EvalTag::Jq {
+        // Evaluate `f` directly against each owned `{key, value}` entry via
+        // `eval_each_owned` so common entry transforms avoid serializing and
+        // re-indexing every entry into a throwaway JSON document.
+        for entry in entries {
+            match eval_each_owned::<S>(f, &entry, optional, Reentry::REBUILT, &mut |v| {
+                transformed.push(v);
+                Demand::Continue
+            }) {
+                Flow::Exhausted | Flow::Stopped { .. } => {}
+                Flow::Escaped(Control::Error(e)) => return QueryResult::Error(e),
+                Flow::Escaped(Control::Break(label)) => return QueryResult::Break(label),
+                Flow::Escaped(Control::Halt(code)) => return QueryResult::Halt(code),
             }
         }
-        match outputs.materialize_cursor() {
-            QueryResult::One(v) => match to_owned::<S, _>(&v) {
-                Ok(v) => transformed.push(v),
-                Err(e) => return suppress_or_raise(e, optional),
-            },
-            QueryResult::OneCursor(_) => unreachable!(),
-            QueryResult::Owned(v) => transformed.push(v),
-            QueryResult::Many(vs) => {
-                for v in vs {
-                    match to_owned::<S, _>(&v) {
-                        Ok(v) => transformed.push(v),
-                        Err(e) => return suppress_or_raise(e, optional),
-                    }
+    } else {
+        for entry in entries {
+            // `reindexed`, not `to_json`: this round-trip is purely internal,
+            // so an overflowed `NumberLiteral`/`Float` must keep its ±Infinity
+            // rather than being silently substituted with JSON's `"null"` (#561).
+            let entry_doc = match entry.reindexed::<S>() {
+                Ok(doc) => doc,
+                Err(e) => return QueryResult::Error(e), // patchcov: coverage tolerate-line reason="unreachable: entry is one of to_entries's already-materialized {key,value} pairs, so its depth here is provably no deeper than whatever earlier check let it exist -- a document-decoded entry is already <256 deep (MAX_NESTING_DEPTH, stricter than this 384 guard), and a filter-constructed one already survived becoming a cursor via its own whole-object reindex, which is strictly deeper than any single field extracted from it could be (unwrapping only reduces depth); the whole-object bridge applies the same bound one step earlier, so it never fails here (#3261, #5554)"
+            };
+            let cursor = entry_doc.root();
+
+            // #1755: to_owned, not to_owned_lossy -- an undecodable output
+            // of `f` must raise, not silently become "" and get folded into
+            // the object as if it were the real value. Not reachable via any
+            // query today: `entry_doc` comes from `OwnedValue::reindexed`,
+            // which serializes into a Rust `String` (always valid UTF-8 by
+            // the type system) before ever building the cursor `f` evaluates
+            // against, so `v` can never carry an undecodable string here --
+            // fixed anyway for the same structural-consistency reason as
+            // `collect_rhs_outputs`'s masked fix (#1778).
+            let mut outputs = eval_single::<Vec<u64>, S>(f, cursor.value(), optional);
+            // #8002: yq runs `f` on each entry as a context of its own, so a literal or `error` after
+            // a stage that matched nothing still runs (`with_entries(select(false) | error("x"))`
+            // raises `x`), as in a pipe (#6943).
+            if S::TAG == EvalTag::Yq && query_result_is_empty(&outputs) {
+                let entry = [cursor.value()];
+                if let Some(reemitted) = yq_reemit_over_values::<Vec<u64>, S>(f, &entry, optional) {
+                    outputs = eval_single::<Vec<u64>, S>(&reemitted, StandardJson::Null, optional);
                 }
             }
-            QueryResult::ManyOwned(vs) => transformed.extend(vs),
-            QueryResult::None => {}
-            QueryResult::Error(e) => return QueryResult::Error(e),
-            QueryResult::Break(label) => return QueryResult::Break(label),
-            QueryResult::Halt(code) => return QueryResult::Halt(code),
-            // `with_entries(f)` is `from_entries(map(f))` — array
-            // construction, atomic in jq — so a `Partial` just surfaces its
-            // control, same as a bare one.
-            QueryResult::Partial(_, Control::Error(e)) => return QueryResult::Error(e),
-            QueryResult::Partial(_, Control::Break(label)) => return QueryResult::Break(label),
-            QueryResult::Partial(_, Control::Halt(code)) => return QueryResult::Halt(code),
+            match outputs.materialize_cursor() {
+                QueryResult::One(v) => match to_owned::<S, _>(&v) {
+                    Ok(v) => transformed.push(v),
+                    Err(e) => return suppress_or_raise(e, optional),
+                },
+                QueryResult::OneCursor(_) => unreachable!(),
+                QueryResult::Owned(v) => transformed.push(v),
+                QueryResult::Many(vs) => {
+                    for v in vs {
+                        match to_owned::<S, _>(&v) {
+                            Ok(v) => transformed.push(v),
+                            Err(e) => return suppress_or_raise(e, optional),
+                        }
+                    }
+                }
+                QueryResult::ManyOwned(vs) => transformed.extend(vs),
+                QueryResult::None => {}
+                QueryResult::Error(e) => return QueryResult::Error(e),
+                QueryResult::Break(label) => return QueryResult::Break(label),
+                QueryResult::Halt(code) => return QueryResult::Halt(code),
+                // `with_entries(f)` is `from_entries(map(f))` — array
+                // construction, atomic in jq — so a `Partial` just surfaces its
+                // control, same as a bare one.
+                QueryResult::Partial(_, Control::Error(e)) => return QueryResult::Error(e),
+                QueryResult::Partial(_, Control::Break(label)) => return QueryResult::Break(label),
+                QueryResult::Partial(_, Control::Halt(code)) => return QueryResult::Halt(code),
+            }
         }
     }
 
@@ -108787,29 +109359,81 @@ fn each_paths_filter<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return Flow::Escaped(control);
     }
 
-    let mut all_paths = Vec::new();
-    collect_paths(&owned, &mut Vec::new(), &mut all_paths);
+    visit_paths_filter::<W, S>(&owned, &mut Vec::new(), filter, optional, sink)
+}
 
-    for path in all_paths {
-        let OwnedValue::Array(path_arr) = &path else {
-            continue;
-        };
-        let Some(val_at_path) = get_value_at_path(&owned, path_arr) else {
-            continue;
-        };
-        let flow = yq_owned_at_doc_root::with(false, || {
-            eval_each_owned::<S>(filter, &val_at_path, optional, Reentry::REBUILT, &mut |v| {
-                if v.is_truthy() {
-                    sink(Item::Owned(path.clone()))
-                } else {
-                    Demand::Continue
+/// Evaluate `filter` against `val` at `current_path`, materializing the path
+/// `OwnedValue::Array` lazily only when `filter` yields a truthy output (and
+/// reusing it if `filter` emits multiple truthy outputs for the same node).
+fn emit_path_if_matches<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    val: &OwnedValue,
+    current_path: &[OwnedValue],
+    filter: &Expr,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let mut cached_path: Option<OwnedValue> = None;
+    yq_owned_at_doc_root::with(false, || {
+        eval_each_owned::<S>(filter, val, optional, Reentry::REBUILT, &mut |v| {
+            if v.is_truthy() {
+                let path = cached_path.get_or_insert_with(|| {
+                    OwnedValue::Array(crate::jq::ArrayVec::from_slice(current_path))
+                });
+                sink(Item::Owned(path.clone()))
+            } else {
+                Demand::Continue
+            }
+        })
+    })
+}
+
+/// Lazy preorder DFS for `paths(filter)`: borrows each node in place (zero
+/// root re-walks and zero subtree clones) and halts immediately when `sink`
+/// returns [`Demand::Stop`].
+fn visit_paths_filter<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    value: &OwnedValue,
+    current_path: &mut Vec<OwnedValue>,
+    filter: &Expr,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    assert_value_tree_depth(current_path.len());
+    match value {
+        OwnedValue::Object(entries) => {
+            for (key, val) in entries {
+                let mut component = OwnedValue::String(key.clone().into());
+                if has_children(val) {
+                    share_path_component(&mut component);
                 }
-            })
-        });
-        match flow {
-            Flow::Exhausted => {}
-            stopped_or_escaped => return stopped_or_escaped,
+                current_path.push(component);
+                let flow = emit_path_if_matches::<W, S>(val, current_path, filter, optional, sink);
+                if !matches!(flow, Flow::Exhausted) {
+                    current_path.pop();
+                    return flow;
+                }
+                let flow = visit_paths_filter::<W, S>(val, current_path, filter, optional, sink);
+                current_path.pop();
+                if !matches!(flow, Flow::Exhausted) {
+                    return flow;
+                }
+            }
         }
+        OwnedValue::Array(arr) => {
+            for (i, val) in arr.iter().enumerate() {
+                current_path.push(OwnedValue::Int(i as i64));
+                let flow = emit_path_if_matches::<W, S>(val, current_path, filter, optional, sink);
+                if !matches!(flow, Flow::Exhausted) {
+                    current_path.pop();
+                    return flow;
+                }
+                let flow = visit_paths_filter::<W, S>(val, current_path, filter, optional, sink);
+                current_path.pop();
+                if !matches!(flow, Flow::Exhausted) {
+                    return flow;
+                }
+            }
+        }
+        _ => {}
     }
     Flow::Exhausted
 }
@@ -202620,5 +203244,203 @@ mod key_span_before_value_8338 {
             ),
             vec!["[2026,2,1]"]
         );
+    }
+
+    #[test]
+    fn phase3a_sort_set_paths_with_entries_object_compare() {
+        let run_both = |doc: &str, filter: &str| -> String {
+            let expr = crate::jq::parse(filter).expect("parse filter");
+            let bytes = doc.as_bytes();
+            let index = crate::json::JsonIndex::build(bytes);
+            let root = index.root(bytes);
+            let generic_jsons: Vec<String> = crate::jq::eval_generic::eval_with_cursor(&expr, root)
+                .collect_owned::<JqSemantics>()
+                .unwrap_or_else(|e| panic!("generic error for `{filter}` on `{doc}`: {e:?}"))
+                .iter()
+                .map(OwnedValue::to_json)
+                .collect();
+            let full_res = eval::<Vec<u64>, JqSemantics>(&expr, root);
+            let full_jsons: Vec<String> = match full_res.materialize_cursor() {
+                QueryResult::One(v) => {
+                    vec![to_owned::<JqSemantics, _>(&v).unwrap().to_json()]
+                }
+                QueryResult::Owned(v) => vec![v.to_json()],
+                QueryResult::Many(vs) => vs
+                    .iter()
+                    .map(|v| to_owned::<JqSemantics, _>(v).unwrap().to_json())
+                    .collect(),
+                QueryResult::ManyOwned(vs) => vs.iter().map(|v| v.to_json()).collect(),
+                QueryResult::None => Vec::new(),
+                other => panic!("unexpected result for `{filter}` on `{doc}`: {other:?}"),
+            };
+            assert_eq!(
+                generic_jsons, full_jsons,
+                "generic vs full mismatch for `{filter}`"
+            );
+            generic_jsons.join("\n")
+        };
+
+        // 1. Object comparison: empty, 1-field, <=16-field stack path, >16-field heap path.
+        assert_eq!(
+            run_both("[{\"b\":1},{\"a\":2},{}]", "sort"),
+            "[{},{\"a\":2},{\"b\":1}]"
+        );
+        assert_eq!(
+            run_both(
+                "[{\"b\":2,\"a\":1},{\"a\":1,\"b\":1},{\"a\":1,\"c\":0}]",
+                "sort"
+            ),
+            "[{\"a\":1,\"b\":1},{\"b\":2,\"a\":1},{\"a\":1,\"c\":0}]"
+        );
+        let wide_a: String = (0..18)
+            .map(|i| format!("\"k{i:02}\":{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide_b: String = (0..18)
+            .rev()
+            .map(|i| format!("\"k{i:02}\":{}", if i == 17 { 99 } else { i }))
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide_doc = format!("[{{{wide_b}}},{{{wide_a}}}]");
+        let wide_sorted = run_both(&wide_doc, "sort | map(.k17)");
+        assert_eq!(wide_sorted, "[17,99]");
+
+        // 2. Hash-accelerated array subtraction (a - b with len(a)*len(b) >= 256).
+        assert_eq!(
+            run_both(
+                "null",
+                "([range(0; 30)] + [\"a\",\"b\",null,true,false,-0.0,[1,2],{\"x\":1}]) - ([range(0; 25)] + [\"b\",null,true,0.0,[1,2],{\"x\":1}])"
+            ),
+            "[25,26,27,28,29,\"a\",false]"
+        );
+        // High-precision NumberLiteral collision on the same f64: 1.00000000000000001 != 1.0 as literals.
+        let lit_a = format!(
+            "[1.00000000000000001,1.0,{}]",
+            (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let lit_b = format!(
+            "[1.0,{}]",
+            (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+        );
+        assert_eq!(
+            run_both(&format!("[{lit_a},{lit_b}]"), ".[0] - .[1]"),
+            "[1.00000000000000001]"
+        );
+        // Scalar NaN never equals anything in jq (kept in a - b).
+        assert_eq!(
+            run_both(
+                "null",
+                "([range(0; 20)] + [nan]) - ([range(0; 20)] + [nan]) | length"
+            ),
+            "1"
+        );
+
+        // 3. Hash-accelerated `contains` (len(a)*len(b) >= 256).
+        assert_eq!(
+            run_both(
+                "null",
+                "([range(0; 40)] + [\"foobar\",\"baz\",null,true,[1,2],{\"k\":9}]) | contains([range(0; 20)] + [\"bar\",\"baz\",null,true,[1],{\"k\":9}])"
+            ),
+            "true"
+        );
+        assert_eq!(
+            run_both(
+                "null",
+                "([range(0; 40)] + [\"abc\"]) | contains([range(0; 20)] + [\"\"])"
+            ),
+            "true"
+        );
+        assert_eq!(
+            run_both(
+                "null",
+                "([range(0; 40)] + [nan]) | contains([range(0; 20)] + [nan])"
+            ),
+            "false"
+        );
+        assert_eq!(
+            run_both(
+                "null",
+                "([range(0; 40)] + [-0.0]) | contains([range(0; 20)] + [0.0])"
+            ),
+            "true"
+        );
+
+        // 4. Lazy DFS `paths(f)` (early stop + multi-output filter).
+        assert_eq!(
+            run_both(
+                "{\"a\":{\"x\":1,\"y\":2},\"b\":[3,4]}",
+                "first(paths(numbers))"
+            ),
+            "[\"a\",\"x\"]"
+        );
+        assert_eq!(
+            run_both("[1,2]", "[paths(true, true)]"),
+            "[[0],[0],[1],[1]]"
+        );
+
+        // 5. Direct owned `with_entries(f)` in jq mode.
+        assert_eq!(
+            run_both(
+                "{\"a\":1,\"b\":2,\"c\":3}",
+                "with_entries(select(.key != \"b\") | .value += 10)"
+            ),
+            "{\"a\":11,\"c\":13}"
+        );
+
+        // 6. Homogeneous scalar sort (`Int`, `FiniteFloat` with literal tie-break, `String`),
+        //    inline `SortKey::ByEmpty`/`ByOne`/`ByMany`, and container-NaN fallback.
+        assert_eq!(
+            run_both(
+                "[{\"k\":3,\"id\":0},{\"k\":1,\"id\":1},{\"k\":3,\"id\":2},{\"k\":-2,\"id\":3}]",
+                "sort_by(.k) | map(.id)"
+            ),
+            "[3,1,0,2]"
+        );
+        assert_eq!(
+            run_both(
+                "[{\"k\":1.00000000000000002,\"id\":0},{\"k\":1.00000000000000001,\"id\":1},{\"k\":-0.0,\"id\":2},{\"k\":0.0,\"id\":3},{\"k\":0.5,\"id\":4}]",
+                "sort_by(.k) | map(.id)"
+            ),
+            "[2,3,4,1,0]"
+        );
+        assert_eq!(
+            run_both(
+                "[{\"k\":\"b\",\"id\":0},{\"k\":\"a\",\"id\":1},{\"k\":\"b\",\"id\":2}]",
+                "sort_by(.k) | map(.id)"
+            ),
+            "[1,0,2]"
+        );
+        // SortKey::ByEmpty + ByOne + ByMany in sort_by/unique_by/group_by/min_by/max_by.
+        assert_eq!(
+            run_both(
+                "[{\"a\":2,\"b\":1},{\"a\":1,\"b\":2},{\"a\":1,\"b\":1}]",
+                "sort_by(.a, .b) | map([.a,.b])"
+            ),
+            "[[1,1],[1,2],[2,1]]"
+        );
+        assert_eq!(
+            run_both(
+                "[{\"k\":1,\"id\":0},{\"k\":2,\"id\":1},{\"k\":1,\"id\":2}]",
+                "group_by(.k) | map(map(.id))"
+            ),
+            "[[0,2],[1]]"
+        );
+        assert_eq!(run_both("[1,2,3]", "sort_by(empty)"), "[1,2,3]");
+        assert_eq!(
+            run_both(
+                "[{\"k\":3,\"id\":0},{\"k\":1,\"id\":1},{\"k\":1,\"id\":2}]",
+                "min_by(.k).id"
+            ),
+            "1"
+        );
+        assert_eq!(
+            run_both(
+                "[{\"k\":1,\"id\":0},{\"k\":3,\"id\":1},{\"k\":3,\"id\":2}]",
+                "max_by(.k).id"
+            ),
+            "2"
+        );
+        // Container-NaN fallback exercises reusable nan_stack.
+        assert_eq!(run_both("null", "[[nan], [1], [nan]] | sort | length"), "3");
     }
 }

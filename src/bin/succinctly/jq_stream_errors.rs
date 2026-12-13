@@ -788,6 +788,8 @@ fn string_value(raw: &[u8]) -> OwnedValue {
         if let Ok(text) = core::str::from_utf8(raw) {
             return OwnedValue::string(text);
         }
+    } else if let Ok(decoded) = succinctly::json::light::decode_json_string_escapes(raw) {
+        return OwnedValue::String(decoded.into());
     }
     let mut quoted = Vec::with_capacity(raw.len() + 2);
     quoted.push(b'"');

@@ -72,31 +72,31 @@ use super::eval::{
     finish_fork_from_flow, finish_short_circuit, fold_escaped_generator_prefix, foreach_forks,
     format_owned, has_type_mismatch_is_permissive, index_component_value, index_in_array_bounds,
     index_one_owned_read_of as index_owned_by_key, is_assignment_expr, is_eager_arg,
-    is_identity_passthrough, is_retryable_control, is_retryable_stop, key_arrays_eq, keys_have_nan,
-    limit_raising, literal_to_owned, mark_nonretryable_escape, native_stack_exhausted,
-    needs_path_context, numeric_key_to_array_index, numeric_key_to_index, numeric_length_owned,
-    owned_bound_to_i64_for, owned_index_key_to_expr, owned_to_string,
-    pattern_alternatives_var_names, pipe_holds_bind, pipe_needs_path_context,
-    prefer_pending_control, probe_def_call, range_from_literal_override, range_max_exceeded_error,
-    range_num, reads_parent, recurse_walk_flow, reduce_forks, replay_settled, reroot_for_reentry,
-    reroot_markers, resolve_computed_slice_bounds, resolve_computed_slice_bounds_for,
-    resume_from_escape, reverse_length_is_empty, select_emits, settle_then_replay, settle_within,
-    settles_before_consumer, settles_both, shared_arg_depth_refusal, slice_component_value,
-    slice_object_as_yq_children, slice_owned_value_read_computed, sort_like_jq,
-    stop_with_downstream, stop_with_error, stop_with_escape, streams_escaped_generator_prefix,
-    streams_unbounded, substitute_bound_var_from, substitute_deferred_var, substitute_vars,
-    suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text,
-    try_compare_op, try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty,
-    yq_assign_rhs_document, yq_construction_key, yq_dedup_key, yq_empty_context_reemit,
-    yq_empty_input_reemit, yq_empty_left_skips_right, yq_empty_operand_output,
-    yq_field_index_on_scalar_is_empty, yq_first_of_each_key, yq_index_key_is_numeric,
-    yq_literal_index_text, yq_mapping_index_text, yq_negative_index_check, yq_negative_index_error,
-    yq_non_numeric_mapping_key_text, yq_numeric_index_on_object_is_null, yq_pipe_may_reemit,
-    yq_read_only_context, yq_scalar_text, yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in,
-    yq_together_rhs, BinaryFanoutRules, ComputedSliceBound, Control, Demand, EmptyOperandOp,
-    EvalError, EvalSemantics, EvalTag, Flow, JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd,
-    RangeNum, Reentry, RestPipe, RestTail, RootWitness, SliceTargetKind, StashedEscape,
-    StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
+    is_identity_passthrough, is_retryable_control, is_retryable_stop, key_arrays_eq, limit_raising,
+    literal_to_owned, mark_nonretryable_escape, native_stack_exhausted, needs_path_context,
+    numeric_key_to_array_index, numeric_key_to_index, numeric_length_owned, owned_bound_to_i64_for,
+    owned_index_key_to_expr, owned_to_string, pattern_alternatives_var_names, pipe_holds_bind,
+    pipe_needs_path_context, prefer_pending_control, probe_def_call, range_from_literal_override,
+    range_max_exceeded_error, range_num, reads_parent, recurse_walk_flow, reduce_forks,
+    replay_settled, reroot_for_reentry, reroot_markers, resolve_computed_slice_bounds,
+    resolve_computed_slice_bounds_for, resume_from_escape, reverse_length_is_empty, select_emits,
+    settle_then_replay, settle_within, settles_before_consumer, settles_both,
+    shared_arg_depth_refusal, slice_component_value, slice_object_as_yq_children,
+    slice_owned_value_read_computed, sort_by_owned_key_jq, stop_with_downstream, stop_with_error,
+    stop_with_escape, streams_escaped_generator_prefix, streams_unbounded,
+    substitute_bound_var_from, substitute_deferred_var, substitute_vars, suppresses,
+    tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text, try_compare_op,
+    try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty, yq_assign_rhs_document,
+    yq_construction_key, yq_dedup_key, yq_empty_context_reemit, yq_empty_input_reemit,
+    yq_empty_left_skips_right, yq_empty_operand_output, yq_field_index_on_scalar_is_empty,
+    yq_first_of_each_key, yq_index_key_is_numeric, yq_literal_index_text, yq_mapping_index_text,
+    yq_negative_index_check, yq_negative_index_error, yq_non_numeric_mapping_key_text,
+    yq_numeric_index_on_object_is_null, yq_pipe_may_reemit, yq_read_only_context, yq_scalar_text,
+    yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in, yq_together_rhs, BinaryFanoutRules,
+    ComputedSliceBound, Control, Demand, EmptyOperandOp, EvalError, EvalSemantics, EvalTag, Flow,
+    JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd, RangeNum, Reentry, RestPipe, RestTail,
+    RootWitness, SliceTargetKind, StashedEscape, StashedVerdict, YqSemantics,
+    DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
 };
 use super::eval::{
     collect_tostream_events, share_path_component, yq_yaml_unwrapped_text, LoopAbort,
@@ -41070,49 +41070,80 @@ fn sort_key_generic<S: EvalSemantics, V: DocumentValue>(
     f: &Expr,
     elem: &V::Cursor,
     optional: bool,
-) -> Result<Vec<OwnedValue>, Control> {
-    let mut out: Vec<OwnedValue> = Vec::new();
+) -> Result<SortKey, Control> {
     let result = eval_single::<S, V>(f, elem.value(), optional, Some(*elem));
-    match push_generic_owned_values::<_, S>(result, &mut out) {
-        Some(control) => Err(control),
-        None => Ok(out),
+    match result {
+        GenericResult::None => Ok(SortKey::ByEmpty),
+        GenericResult::Owned(v) => Ok(SortKey::ByOne(v)),
+        GenericResult::One(v) => Ok(SortKey::ByOne(
+            // STYLE-0012: matches `push_generic_owned_values` below (decode failures raise
+            // unconditionally, never suppressed by `optional`, and `Control::Error` is shared
+            // with user key-filter errors in `sort_family_control`).
+            to_owned::<S, _>(&v).map_err(Control::Error)?,
+        )),
+        GenericResult::OneCursor(c) => Ok(SortKey::ByOne(
+            // STYLE-0012: same as `GenericResult::One` above and `key_elements_generic`.
+            to_owned_cursor::<S, _>(&c).map_err(Control::Error)?,
+        )),
+        GenericResult::Error(e) => Err(Control::Error(e)),
+        GenericResult::Break(l) => Err(Control::Break(l)),
+        GenericResult::Halt(c) => Err(Control::Halt(c)),
+        other => {
+            let mut out: Vec<OwnedValue> = Vec::new();
+            match push_generic_owned_values::<_, S>(other, &mut out) {
+                Some(control) => Err(control),
+                None => match out.len() {
+                    0 => Ok(SortKey::ByEmpty),
+                    1 => Ok(SortKey::ByOne(out.pop().expect("len == 1"))),
+                    _ => Ok(SortKey::ByMany(out)),
+                },
+            }
+        }
     }
 }
 
 /// One element's comparison key in the sort family.
 ///
-/// The `_by` forms key by jq's `[f]`, held as the bare `Vec` rather than
-/// wrapped in an `OwnedValue::Array` (#2999): the wrapper's storage is
-/// refcounted, so wrapping would cost one more allocation per element for an
-/// array that is compared and dropped, never shared -- measured at +13% to
-/// +31% peak RSS on `sort_by(.)` before this split. The bare forms compare
-/// elements by their own value, which for a scalar allocates nothing, so
-/// they keep the `OwnedValue`.
+/// The `_by` forms key by jq's `[f]`, held inline as `ByEmpty` / `ByOne` for
+/// the 0- and 1-output common cases (eliminating a per-element heap `Vec`
+/// allocation) and as a bare `Vec` for multi-output keys rather than an
+/// `OwnedValue::Array` (#2999). The bare forms compare elements by their own
+/// value, which for a scalar allocates nothing, so they keep the `OwnedValue`.
 enum SortKey {
     /// `sort`/`unique`/`min`/`max`: the element's own decoded value.
     Own(OwnedValue),
-    /// `sort_by(f)`/`unique_by(f)`/`min_by(f)`/`max_by(f)`: `[f]`.
-    By(Vec<OwnedValue>),
+    /// `sort_by(f)`/`unique_by(f)`/`min_by(f)`/`max_by(f)` when `f` emitted 0 outputs.
+    ByEmpty,
+    /// `sort_by(f)`/`unique_by(f)`/`min_by(f)`/`max_by(f)` when `f` emitted 1 output.
+    ByOne(OwnedValue),
+    /// `sort_by(f)`/`unique_by(f)`/`min_by(f)`/`max_by(f)` when `f` emitted 2+ outputs.
+    ByMany(Vec<OwnedValue>),
 }
 
 impl SortKey {
     /// jq's ordering, as `compare_values` would order the two keys.
     fn cmp<S: EvalSemantics>(&self, other: &Self) -> core::cmp::Ordering {
         match (self, other) {
-            (Self::Own(a), Self::Own(b)) => compare_values::<S>(a, b),
-            (Self::By(a), Self::By(b)) => compare_key_arrays::<S>(a, b),
+            (Self::Own(a), Self::Own(b)) | (Self::ByOne(a), Self::ByOne(b)) => {
+                compare_values::<S>(a, b)
+            }
             // One `key_elements_generic` call builds every key of one run
-            // from the same `key: Option<&Expr>`, so the two shapes never
+            // from the same `key: Option<&Expr>`, so `Own` and `By*` never
             // meet.
-            _ => unreachable!("one sort-family call keys every element the same way"), // patchcov: coverage tolerate-line reason="unreachable by construction: key_elements_generic builds every key of a run from the same Option<&Expr> (#2999)"
+            (Self::Own(_), _) | (_, Self::Own(_)) => {
+                unreachable!("one sort-family call keys every element the same way")
+                // patchcov: coverage tolerate-line reason="unreachable by construction: key_elements_generic builds every key of a run from the same Option<&Expr> (#2999)"
+            }
+            _ => compare_key_arrays::<S>(self.as_key_slice(), other.as_key_slice()),
         }
     }
 
     /// This key as the `[f]` slice [`yq_sort_by`] compares: a bare element is a one-element key.
     fn as_key_slice(&self) -> &[OwnedValue] {
         match self {
-            Self::Own(value) => core::slice::from_ref(value),
-            Self::By(parts) => parts.as_slice(),
+            Self::Own(value) | Self::ByOne(value) => core::slice::from_ref(value),
+            Self::ByEmpty => &[],
+            Self::ByMany(parts) => parts.as_slice(),
         }
     }
 
@@ -41120,8 +41151,9 @@ impl SortKey {
     /// element itself, or of the key filter's first output. See [`yq_dedup_key`].
     fn yq_dedup_key<S: EvalSemantics>(&self) -> String {
         match self {
-            Self::Own(v) => yq_dedup_key::<S>(Some(v), false),
-            Self::By(parts) => yq_dedup_key::<S>(parts.first(), false),
+            Self::Own(v) | Self::ByOne(v) => yq_dedup_key::<S>(Some(v), false),
+            Self::ByEmpty => yq_dedup_key::<S>(None, false),
+            Self::ByMany(parts) => yq_dedup_key::<S>(parts.first(), false),
         }
     }
 
@@ -41129,9 +41161,14 @@ impl SortKey {
     /// for the two keys.
     fn eq<S: EvalSemantics>(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Own(a), Self::Own(b)) => owned_value_eq::<S>(a, b),
-            (Self::By(a), Self::By(b)) => key_arrays_eq::<S>(a, b),
-            _ => unreachable!("one sort-family call keys every element the same way"), // patchcov: coverage tolerate-line reason="unreachable by construction: key_elements_generic builds every key of a run from the same Option<&Expr> (#2999)"
+            (Self::Own(a), Self::Own(b)) | (Self::ByOne(a), Self::ByOne(b)) => {
+                owned_value_eq::<S>(a, b)
+            }
+            (Self::Own(_), _) | (_, Self::Own(_)) => {
+                unreachable!("one sort-family call keys every element the same way")
+                // patchcov: coverage tolerate-line reason="unreachable by construction: key_elements_generic builds every key of a run from the same Option<&Expr> (#2999)"
+            }
+            _ => key_arrays_eq::<S>(self.as_key_slice(), other.as_key_slice()),
         }
     }
 }
@@ -41156,8 +41193,9 @@ fn yq_unique_key<S: EvalSemantics, V: DocumentValue>(
         return base;
     }
     let element = match key {
-        SortKey::Own(v) => Some(v),
-        SortKey::By(parts) => parts.first(),
+        SortKey::Own(v) | SortKey::ByOne(v) => Some(v),
+        SortKey::ByEmpty => None,
+        SortKey::ByMany(parts) => parts.first(),
     };
     match element {
         Some(OwnedValue::Null) => {
@@ -41252,7 +41290,7 @@ fn key_elements_generic<S: EvalSemantics, V: DocumentValue>(
                 if let Some(control) = push_generic_document_validation_error::<S, _>(&cursor, 0) {
                     return Err(control);
                 }
-                SortKey::By(sort_key_generic::<S, V>(f, &cursor, optional)?)
+                sort_key_generic::<S, V>(f, &cursor, optional)?
             }
             // The bare forms compare elements by their own decoded value, so
             // the conversion below *is* the check -- `to_owned_cursor` is
@@ -41877,7 +41915,7 @@ fn extremum_by_streaming_generic<S: EvalSemantics, V: DocumentValue>(
             };
         }
     }
-    let mut held: Option<(Vec<OwnedValue>, V::Cursor)> = None;
+    let mut held: Option<(SortKey, V::Cursor)> = None;
     let mut rest = elements;
     while let Some((cursor, next)) = rest.uncons_cursor() {
         // #1755: an undecodable element raises though only its key is read, as
@@ -41891,7 +41929,7 @@ fn extremum_by_streaming_generic<S: EvalSemantics, V: DocumentValue>(
         };
         // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` is 1.73 (clippy.toml).
         let replaces = held.as_ref().map_or(true, |(best, _)| {
-            let order = compare_key_arrays::<S>(&key, best);
+            let order = key.cmp::<S>(best);
             if want_max {
                 order != core::cmp::Ordering::Less
             } else {
@@ -42413,29 +42451,29 @@ fn group_by_array_generic<S: EvalSemantics, V: DocumentValue>(
             return sort_family_control(control);
         }
     }
-    let mut keyed: Vec<(Vec<OwnedValue>, V::Cursor)> = vec_with_capacity(cursors.len());
+    let mut keyed: Vec<(SortKey, V::Cursor)> = vec_with_capacity(cursors.len());
     for cursor in cursors {
         match sort_key_generic::<S, V>(f, &cursor, optional) {
             Ok(key) => keyed.push((key, cursor)),
             Err(control) => return sort_family_control(control),
         }
     }
-    sort_like_jq(
+    sort_by_owned_key_jq::<S, _>(
         &mut keyed,
-        |(a, _), (b, _)| compare_key_arrays::<S>(a, b),
-        |(key, _)| keys_have_nan(key),
+        |(key, _)| key.as_key_slice(),
+        |(a, _), (b, _)| a.cmp::<S>(b),
     );
 
     let mut sorted: Vec<V::Cursor> = vec_with_capacity(keyed.len());
     let mut ends: Vec<usize> = Vec::new();
-    let mut group_key: Option<Vec<OwnedValue>> = None;
+    let mut group_key: Option<SortKey> = None;
     for (key, cursor) in keyed {
-        // `key_arrays_eq`, not `compare_key_arrays(..) == Equal`: whether two keys are one group
+        // `SortKey::eq`, not `SortKey::cmp(..) == Equal`: whether two keys are one group
         // is `==`'s question, which keeps a yq-mode Int and Float apart (#950). The sort above
         // stays widening.
         if !group_key
             .as_ref()
-            .is_some_and(|current| key_arrays_eq::<S>(current, &key))
+            .is_some_and(|current| current.eq::<S>(&key))
         {
             if !sorted.is_empty() {
                 ends.push(sorted.len());
@@ -42465,10 +42503,10 @@ fn sort_keyed_elements<S: EvalSemantics, V: DocumentValue>(keyed: &mut [(SortKey
         yq_sort_by(keyed, |(key, _)| key.as_key_slice());
         return;
     }
-    sort_like_jq(
+    sort_by_owned_key_jq::<S, _>(
         keyed,
+        |(key, _)| key.as_key_slice(),
         |(a, _), (b, _)| a.cmp::<S>(b),
-        |(key, _)| keys_have_nan(key.as_key_slice()),
     );
 }
 
@@ -55232,7 +55270,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     .iter()
                     .filter_map(|(key, _)| match key {
                         SortKey::Own(value) => Some(value),
-                        SortKey::By(_) => None,
+                        SortKey::ByEmpty | SortKey::ByOne(_) | SortKey::ByMany(_) => None,
                     })
                     .collect();
                 crate::jq::eval::yq_extremum_index(&owned, matches!(builtin, Builtin::Max))
