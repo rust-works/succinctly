@@ -10955,6 +10955,10 @@ fn test_break_desugars_to_a_shadowable_error_call_2687() -> Result<()> {
 /// the plain `try ... catch .` row (no `def`, no rewrite) shows is the intended
 /// one: the position's key survives the computed value, as for
 /// `.a | tostring | key`.
+/// #8611 Decision D2-b: a `catch` handler receives the raised error payload as
+/// a fresh root (and `"x"` passed to a shadowing `def error:` is likewise a
+/// literal fresh root), so none of these rows keeps the ambient `"x"` key;
+/// `select(key == "x")` answers empty on all three.
 #[test]
 fn test_a_handler_output_keeps_the_positions_key_2967() -> Result<()> {
     let input = r#"[{"a":{"b":1}},{"a":{"b":2,"x":{"y":3}}},{"c":[1,2]},null]"#;
@@ -10965,10 +10969,7 @@ fn test_a_handler_output_keeps_the_positions_key_2967() -> Result<()> {
     ] {
         let (stdout, stderr, code) = run_jq_full(&["-c", filter], Some(input))?;
         assert_eq!(code, 0, "`{filter}` -- stderr: {stderr:?}");
-        assert_eq!(
-            stdout, "\"x\"\n\"x\"\n\"x\"\n\"x\"\n",
-            "`{filter}` -- stderr: {stderr:?}"
-        );
+        assert_eq!(stdout, "", "`{filter}` -- stderr: {stderr:?}");
     }
     Ok(())
 }
@@ -12779,15 +12780,16 @@ fn test_reduce_foreach_input_init_path_context_resolves_1765() -> Result<()> {
     assert_eq!(code, 0);
     assert_eq!(stdout.trim(), r#"["a","a"]"#);
 
-    // `UPDATE` unchanged: `key` there means "the accumulator's own
-    // position" (none), so it's still `null` -- not fixed, not attempted,
-    // matching this issue's own scoping.
+    // #8611 Decision D2-b: `0` is a fresh built-value root where `key` yields
+    // nothing (`empty`, rather than pre-D2-b's `null`), so `reduce` keeps the
+    // accumulator `0` unchanged across each step (matching `reduce .[] as $x
+    // (0; empty)` in jq 1.7.1 and the call machine).
     let (stdout, _, code) = run_jq_full(
         &["-c", ".a | reduce .[] as $x (0; key)"],
         Some(r#"{"a":[1,2]}"#),
     )?;
     assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "null");
+    assert_eq!(stdout.trim(), "0");
 
     Ok(())
 }
@@ -55396,6 +55398,10 @@ fn test_isolated_subexpr_probe_does_not_widen_catch_scope_1409() -> Result<()> {
 /// error({"b":9}) catch .b))` => `Invalid path expression`), so there is no
 /// oracle demanding a deeper answer -- and inventing one is strictly worse
 /// than the ambient path this evaluator already reported.
+/// #8611 Decision D2-b: a `catch` handler receives the raised error payload as
+/// a fresh root (`path` is `[]`, and navigating `.b` inside the handler extends
+/// that fresh root to `["b"]`), rather than keeping the failing stage's ambient
+/// `["a"]`. Pre-error outputs still keep their navigated document positions.
 #[test]
 fn test_catch_handler_outputs_keep_ambient_path_1409() -> Result<()> {
     let (stdout, _, code) = run_jq_full(
@@ -55403,11 +55409,10 @@ fn test_catch_handler_outputs_keep_ambient_path_1409() -> Result<()> {
         Some(r#"{"a":{"b":1}}"#),
     )?;
     assert_eq!(code, 0);
-    assert_eq!(stdout, "[\"a\"]\n");
+    assert_eq!(stdout, "[\"b\"]\n");
 
-    // A prefix produced before the error keeps its own probed path, while
-    // the handler's output falls back to the ambient one -- both encodings
-    // coexisting in a single result.
+    // A prefix produced before the error keeps its own navigated document path,
+    // while the handler's literal `"C"` starts a fresh root (`[]`).
     let (stdout, _, code) = run_jq_full(
         &[
             "-c",
@@ -55418,7 +55423,7 @@ fn test_catch_handler_outputs_keep_ambient_path_1409() -> Result<()> {
     assert_eq!(code, 0);
     assert_eq!(
         stdout,
-        "[[\"a\",0],1]\n[[\"a\",1],2]\n[[\"a\",2],3]\n[[\"a\"],\"C\"]\n"
+        "[[\"a\",0],1]\n[[\"a\",1],2]\n[[\"a\",2],3]\n[[],\"C\"]\n"
     );
 
     Ok(())
@@ -57444,31 +57449,35 @@ fn bounded_walk_stops_nested_pipe_try_and_recursion_stages_at_the_bound_4014() -
 /// `try` has to leave exactly as the collecting one gave it -- the handler's
 /// outputs stand at the `try`'s own position, a stop in the middle of them
 /// drops the handler's later error, and an unbounded read raises it.
+/// #8611 Decision D2-b: a `catch` handler starts a fresh root from the error
+/// payload (so `key` is empty on all four rows), while `first` still stops
+/// before the handler's later error, `limit(5; ...)` still raises `y`, and
+/// `stderr` side effects still run in order.
 #[test]
 fn bounded_walk_keeps_the_try_catch_handler_answers_4014() -> Result<()> {
     let flat = r#"{"a":[1,2,3]}"#;
     for (filter, want_out, want_err, want_code) in [
         (
             r#".a | first(try (.[] | error("x")) catch .) | key"#,
-            "\"a\"\n",
+            "",
             "",
             0,
         ),
         (
             r#".a | first(try error("x") catch (1, error("y"))) | key"#,
-            "\"a\"\n",
+            "",
             "",
             0,
         ),
         (
             r#".a | limit(5; try error("x") catch (1, error("y"))) | key"#,
-            "\"a\"\n",
+            "",
             "jq: error (at <stdin>:0): y\n",
             5,
         ),
         (
             r#".a | first(try (.[] | if ("A"|stderr) then error("x") else . end) catch (.|stderr)) | key"#,
-            "\"a\"\n",
+            "",
             "Ax",
             0,
         ),
@@ -112808,60 +112817,59 @@ fn test_module_error_names_the_file_that_wrote_the_call_2951() -> Result<()> {
 /// read the error payload *and* the path in one output, so the same mutant
 /// fails them. Coverage says a line ran; only a mutant says a test would
 /// notice if it changed.
+/// #8611 Decision D2-b: a `catch` handler runs against the raised error payload
+/// as a fresh root (`path` is `[]`, `key` is empty), rather than inheriting the
+/// failing stage's ambient document path; pre-error outputs are still delivered.
 #[test]
 fn test_try_handler_reads_path_context_from_the_failing_stage_2829() -> Result<()> {
     let input = r#"{"a":{"b":1}}"#;
 
-    // Payload *and* path in one output: the handler receives the raised
-    // error's value as `.`, from the cursor the failing stage stood on.
-    // These are the rows that fail if either argument to the pipe changes.
+    // Payload *and* path in one output: the handler receives the raised error's
+    // payload as a fresh root (`path` is `[]`, `key` is empty).
     let (out, code) = run_jq_stdin(r#"try error("x") catch [., path]"#, input, &["-c"])?;
     assert_eq!(code, 0);
     assert_eq!(out.trim_end(), r#"["x",[]]"#);
 
     let (out, code) = run_jq_stdin(r#".a | try error("x") catch [., path]"#, input, &["-c"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#"["x",["a"]]"#);
+    assert_eq!(out.trim_end(), r#"["x",[]]"#);
 
     let (out, code) = run_jq_stdin(r#".a.b | try error("x") catch [., key]"#, input, &["-c"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#"["x","b"]"#);
+    assert_eq!(out.trim_end(), r#"["x"]"#);
 
-    // The handler sees the path of the stage that raised, not the root.
     let (out, code) = run_jq_stdin(r#".a | try error("x") catch path"#, input, &["-c"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#"["a"]"#);
+    assert_eq!(out.trim_end(), "[]");
 
-    // Two levels down, to show the path is the *stage's*, not a constant.
     let (out, code) = run_jq_stdin(r#".a.b | try error("x") catch path"#, input, &["-c"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#"["a","b"]"#);
+    assert_eq!(out.trim_end(), "[]");
 
     // At the root the path is empty rather than absent.
     let (out, code) = run_jq_stdin(r#"try error("x") catch path"#, input, &["-c"])?;
     assert_eq!(code, 0);
     assert_eq!(out.trim_end(), "[]");
 
-    // `key` takes the same route and answers the last component.
+    // `key` is empty on the fresh root.
     let (out, code) = run_jq_stdin(r#".a | try error("x") catch key"#, input, &["-c"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.trim_end(), r#""a""#);
+    assert_eq!(out, "");
 
-    // A handler with two path-context outputs still threads one per output.
+    // A handler with `(path, key)` yields `[]` from `path` and nothing from `key`.
     let (out, code) = run_jq_stdin(r#".a | try error("x") catch (path, key)"#, input, &["-c"])?;
     assert_eq!(code, 0);
-    assert_eq!(out.lines().collect::<Vec<_>>(), vec![r#"["a"]"#, r#""a""#]);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["[]"]);
 
     // A stage that emits *before* it raises delivers both: the pre-error
-    // output, then the handler's. (Written from a probe truncated to one
-    // line at first, which is exactly the shape that hides the second half.)
+    // output, then the handler's fresh root `[]`.
     let (out, code) = run_jq_stdin(r#".a | try (.b, error("x")) catch path"#, input, &["-c"])?;
     assert_eq!(code, 0);
     assert_eq!(
         out.lines().collect::<Vec<_>>(),
-        vec!["1", r#"["a"]"#],
+        vec!["1", "[]"],
         "the pre-error output must still be delivered, and the handler must \
-         still run with the failing stage's path"
+         start a fresh root"
     );
 
     Ok(())
