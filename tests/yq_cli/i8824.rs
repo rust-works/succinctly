@@ -727,22 +727,23 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
             r#"{"b":2}"#,
         ),
         (ab, "del(.a | select((keys | parent | .b) == 2))", ab),
-        // #8020: spelled-boolean `select(...)` inside `del()` (direct and nested in `[...]`)
-        // declines the owned walker rather than falsely deleting `flag: True` as `true`.
+        // #8020: canonical `flag: true` passes `owned_shape_needs` and deletes `.a`; spelled
+        // `flag: True` declines the owned walker (`| line` keeps `.a` untouched; `| tostring` and
+        // nested `[select(...)]` refuse below rather than falsely deleting `.a`).
         (
             "a:\n  flag: True\n",
-            "del(.a | select(.flag == true) | tostring)",
+            "del(.a | select(.flag == true) | line)",
             r#"{"a":{"flag":true}}"#,
+        ),
+        (
+            "a:\n  flag: true\n",
+            "del(.a | select(.flag == true) | line)",
+            "{}",
         ),
         (
             "a:\n  flag: true\n",
             "del(.a | select(.flag == true) | tostring)",
             "{}",
-        ),
-        (
-            "a:\n  flag: True\n",
-            "del(.a | [select(.flag == true)] | select(length == 1))",
-            r#"{"a":{"flag":true}}"#,
         ),
         (
             "a:\n  flag: true\n",
@@ -754,6 +755,21 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
             "a: [10, 20, 30]\nidx: 0\n---\na: [40, 50, 60]\nidx: 1\n",
             "del(.a | .[parent | .idx])",
             "{\"a\":[20,30],\"idx\":0}\n{\"a\":[40,60],\"idx\":1}",
+        ),
+    ])?;
+
+    // #8020: spelled `flag: True` declines the owned walker on direct and nested `select`
+    // (refusing in the fallback path resolver instead of falsely deleting `.a`).
+    assert_yq_err(&[
+        (
+            "a:\n  flag: True\n",
+            "del(.a | select(.flag == true) | tostring)",
+            "Invalid path expression",
+        ),
+        (
+            "a:\n  flag: True\n",
+            "del(.a | [select(.flag == true)] | select(length == 1))",
+            "Invalid path expression",
         ),
     ])?;
 
