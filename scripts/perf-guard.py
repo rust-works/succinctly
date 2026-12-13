@@ -766,6 +766,9 @@ QUERY_THRESHOLDS = {
     "nd_obj_interp": 20.0,
     "nd_obj_interp_def": 20.0,
     "nd_pipe30": 15.0,
+    # PR #8866: inline SSO SharableLiteral + 8-byte SWAR plain-string scan in json_fast
+    # drops argjson_objects by -6.0% on ARM64-Linux (-3.6% on x86_64); remove once main carries #8866.
+    "argjson_objects": 12.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -816,6 +819,7 @@ ONE_OFF_UNTIL = {
     "nd_iterate": 8862,
     "nd_obj_interp": 8862,
     "nd_obj_interp_def": 8862,
+    "argjson_objects": 8866,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50

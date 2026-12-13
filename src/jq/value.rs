@@ -4158,11 +4158,9 @@ impl Drop for ThinBoxStr {
 /// `Inline { len: u8, buf: [u8; 14] } | Owned(ThinBoxStr) | Shared(Rc<Box<str>>)`
 /// stays 16 bytes (1 tag byte + up to 15 payload bytes, with thin 8-byte pointers in
 /// the heap arms), so `NumberLiteral` stays 32 bytes and `OwnedValue` stays 32 bytes.
-#[derive(Clone)]
-pub struct SharableLiteral(SharableLiteralInner);
+pub struct SharableLiteral(core::mem::ManuallyDrop<SharableLiteralInner>);
 
 /// [`SharableLiteral`]'s three states.
-#[derive(Clone)]
 enum SharableLiteralInner {
     Inline {
         len: u8,
@@ -4170,6 +4168,61 @@ enum SharableLiteralInner {
     },
     Owned(ThinBoxStr),
     Shared(alloc::rc::Rc<Box<str>>),
+}
+
+impl SharableLiteral {
+    #[cold]
+    #[inline(never)]
+    fn drop_heap(&mut self) {
+        // SAFETY: Called only from `Drop::drop` when the inner value is non-`Inline`.
+        #[allow(unsafe_code)]
+        unsafe {
+            core::mem::ManuallyDrop::drop(&mut self.0);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clone_heap(&self) -> Self {
+        match &*self.0 {
+            SharableLiteralInner::Owned(s) => Self(core::mem::ManuallyDrop::new(
+                SharableLiteralInner::Owned(s.clone()),
+            )),
+            SharableLiteralInner::Shared(rc) => Self(core::mem::ManuallyDrop::new(
+                SharableLiteralInner::Shared(alloc::rc::Rc::clone(rc)),
+            )),
+            SharableLiteralInner::Inline { len, buf } => {
+                Self(core::mem::ManuallyDrop::new(SharableLiteralInner::Inline {
+                    len: *len,
+                    buf: *buf,
+                }))
+            }
+        }
+    }
+}
+
+impl Drop for SharableLiteral {
+    #[inline]
+    fn drop(&mut self) {
+        if !matches!(*self.0, SharableLiteralInner::Inline { .. }) {
+            self.drop_heap();
+        }
+    }
+}
+
+impl Clone for SharableLiteral {
+    #[inline]
+    fn clone(&self) -> Self {
+        match *self.0 {
+            SharableLiteralInner::Inline { len, buf } => {
+                Self(core::mem::ManuallyDrop::new(SharableLiteralInner::Inline {
+                    len,
+                    buf,
+                }))
+            }
+            _ => self.clone_heap(),
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -4182,16 +4235,20 @@ impl SharableLiteral {
     /// See `SharableString::promote`.
     #[inline]
     pub(crate) fn promote(&mut self) {
-        if !matches!(self.0, SharableLiteralInner::Shared(_)) {
+        if !matches!(*self.0, SharableLiteralInner::Shared(_)) {
             let boxed = Box::<str>::from(&**self);
-            self.0 = SharableLiteralInner::Shared(alloc::rc::Rc::new(boxed));
+            let old = core::mem::replace(
+                &mut *self.0,
+                SharableLiteralInner::Shared(alloc::rc::Rc::new(boxed)),
+            );
+            drop(old);
         }
     }
 
     /// See [`SharableString::ptr_eq`].
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        match (&*self.0, &*other.0) {
             (SharableLiteralInner::Shared(a), SharableLiteralInner::Shared(b)) => {
                 alloc::rc::Rc::ptr_eq(a, b)
             }
@@ -4202,15 +4259,20 @@ impl SharableLiteral {
     /// Whether this handle is on promoted, refcounted storage.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        matches!(self.0, SharableLiteralInner::Shared(_))
+        matches!(*self.0, SharableLiteralInner::Shared(_))
     }
 
     /// Consume the wrapper, yielding the spelling -- by move when this handle
     /// was the last shared one, by copy otherwise.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn into_boxed(self) -> Box<str> {
-        match self.0 {
+    pub fn into_boxed(mut self) -> Box<str> {
+        // SAFETY: We move out the inner `ManuallyDrop` value and immediately `forget(self)` so
+        // `Drop::drop` does not run on the moved-out storage.
+        #[allow(unsafe_code)]
+        let inner = unsafe { core::mem::ManuallyDrop::take(&mut self.0) };
+        core::mem::forget(self);
+        match inner {
             SharableLiteralInner::Inline { len, buf } => {
                 // SAFETY: `Inline` is only ever constructed from valid UTF-8 with `len <= INLINE_LITERAL_CAP`.
                 #[allow(unsafe_code)]
@@ -4233,7 +4295,7 @@ impl Deref for SharableLiteral {
 
     #[inline]
     fn deref(&self) -> &str {
-        match &self.0 {
+        match &*self.0 {
             SharableLiteralInner::Inline { len, buf } => {
                 // SAFETY: `Inline` is only ever constructed from valid UTF-8 with `len <= INLINE_LITERAL_CAP`.
                 #[allow(unsafe_code)]
@@ -4291,12 +4353,14 @@ impl From<&str> for SharableLiteral {
         if bytes.len() <= INLINE_LITERAL_CAP {
             let mut buf = [0u8; INLINE_LITERAL_CAP];
             buf[..bytes.len()].copy_from_slice(bytes);
-            Self(SharableLiteralInner::Inline {
+            Self(core::mem::ManuallyDrop::new(SharableLiteralInner::Inline {
                 len: bytes.len() as u8,
                 buf,
-            })
+            }))
         } else {
-            Self(SharableLiteralInner::Owned(ThinBoxStr::from_str(s)))
+            Self(core::mem::ManuallyDrop::new(SharableLiteralInner::Owned(
+                ThinBoxStr::from_str(s),
+            )))
         }
     }
 }
@@ -8840,7 +8904,7 @@ mod tests {
             assert!(!from_str.is_shared());
             assert!(!from_str.ptr_eq(&from_str.clone()));
             assert_eq!(
-                matches!(from_str.0, SharableLiteralInner::Inline { .. }),
+                matches!(*from_str.0, SharableLiteralInner::Inline { .. }),
                 text.len() <= INLINE_LITERAL_CAP
             );
 
