@@ -1678,10 +1678,7 @@ pub(crate) fn route(program: &Expr) -> Route {
 /// machine carries built-value positions via `DocVal::Pos` with `doc: None`, so extension programs
 /// over owned values run on the call machine just as they do over documents.
 pub(crate) fn route_over_value(program: &Expr) -> Route {
-    match pinned_route(program) {
-        Some(route) => over_value(program, route),
-        None => route_walked(program, LabelHints::default(), &mut None, true, true),
-    }
+    route(program)
 }
 
 /// [`route_over_value`] of a route already decided for `program`: for an entry that runs a program
@@ -1864,7 +1861,7 @@ pub(crate) fn prepare_route(program: &Expr) -> PreparedRoute {
 /// [`route`] decided afresh: the walk a run whose program [`pin_route`] did not
 /// pin makes per document.
 fn route_unpinned(program: &Expr) -> Route {
-    route_walked(program, LabelHints::default(), &mut None, true, false)
+    route_walked(program, LabelHints::default(), &mut None, true)
 }
 
 /// [`route_unpinned`]'s walk, starting from `labels`: a caller that already
@@ -1874,18 +1871,12 @@ fn route_unpinned(program: &Expr) -> Route {
 /// A program the call machine takes (#7977) leaves its compiled code in
 /// `machine`, for [`pin`] to keep for the run. For a caller that pins nothing
 /// (`unpinned`), it is handed to that call's run instead ([`JUST_DECIDED`],
-/// #8315), so the call compiles the program once. When `over_value` is true
-/// ([`route_over_value`], #8643), a non-dynamic extension program declines the
-/// machine without compiling or re-walking `program`; a dynamic extension
-/// program still compiles so a program the machine takes with `code.paths == false`
-/// routes to [`Route::Shipped`] (matching [`over_value`] and
-/// [`PreparedRoute::dispatch_over_value`]) rather than [`Route::Refused`].
+/// #8315), so the call compiles the program once.
 fn route_walked(
     program: &Expr,
     mut labels: LabelHints,
     machine: &mut Option<Rc<vm::Compiled>>,
     unpinned: bool,
-    over_value: bool,
 ) -> Route {
     // One walk of the program: the entries ask once per document. It ends at
     // the first node the shipped route keeps, whatever else the program holds.
@@ -1922,11 +1913,8 @@ fn route_walked(
     // ([`route_over_value`]).
     if vm::switched_on() {
         // `eval_lenient`'s second run, after the machine answered a value its result cannot hold,
-        // declines the machine (#8315, #8332), and an over-value run declines a non-dynamic
-        // extension program (#8314, #8643) without compiling it. A dynamic extension program still
-        // tries the machine: if it compiles (`code.paths == false`), `over_value` routes it to
-        // `Route::Shipped` rather than `Route::Refused`.
-        if (unpinned && nodes_only()) || (over_value && extension.is_some() && !dynamic) {
+        // declines the machine (#8315, #8332).
+        if unpinned && nodes_only() {
             vm::note(CallMachineEvent::Declined);
         } else {
             let hints = vm::CompileHints {
@@ -1936,16 +1924,12 @@ fn route_walked(
                 labels: labels.label || labels.observes_label_values(program),
             };
             *machine = vm::decide_noted(program, wants, hints).map(Rc::new);
-            if unpinned && !(over_value && extension.is_some()) {
+            if unpinned {
                 hand_to_run(program, machine.as_ref());
             }
         }
         if machine.is_some() {
-            return if over_value && extension.is_some() {
-                Route::Shipped
-            } else {
-                Route::Interpreter
-            };
+            return Route::Interpreter;
         }
     }
     if !dynamic {
@@ -2492,7 +2476,7 @@ pub fn observe_call_machine(observer: Option<fn(CallMachineEvent)>) {
 /// program is not pinned (the CLI reports [`refusal`] and runs nothing).
 pub fn pin_route(program: &Expr) -> RoutePin {
     let mut machine = None;
-    let route = route_walked(program, LabelHints::default(), &mut machine, false, false);
+    let route = route_walked(program, LabelHints::default(), &mut machine, false);
     pin(program, &route, machine)
 }
 
@@ -2522,7 +2506,7 @@ pub fn pin_route_noted(program: &Expr, note: SentinelNote) -> Result<RoutePin, S
         ..LabelHints::default()
     };
     let mut machine = None;
-    match route_walked(program, labels, &mut machine, false, false) {
+    match route_walked(program, labels, &mut machine, false) {
         Route::Refused(error) => Err(error.message),
         route => Ok(pin(program, &route, machine)),
     }

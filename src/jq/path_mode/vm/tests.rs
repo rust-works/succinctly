@@ -10044,6 +10044,7 @@ fn is_type_matches_builtin_type_over_owned_and_document_nodes_8643() {
                     let v = match v {
                         DocVal::Owned(v) => v,
                         DocVal::Node(n) => doc_nodes.owned(n).expect("node decodes"),
+                        DocVal::Pos(p) => p.value.clone(),
                     };
                     outputs.push(v.to_json_jq_preserve());
                     true
@@ -10077,27 +10078,28 @@ fn route_over_value_dynamic_extension_preserves_shipped_route_8643() {
     };
 
     // Dynamic path form in an uncalled `def`: `dynamic == true`, `extension == Some("key")`,
-    // `code.paths == false` -> machine compiles -> over-value routes to `Shipped`.
-    let shipped_prog = program(
+    // `code.paths == false` -> machine compiles -> under #8611 D2-b, over-value runs on the call
+    // machine (`Route::Interpreter` / `PreparedDispatch::Machine`) rather than `Route::Refused`.
+    let machine_prog = program(
         "def dead: path(select(true)); def f($n): if $n == 0 then . else f($n - 1) end; f(1) | key",
     );
     assert!(
-        matches!(route_over_value(&shipped_prog), Route::Shipped),
-        "expected Route::Shipped for dynamic extension with code.paths == false"
+        matches!(route_over_value(&machine_prog), Route::Interpreter),
+        "expected Route::Interpreter for dynamic extension with code.paths == false"
     );
     assert!(
         matches!(
-            over_value(&shipped_prog, route(&shipped_prog)),
-            Route::Shipped
+            over_value(&machine_prog, route(&machine_prog)),
+            Route::Interpreter
         ),
-        "expected over_value(route) == Route::Shipped"
+        "expected over_value(route) == Route::Interpreter"
     );
     assert!(
         matches!(
-            prepare_route(&shipped_prog).dispatch_over_value(),
-            PreparedDispatch::Shipped
+            prepare_route(&machine_prog).dispatch_over_value(),
+            PreparedDispatch::Machine(_)
         ),
-        "expected PreparedDispatch::Shipped"
+        "expected PreparedDispatch::Machine"
     );
 
     // Active dynamic path form beside an extension: `code.paths == true` -> machine declines ->

@@ -46251,6 +46251,8 @@ fn path_context_try_handler<S: EvalSemantics, V: DocumentValue>(
                 node: PathNode::Owned(Rc::new(v.into_owned()), None),
                 trail,
                 at_key: false,
+                detached_origin: false,
+                trail_overrides_cursor_path: false,
             });
             Flow::Exhausted
         }) {

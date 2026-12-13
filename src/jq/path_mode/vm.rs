@@ -3679,7 +3679,7 @@ impl<'c, 'e, V: MValue> Vm<'c, 'e, V> {
             self.copied.set(was);
             Ok(compile::kind_bit(&owned?))
         } else {
-            doc.type_bit(node).map_err(|e| self.doc_raise(e))
+            doc.type_bit(node).map_err(Self::doc_raise)
         }
     }
 
