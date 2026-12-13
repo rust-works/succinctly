@@ -132,6 +132,7 @@ GATES = (
         # and every harness's hook config/scripts exercised by `test_pre_push.py` / `test_skill_hooks.py` (#8851).
         paths=(
             "scripts/*.py",
+            "scripts/lib/*",
             ".agents/hooks.json",
             ".agents/hooks/*",
             ".claude/settings.json",
@@ -139,6 +140,7 @@ GATES = (
             ".codex/hooks.json",
             ".codex/hooks/*",
             ".github/workflows/*",
+            "tests/data/antigravity-hooks/*",
             "tests/data/call-machine-corpus-7977.json",
         ),
         cost=0,

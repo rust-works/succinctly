@@ -1,0 +1,23 @@
+{
+  "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000",
+  "conversationId": "00000000-0000-0000-0000-000000000000",
+  "cwd": "/workspace/repo",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "Push the branch to origin.",
+  "modelName": "gemini-4-neon-high",
+  "rootConversationId": "00000000-0000-0000-0000-000000000000",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "CommandLine": "git push origin HEAD",
+      "WaitMsBeforeAsync": 5000,
+      "toolSummary": "Push branch to origin"
+    },
+    "id": "call_00000000000000000001",
+    "name": "run_command"
+  },
+  "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/repo"
+  ]
+}

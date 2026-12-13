@@ -12,6 +12,7 @@ on:
       - '.claude/settings.json'
       - '.agents/hooks.json'
       - '.agents/hooks/**'
+      - 'tests/data/antigravity-hooks/**'
       - 'scripts/pre_push.py'
       - 'scripts/pre-push.sh'
       - 'scripts/test_pre_push.py'

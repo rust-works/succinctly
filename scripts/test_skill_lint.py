@@ -124,6 +124,19 @@ class LintSkillTests(SkillCase):
         self.assertEqual(len(over), 1)
         self.assertIn("501 lines", over[0])
 
+    def test_the_body_limit_is_24000_bytes(self):
+        head = "---\nname: demo\ndescription: Use when x.\n---\n"
+        # 240 lines of 99 'a' + '\n' = 24,000 bytes (well under 500 lines).
+        self.assertEqual(self.messages(self.skill(manifest=head + ("a" * 99 + "\n") * 240)), [])
+        over_ascii = self.messages(self.skill(manifest=head + ("a" * 99 + "\n") * 240 + "x"))
+        self.assertEqual(len(over_ascii), 1)
+        self.assertIn("24001 bytes", over_ascii[0])
+        self.assertIn("(limit 24000)", over_ascii[0])
+        # Multibyte UTF-8: 12,001 'é' characters = 24,002 bytes, under 24,000 chars and 500 lines.
+        over_utf8 = self.messages(self.skill(manifest=head + "é" * 12001))
+        self.assertEqual(len(over_utf8), 1)
+        self.assertIn("24002 bytes", over_utf8[0])
+
     def test_dead_links_are_errors_wherever_the_skill_keeps_markdown(self):
         directory = self.skill(
             manifest=GOOD.format(name="demo") + "[ok](ok.md) [dead](missing.md#part) [up](../../nope/x.md)\n",

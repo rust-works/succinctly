@@ -1,0 +1,25 @@
+{
+  "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000",
+  "conversationId": "00000000-0000-0000-0000-000000000000",
+  "cwd": "/workspace/repo",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "Edit probe.rs.",
+  "modelName": "gemini-4-neon-high",
+  "result": "Made 1 replacement in /workspace/repo/probe.rs starting at line 1 (+1/-1 lines).",
+  "rootConversationId": "00000000-0000-0000-0000-000000000000",
+  "stepIdx": 5,
+  "toolCall": {
+    "args": {
+      "Path": "/workspace/repo/probe.rs",
+      "Replacement": "fn main(){println!(\"hello\");}",
+      "Target": "fn main(){println!(\"hi\");}"
+    },
+    "id": "call_00000000000000000002",
+    "name": "edit_file"
+  },
+  "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/repo"
+  ]
+}
