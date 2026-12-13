@@ -295,6 +295,20 @@ pub(crate) fn parse_i64_exact(s: &str) -> Option<i64> {
     if digits.is_empty() {
         return None;
     }
+    // Up to 18 ASCII digits (`999_999_999_999_999_999`) cannot overflow `i64`
+    // in either sign, avoiding two checked-arithmetic branches per digit on
+    // virtually all JSON integers.
+    if digits.len() <= 18 {
+        let mut value: i64 = 0;
+        for &byte in digits {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            value = value * 10 + i64::from(digit);
+        }
+        return Some(if negative { -value } else { value });
+    }
     let mut value: i64 = 0;
     for &byte in digits {
         let digit = byte.wrapping_sub(b'0');
@@ -4027,10 +4041,107 @@ impl PartialEq<SharableString> for String {
     }
 }
 
-/// The source spelling an [`OwnedValue::NumberLiteral`] carries: inline, or
-/// refcounted once a bind has promoted it (#3191).
+/// Maximum byte length stored inline inside [`SharableLiteral`] without heap allocation.
 ///
-/// [`SharableString`]'s twin.
+/// 14 bytes covers every integer up to 14 digits and the vast majority of JSON floats while
+/// keeping `SharableLiteral` at 16 bytes (1 tag byte + 1 length byte + 14 payload bytes) and
+/// `OwnedValue` at 32 bytes.
+const INLINE_LITERAL_CAP: usize = 14;
+
+/// A single-allocation thin pointer to an immutable UTF-8 string (`usize` length header
+/// followed immediately by `len` UTF-8 bytes).
+///
+/// Keeping the heap-owned arm of [`SharableLiteral`] to one machine word (instead of
+/// `Box<str>`'s two-word fat pointer) lets the inline arm occupy 15 bytes inside the same
+/// 16-byte enum without paying a second heap allocation for literals longer than 14 bytes.
+struct ThinBoxStr {
+    ptr: core::ptr::NonNull<usize>,
+}
+
+// SAFETY: `ThinBoxStr` has unique ownership of its immutable heap buffer, identical to `Box<str>`.
+#[allow(unsafe_code)]
+unsafe impl Send for ThinBoxStr {}
+// SAFETY: `ThinBoxStr` has no interior mutability, identical to `Box<str>`.
+#[allow(unsafe_code)]
+unsafe impl Sync for ThinBoxStr {}
+
+impl ThinBoxStr {
+    #[inline]
+    fn layout_for(len: usize) -> alloc::alloc::Layout {
+        let total = core::mem::size_of::<usize>()
+            .checked_add(len)
+            .expect("literal length overflow");
+        alloc::alloc::Layout::from_size_align(total, core::mem::align_of::<usize>())
+            .expect("valid ThinBoxStr layout")
+    }
+
+    #[inline]
+    #[allow(unsafe_code)] // single-allocation thin UTF-8 string for `SharableLiteral::Owned`
+    fn from_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        let layout = Self::layout_for(len);
+        // SAFETY: `layout.size() >= size_of::<usize>() > 0`. On null we invoke `handle_alloc_error`.
+        // The buffer has `size_of::<usize>() + len` bytes aligned to `align_of::<usize>()`, so
+        // writing `len` at offset 0 and copying `len` UTF-8 bytes at offset `size_of::<usize>()`
+        // is strictly in-bounds and properly aligned.
+        unsafe {
+            let raw = alloc::alloc::alloc(layout);
+            if raw.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            let header = raw.cast::<usize>();
+            header.write(len);
+            let data = raw.add(core::mem::size_of::<usize>());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data, len);
+            Self {
+                ptr: core::ptr::NonNull::new_unchecked(header),
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)] // reads the immutable `[len: usize, utf8: [u8; len]]` allocation built in `from_str`
+    fn as_str(&self) -> &str {
+        // SAFETY: `self.ptr` points to a live allocation initialized by `from_str` with `len`
+        // followed by `len` valid UTF-8 bytes.
+        unsafe {
+            let header = self.ptr.as_ptr();
+            let len = *header;
+            let data = header.cast::<u8>().add(core::mem::size_of::<usize>());
+            let bytes = core::slice::from_raw_parts(data, len);
+            core::str::from_utf8_unchecked(bytes)
+        }
+    }
+}
+
+impl Clone for ThinBoxStr {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::from_str(self.as_str())
+    }
+}
+
+impl Drop for ThinBoxStr {
+    #[inline]
+    #[allow(unsafe_code)] // releases the single allocation created by `from_str`
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `Self::layout_for(len)` in `from_str` and is
+        // uniquely owned by `self`.
+        unsafe {
+            let header = self.ptr.as_ptr();
+            let len = *header;
+            let layout = Self::layout_for(len);
+            alloc::alloc::dealloc(header.cast::<u8>(), layout);
+        }
+    }
+}
+
+/// The source spelling an [`OwnedValue::NumberLiteral`] carries: inline,
+/// heap-owned, or refcounted once a bind has promoted it (#3191).
+///
+/// [`SharableString`]'s twin. Short spellings (up to 14 bytes) live inline with
+/// zero heap allocation; longer spellings use a single thin heap allocation.
 ///
 /// jq compares a number *literal* by address in `jv_identical` (a computed
 /// number, `Int`/`Float` here, by value), so a bound document number needs
@@ -4038,26 +4149,36 @@ impl PartialEq<SharableString> for String {
 /// never written, so there is no copy-on-write point; consuming a shared
 /// one by value ([`into_boxed`](Self::into_boxed)) copies.
 ///
-/// `Rc<Box<str>>` rather than `Rc<str>`, deliberately: `Owned(Box<str>) |
-/// Shared(Rc<Box<str>>)` is 16 bytes, the tag in the thin pointer's null
-/// niche, so `NumberLiteral` stays 32 bytes; with `Rc<str>`'s fat pointer
-/// the enum is 24 and `OwnedValue` grows to 40.
+/// `Inline { len: u8, buf: [u8; 14] } | Owned(ThinBoxStr) | Shared(Rc<Box<str>>)`
+/// stays 16 bytes (1 tag byte + up to 15 payload bytes, with thin 8-byte pointers in
+/// the heap arms), so `NumberLiteral` stays 32 bytes and `OwnedValue` stays 32 bytes.
 #[derive(Clone)]
 pub struct SharableLiteral(SharableLiteralInner);
 
-/// [`SharableLiteral`]'s two states.
+/// [`SharableLiteral`]'s three states.
 #[derive(Clone)]
 enum SharableLiteralInner {
-    Owned(Box<str>),
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_LITERAL_CAP],
+    },
+    Owned(ThinBoxStr),
     Shared(alloc::rc::Rc<Box<str>>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<SharableLiteral>() == 16);
+    assert!(core::mem::size_of::<OwnedValue>() == 32);
+};
 
 impl SharableLiteral {
     /// See `SharableString::promote`.
     #[inline]
     pub(crate) fn promote(&mut self) {
-        if let SharableLiteralInner::Owned(s) = &mut self.0 {
-            self.0 = SharableLiteralInner::Shared(alloc::rc::Rc::new(core::mem::take(s)));
+        if !matches!(self.0, SharableLiteralInner::Shared(_)) {
+            let boxed = Box::<str>::from(&**self);
+            self.0 = SharableLiteralInner::Shared(alloc::rc::Rc::new(boxed));
         }
     }
 
@@ -4078,13 +4199,19 @@ impl SharableLiteral {
         matches!(self.0, SharableLiteralInner::Shared(_))
     }
 
-    /// Consume the wrapper, yielding the spelling -- by move when it is
-    /// inline or this handle was the last one, by copy otherwise.
+    /// Consume the wrapper, yielding the spelling -- by move when this handle
+    /// was the last shared one, by copy otherwise.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn into_boxed(self) -> Box<str> {
         match self.0 {
-            SharableLiteralInner::Owned(s) => s,
+            SharableLiteralInner::Inline { len, buf } => {
+                // SAFETY: `Inline` is only ever constructed from valid UTF-8 with `len <= INLINE_LITERAL_CAP`.
+                #[allow(unsafe_code)]
+                let s = unsafe { core::str::from_utf8_unchecked(&buf[..usize::from(len)]) };
+                Box::<str>::from(s)
+            }
+            SharableLiteralInner::Owned(s) => Box::<str>::from(s.as_str()),
             SharableLiteralInner::Shared(rc) => {
                 alloc::rc::Rc::try_unwrap(rc).unwrap_or_else(|rc| {
                     note_scalar_copy!(LiteralCopy);
@@ -4101,7 +4228,14 @@ impl Deref for SharableLiteral {
     #[inline]
     fn deref(&self) -> &str {
         match &self.0 {
-            SharableLiteralInner::Owned(s) => s,
+            SharableLiteralInner::Inline { len, buf } => {
+                // SAFETY: `Inline` is only ever constructed from valid UTF-8 with `len <= INLINE_LITERAL_CAP`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    core::str::from_utf8_unchecked(buf.get_unchecked(..usize::from(*len)))
+                }
+            }
+            SharableLiteralInner::Owned(s) => s.as_str(),
             SharableLiteralInner::Shared(rc) => rc,
         }
     }
@@ -4144,24 +4278,34 @@ impl core::borrow::Borrow<str> for SharableLiteral {
     }
 }
 
-impl From<Box<str>> for SharableLiteral {
-    #[inline]
-    fn from(s: Box<str>) -> Self {
-        Self(SharableLiteralInner::Owned(s))
-    }
-}
-
 impl From<&str> for SharableLiteral {
     #[inline]
     fn from(s: &str) -> Self {
-        Self::from(Box::<str>::from(s))
+        let bytes = s.as_bytes();
+        if bytes.len() <= INLINE_LITERAL_CAP {
+            let mut buf = [0u8; INLINE_LITERAL_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self(SharableLiteralInner::Inline {
+                len: bytes.len() as u8,
+                buf,
+            })
+        } else {
+            Self(SharableLiteralInner::Owned(ThinBoxStr::from_str(s)))
+        }
+    }
+}
+
+impl From<Box<str>> for SharableLiteral {
+    #[inline]
+    fn from(s: Box<str>) -> Self {
+        Self::from(&*s)
     }
 }
 
 impl From<String> for SharableLiteral {
     #[inline]
     fn from(s: String) -> Self {
-        Self::from(s.into_boxed_str())
+        Self::from(s.as_str())
     }
 }
 
@@ -4386,7 +4530,55 @@ impl OwnedValue {
     /// parse in jq mode and nothing would fail, which is how #2906 left the
     /// float half of this behind.
     pub(crate) fn from_number_literal<S: EvalSemantics>(literal: &str) -> Self {
-        Self::from_number_literal_boxed::<S>(literal.into())
+        // #1071: a YAML document's `.inf`/`-.INF`/`.NaN` is not JSON number
+        // text, so the parse below cannot read it. yq keeps the spelling, jq's
+        // number model has no such literal and reads the double.
+        // Every spelling is `.`/`+`/`-`-led and at most five bytes: the gate keeps the
+        // table scan off every ordinary number.
+        let gated =
+            literal.len() <= 5 && matches!(literal.as_bytes().first(), Some(b'.' | b'+' | b'-'));
+        if let Some(f) = gated
+            .then(|| crate::yaml::nonfinite_literal_value(literal))
+            .flatten()
+        {
+            return if S::TAG == EvalTag::Yq {
+                Self::NumberLiteral(NumberRepr::Float(f), literal.into())
+            } else {
+                Self::Float(f)
+            };
+        }
+        let Some(repr) = parse_i64_or_f64_in::<S>(literal) else {
+            // #2802: `0x1f`/`0o17` is no JSON number, but it is an integer of a YAML document
+            // (and `0x-10`, which yq's arithmetic writes, #3027).
+            // jq's number model reads only the forms a YAML document can hold as an integer.
+            if let Some(n) = crate::yaml::spelled_int_value(literal).filter(|_| {
+                S::TAG == EvalTag::Yq
+                    || matches!(
+                        crate::yaml::resolve_plain(literal),
+                        crate::yaml::ResolvedScalar::Int(_)
+                    )
+                    || crate::yaml::is_signed_prefixed_int_text(literal)
+            }) {
+                return Self::spelled_int::<S>(n, literal);
+            }
+            return Self::Null;
+        };
+        match repr {
+            // #6866: yq reads a zero-padded `08` as a float, and keeps its spelling.
+            NumberRepr::Int(n)
+                if S::TAG == EvalTag::Yq && crate::yaml::is_zero_padded_with_8_or_9(literal) =>
+            {
+                Self::NumberLiteral(
+                    NumberRepr::Float(literal.parse().unwrap_or(n as f64)),
+                    literal.into(),
+                )
+            }
+            // jq's own lenient literals (`007`, `+5`) stay literals in either mode.
+            NumberRepr::Int(n) if S::TAG == EvalTag::Yq && crate::yaml::is_spelled_int(literal) => {
+                Self::spelled_int::<S>(n, literal)
+            }
+            repr => Self::NumberLiteral(repr, literal.into()),
+        }
     }
 
     /// Like `from_number_literal` (private, this file only), but parses
@@ -4441,67 +4633,16 @@ impl OwnedValue {
         }
     }
 
-    /// Like [`from_number_literal`](Self::from_number_literal), but takes an
-    /// already-owned `Box<str>` (e.g. from `JqValue::NumberLiteral`) instead
-    /// of allocating a fresh one.
+    /// Like [`from_number_literal`](Self::from_number_literal), taking an
+    /// already-owned `Box<str>` (e.g. from `JqValue::NumberLiteral`).
     pub(crate) fn from_number_literal_boxed<S: EvalSemantics>(literal: Box<str>) -> Self {
-        // #1071: a YAML document's `.inf`/`-.INF`/`.NaN` is not JSON number
-        // text, so the parse below cannot read it. yq keeps the spelling, jq's
-        // number model has no such literal and reads the double.
-        // Every spelling is `.`/`+`/`-`-led and at most five bytes: the gate keeps the
-        // table scan off every ordinary number.
-        let gated =
-            literal.len() <= 5 && matches!(literal.as_bytes().first(), Some(b'.' | b'+' | b'-'));
-        if let Some(f) = gated
-            .then(|| crate::yaml::nonfinite_literal_value(&literal))
-            .flatten()
-        {
-            return if S::TAG == EvalTag::Yq {
-                Self::NumberLiteral(NumberRepr::Float(f), literal.into())
-            } else {
-                Self::Float(f)
-            };
-        }
-        let Some(repr) = parse_i64_or_f64_in::<S>(&literal) else {
-            // #2802: `0x1f`/`0o17` is no JSON number, but it is an integer of a YAML document
-            // (and `0x-10`, which yq's arithmetic writes, #3027).
-            // jq's number model reads only the forms a YAML document can hold as an integer.
-            if let Some(n) = crate::yaml::spelled_int_value(&literal).filter(|_| {
-                S::TAG == EvalTag::Yq
-                    || matches!(
-                        crate::yaml::resolve_plain(&literal),
-                        crate::yaml::ResolvedScalar::Int(_)
-                    )
-                    || crate::yaml::is_signed_prefixed_int_text(&literal)
-            }) {
-                return Self::spelled_int::<S>(n, literal);
-            }
-            return Self::Null;
-        };
-        match repr {
-            // #6866: yq reads a zero-padded `08` as a float, and keeps its spelling.
-            NumberRepr::Int(n)
-                if S::TAG == EvalTag::Yq && crate::yaml::is_zero_padded_with_8_or_9(&literal) =>
-            {
-                Self::NumberLiteral(
-                    NumberRepr::Float(literal.parse().unwrap_or(n as f64)),
-                    literal.into(),
-                )
-            }
-            // jq's own lenient literals (`007`, `+5`) stay literals in either mode.
-            NumberRepr::Int(n)
-                if S::TAG == EvalTag::Yq && crate::yaml::is_spelled_int(&literal) =>
-            {
-                Self::spelled_int::<S>(n, literal)
-            }
-            repr => Self::NumberLiteral(repr, literal.into()),
-        }
+        Self::from_number_literal::<S>(&literal)
     }
 
     /// A YAML integer written other than the way it prints (`0x1f`, `0o17`, `01`, `+5`, #2802):
     /// yq keeps the spelling it echoes. jq's number model has no `0x1f` literal and reads the
     /// number, as it did before the spelling was kept.
-    pub(crate) fn spelled_int<S: EvalSemantics>(n: i64, spelling: Box<str>) -> Self {
+    pub(crate) fn spelled_int<S: EvalSemantics>(n: i64, spelling: &str) -> Self {
         if S::TAG == EvalTag::Yq {
             Self::NumberLiteral(NumberRepr::Int(n), spelling.into())
         } else {
@@ -4571,7 +4712,7 @@ impl OwnedValue {
             // #6927: an integer the text alone reads as a float (`!!int 08`) crossed under the
             // integer's own token.
             if let Some(i) = crate::yaml::spelled_int_value(&spelling) {
-                return Self::spelled_int::<S>(i, spelling.into());
+                return Self::spelled_int::<S>(i, &spelling);
             }
             return Self::from_number_literal::<S>(&spelling);
         }
@@ -8662,6 +8803,102 @@ mod tests {
         let (boxed, recorded) = share_stats::measure(|| m.into_boxed());
         assert_eq!(&*boxed, "1.0");
         assert!(recorded.is_empty(), "{recorded:?}");
+    }
+
+    /// `SharableLiteral` stores spellings up to 14 bytes inline and longer spellings in a
+    /// single thin heap allocation, while preserving identical value, `promote`/`ptr_eq`,
+    /// `Clone`, and `into_boxed` semantics across the inline/heap boundary.
+    #[test]
+    fn sharable_literal_inline_and_heap_boundary() {
+        use crate::jq::share_stats::{self, Kind};
+
+        let samples = [
+            "",
+            "0",
+            "-123456.789",
+            "12345678901234",  // exactly INLINE_LITERAL_CAP (14)
+            "123456789012345", // INLINE_LITERAL_CAP + 1 (15) -> ThinBoxStr
+            "0.1234567890123456789012345678901234567890",
+            "−12345678901234", // multibyte UTF-8 (> 14 bytes)
+        ];
+
+        for &text in &samples {
+            let from_str = SharableLiteral::from(text);
+            let from_box = SharableLiteral::from(Box::<str>::from(text));
+            let from_string = SharableLiteral::from(String::from(text));
+            assert_eq!(&*from_str, text);
+            assert_eq!(from_str, from_box);
+            assert_eq!(from_str, from_string);
+            assert_eq!(format!("{from_str}"), text);
+            assert_eq!(format!("{from_str:?}"), format!("{text:?}"));
+            assert!(!from_str.is_shared());
+            assert!(!from_str.ptr_eq(&from_str.clone()));
+            assert_eq!(
+                matches!(from_str.0, SharableLiteralInner::Inline { .. }),
+                text.len() <= INLINE_LITERAL_CAP
+            );
+
+            // Unpromoted into_boxed yields the exact text without recording a shared copy.
+            let (boxed, recorded) = share_stats::measure(|| from_box.into_boxed());
+            assert_eq!(&*boxed, text);
+            assert!(recorded.is_empty(), "{recorded:?}");
+
+            // Promote from both Inline and Owned(ThinBoxStr) -> Shared.
+            let mut promoted = from_str;
+            promoted.promote();
+            assert!(promoted.is_shared());
+            let alias = promoted.clone();
+            assert!(promoted.ptr_eq(&alias));
+            assert_eq!(&*alias, text);
+
+            // Second promote is a no-op and preserves identity.
+            let mut alias2 = alias.clone();
+            alias2.promote();
+            assert!(alias2.ptr_eq(&promoted));
+            drop(alias2);
+
+            let (boxed, recorded) = share_stats::measure(|| promoted.into_boxed());
+            assert_eq!(&*boxed, text);
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0.kind, Kind::LiteralCopy);
+
+            let (boxed, recorded) = share_stats::measure(|| alias.into_boxed());
+            assert_eq!(&*boxed, text);
+            assert!(recorded.is_empty(), "{recorded:?}");
+        }
+    }
+
+    /// `parse_i64_exact` fast path (<= 18 digits) and checked fallback (> 18 digits) agree
+    /// with `str::parse::<i64>()` across all boundary cases.
+    #[test]
+    fn parse_i64_exact_boundaries() {
+        let cases = [
+            "",
+            "-",
+            "+",
+            "0",
+            "-0",
+            "+0",
+            "42",
+            "-42",
+            "999999999999999999",
+            "-999999999999999999",
+            "+999999999999999999",
+            "1000000000000000000",
+            "-1000000000000000000",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "00000000000000000042",
+            "-00000000000000000042",
+            "3.14",
+            "1e5",
+            "123abc",
+        ];
+        for s in cases {
+            assert_eq!(parse_i64_exact(s), s.parse::<i64>().ok(), "input: {s:?}");
+        }
     }
 
     /// `shares_storage_with` reads the promoted storage of a string and a

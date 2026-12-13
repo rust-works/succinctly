@@ -1,0 +1,1 @@
+- Store short number spellings (up to 14 bytes) inline inside `SharableLiteral` with a single-allocation thin heap fallback for longer spellings, keeping `OwnedValue` at 32 bytes while eliminating heap allocations for nearly all materialized JSON numbers; also speed up `parse_i64_exact` and `json_fast` plain-string scanning with an 8-byte SWAR loop.
