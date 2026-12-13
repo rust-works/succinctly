@@ -5285,7 +5285,7 @@ impl OwnedValue {
                 }
                 OwnedValue::Object(map) if sort_keys => {
                     let mut entries: Vec<_> = map.occurrences().collect();
-                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
                     entries
                         .into_iter()
                         .find_map(|(_, v)| walk(v, sort_keys, depth + 1))

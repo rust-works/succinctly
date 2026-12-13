@@ -3345,7 +3345,7 @@ fn collect_sites<'a, T>(
     let mut parser = Parser::with_mode_and_extensions(input, mode, jq_extensions);
     let _ = parser.parse_program();
     let mut sites = core::mem::take(field(&mut parser));
-    sites.sort_by_key(&offset);
+    crate::util::sort::sort_slice_by_key(&mut sites, &offset);
     sites.dedup_by_key(|t| offset(t));
     sites
 }

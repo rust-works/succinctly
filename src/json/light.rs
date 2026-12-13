@@ -7074,7 +7074,7 @@ fn stream_json_pretty<W: AsRef<[u64]> + Clone, Out: core::fmt::Write>(
                     let key_str = k.as_str().map_err(json_decode_failure)?;
                     keyed.push((key_str.into_owned(), field));
                 }
-                keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                crate::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
                 Some(
                     keyed
                         .into_iter()

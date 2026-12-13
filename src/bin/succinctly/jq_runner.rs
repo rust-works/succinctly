@@ -1436,7 +1436,7 @@ fn module_meta_outcome(
         );
         directives.push((include.decl_index, entry));
     }
-    directives.sort_by_key(|(index, _)| *index);
+    crate::util::sort::sort_slice_by_key(&mut directives, |(index, _)| *index);
 
     let mut meta = meta_object_pairs(program.module.as_ref().map(|m| m.metadata.as_slice()));
     set_pair(
@@ -1850,7 +1850,9 @@ fn directives_of<'p>(program: &'p Program, origin: &Path, jq_origin: &Path) -> V
             raw: import.data && data_import_is_raw(import.metadata.as_ref()),
         }))
         .collect();
-    directives.sort_by_key(|directive| core::cmp::Reverse(directive.decl_index));
+    crate::util::sort::sort_slice_by_key(&mut directives, |directive| {
+        core::cmp::Reverse(directive.decl_index)
+    });
     directives
 }
 
@@ -2632,18 +2634,20 @@ impl ModuleLoader {
     /// sees [`ModuleReach::Expanded`] once per module, after its
     /// dependencies, and [`ModuleReach::AsDependency`] every time a module is
     /// reached as some module's dependency, after that reach's expansion.
-    fn walk_modules(&self, on: &mut impl FnMut(u32, ModuleReach)) {
+    fn walk_modules(&self, on: &mut dyn FnMut(u32, ModuleReach)) {
         fn visit(
             loader: &ModuleLoader,
             id: u32,
             as_dependency: bool,
             expanded: &mut BTreeSet<u32>,
-            on: &mut impl FnMut(u32, ModuleReach),
+            on: &mut dyn FnMut(u32, ModuleReach),
         ) {
             if expanded.insert(id) {
                 if let Some(deps) = loader.deps_of.get(&id) {
                     let mut deps = deps.clone();
-                    deps.sort_by_key(|(decl, _)| core::cmp::Reverse(*decl));
+                    crate::util::sort::sort_slice_by_key(&mut deps, |(decl, _)| {
+                        core::cmp::Reverse(*decl)
+                    });
                     for (_, dep) in deps {
                         visit(loader, dep, true, expanded, on);
                     }
@@ -2658,7 +2662,7 @@ impl ModuleLoader {
         // Last declared first, exactly as their runs nest (`process_program`
         // wraps the last-declared include innermost).
         let mut top = self.top_ids.clone();
-        top.sort_by_key(|(decl, _)| core::cmp::Reverse(*decl));
+        crate::util::sort::sort_slice_by_key(&mut top, |(decl, _)| core::cmp::Reverse(*decl));
         let mut expanded = BTreeSet::new();
         for (_, id) in top {
             visit(self, id, false, &mut expanded, on);

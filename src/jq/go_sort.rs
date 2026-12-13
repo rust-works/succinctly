@@ -13,54 +13,87 @@
 //! Only the algorithm is ported, not Go's `sort.Interface`: `less(a, b)` takes the two elements
 //! and the slice is permuted with `swap`, which is what the Go code does through `data.Swap`.
 
+use alloc::vec::Vec;
 use core::cmp::Ordering;
+
+/// Returns a permutation `order` of `0..len` stably sorted by `cmp(a, b)` in the exact order
+/// Go's `sort.Stable` produces, with `Less(i, j)` being `cmp(order[i], order[j]) == Ordering::Less`
+/// (#2799, #7384).
+///
+/// Marked `#[inline(never)]` so the Go sort algorithm is compiled once across the crate (over
+/// `usize` indices), rather than monomorphized per `(T, closure)`.
+#[inline(never)]
+pub(crate) fn sort_indices_go_stable(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    stable(&mut order, len, cmp);
+    order
+}
 
 /// Sort `items` stably by `compare`, in the order Go's `sort.Stable` would, with `Less(i, j)`
 /// being `compare(&items[i], &items[j]) == Ordering::Less`.
+#[cfg(test)]
 pub(crate) fn stable_sort_by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
-    let n = items.len();
-    let mut less = |data: &[T], i: usize, j: usize| compare(&data[i], &data[j]) == Ordering::Less;
-    stable(items, n, &mut less);
+    if items.len() <= 1 {
+        return;
+    }
+    let mut order = {
+        let slice: &[T] = items;
+        sort_indices_go_stable(slice.len(), &mut |a, b| compare(&slice[a], &slice[b]))
+    };
+    crate::util::sort::apply_permutation(items, &mut order);
+}
+
+#[inline]
+fn is_less(
+    data: &[usize],
+    i: usize,
+    j: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) -> bool {
+    cmp(data[i], data[j]) == Ordering::Less
 }
 
 /// `sort.stable`.
-fn stable<T>(data: &mut [T], n: usize, less: &mut impl FnMut(&[T], usize, usize) -> bool) {
+fn stable(data: &mut [usize], n: usize, cmp: &mut dyn FnMut(usize, usize) -> Ordering) {
     let mut block_size = 20; // must be > 0
     let (mut a, mut b) = (0, block_size);
     while b <= n {
-        insertion_sort(data, a, b, less);
+        insertion_sort(data, a, b, cmp);
         a = b;
         b += block_size;
     }
-    insertion_sort(data, a, n, less);
+    insertion_sort(data, a, n, cmp);
 
     while block_size < n {
         a = 0;
         b = 2 * block_size;
         while b <= n {
-            sym_merge(data, a, a + block_size, b, less);
+            sym_merge(data, a, a + block_size, b, cmp);
             a = b;
             b += 2 * block_size;
         }
         let m = a + block_size;
         if m < n {
-            sym_merge(data, a, m, n, less);
+            sym_merge(data, a, m, n, cmp);
         }
         block_size *= 2;
     }
 }
 
 /// `sort.insertionSort`.
-fn insertion_sort<T>(
-    data: &mut [T],
+fn insertion_sort(
+    data: &mut [usize],
     a: usize,
     b: usize,
-    less: &mut impl FnMut(&[T], usize, usize) -> bool,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
 ) {
     let mut i = a + 1;
     while i < b {
         let mut j = i;
-        while j > a && less(data, j, j - 1) {
+        while j > a && is_less(data, j, j - 1, cmp) {
             data.swap(j, j - 1);
             j -= 1;
         }
@@ -72,19 +105,19 @@ fn insertion_sort<T>(
 ///
 /// Go's names are `a`, `m`, `b` (and `i`, `j`, `h`, `n`, `r`, `p`, `c`); they are spelled out
 /// here only to satisfy `clippy::many_single_char_names`, the steps are Go's one for one.
-fn sym_merge<T>(
-    data: &mut [T],
+fn sym_merge(
+    data: &mut [usize],
     lo: usize,
     split: usize,
     hi: usize,
-    less: &mut impl FnMut(&[T], usize, usize) -> bool,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
 ) {
     // A one-element left run: binary search for its position and rotate it there.
     if split - lo == 1 {
         let (mut from, mut to) = (split, hi);
         while from < to {
             let half = (from + to) >> 1;
-            if less(data, half, lo) {
+            if is_less(data, half, lo, cmp) {
                 from = half + 1;
             } else {
                 to = half;
@@ -103,7 +136,7 @@ fn sym_merge<T>(
         let (mut from, mut to) = (lo, split);
         while from < to {
             let half = (from + to) >> 1;
-            if !less(data, split, half) {
+            if !is_less(data, split, half, cmp) {
                 from = half + 1;
             } else {
                 to = half;
@@ -129,7 +162,7 @@ fn sym_merge<T>(
 
     while start < bound {
         let probe = (start + bound) >> 1;
-        if !less(data, last - probe, probe) {
+        if !is_less(data, last - probe, probe, cmp) {
             start = probe + 1;
         } else {
             bound = probe;
@@ -141,15 +174,15 @@ fn sym_merge<T>(
         rotate(data, start, split, end);
     }
     if lo < start && start < mid {
-        sym_merge(data, lo, start, mid, less);
+        sym_merge(data, lo, start, mid, cmp);
     }
     if mid < end && end < hi {
-        sym_merge(data, mid, end, hi, less);
+        sym_merge(data, mid, end, hi, cmp);
     }
 }
 
 /// `sort.rotate`: rotate `data[lo..hi]` so that `data[split..hi]` comes first, by block swaps.
-fn rotate<T>(data: &mut [T], lo: usize, split: usize, hi: usize) {
+fn rotate(data: &mut [usize], lo: usize, split: usize, hi: usize) {
     let mut left = split - lo;
     let mut right = hi - split;
     while left != right {
@@ -166,7 +199,7 @@ fn rotate<T>(data: &mut [T], lo: usize, split: usize, hi: usize) {
 }
 
 /// `sort.swapRange`.
-fn swap_range<T>(data: &mut [T], first: usize, second: usize, count: usize) {
+fn swap_range(data: &mut [usize], first: usize, second: usize, count: usize) {
     for offset in 0..count {
         data.swap(first + offset, second + offset);
     }

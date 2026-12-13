@@ -711,7 +711,7 @@ fn stream_owned_value_json_with_at_depth<W: core::fmt::Write>(
             // call site removes.
             let entries = if sort_keys {
                 let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
-                sorted.sort_by(|a, b| a.0.cmp(b.0));
+                crate::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
                 ObjectEntries::Sorted(sorted.into_iter())
             } else {
                 ObjectEntries::Unsorted(obj.occurrences())
@@ -1204,7 +1204,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
             }
             let mut entries: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
             if sort_keys {
-                entries.sort_by(|a, b| a.0.cmp(b.0));
+                crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
             }
             if indent_spaces == 0 {
                 // Flow style

@@ -1166,7 +1166,7 @@ pub(crate) fn read_for_deferred_slurp(
             after.push((at, Afterwards::Fault(message, location)));
         }
     }
-    after.sort_by_key(|(at, _)| *at);
+    crate::util::sort::sort_slice_by_key(&mut after, |(at, _)| *at);
     DeferredSlurp {
         array: events,
         slurp_at: end.slurp_at,
