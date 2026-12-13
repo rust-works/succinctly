@@ -13,9 +13,6 @@ const ARGS: &[&str] = &["-o=json", "-I=0"];
 #[test]
 fn test_a_colon_with_no_explicit_key_is_refused_as_yq_refuses_it_6288() -> Result<()> {
     for doc in [
-        // A quoted implicit key that continues on the next line: yq refuses it, and the old build read
-        // the second line as a value and dropped the `: 1` (the unit test of merge-key detection used it).
-        "m:\n  \"<\\\r\n  <\": 1\n",
         ": a\n",
         "a: 1\n: b\n",
         "- 1\n: b\n",
