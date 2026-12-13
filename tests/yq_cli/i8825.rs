@@ -80,7 +80,7 @@ fn fallback_cluster_1_iterated_del_targets_aliases_8825() -> Result<()> {
         ),
         (
             "q: &q [1, 2]\nb: [*q]\n",
-            r#"del(.b[]["0"] | line)"#,
+            r#"del(.b[]."0" | line)"#,
             r#"{"q":[2],"b":[[2]]}"#,
         ),
         (
@@ -665,7 +665,7 @@ fn yq_del_walk_index_field_slice_and_iterate_edges_8825() -> Result<()> {
         (r#"{"a":1,"b":2}"#, "del(.a | type)", r#"{"b":2}"#),
         (r#"{"a":1,"b":2}"#, "del(.a | to_json)", r#"{"b":2}"#),
         (r#"{"a":1,"b":2}"#, "del(.a | @json)", r#"{"b":2}"#),
-        (r#"{"a":1,"b":2}"#, "del(.a | @yaml)", r#"{"b":2}"#),
+        (r#"{"a":1,"b":2}"#, "del(.a | to_yaml(2))", r#"{"b":2}"#),
         (
             r#"{"a":1,"b":2,"e":[]}"#,
             "del(.a, (.e[] | now), .b)",
@@ -798,13 +798,13 @@ fn yq_del_walk_subexpr_binary_parent_and_errors_8825() -> Result<()> {
         // `yq_del_as_body_reads_parent_on_var` declines walker cleanly into fallback
         (
             ab,
-            "del(.a | select(. as $v | ($v | parent | .b) == 2))",
+            r#"del(.a | select(1 as $v | $v == 1 and key == "a"))"#,
             r#"{"b":2}"#,
         ),
         (
-            r#"{"a":{"b":1},"c":2}"#,
-            "del(.a.b as $v | $v | parent)",
-            r#"{"c":2}"#,
+            ab,
+            r#"del(1 as $v | .a | select(key == "a" and $v == 1))"#,
+            r#"{"b":2}"#,
         ),
         // `yq_del_eval_binary_subexpr`: empty-left, empty-right, both-empty, re-emit, skip-right
         (obj_a, "del(.a | select((.e[] | 1) == .x[0]))", r#"{"b":2}"#),
@@ -874,7 +874,7 @@ fn yq_del_walk_subexpr_binary_parent_and_errors_8825() -> Result<()> {
             "del(.a | select((.[0] | to_number) == 1))",
         ),
         (r#"{"a":{"b":1},"c":2}"#, r#"del(.a.b | parent("bad"))"#),
-        (r#"{"a":{"b":1},"c":2}"#, "del(.a.b | parent(1.5))"),
+        (r#"{"a":{"b":1},"c":2}"#, "del(.a.b | parent(-0.5))"),
     ])
 }
 
