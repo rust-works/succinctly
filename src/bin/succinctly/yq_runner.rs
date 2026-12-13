@@ -4240,7 +4240,7 @@ fn walk_alias_groups<W: AsRef<[u64]> + Clone>(
 /// relative to the container it lands in, so
 /// [`reconcile_presentation_at_depth`] resolves it once it has that
 /// container in hand.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PathStep {
     Key(String),
     Index(i64),
@@ -4942,6 +4942,92 @@ fn mark_written_keys(
     }
 }
 
+fn static_comma_key_step(expr: &Expr) -> Option<PathStep> {
+    let expr = strip_parens(expr);
+    if let Some((idx, text)) = Expr::spelled_int_key(expr) {
+        return Some(PathStep::Spelled(idx, text.into()));
+    }
+    match expr {
+        Expr::Literal(Literal::String(key)) => Some(PathStep::Key(key.to_string())),
+        Expr::Literal(Literal::Int(idx)) => Some(PathStep::Index(*idx)),
+        Expr::Literal(Literal::NumberLiteral(jq::NumberRepr::Int(idx), _)) => {
+            Some(PathStep::Index(*idx))
+        }
+        _ => None,
+    }
+}
+
+fn push_static_comma_keys(expr: &Expr, out: &mut Vec<PathStep>) -> bool {
+    match strip_parens(expr) {
+        Expr::Comma(items) => items.iter().all(|item| push_static_comma_keys(item, out)),
+        other => {
+            let Some(step) = static_comma_key_step(other) else {
+                return false;
+            };
+            out.push(step);
+            true
+        }
+    }
+}
+
+/// Expand a `del(...)` target into every concrete static path it names, including static
+/// comma-index shapes such as `.s[0, 2]`, `.s[(0, 1), 2]`, and `.s[0, 1][0]` (#8762).
+fn static_del_paths(lhs: &Expr) -> Option<Vec<Vec<PathStep>>> {
+    if let Some(prefix) = del_slice_run_prefix(lhs) {
+        return Some(vec![prefix]);
+    }
+    match lhs {
+        Expr::Paren(inner) | Expr::Optional(inner) => static_del_paths(inner),
+        Expr::Comma(branches) => {
+            let mut all = Vec::new();
+            for b in branches {
+                all.extend(static_del_paths(b)?);
+            }
+            Some(all)
+        }
+        Expr::IndexExpr { target, key } => {
+            let Expr::Comma(_) = strip_parens(key) else {
+                let mut path = Vec::new();
+                return static_path_steps_each(lhs, false, &mut path).then_some(vec![path]);
+            };
+            let prefixes = static_del_paths(target)?;
+            let mut steps = Vec::new();
+            if !push_static_comma_keys(key, &mut steps) {
+                return None;
+            }
+            let mut all = Vec::new();
+            for prefix in &prefixes {
+                for step in &steps {
+                    let mut p = prefix.clone();
+                    p.push(step.clone());
+                    all.push(p);
+                }
+            }
+            Some(all)
+        }
+        Expr::Pipe(stages) => {
+            let mut paths = vec![Vec::new()];
+            for stage in stages {
+                let tails = static_del_paths(stage)?;
+                let mut next = Vec::new();
+                for prefix in &paths {
+                    for tail in &tails {
+                        let mut p = prefix.clone();
+                        p.extend(tail.iter().cloned());
+                        next.push(p);
+                    }
+                }
+                paths = next;
+            }
+            Some(paths)
+        }
+        _ => {
+            let mut path = Vec::new();
+            static_path_steps_each(lhs, false, &mut path).then_some(vec![path])
+        }
+    }
+}
+
 /// Resolve which paths `expr` writes to, or `None` when any write stage's
 /// left-hand side is not a static navigation chain (#870).
 ///
@@ -4994,92 +5080,6 @@ fn collect_write_targets_with_aliases(
     ) -> bool {
         let stage = next_stage(out);
         push_at(lhs, kind, flags, appends, stage, out)
-    }
-
-    fn static_comma_key_step(expr: &Expr) -> Option<PathStep> {
-        let expr = strip_parens(expr);
-        if let Some((idx, text)) = Expr::spelled_int_key(expr) {
-            return Some(PathStep::Spelled(idx, text.into()));
-        }
-        match expr {
-            Expr::Literal(Literal::String(key)) => Some(PathStep::Key(key.to_string())),
-            Expr::Literal(Literal::Int(idx)) => Some(PathStep::Index(*idx)),
-            Expr::Literal(Literal::NumberLiteral(jq::NumberRepr::Int(idx), _)) => {
-                Some(PathStep::Index(*idx))
-            }
-            _ => None,
-        }
-    }
-
-    fn push_static_comma_keys(expr: &Expr, out: &mut Vec<PathStep>) -> bool {
-        match strip_parens(expr) {
-            Expr::Comma(items) => items.iter().all(|item| push_static_comma_keys(item, out)),
-            other => {
-                let Some(step) = static_comma_key_step(other) else {
-                    return false;
-                };
-                out.push(step);
-                true
-            }
-        }
-    }
-
-    /// Expand a `del(...)` target into every concrete static path it names, including static
-    /// comma-index shapes such as `.s[0, 2]`, `.s[(0, 1), 2]`, and `.s[0, 1][0]` (#8762).
-    fn static_del_paths(lhs: &Expr) -> Option<Vec<Vec<PathStep>>> {
-        if let Some(prefix) = del_slice_run_prefix(lhs) {
-            return Some(vec![prefix]);
-        }
-        match lhs {
-            Expr::Paren(inner) | Expr::Optional(inner) => static_del_paths(inner),
-            Expr::Comma(branches) => {
-                let mut all = Vec::new();
-                for b in branches {
-                    all.extend(static_del_paths(b)?);
-                }
-                Some(all)
-            }
-            Expr::IndexExpr { target, key } => {
-                let Expr::Comma(_) = strip_parens(key) else {
-                    let mut path = Vec::new();
-                    return static_path_steps_each(lhs, false, &mut path).then_some(vec![path]);
-                };
-                let prefixes = static_del_paths(target)?;
-                let mut steps = Vec::new();
-                if !push_static_comma_keys(key, &mut steps) {
-                    return None;
-                }
-                let mut all = Vec::new();
-                for prefix in &prefixes {
-                    for step in &steps {
-                        let mut p = prefix.clone();
-                        p.push(step.clone());
-                        all.push(p);
-                    }
-                }
-                Some(all)
-            }
-            Expr::Pipe(stages) => {
-                let mut paths = vec![Vec::new()];
-                for stage in stages {
-                    let tails = static_del_paths(stage)?;
-                    let mut next = Vec::new();
-                    for prefix in &paths {
-                        for tail in &tails {
-                            let mut p = prefix.clone();
-                            p.extend(tail.iter().cloned());
-                            next.push(p);
-                        }
-                    }
-                    paths = next;
-                }
-                Some(paths)
-            }
-            _ => {
-                let mut path = Vec::new();
-                static_path_steps_each(lhs, false, &mut path).then_some(vec![path])
-            }
-        }
     }
 
     fn push_at(
@@ -5302,13 +5302,13 @@ fn collect_write_targets_with_aliases(
         return None;
     }
     resolve_spelled_steps(&mut out, doc);
+    if out.iter().any(renumbers_array) && (out.len() > 1 || !groups.is_empty()) {
+        resolve_negative_steps(&mut out, doc, groups);
+    }
     if !groups.is_empty() {
-        if out.iter().any(renumbers_array) {
-            resolve_negative_steps(&mut out, doc);
-        }
         out = redirect_targets_through_aliases(out, groups);
     }
-    resolve_stage_order(out, doc)
+    resolve_stage_order(out)
 }
 
 /// Turn every [`PathStep::Spelled`] of `targets` into the step it names in `doc`, the document the
@@ -5371,44 +5371,607 @@ fn resolve_spelled_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) 
     }
 }
 
-/// Turn the negative indexes of `targets` into the slots they name (#8481):
+fn path_steps_as_values(path: &[PathStep]) -> Option<Vec<OwnedValue>> {
+    path.iter()
+        .map(|step| match step {
+            PathStep::Key(name) => Some(OwnedValue::String(name.clone().into())),
+            PathStep::Index(slot) => Some(OwnedValue::Int(*slot)),
+            PathStep::Each | PathStep::Spelled(..) => None,
+        })
+        .collect()
+}
+
+fn owned_values_as_path_steps(values: &[OwnedValue]) -> Option<Vec<PathStep>> {
+    values
+        .iter()
+        .map(|value| match value {
+            OwnedValue::String(name) => Some(PathStep::Key(name.to_string())),
+            OwnedValue::Int(slot) => Some(PathStep::Index(*slot)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Redirect a path through `live_groups` up to `hops` times. When `include_full` is `false`, only
+/// strict prefixes are redirected (descending *through* an alias moves onto the anchor, while
+/// ending *at* the alias stays on the alias). When `include_full` is `true`, the full path itself
+/// is also canonicalized onto its anchor (used when inspecting a container node before descending
+/// into a child step).
+fn redirect_path_with_live_groups(
+    path: &[PathStep],
+    live_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    invalidated_arrays: &[Vec<OwnedValue>],
+    hops: usize,
+    include_full: bool,
+) -> Vec<PathStep> {
+    let mut out = path.to_vec();
+    if live_groups.is_empty() || out.is_empty() {
+        return out;
+    }
+    'hops: for _ in 0..hops {
+        let Some(values) = path_steps_as_values(&out) else {
+            break;
+        };
+        let max_cut = if include_full {
+            values.len()
+        } else {
+            values.len().saturating_sub(1)
+        };
+        for cut in 1..=max_cut {
+            let Some((anchor, _)) = live_groups
+                .iter()
+                .find(|(_, aliases)| aliases.iter().any(|a| a[..] == values[..cut]))
+            else {
+                continue;
+            };
+            if invalidated_arrays
+                .iter()
+                .any(|array| cut >= array.len() && values[..array.len()] == array[..])
+            {
+                break 'hops;
+            }
+            let Some(head) = owned_values_as_path_steps(anchor) else {
+                break 'hops;
+            };
+            out.splice(..cut, head);
+            continue 'hops;
+        }
+        break;
+    }
+    out
+}
+
+/// Advance `live_groups` and `invalidated_arrays` past one stage's rebinds and deletions
+/// (#8762, #8834). Each op carries `(path, kind, replaces_subtree)`, where `replaces_subtree` is
+/// true for a closed-literal `Set` (`fresh == true`) that destroys any anchors or aliases strictly
+/// nested under `path`.
+///
+/// Returns `(old_def_pre_stage, surviving_aliases_pre_stage)` for any group whose anchor
+/// declaration (`def`) was deleted or destroyed by this stage so [`StageArrayTracker`] can
+/// transfer tracked lengths or invalidate surviving aliases.
+fn advance_live_groups(
+    stage_ops: &[(&[PathStep], WriteKind, bool)],
+    live_groups: &mut Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>,
+    invalidated_arrays: &mut Vec<Vec<OwnedValue>>,
+) -> Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> {
+    let mut orphaned_groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = Vec::new();
+    if live_groups.is_empty() {
+        return orphaned_groups;
+    }
+    let mut removed_keys: Vec<(Vec<OwnedValue>, String)> = Vec::new();
+    let mut array_mentions: Vec<(Vec<OwnedValue>, Vec<usize>)> = Vec::new();
+    for &(path, kind, replaces_subtree) in stage_ops {
+        let Some(values) = path_steps_as_values(path) else {
+            continue;
+        };
+        match kind {
+            WriteKind::Set => {
+                if replaces_subtree {
+                    // A closed-literal `Set` replaces the subtree at `values`: an anchor strictly
+                    // inside `values` is destroyed (orphaning surviving aliases outside `values`),
+                    // while an anchor *at* `values` itself keeps `&name` (`.a = [1, 2]`). Any
+                    // alias at or under `values` is detached.
+                    let mut kept = Vec::with_capacity(live_groups.len());
+                    for (def, mut aliases) in std::mem::take(live_groups) {
+                        if def.len() > values.len() && def.starts_with(&values) {
+                            let survivors: Vec<Vec<OwnedValue>> = aliases
+                                .into_iter()
+                                .filter(|a| !a.starts_with(&values))
+                                .collect();
+                            if !survivors.is_empty() {
+                                orphaned_groups.push((def, survivors));
+                            }
+                            continue;
+                        }
+                        aliases.retain(|a| !a.starts_with(&values));
+                        if !aliases.is_empty() {
+                            kept.push((def, aliases));
+                        }
+                    }
+                    *live_groups = kept;
+                } else {
+                    // Rebinding an alias position detaches it for later stages.
+                    for (_, aliases) in live_groups.iter_mut() {
+                        aliases.retain(|a| a[..] != values[..]);
+                    }
+                    live_groups.retain(|(_, aliases)| !aliases.is_empty());
+                }
+            }
+            WriteKind::Del => {
+                let Some((last, parent)) = values.split_last() else {
+                    live_groups.clear();
+                    break;
+                };
+                match last {
+                    OwnedValue::String(key) => {
+                        removed_keys.push((parent.to_vec(), key.to_string()));
+                    }
+                    OwnedValue::Int(slot) if *slot < 0 => {
+                        let parent_vec = parent.to_vec();
+                        if !invalidated_arrays.contains(&parent_vec) {
+                            invalidated_arrays.push(parent_vec);
+                        }
+                    }
+                    OwnedValue::Int(slot) => {
+                        let slot = *slot as usize;
+                        match array_mentions.iter_mut().find(|(a, _)| a[..] == parent[..]) {
+                            Some((_, slots)) => slots.push(slot),
+                            None => array_mentions.push((parent.to_vec(), vec![slot])),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if removed_keys.is_empty() && array_mentions.is_empty() {
+        return orphaned_groups;
+    }
+    let array_removals: Vec<(Vec<OwnedValue>, Vec<usize>)> = array_mentions
+        .into_iter()
+        .map(|(array, slots)| (array, effective_removals(&slots)))
+        .collect();
+    let rebase_one = |path: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
+        let mut out = path.to_vec();
+        for (container, key) in &removed_keys {
+            if path.len() > container.len() && path[..container.len()] == container[..] {
+                if let OwnedValue::String(k) = &path[container.len()] {
+                    if k.as_str() == key {
+                        return None;
+                    }
+                }
+            }
+        }
+        for (container, removed) in &array_removals {
+            if path.len() > container.len() && path[..container.len()] == container[..] {
+                if let OwnedValue::Int(slot) = &path[container.len()] {
+                    let Ok(slot_u) = usize::try_from(*slot) else {
+                        continue;
+                    };
+                    if removed.binary_search(&slot_u).is_ok() {
+                        return None;
+                    }
+                    let shift = removed.partition_point(|&r| r < slot_u);
+                    if shift > 0 {
+                        out[container.len()] = OwnedValue::Int((slot_u - shift) as i64);
+                    }
+                }
+            }
+        }
+        Some(out)
+    };
+    *live_groups = std::mem::take(live_groups)
+        .into_iter()
+        .filter_map(|(def, aliases)| {
+            let Some(new_def) = rebase_one(&def) else {
+                let survivors: Vec<Vec<OwnedValue>> = aliases
+                    .into_iter()
+                    .filter(|a| rebase_one(a).is_some())
+                    .collect();
+                if !survivors.is_empty() {
+                    orphaned_groups.push((def, survivors));
+                }
+                return None;
+            };
+            let new_aliases: Vec<Vec<OwnedValue>> =
+                aliases.into_iter().filter_map(|a| rebase_one(&a)).collect();
+            (!new_aliases.is_empty()).then_some((new_def, new_aliases))
+        })
+        .collect();
+    orphaned_groups
+}
+
+/// Tracks stage-by-stage array lengths, deletions, and structural invalidations against a pristine
+/// document `doc` (#8834), so multi-stage negative indices and pre-`del` assignments resolve
+/// against the container sizes each stage actually sees.
+struct StageArrayTracker<'v> {
+    doc: &'v OwnedValue,
+    /// Completed stages' array removals in each stage's coordinates (after strict-prefix alias
+    /// redirection), sorted shallowest array first.
+    prev_dels: Vec<Vec<StageRemovals>>,
+    /// Number of slots removed so far from each array, keyed by its pristine path.
+    removed_count: HashMap<Vec<PathStep>, usize>,
+    /// Pristine paths whose length or structure can no longer be trusted from `doc` alone
+    /// (replaced by a `Set`, padded past the end, deleted by a non-array/slice `Del`, or
+    /// invalidated by an unmodelled stage). An empty path invalidates every container.
+    invalidated: Vec<Vec<PathStep>>,
+    live_groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>,
+    invalidated_alias_arrays: Vec<Vec<OwnedValue>>,
+    hops: usize,
+}
+
+impl<'v> StageArrayTracker<'v> {
+    fn new(doc: &'v OwnedValue, groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)]) -> Self {
+        let hops = groups
+            .iter()
+            .map(|(_, aliases)| aliases.len())
+            .sum::<usize>()
+            + 1;
+        Self {
+            doc,
+            prev_dels: Vec::new(),
+            removed_count: HashMap::new(),
+            invalidated: Vec::new(),
+            live_groups: groups.to_vec(),
+            invalidated_alias_arrays: Vec::new(),
+            hops,
+        }
+    }
+
+    fn to_pristine(&self, cur_path: &[PathStep]) -> Option<Vec<PathStep>> {
+        let mut path = cur_path.to_vec();
+        for stage in self.prev_dels.iter().rev() {
+            match shift_through_stage(&path, stage, true) {
+                Shifted::Path(shifted) => path = shifted,
+                Shifted::Removed | Shifted::Unknown => return None,
+            }
+        }
+        Some(path)
+    }
+
+    fn is_invalidated(&self, pristine_path: &[PathStep]) -> bool {
+        self.invalidated
+            .iter()
+            .any(|inv| pristine_path.starts_with(inv))
+    }
+
+    fn invalidate_pristine(&mut self, path: Vec<PathStep>) {
+        if !self.invalidated.iter().any(|inv| path.starts_with(inv)) {
+            self.invalidated.push(path);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.invalidated.clear();
+        self.invalidated.push(Vec::new());
+    }
+
+    /// Look up the pristine path, pristine node, and current array length (when the node is an
+    /// array) for a container `cur_path` in the current stage's coordinates. Returns `None` if the
+    /// container was invalidated, deleted, or does not exist in `doc`.
+    fn current_node_and_len(
+        &self,
+        cur_path: &[PathStep],
+    ) -> Option<(Vec<PathStep>, &'v OwnedValue, Option<usize>)> {
+        // Check invalidation on the unredirected path BEFORE redirecting through `live_groups`
+        // (#8834): if an ancestor container holding `*a` was overwritten (`.s = [[99], [88]]`
+        // over `s: [5, *a]`), we must not jump out of invalidated `.s` onto `&a`.
+        if let Some(raw_pristine) = self.to_pristine(cur_path) {
+            if self.is_invalidated(&raw_pristine) {
+                return None;
+            }
+        }
+        let canon = redirect_path_with_live_groups(
+            cur_path,
+            &self.live_groups,
+            &self.invalidated_alias_arrays,
+            self.hops,
+            true,
+        );
+        let pristine_path = self.to_pristine(&canon)?;
+        if self.is_invalidated(&pristine_path) {
+            return None;
+        }
+        let node = read_owned_at(self.doc, &pristine_path)?;
+        let len = match node {
+            OwnedValue::Array(items) => {
+                let gone = self.removed_count.get(&pristine_path).copied().unwrap_or(0);
+                Some(items.len().saturating_sub(gone))
+            }
+            _ => None,
+        };
+        Some((pristine_path, node, len))
+    }
+
+    /// Advance the tracker past one stage's already-resolved writes and deletions, returning the
+    /// stage's array removals (shallowest array first) in that stage's coordinates.
+    fn apply_stage(
+        &mut self,
+        stage_ops: &[(Vec<PathStep>, WriteKind, bool)],
+    ) -> Vec<StageRemovals> {
+        let redirected: Vec<(Vec<PathStep>, WriteKind, bool)> = stage_ops
+            .iter()
+            .map(|(path, kind, replaces_subtree)| {
+                (
+                    redirect_path_with_live_groups(
+                        path,
+                        &self.live_groups,
+                        &self.invalidated_alias_arrays,
+                        self.hops,
+                        false,
+                    ),
+                    *kind,
+                    *replaces_subtree,
+                )
+            })
+            .collect();
+
+        let mut array_mentions: Vec<(Vec<PathStep>, Vec<i64>)> = Vec::new();
+        let mut pending_invalidations: Vec<Vec<PathStep>> = Vec::new();
+        // Subset of `pending_invalidations` that came from length-changing mutations (`Set`,
+        // negative `Del`, OOB padding), not plain whole-key deletion (`del(.a)`), so orphaned
+        // aliases can inherit exact `removed_count` when their anchor was only deleted (#8834).
+        let mut length_invalidations: Vec<Vec<PathStep>> = Vec::new();
+
+        for (path, kind, _) in &redirected {
+            match kind {
+                WriteKind::Set => {
+                    let prefix_len = path
+                        .iter()
+                        .position(|step| matches!(step, PathStep::Each))
+                        .unwrap_or(path.len());
+                    let prefix = &path[..prefix_len];
+                    // An in-bounds element write leaves parent array lengths intact; writing past
+                    // the end pads the parent array, invalidating its length for later stages.
+                    for (p, step) in prefix.iter().enumerate() {
+                        if let PathStep::Index(idx) = step {
+                            if *idx >= 0 {
+                                if let Some((pristine_parent, _, Some(cur_len))) =
+                                    self.current_node_and_len(&prefix[..p])
+                                {
+                                    if resolve_index(*idx, cur_len).is_none() {
+                                        length_invalidations.push(pristine_parent.clone());
+                                        pending_invalidations.push(pristine_parent);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pristine) = self.to_pristine(prefix) {
+                        length_invalidations.push(pristine.clone());
+                        pending_invalidations.push(pristine);
+                    }
+                }
+                WriteKind::Del => {
+                    let has_each = path.iter().any(|step| matches!(step, PathStep::Each));
+                    if !has_each {
+                        if let Some((PathStep::Index(slot), array)) = path.split_last() {
+                            if *slot >= 0 {
+                                match array_mentions
+                                    .iter_mut()
+                                    .find(|(a, _)| a.as_slice() == array)
+                                {
+                                    Some((_, mentions)) => mentions.push(*slot),
+                                    None => array_mentions.push((array.to_vec(), vec![*slot])),
+                                }
+                                continue;
+                            }
+                            let canon = redirect_path_with_live_groups(
+                                array,
+                                &self.live_groups,
+                                &self.invalidated_alias_arrays,
+                                self.hops,
+                                true,
+                            );
+                            if let Some(pristine) = self.to_pristine(&canon) {
+                                length_invalidations.push(pristine.clone());
+                                pending_invalidations.push(pristine);
+                            } else {
+                                length_invalidations.push(Vec::new());
+                                pending_invalidations.push(Vec::new());
+                            }
+                            continue;
+                        }
+                    }
+                    let prefix_len = path
+                        .iter()
+                        .position(|step| matches!(step, PathStep::Each))
+                        .unwrap_or(path.len());
+                    let prefix = &path[..prefix_len];
+                    if let Some(pristine) = self.to_pristine(prefix) {
+                        pending_invalidations.push(pristine);
+                    } else {
+                        length_invalidations.push(Vec::new());
+                        pending_invalidations.push(Vec::new());
+                    }
+                }
+            }
+        }
+
+        array_mentions.sort_by_key(|(array, _)| array.len());
+        let mut stage_removals: Vec<StageRemovals> = Vec::new();
+        for (array, mentions) in array_mentions {
+            let effective = effective_removals(&mentions);
+            if let Some((pristine_array, _, Some(cur_len))) = self.current_node_and_len(&array) {
+                // Deleting an out-of-bounds positive index pads the sequence in yq (`del(.s[99])`),
+                // invalidating its length for later negative indices.
+                if mentions
+                    .iter()
+                    .any(|&m| usize::try_from(m).is_ok_and(|u| u >= cur_len))
+                {
+                    length_invalidations.push(pristine_array.clone());
+                    pending_invalidations.push(pristine_array.clone());
+                }
+                let actual: Vec<i64> = effective
+                    .into_iter()
+                    .filter(|&r| usize::try_from(r).is_ok_and(|u| u < cur_len))
+                    .collect();
+                if !actual.is_empty() {
+                    *self.removed_count.entry(pristine_array).or_insert(0) += actual.len();
+                    stage_removals.push((array, actual));
+                }
+            } else if !effective.is_empty() {
+                stage_removals.push((array, effective));
+            }
+        }
+
+        let op_refs: Vec<(&[PathStep], WriteKind, bool)> = redirected
+            .iter()
+            .map(|(p, k, f)| (p.as_slice(), *k, *f))
+            .collect();
+        let orphaned_groups = advance_live_groups(
+            &op_refs,
+            &mut self.live_groups,
+            &mut self.invalidated_alias_arrays,
+        );
+        // When an anchor declaration is deleted while aliases survive, transfer the anchor's
+        // tracked `removed_count` / subtree invalidations to a single surviving alias (or
+        // invalidate when multiple aliases remain or the anchor's own length was already
+        // invalidated) so later negative indices neither read stale pristine length nor force an
+        // unnecessary positional fallback (#8834).
+        for (def_vals, aliases_vals) in orphaned_groups {
+            let def_pristine =
+                owned_values_as_path_steps(&def_vals).and_then(|steps| self.to_pristine(&steps));
+            let def_len_known = def_pristine.as_ref().is_some_and(|dp| {
+                !self.is_invalidated(dp)
+                    && !length_invalidations.iter().any(|inv| dp.starts_with(inv))
+            });
+            if def_len_known && aliases_vals.len() == 1 {
+                let dp = def_pristine.unwrap();
+                if let Some(alias_pristine) = owned_values_as_path_steps(&aliases_vals[0])
+                    .and_then(|steps| self.to_pristine(&steps))
+                {
+                    let copied_counts: Vec<(Vec<PathStep>, usize)> = self
+                        .removed_count
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&dp))
+                        .map(|(k, &c)| {
+                            let mut dst = alias_pristine.clone();
+                            dst.extend_from_slice(&k[dp.len()..]);
+                            (dst, c)
+                        })
+                        .collect();
+                    for (dst, c) in copied_counts {
+                        self.removed_count.insert(dst, c);
+                    }
+                    let copied_invs: Vec<Vec<PathStep>> = self
+                        .invalidated
+                        .iter()
+                        .chain(length_invalidations.iter())
+                        .filter(|inv| inv.starts_with(&dp))
+                        .map(|inv| {
+                            let mut dst = alias_pristine.clone();
+                            dst.extend_from_slice(&inv[dp.len()..]);
+                            dst
+                        })
+                        .collect();
+                    pending_invalidations.extend(copied_invs);
+                    continue;
+                }
+            }
+            for alias_vals in aliases_vals {
+                if let Some(alias_steps) = owned_values_as_path_steps(&alias_vals) {
+                    if let Some(pristine_alias) = self.to_pristine(&alias_steps) {
+                        pending_invalidations.push(pristine_alias);
+                    } else {
+                        pending_invalidations.push(Vec::new());
+                    }
+                }
+            }
+        }
+
+        for inv in pending_invalidations {
+            self.invalidate_pristine(inv);
+        }
+        if !stage_removals.is_empty() {
+            self.prev_dels.push(stage_removals.clone());
+        }
+        stage_removals
+    }
+}
+
+/// Turn the negative indexes of `targets` into the slots they name (#8481, #8834):
 /// [`resolve_stage_order`] compares and shifts slots, which an index counted from the end does
 /// not name.
 ///
-/// All of them or none, since it compares paths step by step, and `.s[-1]` resolved in one path
-/// would no longer match `.s[-1]` left in another. And only where each is in a `del` of the first
-/// stage, which reads `doc` as it is: a later stage reads what the earlier ones made of it. Nor
-/// where a path indexes past the end of a sequence, which pads it, so that a negative index after
-/// it counts from the longer one.
-fn resolve_negative_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) {
+/// Walks stages in execution order using [`StageArrayTracker`], tracking array lengths across
+/// earlier `del` / `delpaths` stages (including nested arrays and alias-linked inner deletions)
+/// and declining cleanly when an earlier write invalidated or padded a container.
+///
+/// All of them or none, since [`resolve_stage_order`] compares paths step by step, and `.s[-1]`
+/// resolved in one path would no longer match `.s[-1]` left in another. Nor where any path indexes
+/// past the end of a sequence, which pads it, so that a negative index after it counts from the
+/// longer one.
+fn resolve_negative_steps(
+    targets: &mut [WriteTarget],
+    doc: Option<&OwnedValue>,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) {
     let Some(doc) = doc else {
         return;
     };
-    let mut slots = Vec::new();
-    for (i, target) in targets.iter().enumerate() {
-        for (p, step) in target.path.iter().enumerate() {
-            let PathStep::Index(idx) = step else {
-                continue;
-            };
-            let items = match read_owned_at(doc, &target.path[..p]) {
-                Some(OwnedValue::Array(items)) => Some(items.len()),
-                _ => None,
-            };
-            if *idx >= 0 {
-                if items.is_some_and(|len| resolve_index(*idx, len).is_none()) {
-                    return;
-                }
-                continue;
-            }
-            if target.stage != 0 || target.kind != WriteKind::Del {
-                return;
-            }
-            let Some(slot) = items.and_then(|len| resolve_index(*idx, len)) else {
-                return;
-            };
-            slots.push((i, p, slot as i64));
-        }
+    let has_negative = targets.iter().any(|t| {
+        t.path
+            .iter()
+            .any(|step| matches!(step, PathStep::Index(idx) if *idx < 0))
+    });
+    if !has_negative {
+        return;
     }
+
+    let mut tracker = StageArrayTracker::new(doc, groups);
+    let mut working: Vec<Vec<PathStep>> = targets.iter().map(|t| t.path.clone()).collect();
+    let mut slots: Vec<(usize, usize, i64)> = Vec::new();
+
+    let mut start = 0;
+    while start < targets.len() {
+        let stage = targets[start].stage;
+        let mut end = start + 1;
+        while end < targets.len() && targets[end].stage == stage {
+            end += 1;
+        }
+
+        for (offset, path) in working[start..end].iter_mut().enumerate() {
+            let i = start + offset;
+            for p in 0..path.len() {
+                if matches!(path[p], PathStep::Each) {
+                    if path[p + 1..]
+                        .iter()
+                        .any(|step| matches!(step, PathStep::Index(idx) if *idx < 0))
+                    {
+                        return;
+                    }
+                    break;
+                }
+                let &PathStep::Index(idx) = &path[p] else {
+                    continue;
+                };
+                let cur_len = tracker
+                    .current_node_and_len(&path[..p])
+                    .and_then(|(_, _, len)| len);
+                if idx >= 0 {
+                    if cur_len.is_some_and(|len| resolve_index(idx, len).is_none()) {
+                        return;
+                    }
+                    continue;
+                }
+                let Some(slot) = cur_len.and_then(|len| resolve_index(idx, len)) else {
+                    return;
+                };
+                path[p] = PathStep::Index(slot as i64);
+                slots.push((i, p, slot as i64));
+            }
+        }
+
+        let stage_ops: Vec<(Vec<PathStep>, WriteKind, bool)> = working[start..end]
+            .iter()
+            .zip(&targets[start..end])
+            .map(|(path, target)| (path.clone(), target.kind, target.fresh))
+            .collect();
+        tracker.apply_stage(&stage_ops);
+        start = end;
+    }
+
     for (i, p, slot) in slots {
         targets[i].path[p] = PathStep::Index(slot);
     }
@@ -5493,13 +6056,7 @@ fn shift_through_stage(path: &[PathStep], stage: &[StageRemovals], backward: boo
 /// renumbering `del` that has one, and any pipe with nesting `del`s that holds one. A write past
 /// the end of the array is resolved but still prints the old way: the array it makes is longer
 /// than the survivors [`array_sources`] predicts.
-fn resolve_stage_order(
-    mut out: Vec<WriteTarget>,
-    doc: Option<&OwnedValue>,
-) -> Option<Vec<WriteTarget>> {
-    if out.len() > 1 && out.iter().any(renumbers_array) {
-        resolve_negative_steps(&mut out, doc);
-    }
+fn resolve_stage_order(out: Vec<WriteTarget>) -> Option<Vec<WriteTarget>> {
     // `d` renumbers `t` when `t` goes through the array `d` removes a slot of. Deletions of the
     // same array in one stage are exempt: `array_sources` removes them as one set, which is what
     // `del(.arr[0], .arr[2])` means.
@@ -5670,16 +6227,6 @@ fn redirect_targets_through_aliases(
     if groups.is_empty() || targets.is_empty() {
         return targets;
     }
-    let as_value = |step: &PathStep| match step {
-        PathStep::Key(name) => Some(OwnedValue::String(name.clone().into())),
-        PathStep::Index(slot) => Some(OwnedValue::Int(*slot)),
-        _ => None,
-    };
-    let as_step = |value: &OwnedValue| match value {
-        OwnedValue::String(name) => Some(PathStep::Key(name.to_string())),
-        OwnedValue::Int(slot) => Some(PathStep::Index(*slot)),
-        _ => None,
-    };
     let mut live_groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = groups.to_vec();
     let mut invalidated_arrays: Vec<Vec<OwnedValue>> = Vec::new();
     let hops: usize = groups
@@ -5698,134 +6245,21 @@ fn redirect_targets_through_aliases(
 
         // 1. Redirect every target in this stage through the currently live alias groups.
         for target in &mut targets[start..end] {
-            'hops: for _ in 0..hops {
-                let Some(values) = target
-                    .path
-                    .iter()
-                    .map(as_value)
-                    .collect::<Option<Vec<OwnedValue>>>()
-                else {
-                    break;
-                };
-                for cut in 1..values.len() {
-                    let Some((anchor, _)) = live_groups
-                        .iter()
-                        .find(|(_, aliases)| aliases.iter().any(|a| a[..] == values[..cut]))
-                    else {
-                        continue;
-                    };
-                    if invalidated_arrays
-                        .iter()
-                        .any(|array| cut >= array.len() && values[..array.len()] == array[..])
-                    {
-                        break 'hops;
-                    }
-                    let Some(head) = anchor
-                        .iter()
-                        .map(as_step)
-                        .collect::<Option<Vec<PathStep>>>()
-                    else {
-                        break 'hops;
-                    };
-                    target.path.splice(..cut, head);
-                    continue 'hops;
-                }
-                break;
-            }
+            target.path = redirect_path_with_live_groups(
+                &target.path,
+                &live_groups,
+                &invalidated_arrays,
+                hops,
+                false,
+            );
         }
 
         // 2. Advance `live_groups` past this stage's rebinds and deletions for later stages.
-        let mut removed_keys: Vec<(Vec<OwnedValue>, String)> = Vec::new();
-        let mut array_mentions: Vec<(Vec<OwnedValue>, Vec<usize>)> = Vec::new();
-        for target in &targets[start..end] {
-            let Some(values) = target
-                .path
-                .iter()
-                .map(as_value)
-                .collect::<Option<Vec<OwnedValue>>>()
-            else {
-                continue;
-            };
-            match target.kind {
-                WriteKind::Set => {
-                    // Rebinding an alias position detaches it for later stages.
-                    for (_, aliases) in &mut live_groups {
-                        aliases.retain(|a| a[..] != values[..]);
-                    }
-                    live_groups.retain(|(_, aliases)| !aliases.is_empty());
-                }
-                WriteKind::Del => {
-                    let Some((last, parent)) = values.split_last() else {
-                        live_groups.clear();
-                        break;
-                    };
-                    match last {
-                        OwnedValue::String(key) => {
-                            removed_keys.push((parent.to_vec(), key.to_string()));
-                        }
-                        OwnedValue::Int(slot) if *slot < 0 => {
-                            let parent_vec = parent.to_vec();
-                            if !invalidated_arrays.contains(&parent_vec) {
-                                invalidated_arrays.push(parent_vec);
-                            }
-                        }
-                        OwnedValue::Int(slot) => {
-                            let slot = *slot as usize;
-                            match array_mentions.iter_mut().find(|(a, _)| a[..] == parent[..]) {
-                                Some((_, slots)) => slots.push(slot),
-                                None => array_mentions.push((parent.to_vec(), vec![slot])),
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        if !removed_keys.is_empty() || !array_mentions.is_empty() {
-            let array_removals: Vec<(Vec<OwnedValue>, Vec<usize>)> = array_mentions
-                .into_iter()
-                .map(|(array, slots)| (array, effective_removals(&slots)))
-                .collect();
-            let rebase_one = |path: &[OwnedValue]| -> Option<Vec<OwnedValue>> {
-                let mut out = path.to_vec();
-                for (container, key) in &removed_keys {
-                    if path.len() > container.len() && path[..container.len()] == container[..] {
-                        if let OwnedValue::String(k) = &path[container.len()] {
-                            if k.as_str() == key {
-                                return None;
-                            }
-                        }
-                    }
-                }
-                for (container, removed) in &array_removals {
-                    if path.len() > container.len() && path[..container.len()] == container[..] {
-                        if let OwnedValue::Int(slot) = &path[container.len()] {
-                            let Ok(slot_u) = usize::try_from(*slot) else {
-                                continue;
-                            };
-                            if removed.binary_search(&slot_u).is_ok() {
-                                return None;
-                            }
-                            let shift = removed.partition_point(|&r| r < slot_u);
-                            if shift > 0 {
-                                out[container.len()] = OwnedValue::Int((slot_u - shift) as i64);
-                            }
-                        }
-                    }
-                }
-                Some(out)
-            };
-            live_groups = live_groups
-                .into_iter()
-                .filter_map(|(def, aliases)| {
-                    let new_def = rebase_one(&def)?;
-                    let new_aliases: Vec<Vec<OwnedValue>> =
-                        aliases.into_iter().filter_map(|a| rebase_one(&a)).collect();
-                    (!new_aliases.is_empty()).then_some((new_def, new_aliases))
-                })
-                .collect();
-        }
+        let stage_ops: Vec<(&[PathStep], WriteKind, bool)> = targets[start..end]
+            .iter()
+            .map(|t| (t.path.as_slice(), t.kind, t.fresh))
+            .collect();
+        let _ = advance_live_groups(&stage_ops, &mut live_groups, &mut invalidated_arrays);
 
         start = end;
     }
@@ -8367,6 +8801,762 @@ fn collect_assign_chain(expr: &Expr) -> Option<Vec<(&Expr, &Expr)>> {
     }
 }
 
+/// One stage of a pipe inspected by [`propagate_assign_alias_marks`] (#8834).
+enum AliasMarkStage<'e> {
+    Assign(&'e Expr, &'e Expr),
+    Del(Vec<Vec<PathStep>>),
+    /// A `del` / `delpaths` whose paths are not static (may renumber unknown arrays).
+    UnknownDel,
+    /// Any other non-passthrough stage (`|=`, `+=`, `//=`, `setpath`, ...).
+    Other,
+}
+
+/// Extract the full sequence of `Assign`, `Del`/`DelPaths`, and opaque stages in `expr` (#8834),
+/// mirroring [`collect_assign_chain`]'s top-level shape rules while keeping `del`/`delpaths`
+/// stages in place so assignment coordinates can be rebased past array deletions.
+fn collect_alias_mark_stages(expr: &Expr) -> Option<Vec<AliasMarkStage<'_>>> {
+    match expr {
+        Expr::Assign { path, value } => {
+            Some(vec![AliasMarkStage::Assign(path.as_ref(), value.as_ref())])
+        }
+        Expr::Builtin(Builtin::Del(inner)) => {
+            let has_slice = jq::walk::any_subexpr(inner, &mut |e| {
+                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+            });
+            Some(vec![if has_slice {
+                AliasMarkStage::UnknownDel
+            } else {
+                match static_del_paths(inner) {
+                    Some(paths) => AliasMarkStage::Del(paths),
+                    None => AliasMarkStage::UnknownDel,
+                }
+            }])
+        }
+        Expr::Builtin(Builtin::DelPaths(paths)) => {
+            let Expr::Array(inner) = paths.as_ref() else {
+                return Some(vec![AliasMarkStage::UnknownDel]);
+            };
+            let mut out = Vec::new();
+            for item in array_literal_items(inner) {
+                let mut steps = Vec::new();
+                if !literal_path_steps(item, &mut steps) || steps.is_empty() {
+                    return Some(vec![AliasMarkStage::UnknownDel]);
+                }
+                out.push(AliasMarkStage::Del(vec![steps]));
+            }
+            Some(out)
+        }
+        Expr::Identity
+        | Expr::Builtin(
+            Builtin::Select(_) | Builtin::Empty | Builtin::Debug | Builtin::DebugMsg(_),
+        ) => Some(Vec::new()),
+        Expr::Paren(inner) | Expr::Optional(inner) => collect_alias_mark_stages(inner),
+        Expr::Pipe(stages) => {
+            let mut out = Vec::new();
+            for stage in stages {
+                match collect_alias_mark_stages(stage) {
+                    Some(stage_items) => out.extend(stage_items),
+                    None => out.push(AliasMarkStage::Other),
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// What one `del` / `delpaths` stage did to array coordinates in [`propagate_assign_alias_marks`].
+enum DelStageEffect {
+    Known(Vec<StageRemovals>),
+    /// An unresolvable `del` on one array (`Some(array)`) or any array (`None`).
+    Unknown(Option<Vec<PathStep>>),
+}
+
+fn shift_through_del_effect(path: &[PathStep], effect: &DelStageEffect, backward: bool) -> Shifted {
+    match effect {
+        DelStageEffect::Known(removals) => shift_through_stage(path, removals, backward),
+        DelStageEffect::Unknown(Some(array)) => {
+            if path.len() > array.len()
+                && path[..array.len()] == **array
+                && matches!(path[array.len()], PathStep::Index(_))
+            {
+                Shifted::Unknown
+            } else {
+                Shifted::Path(path.to_vec())
+            }
+        }
+        DelStageEffect::Unknown(None) => {
+            if path.iter().any(|step| matches!(step, PathStep::Index(_))) {
+                Shifted::Unknown
+            } else {
+                Shifted::Path(path.to_vec())
+            }
+        }
+    }
+}
+
+enum NavResolve {
+    Ok,
+    UnresolvedNeg,
+    NotStatic,
+}
+
+fn push_nav_steps_at_stage(
+    expr: &Expr,
+    tracker: &StageArrayTracker<'_>,
+    out: &mut Vec<PathStep>,
+) -> NavResolve {
+    match expr {
+        Expr::Field(name) => {
+            out.push(PathStep::Key(name.clone()));
+            NavResolve::Ok
+        }
+        Expr::Index { idx, .. } => {
+            if *idx >= 0 {
+                out.push(PathStep::Index(*idx));
+                NavResolve::Ok
+            } else {
+                let Some(slot) = tracker
+                    .current_node_and_len(out)
+                    .and_then(|(_, _, len)| len)
+                    .and_then(|len| resolve_index(*idx, len))
+                else {
+                    return NavResolve::UnresolvedNeg;
+                };
+                out.push(PathStep::Index(slot as i64));
+                NavResolve::Ok
+            }
+        }
+        Expr::IndexExpr { target, .. } => {
+            if !matches!(**target, Expr::Identity) {
+                match push_nav_steps_at_stage(target, tracker, out) {
+                    NavResolve::Ok => {}
+                    other => return other,
+                }
+            }
+            if let Some((_, name)) = expr.literal_bracket_key() {
+                out.push(PathStep::Key(name.to_string()));
+                return NavResolve::Ok;
+            }
+            let Some((_, idx, text)) = expr.spelled_int_bracket() else {
+                return NavResolve::NotStatic;
+            };
+            let on_mapping = tracker
+                .current_node_and_len(out)
+                .is_some_and(|(_, node, _)| matches!(node, OwnedValue::Object(_)));
+            if on_mapping {
+                out.push(PathStep::Key(text.to_string()));
+                NavResolve::Ok
+            } else if idx >= 0 {
+                out.push(PathStep::Index(idx));
+                NavResolve::Ok
+            } else {
+                let Some(slot) = tracker
+                    .current_node_and_len(out)
+                    .and_then(|(_, _, len)| len)
+                    .and_then(|len| resolve_index(idx, len))
+                else {
+                    return NavResolve::UnresolvedNeg;
+                };
+                out.push(PathStep::Index(slot as i64));
+                NavResolve::Ok
+            }
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) => push_nav_steps_at_stage(inner, tracker, out),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                match push_nav_steps_at_stage(stage, tracker, out) {
+                    NavResolve::Ok => {}
+                    other => return other,
+                }
+            }
+            NavResolve::Ok
+        }
+        _ => NavResolve::NotStatic,
+    }
+}
+
+fn resolve_lhs_targets_at_stage(
+    expr: &Expr,
+    tracker: &StageArrayTracker<'_>,
+) -> Option<Vec<Option<Vec<PathStep>>>> {
+    match expr {
+        Expr::Comma(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.extend(resolve_lhs_targets_at_stage(item, tracker)?);
+            }
+            Some(out)
+        }
+        Expr::Paren(inner) => resolve_lhs_targets_at_stage(inner, tracker),
+        _ => {
+            let mut steps = Vec::new();
+            match push_nav_steps_at_stage(expr, tracker, &mut steps) {
+                NavResolve::Ok if !steps.is_empty() => Some(vec![Some(steps)]),
+                NavResolve::UnresolvedNeg => Some(vec![None]),
+                NavResolve::Ok | NavResolve::NotStatic => None,
+            }
+        }
+    }
+}
+
+fn path_steps_to_tree_steps(steps: &[PathStep]) -> Option<Vec<TreeStep<'_>>> {
+    steps
+        .iter()
+        .map(|step| match step {
+            PathStep::Key(k) => Some(TreeStep::Key(k.as_str())),
+            PathStep::Index(i) => usize::try_from(*i).ok().map(TreeStep::Index),
+            PathStep::Each | PathStep::Spelled(..) => None,
+        })
+        .collect()
+}
+
+fn path_steps_to_expr(steps: &[PathStep]) -> Option<Expr> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut exprs = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            PathStep::Key(k) => exprs.push(Expr::Field(k.clone())),
+            PathStep::Index(i) => exprs.push(Expr::index(*i)),
+            PathStep::Each | PathStep::Spelled(..) => return None,
+        }
+    }
+    Some(Expr::pipe(exprs))
+}
+
+fn tree_steps_to_path_steps(steps: &[TreeStep<'_>]) -> Vec<PathStep> {
+    steps
+        .iter()
+        .map(|step| match step {
+            TreeStep::Key(k) => PathStep::Key((*k).to_string()),
+            TreeStep::Index(i) => PathStep::Index(*i as i64),
+        })
+        .collect()
+}
+
+fn is_rhs_tree_read(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => is_rhs_tree_read(inner),
+        Expr::Comma(items) => items.iter().any(is_rhs_tree_read),
+        Expr::Array(inner) => is_rhs_tree_read(inner),
+        Expr::Object(entries) => entries.iter().any(|e| is_rhs_tree_read(&e.value)),
+        Expr::Literal(_) => false,
+        _ => is_static_read(expr),
+    }
+}
+
+fn rewrite_rhs_nav_expr(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    match expr {
+        Expr::Paren(inner) => Expr::paren(rewrite_rhs_nav_expr(inner, f)),
+        Expr::Comma(items) => Expr::Comma(
+            items
+                .iter()
+                .map(|item| rewrite_rhs_nav_expr(item, f))
+                .collect(),
+        ),
+        Expr::Array(inner) => Expr::Array(Box::new(rewrite_rhs_nav_expr(inner, f))),
+        Expr::Object(entries) => Expr::Object(
+            entries
+                .iter()
+                .map(|entry| jq::ObjectEntry {
+                    key: entry.key.clone(),
+                    value: rewrite_rhs_nav_expr(&entry.value, f),
+                })
+                .collect(),
+        ),
+        _ => f(expr).unwrap_or_else(|| expr.clone()),
+    }
+}
+
+/// Apply precomputed alias marks (`source` / construction `slots`, or clearing when both are
+/// `None`) to `targets` in `tree`. When `clear_descendants` is true (used for the stage-order
+/// working tree), replacing a container with a non-alias value clears any nested `*alias` marks so
+/// later reads of that container do not observe stale aliases.
+fn apply_resolved_alias_marks(
+    targets: &[Vec<TreeStep<'_>>],
+    targets_len: usize,
+    source: Option<&CommentTree>,
+    slots: Option<&[(Vec<PathStep>, CommentTree)]>,
+    clear_descendants: bool,
+    tree: &mut CommentTree,
+) {
+    if let Some(slots) = slots {
+        for path_steps in targets {
+            if let Some(node) = comment_tree_at_path_mut(tree, path_steps) {
+                clear_alias_marks(node);
+            }
+            for (rel_owned, src) in slots {
+                let Some(rel) = path_steps_to_tree_steps(rel_owned) else {
+                    continue;
+                };
+                let full: Vec<TreeStep<'_>> =
+                    path_steps.iter().chain(rel.iter()).copied().collect();
+                if let Some(node) = comment_tree_at_path_or_create_mut(tree, &full) {
+                    clear_alias_marks(node);
+                    if src.alias_name().is_some() {
+                        node.meta_mut().anchor = src.anchor_mark().cloned();
+                    }
+                    copy_alias_marks(src, node);
+                }
+            }
+        }
+        return;
+    }
+    for path_steps in targets {
+        match source {
+            // The source node is an alias itself: the target becomes one too, created if
+            // the write made it under a parent the tree has no node for (`.c.d = .b`, #2505).
+            Some(src) if src.alias_name().is_some() => {
+                if let Some(node) = comment_tree_at_path_or_create_mut(tree, path_steps) {
+                    node.meta_mut().anchor = src.anchor_mark().cloned();
+                }
+            }
+            // A container holding aliases is copied whole by go-yaml's `Set`, so each
+            // alias inside it stays one in the copy (`.c = .b` on `b: [*x]`, #2505).
+            Some(src) => {
+                if let Some(node) = comment_tree_at_path_or_create_mut(tree, path_steps) {
+                    clear_alias_marks(node);
+                    copy_alias_marks(src, node);
+                }
+            }
+            // A stale mark on the target goes when the write replaced its value. Only for
+            // a lone target: a source that is absent writes nothing in yq, so a comma's
+            // branches would lose a mark yq keeps (`(.c, .d) = .z` on `c: *x`), the flaw
+            // the lone target already has and this pass does not widen.
+            None if targets_len == 1 => {
+                if let Some(node) = comment_tree_at_path_mut(tree, path_steps) {
+                    if clear_descendants {
+                        clear_alias_marks(node);
+                    } else if matches!(node.anchor_mark(), Some(AnchorMark::Aliases(_))) {
+                        node.meta_mut().anchor = None;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Apply one assignment stage's alias-mark propagation or clearing to `targets` in `tree`.
+/// When `reading` is `Some(pristine)`, the RHS is read from `pristine` instead of `tree`.
+fn apply_alias_marks_to_targets(
+    targets: &[Vec<TreeStep<'_>>],
+    targets_len: usize,
+    reading: Option<&CommentTree>,
+    value_expr: &Expr,
+    tree: &mut CommentTree,
+) {
+    let src_tree: &CommentTree = reading.unwrap_or(tree);
+    let source = last_read_node(src_tree, value_expr)
+        .filter(|node| contains_alias_mark(node))
+        .cloned();
+    // A construction of static reads (`.c = [.b]`, `.c = {"z": .b}`) is a node of its own whose
+    // children are copies of the nodes it reads, so each alias among them stays one at its
+    // slot (#5249). The slots are read before any target is written, like the source above.
+    let slots: Option<Vec<(Vec<PathStep>, CommentTree)>> =
+        construction_alias_slots(src_tree, value_expr).map(|found| {
+            found
+                .into_iter()
+                .map(|(steps, node)| (tree_steps_to_path_steps(&steps), node.clone()))
+                .collect()
+        });
+    apply_resolved_alias_marks(
+        targets,
+        targets_len,
+        source.as_ref(),
+        slots.as_deref(),
+        false,
+        tree,
+    );
+}
+
+/// Apply one stage's already-redirected deletions to the working `CommentTree` in stage order:
+/// mapping-key deletions run deepest-first before array deletions (so `del(.s[0], .s[1].k)` deletes
+/// `.k` from pre-shift `s[1]`), and array removals run deepest-container-first, descending slot
+/// order within each array.
+fn apply_dels_to_work_tree(
+    work: &mut CommentTree,
+    stage_removals: &[StageRemovals],
+    redirected_dels: &[Vec<PathStep>],
+) {
+    let mut key_dels: Vec<&[PathStep]> = Vec::new();
+    for path in redirected_dels {
+        if path.iter().any(|step| matches!(step, PathStep::Each)) {
+            continue;
+        }
+        if path.is_empty() {
+            *work = CommentTree::empty();
+            return;
+        }
+        if matches!(path.last(), Some(PathStep::Key(_))) {
+            key_dels.push(path.as_slice());
+        }
+    }
+    key_dels.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for path in key_dels {
+        let Some((PathStep::Key(key), parent)) = path.split_last() else {
+            continue;
+        };
+        let Some(parent_steps) = path_steps_to_tree_steps(parent) else {
+            continue;
+        };
+        if let Some(CommentTree::Object(_, fields, _)) =
+            comment_tree_at_path_mut(work, &parent_steps)
+        {
+            fields.shift_remove(key.as_str());
+        }
+    }
+    for (array, removed) in stage_removals.iter().rev() {
+        let Some(steps) = path_steps_to_tree_steps(array) else {
+            continue;
+        };
+        if let Some(CommentTree::Array(_, items)) = comment_tree_at_path_mut(work, &steps) {
+            for &slot in removed.iter().rev() {
+                if let Ok(idx) = usize::try_from(slot) {
+                    if idx < items.len() {
+                        items.remove(idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`propagate_assign_alias_marks`] for a pipe that mixes plain assignments with `del` /
+/// `delpaths` (#8834): simulates alias marks in true stage execution order on a working clone of
+/// `pristine_tree` (so RHS reads see every earlier assignment and survive later `del`s, and both
+/// LHS and RHS paths redirect strictly through live aliases onto their anchors), then applies each
+/// assignment's precomputed marks to `tree` at LHS coordinates shifted forward past all later `del`
+/// stages (dropping targets removed by a later `del`).
+fn propagate_assign_alias_marks_with_dels(
+    stages: Vec<AliasMarkStage<'_>>,
+    pristine_value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    alias_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    tree: &mut CommentTree,
+) {
+    struct ResolvedAssign {
+        stage: usize,
+        targets_len: usize,
+        lhs_targets: Vec<Option<Vec<PathStep>>>,
+        source: Option<CommentTree>,
+        slots: Option<Vec<(Vec<PathStep>, CommentTree)>>,
+    }
+
+    let mut tracker = StageArrayTracker::new(pristine_value, alias_groups);
+    let mut work = pristine_tree.clone();
+    let mut work_desynced = false;
+    let mut del_stages: BTreeMap<usize, DelStageEffect> = BTreeMap::new();
+    let mut assigns: Vec<ResolvedAssign> = Vec::new();
+
+    for (stage_idx, stage) in stages.into_iter().enumerate() {
+        match stage {
+            AliasMarkStage::Assign(path_expr, value_expr) => {
+                let lhs_targets = resolve_lhs_targets_at_stage(path_expr, &tracker).map(|list| {
+                    list.into_iter()
+                        .map(|opt| {
+                            opt.map(|p| {
+                                redirect_path_with_live_groups(
+                                    &p,
+                                    &tracker.live_groups,
+                                    &tracker.invalidated_alias_arrays,
+                                    tracker.hops,
+                                    false,
+                                )
+                            })
+                        })
+                        .collect::<Vec<Option<Vec<PathStep>>>>()
+                });
+                let resolved_rhs = rewrite_rhs_nav_expr(value_expr, &|leaf| {
+                    let mut steps = Vec::new();
+                    match push_nav_steps_at_stage(leaf, &tracker, &mut steps) {
+                        NavResolve::Ok if !steps.is_empty() => {
+                            let redirected = redirect_path_with_live_groups(
+                                &steps,
+                                &tracker.live_groups,
+                                &tracker.invalidated_alias_arrays,
+                                tracker.hops,
+                                false,
+                            );
+                            path_steps_to_expr(&redirected)
+                        }
+                        NavResolve::UnresolvedNeg => Some(Expr::Builtin(Builtin::Empty)),
+                        NavResolve::Ok | NavResolve::NotStatic => None,
+                    }
+                });
+                let rhs_marks = if !work_desynced {
+                    let source = last_read_node(&work, &resolved_rhs)
+                        .filter(|node| contains_alias_mark(node))
+                        .cloned();
+                    let slots: Option<Vec<(Vec<PathStep>, CommentTree)>> =
+                        construction_alias_slots(&work, &resolved_rhs).map(|found| {
+                            found
+                                .into_iter()
+                                .map(|(steps, node)| {
+                                    (tree_steps_to_path_steps(&steps), node.clone())
+                                })
+                                .collect()
+                        });
+                    Some((source, slots))
+                } else if !is_rhs_tree_read(value_expr) {
+                    Some((None, None))
+                } else {
+                    None
+                };
+                if let Some(lhs_targets) = lhs_targets {
+                    let has_unresolved = lhs_targets.iter().any(Option::is_none);
+                    let targets_len = lhs_targets.len();
+                    let replaces_subtree = is_closed_literal(value_expr) || builds_bool(value_expr);
+                    let stage_ops: Vec<(Vec<PathStep>, WriteKind, bool)> = lhs_targets
+                        .iter()
+                        .flatten()
+                        .map(|p| (p.clone(), WriteKind::Set, replaces_subtree))
+                        .collect();
+                    if let Some((source, slots)) = rhs_marks {
+                        if !work_desynced {
+                            let work_targets: Vec<Vec<TreeStep<'_>>> = lhs_targets
+                                .iter()
+                                .flatten()
+                                .filter_map(|p| path_steps_to_tree_steps(p))
+                                .collect();
+                            if !work_targets.is_empty() {
+                                apply_resolved_alias_marks(
+                                    &work_targets,
+                                    targets_len,
+                                    source.as_ref(),
+                                    slots.as_deref(),
+                                    true,
+                                    &mut work,
+                                );
+                            }
+                        }
+                        assigns.push(ResolvedAssign {
+                            stage: stage_idx,
+                            targets_len,
+                            lhs_targets,
+                            source,
+                            slots,
+                        });
+                    }
+                    if has_unresolved {
+                        work_desynced = true;
+                    }
+                    if !stage_ops.is_empty() {
+                        tracker.apply_stage(&stage_ops);
+                    }
+                } else {
+                    tracker.invalidate_all();
+                    work_desynced = true;
+                }
+            }
+            AliasMarkStage::Del(raw_paths) => {
+                let mut resolved_dels: Vec<Vec<PathStep>> = Vec::new();
+                let mut unresolved_dels: Vec<Vec<PathStep>> = Vec::new();
+                let mut unknown_array: Option<Option<Vec<PathStep>>> = None;
+                for raw in raw_paths {
+                    let mut steps = Vec::with_capacity(raw.len());
+                    let mut unresolved = false;
+                    for step in raw {
+                        match step {
+                            PathStep::Key(text) => {
+                                let on_array = tracker
+                                    .current_node_and_len(&steps)
+                                    .and_then(|(_, _, len)| len);
+                                if let (Some(len), Ok(idx)) = (on_array, text.parse::<i64>()) {
+                                    if idx >= 0 {
+                                        steps.push(PathStep::Index(idx));
+                                    } else if let Some(slot) = resolve_index(idx, len) {
+                                        steps.push(PathStep::Index(slot as i64));
+                                    } else {
+                                        unknown_array = match unknown_array {
+                                            None => Some(Some(steps.clone())),
+                                            Some(Some(prev)) if prev == steps => Some(Some(prev)),
+                                            _ => Some(None),
+                                        };
+                                        steps.push(PathStep::Index(idx));
+                                        unresolved = true;
+                                        break;
+                                    }
+                                } else {
+                                    steps.push(PathStep::Key(text));
+                                }
+                            }
+                            PathStep::Spelled(idx, text) => {
+                                let on_mapping = tracker.current_node_and_len(&steps).is_some_and(
+                                    |(_, node, _)| matches!(node, OwnedValue::Object(_)),
+                                );
+                                if on_mapping {
+                                    steps.push(PathStep::Key(text));
+                                } else if idx >= 0 {
+                                    steps.push(PathStep::Index(idx));
+                                } else if let Some(slot) = tracker
+                                    .current_node_and_len(&steps)
+                                    .and_then(|(_, _, len)| len)
+                                    .and_then(|len| resolve_index(idx, len))
+                                {
+                                    steps.push(PathStep::Index(slot as i64));
+                                } else {
+                                    unknown_array = match unknown_array {
+                                        None => Some(Some(steps.clone())),
+                                        Some(Some(prev)) if prev == steps => Some(Some(prev)),
+                                        _ => Some(None),
+                                    };
+                                    steps.push(PathStep::Index(idx));
+                                    unresolved = true;
+                                    break;
+                                }
+                            }
+                            PathStep::Index(idx) if idx >= 0 => {
+                                steps.push(PathStep::Index(idx));
+                            }
+                            PathStep::Index(idx) => {
+                                if let Some(slot) = tracker
+                                    .current_node_and_len(&steps)
+                                    .and_then(|(_, _, len)| len)
+                                    .and_then(|len| resolve_index(idx, len))
+                                {
+                                    steps.push(PathStep::Index(slot as i64));
+                                } else {
+                                    unknown_array = match unknown_array {
+                                        None => Some(Some(steps.clone())),
+                                        Some(Some(prev)) if prev == steps => Some(Some(prev)),
+                                        _ => Some(None),
+                                    };
+                                    steps.push(PathStep::Index(idx));
+                                    unresolved = true;
+                                    break;
+                                }
+                            }
+                            PathStep::Each => steps.push(PathStep::Each),
+                        }
+                    }
+                    if unresolved {
+                        unresolved_dels.push(steps);
+                    } else {
+                        resolved_dels.push(steps);
+                    }
+                }
+                if let Some(array) = unknown_array {
+                    let mut canon_array = array.map(|arr| {
+                        redirect_path_with_live_groups(
+                            &arr,
+                            &tracker.live_groups,
+                            &tracker.invalidated_alias_arrays,
+                            tracker.hops,
+                            true,
+                        )
+                    });
+                    if let Some(ref arr) = canon_array {
+                        let touches_other = resolved_dels.iter().any(|p| {
+                            let redirected = redirect_path_with_live_groups(
+                                p,
+                                &tracker.live_groups,
+                                &tracker.invalidated_alias_arrays,
+                                tracker.hops,
+                                false,
+                            );
+                            matches!(
+                                redirected.split_last(),
+                                Some((PathStep::Index(_), parent)) if parent != arr.as_slice()
+                            )
+                        });
+                        if touches_other {
+                            canon_array = None;
+                        }
+                    }
+                    let stage_ops: Vec<(Vec<PathStep>, WriteKind, bool)> = resolved_dels
+                        .into_iter()
+                        .chain(unresolved_dels)
+                        .map(|p| (p, WriteKind::Del, false))
+                        .collect();
+                    if stage_ops.is_empty() {
+                        tracker.invalidate_all();
+                    } else {
+                        tracker.apply_stage(&stage_ops);
+                        if canon_array.is_none() {
+                            tracker.invalidate_all();
+                        }
+                    }
+                    work_desynced = true;
+                    del_stages.insert(stage_idx, DelStageEffect::Unknown(canon_array));
+                } else {
+                    let redirected_dels: Vec<Vec<PathStep>> = resolved_dels
+                        .iter()
+                        .map(|p| {
+                            redirect_path_with_live_groups(
+                                p,
+                                &tracker.live_groups,
+                                &tracker.invalidated_alias_arrays,
+                                tracker.hops,
+                                false,
+                            )
+                        })
+                        .collect();
+                    let stage_ops: Vec<(Vec<PathStep>, WriteKind, bool)> = resolved_dels
+                        .into_iter()
+                        .map(|p| (p, WriteKind::Del, false))
+                        .collect();
+                    let removals = tracker.apply_stage(&stage_ops);
+                    if !work_desynced {
+                        apply_dels_to_work_tree(&mut work, &removals, &redirected_dels);
+                    }
+                    if !removals.is_empty() {
+                        del_stages.insert(stage_idx, DelStageEffect::Known(removals));
+                    }
+                }
+            }
+            AliasMarkStage::UnknownDel => {
+                tracker.invalidate_all();
+                work_desynced = true;
+                del_stages.insert(stage_idx, DelStageEffect::Unknown(None));
+            }
+            AliasMarkStage::Other => {
+                tracker.invalidate_all();
+                work_desynced = true;
+            }
+        }
+    }
+
+    for assign in assigns {
+        let mut surviving_paths: Vec<Vec<PathStep>> = Vec::with_capacity(assign.lhs_targets.len());
+        for target in assign.lhs_targets {
+            let Some(mut path) = target else {
+                continue;
+            };
+            let mut ok = true;
+            for (_, effect) in del_stages.range((assign.stage + 1)..) {
+                match shift_through_del_effect(&path, effect, false) {
+                    Shifted::Path(shifted) => path = shifted,
+                    Shifted::Removed | Shifted::Unknown => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                surviving_paths.push(path);
+            }
+        }
+
+        let tree_targets: Vec<Vec<TreeStep<'_>>> = surviving_paths
+            .iter()
+            .filter_map(|p| path_steps_to_tree_steps(p))
+            .collect();
+        if !tree_targets.is_empty() {
+            apply_resolved_alias_marks(
+                &tree_targets,
+                assign.targets_len,
+                assign.source.as_ref(),
+                assign.slots.as_deref(),
+                false,
+                tree,
+            );
+        }
+    }
+}
+
 /// Propagate an alias mark through a plain assignment whose value is a
 /// static read of an aliased node (#2497, split from #1351's "case 2"):
 /// real `yq` prints `c: *x` for `.c = .b` when the source has `b: *x`,
@@ -8389,6 +9579,9 @@ fn collect_assign_chain(expr: &Expr) -> Option<Vec<(&Expr, &Expr)>> {
 /// answer pristine never had at all. Reading `tree` uniformly is therefore
 /// both simpler and gives the chain case exactly the "second stage sees the
 /// first stage's mark" behaviour it needs, with no separate fallback logic.
+/// When `expr` mixes assignments with `del` / `delpaths`,
+/// [`propagate_assign_alias_marks_with_dels`] resolves each stage against its
+/// own array lengths and rebases coordinates past later deletions (#8834).
 ///
 /// Each target node is updated **in place** (`meta_mut().anchor = ...`),
 /// never replaced wholesale — a plain assignment overwrites a go-yaml
@@ -8428,6 +9621,7 @@ fn propagate_assign_alias_marks(
     expr: &Expr,
     value: &OwnedValue,
     pristine: Option<(&OwnedValue, &CommentTree)>,
+    alias_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     tree: &mut CommentTree,
 ) {
     if let Some((op, path_expr, value_expr)) = lone_compound_assign(expr) {
@@ -8442,6 +9636,23 @@ fn propagate_assign_alias_marks(
             );
         }
         return;
+    }
+    if let Some((pristine_value, pristine_tree)) = pristine {
+        if let Some(all_stages) = collect_alias_mark_stages(expr) {
+            if all_stages
+                .iter()
+                .any(|s| matches!(s, AliasMarkStage::Del(_) | AliasMarkStage::UnknownDel))
+            {
+                propagate_assign_alias_marks_with_dels(
+                    all_stages,
+                    pristine_value,
+                    pristine_tree,
+                    alias_groups,
+                    tree,
+                );
+                return;
+            }
+        }
     }
     let pristine = pristine.map(|(_, tree)| tree);
     let Some(stages) = collect_assign_chain(expr) else {
@@ -8470,74 +9681,9 @@ fn propagate_assign_alias_marks(
         // The first stage reads the document as it came in, so a target that replaces the node
         // it reads (`.b = [.b]`) still finds the source's mark there (#6716); a later stage
         // reads what an earlier one wrote.
-        let reading: &CommentTree = match (stage, pristine) {
-            (0, Some(pristine)) => pristine,
-            _ => tree,
-        };
-        let source = last_read_node(reading, value_expr)
-            .filter(|node| contains_alias_mark(node))
-            .cloned();
-        // A construction of static reads (`.c = [.b]`, `.c = {"z": .b}`) is a node of its own whose
-        // children are copies of the nodes it reads, so each alias among them stays one at its
-        // slot (#5249). The slots are read before any target is written, like the source above.
-        let slots: Option<Vec<(Vec<TreeStep<'_>>, CommentTree)>> =
-            construction_alias_slots(reading, value_expr).map(|found| {
-                found
-                    .into_iter()
-                    .map(|(steps, node)| (steps, node.clone()))
-                    .collect()
-            });
-        if let Some(slots) = slots {
-            for path_steps in &targets {
-                if let Some(node) = comment_tree_at_path_mut(tree, path_steps) {
-                    clear_alias_marks(node);
-                }
-                for (rel, src) in &slots {
-                    let full: Vec<TreeStep<'_>> =
-                        path_steps.iter().chain(rel.iter()).copied().collect();
-                    if let Some(node) = comment_tree_at_path_or_create_mut(tree, &full) {
-                        clear_alias_marks(node);
-                        if src.alias_name().is_some() {
-                            node.meta_mut().anchor = src.anchor_mark().cloned();
-                        }
-                        copy_alias_marks(src, node);
-                    }
-                }
-            }
-            continue;
-        }
+        let reading = pristine.filter(|_| stage == 0);
         let targets_len = targets.len();
-        for path_steps in targets {
-            match &source {
-                // The source node is an alias itself: the target becomes one too, created if
-                // the write made it under a parent the tree has no node for (`.c.d = .b`, #2505).
-                Some(src) if src.alias_name().is_some() => {
-                    if let Some(node) = comment_tree_at_path_or_create_mut(tree, &path_steps) {
-                        node.meta_mut().anchor = src.anchor_mark().cloned();
-                    }
-                }
-                // A container holding aliases is copied whole by go-yaml's `Set`, so each
-                // alias inside it stays one in the copy (`.c = .b` on `b: [*x]`, #2505).
-                Some(src) => {
-                    if let Some(node) = comment_tree_at_path_or_create_mut(tree, &path_steps) {
-                        clear_alias_marks(node);
-                        copy_alias_marks(src, node);
-                    }
-                }
-                // A stale mark on the target goes when the write replaced its value. Only for
-                // a lone target: a source that is absent writes nothing in yq, so a comma's
-                // branches would lose a mark yq keeps (`(.c, .d) = .z` on `c: *x`), the flaw
-                // the lone target already has and this pass does not widen.
-                None if targets_len == 1 => {
-                    if let Some(node) = comment_tree_at_path_mut(tree, &path_steps) {
-                        if matches!(node.anchor_mark(), Some(AnchorMark::Aliases(_))) {
-                            node.meta_mut().anchor = None;
-                        }
-                    }
-                }
-                None => {}
-            }
-        }
+        apply_alias_marks_to_targets(&targets, targets_len, reading, value_expr, tree);
     }
 }
 
@@ -14744,7 +15890,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .as_ref()
                 .map(|(value, tree)| (value, tree));
             for (value, comments) in docs.iter_mut() {
-                propagate_assign_alias_marks(pass_expr, value, pristine_ctx, comments);
+                propagate_assign_alias_marks(
+                    pass_expr,
+                    value,
+                    pristine_ctx,
+                    alias_groups,
+                    comments,
+                );
             }
         }
     }
@@ -24436,6 +25588,360 @@ mod tests {
         );
         let neg_expr = jq::parse("del(.s[-1]) | .s[3][0] = 9").unwrap();
         assert!(collect_write_targets_with_aliases(&neg_expr, None, &groups).is_none());
+    }
+
+    /// #8834: multi-stage negative indices resolve stage by stage against tracked array lengths
+    /// (including nested arrays and alias-linked inner deletions), and decline cleanly when an
+    /// earlier stage invalidates or pads the sequence.
+    #[test]
+    fn resolve_negative_steps_tracks_later_stage_lengths_8834() {
+        let mut fields = IndexMap::new();
+        fields.insert(
+            "s".to_string(),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(5),
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(1),
+                OwnedValue::Int(1),
+            ]),
+        );
+        let scalar_doc = OwnedValue::Object(fields.into());
+        let scalar_groups = vec![(
+            vec![OwnedValue::String("s".into()), OwnedValue::Int(1)],
+            vec![
+                vec![OwnedValue::String("s".into()), OwnedValue::Int(3)],
+                vec![OwnedValue::String("s".into()), OwnedValue::Int(4)],
+            ],
+        )];
+
+        // `del(.s[0]) | del(.s[-1])` and `delpaths([["s",0],["s",-1]])` resolve stage 1's `-1`
+        // against length 4 -> slot 3 -> pristine slot 4.
+        for program in [
+            "del(.s[0]) | del(.s[-1])",
+            r#"delpaths([["s",0],["s",-1]])"#,
+        ] {
+            let expr = jq::parse_with_mode(program, jq::ParserMode::Yq).unwrap();
+            let targets =
+                collect_write_targets_with_aliases(&expr, Some(&scalar_doc), &scalar_groups)
+                    .unwrap();
+            let summary: Vec<(Vec<PathStep>, WriteKind)> =
+                targets.into_iter().map(|t| (t.path, t.kind)).collect();
+            assert_eq!(
+                summary,
+                vec![
+                    (
+                        vec![PathStep::Key("s".into()), PathStep::Index(0)],
+                        WriteKind::Del
+                    ),
+                    (
+                        vec![PathStep::Key("s".into()), PathStep::Index(4)],
+                        WriteKind::Del
+                    ),
+                ],
+                "{program}"
+            );
+        }
+
+        // `del(.s[-4]) | .s[-1].k = 9` over `s: [5, &a {k: 1}, 2, *a]` resolves stage 0 to slot 0,
+        // stage 1 to slot 2, then redirects `*a` (`s[2]`) onto `&a` (`s[0]`).
+        let mut k_map = IndexMap::new();
+        k_map.insert("k".to_string(), OwnedValue::Int(1));
+        let obj = OwnedValue::Object(k_map.into());
+        let mut obj_fields = IndexMap::new();
+        obj_fields.insert(
+            "s".to_string(),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(5),
+                obj.clone(),
+                OwnedValue::Int(2),
+                obj,
+            ]),
+        );
+        let obj_doc = OwnedValue::Object(obj_fields.into());
+        let obj_groups = vec![(
+            vec![OwnedValue::String("s".into()), OwnedValue::Int(1)],
+            vec![vec![OwnedValue::String("s".into()), OwnedValue::Int(3)]],
+        )];
+        let expr = jq::parse_with_mode("del(.s[-4]) | .s[-1].k = 9", jq::ParserMode::Yq).unwrap();
+        let targets =
+            collect_write_targets_with_aliases(&expr, Some(&obj_doc), &obj_groups).unwrap();
+        let summary: Vec<(Vec<PathStep>, WriteKind)> =
+            targets.into_iter().map(|t| (t.path, t.kind)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    vec![PathStep::Key("s".into()), PathStep::Index(0)],
+                    WriteKind::Del
+                ),
+                (
+                    vec![
+                        PathStep::Key("s".into()),
+                        PathStep::Index(0),
+                        PathStep::Key("k".into()),
+                    ],
+                    WriteKind::Set
+                ),
+            ]
+        );
+
+        // Unmodelled array growth before a negative `del` declines cleanly instead of resolving
+        // against the stale pristine length.
+        for growing in [
+            ".s += [9] | del(.s[0]) | del(.s[-1])",
+            ".s[10] = 9 | del(.s[0]) | del(.s[-1])",
+            "del(.s[0]) | .s = [1, 2] | del(.s[-1])",
+            "del(.s[0]) | del(.s[-99])",
+        ] {
+            let expr = jq::parse_with_mode(growing, jq::ParserMode::Yq).unwrap();
+            assert!(
+                collect_write_targets_with_aliases(&expr, Some(&scalar_doc), &scalar_groups)
+                    .is_none(),
+                "{growing} should decline"
+            );
+        }
+    }
+
+    /// #8834: `propagate_assign_alias_marks` rebases pre-`del` assignment coordinates past later
+    /// `del`/`delpaths` stages so surviving `*a` marks shifted into the pre-delete slot are never
+    /// stripped.
+    #[test]
+    fn propagate_assign_alias_marks_rebases_past_dels_8834() {
+        let mut p_fields = IndexMap::new();
+        p_fields.insert(
+            "s".to_string(),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(5),
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(1),
+                OwnedValue::Int(1),
+            ]),
+        );
+        let pristine_val = OwnedValue::Object(p_fields.into());
+
+        let mut p_tree_fields = IndexMap::new();
+        p_tree_fields.insert(
+            "s".to_string(),
+            CommentTree::array(
+                NodeMeta::empty(),
+                vec![
+                    CommentTree::empty(),
+                    CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Declares(
+                        "a".into(),
+                    )))),
+                    CommentTree::empty(),
+                    CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Aliases(
+                        "a".into(),
+                    )))),
+                    CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Aliases(
+                        "a".into(),
+                    )))),
+                ],
+            ),
+        );
+        let pristine_tree = CommentTree::object(NodeMeta::empty(), p_tree_fields, IndexMap::new());
+
+        let mut r_fields = IndexMap::new();
+        r_fields.insert(
+            "s".to_string(),
+            OwnedValue::array_from(vec![
+                OwnedValue::Int(1),
+                OwnedValue::Int(2),
+                OwnedValue::Int(99),
+                OwnedValue::Int(1),
+            ]),
+        );
+        let result_val = OwnedValue::Object(r_fields.into());
+
+        // Post-reconcile tree before `propagate_assign_alias_marks`: `s[0]` is `&a`, `s[2]` still
+        // carries pristine `s[3]`'s stale `*a`, and `s[3]` is the surviving `*a` from `s[4]`.
+        let make_post_tree = || {
+            let mut r_tree_fields = IndexMap::new();
+            r_tree_fields.insert(
+                "s".to_string(),
+                CommentTree::array(
+                    NodeMeta::empty(),
+                    vec![
+                        CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Declares(
+                            "a".into(),
+                        )))),
+                        CommentTree::empty(),
+                        CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Aliases(
+                            "a".into(),
+                        )))),
+                        CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Aliases(
+                            "a".into(),
+                        )))),
+                    ],
+                ),
+            );
+            CommentTree::object(NodeMeta::empty(), r_tree_fields, IndexMap::new())
+        };
+
+        let groups = vec![(
+            vec![OwnedValue::String("s".into()), OwnedValue::Int(1)],
+            vec![
+                vec![OwnedValue::String("s".into()), OwnedValue::Int(3)],
+                vec![OwnedValue::String("s".into()), OwnedValue::Int(4)],
+            ],
+        )];
+
+        for program in [
+            ".s[3] = 99 | del(.s[0])",
+            ".s[-2] = 99 | del(.s[0])",
+            ".s[3] = 99 | del(.s[0]) | .s[0] = 88",
+            r#".s[3] = 99 | delpaths([["s",0]])"#,
+        ] {
+            let expr = jq::parse_with_mode(program, jq::ParserMode::Yq).unwrap();
+            let mut tree = make_post_tree();
+            propagate_assign_alias_marks(
+                &expr,
+                &result_val,
+                Some((&pristine_val, &pristine_tree)),
+                &groups,
+                &mut tree,
+            );
+            let s = tree.field("s");
+            assert_eq!(
+                s.at_index(0).anchor_mark(),
+                Some(&AnchorMark::Declares("a".into())),
+                "{program}: s[0] keeps &a"
+            );
+            assert_eq!(
+                s.at_index(2).anchor_mark(),
+                None,
+                "{program}: s[2] (rebased from s[3]) loses stale *a"
+            );
+            assert_eq!(
+                s.at_index(3).anchor_mark(),
+                Some(&AnchorMark::Aliases("a".into())),
+                "{program}: s[3] (surviving *a from s[4]) keeps *a"
+            );
+        }
+
+        // Deleting the very element assigned (`.s[3] = 99 | del(.s[3])`) must not clear the
+        // surviving `*a` that shifted from `s[4]` into `s[3]`.
+        let expr = jq::parse_with_mode(".s[3] = 99 | del(.s[3])", jq::ParserMode::Yq).unwrap();
+        let mut del_self_fields = IndexMap::new();
+        del_self_fields.insert(
+            "s".to_string(),
+            CommentTree::array(
+                NodeMeta::empty(),
+                vec![
+                    CommentTree::empty(),
+                    CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Declares(
+                        "a".into(),
+                    )))),
+                    CommentTree::empty(),
+                    CommentTree::leaf(NodeMeta::empty_with_anchor(Some(AnchorMark::Aliases(
+                        "a".into(),
+                    )))),
+                ],
+            ),
+        );
+        let mut del_self_tree =
+            CommentTree::object(NodeMeta::empty(), del_self_fields, IndexMap::new());
+        propagate_assign_alias_marks(
+            &expr,
+            &result_val,
+            Some((&pristine_val, &pristine_tree)),
+            &groups,
+            &mut del_self_tree,
+        );
+        assert_eq!(
+            del_self_tree.field("s").at_index(3).anchor_mark(),
+            Some(&AnchorMark::Aliases("a".into())),
+            "deleting assigned s[3] must preserve shifted *a at s[3]"
+        );
+
+        // Review finding 1: 2nd+ assignment reading a slot deleted by a later `del` (including
+        // chained reads through a later-deleted slot) must preserve `*a`.
+        let chain_expr = jq::parse_with_mode(
+            ".s[0] = .s[3] | .s[2] = .s[0] | del(.s[0])",
+            jq::ParserMode::Yq,
+        )
+        .unwrap();
+        let mut chain_tree = make_post_tree();
+        propagate_assign_alias_marks(
+            &chain_expr,
+            &result_val,
+            Some((&pristine_val, &pristine_tree)),
+            &groups,
+            &mut chain_tree,
+        );
+        assert_eq!(
+            chain_tree.field("s").at_index(1).anchor_mark(),
+            Some(&AnchorMark::Aliases("a".into())),
+            "chained read through later-deleted s[0] must preserve *a on shifted s[1]"
+        );
+
+        // Review finding 3: overwriting a container holding `*a` must not jump out of invalidated
+        // `.s` onto `&a` when resolving a later negative index.
+        let mut f3_fields = IndexMap::new();
+        let three = OwnedValue::array_from(vec![
+            OwnedValue::Int(10),
+            OwnedValue::Int(20),
+            OwnedValue::Int(30),
+        ]);
+        f3_fields.insert("a".to_string(), three.clone());
+        f3_fields.insert(
+            "s".to_string(),
+            OwnedValue::array_from(vec![OwnedValue::Int(5), three.clone()]),
+        );
+        let f3_doc = OwnedValue::Object(f3_fields.into());
+        let f3_groups = vec![(
+            vec![OwnedValue::String("a".into())],
+            vec![vec![OwnedValue::String("s".into()), OwnedValue::Int(1)]],
+        )];
+        let f3_expr =
+            jq::parse_with_mode(".s = [[99], [88]] | del(.s[1][-1])", jq::ParserMode::Yq).unwrap();
+        let f3_targets =
+            collect_write_targets_with_aliases(&f3_expr, Some(&f3_doc), &f3_groups).unwrap();
+        assert_eq!(
+            f3_targets.last().unwrap().path,
+            vec![
+                PathStep::Key("s".into()),
+                PathStep::Index(1),
+                PathStep::Index(-1),
+            ],
+            "overwritten .s must keep del(.s[1][-1]) on .s without jumping onto &a"
+        );
+
+        // Review finding 4: deleting a shortened anchor while an alias survives must transfer
+        // its tracked `removed_count` so a later negative index resolves against the shortened
+        // length (2 -> slot 1), not stale pristine length 3 (slot 2), while an anchor whose
+        // length was invalidated by a replacement still declines (-1).
+        let mut f4_fields = IndexMap::new();
+        f4_fields.insert("a".to_string(), three.clone());
+        f4_fields.insert("b".to_string(), three);
+        let f4_doc = OwnedValue::Object(f4_fields.into());
+        let f4_groups = vec![(
+            vec![OwnedValue::String("a".into())],
+            vec![vec![OwnedValue::String("b".into())]],
+        )];
+        let f4_expr =
+            jq::parse_with_mode("del(.a[0]) | del(.a) | del(.b[-1])", jq::ParserMode::Yq).unwrap();
+        let f4_targets =
+            collect_write_targets_with_aliases(&f4_expr, Some(&f4_doc), &f4_groups).unwrap();
+        assert_eq!(
+            f4_targets.last().unwrap().path,
+            vec![PathStep::Key("b".into()), PathStep::Index(1)],
+            "surviving alias b must resolve -1 against shortened length 2 after del(.a[0]) | del(.a)"
+        );
+        let f4_inv_expr = jq::parse_with_mode(
+            ".a = [10, 20, 30, 40] | del(.a) | del(.b[-1])",
+            jq::ParserMode::Yq,
+        )
+        .unwrap();
+        let f4_inv_targets =
+            collect_write_targets_with_aliases(&f4_inv_expr, Some(&f4_doc), &f4_groups).unwrap();
+        assert_eq!(
+            f4_inv_targets.last().unwrap().path,
+            vec![PathStep::Key("b".into()), PathStep::Index(-1)],
+            "surviving alias b must decline after .a was replaced and deleted"
+        );
     }
 
     /// A plain `Literal::Int` path item -- reachable from a leading-zero
