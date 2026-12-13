@@ -4734,10 +4734,7 @@ impl<'e> Interp<'e> {
                     None => Err(unsupported(format!("${name} is not bound"))), // patchcov: coverage tolerate-line reason="unreachable: the prelude reads only variables it binds"
                 }
             }
-            Expr::Var(name) => match env
-                .lookup_var(name)
-                .or_else(|| crate::jq::eval::fold_env_lookup(name))
-            {
+            Expr::Var(name) => match env.lookup_var(name) {
                 Some(value) => sink(value, reg),
                 // `compile()` rejects this up front; a library caller that skips
                 // `resolve_all_jq` gets the shipped evaluator's error.

@@ -9,8 +9,9 @@
 //! `try error(<deep>)` left the list with #5497: jq's writer stops at its print depth, so the
 //! message renders as jq's does and the program answers `1`.
 //! Since #5761 `+=` and `//=` store the operand instead of rebuilding it, and the walk kept in its
-//! place is cheap enough that a value past the floor fits, so a fold's `$x` is the splice site
-//! the past-floor rows use.
+//! place is cheap enough that a value past the floor fits; since #8868 a binder-free fold body
+//! binds `$x` in a lexical environment without splicing it back either, so a fold whose body
+//! introduces an inner `as` binder is the splice site the past-floor rows use.
 
 use anyhow::Result;
 
@@ -22,8 +23,9 @@ const DEF: &str = "def f(n): if n == 0 then 0 else [f(n-1)] end;";
 /// deeper than the floor of both the release and the debug evaluation thread (#5554).
 const PAST_THE_FLOOR: &str = "(reduce range(2000000) as $i ([]; .[0] = .)) as $v |";
 
-/// A fold's `$x` read where no step hands it on: spliced back, so it walks the whole value.
-const FOLD_SPLICE: &str = "reduce $v as $x (0; if $x then 1 else 2 end)";
+/// A fold's `$x` read inside a body with an inner binder: declines the lexical fold environment
+/// and is spliced back into the AST, so it walks the whole value.
+const FOLD_SPLICE: &str = "reduce $v as $x (0; 0 as $y | if $x then 1 else 2 end)";
 
 fn assert_refused(stdout: &str, stderr: &str, code: i32, what: &str) {
     assert_eq!(code, 5, "{what}: stderr={stderr:?}");
@@ -87,13 +89,23 @@ fn test_built_value_past_the_native_stack_floor_is_a_refusal_not_a_panic_5526() 
     let program = format!("{PAST_THE_FLOOR} {FOLD_SPLICE}");
     let (stdout, stderr, code) = run_jq_full(&["-nc", &program], None)?;
     assert_refused(&stdout, &stderr, code, FOLD_SPLICE);
-    // `+=` and `//=` store the operand (#5761). Its depth walk asks the floor at every level and
-    // fits under it here, so the program answers; either way it never crashes.
+    // `+=` and `//=` store the operand (#5761), and a binder-free fold binds `$x` in the lexical
+    // fold environment (#8868) without walking `$v`, so they answer without crashing.
     for (args, input, filter) in [
         (&["-nc"][..], None, "{\"a\": []} | .a += $v | length"),
         (&["-nc"][..], None, "null | .a //= $v | length"),
         (&["-c"][..], Some("{}"), ".a += $v | length"),
         (&["-c"][..], Some("{}"), ".a //= $v | length"),
+        (
+            &["-nc"][..],
+            None,
+            "reduce $v as $x (0; if $x then 1 else 2 end)",
+        ),
+        (
+            &["-c"][..],
+            Some("{}"),
+            "reduce $v as $x (.; if $x then 1 else 2 end)",
+        ),
     ] {
         let program = format!("{PAST_THE_FLOOR} {filter}");
         let mut argv = args.to_vec();
@@ -111,7 +123,7 @@ fn test_built_value_past_the_native_stack_floor_is_a_refusal_not_a_panic_5526() 
 #[test]
 fn test_built_value_past_the_native_stack_floor_on_document_input_5526() -> Result<()> {
     // The lazy (document) route has its own nets; the same splice over an input.
-    let filter = "reduce $v as $x (.; if $x then 1 else 2 end)";
+    let filter = "reduce $v as $x (.; 0 as $y | if $x then 1 else 2 end)";
     let program = format!("{PAST_THE_FLOOR} {filter}");
     let (stdout, stderr, code) = run_jq_full(&["-c", &program], Some("{}"))?;
     assert_refused(&stdout, &stderr, code, filter);

@@ -103815,11 +103815,16 @@ mod fold_env {
     }
 
     #[inline]
-    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
     pub(super) fn contains(name: &str) -> bool {
         if DEPTH.with(Cell::get) == 0 {
             return false;
         }
+        contains_slow(name)
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    fn contains_slow(name: &str) -> bool {
         STACK.with(|stack| {
             let stack = stack.borrow();
             for frame in stack.iter().rev() {
@@ -103841,11 +103846,16 @@ mod fold_env {
     }
 
     #[inline]
-    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
     pub(super) fn lookup(name: &str) -> Option<OwnedValue> {
         if DEPTH.with(Cell::get) == 0 {
             return None;
         }
+        lookup_slow(name)
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    fn lookup_slow(name: &str) -> Option<OwnedValue> {
         STACK.with(|stack| {
             let stack = stack.borrow();
             for frame in stack.iter().rev() {
