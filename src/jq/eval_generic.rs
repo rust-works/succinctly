@@ -52421,8 +52421,15 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 body: resolved,
             }
         }
-        Expr::As { .. } | Expr::AsPattern { .. }
-            if S::TAG == EvalTag::Jq && at.prefetch.is_some() =>
+        // #8491: when a binding's body contains a moving pipe or other construct that requires
+        // `prefetch`, descending into `body` before `expr` binds `var` would prefetch `body` with
+        // `var` unbound (e.g. `.l | map(.a[.i] | key)` where `map` binds `%key context 0` around
+        // `[.[] | .a[%0 | .i] | key]`). Prefetch the whole binding instead so `eval_owned_identity_as`
+        // binds `var` before evaluating `body`.
+        Expr::As { body, .. } | Expr::AsPattern { body, .. }
+            if at.prefetch.is_some()
+                && (S::TAG == EvalTag::Jq
+                    || !path_context_resolvable(body, ResolveAdmits::UPDATE_TARGET)) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }

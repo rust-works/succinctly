@@ -556,6 +556,21 @@ fn push_bracket(chain: &mut Vec<Expr>, bracket: Bracket, yq: bool) {
 /// fan-out to (#8439, #8491). Cannot be written in a filter, so it shadows no user variable.
 const YQ_KEY_CONTEXT_PREFIX: &str = "%key context ";
 
+/// Whether `var` is a synthetic first-node key-context variable created by [`yq_first_node_key`]
+/// (#8439, #8491).
+pub fn is_yq_key_context_var(var: &str) -> bool {
+    var.starts_with(YQ_KEY_CONTEXT_PREFIX)
+}
+
+/// Whether `key` reads a node's position or cursor metadata (`key`, `path`, `parent`, `parent(n)`,
+/// `line`, `anchor`, ...): binding the first node into a variable drops slice/cursor metadata, so
+/// such keys stay per-node rather than taking [`yq_first_node_key`] (#8489, #8491).
+fn yq_key_reads_node_metadata(key: &Expr) -> bool {
+    any_subexpr(key, &mut |e| {
+        is_node_read(e) || matches!(e, Expr::Builtin(Builtin::ParentN(_)))
+    })
+}
+
 /// Error raised when a yq computed index key reads its input after a fan-out stage that cannot
 /// safely run twice ([`yq_runs_twice`]).
 fn yq_cannot_run_twice_error() -> Expr {
@@ -590,6 +605,7 @@ fn yq_first_node_key(
 ) -> Expr {
     if !prefix.iter().any(yq_may_answer_several)
         || key.is_yq_wildcard_key()
+        || yq_key_reads_node_metadata(&key)
         || super::eval_generic::yq_key_reads_no_input(&key)
     {
         return key;
@@ -678,11 +694,12 @@ fn yq_fail_key_context_var(expr: Expr, var: &str) -> Expr {
                 .map(|b| yq_fail_key_context_var(b, var))
                 .collect(),
         ),
-        Expr::Pipe(stages) => Expr::pipe(
+        Expr::Pipe(stages) => Expr::Pipe(
             stages
                 .into_iter()
                 .map(|s| yq_fail_key_context_var(s, var))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         ),
         Expr::Update { path, filter } => Expr::Update {
             path: Box::new(yq_fail_key_context_var(*path, var)),
@@ -733,7 +750,9 @@ fn yq_fail_key_context_var(expr: Expr, var: &str) -> Expr {
 fn yq_stage_has_list_key(expr: &Expr) -> bool {
     match expr {
         Expr::IndexExpr { target, key } => {
-            (!key.is_yq_wildcard_key() && !super::eval_generic::yq_key_reads_no_input(key))
+            (!key.is_yq_wildcard_key()
+                && !yq_key_reads_node_metadata(key)
+                && !super::eval_generic::yq_key_reads_no_input(key))
                 || yq_stage_has_list_key(target)
         }
         Expr::Paren(inner) | Expr::Optional(inner) => yq_stage_has_list_key(inner),
@@ -817,7 +836,7 @@ fn yq_bind_stage_keys(
     match stage {
         Expr::IndexExpr { target, key } => {
             let target = yq_bind_stage_keys(*target, prefix, contexts, next_var, env_args_pseudo);
-            let key = if key.is_yq_wildcard_key() {
+            let key = if key.is_yq_wildcard_key() || yq_key_reads_node_metadata(&key) {
                 *key
             } else {
                 yq_first_node_key(prefix, &target, *key, contexts, next_var)
@@ -848,7 +867,8 @@ fn yq_bind_stage_keys(
             let mut sub_prefix = prefix.to_vec();
             let mut out = Vec::with_capacity(inner_stages.len());
             for s in inner_stages {
-                let s = if sub_prefix.iter().any(yq_may_answer_several) {
+                let s = if sub_prefix.iter().any(yq_may_answer_several) && yq_stage_has_list_key(&s)
+                {
                     yq_bind_stage_keys(s, &sub_prefix, contexts, next_var, env_args_pseudo)
                 } else {
                     s
@@ -856,7 +876,8 @@ fn yq_bind_stage_keys(
                 yq_advance_pipe_prefix(&mut sub_prefix, &s, env_args_pseudo);
                 out.push(s);
             }
-            Expr::pipe(out)
+            // Preserve 1-stage `Expr::Pipe` sentinels such as `yq_dotless_bracket_of` (#8053).
+            Expr::Pipe(out.into())
         }
         Expr::Update { path, filter } => Expr::Update {
             path: Box::new(yq_bind_stage_keys(
@@ -944,7 +965,7 @@ fn yq_first_node_pipe(
     let mut prefix = Vec::with_capacity(stages.len());
     yq_advance_pipe_prefix(&mut prefix, &stages[0], env_args_pseudo);
     for stage in &mut stages[1..] {
-        if prefix.iter().any(yq_may_answer_several) {
+        if prefix.iter().any(yq_may_answer_several) && yq_stage_has_list_key(stage) {
             let taken = core::mem::replace(stage, Expr::Identity);
             *stage = yq_bind_stage_keys(taken, &prefix, contexts, next_var, env_args_pseudo);
         }
@@ -16864,11 +16885,28 @@ mod tests {
             ".l[] | with_dtf(\"2006\"; . | $v) | .a[.i]",
             ".l[] | (. | env(V)) | .a[.i]",
             ".l[] | with_dtf(\"2006\"; . | env(V)) | .a[.i]",
+            ".l[1:] | .[] | select(key == 1) | .[key]",
+            ".l[1:] | .[] | select(key == 1) | .[(path | length) - 1]",
+            ".l[1:] | .[] | select(key == 1) | .[(parent | length) - 1]",
+            ".l | map(.[key])",
         ] {
             let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
             assert!(
                 !has_key_ctx(&expr),
                 "unexpected first-node key binding for {src}"
+            );
+        }
+
+        // Dotless bracket sentinels (`[1][0]`, `(1)[0]`, #8053) survive fan-out pipes and `map`.
+        for src in [
+            "[(1,2) | select(false) | [1][0]]",
+            ".b | map(select(key == \"zz\") | (1)[0] | 3)",
+            ".l[] | ((1)[0], .a[.i])",
+        ] {
+            let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
+            assert!(
+                any_subexpr(&expr, &mut |e| e.yq_dotless_bracket().is_some()),
+                "expected dotless bracket sentinel preserved for {src}"
             );
         }
 
