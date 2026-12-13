@@ -317,7 +317,15 @@ impl SelectSupport for WithCsPoppy {
     }
 
     fn select1(&self, ctx: BpSelectCtx<'_>, k: usize) -> Option<usize> {
-        if k >= ctx.total_ones || self.samples.is_empty() || ctx.rank_l1.is_empty() {
+        if k >= ctx.total_ones {
+            return None;
+        }
+        if ctx.len <= 64 {
+            let word = *ctx.words.first()?;
+            let bit_pos = select_in_word(word, k as u32) as usize;
+            return (bit_pos < ctx.len).then_some(bit_pos);
+        }
+        if self.samples.is_empty() || ctx.rank_l1.is_empty() {
             return None;
         }
 
@@ -508,69 +516,51 @@ const BYTE_FIND_CLOSE: [[u8; 16]; 256] = {
 // Unrolled Scalar Optimization
 // ============================================================================
 
+/// Combined per-byte `(min_excess, total_excess)` table so `word_min_excess_unrolled`
+/// performs 8 table loads per 64-bit word instead of 16 across two separate tables.
+const BYTE_EXCESS_INFO: [(i8, i8); 256] = {
+    let mut table = [(0i8, 0i8); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = (BYTE_MIN_EXCESS[i], BYTE_TOTAL_EXCESS[i]);
+        i += 1;
+    }
+    table
+};
+
 /// Optimized computation of min excess and total excess for a full 64-bit word.
 ///
-/// This version unrolls the loop and batches the lookup table accesses,
-/// which is faster than the generic version due to better instruction scheduling
-/// and cache locality. This is a pure scalar optimization (no SIMD intrinsics)
-/// that benefits all architectures (x86_64, ARM, etc.).
+/// Uses a combined 2-byte-per-entry table (8 loads per word) and unrolled prefix sums.
 #[inline]
 fn word_min_excess_unrolled(word: u64) -> (i8, i16) {
-    // Get bytes as array
     let bytes = word.to_le_bytes();
 
-    // Load lookup values for all 8 bytes at once
-    // Batching lookups helps with cache locality
-    let b0 = bytes[0] as usize;
-    let b1 = bytes[1] as usize;
-    let b2 = bytes[2] as usize;
-    let b3 = bytes[3] as usize;
-    let b4 = bytes[4] as usize;
-    let b5 = bytes[5] as usize;
-    let b6 = bytes[6] as usize;
-    let b7 = bytes[7] as usize;
+    let (m0, t0) = BYTE_EXCESS_INFO[bytes[0] as usize];
+    let (m1, t1) = BYTE_EXCESS_INFO[bytes[1] as usize];
+    let (m2, t2) = BYTE_EXCESS_INFO[bytes[2] as usize];
+    let (m3, t3) = BYTE_EXCESS_INFO[bytes[3] as usize];
+    let (m4, t4) = BYTE_EXCESS_INFO[bytes[4] as usize];
+    let (m5, t5) = BYTE_EXCESS_INFO[bytes[5] as usize];
+    let (m6, t6) = BYTE_EXCESS_INFO[bytes[6] as usize];
+    let (m7, t7) = BYTE_EXCESS_INFO[bytes[7] as usize];
 
-    // Get min excess for each byte
-    let m0 = BYTE_MIN_EXCESS[b0] as i16;
-    let m1 = BYTE_MIN_EXCESS[b1] as i16;
-    let m2 = BYTE_MIN_EXCESS[b2] as i16;
-    let m3 = BYTE_MIN_EXCESS[b3] as i16;
-    let m4 = BYTE_MIN_EXCESS[b4] as i16;
-    let m5 = BYTE_MIN_EXCESS[b5] as i16;
-    let m6 = BYTE_MIN_EXCESS[b6] as i16;
-    let m7 = BYTE_MIN_EXCESS[b7] as i16;
+    let p1 = i16::from(t0);
+    let p2 = p1 + i16::from(t1);
+    let p3 = p2 + i16::from(t2);
+    let p4 = p3 + i16::from(t3);
+    let p5 = p4 + i16::from(t4);
+    let p6 = p5 + i16::from(t5);
+    let p7 = p6 + i16::from(t6);
+    let total = p7 + i16::from(t7);
 
-    // Get total excess for each byte
-    let t0 = BYTE_TOTAL_EXCESS[b0] as i16;
-    let t1 = BYTE_TOTAL_EXCESS[b1] as i16;
-    let t2 = BYTE_TOTAL_EXCESS[b2] as i16;
-    let t3 = BYTE_TOTAL_EXCESS[b3] as i16;
-    let t4 = BYTE_TOTAL_EXCESS[b4] as i16;
-    let t5 = BYTE_TOTAL_EXCESS[b5] as i16;
-    let t6 = BYTE_TOTAL_EXCESS[b6] as i16;
-    let t7 = BYTE_TOTAL_EXCESS[b7] as i16;
-
-    // Compute prefix sums (running excess at each byte boundary)
-    let _p0: i16 = 0;
-    let p1 = t0;
-    let p2 = p1 + t1;
-    let p3 = p2 + t2;
-    let p4 = p3 + t3;
-    let p5 = p4 + t4;
-    let p6 = p5 + t5;
-    let p7 = p6 + t6;
-    let total = p7 + t7;
-
-    // Compute global minimum: min of (prefix + byte_min) for each byte
-    // Unrolled for better branch prediction
-    let mut global_min = m0; // p0 + m0 = 0 + m0 = m0
-    global_min = global_min.min(p1 + m1);
-    global_min = global_min.min(p2 + m2);
-    global_min = global_min.min(p3 + m3);
-    global_min = global_min.min(p4 + m4);
-    global_min = global_min.min(p5 + m5);
-    global_min = global_min.min(p6 + m6);
-    global_min = global_min.min(p7 + m7);
+    let mut global_min = i16::from(m0);
+    global_min = global_min.min(p1 + i16::from(m1));
+    global_min = global_min.min(p2 + i16::from(m2));
+    global_min = global_min.min(p3 + i16::from(m3));
+    global_min = global_min.min(p4 + i16::from(m4));
+    global_min = global_min.min(p5 + i16::from(m5));
+    global_min = global_min.min(p6 + i16::from(m6));
+    global_min = global_min.min(p7 + i16::from(m7));
 
     let min_clamped = global_min.clamp(-128, 127) as i8;
     (min_clamped, total)
@@ -593,6 +583,7 @@ fn word_max_excess(word: u64) -> i64 {
 /// Uses the unrolled scalar optimization which provides ~17-21% speedup
 /// over a naive loop on x86_64. This is a pure scalar optimization that
 /// benefits from loop unrolling and batched table lookups.
+#[cfg(test)]
 fn build_l0_index(words: &[u64], len: usize, num_words: usize) -> (Vec<i8>, Vec<i16>) {
     let mut l0_min_excess = Vec::with_capacity(num_words);
     let mut l0_word_excess = Vec::with_capacity(num_words);
@@ -624,7 +615,7 @@ fn build_l0_index(words: &[u64], len: usize, num_words: usize) -> (Vec<i8>, Vec<
 /// 2. Compute prefix sums of word_excess
 /// 3. Add prefix sums to min_excess
 /// 4. Find block minimum using vminvq_s16
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
 fn build_l1_index_neon(
     l0_min_excess: &[i8],
     l0_word_excess: &[i16],
@@ -712,7 +703,7 @@ fn build_l1_index_neon(
 ///
 /// Uses the same SIMD pattern as L1 but processes L1 entries (all i16).
 /// Provides consistent code structure with L1 even if performance gain is small.
-#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+#[cfg(all(test, feature = "simd", target_arch = "aarch64"))]
 fn build_l2_index_neon(
     l1_min_excess: &[i16],
     l1_block_excess: &[i16],
@@ -812,7 +803,7 @@ fn build_l2_index_neon(
 ///
 /// This gives the same result as ARM NEON's `vminvq_s16` which handles signed
 /// values directly.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.1")]
 unsafe fn build_l1_index_sse41_impl(
     l0_min_excess: &[i8],
@@ -920,7 +911,7 @@ unsafe fn build_l1_index_sse41_impl(
 }
 
 /// Safe wrapper for SSE4.1 L1 index building.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 fn build_l1_index_sse41(
     l0_min_excess: &[i8],
     l0_word_excess: &[i16],
@@ -933,7 +924,7 @@ fn build_l1_index_sse41(
 /// Build L2 index using SSE4.1 SIMD.
 ///
 /// Uses the same SIMD pattern as L1 but processes L1 entries (all i16).
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.1")]
 unsafe fn build_l2_index_sse41_impl(
     l1_min_excess: &[i16],
@@ -1025,7 +1016,7 @@ unsafe fn build_l2_index_sse41_impl(
 }
 
 /// Safe wrapper for SSE4.1 L2 index building.
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(test, feature = "simd", target_arch = "x86_64"))]
 fn build_l2_index_sse41(
     l1_min_excess: &[i16],
     l1_block_excess: &[i16],
@@ -1736,6 +1727,14 @@ const FACTOR_L2: usize = 32;
 /// assert_eq!(bp.find_close(1), Some(2)); // first inner pair
 /// assert_eq!(bp.find_close(3), Some(4)); // second inner pair
 /// ```
+/// Sentinel for `BalancedParens::max_excess_upper` when deserialized from an
+/// older serialized payload that did not store the upper bound (causes
+/// `max_excess_exceeds` to fall back to the exact word scan).
+#[cfg(feature = "serde")]
+const fn unknown_max_excess_upper() -> u32 {
+    u32::MAX
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BalancedParens<W = Vec<u64>, S: SelectSupport = NoSelect> {
@@ -1745,6 +1744,13 @@ pub struct BalancedParens<W = Vec<u64>, S: SelectSupport = NoSelect> {
     len: usize,
     /// Total number of 1-bits (open parentheses)
     total_ones: usize,
+    /// Conservative upper bound on the maximum prefix excess across all valid
+    /// positions (`max_w (running_excess_before_w + opens_in_w)`), computed
+    /// during [`build_bp_index`] with zero extra popcounts or scans. Any
+    /// `max_excess_exceeds(bound)` query with `max_excess_upper <= bound` is
+    /// guaranteed `false` in O(1); `u32::MAX` falls back to the exact scan.
+    #[cfg_attr(feature = "serde", serde(default = "unknown_max_excess_upper"))]
+    max_excess_upper: u32,
 
     // --- Min-excess indices for find_close (same as original) ---
     /// L0: Per-word min excess (signed, relative to start of word)
@@ -1781,9 +1787,9 @@ pub struct BalancedParens<W = Vec<u64>, S: SelectSupport = NoSelect> {
     select: S,
 }
 
-/// Build the V2 index structures with absolute cumulative rank.
+/// Build the V2 index structures with absolute cumulative rank in a single pass.
 /// Returns (l0_min_excess, l0_word_excess, l1_min_excess, l1_block_excess,
-///          l2_min_excess, l2_block_excess, rank_l1, rank_l2, total_ones)
+///          l2_min_excess, l2_block_excess, rank_l1, rank_l2, total_ones, max_excess_upper)
 #[allow(clippy::type_complexity)] // STYLE-0004: build-time index tuple; a named struct adds indirection to a build-only path
 fn build_bp_index(
     words: &[u64],
@@ -1798,6 +1804,7 @@ fn build_bp_index(
     Vec<u32>,
     Vec<u64>,
     usize,
+    u32,
 ) {
     // rank_l1 stores absolute cumulative rank as u32, so the structure cannot
     // represent more than u32::MAX bits (#188). Fail loudly instead of
@@ -1818,195 +1825,134 @@ fn build_bp_index(
             Vec::new(),
             Vec::new(),
             0,
+            0,
         );
     }
 
     let num_words = words.len().min(len.div_ceil(64));
+
+    // Single-word fast path: `find_close`, `enclose`, `rank1`, and `select1`
+    // all resolve directly within word 0 without consulting any directory, so
+    // skip allocating all eight directory `Vec`s (huge win for NDJSON and
+    // small JSON documents).
+    if num_words == 1 && len <= 64 {
+        let word = if len == 64 {
+            words[0]
+        } else {
+            words[0] & ((1u64 << len) - 1)
+        };
+        let total_ones = word.count_ones() as usize;
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            total_ones,
+            total_ones as u32,
+        );
+    }
     let num_l1 = num_words.div_ceil(FACTOR_L1);
     let num_l2 = num_l1.div_ceil(FACTOR_L2);
     let num_rank_blocks = num_words.div_ceil(WORDS_PER_RANK_BLOCK);
 
-    // Build L0: per-word statistics
-    // Use NEON-optimized path on aarch64 with simd feature
-    let (l0_min_excess, l0_word_excess) = build_l0_index(words, len, num_words);
-
-    // Build L1: per-32-word block statistics
-    // Use NEON SIMD with VMINV on aarch64, SSE4.1 with PHMINPOSUW on x86_64
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    let (l1_min_excess, l1_block_excess) =
-        build_l1_index_neon(&l0_min_excess, &l0_word_excess, num_l1);
-
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    let (l1_min_excess, l1_block_excess) = {
-        if is_x86_feature_detected!("sse4.1") {
-            build_l1_index_sse41(&l0_min_excess, &l0_word_excess, num_l1)
-        } else {
-            // Fallback to scalar
-            let mut l1_min_excess = Vec::with_capacity(num_l1);
-            let mut l1_block_excess = Vec::with_capacity(num_l1);
-
-            for block_idx in 0..num_l1 {
-                let start = block_idx * FACTOR_L1;
-                let end = (start + FACTOR_L1).min(num_words);
-
-                let mut block_min: i16 = 0;
-                let mut running_excess: i16 = 0;
-
-                for i in start..end {
-                    let word_min = l0_min_excess[i] as i16;
-                    let word_excess = l0_word_excess[i];
-                    block_min = block_min.min(running_excess + word_min);
-                    running_excess += word_excess;
-                }
-
-                l1_min_excess.push(block_min);
-                l1_block_excess.push(running_excess);
-            }
-
-            (l1_min_excess, l1_block_excess)
-        }
-    };
-
-    #[cfg(not(any(
-        all(feature = "simd", target_arch = "aarch64"),
-        all(feature = "simd", target_arch = "x86_64")
-    )))]
-    let (l1_min_excess, l1_block_excess) = {
-        let mut l1_min_excess = Vec::with_capacity(num_l1);
-        let mut l1_block_excess = Vec::with_capacity(num_l1);
-
-        for block_idx in 0..num_l1 {
-            let start = block_idx * FACTOR_L1;
-            let end = (start + FACTOR_L1).min(num_words);
-
-            let mut block_min: i16 = 0;
-            let mut running_excess: i16 = 0;
-
-            for i in start..end {
-                let word_min = l0_min_excess[i] as i16;
-                let word_excess = l0_word_excess[i];
-                block_min = block_min.min(running_excess + word_min);
-                running_excess += word_excess;
-            }
-
-            l1_min_excess.push(block_min);
-            l1_block_excess.push(running_excess);
-        }
-
-        (l1_min_excess, l1_block_excess)
-    };
-
-    // Build L2: per-1024-word block statistics
-    // Use SIMD on ARM/x86 for consistency with L1 (benefit scales with data size)
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    let (l2_min_excess, l2_block_excess) =
-        build_l2_index_neon(&l1_min_excess, &l1_block_excess, num_l2);
-
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    let (l2_min_excess, l2_block_excess) = {
-        if is_x86_feature_detected!("sse4.1") {
-            build_l2_index_sse41(&l1_min_excess, &l1_block_excess, num_l2)
-        } else {
-            // Fallback to scalar
-            let mut l2_min_excess = Vec::with_capacity(num_l2);
-            let mut l2_block_excess = Vec::with_capacity(num_l2);
-
-            for block_idx in 0..num_l2 {
-                let start = block_idx * FACTOR_L2;
-                let end = (start + FACTOR_L2).min(num_l1);
-
-                // i32: L2 block-relative excess spans [-65536, 65536] (#188).
-                let mut block_min: i32 = 0;
-                let mut running_excess: i32 = 0;
-
-                for i in start..end {
-                    let l1_min = l1_min_excess[i];
-                    let l1_excess = l1_block_excess[i];
-                    block_min = block_min.min(running_excess + i32::from(l1_min));
-                    running_excess += i32::from(l1_excess);
-                }
-
-                l2_min_excess.push(block_min);
-                l2_block_excess.push(running_excess);
-            }
-
-            (l2_min_excess, l2_block_excess)
-        }
-    };
-
-    #[cfg(not(any(
-        all(feature = "simd", target_arch = "aarch64"),
-        all(feature = "simd", target_arch = "x86_64")
-    )))]
-    let (l2_min_excess, l2_block_excess) = {
-        let mut l2_min_excess = Vec::with_capacity(num_l2);
-        let mut l2_block_excess = Vec::with_capacity(num_l2);
-
-        for block_idx in 0..num_l2 {
-            let start = block_idx * FACTOR_L2;
-            let end = (start + FACTOR_L2).min(num_l1);
-
-            // i32: L2 block-relative excess spans [-65536, 65536] (#188).
-            let mut block_min: i32 = 0;
-            let mut running_excess: i32 = 0;
-
-            for i in start..end {
-                let l1_min = l1_min_excess[i];
-                let l1_excess = l1_block_excess[i];
-                block_min = block_min.min(running_excess + i32::from(l1_min));
-                running_excess += i32::from(l1_excess);
-            }
-
-            l2_min_excess.push(block_min);
-            l2_block_excess.push(running_excess);
-        }
-
-        (l2_min_excess, l2_block_excess)
-    };
-
-    // Build rank directory with ABSOLUTE cumulative values
+    let mut l0_min_excess = Vec::with_capacity(num_words);
+    let mut l0_word_excess = Vec::with_capacity(num_words);
+    let mut l1_min_excess = Vec::with_capacity(num_l1);
+    let mut l1_block_excess = Vec::with_capacity(num_l1);
+    let mut l2_min_excess = Vec::with_capacity(num_l2);
+    let mut l2_block_excess = Vec::with_capacity(num_l2);
     let mut rank_l1 = Vec::with_capacity(num_rank_blocks);
     let mut rank_l2 = Vec::with_capacity(num_rank_blocks);
 
-    let mut cumulative_rank: u64 = 0;
-
-    // Mask stray 1-bits above `len` in the final partial word when counting.
-    // Borrowed storage (`from_words` over mmap) cannot be masked in place, so
-    // count through a masked read instead; otherwise total_ones/rank1/select1
-    // over-count (#188). The excess indices are unaffected: build_l0_index
-    // already scans only the valid bits of the final word. rank_l2 packed
-    // offsets are written before each word's count is added and the partial
-    // word is the last word overall, so strays could only ever leak into
-    // cumulative_rank, fixed here.
     let tail_bits = len % 64;
     let partial_word_idx = len / 64;
 
-    for block_idx in 0..num_rank_blocks {
-        let block_start = block_idx * WORDS_PER_RANK_BLOCK;
-        let block_end = (block_start + WORDS_PER_RANK_BLOCK).min(num_words);
+    // Single fused pass over `words`: computes L0, L1, L2, rank_l1, rank_l2,
+    // total_ones, and the conservative `max_excess_upper` without re-reading
+    // `words`, `l0_*`, or `l1_*`, and without a second popcount per word.
+    let mut l1_min: i16 = 0;
+    let mut l1_running: i16 = 0;
+    let mut l2_min: i32 = 0;
+    let mut l2_running: i32 = 0;
+    let mut l1_count_in_l2: usize = 0;
 
-        // Store absolute cumulative rank at block start
-        rank_l1.push(cumulative_rank as u32);
+    let mut cumulative_rank: u64 = 0;
+    let mut l2_packed: u64 = 0;
+    let mut block_cumulative: u16 = 0;
 
-        // Build L2 offsets within this block
-        let mut l2_packed: u64 = 0;
-        let mut block_cumulative: u16 = 0;
+    let mut running_doc_excess: i64 = 0;
+    let mut max_excess_upper: i64 = 0;
 
-        for (i, word_idx) in (block_start..block_end).enumerate() {
-            if i > 0 && i < 8 {
-                // Pack offset into 9 bits at position (i-1)*9
-                l2_packed |= (block_cumulative as u64) << ((i - 1) * 9);
-            }
-            let mut word = words[word_idx];
-            if word_idx == partial_word_idx && tail_bits != 0 {
-                word &= (1u64 << tail_bits) - 1;
-            }
-            block_cumulative += word.count_ones() as u16;
+    for (w_idx, &raw_word) in words[..num_words].iter().enumerate() {
+        let (min_e, total_e, opens) = if w_idx == partial_word_idx && tail_bits != 0 {
+            // Mask stray 1-bits above `len` in the final partial word (#188).
+            let masked = raw_word & ((1u64 << tail_bits) - 1);
+            let (min_e, total_e) = word_min_excess(masked, tail_bits);
+            let opens = masked.count_ones() as u16;
+            (min_e, total_e, opens)
+        } else {
+            let (min_e, total_e) = word_min_excess_unrolled(raw_word);
+            // total_e = 2 * opens - 64 => opens = (total_e + 64) / 2
+            let opens = ((total_e + 64) >> 1) as u16;
+            (min_e, total_e, opens)
+        };
+
+        l0_min_excess.push(min_e);
+        l0_word_excess.push(total_e);
+
+        let peak_upper = running_doc_excess + i64::from(opens);
+        if peak_upper > max_excess_upper {
+            max_excess_upper = peak_upper;
+        }
+        running_doc_excess += i64::from(total_e);
+
+        let in_rank = w_idx & (WORDS_PER_RANK_BLOCK - 1);
+        if in_rank == 0 {
+            rank_l1.push(cumulative_rank as u32);
+            l2_packed = 0;
+            block_cumulative = 0;
+        } else {
+            l2_packed |= u64::from(block_cumulative) << ((in_rank - 1) * 9);
+        }
+        block_cumulative += opens;
+
+        let is_last = w_idx + 1 == num_words;
+        if in_rank == WORDS_PER_RANK_BLOCK - 1 || is_last {
+            rank_l2.push(l2_packed);
+            cumulative_rank += u64::from(block_cumulative);
         }
 
-        rank_l2.push(l2_packed);
-        cumulative_rank += block_cumulative as u64;
+        l1_min = l1_min.min(l1_running + i16::from(min_e));
+        l1_running += total_e;
+        if (w_idx & (FACTOR_L1 - 1)) == FACTOR_L1 - 1 || is_last {
+            l1_min_excess.push(l1_min);
+            l1_block_excess.push(l1_running);
+
+            l2_min = l2_min.min(l2_running + i32::from(l1_min));
+            l2_running += i32::from(l1_running);
+            l1_count_in_l2 += 1;
+            if l1_count_in_l2 == FACTOR_L2 || is_last {
+                l2_min_excess.push(l2_min);
+                l2_block_excess.push(l2_running);
+                l2_min = 0;
+                l2_running = 0;
+                l1_count_in_l2 = 0;
+            }
+
+            l1_min = 0;
+            l1_running = 0;
+        }
     }
+
+    let max_excess_upper = if max_excess_upper >= i64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        max_excess_upper.max(0) as u32
+    };
 
     (
         l0_min_excess,
@@ -2018,6 +1964,7 @@ fn build_bp_index(
         rank_l1,
         rank_l2,
         cumulative_rank as usize,
+        max_excess_upper,
     )
 }
 
@@ -2063,12 +2010,14 @@ impl BalancedParens<Vec<u64>, NoSelect> {
             rank_l1,
             rank_l2,
             total_ones,
+            max_excess_upper,
         ) = build_bp_index(&words, len);
 
         Self {
             words,
             len,
             total_ones,
+            max_excess_upper,
             l0_min_excess,
             l0_word_excess,
             l1_min_excess,
@@ -2112,6 +2061,7 @@ impl BalancedParens<Vec<u64>, NoSelect> {
             words,
             len: 2,
             total_ones: 1,
+            max_excess_upper: 1,
             l0_min_excess: Vec::new(),
             l0_word_excess: Vec::new(),
             l1_min_excess: Vec::new(),
@@ -2161,6 +2111,7 @@ impl BalancedParens<Vec<u64>, WithSelect> {
             rank_l1,
             rank_l2,
             total_ones,
+            max_excess_upper,
         ) = build_bp_index(&words, len);
 
         let select = WithSelect::build(&words, total_ones);
@@ -2169,6 +2120,7 @@ impl BalancedParens<Vec<u64>, WithSelect> {
             words,
             len,
             total_ones,
+            max_excess_upper,
             l0_min_excess,
             l0_word_excess,
             l1_min_excess,
@@ -2207,12 +2159,14 @@ impl<W: AsRef<[u64]>> BalancedParens<W, NoSelect> {
             rank_l1,
             rank_l2,
             total_ones,
+            max_excess_upper,
         ) = build_bp_index(words.as_ref(), len);
 
         Self {
             words,
             len,
             total_ones,
+            max_excess_upper,
             l0_min_excess,
             l0_word_excess,
             l1_min_excess,
@@ -2323,6 +2277,7 @@ impl<W: AsRef<[u64]>> BalancedParens<W, WithCsPoppy> {
             rank_l1,
             rank_l2,
             total_ones,
+            max_excess_upper,
         ) = build_bp_index(words.as_ref(), len);
 
         let select = WithCsPoppy::build_with_rate(words.as_ref(), total_ones, rate);
@@ -2331,6 +2286,7 @@ impl<W: AsRef<[u64]>> BalancedParens<W, WithCsPoppy> {
             words,
             len,
             total_ones,
+            max_excess_upper,
             l0_min_excess,
             l0_word_excess,
             l1_min_excess,
@@ -2370,6 +2326,7 @@ impl<W: AsRef<[u64]>> BalancedParens<W, WithSelect> {
             rank_l1,
             rank_l2,
             total_ones,
+            max_excess_upper,
         ) = build_bp_index(words.as_ref(), len);
 
         let select = WithSelect::build(words.as_ref(), total_ones);
@@ -2378,6 +2335,7 @@ impl<W: AsRef<[u64]>> BalancedParens<W, WithSelect> {
             words,
             len,
             total_ones,
+            max_excess_upper,
             l0_min_excess,
             l0_word_excess,
             l1_min_excess,
@@ -2429,6 +2387,11 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
     /// so it is skipped with one popcount; only a word that could is walked bit by bit. A tree
     /// that stays well under `bound` costs one popcount per 64 parentheses.
     pub fn max_excess_exceeds(&self, bound: usize) -> bool {
+        if self.total_ones <= bound
+            || (self.max_excess_upper != u32::MAX && (self.max_excess_upper as usize) <= bound)
+        {
+            return false;
+        }
         let bound = i64::try_from(bound).unwrap_or(i64::MAX);
         let mut excess = 0i64;
         let mut remaining = self.len;
@@ -2584,6 +2547,15 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
         // L1: absolute cumulative rank at block start
         let l1_rank = if block_idx < self.rank_l1.len() {
             self.rank_l1[block_idx] as usize
+        } else if self.len <= 64 {
+            // Single-word BP (no rank directory allocated): resolve inline without
+            // adding any branch to the multi-word hot path above.
+            let word = words[0];
+            return if p >= 64 {
+                word.count_ones() as usize
+            } else {
+                (word & ((1u64 << p) - 1)).count_ones() as usize
+            };
         } else {
             // Handle edge case: query beyond indexed range
             return self.rank1_slow(p);
@@ -4576,17 +4548,18 @@ mod tests {
 
     #[test]
     fn test_index_structure_correctness() {
-        // Verify the L0/L1/L2 indices are computed correctly
-        // for a specific known pattern
-        let words = vec![0b001011u64]; // "(()())" - balanced
-        let bp = BalancedParens::new(words, 6);
+        // Verify the L0/L1/L2 indices are computed correctly for multi-word BP
+        // (single-word BP `len <= 64` skips directory allocations intentionally).
+        let words = vec![0x5555_5555_5555_5555u64, 0b001011u64]; // 32x"()" + "(()())"
+        let bp = BalancedParens::new(words, 70);
 
-        // L0 min_excess for this word should reflect the minimum reached
-        // Scanning: 1, 2, 1, 2, 1, 0 - min is 0
+        // Word 0: alternating ()()..., min is 0, total excess is 0
         assert_eq!(bp.l0_min_excess[0], 0);
-
-        // L0 word_excess should be 0 (balanced)
         assert_eq!(bp.l0_word_excess[0], 0);
+
+        // Word 1 ("(()())" - 6 valid bits): excess 1, 2, 1, 2, 1, 0 -> min 0, total 0
+        assert_eq!(bp.l0_min_excess[1], 0);
+        assert_eq!(bp.l0_word_excess[1], 0);
     }
 
     #[test]
@@ -5348,6 +5321,9 @@ mod tests {
         let num_l2 = num_l1.div_ceil(FACTOR_L2);
 
         let (l1_min, l1_excess) = build_l1_index_scalar(&l0_min, &l0_excess, num_l1);
+        let (neon_l1_min, neon_l1_excess) = build_l1_index_neon(&l0_min, &l0_excess, num_l1);
+        assert_eq!(l1_min, neon_l1_min);
+        assert_eq!(l1_excess, neon_l1_excess);
         let (scalar_min, scalar_excess) = build_l2_index_scalar(&l1_min, &l1_excess, num_l2);
         let (neon_min, neon_excess) = build_l2_index_neon(&l1_min, &l1_excess, num_l2);
 
@@ -5357,6 +5333,49 @@ mod tests {
         assert_eq!(scalar_min[1], -65536);
         assert_eq!(scalar_min, neon_min);
         assert_eq!(scalar_excess, neon_excess);
+    }
+
+    /// Single-word BP sequences (`len <= 64`) skip allocating all 8 directory
+    /// vectors while answering every query identically (including `WithCsPoppy`).
+    #[test]
+    fn test_single_word_bp_zero_directory_allocs_and_queries() {
+        // 64-bit balanced tree: 32 pairs, nested and flat mix.
+        let word = 0x5555_5555_00FF_00FFu64;
+        for len in [2usize, 16, 32, 63, 64] {
+            let masked = if len == 64 {
+                word
+            } else {
+                word & ((1u64 << len) - 1)
+            };
+            let plain = BalancedParens::new(vec![masked], len);
+            assert_eq!(plain.index_heap_size(), 0);
+            assert_eq!(plain.total_ones(), masked.count_ones() as usize);
+            let cspoppy = BalancedParens::new_with_cspoppy(vec![masked], len);
+            assert_eq!(cspoppy.total_ones(), plain.total_ones());
+
+            for p in 0..=len + 2 {
+                assert_eq!(plain.rank1(p), plain.rank1_slow(p), "len={len} p={p}");
+                assert_eq!(cspoppy.rank1(p), plain.rank1(p), "len={len} p={p}");
+                assert_eq!(
+                    plain.find_close(p),
+                    find_close(&[masked], len, p),
+                    "find_close len={len} p={p}"
+                );
+                assert_eq!(
+                    plain.enclose(p),
+                    enclose(&[masked], len, p),
+                    "enclose len={len} p={p}"
+                );
+            }
+            for k in 0..=plain.total_ones() + 1 {
+                let expected = if k < plain.total_ones() {
+                    Some(select_in_word(masked, k as u32) as usize)
+                } else {
+                    None
+                };
+                assert_eq!(cspoppy.select1(k), expected, "select1 len={len} k={k}");
+            }
+        }
     }
 
     /// Test that full BalancedParens construction with SSE4.1 produces correct results.

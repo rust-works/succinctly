@@ -8,8 +8,9 @@
 
 use core::arch::aarch64::*;
 
+use super::step::BlockMasks;
 use crate::json::simple::{SemiIndex as SimpleSemiIndex, State as SimpleState};
-use crate::json::standard::{SemiIndex, State};
+use crate::json::standard::{SemiIndex, STEP_CLOSE, STEP_IB, STEP_OPEN};
 use crate::json::BitWriter;
 
 // Nibble lookup tables for character classification.
@@ -79,61 +80,94 @@ const FLAG_COLON: u8 = 0x20;
 // full product {A,C} x {2,3}, wrongly including '*' (0x2A) and '<' (0x3C).
 const DELIM_MASK: u8 = FLAG_COMMA | FLAG_COLON;
 
-// Value character detection lookup tables.
-// A byte is a value char if `VALUE_LO_TABLE[lo] & VALUE_HI_TABLE[hi]` is
-// non-zero. The target set (matching scalar `standard::is_value_char`:
-// 0-9 A-Z a-z + - .) is not a single {lo} x {hi} product, so each bit plane
-// covers exactly one product; the whole-byte non-zero test then matches
-// exactly their union. Sharing a plane across hi nibbles (e.g. one
-// "uppercase" bit for hi=4 and hi=5) would cover the full product
-// {all lo} x {4,5} = 0x40-0x5F and misclassify `@ \ ^ _` (#186).
-//
-//   Bit 0: digits 0-9 (0x30-0x39)    = {0..9} x {3}
-//   Bit 1: uppercase A-O (0x41-0x4F) = {1..F} x {4}
-//   Bit 2: uppercase P-Z (0x50-0x5A) = {0..A} x {5}
-//   Bit 3: lowercase a-o (0x61-0x6F) = {1..F} x {6}
-//   Bit 4: lowercase p-z (0x70-0x7A) = {0..A} x {7}
-//   Bit 5: punct + - . (0x2B/2D/2E)  = {B,D,E} x {2}
+/// Bit weights for packing 16 byte masks (`0x00`/`0xFF`) into two mask bytes
+/// via three pairwise-add (`vpaddq_u8`) reductions.
+const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-/// Low nibble lookup for value chars
-const VALUE_LO_TABLE: [u8; 16] = [
-    0x15, // 0: digit, upper P-Z (0x50), lower p-z (0x70)
-    0x1F, // 1: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 2: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 3: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 4: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 5: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 6: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 7: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 8: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1F, // 9: digit, upper A-O/P-Z, lower a-o/p-z
-    0x1E, // A: upper A-O/P-Z (0x4A, 0x5A), lower a-o/p-z (0x6A, 0x7A) - NOT digit
-    0x2A, // B: upper A-O (0x4B), lower a-o (0x6B), punct '+' (0x2B)
-    0x0A, // C: upper A-O (0x4C), lower a-o (0x6C)
-    0x2A, // D: upper A-O (0x4D), lower a-o (0x6D), punct '-' (0x2D)
-    0x2A, // E: upper A-O (0x4E), lower a-o (0x6E), punct '.' (0x2E)
-    0x0A, // F: upper A-O (0x4F), lower a-o (0x6F)
-];
+/// Pack two 16-byte `0x00`/`0xFF` comparison vectors into a single 32-bit mask
+/// where bit `i` is set iff byte `i` of `(lo, hi)` is `0xFF`.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn neon_movemask_32(lo: uint8x16_t, hi: uint8x16_t) -> u32 {
+    unsafe {
+        let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+        let m_lo = vandq_u8(lo, weights);
+        let m_hi = vandq_u8(hi, weights);
+        let p0 = vpaddq_u8(m_lo, m_hi);
+        let p1 = vpaddq_u8(p0, p0);
+        let p2 = vpaddq_u8(p1, p1);
+        vgetq_lane_u32::<0>(vreinterpretq_u32_u8(p2))
+    }
+}
 
-/// High nibble lookup for value chars
-const VALUE_HI_TABLE: [u8; 16] = [
-    0x00, // 0: nothing
-    0x00, // 1: nothing
-    0x20, // 2: punct (+ - .)
-    0x01, // 3: digits
-    0x02, // 4: uppercase A-O (0x41-0x4F)
-    0x04, // 5: uppercase P-Z (0x50-0x5A)
-    0x08, // 6: lowercase a-o (0x61-0x6F)
-    0x10, // 7: lowercase p-z (0x70-0x7A)
-    0x00, // 8: nothing
-    0x00, // 9: nothing
-    0x00, // A: nothing
-    0x00, // B: nothing
-    0x00, // C: nothing
-    0x00, // D: nothing
-    0x00, // E: nothing
-    0x00, // F: nothing
-];
+/// The NEON answers to the shared branch-free kernel's per-block questions
+/// (`json::simd::step`): quote/backslash skip detection and packed extraction
+/// of bits 7, 6, and 5 (`[IB, BP open, BP close]`) from 32 stored step fields.
+struct Neon;
+
+impl BlockMasks for Neon {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn specials(block: &[u8; 32]) -> u32 {
+        unsafe {
+            let v_quote = vdupq_n_u8(b'"');
+            let v_backslash = vdupq_n_u8(b'\\');
+            let lo = vld1q_u8(block.as_ptr());
+            let hi = vld1q_u8(block.as_ptr().add(16));
+            let sp_lo = vorrq_u8(vceqq_u8(lo, v_quote), vceqq_u8(lo, v_backslash));
+            let sp_hi = vorrq_u8(vceqq_u8(hi, v_quote), vceqq_u8(hi, v_backslash));
+            neon_movemask_32(sp_lo, sp_hi)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn phi_masks(fields: &[u8; 32]) -> [u32; 3] {
+        unsafe {
+            let f_lo = vld1q_u8(fields.as_ptr());
+            let f_hi = vld1q_u8(fields.as_ptr().add(16));
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+
+            let bit_ib = vdupq_n_u8(1u8 << STEP_IB);
+            let bit_open = vdupq_n_u8(1u8 << STEP_OPEN);
+            let bit_close = vdupq_n_u8(1u8 << STEP_CLOSE);
+
+            let ib_lo = vandq_u8(vtstq_u8(f_lo, bit_ib), weights);
+            let ib_hi = vandq_u8(vtstq_u8(f_hi, bit_ib), weights);
+            let op_lo = vandq_u8(vtstq_u8(f_lo, bit_open), weights);
+            let op_hi = vandq_u8(vtstq_u8(f_hi, bit_open), weights);
+            let cl_lo = vandq_u8(vtstq_u8(f_lo, bit_close), weights);
+            let cl_hi = vandq_u8(vtstq_u8(f_hi, bit_close), weights);
+
+            // Reduce all three 32-byte masks together into three u32 lanes of one register.
+            let p_ib = vpaddq_u8(ib_lo, ib_hi);
+            let p_op = vpaddq_u8(op_lo, op_hi);
+            let p_cl = vpaddq_u8(cl_lo, cl_hi);
+            let q_ib_op = vpaddq_u8(p_ib, p_op);
+            let q_cl = vpaddq_u8(p_cl, p_cl);
+            let packed = vreinterpretq_u32_u8(vpaddq_u8(q_ib_op, q_cl));
+
+            [
+                vgetq_lane_u32::<0>(packed),
+                vgetq_lane_u32::<1>(packed),
+                vgetq_lane_u32::<2>(packed),
+            ]
+        }
+    }
+}
+
+/// Build a semi-index from JSON bytes using the branch-free NEON Standard Cursor
+/// kernel (`json::simd::step`, shared with the x86_64 AVX2 and SSE2 builders).
+pub fn build_semi_index_standard(json: &[u8]) -> SemiIndex {
+    // SAFETY: NEON is mandatory on aarch64.
+    unsafe { build_semi_index_standard_neon(json) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn build_semi_index_standard_neon(json: &[u8]) -> SemiIndex {
+    // SAFETY: NEON is enabled by `#[target_feature(enable = "neon")]`.
+    unsafe { super::step::build_semi_index_standard::<Neon>(json) }
+}
 
 /// Extract a bitmask from the high bit of each byte in a NEON vector.
 /// Returns a u16 where bit i is set if byte i has its high bit set.
@@ -171,7 +205,7 @@ unsafe fn neon_movemask(v: uint8x16_t) -> u16 {
     (low_packed as u16) | ((high_packed as u16) << 8)
 }
 
-/// Character classification results for a 16-byte chunk.
+/// Character classification results for a 16-byte chunk (simple cursor).
 #[derive(Debug, Clone, Copy)]
 struct CharClass {
     /// Mask of bytes that are '"'
@@ -184,47 +218,12 @@ struct CharClass {
     closes: u16,
     /// Mask of bytes that are ',' or ':'
     delims: u16,
-    /// Mask of bytes that could start/continue a value (alphanumeric, ., -, +)
-    value_chars: u16,
-    /// Combined mask of quotes OR backslashes (for quick InString scanning)
-    string_special: u16,
 }
 
-/// Character classification results for a 32-byte double chunk.
-/// Combines two 16-byte CharClass results into u32 masks.
-#[derive(Debug, Clone, Copy)]
-struct CharClass32 {
-    /// Mask of bytes that are '"'
-    quotes: u32,
-    /// Mask of bytes that are '{' or '['
-    opens: u32,
-    /// Mask of bytes that are '}' or ']'
-    closes: u32,
-    /// Mask of bytes that could start/continue a value (alphanumeric, ., -, +)
-    value_chars: u32,
-    /// Combined mask of quotes OR backslashes (for quick InString scanning)
-    string_special: u32,
-}
-
-impl CharClass32 {
-    /// Combine two 16-byte CharClass results into a 32-byte classification.
-    #[inline]
-    fn from_pair(lo: CharClass, hi: CharClass) -> Self {
-        Self {
-            quotes: (lo.quotes as u32) | ((hi.quotes as u32) << 16),
-            opens: (lo.opens as u32) | ((hi.opens as u32) << 16),
-            closes: (lo.closes as u32) | ((hi.closes as u32) << 16),
-            value_chars: (lo.value_chars as u32) | ((hi.value_chars as u32) << 16),
-            string_special: (lo.string_special as u32) | ((hi.string_special as u32) << 16),
-        }
-    }
-}
-
-/// Classify 16 bytes at once using NEON with nibble lookup tables.
+/// Classify 16 bytes at once using NEON with nibble lookup tables (simple cursor).
 ///
 /// Uses the simdjson technique: split each byte into high/low nibbles,
 /// lookup both in precomputed tables, AND the results to get classification.
-/// This replaces ~12 comparisons + ~8 ORs with just 2 lookups + 1 AND.
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn classify_chars(chunk: uint8x16_t) -> CharClass {
@@ -242,350 +241,21 @@ unsafe fn classify_chars(chunk: uint8x16_t) -> CharClass {
         let hi_result = vqtbl1q_u8(hi_table, hi_nibble);
 
         // AND the results to get final classification
-        // Each byte now has bit flags for the character classes
         let classified = vandq_u8(lo_result, hi_result);
 
         // Extract individual class masks using vtstq_u8 (test bits)
-        // vtstq_u8 returns 0xFF if (a & b) != 0, else 0x00
-        let flag_open_vec = vdupq_n_u8(FLAG_OPEN);
-        let flag_close_vec = vdupq_n_u8(FLAG_CLOSE);
-        let flag_delim_vec = vdupq_n_u8(DELIM_MASK);
-        let flag_quote_vec = vdupq_n_u8(FLAG_QUOTE);
-        let flag_backslash_vec = vdupq_n_u8(FLAG_BACKSLASH);
-
-        let opens_vec = vtstq_u8(classified, flag_open_vec);
-        let closes_vec = vtstq_u8(classified, flag_close_vec);
-        let delims_vec = vtstq_u8(classified, flag_delim_vec);
-        let quotes_vec = vtstq_u8(classified, flag_quote_vec);
-        let backslashes_vec = vtstq_u8(classified, flag_backslash_vec);
-
-        // Value chars detection using nibble lookup tables
-        // This replaces 13 NEON operations with 4 (2 lookups + 1 AND + 1 compare)
-        let value_lo_table = vld1q_u8(VALUE_LO_TABLE.as_ptr());
-        let value_hi_table = vld1q_u8(VALUE_HI_TABLE.as_ptr());
-
-        let value_lo_result = vqtbl1q_u8(value_lo_table, lo_nibble);
-        let value_hi_result = vqtbl1q_u8(value_hi_table, hi_nibble);
-
-        // AND the results - if any bit is set, the character is a value char
-        let value_classified = vandq_u8(value_lo_result, value_hi_result);
-
-        // Check if any bit is set (non-zero means it's a value char)
-        // Compare with zero and invert: value_chars = (value_classified != 0)
-        let zero = vdupq_n_u8(0);
-        let value_chars = vmvnq_u8(vceqq_u8(value_classified, zero));
-
-        // Convert vector masks to u16 bitmasks
-        let quotes = neon_movemask(quotes_vec);
-        let backslashes = neon_movemask(backslashes_vec);
+        let opens_vec = vtstq_u8(classified, vdupq_n_u8(FLAG_OPEN));
+        let closes_vec = vtstq_u8(classified, vdupq_n_u8(FLAG_CLOSE));
+        let delims_vec = vtstq_u8(classified, vdupq_n_u8(DELIM_MASK));
+        let quotes_vec = vtstq_u8(classified, vdupq_n_u8(FLAG_QUOTE));
+        let backslashes_vec = vtstq_u8(classified, vdupq_n_u8(FLAG_BACKSLASH));
 
         CharClass {
-            quotes,
-            backslashes,
+            quotes: neon_movemask(quotes_vec),
+            backslashes: neon_movemask(backslashes_vec),
             opens: neon_movemask(opens_vec),
             closes: neon_movemask(closes_vec),
             delims: neon_movemask(delims_vec),
-            value_chars: neon_movemask(value_chars),
-            string_special: quotes | backslashes,
-        }
-    }
-}
-
-/// Process a 16-byte chunk and update IB/BP writers.
-/// Returns the new state after processing all 16 bytes.
-///
-/// Uses optimized scanning with fast-path for string content:
-/// - When inside a string with no quotes/backslashes, batch-write zeros
-/// - Uses trailing_zeros to skip to next interesting character
-/// - Uses write_bits for common multi-bit patterns (BP=10 for value start)
-#[inline]
-fn process_chunk_standard(
-    class: CharClass,
-    mut state: State,
-    ib: &mut BitWriter,
-    bp: &mut BitWriter,
-    bytes: &[u8],
-) -> State {
-    let len = bytes.len().min(16);
-    let mut i = 0;
-
-    while i < len {
-        let remaining_mask = !((1u16 << i) - 1); // Mask of positions >= i
-
-        match state {
-            State::InJson => {
-                let bit = 1u16 << i;
-                let is_open = (class.opens & bit) != 0;
-                let is_close = (class.closes & bit) != 0;
-                let is_quote = (class.quotes & bit) != 0;
-                let is_value_char = (class.value_chars & bit) != 0;
-
-                if is_open {
-                    bp.write_1();
-                    ib.write_1();
-                } else if is_close {
-                    bp.write_0();
-                    ib.write_0();
-                } else if is_quote {
-                    // Value start: BP=10, IB=1
-                    bp.write_1();
-                    bp.write_0();
-                    ib.write_1();
-                    state = State::InString;
-                } else if is_value_char {
-                    // Value start: BP=10, IB=1
-                    bp.write_1();
-                    bp.write_0();
-                    ib.write_1();
-                    state = State::InValue;
-                } else {
-                    ib.write_0();
-                }
-                i += 1;
-            }
-            State::InString => {
-                // Fast path: find the next quote or backslash
-                let special_remaining = class.string_special & remaining_mask;
-
-                if special_remaining == 0 {
-                    // No more quotes or backslashes in this chunk - write zeros for rest
-                    let zeros_to_write = len - i;
-                    ib.write_zeros(zeros_to_write);
-                    return State::InString;
-                }
-
-                // Find the next special character
-                let next_special = special_remaining.trailing_zeros() as usize;
-
-                // Write zeros up to (but not including) the special char
-                if next_special > i {
-                    let zeros = next_special - i;
-                    ib.write_zeros(zeros);
-                    i = next_special;
-                }
-
-                // Now process the special character at position i
-                let bit = 1u16 << i;
-                ib.write_0();
-
-                if (class.quotes & bit) != 0 {
-                    state = State::InJson;
-                } else {
-                    // It's a backslash
-                    state = State::InEscape;
-                }
-                i += 1;
-            }
-            State::InEscape => {
-                ib.write_0();
-                state = State::InString;
-                i += 1;
-            }
-            State::InValue => {
-                let bit = 1u16 << i;
-                let is_open = (class.opens & bit) != 0;
-                let is_close = (class.closes & bit) != 0;
-                let is_value_char = (class.value_chars & bit) != 0;
-
-                if is_open {
-                    bp.write_1();
-                    ib.write_1();
-                    state = State::InJson;
-                } else if is_close {
-                    bp.write_0();
-                    ib.write_0();
-                    state = State::InJson;
-                } else if is_value_char {
-                    ib.write_0();
-                } else {
-                    // Any other byte ends the value, a `"` included: glued to a value it
-                    // opens nothing, as in the state machine (`standard::state_machine`),
-                    // which every backend reproduces on malformed input too (#7539).
-                    ib.write_0();
-                    state = State::InJson;
-                }
-                i += 1;
-            }
-        }
-    }
-
-    state
-}
-
-/// Process a 32-byte double chunk and update IB/BP writers.
-/// Returns the new state after processing all 32 bytes.
-///
-/// This processes two 16-byte chunks together, reducing loop overhead
-/// and potentially improving instruction-level parallelism.
-#[inline]
-fn process_chunk_standard_32(
-    class: CharClass32,
-    mut state: State,
-    ib: &mut BitWriter,
-    bp: &mut BitWriter,
-    len: usize,
-) -> State {
-    let len = len.min(32);
-    let mut i = 0;
-
-    while i < len {
-        let remaining_mask = !((1u32 << i) - 1); // Mask of positions >= i
-
-        match state {
-            State::InJson => {
-                let bit = 1u32 << i;
-                let is_open = (class.opens & bit) != 0;
-                let is_close = (class.closes & bit) != 0;
-                let is_quote = (class.quotes & bit) != 0;
-                let is_value_char = (class.value_chars & bit) != 0;
-
-                if is_open {
-                    bp.write_1();
-                    ib.write_1();
-                } else if is_close {
-                    bp.write_0();
-                    ib.write_0();
-                } else if is_quote {
-                    // Value start: BP=10, IB=1
-                    bp.write_1();
-                    bp.write_0();
-                    ib.write_1();
-                    state = State::InString;
-                } else if is_value_char {
-                    // Value start: BP=10, IB=1
-                    bp.write_1();
-                    bp.write_0();
-                    ib.write_1();
-                    state = State::InValue;
-                } else {
-                    ib.write_0();
-                }
-                i += 1;
-            }
-            State::InString => {
-                // Fast path: find the next quote or backslash
-                let special_remaining = class.string_special & remaining_mask;
-
-                if special_remaining == 0 {
-                    // No more quotes or backslashes in this chunk - write zeros for rest
-                    let zeros_to_write = len - i;
-                    ib.write_zeros(zeros_to_write);
-                    return State::InString;
-                }
-
-                // Find the next special character
-                let next_special = special_remaining.trailing_zeros() as usize;
-
-                // Write zeros up to (but not including) the special char
-                if next_special > i {
-                    let zeros = next_special - i;
-                    ib.write_zeros(zeros);
-                    i = next_special;
-                }
-
-                // Now process the special character at position i
-                let bit = 1u32 << i;
-                ib.write_0();
-
-                if (class.quotes & bit) != 0 {
-                    state = State::InJson;
-                } else {
-                    // It's a backslash
-                    state = State::InEscape;
-                }
-                i += 1;
-            }
-            State::InEscape => {
-                ib.write_0();
-                state = State::InString;
-                i += 1;
-            }
-            State::InValue => {
-                let bit = 1u32 << i;
-                let is_open = (class.opens & bit) != 0;
-                let is_close = (class.closes & bit) != 0;
-                let is_value_char = (class.value_chars & bit) != 0;
-
-                if is_open {
-                    bp.write_1();
-                    ib.write_1();
-                    state = State::InJson;
-                } else if is_close {
-                    bp.write_0();
-                    ib.write_0();
-                    state = State::InJson;
-                } else if is_value_char {
-                    ib.write_0();
-                } else {
-                    // Any other byte ends the value, a `"` included: glued to a value it
-                    // opens nothing, as in the state machine (`standard::state_machine`),
-                    // which every backend reproduces on malformed input too (#7539).
-                    ib.write_0();
-                    state = State::InJson;
-                }
-                i += 1;
-            }
-        }
-    }
-
-    state
-}
-
-/// Build a semi-index from JSON bytes using SIMD-accelerated Standard Cursor algorithm.
-///
-/// Processes 32 bytes at a time using ARM NEON instructions for character
-/// classification, then processes the state machine transitions.
-pub fn build_semi_index_standard(json: &[u8]) -> SemiIndex {
-    // SAFETY: We check for NEON support at compile time via target_arch
-    unsafe { build_semi_index_standard_neon(json) }
-}
-
-#[target_feature(enable = "neon")]
-unsafe fn build_semi_index_standard_neon(json: &[u8]) -> SemiIndex {
-    unsafe {
-        let word_capacity = json.len().div_ceil(64);
-        let mut ib = BitWriter::with_capacity(word_capacity);
-        let mut bp = BitWriter::with_capacity(word_capacity * 2);
-        let mut state = State::InJson;
-
-        let mut offset = 0;
-
-        // Process 32-byte chunks (two 16-byte NEON loads)
-        while offset + 32 <= json.len() {
-            let chunk_lo = vld1q_u8(json.as_ptr().add(offset));
-            let chunk_hi = vld1q_u8(json.as_ptr().add(offset + 16));
-            let class_lo = classify_chars(chunk_lo);
-            let class_hi = classify_chars(chunk_hi);
-            let class32 = CharClass32::from_pair(class_lo, class_hi);
-            state = process_chunk_standard_32(class32, state, &mut ib, &mut bp, 32);
-            offset += 32;
-        }
-
-        // Process remaining 16-byte chunk if present
-        if offset + 16 <= json.len() {
-            let chunk = vld1q_u8(json.as_ptr().add(offset));
-            let class = classify_chars(chunk);
-            state =
-                process_chunk_standard(class, state, &mut ib, &mut bp, &json[offset..offset + 16]);
-            offset += 16;
-        }
-
-        // Process remaining bytes (less than 16)
-        if offset < json.len() {
-            // Pad with zeros and process
-            let mut padded = [0u8; 16];
-            let remaining = json.len() - offset;
-            padded[..remaining].copy_from_slice(&json[offset..]);
-
-            let chunk = vld1q_u8(padded.as_ptr());
-            let class = classify_chars(chunk);
-            state = process_chunk_standard(class, state, &mut ib, &mut bp, &json[offset..]);
-        }
-
-        SemiIndex {
-            state,
-            ib: ib.finish(),
-            bp: bp.finish(),
         }
     }
 }
@@ -734,22 +404,15 @@ mod tests {
             .collect()
     }
 
-    /// The nibble-AND value tables must reproduce the scalar
-    /// `standard::is_value_char` predicate for every byte value; any
-    /// over-match diverges the NEON index from all other backends on
-    /// invalid JSON (#186).
     #[test]
-    fn test_value_tables_match_scalar_predicate() {
-        for b in 0..=255u8 {
-            let classified =
-                VALUE_LO_TABLE[(b & 0x0F) as usize] & VALUE_HI_TABLE[(b >> 4) as usize];
-            let expected = b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
-            assert_eq!(
-                classified != 0,
-                expected,
-                "byte 0x{b:02X} misclassified as value char"
-            );
-        }
+    fn test_neon_masks_agree_with_portable() {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { super::super::step::suite::masks_agree::<Neon>() };
+    }
+
+    #[test]
+    fn test_neon_standard_matches_scalar_suite() {
+        super::super::step::suite::all(build_semi_index_standard);
     }
 
     /// Each structural bit plane must match its exact byte set for every
@@ -824,11 +487,6 @@ mod tests {
 
             // Position 8 is ':'
             assert_ne!(class.delims & (1 << 8), 0);
-
-            // Positions 9, 10, 11 are digits
-            assert_ne!(class.value_chars & (1 << 9), 0);
-            assert_ne!(class.value_chars & (1 << 10), 0);
-            assert_ne!(class.value_chars & (1 << 11), 0);
         }
     }
 

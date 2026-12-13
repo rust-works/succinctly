@@ -217,8 +217,9 @@ const fn state_machine(c: u8, state: State) -> (State, Phi) {
 
 /// The four states in [`State`] declaration order, so `STATES[s as usize] == s`.
 ///
-/// This and the step table below serve only the x86_64 AVX2 kernel (and the tests).
-#[cfg(any(target_arch = "x86_64", test))]
+/// This and the step table below serve the branch-free SIMD kernels (AVX2, SSE2,
+/// NEON) and the tests.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) const STATES: [State; 4] = [
     State::InJson,
     State::InString,
@@ -231,7 +232,7 @@ pub(crate) const STATES: [State; 4] = [
 // kernel decodes the final state with `& 3`: all of it assumes exactly four states.
 // The match below is exhaustive, so a fifth `State` variant stops the build here
 // instead of corrupting the index, and the loop pins `STATES` to declaration order.
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 const _: () = {
     const fn index(state: State) -> usize {
         match state {
@@ -258,18 +259,18 @@ const _: () = {
 /// therefore leaves `8 * next` in its low five bits, which is exactly the count
 /// `u32::wrapping_shr` reads for the following byte: carrying the state from one
 /// byte to the next is one shift, and no branch depends on the input.
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) static STEP_TABLE: [u32; 256] = build_step_table();
 
 /// Bit positions of the [`Phi`] bits inside a [`STEP_TABLE`] field.
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) const STEP_CLOSE: u32 = 5;
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) const STEP_OPEN: u32 = 6;
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) const STEP_IB: u32 = 7;
 
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 const fn build_step_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut c = 0;
@@ -316,7 +317,7 @@ pub fn build_semi_index(json: &[u8]) -> SemiIndex {
 
     let word_capacity = json.len().div_ceil(64);
     let mut ib = BitWriter::with_capacity(word_capacity);
-    let mut bp = BitWriter::with_capacity(word_capacity * 2);
+    let mut bp = BitWriter::with_capacity(word_capacity);
 
     let state =
         pfsm_optimized::pfsm_process_chunk_optimized(json, PfsmState::InJson, &mut ib, &mut bp);
@@ -340,7 +341,7 @@ pub fn build_semi_index(json: &[u8]) -> SemiIndex {
 pub fn build_semi_index_scalar(json: &[u8]) -> SemiIndex {
     let word_capacity = json.len().div_ceil(64);
     let mut ib = BitWriter::with_capacity(word_capacity);
-    let mut bp = BitWriter::with_capacity(word_capacity * 2);
+    let mut bp = BitWriter::with_capacity(word_capacity);
     let mut state = State::InJson;
 
     for &c in json {

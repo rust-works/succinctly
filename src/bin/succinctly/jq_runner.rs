@@ -6675,6 +6675,40 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                     continue;
                 }
 
+                // Pre-index canonical-compact identity fast path: for unsorted,
+                // uncolored JqCompat `.` (compact `-c` or indented), certify the
+                // raw bytes *before* building `JsonIndex` (depth <= 128, guaranteed
+                // below jq's 256 parse depth limit). On a hit we write directly and
+                // skip `JsonIndex::build` + `jq_input_depth_fault`; on a decline or
+                // repeated-key object we pass the scan result into
+                // `evaluate_m2_fast_path` so late-failing docs are never scanned twice.
+                let pre_canonical_scan = if expr.is_identity()
+                    && can_json_fast_path
+                    && !args.sort_keys
+                    && !output_config.color_output
+                    && json_numbers == JsonConvention::JqCompat
+                    && slurped.is_none()
+                {
+                    let mut writer = FmtWriter::new(&mut out);
+                    let pre = succinctly::json::light::try_write_canonical_identity_pre_index(
+                        json_bytes,
+                        json_indent,
+                        &mut writer,
+                    )
+                    .map_err(|_| formatted_write_failure(writer.failed.take()))?;
+                    if pre.is_none() {
+                        out.write_all(b"\n")?;
+                        had_output = true;
+                        if args.exit_status {
+                            last_output = Some(identity_exit_status_value(json_bytes));
+                        }
+                        continue;
+                    }
+                    pre
+                } else {
+                    None
+                };
+
                 // #7537: a document of 4 GiB or more (a slurp of that much included) is indexed
                 // like any other unless it holds more than 2^31 values; #7425: one no index can
                 // hold is read into a tree without one, and the program runs on the tree. Its
@@ -6809,6 +6843,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                             args.exit_status,
                             &mut had_output,
                             &mut last_output,
+                            pre_canonical_scan,
                         )
                     }));
                     // `Ok(true)`: written (or halted), move on to the next
@@ -22283,8 +22318,8 @@ fn colored_stream_safe(json: &[u8]) -> bool {
 /// (the real writer, not the `FmtWriter` wrapping it) until that one result
 /// is known good.
 #[allow(clippy::too_many_arguments)] // one caller, one gate (`can_json_fast_path`); a struct would hide the 1:1 relationship each param has to a specific CLI flag.
-fn evaluate_m2_fast_path<W: Write>(
-    json_bytes: &[u8],
+fn evaluate_m2_fast_path<'a, W: Write>(
+    json_bytes: &'a [u8],
     expr: &jq::Expr,
     index: &JsonIndex,
     sink: &mut ErrorSink,
@@ -22296,8 +22331,37 @@ fn evaluate_m2_fast_path<W: Write>(
     exit_status: bool,
     had_output: &mut bool,
     last_output: &mut Option<OwnedValue>,
+    pre_canonical_scan: Option<succinctly::json::light::PreCanonicalScan<'a>>,
 ) -> Result<bool> {
     let cursor = index.root(json_bytes);
+    if let Some(pre_scan) = pre_canonical_scan {
+        if color.is_none() && expr.is_identity() {
+            let mut writer = FmtWriter::new(out);
+            match cursor.stream_json_with_pre_scan(
+                &mut writer,
+                indent,
+                sort_keys,
+                numbers,
+                pre_scan,
+            ) {
+                Ok(()) => {
+                    write_result_newline(&mut writer)
+                        .map_err(|_| formatted_write_failure(writer.failed.take()))?;
+                    *had_output = true;
+                    if exit_status {
+                        *last_output = Some(OwnedValue::Bool(!cursor.is_falsy()));
+                    }
+                    return Ok(true);
+                }
+                Err(succinctly::jq::stream::StreamFailure::Fmt) => {
+                    return Err(formatted_write_failure(writer.failed.take()));
+                }
+                Err(succinctly::jq::stream::StreamFailure::Decode(_)) => {
+                    return Ok(false);
+                }
+            }
+        }
+    }
     // #5497/#8330: the caller applied jq's parse-depth limit with the document's stream position.
     let result = eval_with_cursor_prechecked::<JqSemantics, _>(expr, cursor);
 
