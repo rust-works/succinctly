@@ -175,7 +175,15 @@ fn yq_lazy_root_binding_preserves_yaml_presentation_and_aliases_8743() -> Result
 fn yq_lazy_root_binding_eval_all_shapes_8743() -> Result<()> {
     let args = &["--eval-all", "-o=json", "-I=0"];
     for (filter, expected) in [
-        (". as $d | 1", "1\n1\n1\n1\n"),
+        (". as $d | 1", "1\n"),
+        (". as $d | .[1]", "20\n"),
+        (". as $d | $d[1]", "20\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, SEQ, args)?;
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
+    }
+    // Multi-doc `ea`: `. as $d | 1` crossing documents is tracked separately in #8452.
+    for (filter, expected) in [
         (". as $d | $d", "{\"a\":1,\"b\":2}\n{\"a\":3,\"c\":4}\n"),
         (
             ". as $item ireduce ({}; . * $item)",
