@@ -606,20 +606,20 @@ fn extension_rows() {
         (
             format!(r#"{r}.. | objects | select(has("c")) | r(1) | [key, path]"#),
             r#"["b",["a","b","b"]]"#,
-            true,
+            false,
             None,
         ),
         (
             format!("{r}{{a: {{b: 1}}}} | .a | r(1) | .b | [key, path]"),
             r#"["b",["a","b"]]"#,
-            true,
+            false,
             None,
         ),
         (
             format!("{r}.a as $v | r(1) | $v | [key, path, line]"),
             r#"["a",["a"],1]"#,
             false,
-            None,
+            Some("[[],0]"),
         ),
         (
             format!("{rd}[.[] | r(0) | line]"),
@@ -637,9 +637,7 @@ fn extension_rows() {
             "def w: (.[]? | w), [key, (parent | type)]; [w]".to_string(),
             r#"[["c","object"],["b","object"],["b","object"],["a","object"],[0,"array"],[0,"array"],[0,"array"],[1,"array"],[1,"array"],["x","object"],[]]"#,
             false,
-            Some(
-                r#"[["c","object"],["b","object"],["b","object"],["a","object"],[0,"array"],[0,"array"],[0,"array"],[1,"array"],[1,"array"],["x","object"],[null,"object"]]"#,
-            ),
+            None,
         ),
     ];
     succinctly::jq::path_mode::observe_call_machine(Some(note_given_back));
@@ -683,9 +681,11 @@ fn extension_rows() {
 }
 
 /// The rows of [`extension_rows`] whose answer `eval_lenient` keeps with the machine on and lost
-/// with it off (#8332), after the `def r(n)` they start with.
+/// with it off (#8332, #8611), after the `def r(n)` they start with: `parent` returns a borrowed
+/// document node on the machine while the shipped route's owned-identity pipe returns an owned
+/// copy through `r(2)`.
 #[cfg(feature = "std")]
-const KEPT_BY_LENIENT: [&str; 1] = [".a.b | r(2) | key"];
+const KEPT_BY_LENIENT: [&str; 1] = [".a.b | r(2) | parent"];
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -729,4 +729,280 @@ fn an_extension_at_the_base_of_a_deep_recursion_answers_in_the_library_8315() {
     for answer in answers {
         assert_eq!(answer, [r#"["b",["a","b"]]"#]);
     }
+}
+
+/// #8611 Decision D2-b: differential fuzz + systematic matrix comparing the call machine (`on`)
+/// against the shipped route (`off`) across jq-mode position extensions (`key`, `path`, `parent`,
+/// `parent(n)`, `line`, `column`, `document_index`, `file_index`, `filename`, YAML metadata,
+/// `at_offset`, `at_position`) over document nodes, built values, absent fields, slices,
+/// variables, `def` calls, control flow, folds, loops, and updates.
+#[cfg(feature = "std")]
+#[test]
+fn differential_fuzz_d2b_extensions_8611() {
+    let _switch = switch();
+
+    let docs: &[&str] = &[
+        "{\n  \"a\": {\n    \"b\": {\"c\": 1},\n    \"d\": [10, 20, 30]\n  },\n  \"xs\": [1, 2, 3],\n  \"s\": \"hi\"\n}",
+        r#"{"a":{"b":1,"e":2},"xs":[10,20],"n":0,"u":null}"#,
+    ];
+
+    let roots: &[&str] = &[
+        ".",
+        ".a",
+        ".a.b",
+        ".a.b.c",
+        ".xs[0]",
+        ".xs[-1]",
+        ".xs[9]",
+        ".missing",
+        ".a.missing",
+        ".xs[0:2]",
+        ".xs[0:2][0]",
+        ".xs[0:2][-1]",
+        ".a[]",
+        ".xs[]",
+        "..",
+        "getpath([\"a\",\"b\"])",
+        "getpath([\"xs\",-1])",
+        "getpath([\"a\",\"missing\"])",
+        ".xs | first",
+        ".xs | last",
+        ".xs | nth(1)",
+        "{\"p\":{\"q\":[10,20]}}",
+        "{\"p\":{\"q\":[10,20]}} | .p.q[-1]",
+        "{\"p\":{\"q\":[10,20]}} | .p.missing",
+        "[1,2,3] | .[-1]",
+        "[1,2,3] | .[1:3][0]",
+        "keys",
+        "keys_unsorted",
+        "keys_unsorted | .[0]",
+        "keys_unsorted | .[]",
+        "to_entries | .[0]",
+        ".a | tostring",
+        ".a | tojson",
+        ".xs | sort | .[0]",
+        ".xs | min",
+        ".xs | max",
+        ".xs | min_by(.)",
+        ".xs | max_by(.)",
+        ".xs[0] | . + 1",
+        ".xs[0] | (. == 1)",
+        ".xs[1.0]",
+        ".xs[-1.0]",
+        ".xs[1.5]",
+        ".a | map(.) | .[0]",
+        ".a | map_values(.) | .b",
+        ".a | with_entries(.key |= . + \"_\") | .b_",
+        "try (at_offset(0) | .a.b) catch .",
+        "try (at_position(2; 3)) catch .",
+        ".a | (.b |= .)",
+        ".a | (.b = 99)",
+        ".a | delpaths([[\"e\"]]) | .b",
+        ".a | setpath([\"z\"]; 7) | .z",
+    ];
+
+    let stages: &[&str] = &[
+        ".",
+        "select(. != null)",
+        "objects",
+        "arrays",
+        "numbers",
+        "values",
+        "if . != null then . else empty end",
+        "if key == \"b\" then parent else . end",
+        "try . catch .",
+        "try error(\"boom\") catch .",
+        "try error({\"e\":[1,2]}) catch .e[-1]",
+        "(.)?",
+        "(.missing)?",
+        "(., .)",
+        "(., parent)",
+        "(. // 99)",
+        "first(.)",
+        "last(.)",
+        "limit(2; (., parent))",
+        "nth(0; .)",
+        "skip(0; .)",
+        "label $x | .",
+        "label $x | (., break $x)",
+        ". as $v | $v",
+        ". as $v | 0 | $v",
+        ". as $v | {\"w\": $v} | .w",
+        ". as $v | {\"k\": 1} | $v | parent",
+        "[.] as [$x] | $x",
+        "{\"k\": .} as {k: $x} | $x",
+        "{\"k\": (key // \"none\"), \"p\": path}",
+        "def f: .; f",
+        "def f(x): x; f(.)",
+        "def f($x): $x; f(.)",
+        "reduce (1, 2) as $i (.; .)",
+        "foreach (1, 2) as $i (.; .; .)",
+        "limit(2; repeat(.))",
+        "recurse(.[]?)",
+        "recurse(.[]?; . != null)",
+        "key",
+        "path",
+        "parent",
+        "parent(0)",
+        "parent(1)",
+        "parent(2)",
+        "try parent(-1) catch .",
+        "\"k=\\(key // \"none\")\"",
+    ];
+
+    let observers: &[&str] = &[
+        "key",
+        "path",
+        "parent",
+        "parent(0)",
+        "parent(1)",
+        "parent(2)",
+        "parent(9)",
+        "try parent(-1) catch .",
+        "line",
+        "column",
+        "document_index",
+        "file_index",
+        "anchor",
+        "style",
+        "line_comment",
+        "head_comment",
+        "foot_comment",
+        "[key, path, line, column, document_index]",
+        "try (at_offset(0) | [key, path, line, column]) catch .",
+        "try (at_offset(5) | [key, path, line, column]) catch .",
+        "try (at_position(1; 1) | [key, path, line, column]) catch .",
+        "try (at_position(2; 3) | [key, path, line, column]) catch .",
+    ];
+
+    let mut programs: Vec<String> = Vec::new();
+    // 1. Systematic coverage: every root x key observers (through recursive `r(2)`).
+    for root in roots {
+        for obs in [
+            "key",
+            "path",
+            "parent",
+            "parent(1)",
+            "parent(2)",
+            "[line, column, document_index]",
+            "try at_offset(0) catch .",
+        ] {
+            programs.push(format!(
+                "def r($n): if $n == 0 then {obs} else r($n - 1) end; {root} | r(2)"
+            ));
+        }
+    }
+    // 2. Systematic coverage: every stage on doc node + built node x composite observer.
+    for stage in stages {
+        for root in [".a.b", "{\"a\":{\"b\":1}} | .a.b", ".a.missing"] {
+            programs.push(format!(
+                "def r($n): if $n == 0 then {stage} else r($n - 1) end; \
+                 {root} | r(1) | [key, path, (parent | type?), line, column]"
+            ));
+            programs.push(format!(
+                "def r($n): if $n == 0 then [key, path, (parent | type?), line, column] \
+                 else r($n - 1) end; {root} | {stage} | r(1)"
+            ));
+        }
+    }
+    // 3. Deterministic pseudo-random multi-stage fuzz (1,200 programs).
+    let mut seed: u64 = 0x8611_d2b0_2026_1212;
+    let mut next = || -> usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    for _ in 0..1200 {
+        let r = roots[next() % roots.len()];
+        let s1 = stages[next() % stages.len()];
+        let s2 = stages[next() % stages.len()];
+        let obs = observers[next() % observers.len()];
+        let shape = next() % 4;
+        let prog = match shape {
+            0 => format!("def r($n): if $n == 0 then {s1} else r($n - 1) end; {r} | r(2) | {obs}"),
+            1 => format!("def r($n): if $n == 0 then {obs} else r($n - 1) end; {r} | {s1} | r(1)"),
+            2 => format!(
+                "def r($n): if $n == 0 then {s2} else r($n - 1) end; {r} | {s1} | r(1) | {obs}"
+            ),
+            _ => format!(
+                "def g($n): if $n == 0 then . else g($n - 1) end; \
+                 {r} | g(2) | [{s1} | {obs}]"
+            ),
+        };
+        programs.push(prog);
+    }
+
+    static FUZZ_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FUZZ_DECLINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn note_fuzz(event: succinctly::jq::path_mode::CallMachineEvent) {
+        use succinctly::jq::path_mode::CallMachineEvent;
+        match event {
+            CallMachineEvent::Taken => {
+                FUZZ_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CallMachineEvent::Declined => {
+                FUZZ_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CallMachineEvent::GivenBack => {
+                GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+    FUZZ_TAKEN.store(0, std::sync::atomic::Ordering::Relaxed);
+    FUZZ_DECLINED.store(0, std::sync::atomic::Ordering::Relaxed);
+    succinctly::jq::path_mode::observe_call_machine(Some(note_fuzz));
+    let mut diffs: Vec<String> = Vec::new();
+    let mut total_runs = 0usize;
+    for doc in docs {
+        let bytes = doc.as_bytes();
+        let index = JsonIndex::build(bytes);
+        for prog in &programs {
+            let expr = parse(prog).unwrap_or_else(|e| panic!("parse failed for `{prog}`: {e:?}"));
+            let may_decline =
+                prog.contains("|=") || prog.contains(" = 99") || prog.contains("map_values");
+            set_call_machine(false);
+            let off = from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)));
+            set_call_machine(true);
+            GIVEN_BACK.store(0, std::sync::atomic::Ordering::Relaxed);
+            let before_declined = FUZZ_DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+            let on = from_query(eval::<Vec<u64>, JqSemantics>(&expr, index.root(bytes)));
+            let back = GIVEN_BACK.load(std::sync::atomic::Ordering::Relaxed);
+            let did_decline =
+                FUZZ_DECLINED.load(std::sync::atomic::Ordering::Relaxed) > before_declined;
+            total_runs += 1;
+            if on.0 != off.0 || back != 0 || (did_decline && !may_decline) {
+                diffs.push(format!(
+                    "DIFF (given_back={back}, declined={did_decline}) doc={doc:?}\n  prog: {prog}\n  on:  {:?}\n  off: {:?}",
+                    on.0, off.0
+                ));
+                if diffs.len() >= 25 {
+                    break;
+                }
+            }
+        }
+        if diffs.len() >= 25 {
+            break;
+        }
+    }
+    succinctly::jq::path_mode::observe_call_machine(None);
+    set_call_machine(true);
+    let taken = FUZZ_TAKEN.load(std::sync::atomic::Ordering::Relaxed);
+    let declined = FUZZ_DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        diffs.is_empty(),
+        "found {} diff(s) across {total_runs} runs (taken={taken}, declined={declined}):\n{}",
+        diffs.len(),
+        diffs.join("\n")
+    );
+    assert_eq!(
+        taken + declined,
+        total_runs,
+        "every run must either be taken or accounted as a `code.extensions && code.paths` decline"
+    );
+    assert!(
+        taken >= 3400,
+        "expected >= 3400 runs taken by the call machine, got {taken} (declined={declined})"
+    );
 }
