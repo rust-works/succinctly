@@ -14653,8 +14653,8 @@ fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
         spelled_bools: false,
         spelled_nulls: false,
     };
-    let mut add = |target: &Expr| {
-        if !asks_about_shape(target) {
+    let mut add = |target: &Expr, always_measure: bool| {
+        if !always_measure && !asks_about_shape(target) {
             return;
         }
         jq::walk::any_subexpr(target, &mut |e| {
@@ -14675,12 +14675,15 @@ fn owned_shape_needs(expr: &Expr) -> Option<jq::OwnedDocumentShape> {
     };
     jq::walk::any_subexpr(expr, &mut |e| {
         match e {
-            Expr::Builtin(Builtin::Del(target))
-            | Expr::Assign { path: target, .. }
+            // #8728 / #8824: `yq_del_walk_admitted` checks `yq_condition_reads_differently_on_owned`
+            // on every `select(...)` inside `del()`, so measure any shape part those conditions
+            // consult (still returning `None` with zero document walk when none do).
+            Expr::Builtin(Builtin::Del(target)) => add(target, true),
+            Expr::Assign { path: target, .. }
             | Expr::Update { path: target, .. }
             | Expr::CompoundAssign { path: target, .. }
             | Expr::AlternativeAssign { path: target, .. }
-            | Expr::MetaAssign { target, .. } => add(target),
+            | Expr::MetaAssign { target, .. } => add(target, false),
             _ => {}
         }
         false

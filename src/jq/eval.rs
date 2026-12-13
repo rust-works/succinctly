@@ -114566,6 +114566,68 @@ enum YqDelPathStep {
     ObjectIntKey(String),
 }
 
+/// Reference-counted parent link for [`YqDelNode::Detached`] (#8824), with an iterative `Drop`
+/// so arbitrarily deep detached chains (e.g. a flat pipe `del(.a | [null] | .[0] | ... | .[0])`)
+/// drop in constant stack space and clone in O(1) without blocking by-value destructuring of
+/// [`YqDelNode`].
+#[derive(Clone, Debug)]
+struct YqDelParent(Option<Rc<YqDelNode>>);
+
+impl YqDelParent {
+    fn new(node: YqDelNode) -> Self {
+        Self(Some(Rc::new(node)))
+    }
+
+    fn as_deref(&self) -> Option<&YqDelNode> {
+        self.0.as_deref()
+    }
+
+    fn into_node(mut self) -> Option<YqDelNode> {
+        // Avoid `Rc::unwrap_or_clone` (1.76): clippy's `msrv` (clippy.toml) is 1.73.
+        self.0
+            .take()
+            .map(|rc| Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone()))
+    }
+}
+
+impl Drop for YqDelParent {
+    fn drop(&mut self) {
+        let mut cur = self.0.take();
+        while let Some(rc) = cur {
+            match Rc::try_unwrap(rc) {
+                Ok(mut node) => {
+                    cur = match &mut node {
+                        YqDelNode::Detached { parent, .. } => parent.0.take(),
+                        _ => None,
+                    };
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YqDelWalkMode {
+    Target,
+    Subexpr { absent_field_is_null: bool },
+}
+
+impl YqDelWalkMode {
+    fn is_subexpr(self) -> bool {
+        matches!(self, Self::Subexpr { .. })
+    }
+
+    fn absent_field_is_null(self) -> bool {
+        matches!(
+            self,
+            Self::Subexpr {
+                absent_field_is_null: true
+            }
+        )
+    }
+}
+
 /// One node in yq's `del()` walk context (#8728), mirroring yq's `CandidateNode`:
 /// - `Live` sits at a concrete slot in `doc` (empty `path` = document root `.`). A
 ///   `CreateReplacement` stage (`[]`, `.[s:e]`, `tostring`, `length`, `not`, `@json`, etc.)
@@ -114600,7 +114662,7 @@ enum YqDelNode {
         /// `.[0:1]`), a `Parentless` container (`{...}`, root `[1]`), or an enclosing `Detached`
         /// container. Navigating `parent` / `parent(n)` recovers it, so
         /// `del(.a | [1] | .[0] | parent)` and `del(.a[0:1][0] | parent)` delete `.a`.
-        parent: Box<YqDelNode>,
+        parent: YqDelParent,
     },
 }
 
@@ -114616,7 +114678,7 @@ impl YqDelNode {
         Self::Detached {
             value,
             slice_origin: None,
-            parent: Box::new(parent),
+            parent: YqDelParent::new(parent),
         }
     }
 
@@ -114920,64 +114982,167 @@ fn yq_del_slice_provenance(
     }
 }
 
-/// Whether `expr` can be evaluated inside [`yq_del_eval_subexpr`] without losing path context
-/// that the walker does not track (`key`, `is_key`, `path`, `file_index`, `filename`) (#8824).
-/// `parent` and `parent(n)` *are* tracked by [`yq_del_walk_expr`], so they are permitted anywhere
-/// the subexpression walker descends directly.
-fn yq_del_subexpr_admitted(expr: &Expr) -> bool {
-    if !needs_path_context_outside_errors(expr) {
-        return true;
-    }
+/// Whether a subexpression stage evaluated by [`yq_del_walk_expr_inner`] preserves its output's
+/// yq parent link rather than falling through to `_ if mode.is_subexpr()` (`Parentless`) (#8824).
+fn yq_del_subexpr_preserves_parent(expr: &Expr) -> bool {
     if native_stack_exhausted() {
         return false;
     }
     match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { key: None, .. }
+        | Expr::Slice {
+            start_key: None,
+            end_key: None,
+            ..
+        }
+        | Expr::Iterate
+        | Expr::Literal(_)
+        | Expr::Error(_)
+        | Expr::Not
+        | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_))
+        | Expr::Builtin(
+            Builtin::Empty
+            | Builtin::Parent
+            | Builtin::ParentN(_)
+            | Builtin::ToString
+            | Builtin::Length
+            | Builtin::ToJson
+            | Builtin::Type
+            | Builtin::EnvObject(_)
+            | Builtin::StrEnv(_)
+            | Builtin::Now
+            | Builtin::Select(_),
+        )
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::And(..)
+        | Expr::Or(..) => true,
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => {
+            yq_del_subexpr_preserves_parent(inner)
+        }
+        Expr::Pipe(stages) => stages.iter().all(yq_del_subexpr_preserves_parent),
+        Expr::Comma(branches) => branches.iter().all(yq_del_subexpr_preserves_parent),
+        Expr::Compare { left, .. } | Expr::Arithmetic { left, .. } => {
+            yq_del_subexpr_preserves_parent(left)
+        }
+        Expr::Alternative(left, right) => {
+            yq_del_subexpr_preserves_parent(left) && yq_del_subexpr_preserves_parent(right)
+        }
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            yq_del_subexpr_preserves_parent(then_branch)
+                && yq_del_subexpr_preserves_parent(else_branch)
+        }
+        Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+            yq_del_subexpr_preserves_parent(target)
+        }
+        Expr::As { body, .. } => yq_del_subexpr_preserves_parent(body),
+        _ => false,
+    }
+}
+
+fn yq_del_as_body_reads_parent_on_var(var: &str, body: &Expr) -> bool {
+    needs_path_context_outside_errors(body)
+        && any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var))
+}
+
+/// Whether `expr` can be evaluated inside [`yq_del_eval_subexpr`] without losing path context
+/// that the walker does not track (`key`, `is_key`, `path`, `file_index`, `filename`), without
+/// bypassing `#8020` on nested `select(...)` conditions, and without letting `parent`/`parent(n)`
+/// run downstream of an unhandled `_ if mode.is_subexpr()` stage (#8824).
+fn yq_del_subexpr_admitted(expr: &Expr) -> bool {
+    let shape = yq_owned_document::current();
+    if (shape.spelled_bools || shape.spelled_nulls || shape.aliases_or_merge_keys)
+        && any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Builtin(Builtin::Select(cond))
+                    if yq_condition_reads_differently_on_owned(cond, shape)
+            )
+        })
+    {
+        return false;
+    }
+    yq_del_subexpr_admitted_in(expr, true)
+}
+
+fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
+    if !needs_path_context_outside_errors(expr) {
+        return true;
+    }
+    if !parent_intact || native_stack_exhausted() {
+        return false;
+    }
+    match expr {
         Expr::Builtin(Builtin::Parent) => true,
-        Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted(n),
-        Expr::Builtin(Builtin::Select(cond)) => {
-            yq_del_subexpr_admitted(cond)
-                && !yq_condition_reads_differently_on_owned(cond, yq_owned_document::current())
-        }
+        Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted_in(n, true),
+        Expr::Builtin(Builtin::Select(cond)) => yq_del_subexpr_admitted_in(cond, true),
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) | Expr::Array(inner) => {
-            yq_del_subexpr_admitted(inner)
+            yq_del_subexpr_admitted_in(inner, true)
         }
-        Expr::Pipe(stages) => stages.iter().all(yq_del_subexpr_admitted),
-        Expr::Comma(branches) => branches.iter().all(yq_del_subexpr_admitted),
+        Expr::Pipe(stages) => {
+            let mut intact = true;
+            for stage in stages.iter() {
+                if !yq_del_subexpr_admitted_in(stage, intact) {
+                    return false;
+                }
+                intact &= yq_del_subexpr_preserves_parent(stage);
+            }
+            true
+        }
+        Expr::Comma(branches) => branches
+            .iter()
+            .all(|branch| yq_del_subexpr_admitted_in(branch, true)),
         Expr::Compare { left, right, .. }
         | Expr::Arithmetic { left, right, .. }
         | Expr::And(left, right)
         | Expr::Or(left, right)
         | Expr::Alternative(left, right) => {
-            yq_del_subexpr_admitted(left) && yq_del_subexpr_admitted(right)
+            yq_del_subexpr_admitted_in(left, true) && yq_del_subexpr_admitted_in(right, true)
         }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            yq_del_subexpr_admitted(cond)
-                && yq_del_subexpr_admitted(then_branch)
-                && yq_del_subexpr_admitted(else_branch)
+            yq_del_subexpr_admitted_in(cond, true)
+                && yq_del_subexpr_admitted_in(then_branch, true)
+                && yq_del_subexpr_admitted_in(else_branch, true)
         }
         Expr::IndexExpr { target, key } => {
-            yq_del_subexpr_admitted(target) && yq_del_subexpr_admitted(key)
+            yq_del_subexpr_admitted_in(target, true) && yq_del_subexpr_admitted_in(key, true)
         }
         Expr::SliceExpr { target, start, end } => {
             // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73.
-            yq_del_subexpr_admitted(target)
-                && start.as_deref().map_or(true, yq_del_subexpr_admitted)
-                && end.as_deref().map_or(true, yq_del_subexpr_admitted)
+            yq_del_subexpr_admitted_in(target, true)
+                && start
+                    .as_deref()
+                    .map_or(true, |e| yq_del_subexpr_admitted_in(e, true))
+                && end
+                    .as_deref()
+                    .map_or(true, |e| yq_del_subexpr_admitted_in(e, true))
         }
         Expr::Object(entries) => entries.iter().all(|entry| {
-            yq_del_subexpr_admitted(&entry.value)
+            yq_del_subexpr_admitted_in(&entry.value, true)
                 && match &entry.key {
-                    ObjectKey::Expr(k) => yq_del_subexpr_admitted(k),
+                    ObjectKey::Expr(k) => yq_del_subexpr_admitted_in(k, true),
                     ObjectKey::Literal(_) | ObjectKey::Bare => true,
                 }
         }),
         Expr::As {
-            expr: rhs, body, ..
-        } => yq_del_subexpr_admitted(rhs) && yq_del_subexpr_admitted(body),
+            expr: rhs,
+            var,
+            body,
+        } => {
+            !yq_del_as_body_reads_parent_on_var(var, body)
+                && yq_del_subexpr_admitted_in(rhs, true)
+                && yq_del_subexpr_admitted_in(body, true)
+        }
         _ => false,
     }
 }
@@ -115043,8 +115208,14 @@ fn yq_del_walk_admitted(expr: &Expr) -> bool {
                 && end.as_deref().map_or(true, yq_del_subexpr_admitted)
         }
         Expr::As {
-            expr: rhs, body, ..
-        } => yq_del_subexpr_admitted(rhs) && yq_del_walk_admitted(body),
+            expr: rhs,
+            var,
+            body,
+        } => {
+            !yq_del_as_body_reads_parent_on_var(var, body)
+                && yq_del_subexpr_admitted(rhs)
+                && yq_del_walk_admitted(body)
+        }
         _ => false,
     }
 }
@@ -115053,18 +115224,18 @@ fn yq_del_walk_empty_context(
     expr: &Expr,
     doc: &mut OwnedValue,
     optional: bool,
-    subexpr: bool,
+    mode: YqDelWalkMode,
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
     let Some(reemitted) = yq_empty_input_reemit_with_once(expr) else {
         return Ok(Vec::new());
     };
-    if subexpr || yq_del_walk_admitted(&reemitted) {
+    if mode.is_subexpr() || yq_del_walk_admitted(&reemitted) {
         return yq_del_walk_expr_inner(
             &reemitted,
             vec![YqDelNode::parentless(OwnedValue::Null)],
             doc,
             optional,
-            subexpr,
+            mode,
         );
     }
     let (values, escape) =
@@ -115109,7 +115280,7 @@ fn yq_del_upgrade_detached_container(node: YqDelNode, doc: &OwnedValue) -> YqDel
 
 fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Option<YqDelNode> {
     match node {
-        YqDelNode::Detached { parent, .. } => Some(*parent),
+        YqDelNode::Detached { parent, .. } => parent.into_node(),
         YqDelNode::Parentless { .. } => None,
         YqDelNode::Live { mut path, .. } => {
             if path.is_empty() {
@@ -115135,17 +115306,27 @@ fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Option<YqDelNode> {
     }
 }
 
-fn yq_del_node_depth(node: &YqDelNode, doc: &OwnedValue) -> usize {
-    match node {
-        YqDelNode::Detached { parent, .. } => 1 + yq_del_node_depth(parent, doc),
-        YqDelNode::Parentless { .. } => 0,
-        YqDelNode::Live { path, .. } => {
-            if path.is_empty() {
-                0
-            } else if alias_identity::active() {
-                yq_del_upgrade_slice_origin(doc, path).map_or(path.len(), |r| r.len())
-            } else {
-                path.len()
+fn yq_del_node_depth(mut node: &YqDelNode, doc: &OwnedValue) -> usize {
+    let mut detached_hops = 0usize;
+    loop {
+        match node {
+            YqDelNode::Detached { parent, .. } => {
+                let Some(next) = parent.as_deref() else {
+                    return detached_hops;
+                };
+                detached_hops += 1;
+                node = next;
+            }
+            YqDelNode::Parentless { .. } => return detached_hops,
+            YqDelNode::Live { path, .. } => {
+                let live_depth = if path.is_empty() {
+                    0
+                } else if alias_identity::active() {
+                    yq_del_upgrade_slice_origin(doc, path).map_or(path.len(), |r| r.len())
+                } else {
+                    path.len()
+                };
+                return detached_hops + live_depth;
             }
         }
     }
@@ -115305,7 +115486,7 @@ fn yq_del_step_index(
                             return Ok(Some(YqDelNode::Detached {
                                 value: elem,
                                 slice_origin: Some(orig),
-                                parent: Box::new(parent_node),
+                                parent: YqDelParent::new(parent_node),
                             }));
                         }
                     }
@@ -115343,14 +115524,18 @@ fn yq_del_step_field(
     name: &str,
     doc: &mut OwnedValue,
     optional: bool,
+    absent_field_is_null: bool,
 ) -> Result<Option<YqDelNode>, EvalEscape> {
     let target_kind = match node.value(doc) {
         OwnedValue::Object(map) => Some(map.contains_key(name)),
         OwnedValue::Array(_) => None,
+        OwnedValue::Null if absent_field_is_null => {
+            return Ok(Some(YqDelNode::parentless(OwnedValue::Null)));
+        }
         _ => return Ok(None),
     };
     match target_kind {
-        Some(false) => Ok(None),
+        Some(false) => Ok(absent_field_is_null.then(|| YqDelNode::parentless(OwnedValue::Null))),
         Some(true) => match node {
             YqDelNode::Live {
                 mut path,
@@ -115393,7 +115578,7 @@ fn yq_del_step_field(
                 Ok(Some(YqDelNode::Detached {
                     value: child,
                     slice_origin: Some(child_orig),
-                    parent: Box::new(parent_node),
+                    parent: YqDelParent::new(parent_node),
                 }))
             }
             other => {
@@ -115427,7 +115612,7 @@ fn yq_del_eval_slice_bound(
     let Some(expr) = bound else {
         return Ok(None);
     };
-    let values = yq_del_eval_subexpr(expr, node, doc, false)?;
+    let values = yq_del_eval_subexpr(expr, node, doc)?;
     if values.len() != 1 {
         return Err(EvalError::slice_bound_count(values.len()).into());
     }
@@ -115446,9 +115631,25 @@ fn yq_del_eval_subexpr(
     expr: &Expr,
     node: &YqDelNode,
     doc: &mut OwnedValue,
-    optional: bool,
 ) -> Result<Vec<OwnedValue>, EvalEscape> {
-    let nodes = yq_del_walk_expr_inner(expr, vec![node.clone()], doc, optional, true)?;
+    yq_del_eval_subexpr_with(expr, node, doc, false)
+}
+
+fn yq_del_eval_subexpr_with(
+    expr: &Expr,
+    node: &YqDelNode,
+    doc: &mut OwnedValue,
+    absent_field_is_null: bool,
+) -> Result<Vec<OwnedValue>, EvalEscape> {
+    let nodes = yq_del_walk_expr_inner(
+        expr,
+        vec![node.clone()],
+        doc,
+        false,
+        YqDelWalkMode::Subexpr {
+            absent_field_is_null,
+        },
+    )?;
     Ok(nodes.into_iter().map(|n| n.value(doc).clone()).collect())
 }
 
@@ -115458,44 +115659,87 @@ fn yq_del_eval_binary_subexpr(
     doc: &mut OwnedValue,
     optional: bool,
     op: EmptyOperandOp,
+    mode: YqDelWalkMode,
     mut combine: impl FnMut(OwnedValue, OwnedValue) -> Result<OwnedValue, EvalError>,
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
     let (left, right) = operands;
+    let operand_mode = if matches!(op, EmptyOperandOp::Arith(_)) {
+        YqDelWalkMode::Subexpr {
+            absent_field_is_null: false,
+        }
+    } else {
+        mode
+    };
     let mut out = Vec::new();
     for node in nodes {
-        let doc_cell = core::cell::RefCell::new(&mut *doc);
-        let qr = binary_fanout_core::<Vec<u64>, YqSemantics>(
-            |operand, sink| {
-                let vals = {
-                    let mut doc_ref = doc_cell.borrow_mut();
-                    yq_del_eval_subexpr(operand, &node, *doc_ref, false)
-                };
-                match vals {
-                    Ok(vs) => {
-                        for v in vs {
-                            if matches!(sink(Item::Owned(v)), Demand::Stop) {
-                                return Flow::Stopped { pending: None };
-                            }
-                        }
-                        Flow::Exhausted
-                    }
-                    Err(esc) => Flow::Escaped(esc.into()),
-                }
-            },
-            left,
-            right,
-            optional,
-            binary_fanout_rules::<YqSemantics>(op),
-            &mut combine,
-        );
-        let mut values = Vec::new();
-        if let Some(control) = push_owned_values_lossy::<Vec<u64>, YqSemantics>(qr, &mut values) {
-            match EvalEscape::from(control) {
-                EvalEscape::Error(e) if suppresses(&e, optional) => continue,
-                other => return Err(other),
+        let mut left_nodes =
+            yq_del_walk_expr_inner(left, vec![node.clone()], doc, false, operand_mode)?;
+        if left_nodes.is_empty() {
+            if let Some(reemit) = yq_empty_context_reemit(left) {
+                left_nodes =
+                    yq_del_walk_expr_inner(&reemit, vec![node.clone()], doc, false, operand_mode)?;
             }
         }
-        out.extend(values.into_iter().map(YqDelNode::parentless));
+        if left_nodes.is_empty() {
+            if yq_empty_left_skips_right(op) {
+                continue;
+            }
+            let mut right_nodes =
+                yq_del_walk_expr_inner(right, vec![node.clone()], doc, false, operand_mode)?;
+            if right_nodes.is_empty() {
+                if let Some(reemit) = yq_empty_context_reemit(right) {
+                    right_nodes = yq_del_walk_expr_inner(
+                        &reemit,
+                        vec![node.clone()],
+                        doc,
+                        false,
+                        operand_mode,
+                    )?;
+                }
+            }
+            if right_nodes.is_empty() {
+                if let Some(v) = yq_empty_operand_output(op, None) {
+                    out.push(YqDelNode::parentless(v));
+                }
+            } else {
+                for rn in right_nodes {
+                    if let Some(v) = yq_empty_operand_output(op, Some(rn.value(doc))) {
+                        out.push(YqDelNode::parentless(v));
+                    }
+                }
+            }
+            continue;
+        }
+        for ln in left_nodes {
+            let lval = ln.value(doc).clone();
+            let mut right_nodes =
+                yq_del_walk_expr_inner(right, vec![node.clone()], doc, false, operand_mode)?;
+            if right_nodes.is_empty() {
+                if let Some(reemit) = yq_empty_context_reemit(right) {
+                    right_nodes = yq_del_walk_expr_inner(
+                        &reemit,
+                        vec![node.clone()],
+                        doc,
+                        false,
+                        operand_mode,
+                    )?;
+                }
+            }
+            if right_nodes.is_empty() {
+                if let Some(v) = yq_empty_operand_output(op, Some(&lval)) {
+                    out.push(ln.clone().replace(v));
+                }
+                continue;
+            }
+            for rn in right_nodes {
+                let rval = rn.value(doc).clone();
+                match combine(lval.clone(), rval) {
+                    Ok(v) => out.push(ln.clone().replace(v)),
+                    Err(e) if suppresses(&e, optional) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -115521,7 +115765,7 @@ fn yq_del_walk_expr(
     doc: &mut OwnedValue,
     optional: bool,
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
-    yq_del_walk_expr_inner(expr, nodes, doc, optional, false)
+    yq_del_walk_expr_inner(expr, nodes, doc, optional, YqDelWalkMode::Target)
 }
 
 fn yq_del_walk_expr_inner(
@@ -115529,17 +115773,17 @@ fn yq_del_walk_expr_inner(
     nodes: Vec<YqDelNode>,
     doc: &mut OwnedValue,
     optional: bool,
-    subexpr: bool,
+    mode: YqDelWalkMode,
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
     if native_stack_exhausted() {
         return Err(shared_arg_depth_refusal().into());
     }
     if nodes.is_empty() {
-        return yq_del_walk_empty_context(expr, doc, optional, subexpr);
+        return yq_del_walk_empty_context(expr, doc, optional, mode);
     }
     match expr {
         Expr::Identity => Ok(nodes),
-        Expr::Paren(inner) => yq_del_walk_expr_inner(inner, nodes, doc, optional, subexpr),
+        Expr::Paren(inner) => yq_del_walk_expr_inner(inner, nodes, doc, optional, mode),
         Expr::Optional(inner) => {
             // An `Optional(Identity)` AST is a no-op in yq (#1702).
             if matches!(inner.as_ref(), Expr::Identity) {
@@ -115547,7 +115791,7 @@ fn yq_del_walk_expr_inner(
             }
             // Only forward `optional = true` to the outermost step itself; do not wrap in a
             // blanket catch that would swallow target/key/bound errors inside `IndexExpr`/`SliceExpr`.
-            yq_del_walk_expr_inner(inner, nodes, doc, true, subexpr)
+            yq_del_walk_expr_inner(inner, nodes, doc, true, mode)
         }
         Expr::Pipe(stages) => {
             let mut current = nodes;
@@ -115558,9 +115802,9 @@ fn yq_del_walk_expr_inner(
                     } else {
                         Cow::Owned(Expr::Pipe(stages[i..].to_vec().into()))
                     };
-                    return yq_del_walk_empty_context(&tail, doc, optional, subexpr);
+                    return yq_del_walk_empty_context(&tail, doc, optional, mode);
                 }
-                current = yq_del_walk_expr_inner(stage, current, doc, optional, subexpr)?;
+                current = yq_del_walk_expr_inner(stage, current, doc, optional, mode)?;
             }
             Ok(current)
         }
@@ -115572,7 +115816,7 @@ fn yq_del_walk_expr_inner(
                     nodes.clone(),
                     doc,
                     optional,
-                    subexpr,
+                    mode,
                 )?);
             }
             Ok(out)
@@ -115580,7 +115824,9 @@ fn yq_del_walk_expr_inner(
         Expr::Field(name) => {
             let mut out = Vec::new();
             for node in nodes {
-                if let Some(next) = yq_del_step_field(node, name, doc, optional)? {
+                if let Some(next) =
+                    yq_del_step_field(node, name, doc, optional, mode.absent_field_is_null())?
+                {
                     out.push(next);
                 }
             }
@@ -115651,11 +115897,11 @@ fn yq_del_walk_expr_inner(
                         slice_origin: Some(origin),
                         parent,
                     } => {
-                        let parent_node = YqDelNode::Detached {
+                        let parent_link = YqDelParent::new(YqDelNode::Detached {
                             value: value.clone(),
                             slice_origin: Some(origin.clone()),
                             parent,
-                        };
+                        });
                         match value {
                             OwnedValue::Array(arr) => {
                                 for (i, item) in arr.into_iter().enumerate() {
@@ -115673,7 +115919,7 @@ fn yq_del_walk_expr_inner(
                                         out.push(YqDelNode::Detached {
                                             value: item,
                                             slice_origin: Some(child_orig),
-                                            parent: Box::new(parent_node.clone()),
+                                            parent: parent_link.clone(),
                                         });
                                     }
                                 }
@@ -115694,7 +115940,7 @@ fn yq_del_walk_expr_inner(
                                         out.push(YqDelNode::Detached {
                                             value: item,
                                             slice_origin: Some(child_orig),
-                                            parent: Box::new(parent_node.clone()),
+                                            parent: parent_link.clone(),
                                         });
                                     }
                                 }
@@ -115708,6 +115954,7 @@ fn yq_del_walk_expr_inner(
                             | YqDelNode::Parentless { slice_source, .. } => slice_source.clone(),
                             YqDelNode::Detached { .. } => None,
                         };
+                        let parent_link = YqDelParent::new(other.clone());
                         match other.value(doc).clone() {
                             OwnedValue::Array(arr) => {
                                 for (i, item) in arr.into_iter().enumerate() {
@@ -115729,16 +115976,24 @@ fn yq_del_walk_expr_inner(
                                         out.push(YqDelNode::Detached {
                                             value: item,
                                             slice_origin: Some(child_orig),
-                                            parent: Box::new(other.clone()),
+                                            parent: parent_link.clone(),
                                         });
                                     } else {
-                                        out.push(YqDelNode::detached(item, other.clone()));
+                                        out.push(YqDelNode::Detached {
+                                            value: item,
+                                            slice_origin: None,
+                                            parent: parent_link.clone(),
+                                        });
                                     }
                                 }
                             }
                             OwnedValue::Object(map) => {
                                 for (_, item) in map {
-                                    out.push(YqDelNode::detached(item, other.clone()));
+                                    out.push(YqDelNode::Detached {
+                                        value: item,
+                                        slice_origin: None,
+                                        parent: parent_link.clone(),
+                                    });
                                 }
                             }
                             _ => {}
@@ -115754,20 +116009,15 @@ fn yq_del_walk_expr_inner(
                 // `optional` applies only to the indexing operation itself, never to `target` or
                 // `key` evaluation (`del(.a.x[0 + 1]?)` and `del(.a[error("z")]?)` still raise).
                 let target_nodes =
-                    yq_del_walk_expr_inner(target, vec![input_node.clone()], doc, false, subexpr)?;
-                // #8439: evaluate the key under yq's read-only absent-key rule (except under
-                // `--eval-all` over several documents, where `each_yq_index_key` keeps `null`).
-                // #8824: walk the key in place so array indexing inside it pads `doc`.
-                let keys = if super::eval_generic::yq_together_index_keys_kept() {
-                    let (vals, esc) =
-                        eval_owned_multi_keep_partial::<YqSemantics>(key, input_node.value(doc));
-                    if let Some(esc) = esc {
-                        return Err(esc);
-                    }
-                    vals
-                } else {
-                    yq_del_eval_subexpr(key, &input_node, doc, false)?
-                };
+                    yq_del_walk_expr_inner(target, vec![input_node.clone()], doc, false, mode)?;
+                // #8439 / #8824: walk the key in place so array indexing pads `doc` and `parent`
+                // resolves, keeping absent keys as `null` under multi-doc `--eval-all` (#8497).
+                let keys = yq_del_eval_subexpr_with(
+                    key,
+                    &input_node,
+                    doc,
+                    super::eval_generic::yq_together_index_keys_kept(),
+                )?;
                 if target_nodes.is_empty() {
                     continue;
                 }
@@ -115777,7 +116027,7 @@ fn yq_del_walk_expr_inner(
                         target_nodes,
                         doc,
                         false,
-                        subexpr,
+                        mode,
                     )?);
                     continue;
                 }
@@ -115799,9 +116049,13 @@ fn yq_del_walk_expr_inner(
                                         continue;
                                     }
                                 }
-                                if let Some(next) =
-                                    yq_del_step_field(tnode.clone(), s, doc, optional)?
-                                {
+                                if let Some(next) = yq_del_step_field(
+                                    tnode.clone(),
+                                    s,
+                                    doc,
+                                    optional,
+                                    mode.absent_field_is_null(),
+                                )? {
                                     out.push(next);
                                 }
                             }
@@ -115846,9 +116100,13 @@ fn yq_del_walk_expr_inner(
                                         // (`del(.a[0 + 1])`, `del(.m[0x1])`, `del(.m[-0])`) name
                                         // the mapping key for deletion (`Field`); only literal
                                         // `Expr::Index` uses `ObjectIntKey`.
-                                        if let Some(next) =
-                                            yq_del_step_field(tnode.clone(), &text, doc, optional)?
-                                        {
+                                        if let Some(next) = yq_del_step_field(
+                                            tnode.clone(),
+                                            &text,
+                                            doc,
+                                            optional,
+                                            mode.absent_field_is_null(),
+                                        )? {
                                             out.push(next);
                                         }
                                     }
@@ -115877,9 +116135,13 @@ fn yq_del_walk_expr_inner(
                                 }
                                 OwnedValue::Object(_) => {
                                     if let Some(text) = yq_mapping_index_text::<YqSemantics>(k) {
-                                        if let Some(next) =
-                                            yq_del_step_field(tnode.clone(), &text, doc, optional)?
-                                        {
+                                        if let Some(next) = yq_del_step_field(
+                                            tnode.clone(),
+                                            &text,
+                                            doc,
+                                            optional,
+                                            mode.absent_field_is_null(),
+                                        )? {
                                             out.push(next);
                                         }
                                     }
@@ -115918,7 +116180,7 @@ fn yq_del_walk_expr_inner(
                 // `optional` applies only to the slice itself, never to `target` or bound
                 // evaluation (`del(.a[null:2]?)`, `del(.a[(0,1):2]?)` still raise).
                 let target_nodes =
-                    yq_del_walk_expr_inner(target, vec![input_node], doc, false, subexpr)?;
+                    yq_del_walk_expr_inner(target, vec![input_node], doc, false, mode)?;
                 if target_nodes.is_empty() {
                     continue;
                 }
@@ -115943,7 +116205,7 @@ fn yq_del_walk_expr_inner(
             for node in nodes {
                 // #6130 / #8824: evaluate `select`'s condition in place over `doc` so array
                 // indexing pads `doc` while missing keys stay empty (read-only absent-key rule).
-                let values = match yq_del_eval_subexpr(cond, &node, doc, false) {
+                let values = match yq_del_eval_subexpr(cond, &node, doc) {
                     Ok(vals) => vals,
                     Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                     Err(other) => return Err(other),
@@ -115967,7 +116229,7 @@ fn yq_del_walk_expr_inner(
         Expr::Builtin(Builtin::ParentN(n_expr)) => {
             let mut out = Vec::new();
             for node in nodes {
-                let counts = match yq_del_eval_subexpr(n_expr, &node, doc, false) {
+                let counts = match yq_del_eval_subexpr(n_expr, &node, doc) {
                     Ok(vals) => vals,
                     Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                     Err(other) => return Err(other),
@@ -116001,7 +116263,12 @@ fn yq_del_walk_expr_inner(
                     out.push(node.replace(OwnedValue::array()));
                     continue;
                 }
-                let values = match yq_del_eval_subexpr(inner, &node, doc, false) {
+                let values = match yq_del_eval_subexpr_with(
+                    inner,
+                    &node,
+                    doc,
+                    mode.absent_field_is_null(),
+                ) {
                     Ok(vals) => vals,
                     Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                     Err(other) => return Err(other),
@@ -116014,8 +116281,9 @@ fn yq_del_walk_expr_inner(
             let mut out = Vec::new();
             for node in nodes {
                 let qr = {
+                    let absent_null = mode.absent_field_is_null();
                     let mut eval_operand = |operand: &Expr| -> (Vec<OwnedValue>, Option<Control>) {
-                        match yq_del_eval_subexpr(operand, &node, doc, false) {
+                        match yq_del_eval_subexpr_with(operand, &node, doc, absent_null) {
                             Ok(vals) => (vals, None),
                             Err(esc) => (Vec::new(), Some(esc.into())),
                         }
@@ -116087,14 +116355,14 @@ fn yq_del_walk_expr_inner(
             let mut out = Vec::new();
             for node in nodes {
                 let left_nodes =
-                    yq_del_walk_expr_inner(left, vec![node.clone()], doc, optional, subexpr)?;
+                    yq_del_walk_expr_inner(left, vec![node.clone()], doc, optional, mode)?;
                 if left_nodes.is_empty() {
                     out.extend(yq_del_walk_expr_inner(
                         right,
                         vec![node],
                         doc,
                         optional,
-                        subexpr,
+                        mode,
                     )?);
                 } else {
                     // #2817: yq's `//` checks each output of `left` in turn, replacing a falsy
@@ -116109,7 +116377,7 @@ fn yq_del_walk_expr_inner(
                                 vec![node.clone()],
                                 doc,
                                 optional,
-                                subexpr,
+                                mode,
                             )?;
                             if replacement.is_empty() {
                                 out.push(ln);
@@ -116129,7 +116397,7 @@ fn yq_del_walk_expr_inner(
         } => {
             let mut out = Vec::new();
             for node in nodes {
-                let mut values = match yq_del_eval_subexpr(rhs, &node, doc, false) {
+                let mut values = match yq_del_eval_subexpr(rhs, &node, doc) {
                     Ok(vals) => vals,
                     Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                     Err(other) => return Err(other),
@@ -116138,7 +116406,7 @@ fn yq_del_walk_expr_inner(
                 // the empty context before the body runs unbound.
                 if values.is_empty() {
                     if let Some(reemitted) = yq_empty_context_reemit(rhs) {
-                        values = match yq_del_eval_subexpr(&reemitted, &node, doc, false) {
+                        values = match yq_del_eval_subexpr(&reemitted, &node, doc) {
                             Ok(vals) => vals,
                             Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                             Err(other) => return Err(other),
@@ -116153,7 +116421,7 @@ fn yq_del_walk_expr_inner(
                         vec![node.clone()],
                         doc,
                         optional,
-                        subexpr,
+                        mode,
                     )?);
                 } else {
                     for v in values {
@@ -116163,42 +116431,46 @@ fn yq_del_walk_expr_inner(
                             vec![node.clone()],
                             doc,
                             optional,
-                            subexpr,
+                            mode,
                         )?);
                     }
                 }
             }
             Ok(out)
         }
-        Expr::Compare { op, left, right } if subexpr => yq_del_eval_binary_subexpr(
+        Expr::Compare { op, left, right } if mode.is_subexpr() => yq_del_eval_binary_subexpr(
             (left, right),
             nodes,
             doc,
             optional,
             EmptyOperandOp::Compare(*op),
+            mode,
             |l, r| try_compare_op::<YqSemantics>(*op, &l, &r).map(OwnedValue::Bool),
         ),
         Expr::Arithmetic {
             op, left, right, ..
-        } if subexpr => yq_del_eval_binary_subexpr(
+        } if mode.is_subexpr() => yq_del_eval_binary_subexpr(
             (left, right),
             nodes,
             doc,
             optional,
             EmptyOperandOp::Arith(*op),
+            mode,
             |l, r| arith_combine::<YqSemantics>(*op, l, r),
         ),
-        Expr::Negate(inner) if subexpr => {
+        Expr::Negate(inner) if mode.is_subexpr() => {
             let mut out = Vec::new();
             for node in nodes {
-                let vals = match yq_del_eval_subexpr(inner, &node, doc, false) {
-                    Ok(vs) => vs,
-                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                    Err(other) => return Err(other),
-                };
-                for v in vals {
+                let inner_nodes =
+                    match yq_del_walk_expr_inner(inner, vec![node.clone()], doc, false, mode) {
+                        Ok(ns) => ns,
+                        Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                        Err(other) => return Err(other),
+                    };
+                for in_node in inner_nodes {
+                    let v = in_node.value(doc).clone();
                     match arith_negate::<YqSemantics>(v) {
-                        Ok(neg) => out.push(YqDelNode::parentless(neg)),
+                        Ok(neg) => out.push(in_node.replace(neg)),
                         Err(e) if suppresses(&e, optional) => continue,
                         Err(e) => return Err(e.into()),
                     }
@@ -116206,7 +116478,7 @@ fn yq_del_walk_expr_inner(
             }
             Ok(out)
         }
-        Expr::And(left, right) | Expr::Or(left, right) if subexpr => {
+        Expr::And(left, right) | Expr::Or(left, right) if mode.is_subexpr() => {
             let short_circuit = matches!(expr, Expr::Or(..));
             let mut out = Vec::new();
             for node in nodes {
@@ -116215,7 +116487,7 @@ fn yq_del_walk_expr_inner(
                     |operand, bit_sink| {
                         let vals = {
                             let mut doc_ref = doc_cell.borrow_mut();
-                            yq_del_eval_subexpr(operand, &node, *doc_ref, false)
+                            yq_del_eval_subexpr(operand, &node, *doc_ref)
                         };
                         match vals {
                             Ok(vs) => {
@@ -116251,10 +116523,10 @@ fn yq_del_walk_expr_inner(
             cond,
             then_branch,
             else_branch,
-        } if subexpr => {
+        } if mode.is_subexpr() => {
             let mut out = Vec::new();
             for node in nodes {
-                let cond_vals = match yq_del_eval_subexpr(cond, &node, doc, false) {
+                let cond_vals = match yq_del_eval_subexpr(cond, &node, doc) {
                     Ok(vals) => vals,
                     Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
                     Err(other) => return Err(other),
@@ -116270,17 +116542,21 @@ fn yq_del_walk_expr_inner(
                         vec![node.clone()],
                         doc,
                         optional,
-                        true,
+                        mode,
                     )?);
                 }
             }
             Ok(out)
         }
-        _ if subexpr => {
+        _ if mode.is_subexpr() => {
             let mut out = Vec::new();
             for node in nodes {
                 let (values, escape) = {
-                    let _scope = yq_as_source_scope::<YqSemantics>();
+                    let _scope = if mode.absent_field_is_null() {
+                        None
+                    } else {
+                        yq_as_source_scope::<YqSemantics>()
+                    };
                     eval_owned_multi_keep_partial::<YqSemantics>(expr, node.value(doc))
                 };
                 if let Some(esc) = escape {

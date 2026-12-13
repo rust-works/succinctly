@@ -647,6 +647,130 @@ fn aliases_and_merge_keys_8824() -> Result<()> {
     ])
 }
 
+/// Review follow-up regressions for #8824:
+/// - `parent` downstream of binary ops (`+`, `==`, `and`, `or`) and unhandled subexpression stages
+///   (`reverse`, `unique`) inside `select(...)`
+/// - `--eval-all` (`ea`) `IndexExpr.key` with `parent`, padding, and absent-key-as-`null` (#8497)
+/// - `#8020` spelled-boolean `select(...)` preservation on `del()`
+/// - deep detached parent chains via flat pipes (iterative `Drop` and `yq_del_node_depth`)
+#[test]
+fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()> {
+    let ab = r#"{"a":[1],"b":2}"#;
+    assert_yq_json(&[
+        // `Compare` / `Arithmetic` preserve LHS node's parent; `and`/`or` yield Parentless
+        (
+            ab,
+            "del(.a | select((. + [9] | parent | .b) == 2))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((.[0] + 1 | parent | length) == 1))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((.[0] == 1 | parent | length) == 1))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((1 == .[0] | parent | length) == 1))",
+            ab,
+        ),
+        (ab, "del(.a | select((1 + .[0] | parent | .[0]) == 1))", ab),
+        (
+            ab,
+            "del(.a | select((.[3] == null | parent | length) == 4))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((.[0] + 1 | parent | parent | .b) == 2))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((.[0] and true | parent | length) == 1))",
+            ab,
+        ),
+        (
+            ab,
+            "del(.a | select((.[0] or false | parent | length) == 1))",
+            ab,
+        ),
+        (
+            r#"{"a":{"x":1},"b":2}"#,
+            "del(.a | select((.missing == null | parent | .b) == 2))",
+            r#"{"a":{"x":1},"b":2}"#,
+        ),
+        // Unhandled `_ if subexpr` stages (`reverse`, `unique`) decline `parent` to fallback
+        (
+            ab,
+            "del(.a | select((reverse | parent | .b) == 2))",
+            r#"{"b":2}"#,
+        ),
+        (
+            ab,
+            "del(.a | select((unique | parent | .b) == 2))",
+            r#"{"b":2}"#,
+        ),
+        // #8020: spelled boolean comparison inside `del(.a | select(...))`
+        (
+            "a:\n  flag: True\n",
+            r#"del(.a | select(.flag == "True"))"#,
+            "{}",
+        ),
+        (
+            "a:\n  flag: true\n",
+            r#"del(.a | select(.flag == "True"))"#,
+            r#"{"a":{"flag":true}}"#,
+        ),
+        // Plain multi-doc `parent` inside `IndexExpr.key`
+        (
+            "a: [10, 20, 30]\nidx: 0\n---\na: [40, 50, 60]\nidx: 1\n",
+            "del(.a | .[parent | .idx])",
+            "{\"a\":[20,30],\"idx\":0}\n{\"a\":[40,60],\"idx\":1}",
+        ),
+    ])?;
+
+    // `--eval-all` (`ea`): `parent` and padding inside `IndexExpr.key`
+    for &(input, filter, want) in &[
+        (
+            "a: [10, 20]\nidx: 0\n---\na: [30, 40]\nidx: 0\n",
+            "del(.a | .[parent | .idx])",
+            "{\"a\":[20],\"idx\":0}\n{\"a\":[40],\"idx\":0}",
+        ),
+        (
+            "a: [1]\nb: [10, 20]\n---\na: [2]\nb: [30, 40]\n",
+            "del(.b[(.a[3] // 0)] | select(false))",
+            "{\"a\":[1,null,null,null],\"b\":[10,20]}\n{\"a\":[2,null,null,null],\"b\":[30,40]}",
+        ),
+        (
+            "a: [1]\nb: [10, 20]\n",
+            "del(.b[(.a[3] // 0)])",
+            "{\"a\":[1,null,null,null],\"b\":[20]}",
+        ),
+    ] {
+        let (out, err, code) =
+            run_yq_stdin_with_stderr(filter, input, &["--eval-all", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (out.trim_end(), code),
+            (want, 0),
+            "ea {filter} over {input:?} (stderr={err:?})"
+        );
+    }
+
+    // Deep flat pipe parent chain (iterative Drop + iterative yq_del_node_depth)
+    let mut deep = String::from("del(.a | [null]");
+    for _ in 0..200 {
+        deep.push_str(" | .[0]");
+    }
+    let deep_a = format!("{deep} | parent(200))");
+    let deep_root = format!("{deep} | parent(201))");
+    assert_yq_json(&[(ab, &deep_a, r#"{"b":2}"#), (ab, &deep_root, "")])
+}
+
 /// `succinctly jq` stays untouched and matches `/usr/bin/jq` 1.7.1 on all relevant shapes.
 #[test]
 fn jq_mode_stays_untouched_8824() -> Result<()> {
