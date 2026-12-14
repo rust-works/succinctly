@@ -58859,7 +58859,7 @@ fn apply_yq_origin_transition_with_live<S: EvalSemantics, V: DocumentValue>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn apply_yq_origin_transition_inner(
     stage: &Expr,
     rule: OwnedIdentityRule,

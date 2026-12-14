@@ -132591,6 +132591,7 @@ pub(crate) fn settle_then_replay<I>(
 /// stack while keeping per-item document/file origin accurate on replay. Out of line, dynamic on
 /// `source`/`sink` so it monomorphizes once per item type `I`, and never called in jq mode.
 #[inline(never)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn settle_then_replay_yq<I>(
     source: &mut dyn FnMut(&mut dyn FnMut(I) -> Demand) -> Flow,
     sink: &mut dyn FnMut(I) -> Demand,
