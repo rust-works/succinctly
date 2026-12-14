@@ -13,6 +13,11 @@ const MAP: &str = "x: &a {p: 1, q: [2]}\ny: *a\n";
 const SHARED: &str = "a: &x {p: 1}\nb: *x\n";
 const NESTED: &str = "x: &a {p: &b [1, 2], q: *b}\ny: *a\n";
 const MERGE: &str = "base: &b {k: 1}\nm: {<<: *b, z: 3}\n";
+const INTKEY: &str = "x: &a [1, 2]\nm: {0: *a}\n";
+const HEAD_SEQ: &str = "# top\nx: &a [1, 2, 3]\ny: *a\n";
+const DOC_START_SEQ: &str = "---\n# top\nx: &a [1, 2, 3]\ny: *a\n";
+const FOOT_DOC: &str = "# top\nx: &a [1, 2, 3]\ny: *a\n\n# bottom\n";
+const TAIL_SEQ: &str = "x: &a [1, 2, 3] # tail\ny: *a\n";
 
 /// (document, filter, what both print under `-o=json -I=0`).
 const ROWS: &[(&str, &str, &str)] = &[
@@ -74,6 +79,61 @@ const ROWS: &[(&str, &str, &str)] = &[
     (SEQ, r".x[0], del(.y[0])", "1\n{\"x\":[2,3],\"y\":[2,3]}"),
     (SEQ, r".x[1], del(.y[0])", "2\n{\"x\":[2,3],\"y\":[2,3]}"),
     (SEQ, r".x, del(.x)", "[1,2,3]\n{\"y\":[1,2,3]}"),
+    (SEQ, r".x[0], .x = 5", "1\n{\"x\":5,\"y\":5}"),
+    (SEQ, r"(.y[0] = 9 | .x[0]), .x = 5", "9\n{\"x\":5,\"y\":5}"),
+    (SEQ, r".x[0], .x = [9, 8]", "1\n{\"x\":[9,8],\"y\":[9,8]}"),
+    (SEQ, r".y[0], .x = 5", "1\n{\"x\":5,\"y\":5}"),
+    (SEQ, r".x, .x = 5", "5\n{\"x\":5,\"y\":5}"),
+    (
+        SEQ,
+        r"(.y[0] = 9 | .x[0]), .x[0] = 7",
+        "7\n{\"x\":[7,2,3],\"y\":[7,2,3]}",
+    ),
+    (
+        MAP,
+        r#".x.p, .x = {"p": 9}"#,
+        "1\n{\"x\":{\"p\":9},\"y\":{\"p\":9}}",
+    ),
+    (
+        MERGE,
+        r".m.k, del(.base.k)",
+        "1\n{\"base\":{},\"m\":{\"z\":3}}",
+    ),
+    (
+        MERGE,
+        r".base.k, del(.m.k)",
+        "1\n{\"base\":{},\"m\":{\"z\":3}}",
+    ),
+    (
+        MERGE,
+        r".m, del(.base.k)",
+        "{\"z\":3}\n{\"base\":{},\"m\":{\"z\":3}}",
+    ),
+    (
+        MERGE,
+        r".base, del(.m.k)",
+        "{}\n{\"base\":{},\"m\":{\"z\":3}}",
+    ),
+    (
+        MERGE,
+        r#".m.k, .base = {"k": 9}"#,
+        "1\n{\"base\":{\"k\":9},\"m\":{\"k\":9,\"z\":3}}",
+    ),
+    (
+        INTKEY,
+        r".x[0], del(.m[0][0])",
+        "1\n{\"x\":[2],\"m\":{\"0\":[2]}}",
+    ),
+    (
+        INTKEY,
+        r".m[0][0], del(.x[0])",
+        "1\n{\"x\":[2],\"m\":{\"0\":[2]}}",
+    ),
+    (
+        INTKEY,
+        r".x, del(.m[0][0])",
+        "[2]\n{\"x\":[2],\"m\":{\"0\":[2]}}",
+    ),
     (SEQ, r".y = 5, .x", "{\"x\":[1,2,3],\"y\":5}\n[1,2,3]"),
     (SEQ, r"del(.y), .x", "{\"x\":[1,2,3]}\n[1,2,3]"),
     (SEQ, r"(select(false) | .y[0] = 9), .x", "[1,2,3]"),
@@ -105,6 +165,26 @@ const ROWS: &[(&str, &str, &str)] = &[
         SEQ,
         r#"{"v": (.y[0] = 9 | .x[]), "w": .x[0]}"#,
         "{\"v\":9,\"w\":9}\n{\"v\":2,\"w\":9}\n{\"v\":3,\"w\":9}",
+    ),
+    (
+        SEQ,
+        r#"{"v": (.y[0] = 9 | select(false)), "w": .x}"#,
+        r#"{"w":[9,2,3]}"#,
+    ),
+    (
+        SEQ,
+        r#"{"v": (.y[0] = 9 | select(false)), "w": (.y[1] = 8 | .x)}"#,
+        r#"{"w":[9,8,3]}"#,
+    ),
+    (
+        SEQ,
+        r#"{"v": (.y[0] = 9 | .x), "w": (.y[1] = 8 | .x)}"#,
+        r#"{"v":[9,2,3],"w":[9,8,3]}"#,
+    ),
+    (
+        SEQ,
+        r#"{"u": select(false), "v": (.y[0] = 9 | .x)}"#,
+        r#"{"v":[9,2,3]}"#,
     ),
     (
         MAP,
@@ -261,6 +341,15 @@ const ROWS: &[(&str, &str, &str)] = &[
         r#"delpaths([["y", 0]]), .x"#,
         "{\"x\":[2,3],\"y\":[2,3]}\n[2,3]",
     ),
+    // 6. Root comments preserved across re-indexing.
+    (HEAD_SEQ, r".y[0] = 9 | head_comment", r#""top""#),
+    (DOC_START_SEQ, r".y[0] = 9 | head_comment", r#""top""#),
+    (
+        FOOT_DOC,
+        r".y[0] = 9 | [head_comment, foot_comment]",
+        r#"["top","bottom"]"#,
+    ),
+    (TAIL_SEQ, r".y[0] = 9 | .x | line_comment", r#""tail""#),
 ];
 
 /// `(document, filter, default YAML output matching yq v4.53.3)`.
@@ -304,6 +393,12 @@ const YAML_ROWS: &[(&str, &str, &str)] = &[
         SEQ,
         r#".y[0] = 9 | [.. | select(tag == "!!int")]"#,
         "- 9\n- 2\n- 3\n",
+    ),
+    (HEAD_SEQ, r".y[0] = 9 | head_comment", "top\n"),
+    (
+        TAIL_SEQ,
+        r".y[0] = 9 | .x | .[1] = 7",
+        "&a [9, 7, 3] # tail\n",
     ),
 ];
 
@@ -353,6 +448,31 @@ fn def_wrapped_alias_writes_reach_later_stages_8717() -> Result<()> {
     }
     let (out, code) = run_yq_stdin("def f: .y[0] = 9; f | .x", SEQ, &["--jq-extensions"])?;
     assert_eq!((out.as_str(), code), ("&a [9, 2, 3]\n", 0));
+    // An outer `def` must not capture a `$var` bound by an inner `as` expression.
+    for filter in [
+        "def f: $v; 1 as $v | .y[0] = 9 | [.x, f]",
+        "def f: $v; 1 as $v | .y[0] = 9 | [.x, f, $v]",
+    ] {
+        let (out, _err, code) =
+            run_yq_stdin_with_stderr(filter, SEQ, &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_ne!(code, 0, "{filter} should fail with undefined variable");
+        assert_eq!(out, "", "{filter} should print nothing on error");
+    }
+    Ok(())
+}
+
+#[test]
+fn comment_encoders_keep_root_comments_across_alias_writes_8717() -> Result<()> {
+    let (xml, code) = run_yq_stdin("del(.y[0])", HEAD_SEQ, &["-o=xml"])?;
+    assert_eq!(
+        (xml.as_str(), code),
+        ("<!-- top -->\n<x>2</x>\n<x>3</x>\n<y>2</y>\n<y>3</y>\n", 0)
+    );
+    let (props, code) = run_yq_stdin("del(.y[0])", HEAD_SEQ, &["-o=props"])?;
+    assert_eq!(
+        (props.as_str(), code),
+        ("# top\nx.0 = 2\nx.1 = 3\ny.0 = 2\ny.1 = 3\n", 0)
+    );
     Ok(())
 }
 
@@ -364,6 +484,7 @@ fn alias_write_remainder_errors_and_empty_abort_cleanly_8717() -> Result<()> {
         r#".y[0] = 9 | error("boom")"#,
         r#"[.y[0] = 9, error("boom")]"#,
         r#"{"v": (.y[0] = 9 | error("boom"))}"#,
+        r#"{"v": (.y[0] = 9 | select(false)), "w": error("boom")}"#,
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, SEQ, &["-o=json", "-I=0"])?;
         assert_ne!(code, 0, "{filter} should fail");
@@ -373,6 +494,8 @@ fn alias_write_remainder_errors_and_empty_abort_cleanly_8717() -> Result<()> {
     for filter in [
         "select(false) as $v | .y[0] = 9 | .x",
         r#"{"v": (.y[0] = 9 | select(false))}"#,
+        r#"{"v": (.y[0] = 9 | .x), "w": select(false)}"#,
+        r#"{"v": (.y[0] = 9 | select(false)), "w": select(false)}"#,
     ] {
         let (out, code) = run_yq_stdin(filter, SEQ, &["-o=json", "-I=0"])?;
         assert_eq!((out.as_str(), code), ("", 0), "{filter}");

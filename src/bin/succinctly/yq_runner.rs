@@ -15236,15 +15236,7 @@ fn writes_before_reads(expr: &Expr) -> Option<Vec<Vec<OwnedValue>>> {
         if deletes && !matches!(steps.last(), Some(TreeStep::Key(_))) {
             return None;
         }
-        targets.push(
-            steps
-                .iter()
-                .map(|step| match step {
-                    TreeStep::Key(name) => OwnedValue::String((*name).to_string().into()),
-                    TreeStep::Index(slot) => OwnedValue::Int(*slot as i64),
-                })
-                .collect(),
-        );
+        targets.push(steps_to_owned_path(&steps));
     }
     Some(targets)
 }
@@ -15259,8 +15251,8 @@ fn writes_leave_aliases_in_place(
 ) -> bool {
     let in_place = |path: &[OwnedValue]| {
         !groups.iter().any(|(anchor, aliases)| {
-            (path.len() < anchor.len() && anchor.starts_with(path))
-                || aliases.iter().any(|alias| alias.starts_with(path))
+            (path.len() < anchor.len() && path_starts_with(anchor, path))
+                || aliases.iter().any(|alias| path_starts_with(alias, path))
         })
     };
     let hops = groups
@@ -15277,7 +15269,7 @@ fn writes_leave_aliases_in_place(
             let through = (1..path.len()).find_map(|cut| {
                 let (anchor, _) = groups
                     .iter()
-                    .find(|(_, aliases)| aliases.iter().any(|a| a[..] == path[..cut]))?;
+                    .find(|(_, aliases)| aliases.iter().any(|a| path_eq(a, &path[..cut])))?;
                 Some(anchor.iter().chain(&path[cut..]).cloned().collect())
             });
             match through {
@@ -15347,6 +15339,31 @@ fn steps_to_owned_path(steps: &[TreeStep<'_>]) -> Vec<OwnedValue> {
             TreeStep::Index(slot) => OwnedValue::Int(*slot as i64),
         })
         .collect()
+}
+
+/// Whether two static path steps name the same member, matching an AST integer step (`.m[0]`)
+/// against a YAML mapping's stringified integer key (`0: *a`, #8726).
+fn path_step_matches(a: &OwnedValue, b: &OwnedValue) -> bool {
+    match (a, b) {
+        (OwnedValue::String(s), OwnedValue::Int(i))
+        | (OwnedValue::Int(i), OwnedValue::String(s)) => s.as_str() == i.to_string(),
+        _ => a == b,
+    }
+}
+
+fn path_eq(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| path_step_matches(x, y))
+}
+
+fn path_starts_with(path: &[OwnedValue], prefix: &[OwnedValue]) -> bool {
+    path.len() >= prefix.len() && path_eq(&path[..prefix.len()], prefix)
+}
+
+fn path_strip_prefix<'a>(
+    path: &'a [OwnedValue],
+    prefix: &[OwnedValue],
+) -> Option<&'a [OwnedValue]> {
+    path_starts_with(path, prefix).then(|| &path[prefix.len()..])
 }
 
 /// Static `(all_targets, del_targets)` inside a shape-preserving write prefix (including `del`,
@@ -15449,31 +15466,48 @@ fn prefix_write_and_del_targets(
     walk(expr, &mut DefScope::default(), &mut targets, &mut dels).then_some((targets, dels))
 }
 
-/// Follow alias prefixes in `groups` to map `target` onto the anchor's path.
-fn redirect_path_through_groups(
+/// Follow alias prefixes in `groups` and merge-member homes in `merged` to map `target` onto the
+/// underlying anchor/source path (#8717).
+fn redirect_path_through_aliases(
     target: &[OwnedValue],
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
-    include_terminal: bool,
+    merged: &[jq::MergedMember],
+    include_terminal_alias: bool,
+    use_render_home: bool,
 ) -> Vec<OwnedValue> {
     let hops = groups
         .iter()
         .map(|(_, aliases)| aliases.len())
         .sum::<usize>()
+        + merged.len()
         + 1;
     let mut path = target.to_vec();
     for _ in 0..hops {
-        let max_cut = if include_terminal {
+        let max_alias_cut = if include_terminal_alias {
             path.len() + 1
         } else {
             path.len()
         };
-        let through = (1..max_cut).find_map(|cut| {
+        let through_alias = (1..max_alias_cut).find_map(|cut| {
             let (anchor, _) = groups
                 .iter()
-                .find(|(_, aliases)| aliases.iter().any(|a| a[..] == path[..cut]))?;
+                .find(|(_, aliases)| aliases.iter().any(|a| path_eq(a, &path[..cut])))?;
             Some(anchor.iter().chain(&path[cut..]).cloned().collect())
         });
-        match through {
+        if let Some(moved) = through_alias {
+            path = moved;
+            continue;
+        }
+        let through_merge = (1..=path.len()).find_map(|cut| {
+            let m = merged.iter().find(|m| path_eq(&m.member, &path[..cut]))?;
+            let home = if use_render_home {
+                &m.render_home
+            } else {
+                &m.write_home
+            };
+            Some(home.iter().chain(&path[cut..]).cloned().collect())
+        });
+        match through_merge {
             Some(moved) => path = moved,
             None => break,
         }
@@ -15483,12 +15517,12 @@ fn redirect_path_through_groups(
 
 /// Whether deleting `del` removes the node at `read` or shifts an index along `read`.
 fn path_invalidated_by_del(read: &[OwnedValue], del: &[OwnedValue]) -> bool {
-    if read.starts_with(del) {
+    if path_starts_with(read, del) {
         return true;
     }
     if let Some((OwnedValue::Int(del_idx), parent)) = del.split_last() {
         if let Some(OwnedValue::Int(read_idx)) =
-            read.strip_prefix(parent).and_then(|rest| rest.first())
+            path_strip_prefix(read, parent).and_then(|rest| rest.first())
         {
             return *read_idx >= *del_idx;
         }
@@ -15496,21 +15530,51 @@ fn path_invalidated_by_del(read: &[OwnedValue], del: &[OwnedValue]) -> bool {
     false
 }
 
+/// Static write and `del` targets inside a safe alias-write expression (#8717).
+struct SafeAliasWriteTargets {
+    writes: Vec<Vec<OwnedValue>>,
+    dels: Vec<Vec<OwnedValue>>,
+}
+
+impl SafeAliasWriteTargets {
+    fn empty() -> Self {
+        Self {
+            writes: Vec::new(),
+            dels: Vec::new(),
+        }
+    }
+
+    fn redirect(
+        &self,
+        groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+        merged: &[jq::MergedMember],
+    ) -> Self {
+        Self {
+            writes: self
+                .writes
+                .iter()
+                .map(|w| redirect_path_through_aliases(w, groups, merged, false, false))
+                .collect(),
+            dels: self
+                .dels
+                .iter()
+                .map(|d| redirect_path_through_aliases(d, groups, merged, false, false))
+                .collect(),
+        }
+    }
+}
+
 /// If `expr` is a shape-preserving write whose targets leave tracked anchors/aliases in place,
-/// return its redirected `del` targets; `None` otherwise (#8717).
-fn safe_alias_write_dels(
+/// return its static write and `del` targets; `None` otherwise (#8717).
+fn safe_alias_write_targets(
     expr: &Expr,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
-) -> Option<Vec<Vec<OwnedValue>>> {
+) -> Option<SafeAliasWriteTargets> {
     if !is_alias_sensitive_assign(expr) {
         return None;
     }
-    let (targets, dels) = prefix_write_and_del_targets(expr)?;
-    writes_leave_aliases_in_place(&targets, groups).then(|| {
-        dels.iter()
-            .map(|del| redirect_path_through_groups(del, groups, false))
-            .collect()
-    })
+    let (writes, dels) = prefix_write_and_del_targets(expr)?;
+    writes_leave_aliases_in_place(&writes, groups).then_some(SafeAliasWriteTargets { writes, dels })
 }
 
 /// Peel enclosing `Paren` and `FuncDef` wrappers from `expr`, returning the outer `FuncDef`s in
@@ -15574,11 +15638,11 @@ fn expand_tail_zero_arity_call(defs: &[&Expr], inner: &Expr) -> Option<Expr> {
 }
 
 /// Split a pipe (possibly wrapped in `FuncDef`/`Paren`) into its longest leading safe alias-write
-/// prefix, non-empty tail, and redirected `del` targets (#8717).
+/// prefix, non-empty tail, and static write/`del` targets (#8717).
 fn split_safe_alias_write_prefix(
     expr: &Expr,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
-) -> Option<(Expr, Expr, Vec<Vec<OwnedValue>>)> {
+) -> Option<(Expr, Expr, SafeAliasWriteTargets)> {
     let (defs, inner) = peel_func_defs(expr);
     let expanded;
     let inner = match expand_tail_zero_arity_call(&defs, inner) {
@@ -15595,9 +15659,9 @@ fn split_safe_alias_write_prefix(
     }
     for split in (0..stages.len() - 1).rev() {
         let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
-        if let Some(dels) = safe_alias_write_dels(&prefix, groups) {
+        if let Some(targets) = safe_alias_write_targets(&prefix, groups) {
             let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
-            return Some((prefix, tail, dels));
+            return Some((prefix, tail, targets));
         }
     }
     None
@@ -15612,7 +15676,7 @@ fn any_safe_comma_write(
 ) -> bool {
     raw_branches.iter().any(|b| {
         let wrapped = wrap_func_defs(defs, (*b).clone());
-        safe_alias_write_dels(&wrapped, groups).is_some()
+        safe_alias_write_targets(&wrapped, groups).is_some()
             || split_safe_alias_write_prefix(&wrapped, groups).is_some()
     })
 }
@@ -15647,7 +15711,7 @@ fn has_alias_write_remainder_shape(
     }
     if let Expr::Array(body) = inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
-        return safe_alias_write_dels(&wrapped, groups).is_some()
+        return safe_alias_write_targets(&wrapped, groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, groups);
     }
     if let Expr::Object(entries) = inner {
@@ -15656,7 +15720,7 @@ fn has_alias_write_remainder_shape(
             .all(|e| matches!(e.key, ObjectKey::Literal(_)))
             && entries.iter().any(|e| {
                 let wrapped = wrap_func_defs(&defs, e.value.clone());
-                safe_alias_write_dels(&wrapped, groups).is_some()
+                safe_alias_write_targets(&wrapped, groups).is_some()
                     || has_alias_write_remainder_shape(&wrapped, groups)
             });
     }
@@ -15666,7 +15730,7 @@ fn has_alias_write_remainder_shape(
         && (top_level_comma_branches(stages[0])
             .is_some_and(|branches| any_safe_comma_write(&branches, &defs, groups))
             || (0..stages.len() - 1).rev().any(|split| {
-                safe_alias_write_dels(&wrap_func_defs(&defs, pipe_of(&stages[..=split])), groups)
+                safe_alias_write_targets(&wrap_func_defs(&defs, pipe_of(&stages[..=split])), groups)
                     .is_some()
             }))
 }
@@ -15686,7 +15750,7 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         ascii_output: false,
         sort_keys: false,
         no_doc: true,
-        no_doc_flag: true,
+        no_doc_flag: false,
         indent_str: "  ".to_string(),
         compact_seq_indent: false,
         use_color: false,
@@ -15698,21 +15762,57 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         ""
     };
     let rendered = emit_yaml_value(&value, &comments, &config, root_indent, false);
-    let anchor = comments
-        .declared_anchor()
-        .filter(|_| matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)));
+    let is_collection = matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_));
+    let anchor = comments.declared_anchor().filter(|_| is_collection);
     let tag = block_container_tag(&value, &comments);
-    let mut body = match (anchor, tag.as_deref()) {
+    let body = match (anchor, tag.as_deref()) {
         (None, None) => rendered,
         (Some(anchor), None) if is_flow_safe(&value, &comments) => {
             format!("&{anchor} {rendered}")
         }
         _ => format!("{}\n{rendered}", block_header(anchor, tag.as_deref())),
     };
-    if !body.ends_with('\n') {
-        body.push('\n');
+    let head = prepend_head_comment_lines(String::new(), comments.meta().head_comment(), "");
+    let head_is_leading = comments.meta().head_is_header();
+    let body = if head_is_leading || head.is_empty() {
+        body
+    } else {
+        format!("{head}{body}")
+    };
+    let mut leading = comments.meta().preamble().unwrap_or_default().to_string();
+    if !leading.is_empty() && !leading.ends_with('\n') {
+        leading.push('\n');
     }
-    body
+    if head_is_leading {
+        leading.push_str(&head);
+    }
+    let body = if is_collection {
+        if is_flow_safe(&value, &comments) {
+            with_trailing_comment(body, &trailing_comment_suffix(&comments, ""))
+        } else {
+            append_own_comment_line(body, comments.own(), "")
+        }
+    } else if !body.is_empty() {
+        with_trailing_comment(body, &trailing_comment_suffix(&comments, ""))
+    } else {
+        body
+    };
+    let trailing = append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
+    let mut out = String::with_capacity(leading.len() + body.len() + trailing.len() + 2);
+    out.push_str(&leading);
+    out.push_str(&body);
+    if !trailing.is_empty() {
+        // Detach a document foot comment from the last child key/item with a blank line so
+        // `YamlIndex::build_yq` re-attaches it to the document root rather than the last child.
+        if is_collection && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&trailing);
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// Which entry point [`eval_with_reindexed_doc`] calls on the freshly built cursor.
@@ -15904,25 +16004,31 @@ fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
     }
 
     let mut kinds = Vec::with_capacity(branches.len());
-    let mut del_targets: Vec<Vec<Vec<OwnedValue>>> = Vec::with_capacity(branches.len());
+    let mut raw_targets: Vec<SafeAliasWriteTargets> = Vec::with_capacity(branches.len());
     let mut any_write = false;
     for branch in branches {
-        if let Some(dels) = safe_alias_write_dels(branch, groups) {
+        if let Some(targets) = safe_alias_write_targets(branch, groups) {
             any_write = true;
-            del_targets.push(dels);
+            raw_targets.push(targets);
             kinds.push(BranchKind::WholeWrite);
-        } else if let Some((prefix, tail, dels)) = split_safe_alias_write_prefix(branch, groups) {
+        } else if let Some((prefix, tail, targets)) = split_safe_alias_write_prefix(branch, groups)
+        {
             any_write = true;
-            del_targets.push(dels);
+            raw_targets.push(targets);
             kinds.push(BranchKind::PrefixWrite { prefix, tail });
         } else {
-            del_targets.push(Vec::new());
+            raw_targets.push(SafeAliasWriteTargets::empty());
             kinds.push(BranchKind::Other);
         }
     }
     if !any_write {
         return Ok(None);
     }
+    let (merged, _) = succinctly::yaml::collect_merge_info(cursor);
+    let branch_targets: Vec<SafeAliasWriteTargets> = raw_targets
+        .into_iter()
+        .map(|t| t.redirect(groups, &merged))
+        .collect();
 
     let can_defer_read = |idx: usize, read_expr: &Expr| -> bool {
         let later_writes = kinds[idx + 1..]
@@ -15937,11 +16043,18 @@ fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
         if steps.is_empty() {
             return false;
         }
-        let read_path = redirect_path_through_groups(&steps_to_owned_path(&steps), groups, true);
-        !del_targets[idx + 1..]
-            .iter()
-            .flatten()
-            .any(|del| path_invalidated_by_del(&read_path, del))
+        let read_owned = steps_to_owned_path(&steps);
+        let read_render = redirect_path_through_aliases(&read_owned, groups, &merged, true, true);
+        let read_write = redirect_path_through_aliases(&read_owned, groups, &merged, true, false);
+        let invalidated = |rp: &[OwnedValue]| {
+            branch_targets[idx + 1..].iter().any(|t| {
+                t.dels.iter().any(|del| path_invalidated_by_del(rp, del))
+                    || t.writes
+                        .iter()
+                        .any(|w| w.len() < rp.len() && path_starts_with(rp, w))
+            })
+        };
+        !invalidated(&read_render) && (read_write == read_render || !invalidated(&read_write))
     };
 
     let mut state: Option<(OwnedValue, CommentTree)> = None;
@@ -16047,7 +16160,7 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
         .all(|e| matches!(e.key, ObjectKey::Literal(_)))
         || !entries.iter().any(|e| {
             let wrapped = wrap_func_defs(defs, e.value.clone());
-            safe_alias_write_dels(&wrapped, groups).is_some()
+            safe_alias_write_targets(&wrapped, groups).is_some()
                 || has_alias_write_remainder_shape(&wrapped, groups)
         })
     {
@@ -16061,7 +16174,7 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
             return Ok(None);
         };
         let wrapped = wrap_func_defs(defs, entry.value.clone());
-        let res = if safe_alias_write_dels(&wrapped, groups).is_some() {
+        let res = if safe_alias_write_targets(&wrapped, groups).is_some() {
             let mut docs = eval_write_on_state(&state, cursor, &wrapped, sink)?;
             if docs.len() == 1 && sink.report_count() == reports_start {
                 let (val, tree) = docs.remove(0);
@@ -16092,10 +16205,17 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
         } else {
             eval_expr_on_state(&state, cursor, &wrapped, sink, AliasEvalFlags::VALUE_ONLY)?
         };
-        if sink.report_count() != reports_start || sink.halted().is_some() || res.is_empty() {
+        if sink.report_count() != reports_start || sink.halted().is_some() {
             return Ok(Some(Vec::new()));
         }
+        if res.is_empty() {
+            pairs.clear();
+            continue;
+        }
         pairs.push((key.as_str(), res.into_iter().map(|(v, _)| v).collect()));
+    }
+    if pairs.is_empty() {
+        return Ok(Some(Vec::new()));
     }
     let mut rows: Vec<Vec<(&str, OwnedValue)>> = vec![Vec::with_capacity(pairs.len())];
     for (key, vals) in pairs {
@@ -16139,7 +16259,10 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     sink: &mut ErrorSink,
     flags: AliasEvalFlags,
 ) -> Result<Option<Vec<ResultWithComments>>> {
-    if count_meta_assigns(expr) > 0 || !holds_write(expr) {
+    if count_meta_assigns(expr) > 0
+        || !holds_write(expr)
+        || split_comment_encoder(expr).is_some_and(|(inner, _)| is_alias_sensitive_assign(&inner))
+    {
         return Ok(None);
     }
     let (defs, inner) = peel_func_defs(expr);
@@ -16156,7 +16279,8 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     };
     let groups = collect_alias_groups(cursor);
 
-    // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`,
+    // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`
+    //    into `BODY` (before re-wrapping outer `def`s so `$var` cannot leak into outer definitions),
     //    and re-enter the document route so `BODY` gets the full alias-write handling.
     if let Expr::As {
         expr: source,
@@ -16175,17 +16299,15 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         if sink.report_count() != reports_start || sink.halted().is_some() {
             return Ok(Some(Vec::new()));
         }
-        let uses_var = jq::walk::any_subexpr(
-            &wrapped_body,
-            &mut |e| matches!(e, Expr::Var(v) if v == var),
-        );
+        let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
         let mut out = Vec::new();
         for (val, _) in bound_vals {
-            let iter_body = if uses_var {
-                jq::substitute_vars(&wrapped_body, [(var.as_str(), &val)])
+            let sub_body = if uses_var {
+                jq::substitute_vars(body, [(var.as_str(), &val)])
             } else {
-                wrapped_body.clone()
+                (**body).clone()
             };
+            let iter_body = wrap_func_defs(&defs, sub_body);
             let res = evaluate_yaml_cursor_in_document(
                 cursor,
                 &iter_body,
@@ -16217,7 +16339,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     // 3. Array construction (`[.y[0] = 9, .x]`, `[.y[0] = 9 | .x]`, `[.a.p = 2 | .b]`).
     if let Expr::Array(body) = inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
-        if safe_alias_write_dels(&wrapped, &groups).is_some()
+        if safe_alias_write_targets(&wrapped, &groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, &groups)
         {
             let reports_start = sink.report_count();
@@ -16263,7 +16385,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
     for split in (0..stages.len() - 1).rev() {
         let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
-        if safe_alias_write_dels(&prefix, &groups).is_some() {
+        if safe_alias_write_targets(&prefix, &groups).is_some() {
             let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
             let reports_start = sink.report_count();
             let docs = evaluate_yaml_cursor_core(
