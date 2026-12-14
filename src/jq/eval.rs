@@ -6220,8 +6220,8 @@ pub mod int_mapping_keys {
         Guard
     }
 
-    pub(crate) fn enter_child_step(_step: &OwnedValue) -> Guard {
-        Guard
+    pub(crate) fn enter_child_step(step: &OwnedValue) -> Guard {
+        enter_prefix_step(&[], step)
     }
 
     pub(crate) fn resolve_static_steps(_expr: &Expr, _doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
