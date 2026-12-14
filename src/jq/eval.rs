@@ -22539,6 +22539,11 @@ fn reindexed_or_shared<S: EvalSemantics>(
 fn add_owned<S: EvalSemantics>(input: &OwnedValue) -> Result<OwnedValue, EvalError> {
     match input {
         OwnedValue::Array(items) => {
+            if S::TAG == EvalTag::Jq && items.len() >= 2 {
+                if let Some(fast) = add_owned_array_homogeneous_jq(items) {
+                    return Ok(fast);
+                }
+            }
             let mut iter = items.iter();
             let Some(first) = iter.next() else {
                 return Ok(OwnedValue::Null);
@@ -22556,14 +22561,146 @@ fn add_owned<S: EvalSemantics>(input: &OwnedValue) -> Result<OwnedValue, EvalErr
     }
 }
 
-/// Answer `implode` directly over an owned value without reindexing (#8392): mirrors
+/// Pre-sized homogeneous-or-null fast paths for jq-mode `add` over an owned array.
+///
+/// Handles all-`Int`, all-`Float`, all-`String`, all-`Array`, and all-`Object` (with optional
+/// `Null` entries, requiring at least 2 non-null elements so single-element `[1.0]`/`[null, 1.0]`
+/// keeps its exact `NumberLiteral` spelling and `#2889` identity). Returns `None` on mixed types,
+/// overflow past 2^53, active embed tables for containers, or shadowed objects so the general
+/// `try_fold` path handles them with exact error/identity semantics.
+fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
+    let first_idx = items.iter().position(|v| !matches!(v, OwnedValue::Null))?;
+    match &items[first_idx] {
+        OwnedValue::Int(first_i) => {
+            if first_i.unsigned_abs() >= (1u64 << 53) {
+                return None;
+            }
+            let mut sum = *first_i;
+            let mut non_null = 1usize;
+            for item in &items[first_idx + 1..] {
+                match item {
+                    OwnedValue::Int(i) => {
+                        if i.unsigned_abs() >= (1u64 << 53) {
+                            return None;
+                        }
+                        sum = sum.checked_add(*i)?;
+                        if sum.unsigned_abs() >= (1u64 << 53) {
+                            return None;
+                        }
+                        non_null += 1;
+                    }
+                    OwnedValue::Null => {}
+                    _ => return None,
+                }
+            }
+            (non_null >= 2).then_some(OwnedValue::Int(sum))
+        }
+        OwnedValue::Float(first_f) => {
+            let mut sum = *first_f;
+            let mut non_null = 1usize;
+            for item in &items[first_idx + 1..] {
+                match item {
+                    OwnedValue::Float(f) => {
+                        sum += *f;
+                        non_null += 1;
+                    }
+                    OwnedValue::Null => {}
+                    _ => return None,
+                }
+            }
+            (non_null >= 2).then_some(OwnedValue::Float(sum))
+        }
+        OwnedValue::String(first_s) => {
+            let mut total_len = first_s.len();
+            let mut non_null = 1usize;
+            for item in &items[first_idx + 1..] {
+                match item {
+                    OwnedValue::String(s) => {
+                        total_len = total_len.checked_add(s.len())?;
+                        non_null += 1;
+                    }
+                    OwnedValue::Null => {}
+                    _ => return None,
+                }
+            }
+            if non_null < 2 {
+                return None;
+            }
+            let mut out = string_with_capacity(total_len);
+            for item in &items[first_idx..] {
+                if let OwnedValue::String(s) = item {
+                    out.push_str(s.as_str());
+                }
+            }
+            Some(OwnedValue::String(out.into()))
+        }
+        OwnedValue::Array(first_a) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let mut total_len = first_a.len();
+            let mut non_null = 1usize;
+            for item in &items[first_idx + 1..] {
+                match item {
+                    OwnedValue::Array(a) => {
+                        total_len = total_len.checked_add(a.len())?;
+                        non_null += 1;
+                    }
+                    OwnedValue::Null => {}
+                    _ => return None,
+                }
+            }
+            if non_null < 2 || total_len > (1 << 24) {
+                return None;
+            }
+            let mut out = vec_with_capacity(total_len);
+            for item in &items[first_idx..] {
+                if let OwnedValue::Array(a) = item {
+                    out.extend(a.iter().cloned());
+                }
+            }
+            Some(OwnedValue::array_from(out))
+        }
+        OwnedValue::Object(first_m) => {
+            if first_m.has_shadows() || super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let mut total_keys = first_m.len();
+            let mut non_null = 1usize;
+            for item in &items[first_idx + 1..] {
+                match item {
+                    OwnedValue::Object(m) if !m.has_shadows() => {
+                        total_keys = total_keys.saturating_add(m.len());
+                        non_null += 1;
+                    }
+                    OwnedValue::Null => {}
+                    _ => return None,
+                }
+            }
+            if non_null < 2 {
+                return None;
+            }
+            let mut merged: FieldMap<OwnedValue> = FieldMap::with_capacity(total_keys.min(1024));
+            for item in &items[first_idx..] {
+                if let OwnedValue::Object(m) = item {
+                    for (k, v) in m {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Some(OwnedValue::Object(ObjectMapOf::from(merged)))
+        }
+        _ => None,
+    }
+}
+
 /// Answer `implode` directly over an owned value without reindexing (#8392): mirrors
 /// [`builtin_implode`], failing immediately on the first non-numeric or NaN element.
 fn implode_owned(input: &OwnedValue) -> Result<OwnedValue, EvalError> {
     let OwnedValue::Array(items) = input else {
         return Err(EvalError::new("implode input must be an array"));
     };
-    let mut result = String::new();
+    let mut result = string_with_capacity(items.len());
     for elem in items {
         let codepoint = match elem {
             OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => *i,
@@ -33888,7 +34025,13 @@ fn builtin_ascii_downcase<W: Clone + AsRef<[u64]>>(
     match &value {
         StandardJson::String(s) => match s.as_str() {
             Ok(cow) => {
-                let lowered: String = cow.chars().map(|c| c.to_ascii_lowercase()).collect();
+                let lowered = match cow {
+                    Cow::Owned(mut s) => {
+                        s.make_ascii_lowercase();
+                        s
+                    }
+                    Cow::Borrowed(s) => s.to_ascii_lowercase(),
+                };
                 QueryResult::Owned(OwnedValue::String(lowered.into()))
             }
             // #1620/#1660: an undecodable string must raise, not silently
@@ -33909,7 +34052,13 @@ fn builtin_ascii_upcase<W: Clone + AsRef<[u64]>>(
     match &value {
         StandardJson::String(s) => match s.as_str() {
             Ok(cow) => {
-                let uppered: String = cow.chars().map(|c| c.to_ascii_uppercase()).collect();
+                let uppered = match cow {
+                    Cow::Owned(mut s) => {
+                        s.make_ascii_uppercase();
+                        s
+                    }
+                    Cow::Borrowed(s) => s.to_ascii_uppercase(),
+                };
                 QueryResult::Owned(OwnedValue::String(uppered.into()))
             }
             // #1620/#1660: same decode-failure exclusion as `ascii_downcase`.
@@ -37317,13 +37466,30 @@ pub fn go_query_unescape(bytes: &[u8]) -> Result<Vec<u8>, EvalError> {
     Ok(out)
 }
 
-/// Quote a CSV/DSV string field: wrap in `"..."`, doubling inner `"`.
+/// Write a CSV/DSV string field directly into `out`: wrap in `"..."`, doubling inner `"`
+/// and escaping NUL per [`nul_escape`].
 ///
 /// jq unconditionally double-quotes every string field (inner `"` doubled),
 /// regardless of whether it contains a delimiter — see #306. Shared by
 /// `format_csv` and `format_dsv` so the quoting rule has one definition — see #651.
-fn quote_csv_field<S: EvalSemantics>(s: &str) -> String {
-    format!("\"{}\"", escape_nul::<S>(&s.replace('"', "\"\"")))
+fn push_csv_field<S: EvalSemantics>(out: &mut String, s: &str) {
+    out.push('"');
+    let mut from = 0;
+    for (at, byte) in s.bytes().enumerate() {
+        let escape = match byte {
+            b'"' => "\"\"",
+            0 => match nul_escape::<S>() {
+                Some(escape) => escape,
+                None => continue,
+            },
+            _ => continue,
+        };
+        out.push_str(&s[from..at]);
+        out.push_str(escape);
+        from = at + 1;
+    }
+    out.push_str(&s[from..]);
+    out.push('"');
 }
 
 /// #5302: jq mode renders U+0000 as the two characters `\0` in `@sh`, `@csv`,
@@ -37332,14 +37498,15 @@ fn quote_csv_field<S: EvalSemantics>(s: &str) -> String {
 /// against yq v4.x), so the rewrite is jq-mode only.
 ///
 /// The one definition of that rule (#7406): what a NUL is written as, or `None` where it is kept
-/// raw. [`escape_nul`] and the single-pass writers that escape other bytes as they go
-/// ([`push_tsv_escaped`], [`format_html`]) all read it here, so they cannot drift apart.
+/// raw. [`push_csv_field`], [`push_tsv_escaped`], [`push_shell_quote_str`], and [`format_html`]
+/// all read it here, so they cannot drift apart.
 #[inline]
 fn nul_escape<S: EvalSemantics>() -> Option<&'static str> {
     (S::TAG != EvalTag::Yq).then_some("\\0")
 }
 
 /// `s` with every NUL written as [`nul_escape`] says.
+#[cfg(test)]
 fn escape_nul<S: EvalSemantics>(s: &str) -> Cow<'_, str> {
     match nul_escape::<S>() {
         Some(escape) if s.contains('\0') => Cow::Owned(s.replace('\0', escape)),
@@ -37347,12 +37514,9 @@ fn escape_nul<S: EvalSemantics>(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Format one row element for `@csv`/`@tsv`/`@dsv`, sharing the
-/// null/nested-container/scalar handling all three already agreed on
-/// (only string quoting differs, via `quote_string`) so the rule has one
-/// definition instead of three copies that could silently diverge — the
-/// same reasoning `quote_csv_field` above was already extracted for
-/// (#651).
+/// Write one row element for `@csv`/`@tsv`/`@dsv` directly into `out`, sharing the
+/// null/nested-container/scalar handling all three agree on (only string escaping differs,
+/// via `push_string`) so the rule has one definition instead of three copies (#651).
 ///
 /// #991: a nested array/object element rejects the whole row instead of
 /// stringifying itself in — confirmed live: `[[1,2]] | @csv` errors in jq
@@ -37361,47 +37525,39 @@ fn escape_nul<S: EvalSemantics>(s: &str) -> Cow<'_, str> {
 /// to verify against (confirmed live: `@dsv(...)` is a syntax error in jq
 /// 1.7.1) — its use of this same rule is succinctly's own policy choice,
 /// following its documented CSV-compatibility (`@dsv(",")` == `@csv`).
-fn format_csv_row_element<S: EvalSemantics>(
+fn push_csv_row_element<S: EvalSemantics>(
+    out: &mut String,
     v: &OwnedValue,
-    quote_string: impl Fn(&str) -> String,
-) -> Result<String, EvalError> {
+    push_string: impl FnOnce(&mut String, &str),
+) -> Result<(), EvalError> {
+    use core::fmt::Write as _;
     match v {
-        OwnedValue::String(s) => Ok(quote_string(s)),
-        OwnedValue::Null => Ok(String::new()),
+        OwnedValue::String(s) => {
+            push_string(out, s);
+            Ok(())
+        }
+        OwnedValue::Null => Ok(()),
         // #3070: in jq mode, a NaN element renders as an empty field, not
         // the word "null" every other format (`@sh`/`@html`/`@text`/
-        // `@json`/`tostring`) gives it -- confirmed live against jq 1.7.1
-        // (`[nan] | @csv` is an empty line, `[nan,1] | @csv` is `,1`). Real
-        // jq's own `f_format` (`src/builtin.c`) only reaches its
-        // `jv_dump_string`-produces-"null" branch for a value that *isn't*
-        // a valid number; a NaN is still `JV_KIND_NUMBER` there, so it
-        // instead falls into the numeric branch's own `isnan` check, which
-        // writes nothing. Infinities stay on the generic path below
-        // (`owned_to_string`) since they format as their finite `f64::MAX`
-        // spelling, matching jq (confirmed live: `[infinite] | @csv`
-        // agrees). yq mode is deliberately excluded: its own `.nan`/`.inf`
-        // YAML spelling for `@csv` (#1060, `numeric_display_string`) is
-        // already correct and has no jq oracle to override it with --
-        // `test_yq_at_csv_special_floats_use_yaml_spelling_1060` caught an
-        // earlier, unconditional version of this arm regressing it.
-        //
-        // Combined with the `NumberLiteral` spelling (the idiom used
-        // elsewhere in this file, e.g. `owned_to_string` a few lines below)
-        // rather than a second, identical arm: `from_number_bytes`'s
-        // `bridge_nonfinite_from_bytes` check intercepts every NaN
-        // sentinel into a bare `Float` before the `NumberLiteral`-producing
-        // branch is ever reached, so the `NumberLiteral` half has no known
-        // producer through ordinary parsing today -- but a combined arm
-        // costs nothing to keep for defense in depth, and (unlike a second
-        // arm) needs no separate coverage-tolerate marker, since the
-        // already-common `Float` case covers the whole pattern.
+        // `@json`/`tostring`) gives it -- confirmed live against jq 1.7.1.
         OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
             if S::TAG != EvalTag::Yq && f.is_nan() =>
         {
-            Ok(String::new())
+            Ok(())
+        }
+        OwnedValue::Int(i) => {
+            let _ = write!(out, "{i}");
+            Ok(())
+        }
+        OwnedValue::Bool(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+            Ok(())
         }
         OwnedValue::Array(_) | OwnedValue::Object(_) => Err(EvalError::not_valid_in_csv_row(v)),
-        other => Ok(owned_to_string::<S>(other)),
+        other => {
+            out.push_str(&owned_to_string::<S>(other));
+            Ok(())
+        }
     }
 }
 
@@ -37546,11 +37702,14 @@ fn format_csv<S: EvalSemantics>(value: &OwnedValue, optional: bool) -> Result<St
     }
     match value {
         OwnedValue::Array(arr) => {
-            let parts = arr
-                .iter()
-                .map(|v| format_csv_row_element::<S>(v, quote_csv_field::<S>))
-                .collect::<Result<Vec<String>, EvalError>>()?;
-            Ok(parts.join(","))
+            let mut row = string_with_capacity(arr.len().saturating_mul(8));
+            for (at, v) in arr.iter().enumerate() {
+                if at > 0 {
+                    row.push(',');
+                }
+                push_csv_row_element::<S>(&mut row, v, push_csv_field::<S>)?;
+            }
+            Ok(row)
         }
         _ if optional => Ok(String::new()),
         // #929: confirmed live: `5 | @csv` raises "number (5) cannot be
@@ -37560,7 +37719,7 @@ fn format_csv<S: EvalSemantics>(value: &OwnedValue, optional: bool) -> Result<St
 }
 
 /// `@tsv`'s escaping of a string field: a backslash, tab, line feed and carriage return are written
-/// `\\`, `\t`, `\n` and `\r`, and a NUL as [`escape_nul`] writes it (#647, #5302).
+/// `\\`, `\t`, `\n` and `\r`, and a NUL as [`nul_escape`] writes it (#647, #5302).
 fn push_tsv_escaped<S: EvalSemantics>(out: &mut String, s: &str) {
     let mut from = 0;
     for (at, byte) in s.bytes().enumerate() {
@@ -37588,21 +37747,14 @@ fn format_tsv<S: EvalSemantics>(value: &OwnedValue, optional: bool) -> Result<St
         return format_yq_csv::<S>(value, '\t', false);
     }
     match value {
-        // One string for the row (#7260): each field is written into it, where it used to be a
-        // `String` of its own, joined, with four `replace` copies of every string field.
+        // One string for the row (#7260): each field is written directly into it.
         OwnedValue::Array(arr) => {
-            let mut row = String::new();
+            let mut row = string_with_capacity(arr.len().saturating_mul(8));
             for (at, v) in arr.iter().enumerate() {
                 if at > 0 {
                     row.push('\t');
                 }
-                match v {
-                    OwnedValue::String(s) => push_tsv_escaped::<S>(&mut row, s),
-                    // A string never reaches the quoting function, which is here only for the type.
-                    other => {
-                        row.push_str(&format_csv_row_element::<S>(other, |s| String::from(s))?);
-                    }
-                }
+                push_csv_row_element::<S>(&mut row, v, push_tsv_escaped::<S>)?;
             }
             Ok(row)
         }
@@ -37621,11 +37773,14 @@ fn format_dsv<S: EvalSemantics>(
 ) -> Result<String, EvalError> {
     match value {
         OwnedValue::Array(arr) => {
-            let parts = arr
-                .iter()
-                .map(|v| format_csv_row_element::<S>(v, quote_csv_field::<S>))
-                .collect::<Result<Vec<String>, EvalError>>()?;
-            Ok(parts.join(delimiter))
+            let mut row = string_with_capacity(arr.len().saturating_mul(8));
+            for (at, v) in arr.iter().enumerate() {
+                if at > 0 {
+                    row.push_str(delimiter);
+                }
+                push_csv_row_element::<S>(&mut row, v, push_csv_field::<S>)?;
+            }
+            Ok(row)
         }
         _ if optional => Ok(String::new()),
         _ => Err(EvalError::type_error("array", value.type_name())),
@@ -37639,32 +37794,33 @@ fn format_base64<S: EvalSemantics>(
 ) -> Result<String, EvalError> {
     let s = encoder_input_text::<S>(value, "base64")?;
 
-    // Simple base64 encoding
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = s.as_bytes();
-    let mut result = String::new();
+    let out_len = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut result = string_with_capacity(out_len);
 
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).map_or(0, |&b| b as u32);
-        let b2 = chunk.get(2).map_or(0, |&b| b as u32);
-
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in chunks.by_ref() {
+        let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         result.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
         result.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        result.push(ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        result.push(ALPHABET[(triple & 0x3F) as usize] as char);
+    }
 
-        if chunk.len() > 1 {
-            result.push(ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-
-        if chunk.len() > 2 {
-            result.push(ALPHABET[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let triple = (rem[0] as u32) << 16;
+        result.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        result.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        result.push('=');
+        result.push('=');
+    } else if rem.len() == 2 {
+        let triple = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        result.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        result.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        result.push(ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        result.push('=');
     }
 
     Ok(result)
@@ -37725,9 +37881,9 @@ fn format_base64d<S: EvalSemantics>(
             preview.into(),
         )));
     }
-    let s = match value {
-        OwnedValue::String(s) => String::clone(s),
-        _ => owned_to_string::<S>(value),
+    let s: Cow<'_, str> = match value {
+        OwnedValue::String(s) => Cow::Borrowed(s.as_str()),
+        _ => Cow::Owned(owned_to_string::<S>(value)),
     };
     let decode_char = super::go_base64::base64_digit;
 
@@ -37737,96 +37893,57 @@ fn format_base64d<S: EvalSemantics>(
     let input = s.as_bytes();
 
     // Real jq truncates at the *first* `=` in the input, discarding it
-    // and everything after it --
-    // not just within its own 4-character group, as an earlier
-    // version of this fix assumed. Confirmed live against jq 1.7.1
-    // across a wide matrix: `"AB=C"` -> `"AB"`'s decode (the `C` is
-    // discarded, not an error); `"A=B=C"` -> `"A"`'s decode (which
-    // then errors, since a lone 1-char remainder is invalid);
-    // `"YWI=="`/`"YWI="`/`"YWI"` all decode identically to `"YWI"`
-    // alone (excess or missing padding beyond the first `=` simply
-    // doesn't matter); `"===="`/`"="` both decode to `""` (an
-    // empty prefix). This is also what fixes a regression an
-    // earlier version of this same fix introduced: `"YWI=="` used
-    // to (accidentally) work pre-#1120 because the old code just
-    // `break`s on any short trailing chunk, silently ignoring the
-    // leftover `['=']`; a naive per-chunk fix without this
-    // truncation step made it a hard error instead.
-    let prefix = match input.iter().position(|&b| b == b'=') {
+    // and everything after it (#1120).
+    let prefix = match swar_find_byte(input, b'=') {
         Some(i) => &input[..i],
         None => input,
     };
 
-    let mut result = Vec::new();
+    let mut result = vec_with_capacity((prefix.len() / 4).saturating_mul(3) + 2);
 
-    // Real jq/yq accept an unpadded final group of 2 or 3 characters
-    // (1 or 2 decoded bytes) as well as a full 4-character group —
-    // only a *1*-character trailing remainder is invalid, since one
-    // base64 character alone (6 bits) can't carry even a single byte
-    // (8 bits). Confirmed live against both oracles: `"ab"`/`"abc"`
-    // decode successfully (jq 1.7.1, yq v4.53.3), `"a"`/`"false"`
-    // (a 4-char group plus a 1-char remainder) both error. This
-    // codebase's earlier version silently `break`s out of the loop
-    // for *any* trailing chunk shorter than 4, discarding the
-    // partial data instead of decoding it (2/3-length) or erroring
-    // (1-length) — #1120. `prefix` never contains `=` by
-    // construction (it's already been truncated above), so none of
-    // these arms need to special-case it the way the very first
-    // version of this fix's 4-char arm alone used to.
     // jq-only from here down: yq mode already returned above (#6997), so
     // this closure and the loop below it need only jq's own wording
     // (`base64_invalid_data`/`base64_trailing_byte`, #1146).
-    let char_error = |_pos: usize| -> EvalError {
-        EvalError::base64_invalid_data(&OwnedValue::string(s.clone()))
-    };
+    let char_error =
+        || -> EvalError { EvalError::base64_invalid_data(&OwnedValue::string(s.as_ref())) };
 
-    for (chunk_index, chunk) in prefix.chunks(4).enumerate() {
-        let chunk_start = chunk_index * 4;
-        match chunk.len() {
-            4 => {
-                let a = decode_char(chunk[0]).ok_or_else(|| char_error(chunk_start))?;
-                let b = decode_char(chunk[1]).ok_or_else(|| char_error(chunk_start + 1))?;
-                let c_val = decode_char(chunk[2]).ok_or_else(|| char_error(chunk_start + 2))?;
-                let d = decode_char(chunk[3]).ok_or_else(|| char_error(chunk_start + 3))?;
+    let mut chunks = prefix.chunks_exact(4);
+    for chunk in chunks.by_ref() {
+        let a = decode_char(chunk[0]).ok_or_else(char_error)?;
+        let b = decode_char(chunk[1]).ok_or_else(char_error)?;
+        let c_val = decode_char(chunk[2]).ok_or_else(char_error)?;
+        let d = decode_char(chunk[3]).ok_or_else(char_error)?;
 
-                let triple =
-                    ((a as u32) << 18) | ((b as u32) << 12) | ((c_val as u32) << 6) | (d as u32);
+        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c_val as u32) << 6) | (d as u32);
 
-                result.push(((triple >> 16) & 0xFF) as u8);
-                result.push(((triple >> 8) & 0xFF) as u8);
-                result.push((triple & 0xFF) as u8);
-            }
-            3 => {
-                let a = decode_char(chunk[0]).ok_or_else(|| char_error(chunk_start))?;
-                let b = decode_char(chunk[1]).ok_or_else(|| char_error(chunk_start + 1))?;
-                let c_val = decode_char(chunk[2]).ok_or_else(|| char_error(chunk_start + 2))?;
-                let value = ((a as u32) << 12) | ((b as u32) << 6) | (c_val as u32);
-                result.push(((value >> 10) & 0xFF) as u8);
-                result.push(((value >> 2) & 0xFF) as u8);
-            }
-            2 => {
-                let a = decode_char(chunk[0]).ok_or_else(|| char_error(chunk_start))?;
-                let b = decode_char(chunk[1]).ok_or_else(|| char_error(chunk_start + 1))?;
-                let value = ((a as u32) << 6) | (b as u32);
-                result.push(((value >> 4) & 0xFF) as u8);
-            }
-            _ => {
-                // A lone trailing byte is either genuinely too short (a
-                // valid base64 character with nothing left to pair it
-                // with) or itself an invalid character -- different jq
-                // wordings, live-verified: `"abcd!" | @base64d` is "is not
-                // valid base64 data" (not "trailing base64 byte found").
-                // Checking the byte's own validity first, rather than
-                // assuming every 1-length remainder is the "too short"
-                // case, keeps this arm's error selection consistent with
-                // the 2/3/4-length arms above, which already validate
-                // every byte before deciding anything.
-                return Err(if decode_char(chunk[0]).is_some() {
-                    EvalError::base64_trailing_byte(&OwnedValue::string(s.clone()))
-                } else {
-                    char_error(chunk_start)
-                });
-            }
+        result.push(((triple >> 16) & 0xFF) as u8);
+        result.push(((triple >> 8) & 0xFF) as u8);
+        result.push((triple & 0xFF) as u8);
+    }
+
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        3 => {
+            let a = decode_char(rem[0]).ok_or_else(char_error)?;
+            let b = decode_char(rem[1]).ok_or_else(char_error)?;
+            let c_val = decode_char(rem[2]).ok_or_else(char_error)?;
+            let val = ((a as u32) << 12) | ((b as u32) << 6) | (c_val as u32);
+            result.push(((val >> 10) & 0xFF) as u8);
+            result.push(((val >> 2) & 0xFF) as u8);
+        }
+        2 => {
+            let a = decode_char(rem[0]).ok_or_else(char_error)?;
+            let b = decode_char(rem[1]).ok_or_else(char_error)?;
+            let val = ((a as u32) << 6) | (b as u32);
+            result.push(((val >> 4) & 0xFF) as u8);
+        }
+        _ => {
+            return Err(if decode_char(rem[0]).is_some() {
+                EvalError::base64_trailing_byte(&OwnedValue::string(s.as_ref()))
+            } else {
+                char_error()
+            });
         }
     }
 
@@ -37889,15 +38006,26 @@ fn format_html<S: EvalSemantics>(value: &OwnedValue, _optional: bool) -> Result<
     Ok(result)
 }
 
-/// Single-quote a string for `@sh`, escaping embedded single quotes (and, in
-/// jq mode, U+0000 -- #5302).
-fn shell_quote_str<S: EvalSemantics>(s: &str) -> String {
-    let s = escape_nul::<S>(s);
-    if s.contains('\'') {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    } else {
-        format!("'{s}'")
+/// Single-quote a string directly into `out` for `@sh`, escaping embedded single quotes
+/// (and, in jq mode, U+0000 -- #5302) in one byte pass.
+fn push_shell_quote_str<S: EvalSemantics>(out: &mut String, s: &str) {
+    out.push('\'');
+    let mut from = 0;
+    for (at, byte) in s.bytes().enumerate() {
+        let escape = match byte {
+            b'\'' => "'\\''",
+            0 => match nul_escape::<S>() {
+                Some(escape) => escape,
+                None => continue,
+            },
+            _ => continue,
+        };
+        out.push_str(&s[from..at]);
+        out.push_str(escape);
+        from = at + 1;
     }
+    out.push_str(&s[from..]);
+    out.push('\'');
 }
 
 /// yq's `@sh` (#5837): a character outside `[A-Za-z0-9_@%+=:,./-]` opens a single-quoted run that
@@ -37928,41 +38056,42 @@ fn yq_shell_quote(s: &str) -> String {
     out
 }
 
-/// Shell-quote a single value for @sh
-fn shell_quote_value<S: EvalSemantics>(value: &OwnedValue) -> Result<String, EvalError> {
+/// Shell-quote a single value directly into `out` for `@sh`.
+fn push_shell_quote_value<S: EvalSemantics>(
+    out: &mut String,
+    value: &OwnedValue,
+) -> Result<(), EvalError> {
+    use core::fmt::Write as _;
     match value {
         // jq always quotes strings in @sh array output
-        OwnedValue::String(s) => Ok(shell_quote_str::<S>(s)),
-        // Numbers, bools, null are NOT quoted in jq
-        OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
-            Ok(numeric_display_string::<S>(value))
+        OwnedValue::String(s) => {
+            push_shell_quote_str::<S>(out, s);
+            Ok(())
         }
-        OwnedValue::Bool(b) => Ok(if *b {
-            "true".to_string()
-        } else {
-            "false".to_string()
-        }),
-        OwnedValue::Null => Ok("null".to_string()),
+        OwnedValue::Int(i) => {
+            let _ = write!(out, "{i}");
+            Ok(())
+        }
+        OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
+            out.push_str(&numeric_display_string::<S>(value));
+            Ok(())
+        }
+        OwnedValue::Bool(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+            Ok(())
+        }
+        OwnedValue::Null => {
+            out.push_str("null");
+            Ok(())
+        }
         // #929: a nested array/object *element* of the top-level @sh array
-        // is just as invalid as one at the top level -- confirmed live:
-        // `[{"a":1}] | @sh` raises `object ({"a":1}) can not be escaped for
-        // shell` in jq 1.7.1, `[[1,2]] | @sh` the array variant the same
-        // way.
+        // is just as invalid as one at the top level.
         _ => Err(EvalError::cannot_be_shell_escaped(value)),
     }
 }
 
 /// @sh - Shell quote
 fn format_sh<S: EvalSemantics>(value: &OwnedValue, _optional: bool) -> Result<String, EvalError> {
-    // #1073: real yq (confirmed live against v4.53.3) only ever accepts a
-    // string for `@sh` -- every other type errors, not just array/object:
-    // `5 | @sh`, `1.5 | @sh`, `true | @sh`, and `null | @sh` all error the
-    // same way arrays and objects do. jq's own rules (below) are far more
-    // permissive (numbers/bools/null convert to strings, arrays quote each
-    // element), so this is a single early yq-only gate rather than a
-    // per-arm one -- threading `S::TAG != EvalTag::Yq` onto every arm below
-    // individually is exactly the shape that let the array-only version of
-    // this fix miss the scalar cases in the first place.
     if S::TAG == EvalTag::Yq {
         return match value {
             OwnedValue::String(s) => Ok(yq_shell_quote(s)),
@@ -37972,15 +38101,21 @@ fn format_sh<S: EvalSemantics>(value: &OwnedValue, _optional: bool) -> Result<St
     }
 
     match value {
-        OwnedValue::String(s) => Ok(shell_quote_str::<S>(s)),
-        // jq: [1, 2, 3] | @sh => "1 2 3" (yq mode never reaches here -- the
-        // gate above already returned).
+        OwnedValue::String(s) => {
+            let mut out = string_with_capacity(s.len().saturating_add(2));
+            push_shell_quote_str::<S>(&mut out, s);
+            Ok(out)
+        }
+        // jq: [1, 2, 3] | @sh => "1 2 3"
         OwnedValue::Array(arr) => {
-            let parts: Vec<String> = arr
-                .iter()
-                .map(shell_quote_value::<S>)
-                .collect::<Result<_, _>>()?;
-            Ok(parts.join(" "))
+            let mut out = string_with_capacity(arr.len().saturating_mul(8));
+            for (at, elem) in arr.iter().enumerate() {
+                if at > 0 {
+                    out.push(' ');
+                }
+                push_shell_quote_value::<S>(&mut out, elem)?;
+            }
+            Ok(out)
         }
         // Numbers, bools, null are converted to strings
         OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
@@ -37992,10 +38127,6 @@ fn format_sh<S: EvalSemantics>(value: &OwnedValue, _optional: bool) -> Result<St
             "false".to_string()
         }),
         OwnedValue::Null => Ok("null".to_string()),
-        // #929: confirmed live: `{"a":1} | @sh` raises `object ({"a":1})
-        // can not be escaped for shell` in jq 1.7.1 -- the only remaining
-        // variant here is Object, since every other one already has its
-        // own arm above.
         _ => Err(EvalError::cannot_be_shell_escaped(value)),
     }
 }
@@ -46112,11 +46243,91 @@ fn yq_split_ignores_arguments<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// anything else is the pieces between occurrences of `sep`. Rust's `str::split` differs on both
 /// edge cases -- one empty piece for an empty haystack, an empty piece at each end for an empty
 /// separator -- which is why this is not a bare call to it (#4260).
+/// SWAR 8-byte-at-a-time scan for the first occurrence of `needle` in `haystack`.
+#[inline]
+fn swar_find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    let len = haystack.len();
+    let splat = u64::from_ne_bytes([needle; 8]);
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let eq = chunk ^ splat;
+        let mask = eq.wrapping_sub(0x0101_0101_0101_0101) & !eq & 0x8080_8080_8080_8080;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            return Some(i + (mask.trailing_zeros() >> 3) as usize);
+            #[cfg(target_endian = "big")]
+            return Some(i + (mask.leading_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// SWAR 8-byte-at-a-time count of `needle` bytes in `haystack`.
+#[inline]
+fn swar_count_byte(haystack: &[u8], needle: u8) -> usize {
+    let mut i = 0;
+    let len = haystack.len();
+    let mut count = 0usize;
+    let splat = u64::from_ne_bytes([needle; 8]);
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let eq = chunk ^ splat;
+        let mask = eq.wrapping_sub(0x0101_0101_0101_0101) & !eq & 0x8080_8080_8080_8080;
+        count += mask.count_ones() as usize;
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == needle {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
 pub(crate) fn split_string(s: &str, sep: &str) -> Vec<OwnedValue> {
     if s.is_empty() {
         Vec::new()
     } else if sep.is_empty() {
         split_into_individual_chars(s)
+    } else if sep.len() == 1 {
+        let needle = sep.as_bytes()[0];
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(rel) = swar_find_byte(&bytes[start..], needle) {
+            let pos = start + rel;
+            out.push(OwnedValue::string(&s[start..pos]));
+            start = pos + 1;
+        }
+        out.push(OwnedValue::string(&s[start..]));
+        out
     } else {
         s.split(sep).map(OwnedValue::string).collect()
     }
@@ -46129,6 +46340,8 @@ pub(crate) fn split_piece_count(s: &str, sep: &str) -> usize {
         0
     } else if sep.is_empty() {
         s.chars().count()
+    } else if sep.len() == 1 {
+        swar_count_byte(s.as_bytes(), sep.as_bytes()[0]) + 1
     } else {
         s.split(sep).count()
     }
@@ -115140,6 +115353,61 @@ fn builtin_walk<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 /// `walk(if type=="number" then (.,error("x")) else . end)` on `{"a":1}` is
 /// `{"a":1}`. Only a member with no value yet raises its `Control`, aborting
 /// the whole object as an array does (`walk_member_raises`).
+/// Stack-inline output buffer for `walk(f)` recursion so the common 0- and 1-output
+/// nodes avoid allocating a temporary `Vec<OwnedValue>` at every node in the tree.
+enum WalkOut {
+    Empty,
+    One(OwnedValue),
+    Many(Vec<OwnedValue>),
+}
+
+impl WalkOut {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(vs) => vs.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<OwnedValue> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(v) => vec![v],
+            Self::Many(vs) => vs,
+        }
+    }
+
+    #[inline]
+    fn into_first(self) -> Option<OwnedValue> {
+        match self {
+            Self::Empty => None,
+            Self::One(v) => Some(v),
+            Self::Many(vs) => vs.into_iter().next(),
+        }
+    }
+}
+
+#[inline]
+fn fork_walk_out(result: QueryResult<'_, Vec<u64>>) -> (WalkOut, Option<Control>) {
+    match result {
+        QueryResult::Owned(v) => (WalkOut::One(v), None),
+        QueryResult::ManyOwned(vs) => (WalkOut::Many(vs), None),
+        QueryResult::None => (WalkOut::Empty, None),
+        QueryResult::Error(e) => (WalkOut::Empty, Some(Control::Error(e))),
+        QueryResult::Break(label) => (WalkOut::Empty, Some(Control::Break(label))),
+        QueryResult::Halt(code) => (WalkOut::Empty, Some(Control::Halt(code))),
+        QueryResult::Partial(vs, control) => (WalkOut::Many(vs), Some(control)),
+        QueryResult::One(_) | QueryResult::OneCursor(_) | QueryResult::Many(_) => {
+            unreachable!(
+                "eval_owned_input always normalizes to Owned/ManyOwned/None/Error/Break/Halt/Partial"
+            )
+        }
+    }
+}
+
 fn walk_impl<S: EvalSemantics>(
     f: &Expr,
     value: OwnedValue,
@@ -115148,7 +115416,8 @@ fn walk_impl<S: EvalSemantics>(
     if walk_members_take_first::<S>(f) {
         return walk_effectful::<S>(f, value, optional);
     }
-    walk_impl_at_depth::<S, false>(f, value, optional, 0)
+    let (out, control) = walk_impl_at_depth::<S, false>(f, value, optional, 0);
+    (out.into_vec(), control)
 }
 
 /// [`walk_impl`] for an `f` whose members take its first output ([`walk_members_take_first`]),
@@ -115160,7 +115429,8 @@ fn walk_effectful<S: EvalSemantics>(
     value: OwnedValue,
     optional: bool,
 ) -> (Vec<OwnedValue>, Option<Control>) {
-    walk_impl_at_depth::<S, true>(f, value, optional, 0)
+    let (out, control) = walk_impl_at_depth::<S, true>(f, value, optional, 0);
+    (out.into_vec(), control)
 }
 
 /// Whether `walk(f)`'s object members run `f` only up to its first output (#7859), as jq's
@@ -115217,10 +115487,10 @@ fn walk_member_first<S: EvalSemantics>(
     value: OwnedValue,
     optional: bool,
     depth: usize,
-) -> (Vec<OwnedValue>, Option<Control>) {
+) -> (WalkOut, Option<Control>) {
     let processed = match walk_members_out_of_line::<S, true>(f, value, optional, depth) {
         Ok(processed) => processed,
-        Err(control) => return (Vec::new(), Some(control)),
+        Err(control) => return (WalkOut::Empty, Some(control)),
     };
     let mut first = None;
     let flow = eval_each_owned::<S>(f, &processed, optional, Reentry::REBUILT, &mut |v| {
@@ -115228,9 +115498,9 @@ fn walk_member_first<S: EvalSemantics>(
         Demand::Stop
     });
     match (first, flow) {
-        (Some(v), _) => (vec![v], None),
-        (None, Flow::Escaped(control)) => (Vec::new(), Some(control)),
-        (None, Flow::Exhausted | Flow::Stopped { .. }) => (Vec::new(), None),
+        (Some(v), _) => (WalkOut::One(v), None),
+        (None, Flow::Escaped(control)) => (WalkOut::Empty, Some(control)),
+        (None, Flow::Exhausted | Flow::Stopped { .. }) => (WalkOut::Empty, None),
     }
 }
 
@@ -115245,12 +115515,7 @@ pub(crate) fn walk_owned<S: EvalSemantics>(
 }
 
 /// Whether a control that `walk`'s object arm met on a member aborts the whole object.
-/// The arm is `map_values(w)`, which reads one output per member, so a control `w` raises
-/// after producing a value is never reached and the member keeps that value (#5794, the rule
-/// `first_output_only` states for `map_values` itself); a member with no value yet raises it.
-/// Both modes: real yq has no `walk` (its lexer rejects it), so under `--jq-extensions` it
-/// means what jq defines.
-fn walk_member_raises(member_values: &[OwnedValue]) -> bool {
+fn walk_member_raises(member_values: &WalkOut) -> bool {
     member_values.is_empty()
 }
 
@@ -115264,16 +115529,20 @@ fn walk_impl_at_depth<S: EvalSemantics, const TAKE_FIRST: bool>(
     value: OwnedValue,
     optional: bool,
     depth: usize,
-) -> (Vec<OwnedValue>, Option<Control>) {
+) -> (WalkOut, Option<Control>) {
     let processed = match walk_members::<S, TAKE_FIRST>(f, value, optional, depth) {
         Ok(processed) => processed,
-        Err(control) => return (Vec::new(), Some(control)),
+        Err(control) => return (WalkOut::Empty, Some(control)),
     };
 
     // Then apply f to the processed value, correctly threading Control
-    // (#855) at every level -- the same fork building block every other
-    // fork construct in this file uses.
-    eval_owned_expr_fork::<S>(f, &processed, optional, Reentry::REBUILT)
+    // (#855) at every level without allocating a temporary Vec for 0/1 outputs.
+    fork_walk_out(eval_owned_input::<Vec<u64>, S>(
+        f,
+        &processed,
+        optional,
+        Reentry::REBUILT,
+    ))
 }
 
 /// [`walk_members`] for the cold callers ([`each_walk`], [`walk_member_first`]), so that the one
@@ -115301,11 +115570,7 @@ fn walk_members<S: EvalSemantics, const TAKE_FIRST: bool>(
 ) -> Result<OwnedValue, Control> {
     assert_value_tree_depth(depth);
     let processed = match value {
-        // #7260: rebuilt in its own storage (copied first only if another handle shares it), the
-        // way jq's `map(w)` on an unshared array writes in place: each element is taken out, walked
-        // and its one output written back over the kept prefix, so the walk holds one tree of the
-        // document at a time instead of the old one and the new one. An element with several
-        // outputs spills the rest into a fresh array, which is what `[.[] | w]` builds.
+        // #7260: rebuilt in its own storage (copied first only if another handle shares it).
         OwnedValue::Array(mut arr) => {
             let mut items = arr.make_vec();
             let len = items.len();
@@ -115313,26 +115578,31 @@ fn walk_members<S: EvalSemantics, const TAKE_FIRST: bool>(
             let mut spill: Option<Vec<OwnedValue>> = None;
             for at in 0..len {
                 let v = core::mem::replace(&mut items[at], OwnedValue::Null);
-                let (mut vs, control) =
-                    walk_impl_at_depth::<S, TAKE_FIRST>(f, v, optional, depth + 1);
+                let (vs, control) = walk_impl_at_depth::<S, TAKE_FIRST>(f, v, optional, depth + 1);
                 if let Some(control) = control {
                     return Err(control);
                 }
-                match &mut spill {
-                    Some(spill) => spill.extend(vs),
-                    None if vs.len() == 1 => {
-                        items[kept] = vs.pop().expect("one output");
+                match (&mut spill, vs) {
+                    (Some(spill), WalkOut::One(item)) => spill.push(item),
+                    (Some(spill), WalkOut::Many(many)) => spill.extend(many),
+                    (_, WalkOut::Empty) => {}
+                    (None, WalkOut::One(item)) => {
+                        items[kept] = item;
                         kept += 1;
                     }
-                    None if vs.is_empty() => {}
-                    None => {
-                        let mut fresh = vec_with_capacity(kept + vs.len() + (len - at - 1));
+                    (None, WalkOut::Many(mut many)) if many.len() == 1 => {
+                        items[kept] = many.pop().expect("one output");
+                        kept += 1;
+                    }
+                    (None, WalkOut::Many(many)) if many.is_empty() => {}
+                    (None, WalkOut::Many(many)) => {
+                        let mut fresh = vec_with_capacity(kept + many.len() + (len - at - 1));
                         fresh.extend(
                             items[..kept]
                                 .iter_mut()
                                 .map(|item| core::mem::replace(item, OwnedValue::Null)),
                         );
-                        fresh.extend(vs);
+                        fresh.extend(many);
                         spill = Some(fresh);
                     }
                 }
@@ -115361,7 +115631,7 @@ fn walk_members<S: EvalSemantics, const TAKE_FIRST: bool>(
                         return Err(control);
                     }
                 }
-                match vs.into_iter().next() {
+                match vs.into_first() {
                     Some(new_v) => {
                         new_obj.insert(k, new_v);
                     }
@@ -115373,9 +115643,8 @@ fn walk_members<S: EvalSemantics, const TAKE_FIRST: bool>(
             OwnedValue::Object(new_obj)
         }
         // #7260: rewritten in place, as `map_values(w)` (`.[] |= w`) writes an unshared object in
-        // jq: the map (copied first only if another handle shares it) keeps its keys, entries and
-        // hash table, and each value is taken out, walked and its first output put back. A member
-        // with no output is deleted afterwards, in one pass that keeps the others' order.
+        // jq: the map keeps its keys, entries and hash table, and each value is taken out, walked
+        // and its first output put back.
         OwnedValue::Object(mut obj) => {
             let map: &mut FieldMap<OwnedValue> = &mut obj;
             let mut deleted: Vec<usize> = Vec::new();
@@ -115392,7 +115661,7 @@ fn walk_members<S: EvalSemantics, const TAKE_FIRST: bool>(
                         return Err(control);
                     }
                 }
-                match vs.into_iter().next() {
+                match vs.into_first() {
                     Some(new_v) => *map.get_index_mut(at).expect("in bounds").1 = new_v,
                     None => deleted.push(at),
                 }
@@ -129670,18 +129939,22 @@ fn strftime_format_error<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
 /// `%y` as the pinned libc prints it (`_yconv`, #6030): the year's remainder by 100 under C's
 /// truncating `%`, as its absolute value in two digits, so year -5 is `05` and year -2015 is `15`.
-fn year_in_century(year: i64) -> String {
-    format!("{:02}", (year % 100).abs())
+#[inline]
+fn write_year_in_century(out: &mut String, year: i64) {
+    use core::fmt::Write as _;
+    let _ = write!(out, "{:02}", (year % 100).abs());
 }
 
 /// `%C` as the pinned libc prints it (#6030): the year's quotient by 100 under C's truncating `/`
 /// in two digits, except that a negative year below 100 in size has a century of 0 and a negative
 /// remainder, which prints `-0` (year -5 is `-0`, year -101 is `-1`).
-fn century_of_year(year: i64) -> String {
+#[inline]
+fn write_century_of_year(out: &mut String, year: i64) {
+    use core::fmt::Write as _;
     if year / 100 == 0 && year % 100 < 0 {
-        "-0".to_string()
+        out.push_str("-0");
     } else {
-        format!("{:02}", year / 100)
+        let _ = write!(out, "{:02}", year / 100);
     }
 }
 
@@ -129700,8 +129973,9 @@ fn format_strftime(
     zone_offset: i64,
     zone_name: &str,
 ) -> Result<String, EvalError> {
+    use core::fmt::Write as _;
     let overflow = EvalError::broken_down_time_out_of_range;
-    let mut result = String::new();
+    let mut result = string_with_capacity(fmt.len().saturating_add(16));
     let mut chars = fmt.chars().peekable();
     // `%I`/`%r`/`%l` all need the 12-hour form; computed once rather than
     // three times, matching the abbreviated weekday/month arrays' own
@@ -129874,109 +130148,104 @@ fn format_strftime(
             }
             match spec {
                 Some('%') => result.push('%'),
-                Some('Y') => result.push_str(&format!("{year:04}")),
-                Some('y') => result.push_str(&year_in_century(year)),
-                Some('m') => result.push_str(&padded(month, 2, '0', flag)),
-                Some('d') => result.push_str(&padded(day, 2, '0', flag)),
-                Some('e') => result.push_str(&padded(day, 2, ' ', flag)),
-                Some('H') => result.push_str(&padded(hour, 2, '0', flag)),
-                Some('I') => result.push_str(&padded(hour12, 2, '0', flag)),
+                Some('Y') => {
+                    let _ = write!(result, "{year:04}");
+                }
+                Some('y') => write_year_in_century(&mut result, year),
+                Some('m') => write_padded(&mut result, month, 2, '0', flag),
+                Some('d') => write_padded(&mut result, day, 2, '0', flag),
+                Some('e') => write_padded(&mut result, day, 2, ' ', flag),
+                Some('H') => write_padded(&mut result, hour, 2, '0', flag),
+                Some('I') => write_padded(&mut result, hour12, 2, '0', flag),
                 // Blank- (not zero-) padded hours. Confirmed live against
-                // the pinned oracle (#3055): `strftime("%k")`/`("%l")` on a
-                // single-digit hour are `" 1"`/`" 1"`, not `"01"`/`"01"`.
-                Some('k') => result.push_str(&padded(hour, 2, ' ', flag)),
-                Some('l') => result.push_str(&padded(hour12, 2, ' ', flag)),
-                Some('M') => result.push_str(&padded(minute, 2, '0', flag)),
-                Some('S') => result.push_str(&padded(second, 2, '0', flag)),
+                // the pinned oracle (#3055).
+                Some('k') => write_padded(&mut result, hour, 2, ' ', flag),
+                Some('l') => write_padded(&mut result, hour12, 2, ' ', flag),
+                Some('M') => write_padded(&mut result, minute, 2, '0', flag),
+                Some('S') => write_padded(&mut result, second, 2, '0', flag),
                 Some('p') => result.push_str(if hour < 12 { "AM" } else { "PM" }),
-                // Confirmed live against the pinned oracle (macOS libc's
-                // `strftime`, #3055): `%P` prints the bare letter `P`
-                // regardless of am/pm, not lowercase `am`/`pm` (glibc's own
-                // rule) -- macOS doesn't implement `%P` and falls back to
-                // printing the specifier letter unprefixed.
                 Some('P') => result.push('P'),
-                // `%c`/`%r` are fixed compositions of the fields above
-                // (C's `"%a %b %e %H:%M:%S %Y"` / `"%I:%M:%S %p"`); `%x`/`%X`
-                // are merged into `%D`/`%T` below, which the oracle confirms
-                // are byte-identical to them. All pinned against the oracle
-                // rather than recursing into this same matcher.
-                Some('c') => result.push_str(&format!(
-                    "{} {} {day:2} {hour:02}:{minute:02}:{second:02} {year:04}",
-                    weekday_abbr(weekday),
-                    month_abbr(month),
-                )),
-                Some('r') => result.push_str(&format!(
-                    "{hour12:02}:{minute:02}:{second:02} {}",
-                    if hour < 12 { "AM" } else { "PM" }
-                )),
-                // The pinned libc's `%+` is `date`'s layout, `%a %b %e %H:%M:%S %Z %Y`, and
-                // `%v` is `%e-%b-%Y` (#5754).
-                Some('+') => result.push_str(&format!(
-                    "{} {} {day:2} {hour:02}:{minute:02}:{second:02} {zone_name} {year:04}",
-                    weekday_abbr(weekday),
-                    month_abbr(month),
-                )),
-                Some('v') => result.push_str(&format!("{day:2}-{}-{year:04}", month_abbr(month))),
-                Some('j') => result.push_str(&padded(
+                Some('c') => {
+                    let _ = write!(
+                        result,
+                        "{} {} {day:2} {hour:02}:{minute:02}:{second:02} {year:04}",
+                        weekday_abbr(weekday),
+                        month_abbr(month),
+                    );
+                }
+                Some('r') => {
+                    let _ = write!(
+                        result,
+                        "{hour12:02}:{minute:02}:{second:02} {}",
+                        if hour < 12 { "AM" } else { "PM" }
+                    );
+                }
+                Some('+') => {
+                    let _ = write!(
+                        result,
+                        "{} {} {day:2} {hour:02}:{minute:02}:{second:02} {zone_name} {year:04}",
+                        weekday_abbr(weekday),
+                        month_abbr(month),
+                    );
+                }
+                Some('v') => {
+                    let _ = write!(result, "{day:2}-{}-{year:04}", month_abbr(month));
+                }
+                Some('j') => write_padded(
+                    &mut result,
                     i64::from((yearday as i32).wrapping_add(1)), // C `tm_yday + 1`
                     3,
                     '0',
                     flag,
-                )),
-                Some('w') => result.push_str(&format!("{weekday}")),
+                ),
+                Some('w') => {
+                    let _ = write!(result, "{weekday}");
+                }
                 Some('u') => {
-                    result.push_str(&format!("{}", if weekday == 0 { 7 } else { weekday }));
+                    let _ = write!(result, "{}", if weekday == 0 { 7 } else { weekday });
                 } // Monday=1
-                Some('a') => {
-                    result.push_str(weekday_abbr(weekday));
-                }
-                Some('A') => {
-                    result.push_str(weekday_full(weekday));
-                }
-                Some('b' | 'h') => {
-                    result.push_str(month_abbr(month));
-                }
-                Some('B') => {
-                    result.push_str(month_full(month));
-                }
-                Some('C') => result.push_str(&century_of_year(year)),
+                Some('a') => result.push_str(weekday_abbr(weekday)),
+                Some('A') => result.push_str(weekday_full(weekday)),
+                Some('b' | 'h') => result.push_str(month_abbr(month)),
+                Some('B') => result.push_str(month_full(month)),
+                Some('C') => write_century_of_year(&mut result, year),
                 Some('D' | 'x') => {
-                    result.push_str(&format!("{month:02}/{day:02}/{}", year_in_century(year)));
+                    let _ = write!(result, "{month:02}/{day:02}/");
+                    write_year_in_century(&mut result, year);
                 }
-                Some('F') => result.push_str(&format!("{year:04}-{month:02}-{day:02}")),
-                Some('R') => result.push_str(&format!("{hour:02}:{minute:02}")),
-                Some('T' | 'X') => result.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+                Some('F') => {
+                    let _ = write!(result, "{year:04}-{month:02}-{day:02}");
+                }
+                Some('R') => {
+                    let _ = write!(result, "{hour:02}:{minute:02}");
+                }
+                Some('T' | 'X') => {
+                    let _ = write!(result, "{hour:02}:{minute:02}:{second:02}");
+                }
                 Some('n') => result.push('\n'),
                 Some('t') => result.push('\t'),
                 // `strftime` formats in UTC; `strflocaltime` passes its zone.
                 Some('z') => {
                     let sign = if zone_offset < 0 { '-' } else { '+' };
                     let minutes = zone_offset.unsigned_abs() / 60;
-                    // The libc prints the offset as a signed number, `hhmm`, so a flag pads or
-                    // strips the digits after the sign (`+0530` is `+ 530` and `+530`).
                     let hhmm = (minutes / 60 * 100 + minutes % 60) as i64;
                     result.push(sign);
-                    result.push_str(&padded(hhmm, 4, '0', flag));
+                    write_padded(&mut result, hhmm, 4, '0', flag);
                 }
                 Some('Z') => result.push_str(zone_name),
-                // The fields are in `zone`, so the epoch is theirs minus its
-                // offset (#3046 review: `TZ=EST5EDT`, `0 |
-                // strflocaltime("%s")` is `"0"` in jq 1.7.1).
-                Some('s') => result.push_str(
-                    &match jq_wall_clock_secs(year, month, day, hour, minute, second)? {
+                Some('s') => {
+                    let epoch = match jq_wall_clock_secs(year, month, day, hour, minute, second)? {
                         Some(secs) => secs.checked_sub(zone_offset).ok_or_else(overflow)?,
                         None => -1,
-                    }
-                    .to_string(),
-                ),
+                    };
+                    let _ = write!(result, "{epoch}");
+                }
                 Some('U') => {
-                    // macOS strftime uses signed `int` arithmetic here, even
-                    // for malformed `tm_wday` and `tm_yday` fields (#3083).
                     let week = (yearday as i32)
                         .wrapping_add(7)
                         .wrapping_sub(weekday as i32)
                         / 7;
-                    result.push_str(&padded(i64::from(week), 2, '0', flag));
+                    write_padded(&mut result, i64::from(week), 2, '0', flag);
                 }
                 Some('W') => {
                     let weekday_mon = if weekday == 0 {
@@ -129985,23 +130254,20 @@ fn format_strftime(
                         (weekday as i32).wrapping_sub(1)
                     };
                     let week = (yearday as i32).wrapping_add(7).wrapping_sub(weekday_mon) / 7;
-                    result.push_str(&padded(i64::from(week), 2, '0', flag));
+                    write_padded(&mut result, i64::from(week), 2, '0', flag);
                 }
                 Some('V') => {
                     let (_, week) = iso_week_date(year, yearday, weekday)?;
-                    result.push_str(&padded(week, 2, '0', flag));
+                    write_padded(&mut result, week, 2, '0', flag);
                 }
                 Some('G') => {
                     let (iso_year, _) = iso_week_date(year, yearday, weekday)?;
-                    result.push_str(&format!("{iso_year:04}"));
+                    let _ = write!(result, "{iso_year:04}");
                 }
                 Some('g') => {
                     let (iso_year, _) = iso_week_date(year, yearday, weekday)?;
-                    result.push_str(&format!("{:02}", (iso_year % 100).abs()));
+                    let _ = write!(result, "{:02}", (iso_year % 100).abs());
                 }
-                // A character that follows `%` and names nothing is printed bare, without the
-                // `%` and without any flag before it (`%Q` is `Q`, `%5Y` is `5Y`, `%^a` is `^a`),
-                // as the pinned libc prints it (#5754).
                 Some(other) => result.push(other),
                 None => result.push('%'),
             }
@@ -130013,14 +130279,22 @@ fn format_strftime(
     Ok(result)
 }
 
-/// `n` in at least `width` columns, as the libc pads a numeric field: with `default` unless the
-/// field's `flag` says otherwise (`_` blanks, `0` zeros, `-` no padding).
-fn padded(n: i64, width: usize, default: char, flag: Option<char>) -> String {
+/// Write `n` in at least `width` columns directly into `out`, as the libc pads a numeric field:
+/// with `default` unless the field's `flag` says otherwise (`_` blanks, `0` zeros, `-` no padding).
+#[inline]
+fn write_padded(out: &mut String, n: i64, width: usize, default: char, flag: Option<char>) {
+    use core::fmt::Write as _;
     debug_assert!(matches!(default, '0' | ' '));
     match flag.unwrap_or(if default == '0' { '0' } else { '_' }) {
-        '-' => n.to_string(),
-        '_' => format!("{n:width$}"),
-        _ => format!("{n:0width$}"),
+        '-' => {
+            let _ = write!(out, "{n}");
+        }
+        '_' => {
+            let _ = write!(out, "{n:width$}");
+        }
+        _ => {
+            let _ = write!(out, "{n:0width$}");
+        }
     }
 }
 
@@ -131259,6 +131533,43 @@ fn builtin_fromdate<W: Clone + AsRef<[u64]>>(
     }
 }
 
+/// Fast parser for canonical 20-byte ASCII `YYYY-MM-DDTHH:MM:SSZ` timestamps (year >= 1900,
+/// standard calendar ranges), bypassing generic `strptime` format-string interpretation.
+#[inline]
+fn parse_canonical_iso8601_utc(input: &str) -> Option<(i64, i64, i64, i64, i64, i64)> {
+    let b = input.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let d = |i: usize| -> Option<i64> {
+        let c = b[i].wrapping_sub(b'0');
+        (c <= 9).then_some(i64::from(c))
+    };
+    let year = d(0)? * 1000 + d(1)? * 100 + d(2)? * 10 + d(3)?;
+    let month = d(5)? * 10 + d(6)?;
+    let day = d(8)? * 10 + d(9)?;
+    let hour = d(11)? * 10 + d(12)?;
+    let minute = d(14)? * 10 + d(15)?;
+    let second = d(17)? * 10 + d(18)?;
+    if year < 1900
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
 /// Builtin: fromdate / fromdateiso8601 -- jq defines both as `strptime("%Y-%m-%dT%H:%M:%SZ") | mktime` (#4967),
 /// so exactly that shape parses (and what [`parse_strptime`] accepts after it), where [`builtin_fromdate`]'s
 /// lenient ISO 8601 grammar stays yq's `to_unix`.
@@ -131277,14 +131588,17 @@ fn builtin_fromdateiso8601<W: Clone + AsRef<[u64]>>(
     const FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
     // #6324: the string reaches libc as a C string, as for `strptime`.
     let input = input.split('\0').next().unwrap_or_default();
-    let t = match parse_strptime(input, FORMAT) {
-        Ok((t, _)) => t,
-        Err(_) if optional => return QueryResult::None,
-        Err(_) => return QueryResult::Error(EvalError::strptime_no_match(input, FORMAT)),
+    let (year, month, day, hour, minute, second) = match parse_canonical_iso8601_utc(input) {
+        Some(parts) => parts,
+        None => match parse_strptime(input, FORMAT) {
+            Ok((t, _)) => (t.year, t.month, t.day, t.hour, t.minute, t.second),
+            Err(_) if optional => return QueryResult::None,
+            Err(_) => return QueryResult::Error(EvalError::strptime_no_match(input, FORMAT)),
+        },
     };
     // ...then `mktime`'s own conversion, `-1`, `-2` (#7722) and the dates before 1900 it refuses
     // included.
-    match jq_timegm_secs(t.year, t.month, t.day, t.hour, t.minute, t.second) {
+    match jq_timegm_secs(year, month, day, hour, minute, second) {
         Ok(Some(secs)) => QueryResult::Owned(OwnedValue::Float(secs as f64)),
         Ok(None) | Err(_) if optional => QueryResult::None,
         Ok(None) => QueryResult::Error(EvalError::new("invalid gmtime representation")),
