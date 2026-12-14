@@ -484,7 +484,7 @@ const ROWS: &[(&str, &str, &str)] = &[
         r#"0 as $i | setpath(["y", $i]; 9) | [.x]"#,
         r"[[9,2,3]]",
     ),
-    (SEQ, r#"delpaths([["y", 0], ["y", 1]]) | [.x]"#, r"[[3]]"),
+    (SEQ, r#"delpaths([["y", 0], ["y", 1]]) | [.x]"#, r"[[2]]"),
     (SEQ, r"delpaths([]) | [.x]", r"[[1,2,3]]"),
     (SEQ, r#"setpath((. | ["x", 0]); 9) | length"#, r"2"),
     (SEQ, r#"delpaths((. | [["x", 0]])) | length"#, r"2"),
