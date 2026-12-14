@@ -137,12 +137,6 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
         ),
         ("reduce range(28) as $i (0; [., .]) | numbers", "", "", 0),
         (
-            "reduce range(28) as $i (0; [., .]) | map(length)",
-            "[2,2]\n",
-            "",
-            0,
-        ),
-        (
             "reduce range(28) as $i (0; [., .]) | [.[] | 1]",
             "[1,1]\n",
             "",
@@ -214,6 +208,12 @@ fn deep_dags_past_the_budget_run_shared_7946() -> Result<()> {
     // #8514: plain `. as $x | [$x, ...]` fold steps are now answered directly off the owned tree
     // by the stream door (`Element::As`) with no bridge or shared run.
     let direct_fold_rows: &[Row] = &[
+        (
+            "reduce range(28) as $i (0; [., .]) | map(length)",
+            "[2,2]\n",
+            "",
+            0,
+        ),
         (
             "reduce range(28) as $i (0; . as $x | [$x, $x]) | length",
             "2\n",
@@ -311,15 +311,12 @@ fn stages_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
             "",
             0,
         ),
-        ("map_values(type)", "{\"b\":\"object\",\"a\":\"array\"}\n", "", 0),
-        ("to_entries | map(.key)", "[\"b\",\"a\"]\n", "", 0),
         ("[paths] | length", "68\n", "", 0),
         ("reduce .. as $y (0; . + 1)", "69\n", "", 0),
         (". as $x | [$x.b.b.b.z, $x.a[1]]", "[1.000,2]\n", "", 0),
         ("[.. | scalars] | unique", "[0,1.000,2,100000000000000000000,1E+1000,\"é\"]\n", "", 0),
         ("[.[] | keys]", "[[\"a\",\"b\"],[0,1]]\n", "", 0),
         ("del(.b) | keys", "[\"a\"]\n", "", 0),
-        ("tojson | length", "513\n", "", 0),
         ("[limit(3; .. | numbers)]", "[1.000,100000000000000000000,1E+1000]\n", "", 0),
         ("first(.. | strings)", "\"é\"\n", "", 0),
         ("[limit(2; .[])] | length", "2\n", "", 0),
@@ -334,7 +331,19 @@ fn stages_over_a_shared_value_answer_as_jq_7946() -> Result<()> {
         ("[.[] | debug | type]", "[\"object\",\"array\"]\n", "[\"DEBUG:\",{\"b\":{\"b\":{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},\"a\":[{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},0]},\"a\":[{\"b\":{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},\"a\":[{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},0]},1]}]\n[\"DEBUG:\",[{\"b\":{\"b\":{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},\"a\":[{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},0]},\"a\":[{\"b\":{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},\"a\":[{\"z\":1.000,\"a\":[100000000000000000000,1E+1000,\"é\"]},0]},1]},2]]\n", 0),
         (". as $x | [$__loc__.line, ($x | length)]", "[1,2]\n", "", 0),
     ];
-    check(rows, &format!("{DAG3} | "), Some("0"), true)
+    check(rows, &format!("{DAG3} | "), Some("0"), true)?;
+    // Answered directly off the owned tree without bridging or shared call-machine runs.
+    let direct_rows: &[Row] = &[
+        (
+            "map_values(type)",
+            "{\"b\":\"object\",\"a\":\"array\"}\n",
+            "",
+            0,
+        ),
+        ("to_entries | map(.key)", "[\"b\",\"a\"]\n", "", 0),
+        ("tojson | length", "513\n", "", 0),
+    ];
+    check(direct_rows, &format!("{DAG3} | "), Some("0"), false)
 }
 
 /// The type filters over a shared value that holds `null`, `true` and `false` as well, at budget

@@ -21594,15 +21594,24 @@ fn projection_peel<S: EvalSemantics>(
     let mut child = child;
     let mut rest = rest;
     while let [next, tail @ ..] = skip_identity_stages(rest) {
-        let read = !tail.is_empty() && matches!(next, Expr::Field(_) | Expr::Index { .. });
-        let Some(Ok(Some(stepped))) = read
-            .then(|| eval_owned_navigation::<S>(next, &child, optional))
-            .flatten()
-        else {
+        if tail.is_empty() {
             break;
-        };
-        child = stepped;
-        rest = tail;
+        }
+        let next_unwrapped = unwrap_paren(next);
+        if matches!(next_unwrapped, Expr::Field(_) | Expr::Index { .. }) {
+            let Some(Ok(Some(stepped))) =
+                eval_owned_navigation::<S>(next_unwrapped, &child, optional)
+            else {
+                break;
+            };
+            child = stepped;
+            rest = tail;
+        } else if let Some(stepped) = eval_owned_read_door_stage::<S>(next_unwrapped, &child) {
+            child = stepped;
+            rest = tail;
+        } else {
+            break;
+        }
     }
     Some(RestPipe::new(rest).run_owned::<S>(&child, optional, Reentry::REBUILT, sink))
 }
@@ -189962,8 +189971,8 @@ mod tests {
         };
         let constant = r#"try .[] catch "c""#;
         // #5675: `("c" | .)` never reads its input, so it is answered as a closed expression and
-        // pays no re-index either. The contrast is the same value behind stages no door answers.
-        let evaluated = r#"try .[] catch ("c" | explode | implode)"#;
+        // pays no re-index either. The contrast is the same value behind a stage no door answers.
+        let evaluated = r#"try .[] catch ("c" | indices("z") | "c")"#;
         assert_eq!(
             reindexes(&|| drop(pulled::<JqSemantics>(b"5", constant))),
             0
@@ -189976,7 +189985,7 @@ mod tests {
         assert!(reindexes(&|| drop(pushed::<JqSemantics>(b"5", evaluated, usize::MAX))) > 0);
         // #4280: the same for a `path(.[])` body.
         let constant = r#"try path(.[]) catch "c""#;
-        let evaluated = r#"try path(.[]) catch ("c" | explode | implode)"#;
+        let evaluated = r#"try path(.[]) catch ("c" | indices("z") | "c")"#;
         assert_eq!(
             reindexes(&|| drop(pulled::<JqSemantics>(b"5", constant))),
             0

@@ -68330,9 +68330,9 @@ mod tests {
         let (answer, reindexes) = run(r#"map(split(""))"#, br#"["ab"]"#);
         assert_eq!(answer, [r#"[["a","b"]]"#]);
         assert_eq!(reindexes, 0);
-        // Not answered here, so bridged as before: a computed separator, a value that is not a
-        // string, and the two-argument (regex) form.
-        assert!(run(r#"map(split("," + ""))"#, json).1 > 0);
+        // Computed separator is now also answered directly on owned strings; a non-string input
+        // and the two-argument (regex) form still bridge as before.
+        assert_eq!(run(r#"map(split("," + ""))"#, json).1, 0);
         assert!(run(r#"map(try split(",") catch 0)"#, b"[1]").1 > 0);
         assert!(run(r#"map(split(",";null))"#, br#"["a,b"]"#).1 > 0);
     }
@@ -68778,13 +68778,13 @@ mod tests {
             "[.[] | [., .] | .[0]?]",
             "[.[] | [., .] | .[0:1]]",
             "[.[] | [., .] | .[0:1]?]",
+            // Bare `.[]` streams directly over built containers without bridging.
+            "[.[] | {a: .} | .[]]",
         ] {
             assert_eq!(reindexes(filter), 0, "{filter} bridged");
         }
-        // A condition outside the pure grammar, a name outside the fast path's grammar and the
-        // document-sourced value keep the bridge.
+        // A condition outside the pure grammar and yq mode keep the bridge.
         assert!(reindexes("[.[] | {a: .} | select(.a > 1, .a < 0)]") > 0);
-        assert!(reindexes("[.[] | {a: .} | .[]]") > 0);
         // yq mode keeps the bridge: its containers carry node metadata and no storage identity.
         let json = b"[1,50,3]";
         let index = JsonIndex::build(json);
@@ -81492,14 +81492,11 @@ mod tests {
         let index = JsonIndex::build(json);
         let cursor = index.root(json);
         let result = eval_with_cursor(&crate::jq::parse("keys | .[]").unwrap(), cursor);
+        let want = OwnedValue::String("\u{FFFD}\u{FFFD}".to_string().into());
         match result {
-            GenericResult::ManyOwned(vs) => {
-                assert_eq!(
-                    vs,
-                    vec![OwnedValue::String("\u{FFFD}\u{FFFD}".to_string().into())]
-                );
-            }
-            other => panic!("expected ManyOwned([..]): {other:?}"),
+            GenericResult::Owned(v) => assert_eq!(v, want),
+            GenericResult::ManyOwned(vs) => assert_eq!(vs, vec![want]),
+            other => panic!("expected Owned or ManyOwned([..]): {other:?}"),
         }
     }
 
@@ -85206,8 +85203,8 @@ mod tests {
         assert!(answer.contains(r#""\"c\"""#), "{answer}");
         assert_eq!(constant, 0);
         // #5675: `("c" | .)` never reads its input and is answered as a closed expression, so it
-        // pays no re-index either. The contrast is the same value behind stages no door answers.
-        assert!(reindexes(r#"try .[] catch ("c" | explode | implode)"#).1 > 0);
+        // pays no re-index either. The contrast is the same value behind a stage no door answers.
+        assert!(reindexes(r#"try .[] catch ("c" | indices("z") | "c")"#).1 > 0);
     }
 
     /// #3477: what the `length` bypass does not answer keeps the bridge, and
