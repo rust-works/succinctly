@@ -353,6 +353,10 @@ pub enum BindOrigin {
         /// an update reached through the variable does not stand under the
         /// prefix an enclosing update installed.
         unplaced: bool,
+        /// The identity pipe's `META_*` node-metadata mask (#4696, #6973),
+        /// carried across yq `as` bindings so `$v | line`/`style`/`anchor`/
+        /// comments answer from the bound node as yq does.
+        meta: u8,
     },
 }
 

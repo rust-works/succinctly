@@ -196610,6 +196610,7 @@ mod tests {
                 root: 11,
                 navigated: false,
                 unplaced: false,
+                meta: 0,
             }),
             fold_share: false,
             detached_origin: None,
@@ -196793,6 +196794,7 @@ mod tests {
                 root: 1,
                 navigated,
                 unplaced: false,
+                meta: 0,
             }),
             fold_share: false,
             detached_origin: None,
@@ -197659,6 +197661,7 @@ mod tests {
             root,
             navigated: false,
             unplaced: false,
+            meta: 0,
         };
         let marker = |origin: Origin, node: Option<BindOrigin>| {
             Expr::TrackedVar(Rc::new(Tracked {
@@ -197712,6 +197715,7 @@ mod tests {
                 root: 5,
                 navigated: false,
                 unplaced: false,
+                meta: 0,
             }),
             fold_share: false,
             detached_origin: None,

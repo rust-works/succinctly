@@ -1571,7 +1571,6 @@ Without `--eval-all` nothing differs.
 The rows are pinned against yq v4.53.3 in `tests/yq_cli/i7179.rs`.
 
 Still different:
-- The origin of a comparison's boolean: `.k != 20 | fi` is `0 0 0 0 1 1 1 1 2 2 2 2` in yq, where it is `0` throughout here ([#6973](https://github.com/rust-works/succinctly/issues/6973)).
 - `and` and `or` under `--eval-all` cross the list too, with a short circuit on the left (`(.k and .k)` is nine `true` over three documents that have `k`, `(.k or .k)` is three), and are evaluated per document here.
 
 ### An arithmetic result keeps its left operand's origin under `--eval-all` ([#6969](https://github.com/rust-works/succinctly/issues/6969))
@@ -1581,15 +1580,13 @@ Each result had no origin, so they were all `0` (and `""`).
 A constructed left operand takes the origin of the context entry it was built for (`{"z":1} * .` is `0 0 1 1` too), and a number built from a read keeps it (`.x + 1`).
 A left operand that builds a fresh node, a literal or a builtin such as `length`, has none: `10 + .x | document_index` is `0` for every document in yq and here.
 A comparison's boolean is made from the left node in yq (`createBooleanCandidate`), so it keeps where a left *read* was (`.x == 1 | document_index` is `0 0 1 1`, and `file_index` follows), and has none when the left node is one of the list's own (`. == . | document_index` is all `0`); so do `!=` and the orderings, since #6973.
-A union left operand that mixes reads and literals is the one shape left (below).
+Origin is decided per left output (or surviving right output when the left is empty), so unions mixing reads and literals keep each output's own origin (`(.x, 7) + (10, 20) | document_index` and `(.x, 7) == 1 | document_index`).
 
-An arithmetic result keeps `EvaluateTogether` too, since #6973: yq's result is a copy of its left node (`lhs.Copy()`), so a left operand that is the list's own node passes its flag on, whatever the result is (a map merge, an array concat or a sum: `. * {"z":1} | [.]` and `. + 1 | [.]` are one array of every result), and a following binary stage crosses the whole list of results (`(. * {"z":1}) | . + {"w":2}` is 16 results over two documents).
-A left operand that navigated or built its node has none (`.x + 1 | [.]` and `{"q":1} + . | [.]` are one array per result), and a comparison's boolean is a node of its own.
-27 rows are pinned against yq v4.53.3 in `tests/yq_cli/i6973.rs`.
+An arithmetic result keeps `EvaluateTogether`, source `line`/`column`, and structural `key`/`path`/`parent` too, since #6973: yq's result is a copy of its left node (`lhs.Copy()`), so a left operand that is the list's own node passes its flag and position on, whatever the result is (a map merge, an array concat or a sum: `. * {"z":1} | [.]`, `. * {"z":1} | line`, `. + 1 | [.]`, and `.x * 2 | [line, column, key, path]`), and a following binary stage crosses the whole list of results (`(. * {"z":1}) | . + {"w":2}` is 16 results over two documents).
+A left operand that navigated or built its node has no `EvaluateTogether` flag (`.x + 1 | [.]` and `{"q":1} + . | [.]` are one array per result), and a comparison's boolean is a node of its own that keeps the left node's `key`, `path`, and `parent` while zeroing `line` and `column` (`.x == 1 | [line, column, key, path]` is `[0,0,"x",["x"]]`).
+Pinned against yq v4.53.3 in `tests/yq_cli/i6973.rs`.
 
 Not covered here ([#6973](https://github.com/rust-works/succinctly/issues/6973)):
-- A union as the left operand that mixes reads and literals (`(.x, 7) + (10,20)`): yq gives each node its own origin, and this decides it per operand, so the reads lose theirs (as before #6969).
-- `line` of a computed result is `0` here; yq keeps its left operand's line.
 - `. as $d | $d * {"z":1}` is four results in yq and two here.
 
 ### `SRC as $x ireduce (INIT; UPDATE)` and `{}` under `--eval-all` read the whole document list ([#2427](https://github.com/rust-works/succinctly/issues/2427))
