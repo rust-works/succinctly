@@ -7478,10 +7478,12 @@ fn yq_cursor_to_json_result<S: EvalSemantics, V: DocumentValue>(
         return None;
     }
     let c = cursor.filter(|c| c.may_have_merge_keys())?;
-    // Materialize once first so complex-key display collisions (#2519, #3467), depth limits, and
-    // scalar decode errors still raise identically to `to_owned_with_cursor` before streaming.
+    // STYLE-0012: returns `Option<GenericResult<V>>` (so `owned_or_suppress!` does not fit) and
+    // routes materialization errors through `suppresses(&e, optional)` so complex-key display
+    // collisions (#2519, #3467), depth limits, and scalar decode errors raise identically to
+    // `to_owned_with_cursor` before streaming.
     if let Err(e) = to_owned_cursor::<S, _>(c) {
-        return Some(if optional && !e.is_decode_failure() {
+        return Some(if suppresses(&e, optional) {
             GenericResult::None
         } else {
             GenericResult::Error(e)
@@ -7501,7 +7503,7 @@ fn yq_cursor_to_json_result<S: EvalSemantics, V: DocumentValue>(
             Some(GenericResult::Owned(OwnedValue::String(text.into())))
         }
         Err(crate::jq::stream::StreamFailure::Decode(e)) => {
-            if optional && !e.is_decode_failure() {
+            if suppresses(&e, optional) {
                 Some(GenericResult::None)
             } else {
                 Some(GenericResult::Error(e))
