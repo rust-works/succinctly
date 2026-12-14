@@ -1099,6 +1099,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         self.explicit_tag()
     }
 
+    /// Whether this cursor sits on a non-alias YAML plain scalar whose source text
+    /// (after any leading `&anchor` / `!` properties) begins with `<<` (#8740).
+    fn is_plain_merge_scalar(&self) -> bool {
+        false
+    }
+
     /// For a YAML mapping holding at least one foldable alias-based `<<: *anchor` (or
     /// `<<: [*a, *b]`) merge key, returns the raw merge layout needed to fold it back on YAML
     /// output (#8721). Returns `None` for non-YAML cursors, non-mappings, and mappings with no

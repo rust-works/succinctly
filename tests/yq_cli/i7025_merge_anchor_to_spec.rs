@@ -490,8 +490,9 @@ fn spec_flag_takes_a_go_bool_after_equals_7025() -> Result<()> {
     Ok(())
 }
 
-/// A quoted `"<<"` is a merge key in yq's default reading and an ordinary string key under the flag
-/// (yq tests the key's tag there): `.t` keeps the entry and `.t[]` yields the mapping it names.
+/// Under `--yaml-fix-merge-anchor-to-spec`, a quoted `"<<"` stays an ordinary string key in `-o=json`
+/// and `explode(.)` as well as traversal (whereas yq's default `-o=json` and `explode(.)` still
+/// expand or drop `"<<"` by key text, #8740): `.t` keeps the entry and `.t[]` yields the mapping it names.
 #[rustfmt::skip]
 const QUOTED_ROWS: &[(&str, &str, &str, i32)] = &[
     (".t", "json", "{\n  \"<<\": {\n    \"x\": 1\n  },\n  \"y\": 2\n}\n", 0),

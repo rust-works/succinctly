@@ -822,19 +822,20 @@ fn test_soundness_redecl_sort_keys_and_metadata_writes_8721() -> Result<()> {
             "x: &c\n  r: hello\ny:\n  r: 'hello'\n  i: 2\n",
             "{\"x\":{\"r\":\"hello\"},\"y\":{\"r\":\"hello\",\"i\":2}}\n",
         ),
-        // Quoted `"<<": *c` and `!!str <<: *c` decline folding rather than rewriting as `!!merge`.
+        // Quoted `"<<": *c` and `!!str <<: *c` are ordinary string keys (#8740), not `!!merge`
+        // keys, so writes preserve their spelling and alias rather than expanding or rewriting.
         (
             QUOTED_MERGE,
             ".y.i = 3",
             &[][..],
-            "x: &c\n  r: 1\ny:\n  r: 1\n  i: 3\n",
+            "x: &c\n  r: 1\ny:\n  \"<<\": *c\n  i: 3\n",
             "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":3}}\n",
         ),
         (
             STR_TAG_MERGE,
             ".y.i = 3",
             &[][..],
-            "x: &c\n  r: 1\ny:\n  r: 1\n  i: 3\n",
+            "x: &c\n  r: 1\ny:\n  !!str <<: *c\n  i: 3\n",
             "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":3}}\n",
         ),
         // Per-item comments on sequence `<<:` decline folding rather than silently dropping them.

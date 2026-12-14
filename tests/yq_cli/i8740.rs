@@ -1,0 +1,446 @@
+//! #8740: a quoted `"<<"`, `'<<'`, block-scalar `<<`, or `!!str <<` mapping key is an ordinary
+//! string key across lookups, iteration, `keys`, owned materialization, writes, `-i`, `-P`,
+//! `--sort-keys`, and `del`, matching pinned yq v4.53.3. Default-mode `-o=json` and `explode`
+//! still expand or drop `"<<"` by key text as yq does, while `--yaml-fix-merge-anchor-to-spec`
+//! keeps it as a string key everywhere.
+
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+use crate::{run_yq_file, run_yq_stdin, run_yq_stdin_with_stderr};
+
+const JSON: &[&str] = &["-o=json", "-I=0"];
+const SPEC: &[&str] = &["--yaml-fix-merge-anchor-to-spec"];
+const SPEC_JSON: &[&str] = &["--yaml-fix-merge-anchor-to-spec", "-o=json", "-I=0"];
+
+const SPELLINGS: [&str; 3] = ["\"<<\"", "'<<'", "!!str <<"];
+
+#[test]
+fn scalar_under_quoted_or_str_merge_key_reads_and_writes_as_string_8740() -> Result<()> {
+    for spelled in SPELLINGS {
+        let doc = format!("{spelled}: shl\n\">>\": shr\n");
+        for (filter, args, want) in [
+            (r#".["<<"]"#, &[][..], "shl\n"),
+            (".[]", &[][..], "shl\nshr\n"),
+            ("keys", JSON, "[\"<<\",\">>\"]\n"),
+            (".", &[][..], doc.as_str()),
+            (".", JSON, "{\">>\":\"shr\"}\n"),
+            (".", SPEC_JSON, "{\"<<\":\"shl\",\">>\":\"shr\"}\n"),
+            ("explode(.)", &[][..], "\">>\": shr\n"),
+            ("explode(.)", JSON, "{\">>\":\"shr\"}\n"),
+            (r#"del(.["<<"])"#, &[][..], "\">>\": shr\n"),
+            (".", &["-P"][..], "\"<<\": shl\n'>>': shr\n"),
+        ] {
+            let (out, code) = run_yq_stdin(filter, &doc, args)?;
+            assert_eq!(
+                (out.as_str(), code),
+                (want, 0),
+                "{filter} {args:?} over {doc:?}"
+            );
+        }
+        let (out, code) = run_yq_stdin(r#".[">>"] = "x""#, &doc, &[])?;
+        assert_eq!(
+            (out.as_str(), code),
+            (format!("{spelled}: shl\n\">>\": x\n").as_str(), 0),
+            "write over {doc:?}"
+        );
+    }
+
+    // Block-scalar `<<` key (`? |-`) is also a string key and stays quoted after a sibling write.
+    let block = "? |-\n  <<\n: shl\nb: 2\n";
+    for (filter, args, want) in [
+        (r#".["<<"]"#, &[][..], "shl\n"),
+        (".[]", &[][..], "shl\n2\n"),
+        ("keys", JSON, "[\"<<\",\"b\"]\n"),
+        (".b = 3", &[][..], "\"<<\": shl\nb: 3\n"),
+        (".", JSON, "{\"b\":2}\n"),
+        (".", SPEC_JSON, "{\"<<\":\"shl\",\"b\":2}\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, block, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_mapping_under_quoted_merge_key_stays_unexpanded_on_reads_and_writes_8740() -> Result<()> {
+    for spelled in SPELLINGS {
+        let doc = format!("{spelled}: {{a: 1}}\nb: 2\n");
+        let want_b3 = format!("{spelled}: {{a: 1}}\nb: 3\n");
+        let want_a9 = format!("{spelled}: {{a: 1}}\nb: 2\na: 9\n");
+        let want_lt_a5 = format!("{spelled}: {{a: 5}}\nb: 2\n");
+        let want_pick = format!("{spelled}: {{a: 1}}\n");
+        for (filter, args, want) in [
+            (".a", JSON, "null\n"),
+            (r#".["<<"]"#, JSON, "{\"a\":1}\n"),
+            (".[]", JSON, "{\"a\":1}\n2\n"),
+            ("keys", JSON, "[\"<<\",\"b\"]\n"),
+            (r#"pick(["<<"])"#, &[][..], want_pick.as_str()),
+            (r#"omit(["<<"])"#, &[][..], "b: 2\n"),
+            (".b = 3", &[][..], want_b3.as_str()),
+            (".a = 9", &[][..], want_a9.as_str()),
+            (r#".["<<"].a = 5"#, &[][..], want_lt_a5.as_str()),
+            (r#"del(.["<<"])"#, &[][..], "b: 2\n"),
+            (".b = 3", &["-P"][..], "\"<<\":\n  a: 1\nb: 3\n"),
+            (".", JSON, "{\"b\":2}\n"),
+            (".", &["-P", "-o=json", "-I=0"][..], "{\"b\":2}\n"),
+            (".b = 3", JSON, "{\"b\":3}\n"),
+            ("explode(.)", &[][..], "b: 2\n"),
+            ("explode(.)", JSON, "{\"b\":2}\n"),
+            (".", SPEC_JSON, "{\"<<\":{\"a\":1},\"b\":2}\n"),
+            ("explode(.)", SPEC_JSON, "{\"<<\":{\"a\":1},\"b\":2}\n"),
+        ] {
+            let (out, code) = run_yq_stdin(filter, &doc, args)?;
+            assert_eq!(
+                (out.as_str(), code),
+                (want, 0),
+                "{filter} {args:?} over {doc:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn aliased_mapping_under_quoted_merge_key_and_trap1_sync_8740() -> Result<()> {
+    for spelled in SPELLINGS {
+        let doc = format!("x: &x {{a: 1}}\nm:\n  {spelled}: *x\n  b: 2\n");
+        let want_ma5 = format!("x: &x {{a: 1}}\nm:\n  {spelled}: *x\n  b: 2\n  a: 5\n");
+        let want_mb3 = format!("x: &x {{a: 1}}\nm:\n  {spelled}: *x\n  b: 3\n");
+        let want_xa5 = format!("x: &x {{a: 5}}\nm:\n  {spelled}: *x\n  b: 2\n");
+        for (filter, args, want) in [
+            (".m.a", JSON, "null\n"),
+            (r#".m["<<"]"#, JSON, "{\"a\":1}\n"),
+            (".m[]", JSON, "{\"a\":1}\n2\n"),
+            (".m | keys", JSON, "[\"<<\",\"b\"]\n"),
+            (r#".m | has("<<")"#, JSON, "true\n"),
+            (r#".m | has("a")"#, JSON, "false\n"),
+            (r#".m | omit(["<<"])"#, JSON, "{\"b\":2}\n"),
+            (".m.a = 5", &[][..], want_ma5.as_str()),
+            (
+                ".m.a = 5",
+                JSON,
+                "{\"x\":{\"a\":1},\"m\":{\"b\":2,\"a\":5}}\n",
+            ),
+            (".m.b = 3", &[][..], want_mb3.as_str()),
+            (
+                ".m.b = 3",
+                JSON,
+                "{\"x\":{\"a\":1},\"m\":{\"a\":1,\"b\":3}}\n",
+            ),
+            // Trap #1: mutating the anchor `.x.a = 5` keeps `m`'s `"<<"` alias synced in both
+            // YAML and JSON output.
+            (".x.a = 5", &[][..], want_xa5.as_str()),
+            (
+                ".x.a = 5",
+                JSON,
+                "{\"x\":{\"a\":5},\"m\":{\"a\":5,\"b\":2}}\n",
+            ),
+            (
+                ".x.a = 5",
+                SPEC_JSON,
+                "{\"x\":{\"a\":5},\"m\":{\"<<\":{\"a\":5},\"b\":2}}\n",
+            ),
+            // Writing through `.m["<<"].a = 5` mutates `&x` and keeps the key quoted / tagged.
+            (r#".m["<<"].a = 5"#, &[][..], want_xa5.as_str()),
+            (
+                r#".m["<<"].a = 5"#,
+                JSON,
+                "{\"x\":{\"a\":5},\"m\":{\"a\":5,\"b\":2}}\n",
+            ),
+            ("del(.m.a)", &[][..], doc.as_str()),
+            (r#"del(.m["<<"])"#, &[][..], "x: &x {a: 1}\nm:\n  b: 2\n"),
+            (
+                ".m.b = 3",
+                &["-P"][..],
+                "x: &x\n  a: 1\nm:\n  \"<<\": *x\n  b: 3\n",
+            ),
+            // Default-mode JSON output and `explode` still expand quoted `"<<": *x` as yq does.
+            (".", JSON, "{\"x\":{\"a\":1},\"m\":{\"a\":1,\"b\":2}}\n"),
+            ("explode(.)", &[][..], "x: {a: 1}\nm:\n  a: 1\n  b: 2\n"),
+            (
+                "explode(.)",
+                JSON,
+                "{\"x\":{\"a\":1},\"m\":{\"a\":1,\"b\":2}}\n",
+            ),
+            ("explode(.m)", &[][..], "x: &x {a: 1}\nm:\n  a: 1\n  b: 2\n"),
+            ("explode(.) | .m", JSON, "{\"a\":1,\"b\":2}\n"),
+            // `--yaml-fix-merge-anchor-to-spec` keeps `"<<"` as a string key in JSON and `explode`.
+            (
+                ".",
+                SPEC_JSON,
+                "{\"x\":{\"a\":1},\"m\":{\"<<\":{\"a\":1},\"b\":2}}\n",
+            ),
+            (
+                "explode(.)",
+                SPEC_JSON,
+                "{\"x\":{\"a\":1},\"m\":{\"<<\":{\"a\":1},\"b\":2}}\n",
+            ),
+        ] {
+            let (out, code) = run_yq_stdin(filter, &doc, args)?;
+            assert_eq!(
+                (out.as_str(), code),
+                (want, 0),
+                "{filter} {args:?} over {doc:?}"
+            );
+        }
+    }
+
+    // Single-entry `m: {"<<": *x}` (flow mapping), plus `-i` in-place write, `explode` under
+    // `--yaml-fix-merge-anchor-to-spec`, and `--sort-keys`.
+    let flow = "x: &x {a: 1}\nm: {\"<<\": *x}\n";
+    let (out, code) = run_yq_stdin(".m.a = 5", flow, &[])?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("x: &x {a: 1}\nm: {\"<<\": *x, a: 5}\n", 0)
+    );
+    let (out, code) = run_yq_stdin(".x.a = 5", flow, &[])?;
+    assert_eq!((out.as_str(), code), ("x: &x {a: 5}\nm: {\"<<\": *x}\n", 0));
+    let (out, code) = run_yq_stdin(".x.a = 5", flow, JSON)?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("{\"x\":{\"a\":5},\"m\":{\"a\":5}}\n", 0)
+    );
+    let (out, code) = run_yq_stdin("explode(.)", flow, SPEC)?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("x: {a: 1}\nm: {\"<<\": {a: 1}}\n", 0)
+    );
+
+    let file = NamedTempFile::new()?;
+    std::fs::write(file.path(), flow)?;
+    let path = file.path().to_str().expect("temp path is utf-8");
+    let (out, code) = run_yq_file(".x.a = 5", path, &["-i"])?;
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert_eq!(
+        std::fs::read_to_string(file.path())?,
+        "x: &x {a: 5}\nm: {\"<<\": *x}\n"
+    );
+
+    // Anchor `a` sorts before `m`, so `*a` stays sound under `--sort-keys` and `"<<" < "b"`.
+    let unsorted = "a: &a {k: 1}\nm:\n  b: 2\n  \"<<\": *a\n";
+    let (out, code) = run_yq_stdin(".m.b = 3", unsorted, &["--sort-keys"])?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("a: &a {k: 1}\nm:\n  \"<<\": *a\n  b: 3\n", 0)
+    );
+    Ok(())
+}
+
+/// Trap #2: a merge source holding a quoted `"<<"` key (`p: &p {"<<": [1], c: 9}`, `m: {<<: *p}`).
+/// `del(.m["<<"])` deletes `m`'s own merge key without touching `p`, while `.m.c` / `del(.m.c)`
+/// still traverse through `m`'s real merge key into `p`.
+#[test]
+fn merge_source_holding_quoted_merge_key_trap2_8740() -> Result<()> {
+    let doc = "p: &p {\"<<\": [1], c: 9}\nm: {<<: *p}\n";
+    for (filter, args, want) in [
+        (r#".m["<<"]"#, &[][..], "{\"<<\": [1], c: 9}\n"),
+        (r#".m["<<"]"#, SPEC_JSON, "{\"<<\":[1],\"c\":9}\n"),
+        (r#".m["<<"]["<<"]"#, JSON, "[1]\n"),
+        (".m.c", JSON, "9\n"),
+        (".m[]", JSON, "[1]\n9\n"),
+        (
+            r#"del(.m["<<"])"#,
+            &[][..],
+            "p: &p {\"<<\": [1], c: 9}\nm: {}\n",
+        ),
+        (
+            r#"delpaths([["m", "<<"]])"#,
+            &[][..],
+            "p: &p {\"<<\": [1], c: 9}\nm: {}\n",
+        ),
+        (
+            r#"(.m) |= del(.["<<"])"#,
+            &[][..],
+            "p: &p {\"<<\": [1], c: 9}\nm: {}\n",
+        ),
+        (
+            "del(.m.c)",
+            &[][..],
+            "p: &p {\"<<\": [1]}\nm: {!!merge <<: *p}\n",
+        ),
+        (
+            ".m.c = 5",
+            &[][..],
+            "p: &p {\"<<\": [1], c: 5}\nm: {!!merge <<: *p}\n",
+        ),
+        (
+            r#".p["<<"][0] = 2"#,
+            &[][..],
+            "p: &p {\"<<\": [2], c: 9}\nm: {!!merge <<: *p}\n",
+        ),
+        (".", JSON, "{\"p\":{\"c\":9},\"m\":{\"c\":9}}\n"),
+        ("explode(.)", &[][..], "p: {c: 9}\nm: {c: 9}\n"),
+        ("explode(.)", JSON, "{\"p\":{\"c\":9},\"m\":{\"c\":9}}\n"),
+        (
+            ".",
+            SPEC_JSON,
+            "{\"p\":{\"<<\":[1],\"c\":9},\"m\":{\"c\":9}}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
+
+    // Quoted `"<<"` inside a merge source does not merge transitively into `.m.a`.
+    let nested = "x: &x {a: 1}\np: &p {\"<<\": *x, c: 9}\nm: {<<: *p}\n";
+    let (out, code) = run_yq_stdin(".m.a", nested, JSON)?;
+    assert_eq!((out.as_str(), code), ("null\n", 0));
+    let (out, code) = run_yq_stdin(".m[]", nested, JSON)?;
+    assert_eq!((out.as_str(), code), ("{\"a\":1}\n9\n", 0));
+    Ok(())
+}
+
+/// Trap #3: creating or writing a literal `"<<"` key never emits unquoted `<<:` (which would read
+/// back as a `!!merge` key).
+#[test]
+fn written_or_computed_merge_spelled_key_stays_quoted_trap3_8740() -> Result<()> {
+    for (doc, filter, want) in [
+        (
+            "m: {b: 2}\n",
+            r#".m["<<"].a = 5"#,
+            "m: {b: 2, \"<<\": {a: 5}}\n",
+        ),
+        (
+            "m: {b: 2}\n",
+            r#".m.b = 3 | .m["<<"].a = 5"#,
+            "m: {b: 3, \"<<\": {a: 5}}\n",
+        ),
+        ("a: 1\n", r#".["<<"] = 2"#, "a: 1\n\"<<\": 2\n"),
+        ("null\n", r#"[{"<<": 1}][]"#, "\"<<\": 1\n"),
+        (
+            "x: &x {a: 1}\nm: {<<: *x, b: 2}\n",
+            r#"del(.m["<<"]) | .m["<<"] = 5"#,
+            "x: &x {a: 1}\nm: {b: 2, \"<<\": 5}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} over {doc:?}");
+        // Round-trip read confirms the emitted key reads back as a string key, not a merge.
+        let (keys_out, keys_code) = run_yq_stdin(
+            r#".. | select(type == "!!map") | select(has("<<")) | .["<<"]"#,
+            &out,
+            JSON,
+        )?;
+        assert_eq!(keys_code, 0, "round-trip failed for {out:?}");
+        assert!(
+            !keys_out.trim().is_empty(),
+            "key lost on round-trip: {out:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Plain `<<`, `!!merge <<`, and `!!merge "<<"` still merge, and default-mode `-o=json` / `explode`
+/// still refuse an alias to a non-mapping under `"<<"` while `--yaml-fix-merge-anchor-to-spec`
+/// accepts it.
+#[test]
+fn plain_merge_keys_and_json_scalar_alias_refusal_8740() -> Result<()> {
+    for key in ["<<", "!!merge <<", "!!merge \"<<\""] {
+        let doc = format!("x: &x {{a: 1}}\nm:\n  {key}: *x\n  b: 2\n");
+        for (filter, want) in [(".m.a", "1\n"), (".m[]", "1\n2\n")] {
+            let (out, code) = run_yq_stdin(filter, &doc, JSON)?;
+            assert_eq!((out.as_str(), code), (want, 0), "{filter} over {doc:?}");
+        }
+    }
+
+    let bad_alias = "x: &x 1\na: {y: {\"<<\": *x}}\n";
+    let (out, err, code) = run_yq_stdin_with_stderr(".a", bad_alias, JSON)?;
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains("!!int"), "{err}");
+
+    let (out, code) = run_yq_stdin(".a", bad_alias, SPEC_JSON)?;
+    assert_eq!((out.as_str(), code), ("{\"y\":{\"<<\":1}}\n", 0));
+
+    for (bad_write, want_tag) in [
+        ("x: &x 1\nm: {\"<<\": *x, b: 2}\n", "!!int"),
+        ("x: &x \"5\"\nm: {\"<<\": *x, b: 2}\n", "!!str"),
+        ("x: &x !foo 5\nm: {\"<<\": *x, b: 2}\n", "!foo"),
+    ] {
+        for (filter, args) in [(".m.b = 3", JSON), ("explode(.)", &[][..])] {
+            let (out, err, code) = run_yq_stdin_with_stderr(filter, bad_write, args)?;
+            assert_eq!(
+                (out.as_str(), code),
+                ("", 1),
+                "{filter} {args:?} over {bad_write:?}: {err}"
+            );
+            assert!(
+                err.contains(want_tag),
+                "expected {want_tag} in {err:?} for {filter} {args:?} over {bad_write:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Anchored (`&k <<: 1`) and non-specific-tagged (`! <<: 1`) plain merge keys stay plain merge
+/// keys across sibling writes, while anchored/non-specific-tagged quoted `"<<"` keys stay quoted
+/// string keys.
+#[test]
+fn anchored_and_non_specific_tag_merge_keys_preserve_kind_8740() -> Result<()> {
+    for (doc, want_write, want_keys) in [
+        ("&k <<: 1\nb: 2\n", "&k <<: 1\nb: 3\n", "[\"b\"]\n"),
+        ("! <<: 1\nb: 2\n", "<<: 1\nb: 3\n", "[\"b\"]\n"),
+        (
+            "&k \"<<\": 1\nb: 2\n",
+            "&k \"<<\": 1\nb: 3\n",
+            "[\"<<\",\"b\"]\n",
+        ),
+        (
+            "! \"<<\": 1\nb: 2\n",
+            "\"<<\": 1\nb: 3\n",
+            "[\"<<\",\"b\"]\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(".b = 3", doc, &[])?;
+        assert_eq!((out.as_str(), code), (want_write, 0), "write over {doc:?}");
+        let (keys_out, keys_code) = run_yq_stdin("keys", &out, JSON)?;
+        assert_eq!(
+            (keys_out.as_str(), keys_code),
+            (want_keys, 0),
+            "round-trip keys over {out:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Default-mode `explode(.)` and owned `-o=json` still expand or drop quoted `"<<"` keys when the
+/// mapping also holds duplicate-key shadows.
+#[test]
+fn shadow_bearing_mappings_explode_and_json_quoted_merge_key_8740() -> Result<()> {
+    for (doc, filter, args, want) in [
+        ("\"<<\": 1\n\"<<\": 2\n", "explode(.)", &[][..], "{}\n"),
+        (
+            "x: &x {c: 3}\na: 1\na: 2\n\"<<\": *x\n",
+            "explode(.)",
+            &[][..],
+            "x: {c: 3}\na: 2\nc: 3\n",
+        ),
+        (
+            "x: &x {c: 3}\na: 1\na: 2\n\"<<\": *x\n",
+            ".x.c = 4",
+            JSON,
+            "{\"x\":{\"c\":4},\"a\":2,\"c\":4}\n",
+        ),
+        (
+            "x: &x {a: 9, c: 3}\na: 1\n\"<<\": *x\na: 2\n",
+            "explode(.)",
+            &[][..],
+            "x: {a: 9, c: 3}\nc: 3\na: 2\n",
+        ),
+        (
+            "x: &x {c: 3}\na: 1\nb: 2\na: 3\n\"<<\": *x\n",
+            "explode(.)",
+            &[][..],
+            "x: {c: 3}\nb: 2\na: 3\nc: 3\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(
+            (out.as_str(), code),
+            (want, 0),
+            "{filter} {args:?} over {doc:?}"
+        );
+    }
+    Ok(())
+}

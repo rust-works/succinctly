@@ -3600,14 +3600,14 @@ pub(crate) fn plain_merge_tag<C: DocumentCursor, V: DocumentValue>(
     cursor: &C,
     value: &V,
 ) -> Option<&'static str> {
-    let pos = cursor.text_position()?;
-    if cursor.doc_text().get(pos..pos + 2) != Some(b"<<".as_slice()) {
-        return None;
-    }
-    // Text that starts with `<<` and decodes to exactly `<<` is the plain scalar `<<`: a quoted one
-    // starts with its quote, and a block mapping whose first key is `<<` starts at the same byte
-    // but is no string. An alias resolves to its anchor's node, which is not this one.
-    (!cursor.is_alias() && value.as_str().as_deref() == Some("<<")).then_some("!!merge")
+    // Source text after any leading `&anchor`/`!` properties that starts with `<<` and decodes to
+    // `"<<"` with no explicit tag is an untagged plain `<<` merge scalar (#8740): quoted `"<<"` /
+    // `'<<'` starts with its quote, block scalars start with `|`/`>`, `!!str <<` carries an explicit
+    // tag, a mapping whose first key is `<<` is not a string, and an alias resolves to its target.
+    (cursor.is_plain_merge_scalar()
+        && cursor.explicit_tag_of_non_alias().is_none()
+        && value.as_str().as_deref() == Some("<<"))
+    .then_some("!!merge")
 }
 
 /// Which YAML anchor/alias syntax a node carried in the source document
@@ -4433,6 +4433,13 @@ pub struct KeyMeta {
 /// (`yq -P` keeps `"1": 3`, where a plain key `1: 3` is an integer).
 pub const KEY_STYLE_STRING: &str = "string";
 
+/// The key style for an untagged plain `<<` merge key carried into a `CommentTree` (#8740).
+///
+/// Distinct from `""` (a computed or newly written `"<<"` key, which is an ordinary string and
+/// must be written quoted as `"<<":` so it does not read back as a merge key) and from
+/// [`KEY_STYLE_STRING`] (a quoted or block-scalar `"<<"` key).
+pub const KEY_STYLE_PLAIN_MERGE: &str = "plain-merge";
+
 /// The value style for a string whose quoting `-P` stripped (#3614), or whose `-p props` transcode
 /// recorded a quoting yq's node does not have (#7031).
 ///
@@ -4508,7 +4515,8 @@ impl KeyMeta {
         shadows: Vec<CommentTree>,
     ) -> Option<Self> {
         let style = match style {
-            "single" | "double" | KEY_STYLE_STRING => style,
+            "single" | "double" | KEY_STYLE_STRING | KEY_STYLE_PLAIN_MERGE => style,
+            "literal" | "folded" => KEY_STYLE_STRING,
             _ => "",
         };
         if comment.is_none()
@@ -4578,6 +4586,21 @@ impl KeyMeta {
         )
     }
 
+    /// This entry with its declared `&anchor`, `*alias`, and shadow leaves dropped (when copying a
+    /// merged source's key during default-mode `explode`, #8740). `None` once nothing is left.
+    #[must_use]
+    pub fn without_anchor_and_alias(&self) -> Option<Self> {
+        Self::with_shadows(
+            self.comment.clone(),
+            self.value_absent,
+            self.style,
+            None,
+            self.tag.clone(),
+            None,
+            Vec::new(),
+        )
+    }
+
     /// Whether the source quoted this key ([`is_quoted_string_style`]).
     pub fn is_quoted(&self) -> bool {
         is_quoted_string_style(self.style)
@@ -4608,7 +4631,9 @@ impl KeyMeta {
             })
             .map(str::to_string);
         Self {
-            style: if self.style.is_empty() && !was_str {
+            style: if self.style == KEY_STYLE_PLAIN_MERGE {
+                KEY_STYLE_PLAIN_MERGE
+            } else if self.style.is_empty() && !was_str {
                 ""
             } else {
                 KEY_STYLE_STRING
@@ -5533,10 +5558,25 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             };
             // #5813: an alias key has no quoting of its own; the anchor's node holds it, and
             // `*a : 1` printed as its text (`"true": 1`) must still read back as a string.
+            // #8740: an untagged plain `<<` merge key (or a copied `!!merge <<` under an alias)
+            // carries `KEY_STYLE_PLAIN_MERGE`, so plain/computed `"<<"` keys without that marker
+            // can always be written quoted (`"<<":`).
             let key_style = if key_alias.is_some() {
                 key_cursor.alias_target_style()
             } else {
-                kept_style(&key_cursor, KEY_STYLE_STRING)
+                let style = kept_style(&key_cursor, KEY_STYLE_STRING);
+                if style.is_empty()
+                    && key_tag.is_none()
+                    && (plain_merge_tag(&key_cursor, &key_value).is_some()
+                        || (field_under_alias
+                            && key_value.as_str().as_deref() == Some("<<")
+                            && DocumentCursor::explicit_tag_of_non_alias(&key_cursor)
+                                .is_some_and(crate::yaml::is_merge_tag)))
+                {
+                    KEY_STYLE_PLAIN_MERGE
+                } else {
+                    style
+                }
             };
             if let Some(meta) = KeyMeta::with_alias(
                 key_comment,

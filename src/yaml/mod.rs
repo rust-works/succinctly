@@ -112,7 +112,6 @@ pub(crate) fn is_seq_indicator_next_at(text: &[u8], pos: usize) -> bool {
 }
 
 pub(crate) use light::is_blank_line;
-pub(crate) use light::reported_tag;
 
 /// Whether a header line (without its line break) is a `%YAML` directive indented by blanks, which yq's header slurp
 /// keeps and go-yaml then reads as a comment: yq prints it as `# ` and the line (#6408). The one definition for the
@@ -464,7 +463,6 @@ pub use error::YamlError;
 pub use index::YamlIndex;
 #[doc(hidden)] // shared with the `succinctly yq` DOM writer; not a supported API
 pub use light::deeper_yaml_indent;
-pub use light::set_merge_anchor_to_spec;
 #[doc(hidden)] // held by the `succinctly yq` runner; not a supported API
 pub use light::JsonResultRun;
 pub use light::{collect_merge_info, collect_merged_members};
@@ -475,6 +473,9 @@ pub use light::{
 };
 #[doc(hidden)]
 pub use light::{holds_spelled_scalars, may_hold_merge_keys};
+#[doc(hidden)] // shared with the `succinctly yq` DOM writer; not a supported API
+pub use light::{is_merge_tag, reported_tag};
+pub use light::{merge_anchor_to_spec, set_merge_anchor_to_spec};
 pub use locate::{locate_offset, locate_offset_detailed, LocateResult};
 #[cfg(feature = "std")]
 pub use parser::note_front_matter_read_as_text;

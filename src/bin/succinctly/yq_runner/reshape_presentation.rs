@@ -12,7 +12,8 @@ use succinctly::jq::document::{
     DistinctKeyCursors, DocumentCursor, DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
-    to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_STRING,
+    to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE,
+    KEY_STYLE_STRING,
 };
 use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
 use succinctly::jq::{
@@ -1340,10 +1341,17 @@ fn trace_at_depth(
                         // its `&anchor` rides along (`key: &k key`, #2598), and so
                         // does an alias used as the key (`key: *a`, #5469).
                         // And its explicit tag (`!foo q`, #5469), as the `keys` writers give it.
-                        let mut key_meta =
-                            NodeMeta::from_comment_and_style(None, tree.key_style(key)).with_tag(
+                        let raw_style = tree.key_style(key);
+                        let (entry_style, fallback_tag) = if raw_style == KEY_STYLE_PLAIN_MERGE {
+                            ("", Some("!!merge"))
+                        } else {
+                            (raw_style, None)
+                        };
+                        let mut key_meta = NodeMeta::from_comment_and_style(None, entry_style)
+                            .with_tag(
                                 tree.key_tag(key)
                                     .filter(|t| !succinctly::yaml::is_non_specific_tag(t))
+                                    .or(fallback_tag)
                                     .map(str::to_string),
                             );
                         key_meta.anchor = tree
@@ -2084,7 +2092,7 @@ fn tree_key_node<'a>(tree: &CommentTree, key: &'a str) -> Option<YqScalarNode<'a
     Some(YqScalarNode::of_document(
         key,
         tree.key_tag(key),
-        tree.key_style(key).is_empty(),
+        matches!(tree.key_style(key), "" | KEY_STYLE_PLAIN_MERGE),
     ))
 }
 
