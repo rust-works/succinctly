@@ -136,14 +136,14 @@ fn results_built_with_no_document_print_no_separator_7019() -> Result<()> {
     Ok(())
 }
 
-/// `-0` ends each result in a NUL, and `---` follows it where yq separates (`.a`), on a line of its
-/// own (the "`-0`/`--nul-output` multi-document separator" divergence; yq writes `1\0---`).
+/// `-0` ends each result in a NUL, and `---` follows it directly where yq separates (`.a`),
+/// matching yq v4.53.3 (`1\0---\n2\0---\n3\0`, #8512).
 #[test]
 fn nul_output_separates_only_document_results_7019() -> Result<()> {
     for (filter, expected) in [
         ("\"x\"", "x\0x\0x\0"),
         ("length", "2\x002\x002\x00"),
-        (".a", "1\0\n---\n2\0\n---\n3\0"),
+        (".a", "1\0---\n2\0---\n3\0"),
     ] {
         let (stdout, status) = run_yq_stdin(filter, INPUT, &["-0"])?;
         assert_eq!((stdout.as_str(), status), (expected, 0), "{filter}");
