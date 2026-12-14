@@ -110,6 +110,14 @@ pub struct Tracked {
     /// In yq mode, whether the bound value's origin was detached from its document (e.g. a slice
     /// of a document's root, #8495). `None` in jq mode or for non-`as` markers.
     pub detached_origin: Option<bool>,
+    /// In yq mode, the document/file origin handle captured when this binding was created
+    /// (ADR-0030 P3, #7154/#7180). `None` in jq mode, for non-`as` markers, or when the bound
+    /// value had no document origin (e.g. a literal `5 as $x`).
+    pub src: Option<Rc<super::NodeSource>>,
+    /// In yq mode, whether the bound value stood at a document/container root (`Parent == nil` in
+    /// real yq's `CandidateNode`, e.g. `. as $x` vs `.a as $x`), so `CreateReplacement` operators
+    /// (`$x | length | fi`) know whether `$x` has a parent (ADR-0030 P3, #7154/#7180).
+    pub at_doc_root: Option<bool>,
 }
 
 /// How an [`Expr::TrackedVar`] snapshot may be recognised in path position
@@ -265,6 +273,8 @@ impl Tracked {
             node: None,
             fold_share: false,
             detached_origin: None,
+            src: None,
+            at_doc_root: None,
         })
     }
 }

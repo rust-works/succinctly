@@ -21327,6 +21327,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     }
     // #8174: decided on the program as written, before the `-o` encoder is piped on.
     let _alias_refusal = jq::enter_alias_refusal_scope(&program.expr);
+    // #7154, #7180: decide once per run whether per-node yq origin tracking is observable.
+    let _origin_tracking = jq::enter_yq_origin_tracking_scope(
+        &program.expr,
+        args.split_exp.is_some() || args.debug_node_info,
+    );
     // #8181: `-e` reads a printed node by yq's rule when the program only navigates, decided before
     // the `-o` encoder is piped on. Under `-i`, not over several files without `--eval-all` (a match
     // writes each file back to itself, where yq writes every result into the first file), and not
