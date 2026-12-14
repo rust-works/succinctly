@@ -161,3 +161,28 @@ fn a_fold_that_reads_back_stays_folded_8900() -> Result<()> {
     );
     Ok(())
 }
+
+/// A copied `<<` sequence that mixes an alias with an inline mapping (`mid`'s own
+/// `<<: [*base, {k: 1}]`, copied into `y` by `<<: *mid`) is spliced as an all-alias one is: it was
+/// written `<<: [*base, {k: 1}]` after `p: 0`, which reads back `y.p` as 1 where the filter holds 0.
+#[test]
+fn mixed_copied_merge_sequence_is_spliced_8900() -> Result<()> {
+    let input = "\
+base: &base
+  p: 1
+mid: &mid
+  <<: [*base, {k: 1}]
+  r: 3
+y:
+  p: 0
+  k: 5
+  <<: *mid
+";
+    let (out, code) = run_yq_stdin(".z = 1", input, &[])?;
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "base: &base\n  p: 1\nmid: &mid\n  k: 1\n  p: 1\n  r: 3\ny:\n  p: 0\n  k: 5\n  r: 3\nz: 1\n"
+    );
+    assert_reads_back(input, ".z = 1", &out, "[.y.p, .y.k, .y.r]")
+}

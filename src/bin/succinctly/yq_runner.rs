@@ -8347,30 +8347,20 @@ fn splice_shadowed_copied_merges(
             continue;
         };
         for _ in 0..succinctly::jq::MAX_VALUE_TREE_DEPTH {
-            let alias_shape = match map.get("<<") {
-                Some(OwnedValue::Object(_)) if tree.field("<<").alias_name().is_some() => {
-                    Some(None)
-                }
-                Some(OwnedValue::Array(items))
-                    if !items.is_empty()
-                        && (0..items.len())
-                            .all(|i| tree.field("<<").at_index(i).alias_name().is_some()) =>
-                {
-                    Some(Some(items.len()))
-                }
-                _ => None,
-            };
-            let Some(array_len) = alias_shape else {
+            let Some(shape) = copied_merge_shape(map, tree) else {
                 break;
             };
-            match array_len {
-                None => {
+            match shape {
+                CopiedMerge::Single => {
                     if let Some(m) = comment_tree_at_path_mut(tree, &[TreeStep::Key("<<")]) {
                         m.meta_mut().drop_alias(false);
                     }
                 }
-                Some(len) => {
+                CopiedMerge::Sequence(len) => {
                     for i in 0..len {
+                        if tree.field("<<").at_index(i).alias_name().is_none() {
+                            continue;
+                        }
                         if let Some(m) = comment_tree_at_path_mut(
                             tree,
                             &[TreeStep::Key("<<"), TreeStep::Index(i)],
@@ -8383,6 +8373,32 @@ fn splice_shadowed_copied_merges(
             splice_merge(map, tree);
         }
     }
+}
+
+/// Whether `map` holds a copied `"<<"` entry that is written as an alias and that
+/// [`splice_merge`] can write out as keys once its alias marks are dropped: one aliased mapping, or
+/// a sequence of mappings at least one of which is aliased (`<<: [*a, {k: 1}]` too, #8900). The one definition [`splice_shadowed_copied_merges`] and
+/// [`copied_merge_paths`] share, so a mapping the read-back check flags is one the splice handles.
+fn copied_merge_shape(map: &ObjectMap, tree: &CommentTree) -> Option<CopiedMerge> {
+    let merge = tree.field("<<");
+    match map.get("<<") {
+        Some(OwnedValue::Object(_)) if merge.alias_name().is_some() => Some(CopiedMerge::Single),
+        Some(OwnedValue::Array(items))
+            if items.iter().all(|i| matches!(i, OwnedValue::Object(_)))
+                && (0..items.len()).any(|i| merge.at_index(i).alias_name().is_some()) =>
+        {
+            Some(CopiedMerge::Sequence(items.len()))
+        }
+        _ => None,
+    }
+}
+
+/// The shape of a copied `"<<"` entry [`copied_merge_shape`] finds.
+enum CopiedMerge {
+    /// `<<: *name`.
+    Single,
+    /// A sequence of this many mappings.
+    Sequence(usize),
 }
 
 /// Replace the `<<` entry of each mapping in `merges` by the members it names (#8502).
@@ -9305,18 +9321,10 @@ fn copied_merge_paths(value: &OwnedValue, comments: &CommentTree) -> Vec<Vec<Met
         }
         match value {
             OwnedValue::Object(map) => {
-                if !comments.meta().has_validated_merge() {
-                    let merge = comments.field("<<");
-                    let aliased = match map.get("<<") {
-                        Some(OwnedValue::Object(_)) => merge.alias_name().is_some(),
-                        Some(OwnedValue::Array(items)) => {
-                            (0..items.len()).any(|i| merge.at_index(i).alias_name().is_some())
-                        }
-                        _ => false,
-                    };
-                    if aliased {
-                        out.push(meta_path_of(path));
-                    }
+                if !comments.meta().has_validated_merge()
+                    && copied_merge_shape(map, comments).is_some()
+                {
+                    out.push(meta_path_of(path));
                 }
                 for (key, member) in map {
                     path.push(TreeStep::Key(key));
