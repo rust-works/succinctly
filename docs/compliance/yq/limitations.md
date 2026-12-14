@@ -1436,43 +1436,17 @@ Passing `--unwrapScalar=true` (or `-r`) explicitly disables the fallback and mat
 Stdout stays unwrapped and matches `yq` on every string (including `*e0`): stdout feeds shells, pipelines, and command substitutions that expect raw scalar text, whereas `-i` overwrites a YAML file on disk that subsequent `yq` runs must be able to read back.
 This differs from the `---`-keeping `-i` divergence above: keeping `---` between documents prevents silently collapsing several valid documents into one different value (write corruption), whereas here strings that read back as a different valid YAML value stay unwrapped to preserve YAML-generating workflows and only syntactically unreadable writes are quoted or refused under rule 4(a).
 
-### `filename` and `file_index` are read from the evaluation context, not from the node (#2648)
+### `filename`, `file_index`, and `document_index` for `load()` and metadata assignments (#2648)
 
-Real yq stamps `filename` and `fileIndex` on every node as it decodes a file, and which operators
-keep that stamp is the same per-operator table the `---` section above describes: `.`, `.name`,
-`select`, `=` and `+` keep it, while `[...]`, `map`, `to_entries`, `tostring` and every literal
-start a fresh node whose `filename` is `""`. succinctly's values carry no such field, so
-`filename` answers the file the evaluation is currently in — the per-file scope the CLI installs
-around each file (and the origin each `--eval-all` document carries). That agrees with real yq
-for every shape that stays on the file's own nodes, including arithmetic and `tostring` results,
-which real yq also gives the file's name (live-verified against v4.53.3), and diverges where yq
-builds a node it does not stamp:
+Real yq stamps `filename`, `fileIndex`, and `documentIndex` on every node as it decodes a file, while operators that build a fresh node detach that origin (`file_index` = `0`, `document_index` = `0`, `filename` = `""`).
+Since [#7154](https://github.com/rust-works/succinctly/issues/7154) and [#7180](https://github.com/rust-works/succinctly/issues/7180) (ADR-0030 P3), `succinctly yq` carries per-node origin across literals, constructors, builtins, unions, binary/boolean/alternative operators, and `$var` bindings in both plain `e` and `--eval-all` (`tests/yq_cli/i7154.rs`, `tests/yq_cli/i7180.rs`).
+Fresh nodes such as literals, `{}`, `keys`, `with_entries`, `filter(...)`, `env`, `now`, string interpolation, non-empty `map(...)`, root `[...]`, and root replacement builtins detach to `0` / `""`, while nodes derived from an input document or bound to `$v` keep their source document's origin (and root slices still detach unless re-attached via an alias, #8495).
 
-```bash
-$ yq '1 as $v | $v | filename' f1.yaml             # (empty)
-$ succinctly yq '1 as $v | $v | filename' f1.yaml  # f1.yaml
-$ yq '[.x] | .[0] | filename' f1.yaml              # (empty)
-$ succinctly yq '[.x] | .[0] | filename' f1.yaml   # f1.yaml
-```
+What still differs:
 
-A `load()`ed document is the same gap from the other side: yq stamps the *loaded* file's name on
-its nodes (`yq -n '[load("f1.yaml") | filename]'` is `f1.yaml`, and so is `yq '[load("f2.yaml") |
-filename]' f1.yaml`), where succinctly names the file being read, or `""` under `-n`.
-
-`file_index` has the same shape (`yq ea '1 | fileIndex'` is `0` for every file, succinctly's is the
-file's own). Closing it needs the per-node provenance the `---` section names, tracked on
-[#2427](https://github.com/rust-works/succinctly/issues/2427).
-A metadata assignment (`.x
-line_comment = filename`) is refused with the `document_index/file_index/filename` error rather
-than resolved once against the first document, so a multi-file run never stamps every file with
-the first one's name — yq answers each file's own name there.
-
-`document_index` follows the same rule since #6950, for a node that has no cursor of its own.
-It answers the document the evaluation is in.
-That is what a node a write produced keeps in yq (`.x = 5 | document_index` is `0` then `1` over a two-document file), and so does an absent key (`.zz | document_index`).
-It is not what a node the filter builds has: `[.x] | document_index`, `"s" | document_index`, `to_entries | .[0] | document_index` and `with_entries(.) | document_index` are `0` in yq, and the number of the document here.
-A `load()`ed document is the same gap from the other side: `load("f2.yaml") | document_index` is `0` in yq, and the number of the document being read here.
-A node a cursor still places keeps its own number, except a slice of a document's root sequence (`.[1:]` and its direct or non-alias descendants), which is detached in yq (`document_index` / `file_index` = `0`, `filename` = `""`, unless dereferencing an alias re-attaches it to its anchor's document; #8495).
+- A `load()`ed document detaches its origin (`load("f2.yaml") | document_index` is `0` as in yq), but does not stamp the loaded file's name on its nodes (`yq -n '[load("f1.yaml") | filename]'` is `f1.yaml`, and `yq '[load("f2.yaml") | filename]' f1.yaml` is `f2.yaml`, where succinctly answers `""`).
+- A metadata assignment (`.x line_comment = filename`) is still refused with the `document_index/file_index/filename` error rather than resolved once against the first document, so a multi-file run never stamps every file with the first one's name — yq answers each file's own name there.
+- Multi-output `---` separator decisions still follow the static emitter rules rather than per-node provenance ([#2427](https://github.com/rust-works/succinctly/issues/2427)).
 
 ### `. as $x | [$x]` under `--eval-all` collects one copy per document, not one per binding (#2427)
 
@@ -1511,7 +1485,7 @@ yq's `alternativeOperator` is a `crossFunctionWithPrefs` operator, so under `Eva
 The right side is evaluated when the first falsy output needs it, so an error in it raises only then.
 `succinctly yq` ran `//` once per document.
 26 rows over `a: 1` / `c: 3` / `e: 5` are pinned against yq v4.53.3 in `tests/yq_cli/i7173.rs`.
-Still differing, and not specific to `//`: a node a literal builds carries no file index in yq (`5 | fi` is `0 0 0`, `.zz // 5 | fi` is nine zeros, here `0 1 2` repeated), and an `as $x` binding or `. as $d | ...` over a list of several nodes (`(.a // 5) as $x | $x` is `1` in yq).
+Still differing, and not specific to `//`: an `as $x` binding or `. as $d | ...` over a list of several nodes (`(.a // 5) as $x | $x` is `1` in yq).
 
 ### `=` and `+=` read their right side once over the whole document list under `--eval-all` ([#7137](https://github.com/rust-works/succinctly/issues/7137))
 
@@ -1531,7 +1505,6 @@ Still different:
   Here each document gets a copy of the list as it was.
 - The separator between results of a filter that follows the assignment (`.k = 1 | length` is `2` three times with no `---` in yq): the document-index rule of [#7019](https://github.com/rust-works/succinctly/issues/7019).
   `.k = 1 | . + {"z": 1}` is the nine results yq prints, in its order, with `---` between all of them where yq separates only the ones from different documents.
-- `[.] | .[0] | fi` without `--eval-all` ([#7154](https://github.com/rust-works/succinctly/issues/7154)): yq reads `0` for a node a collect built (and `[.] | filename` is empty), where `succinctly yq` reads the document's own.
 
 ### An assignment's right side that reads `file_index` after a `select` that dropped the node ([#7154](https://github.com/rust-works/succinctly/issues/7154))
 
@@ -1540,10 +1513,9 @@ A literal stage re-emits over an empty context (`.k = (select(fi == 1) | 7)` is 
 `succinctly yq` resolved the read to a literal before the context was seen empty, so every file got its own index.
 The resolved `file_index` and `filename` are now a snapshot of the value, which is no literal, and the right side answers as yq does.
 `path` is resolved the same way (`.k = (select(fi == 1) | path)` is `k: null`, not `[]`).
-47 rows over two sets of files, plain and under `--eval-all`, are pinned against yq v4.53.3 in `tests/yq_cli/i7154.rs`.
+84 rows over two sets of files, plain and under `--eval-all` (including `[.] | .[0] | fi`, `[.] | filename`, `length | fi`, and `keys | fi`), are pinned against yq v4.53.3 in `tests/yq_cli/i7154.rs`, and the full per-operator origin matrix is pinned in `tests/yq_cli/i7180.rs`.
 
 Still different, in the same family:
-- `fi` and `filename` after a collect without `--eval-all`: `[.] | .[0] | fi` is `0` for every file in yq and `[.] | filename` is empty, because the collected array and its elements are copies with no origin; the origin is ambient per evaluation here.
 - `.k = (select(fi == 1))` and `.k = (. | select(fi == 1))` write the document into itself in yq (`k: !!null` under the copy), `.k = (select(fi == 1) | line)` reads the line of the selected node, and `.k = (.. | select(fi == 1))` selects the descendants: each prints something else here.
 
 ### `del`, `sort_keys`, `map_values`, `sort` and a metadata assignment keep the `--eval-all` flag ([#7175](https://github.com/rust-works/succinctly/issues/7175))
@@ -1719,7 +1691,7 @@ yq's `envOperator` returns one new node for the nodes it is given, however many 
 So over several documents yq prints one value per document with no `---` between them, `--eval-all` prints one in all, `.x[] | env(X)` is one value and `select(false) | env(X)` is one value too.
 `succinctly yq` follows that in yq mode, through the context-list walk that owns an empty `{}` and through the parser rewrite that answers a `$name` stage once ([#6821](https://github.com/rust-works/succinctly/issues/6821)).
 `succinctly jq` reads its `env(VAR)` and `strenv(VAR)` extensions once per input, as jq reads every filter.
-Three things differ.
+Two things differ.
 - **A union branch in a write's right side.**
   `.y = [.a[] | (env(X), env(X))]` over `a: [1, 2, 3]` writes two `hi` in yq and six here.
   The owned-value evaluator that a write's right side takes reads a union branch per node; `.y = [.a[] | ({}, {})]` and a `$name` branch (`.y = [.a[] | ($v, $v)]`) differ too.
@@ -1728,9 +1700,6 @@ Three things differ.
   `limit(1; repeat(1) | env(X))` stops with `repeat: maximum iterations exceeded`, where it printed `"hi"` before this change.
   The stages before `env(X)` run to the end before it is read, as they do before a `$name` stage: `.n as $v | limit(1; repeat(1) | $v)` stops the same way.
   A prefix that ends (`limit(1; range(3) | env(X))`) prints one value.
-- **The origin of the node.**
-  `env(X) | document_index` over three documents is `0 0 0` in yq and `0 1 2` here, and `env(X) | filename` is empty in yq and the file's name here: the node reads the document it was evaluated over, as a literal's node does ([#7180](https://github.com/rust-works/succinctly/issues/7180)).
-  No `---` is written between the values either way.
 
 ### The presentation of an `env(NAME)` value ([#8009](https://github.com/rust-works/succinctly/issues/8009))
 
@@ -1752,7 +1721,7 @@ Elsewhere the value prints in block style, as an owned value does ([#7243](https
 yq's `nowOp` returns one new node for the nodes it is given, as `envOperator` does, so `[.x[] | now] | length` is `1`, `select(false) | now` is one value, several documents print one value each with no `---` between them, and `--eval-all` prints one in all.
 `succinctly yq` follows that in yq mode, through the same context-list walk and parser rewrite as `env(NAME)` above.
 `succinctly jq`'s `now` is a number read once per input, as jq reads it.
-The three differences recorded for `env(NAME)` above hold for `now` too: `.y = [.x[] | (now, now)]` writes six values here and two in yq, `limit(1; repeat(1) | now)` under `--jq-extensions` runs `repeat` to its limit, and `now | document_index` over three documents is `0 1 2` here and `0 0 0` in yq.
+The two differences recorded for `env(NAME)` above hold for `now` too: `.y = [.x[] | (now, now)]` writes six values here and two in yq, and `limit(1; repeat(1) | now)` under `--jq-extensions` runs `repeat` to its limit.
 yq also tags the node `!!timestamp`, which an owned value cannot carry ([#2802](https://github.com/rust-works/succinctly/issues/2802)), so `now | type` is still `!!str` here, as the datetime section records.
 
 ### `with_dtf(layout; f)` over a once-stage is answered once ([#8028](https://github.com/rust-works/succinctly/issues/8028))
@@ -1761,7 +1730,7 @@ yq's `withDateTimeFormat` sets the layout and evaluates `f` over the whole conte
 So a `with_dtf` whose `f` holds a stage yq answers once for its whole context, under a layout that reads no node, (`now`, `env(NAME)`, `strenv(NAME)`, `{}`, a `$name`) is answered once too: `[.x[] | with_dtf("2006"; now)] | length` is `1`, and so is `with_dtf("2006"; select(true) | now)`.
 `succinctly yq` follows that through the walk and the parser rewrite above, which look through `with_dtf` to its body (`yq_once_wrapper_body`).
 Stages of the body before its once-stage still run over every node, as in yq: the rewrite cuts `with_dtf(L; P | now)` into `with_dtf(L; P)`, run over each node for its errors, and `with_dtf(L; now)`, answered once, so `[.s[] | with_dtf("2006"; test("A") | now)]` is one value and `[.x[] | with_dtf("2006"; split("x") | now)]` over integers raises `cannot split` in both.
-The three differences recorded for `env(NAME)` hold for such a call too: `limit(1; repeat(1) | with_dtf("2006"; now))` under `--jq-extensions` runs `repeat` to its limit, and `with_dtf("2006"; now) | document_index` over three documents is `0 1 2` here and `0 0 0` in yq.
+The same early-exit difference recorded for `env(NAME)` holds for such a call too: `limit(1; repeat(1) | with_dtf("2006"; now))` under `--jq-extensions` runs `repeat` to its limit.
 Since [#8076](https://github.com/rust-works/succinctly/issues/8076) a body the walk owns over a list runs over the whole context list too, under the layout (`yq_scope_stage`): a union in it, a once-stage after another of its stages, a stage after its first that answers over an empty list, and under `--eval-all` a stage the `EvaluateTogether` flag decides.
 So `[.x[] | with_dtf("2006"; . + 0, 0)]` over `x: [1, 2, 3]` is `[1,2,3,0,0,0]`, branch-major as `[.x[] | (. + 0, 0)]` is, `[.x[] | with_dtf("2006"; now, now)] | length` is `2`, and `[.x[] | with_dtf("2006"; select(. > 5) | (strenv(X) + "a"))]` is `["hia"]`, as in yq.
 The body's stages then differ from yq where the same stages written in the pipe do: a `$name` branch is read per node (`"q" as $v | [.x[] | with_dtf("2006"; $v, . + 0)]` holds three `"q"`, one in yq), and over two documents `.x[] | with_dtf("2006"; . + 0, 0)` prints `1 2 0 0 --- 3 0`, as `.x[] | (. + 0, 0)` does, where yq writes a second `---` before the last `0`.

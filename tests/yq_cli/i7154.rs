@@ -6,9 +6,9 @@
 //! rather than a literal.
 //!
 //! Every row was captured from yq v4.53.3 over three files (`a: 1`, `c: 3`, `e: 5`), one evaluation each.
-//! What still differs, listed in `limitations.md`: `fi` and `filename` after a collect (`[.] | .[0] | fi` is
-//! `0` for every file in yq, `[.] | filename` is empty), and `fi` of a `select` that keeps the whole
-//! document in an assignment's right side.
+//! Collect and builtin origin propagation (`[.] | .[0] | fi`, `[.] | filename`, `length | fi`,
+//! `keys | fi`) is pinned in `COLLECT_ORIGIN_ROWS` for both plain `e` and `--eval-all`; the
+//! remaining non-origin assignment shapes are listed in `limitations.md`.
 //!
 //! `path` after such a `select` is the same read (`.k = (select(fi == 1) | path)` is `k: null`, not `[]`), and the
 //! rows also cover other targets (`.b.x =`, `.l[] =`, `+=`) and `--eval-all`.
@@ -137,6 +137,68 @@ fn assignment_reads_of_path_and_other_targets_after_a_select_7154() -> Result<()
             &["ea", "-o=json", "-I=0"]
         } else {
             &[]
+        };
+        let (stdout, stderr, status) = run_yq_files(filter, &refs, extra)?;
+        assert_eq!(
+            (
+                stdout
+                    .replace(&dir.path().display().to_string(), "@DIR@")
+                    .as_str(),
+                stderr.as_str(),
+                status
+            ),
+            (expected, "", 0),
+            "{mode} {filter}"
+        );
+    }
+    Ok(())
+}
+
+/// (`e` or `ea`, filter, yq's stdout under `-o=json -I=0`) over three files (`a: 1`, `c: 3`, `e: 5`):
+/// collect (`[.]`, `[.a]`) and builtin (`length`, `keys`) origin propagation (ADR-0030 P3, #7154).
+#[rustfmt::skip]
+const COLLECT_ORIGIN_ROWS: &[(&str, &str, &str)] = &[
+    ("e", "[.] | .[0] | fi", "0\n0\n0\n"),
+    ("e", "[.] | .[0] | di", "0\n0\n0\n"),
+    ("e", "[.] | .[0] | filename", "\"\"\n\"\"\n\"\"\n"),
+    ("e", "[.] | fi", "0\n0\n0\n"),
+    ("e", "[.] | filename", "\"\"\n\"\"\n\"\"\n"),
+    ("e", "[.a] | fi", "0\n0\n0\n"),
+    ("e", "[.a] | .[0] | fi", "0\n0\n0\n"),
+    ("e", "length | fi", "0\n0\n0\n"),
+    ("e", "length | filename", "\"\"\n\"\"\n\"\"\n"),
+    ("e", "keys | fi", "0\n0\n0\n"),
+    ("e", "keys | filename", "\"\"\n\"\"\n\"\"\n"),
+    ("ea", "[.] | .[0] | fi", "0\n"),
+    ("ea", "[.] | .[0] | di", "0\n"),
+    ("ea", "[.] | .[0] | filename", "\"\"\n"),
+    ("ea", "[.] | fi", "0\n"),
+    ("ea", "[.] | filename", "\"\"\n"),
+    ("ea", "[.a] | fi", "0\n"),
+    ("ea", "[.a] | .[0] | fi", "0\n"),
+    ("ea", "length | fi", "0\n0\n0\n"),
+    ("ea", "length | filename", "\"\"\n\"\"\n\"\"\n"),
+    ("ea", "keys | fi", "0\n0\n0\n"),
+    ("ea", "keys | filename", "\"\"\n\"\"\n\"\"\n"),
+];
+
+#[test]
+fn collect_and_builtin_origin_7154() -> Result<()> {
+    let dir = TempDir::new()?;
+    let paths: Vec<_> = ["a: 1\n", "c: 3\n", "e: 5\n"]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let path = dir.path().join(format!("f{}.yaml", i + 1));
+            std::fs::write(&path, text).map(|()| path)
+        })
+        .collect::<std::io::Result<_>>()?;
+    let refs: Vec<&std::path::Path> = paths.iter().map(std::path::PathBuf::as_path).collect();
+    for &(mode, filter, expected) in COLLECT_ORIGIN_ROWS {
+        let extra: &[&str] = if mode == "ea" {
+            &["ea", "-o=json", "-I=0"]
+        } else {
+            &["-o=json", "-I=0"]
         };
         let (stdout, stderr, status) = run_yq_files(filter, &refs, extra)?;
         assert_eq!(
