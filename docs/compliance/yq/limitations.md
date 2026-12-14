@@ -660,6 +660,54 @@ write that leaves the integer alone (`.[3] = 0`). Pinned, with the `2^53`, `2^62
 boundaries, those routes and the YAML control, in
 `test_json_integer_past_2_pow_53_keeps_its_exact_digits_3605`.
 
+### `-p lua` input format — refused under rules 4(c) and 4(d) ([#7246](https://github.com/rust-works/succinctly/issues/7246))
+
+`succinctly yq` supports `-o=lua` output (see below), but refuses `-p lua` at the CLI flag (`InputFormat` has no `lua` variant).
+In `yq` v4.53.3 (`decoder_lua.go`), `-p lua` does not parse a static data format: it executes the input as a `gopher-lua` (Lua 5.1) script with `SkipOpenLibs`, so no library is loaded (not even the base library).
+Key order follows `gopher-lua`'s internal table representation rather than C Lua's hash table, and function values print as runtime pointer addresses.
+
+Captured live against `yq` v4.53.3:
+
+```bash
+$ printf 'local t = {}; for i = 1, 3 do t[i] = i * 2 end; return {a = t}\n' | yq -p lua -o=json -I=0 .
+{"a":[2,4,6]}
+$ printf 'return string.upper("x")\n' | yq -p lua -o=json -I=0 .
+Error: bad file '-': @input:1: attempt to index a non-table object(nil) with key 'upper'
+stack traceback:
+	@input:1: in main chunk
+	[G]: ?
+$ printf 'return {f = function() end}\n' | yq -p lua -o=json -I=0 .
+{"f":"function: 0x1e2090de0980"}
+$ printf 'return {f = function() end}\n' | yq -p lua .
+f: !<tag:lua.org,2006,function> 'function: 0x69fcef142a40'
+$ printf 'while true do end\n' | yq -p lua -o=json -I=0 .
+# hangs indefinitely (killed after 2 s timeout)
+$ printf 'local t = {}; t.a = t; return t\n' | yq -p lua -o=json -I=0 .
+runtime: goroutine stack exceeds 1000000000-byte limit
+runtime: sp=0x7b7fdbd003a0 stack=[0x7b7fdbd00000, 0x7b7ffbd00000]
+fatal error: stack overflow
+# exit 2
+```
+
+**Rule 4(c): matching would take the host process down.**
+Executing arbitrary Lua input exposes callers to non-termination and fatal crashes.
+`while true do end` hangs indefinitely with no step or time bound, and `local t = {}; t.a = t; return t` exhausts Go's 1 GB goroutine stack and aborts `yq` with a fatal stack overflow (exit 2) while converting the cyclic table.
+Because `succinctly` is a library as well as a CLI, matching `yq`'s script execution would let input hang or crash the host process.
+
+**Rule 4(d): no candidate clears the project's portability bar and closes the gap.**
+Reproducing `yq`'s `-p lua` behaviour requires a Lua 5.1 VM matching `gopher-lua`'s table order and `SkipOpenLibs` environment:
+
+| Candidate                                                  | Clears portability bar? | Closes gap? | Why rejected                                                                                                                 |
+|------------------------------------------------------------|-------------------------|-------------|------------------------------------------------------------------------------------------------------------------------------|
+| `mlua`                                                     | No                      | No          | Embeds C Lua, conflicts with `unsafe_code = "deny"`, adds a C build and CVE surface, and has different table iteration order |
+| `piccolo` / `hematita`                                     | Yes                     | No          | Lua 5.4-ish semantics rather than `gopher-lua` Lua 5.1 semantics                                                             |
+| Hand-written Lua 5.1 VM copying `gopher-lua`'s table order | Yes                     | No          | Weeks of implementation and maintenance work without closing the rule 4(c) safety boundary                                   |
+
+No evaluated candidate both clears the portability bar and closes the gap, so `-p lua` remains refused under ADR-0018 rules 4(c) and 4(d).
+
+**Future alternative (literal-table reader).**
+If round-tripping `-o=lua` output is ever wanted, a pure-Rust literal-table reader (~500 lines, no external crate, cannot hang) can handle `return { ... }`, top-level `ident = value` assignments, unary `-`, and `(1/0)` / `(-1/0)` / `(0/0)` while continuing to refuse Lua scripts under this same entry.
+
 ## Input-spec divergences (below ADR-0018's scope)
 
 ADR-0018 adjudicates *evaluator and CLI behaviour*. A divergence originating in which inputs
@@ -8716,6 +8764,8 @@ The encoder runs over the value model, which keeps no node style or key tag, so 
 - A line comment is dropped from a value the filter rebuilds where the YAML printer drops its comments too (`with_entries(.)`, `. * {..}`, #5521) and under `--eval-all` (#4380), where yq keeps the comments of the nodes it copies.
 - A timestamp (`2001-01-01`) and `!!binary` are written as strings, where yq stops with `lua encoder NYI -- !!timestamp`.
 - The integer spellings `-0o17` and `0O17` and the YAML 1.1 ones `1_000`, `0b11` and `0XfF` are strings here (see the YAML 1.1 section above), so they are quoted, where yq writes them bare.
+
+The matching `-p lua` input format remains refused under ADR-0018 rules 4(c) and 4(d) (see *Deliberate divergences* above, [#7246](https://github.com/rust-works/succinctly/issues/7246)).
 
 ### `-o=toml` — a rebuilt value and a TOML file lose their comments, and a value's source spelling is not read (#6924, #7160)
 
