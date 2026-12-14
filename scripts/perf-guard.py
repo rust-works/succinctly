@@ -737,6 +737,7 @@ QUERY_THRESHOLDS = {
     "doc_select_and_or": 20.0,
     "doc_and_def": 18.0,
     "wide_keys_unsorted": 10.0,
+    "users_yq_raw_test": 10.0,
     "argjson_objects": 25.0,
 }
 
@@ -770,6 +771,7 @@ ONE_OFF_UNTIL = {
     "doc_select_and_or": 8885,
     "doc_and_def": 8885,
     "argjson_objects": 8881,
+    "users_yq_raw_test": 8916,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50

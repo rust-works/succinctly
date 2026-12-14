@@ -2947,25 +2947,22 @@ impl<'a> JsonString<'a> {
     /// Never part of a multi-byte UTF-8 sequence (every continuation/lead
     /// byte is `>= 0x80`), so a bare byte-equality check is correct with no
     /// encoding awareness needed.
+    #[inline]
     pub fn raw_and_escaped(&self) -> (&'a [u8], bool, bool) {
+        let bytes = self.text;
         let mut i = self.start + 1; // skip the opening quote
-        let mut escaped = false;
-        let mut has_del = false;
-        while i < self.text.len() {
-            match self.text[i] {
-                b'"' => return (&self.text[self.start..=i], escaped, has_del),
-                b'\\' => {
-                    escaped = true;
-                    i += 2;
-                }
-                0x7f => {
-                    has_del = true;
-                    i += 1;
-                }
+                                    // Fast scalar prefix for plain short keys/strings (<= 24 bytes): no
+                                    // escape-state tracking inside the loop; any backslash, DEL, or longer
+                                    // string hands off to the cold 8-byte SWAR scanner.
+        let limit = (i + 24).min(bytes.len());
+        while i < limit {
+            match bytes[i] {
+                b'"' => return (&bytes[self.start..=i], false, false),
+                b'\\' | 0x7f => return raw_and_escaped_long(bytes, self.start, i),
                 _ => i += 1,
             }
         }
-        (&self.text[self.start..], escaped, has_del)
+        raw_and_escaped_long(bytes, self.start, i)
     }
 
     /// Decode the string value.
@@ -3057,20 +3054,178 @@ impl<'a> JsonString<'a> {
     }
 
     /// [`find_string_end`](Self::find_string_end), and whether the string holds a backslash.
+    #[inline]
     fn find_string_end_and_escape(&self) -> (usize, bool) {
+        let bytes = self.text;
         let mut i = self.start + 1; // Skip opening quote
-        let mut escaped = false;
-        while i < self.text.len() {
-            match self.text[i] {
-                b'"' => return (i, escaped),
-                b'\\' => {
-                    escaped = true;
-                    i += 2; // Skip escape sequence
-                }
+        let limit = (i + 24).min(bytes.len());
+        while i < limit {
+            match bytes[i] {
+                b'"' => return (i, false),
+                b'\\' => return find_string_end_and_escape_long(bytes, i),
                 _ => i += 1,
             }
         }
-        (self.text.len(), escaped)
+        find_string_end_and_escape_long(bytes, i)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn raw_and_escaped_long(bytes: &[u8], start: usize, mut i: usize) -> (&[u8], bool, bool) {
+    let mut escaped = false;
+    let mut has_del = false;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let mut adv = 0usize;
+        for chunk in bytes[i..].chunks_exact(8) {
+            let w = u64::from_le_bytes(chunk.try_into().unwrap());
+            let m = swar_has_byte(w, b'"') | swar_has_byte(w, b'\\') | swar_has_byte(w, 0x7f);
+            if m != 0 {
+                adv += (m.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            adv += 8;
+        }
+        i += adv;
+        if i >= len {
+            return (&bytes[start..], escaped, has_del);
+        }
+        match bytes[i] {
+            b'"' => return (&bytes[start..=i], escaped, has_del),
+            b'\\' => {
+                escaped = true;
+                i += 2;
+            }
+            0x7f => {
+                has_del = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    while i < len {
+        match bytes[i] {
+            b'"' => return (&bytes[start..=i], escaped, has_del),
+            b'\\' => {
+                escaped = true;
+                i += 2;
+            }
+            0x7f => {
+                has_del = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (&bytes[start..], escaped, has_del)
+}
+
+#[cold]
+#[inline(never)]
+fn find_string_end_and_escape_long(bytes: &[u8], mut i: usize) -> (usize, bool) {
+    let mut escaped = false;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let mut adv = 0usize;
+        for chunk in bytes[i..].chunks_exact(8) {
+            let w = u64::from_le_bytes(chunk.try_into().unwrap());
+            let m = swar_has_byte(w, b'"') | swar_has_byte(w, b'\\');
+            if m != 0 {
+                adv += (m.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            adv += 8;
+        }
+        i += adv;
+        if i >= len {
+            return (len, escaped);
+        }
+        match bytes[i] {
+            b'"' => return (i, escaped),
+            b'\\' => {
+                escaped = true;
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    while i < len {
+        match bytes[i] {
+            b'"' => return (i, escaped),
+            b'\\' => {
+                escaped = true;
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    (len, escaped)
+}
+
+/// SWAR zero-byte test: non-zero iff `v` contains a zero byte, with its lowest
+/// set bit at `7 + 8 * k` for the first matching byte `k`.
+#[inline(always)]
+const fn swar_has_zero(v: u64) -> u64 {
+    v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+}
+
+/// SWAR byte-match test: non-zero iff `w` (little-endian 8 bytes) contains `b`,
+/// with its lowest set bit at `7 + 8 * k` for the first matching byte `k`.
+#[inline(always)]
+const fn swar_has_byte(w: u64, b: u8) -> u64 {
+    swar_has_zero(w ^ (0x0101_0101_0101_0101u64.wrapping_mul(b as u64)))
+}
+
+/// Safe sink for [`decode_escapes_sink`], letting [`decode_escapes`] build a
+/// `String` directly in one UTF-8 validation pass while
+/// [`decode_escapes_into`] writes raw bytes for the UTF-8 repair path.
+trait EscapeSink {
+    fn push_ascii(&mut self, b: u8);
+    fn push_char(&mut self, c: char);
+    fn push_literal_chunk(&mut self, chunk: &[u8]) -> Result<(), JsonError>;
+}
+
+impl EscapeSink for String {
+    #[inline(always)]
+    fn push_ascii(&mut self, b: u8) {
+        self.push(b as char);
+    }
+
+    #[inline(always)]
+    fn push_char(&mut self, c: char) {
+        self.push(c);
+    }
+
+    #[inline(always)]
+    fn push_literal_chunk(&mut self, chunk: &[u8]) -> Result<(), JsonError> {
+        let s = core::str::from_utf8(chunk).map_err(|_| JsonError::InvalidUtf8)?;
+        self.push_str(s);
+        Ok(())
+    }
+}
+
+struct RawByteSink<'a, const VALIDATE_UTF8: bool>(&'a mut Vec<u8>);
+
+impl<const VALIDATE_UTF8: bool> EscapeSink for RawByteSink<'_, VALIDATE_UTF8> {
+    #[inline(always)]
+    fn push_ascii(&mut self, b: u8) {
+        self.0.push(b);
+    }
+
+    #[inline(always)]
+    fn push_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.0.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+
+    #[inline(always)]
+    fn push_literal_chunk(&mut self, chunk: &[u8]) -> Result<(), JsonError> {
+        if VALIDATE_UTF8 && core::str::from_utf8(chunk).is_err() {
+            return Err(JsonError::InvalidUtf8);
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(())
     }
 }
 
@@ -3084,88 +3239,51 @@ pub fn decode_json_string_escapes(bytes: &[u8]) -> Result<String, JsonError> {
     decode_escapes(bytes)
 }
 
-/// Decode JSON string escape sequences.
+/// Decode JSON string escape sequences directly into a `String` in a single
+/// UTF-8 validation pass (zero `unsafe`).
 ///
 /// Handles: \\, \", \/, \b, \f, \n, \r, \t, and \uXXXX (including surrogate pairs)
 fn decode_escapes(bytes: &[u8]) -> Result<String, JsonError> {
-    let mut out = Vec::with_capacity(bytes.len());
-    decode_escapes_into::<true>(bytes, &mut out)?;
-    // Unreachable in practice: with `VALIDATE_UTF8 = true` every literal
-    // chunk was already checked and every escape contributes a `char`'s own
-    // encoding, so the concatenation is valid UTF-8 by construction (a `\`
-    // is ASCII and so can never split a multi-byte sequence). Mapped rather
-    // than `expect`ed to keep this path panic-free regardless.
-    //
-    // It is therefore a second validation pass over bytes already known to
-    // be valid, and `from_utf8_unchecked` would skip it -- measured (A/B,
-    // interleaved, 400k escaped strings in a 28 MB document) at -1.3% to
-    // -3.7% on the two workloads that decode every string, `-r '.[].s'` and
-    // `-S -c '.'`. Not taken: that is too small a win to introduce `unsafe`
-    // into this module for, and the obvious safe alternative -- dropping the
-    // per-chunk check and relying on this one -- is not equivalent, because
-    // it would report `InvalidEscape` where a string carrying both a bad
-    // literal byte and a later bad escape reports `InvalidUtf8` today. A
-    // sink trait letting `VALIDATE_UTF8 = true` build a `String` directly
-    // would get it safely, if the cost ever justifies the machinery.
-    String::from_utf8(out).map_err(|_| JsonError::InvalidUtf8)
+    let mut out = String::with_capacity(bytes.len());
+    decode_escapes_sink(bytes, &mut out)?;
+    Ok(out)
 }
 
 /// The shared core of [`decode_escapes`], writing *bytes* rather than a
 /// `String` so a caller holding text that is not (yet) valid UTF-8 can still
 /// use it.
 ///
-/// `VALIDATE_UTF8` selects between the two callers' differing needs, without
-/// a second copy of this escape table -- three independent copies of one
-/// predicate is the drift trap #106 records:
-///
-/// - `true` ([`decode_escapes`], the hot `as_str` path): a literal run that
-///   is not valid UTF-8 fails immediately with [`JsonError::InvalidUtf8`],
-///   exactly where it did when this loop pushed `&str` chunks into a
-///   `String`. Preserving the *position* of that check, rather than deferring
-///   it to one `String::from_utf8` at the end, keeps the reported error kind
-///   unchanged for a string carrying both a bad literal byte and a later bad
-///   escape.
-/// - `false` (`jq::utf8_document`'s per-string repair, #1743): invalid bytes
-///   pass through verbatim, because reproducing jq's own substitution timing
-///   requires running the substitution over the *decoded* bytes -- jq
-///   substitutes inside `jv_string_sized`, after its lexer has decoded the
-///   escapes, not over the raw source span.
-///
-/// The escape errors themselves are reported identically under both, so a
-/// string the `false` caller cannot decode is exactly one the parser will
-/// reject anyway.
+/// `VALIDATE_UTF8` selects between strict UTF-8 checking and the raw-byte
+/// passthrough used by `jq::utf8_document`'s per-string repair (#1743).
 pub(crate) fn decode_escapes_into<const VALIDATE_UTF8: bool>(
     bytes: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), JsonError> {
-    /// Append `c`'s UTF-8 encoding. `char::encode_utf8` needs a scratch
-    /// buffer; `String::push`'s own byte-level equivalent is not public.
-    fn push_char(out: &mut Vec<u8>, c: char) {
-        let mut buf = [0u8; 4];
-        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-    }
+    decode_escapes_sink(bytes, &mut RawByteSink::<VALIDATE_UTF8>(out))
+}
 
-    let result = &mut *out;
+fn decode_escapes_sink<S: EscapeSink>(bytes: &[u8], result: &mut S) -> Result<(), JsonError> {
+    let len = bytes.len();
     let mut i = 0;
 
-    while i < bytes.len() {
+    while i < len {
         if bytes[i] == b'\\' {
-            if i + 1 >= bytes.len() {
+            if i + 1 >= len {
                 return Err(JsonError::InvalidEscape);
             }
             i += 1;
             match bytes[i] {
-                b'"' => result.push(b'"'),
-                b'\\' => result.push(b'\\'),
-                b'/' => result.push(b'/'),
-                b'b' => result.push(0x08), // backspace
-                b'f' => result.push(0x0C), // form feed
-                b'n' => result.push(b'\n'),
-                b'r' => result.push(b'\r'),
-                b't' => result.push(b'\t'),
+                b'"' => result.push_ascii(b'"'),
+                b'\\' => result.push_ascii(b'\\'),
+                b'/' => result.push_ascii(b'/'),
+                b'b' => result.push_ascii(0x08), // backspace
+                b'f' => result.push_ascii(0x0C), // form feed
+                b'n' => result.push_ascii(b'\n'),
+                b'r' => result.push_ascii(b'\r'),
+                b't' => result.push_ascii(b'\t'),
                 b'u' => {
                     // Unicode escape: \uXXXX
-                    if i + 4 >= bytes.len() {
+                    if i + 4 >= len {
                         return Err(JsonError::InvalidUnicodeEscape);
                     }
                     let hex = &bytes[i + 1..i + 5];
@@ -3175,7 +3293,7 @@ pub(crate) fn decode_escapes_into<const VALIDATE_UTF8: bool>(
                     // Check for surrogate pair
                     if (0xD800..=0xDBFF).contains(&codepoint) {
                         // High surrogate - must be followed by low surrogate
-                        if i + 6 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 2] == b'u' {
+                        if i + 6 < len && bytes[i + 1] == b'\\' && bytes[i + 2] == b'u' {
                             let low_hex = &bytes[i + 3..i + 7];
                             let low = parse_hex4(low_hex)?;
                             if (0xDC00..=0xDFFF).contains(&low) {
@@ -3184,7 +3302,7 @@ pub(crate) fn decode_escapes_into<const VALIDATE_UTF8: bool>(
                                     + ((codepoint as u32 - 0xD800) << 10)
                                     + (low as u32 - 0xDC00);
                                 if let Some(c) = char::from_u32(cp) {
-                                    push_char(result, c);
+                                    result.push_char(c);
                                     i += 6; // Skip \uXXXX for low surrogate
                                 } else {
                                     return Err(JsonError::InvalidUnicodeEscape);
@@ -3206,14 +3324,13 @@ pub(crate) fn decode_escapes_into<const VALIDATE_UTF8: bool>(
                         // high-surrogate arm's `Err` (falling back to the raw
                         // span) remains the already-documented leniency for
                         // the case jq genuinely does reject.
-                        push_char(result, '\u{FFFD}');
+                        result.push_char('\u{FFFD}');
                     } else {
                         // Regular BMP character: codepoint is a u16 (from
                         // parse_hex4) outside 0xD800-0xDFFF (both arms above
                         // already cover that whole range), so it's always a
                         // valid char and this can't fail.
-                        push_char(
-                            result,
+                        result.push_char(
                             char::from_u32(codepoint as u32)
                                 .expect("non-surrogate u16 is always a valid char"),
                         );
@@ -3223,39 +3340,65 @@ pub(crate) fn decode_escapes_into<const VALIDATE_UTF8: bool>(
             }
             i += 1;
         } else {
-            // Regular UTF-8 byte - copy until next backslash or end
+            // Regular UTF-8 byte - SWAR scan 8 bytes at a time until next backslash or end
             let start = i;
-            while i < bytes.len() && bytes[i] != b'\\' {
+            let mut adv = 0usize;
+            for chunk in bytes[i..].chunks_exact(8) {
+                let w = u64::from_le_bytes(chunk.try_into().unwrap());
+                let m = swar_has_byte(w, b'\\');
+                if m != 0 {
+                    adv += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                adv += 8;
+            }
+            i += adv;
+            while i < len && bytes[i] != b'\\' {
                 i += 1;
             }
-            let chunk = &bytes[start..i];
-            if VALIDATE_UTF8 && core::str::from_utf8(chunk).is_err() {
-                return Err(JsonError::InvalidUtf8);
-            }
-            result.extend_from_slice(chunk);
+            result.push_literal_chunk(&bytes[start..i])?;
         }
     }
 
     Ok(())
 }
 
-/// Parse 4 hex digits into a u16.
+/// 256-byte lookup table mapping ASCII hex digits to `0..=15` and all other
+/// bytes to `0xFF`.
+const HEX_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        lut[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        lut[b as usize] = b - b'A' + 10;
+        b += 1;
+    }
+    lut
+};
+
+/// Parse 4 hex digits into a u16 using a single branch on the 4-byte LUT mask.
+#[inline]
 fn parse_hex4(hex: &[u8]) -> Result<u16, JsonError> {
-    if hex.len() != 4 {
+    let [h0, h1, h2, h3] = *hex else {
+        return Err(JsonError::InvalidUnicodeEscape);
+    };
+    let d0 = HEX_LUT[h0 as usize];
+    let d1 = HEX_LUT[h1 as usize];
+    let d2 = HEX_LUT[h2 as usize];
+    let d3 = HEX_LUT[h3 as usize];
+    if (d0 | d1 | d2 | d3) & 0xF0 != 0 {
         return Err(JsonError::InvalidUnicodeEscape);
     }
-
-    let mut value = 0u16;
-    for &b in hex {
-        let digit = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => return Err(JsonError::InvalidUnicodeEscape),
-        };
-        value = value * 16 + digit as u16;
-    }
-    Ok(value)
+    Ok(((d0 as u16) << 12) | ((d1 as u16) << 8) | ((d2 as u16) << 4) | (d3 as u16))
 }
 
 /// Decodes a JSON object key under yq's JSON reader (`goccy/go-json`) rules (#8511): raw invalid
