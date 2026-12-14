@@ -12987,27 +12987,32 @@ fn propagate_assign_copied_presentation(
             // Each read in turn, skipping one the document lacks, as yq writes each result of the
             // right side over the last (`.c = (.a, .nope)` is `.a`'s node).
             // Read before any target is written, as `(.c, .d) = .c` must copy what `.c` held going
-            // in. At stage 0 of a multi-stage chain, if a later stage rewrote or deleted the
-            // source (`.c += .b | .b = 9`), fall back to the pristine node it read.
-            let sources: Option<Vec<(CommentTree, &OwnedValue)>> = reads
+            // in. At stage 0 of a multi-stage chain, if the finished source no longer matches any
+            // target (e.g. a later stage rewrote or deleted it: `.c += .b | .b = 9`), fall back to
+            // the pristine node it read.
+            let mut sources: Option<Vec<(CommentTree, &OwnedValue)>> = reads
                 .iter()
                 .filter_map(|steps| {
-                    let meta_path = meta_path_of(steps);
-                    let final_read = owned_value_at(value, &meta_path);
-                    if stage == 0 && !lone {
-                        let pristine_read = owned_value_at(pristine_value, &meta_path);
-                        if final_read != pristine_read {
-                            let read = pristine_read?;
-                            return Some(
-                                comment_tree_at_path(pristine, steps)
-                                    .map(|node| (node.clone(), read)),
-                            );
-                        }
-                    }
-                    let read = final_read?;
+                    let read = owned_value_at(value, &meta_path_of(steps))?;
                     Some(comment_tree_at_path_mut(tree, steps).map(|node| (node.clone(), read)))
                 })
                 .collect();
+            let has_matching_target = |srcs: &[(CommentTree, &OwnedValue)]| {
+                srcs.last().is_some_and(|(_, read)| {
+                    raw_targets
+                        .iter()
+                        .any(|steps| owned_value_at(value, &meta_path_of(steps)) == Some(*read))
+                })
+            };
+            if stage == 0 && !lone && !sources.as_deref().is_some_and(has_matching_target) {
+                sources = reads
+                    .iter()
+                    .filter_map(|steps| {
+                        let read = owned_value_at(pristine_value, &meta_path_of(steps))?;
+                        Some(comment_tree_at_path(pristine, steps).map(|node| (node.clone(), read)))
+                    })
+                    .collect();
+            }
             if let Some(sources) = sources {
                 if let Some(&(_, read)) = sources.last() {
                     // Only the targets that still hold what was read take a copy, so a stage that

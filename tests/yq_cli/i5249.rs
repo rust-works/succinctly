@@ -499,14 +499,14 @@ fn test_compound_assign_container_sources_keep_aliases_and_presentation_5249() -
             "x: &x [1]\nb: *x\nc: *x\n",
         ),
         (
-            "c: null\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: null\n",
             ".c += .b",
-            "c: *x\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: *x\n",
         ),
         (
-            "c: ~\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: ~\n",
             ".c -= .b",
-            "c: *x\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: *x\n",
         ),
         (
             "x: &x [1]\nb: [*x]\n",
@@ -529,9 +529,9 @@ fn test_compound_assign_container_sources_keep_aliases_and_presentation_5249() -
             "x: &x 1\nb: [*x, 2]\nc: [*x, 2]\n",
         ),
         (
-            "c: null\nx: &x [1]\nb: [*x]\n",
+            "x: &x [1]\nb: [*x]\nc: null\n",
             ".c += .b",
-            "c: [*x]\nx: &x [1]\nb: [*x]\n",
+            "x: &x [1]\nb: [*x]\nc: [*x]\n",
         ),
         (
             "x: &x {p: 1}\nb: *x\n",
@@ -721,65 +721,65 @@ fn test_compound_assign_into_empty_target_copies_presentation_5249() -> Result<(
 fn test_compound_assign_onto_existing_container_targets_5249() -> Result<()> {
     let cases = [
         (
-            "c: [0]\nx: &x [1]\nb: [*x]\n",
+            "x: &x [1]\nb: [*x]\nc: [0]\n",
             ".c += .b",
-            "c: [0, *x]\nx: &x [1]\nb: [*x]\n",
+            "x: &x [1]\nb: [*x]\nc: [0, *x]\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: [*x]\n",
+            "x: &x 1\nb: [*x]\nc: [0]\n",
             ".c += .b",
-            "c: [0, *x]\nx: &x 1\nb: [*x]\n",
+            "x: &x 1\nb: [*x]\nc: [0, *x]\n",
         ),
         (
-            "c: [0]\nx: &x {p: 1}\nb: *x\n",
+            "x: &x {p: 1}\nb: *x\nc: [0]\n",
             ".c += .b",
-            "c: [0, *x]\nx: &x {p: 1}\nb: *x\n",
+            "x: &x {p: 1}\nb: *x\nc: [0, *x]\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: {k: *x}\n",
+            "x: &x 1\nb: {k: *x}\nc: [0]\n",
             ".c += .b",
-            "c: [0, {k: *x}]\nx: &x 1\nb: {k: *x}\n",
+            "x: &x 1\nb: {k: *x}\nc: [0, {k: *x}]\n",
         ),
         (
-            "c:\n  - 0\nx: &x [1]\nb: [*x]\n",
+            "x: &x [1]\nb: [*x]\nc:\n  - 0\n",
             ".c += .b",
-            "c:\n  - 0\n  - *x\nx: &x [1]\nb: [*x]\n",
+            "x: &x [1]\nb: [*x]\nc:\n  - 0\n  - *x\n",
         ),
         (
-            "c: [0]\nx: &x [1]\nb: [2, *x]\n",
+            "x: &x [1]\nb: [2, *x]\nc: [0]\n",
             ".c += .b",
-            "c: [0, 2, *x]\nx: &x [1]\nb: [2, *x]\n",
+            "x: &x [1]\nb: [2, *x]\nc: [0, 2, *x]\n",
         ),
         (
-            "c: [0]\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: [0]\n",
             ".c += [.b]",
-            "c: [0, *x]\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: [0, *x]\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0]\n",
             ".c += {\"k\": .b}",
-            "c: [0, {k: *x}]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0, {k: *x}]\n",
         ),
         ("x: &x 1\nc: [*x]\n", ".c += .c", "x: &x 1\nc: [*x, *x]\n"),
         (
-            "c: {a: 0}\nx: &x {p: 1}\nb: {k: *x}\n",
+            "x: &x {p: 1}\nb: {k: *x}\nc: {a: 0}\n",
             ".c += .b",
-            "c: {a: 0, k: *x}\nx: &x {p: 1}\nb: {k: *x}\n",
+            "x: &x {p: 1}\nb: {k: *x}\nc: {a: 0, k: *x}\n",
         ),
         (
-            "c: {a: 0}\nx: &x 1\nb: {k: *x}\n",
+            "x: &x 1\nb: {k: *x}\nc: {a: 0}\n",
             ".c += .b",
-            "c: {a: 0, k: *x}\nx: &x 1\nb: {k: *x}\n",
+            "x: &x 1\nb: {k: *x}\nc: {a: 0, k: *x}\n",
         ),
         (
-            "c:\n  a: 0\nx: &x 1\nb:\n  k: *x\n",
+            "x: &x 1\nb:\n  k: *x\nc:\n  a: 0\n",
             ".c += .b",
-            "c:\n  a: 0\n  k: *x\nx: &x 1\nb:\n  k: *x\n",
+            "x: &x 1\nb:\n  k: *x\nc:\n  a: 0\n  k: *x\n",
         ),
         (
-            "c: {k: 0}\nx: &x 1\nb: {k: *x}\n",
+            "x: &x 1\nb: {k: *x}\nc: {k: 0}\n",
             ".c += .b",
-            "c: {k: *x}\nx: &x 1\nb: {k: *x}\n",
+            "x: &x 1\nb: {k: *x}\nc: {k: *x}\n",
         ),
         (
             "x: &x 1\nc: {k: *x}\nb: {k: 2}\n",
@@ -797,9 +797,9 @@ fn test_compound_assign_onto_existing_container_targets_5249() -> Result<()> {
             "x: &x 1\nc: {k: 1}\n",
         ),
         (
-            "c: {a: 0}\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: {a: 0}\n",
             ".c += {\"k\": .b}",
-            "c: {a: 0, k: *x}\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: {a: 0, k: *x}\n",
         ),
         (
             "x: &x 1\nb: {k: {m: *x}}\nc: {a: 0}\n",
@@ -808,9 +808,9 @@ fn test_compound_assign_onto_existing_container_targets_5249() -> Result<()> {
         ),
         // Concatenating a sequence alias flattens `[0] + [1] = [0, 1]` here; must stay plain `[0, 1]`.
         (
-            "c: [0]\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: [0]\n",
             ".c += .b",
-            "c: [0, 1]\nx: &x [1]\nb: *x\n",
+            "x: &x [1]\nb: *x\nc: [0, 1]\n",
         ),
     ];
     for (input, filter, expected) in cases {
@@ -929,29 +929,29 @@ fn test_compound_assign_as_a_pipe_stage_5249() -> Result<()> {
         ),
         // Existing sequence target inside a longer pipe.
         (
-            "c: [0]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0]\n",
             ".c += .b | .d = 1",
-            "c: [0, *x]\nx: &x 1\nb: *x\nd: 1\n",
+            "x: &x 1\nb: *x\nc: [0, *x]\nd: 1\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0]\n",
             ".c += .b | .c += .b",
-            "c: [0, *x, *x]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0, *x, *x]\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0]\n",
             ".c += .b | .c[1] = 9",
-            "c: [0, 9]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0, 9]\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0]\n",
             ".c += .b | .d = .c[1]",
-            "c: [0, *x]\nx: &x 1\nb: *x\nd: *x\n",
+            "x: &x 1\nb: *x\nc: [0, *x]\nd: *x\n",
         ),
         (
-            "c: [0]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [0]\n",
             ".c += .b | del(.c[0])",
-            "c: [*x]\nx: &x 1\nb: *x\n",
+            "x: &x 1\nb: *x\nc: [*x]\n",
         ),
         (
             "a: &x 1\nb: [2, *x]\n",
@@ -1057,6 +1057,49 @@ fn test_compound_assign_as_a_pipe_stage_5249() -> Result<()> {
             "c: 3 # cc\nb: 9 # bc\n",
         ),
         ("b: ~\n", ".c += .b | .d = 1", "b: ~\nc: ~\nd: 1\n"),
+    ];
+    for (input, filter, expected) in cases {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+        let (plain, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "-o=json {filter} on {input:?}");
+        let (roundtrip, code) = run_yq_stdin(".", &output, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "roundtrip {filter} on {input:?}");
+        assert_eq!(
+            plain, roundtrip,
+            "roundtrip mismatch for {filter} on {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// ADR-0018 rule 4(a): when a `+=` target appears before the `&x` anchor in document order,
+/// `yq v4.53.3` emits a forward `*x` that `yq` itself refuses to parse back (`unknown anchor 'x'
+/// referenced`). `succinctly yq` expands the forward reference so the output round-trips cleanly.
+#[test]
+fn test_compound_assign_forward_alias_expands_soundly_5249() -> Result<()> {
+    let cases = [
+        (
+            "c: null\nx: &x [1]\nb: *x\n",
+            ".c += .b",
+            "c:\n  - 1\nx: &x [1]\nb: *x\n",
+        ),
+        (
+            "c: null\nx: &x [1]\nb: [*x]\n",
+            ".c += .b",
+            "c: [[1]]\nx: &x [1]\nb: [*x]\n",
+        ),
+        (
+            "c: [0]\nx: &x [1]\nb: [*x]\n",
+            ".c += .b",
+            "c: [0, [1]]\nx: &x [1]\nb: [*x]\n",
+        ),
+        (
+            "c: [0]\nx: &x 1\nb: *x\n",
+            ".c += .b | .d = 1",
+            "c: [0, 1]\nx: &x 1\nb: *x\nd: 1\n",
+        ),
     ];
     for (input, filter, expected) in cases {
         let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
