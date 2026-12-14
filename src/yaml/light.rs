@@ -893,9 +893,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             //     stale earlier scalar's end at or before the dash (compact storage).
             //
             //   * a plain scalar that merely *begins* `- `, which is what `[- x]` and
-            //     `a: - x` produce. Invalid YAML — the strict validator rejects both — but
-            //     the parser records a real trimmed end past the content, and dropping that
-            //     content silently is a worse failure mode than preserving the text.
+            //     `a: - x` produce in the library loader (`YamlIndex::build`; yq mode
+            //     refuses both, #6413/#6355). Invalid YAML — the strict validator rejects
+            //     both — but the parser records a real trimmed end past the content, and
+            //     dropping that content silently is a worse failure mode than preserving
+            //     the text.
             //
             // So `end > text_pos` means "this node has an extent of its own". Cold path:
             // only reached when a `- `-prefixed node has no BP child, i.e. for empty
@@ -21544,8 +21546,9 @@ mod tests {
         // extent is the dash alone
         assert_eq!(first_doc_json(b"[- ]\n"), r#"["-"]"#);
         // Same-line block mapping value is NOT this rule's business any more: #325
-        // made the parser emit a real block sequence there, exactly as the note this
-        // replaces anticipated. Pinned in `test_inline_seq_as_mapping_value_*` below.
+        // made the library loader (`YamlIndex::build`) emit a real block sequence
+        // there (yq mode refuses it since #6355). Pinned in
+        // `test_inline_seq_as_mapping_value_*` below.
         assert_eq!(first_doc_json(b"key: - a\n"), r#"{"key":["a"]}"#);
     }
 
@@ -21586,10 +21589,11 @@ mod tests {
     /// (trailing spaces are trimmed), so this decodes as the string `"-"` — where
     /// before #332 it was `null`, the same silent loss as `a: - x`.
     ///
-    /// Pinned apart from the `- x` shapes because it is the one #325 is expected to
-    /// flip: once the parser emits a real sequence for a same-line `- ` value, this
-    /// becomes the empty item `{"a":[null]}`. `yq` rejects the input either way
-    /// (`block sequence entries are not allowed in this context`).
+    /// Pinned apart from the `- x` shapes because it is the one #325 flipped for
+    /// the library loader (`YamlIndex::build`): once the library loader emits a
+    /// real sequence for a same-line `- ` value, this becomes the empty item
+    /// `{"a":[null]}`. `yq` and `succinctly yq` (`yq_mode`, #6355) reject the
+    /// input (`block sequence entries are not allowed in this context`).
     #[test]
     fn test_bare_dash_as_same_line_mapping_value_is_an_empty_item() {
         // Renamed and re-pinned by #325. #332 made these read back as the string
@@ -22550,13 +22554,14 @@ mod tests {
     }
 
     // =========================================================================
-    // Inline block sequence as a mapping value (#325)
+    // Inline block sequence as a mapping value (#325, library loader only since #6355)
     // =========================================================================
     // `a: - x` is invalid YAML (test-suite case 5U3A: a block sequence may not
-    // begin on the same line as its parent mapping key) and the opt-in strict
-    // validator rejects it. The loader does minimal validation by design, so it
-    // parses the obvious extension instead of silently discarding the content,
-    // which is what it used to do -- `a: - x` read back as `{"a":null}`.
+    // begin on the same line as its parent mapping key); the opt-in strict
+    // validator rejects it, and `yq_mode` (`succinctly yq`) refuses it since
+    // #6355. The library loader (`YamlIndex::build`) does minimal validation by
+    // design and keeps #325's extension instead of silently discarding the
+    // content, which is what it used to do -- `a: - x` read back as `{"a":null}`.
 
     // These reuse #332's `first_doc_json` above, which additionally asserts that the
     // buffered and streaming JSON writers agree, rather than adding a second helper.
@@ -22682,10 +22687,11 @@ mod tests {
     fn test_inline_seq_as_compact_mapping_value_keeps_content() {
         // `parse_compact_mapping_entry`'s own inline-value branch didn't get the
         // #325 dash-sequence dispatch that its siblings (`parse_mapping_entry`,
-        // `parse_explicit_value`, `parse_value`) did, so a compact mapping's own
-        // same-line dash value fell through to `parse_inline_value` and read back
-        // as the scalar `"- x"` instead of the sequence `["x"]` — the same bug
-        // #325 fixed, one level deeper.
+        // `parse_explicit_value`, `parse_value`) did, so in the library loader
+        // (`YamlIndex::build`) a compact mapping's own same-line dash value fell
+        // through to `parse_inline_value` and read back as the scalar `"- x"`
+        // instead of the sequence `["x"]` — the same bug #325 fixed, one level
+        // deeper. (`yq_mode` refuses it since #6355; library builds keep #325.)
         assert_eq!(first_doc_json(b"- a: - x\n"), r#"[{"a":["x"]}]"#);
         // Bare dash is an empty item, matching the top-level case.
         assert_eq!(first_doc_json(b"- a: -\n"), r#"[{"a":[null]}]"#);

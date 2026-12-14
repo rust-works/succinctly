@@ -134,19 +134,14 @@ In a flow collection it is the sequence-entry indicator too, and no block sequen
 Since [#6413](https://github.com/rust-works/succinctly/issues/6413) `succinctly yq` refuses it as well (`[- x]`, `[a, - x]`, `{a: - x}`; this check is made in yq mode only); until then `succinctly yq` read the plain scalar `"- x"`, which is what [#332](https://github.com/rust-works/succinctly/issues/332) chose over silently discarding the content (`[null]`).
 A `-` *not* followed by whitespace is an ordinary flow plain scalar and always was: `[-]` is `["-"]`, `[-1]` is `[-1]`.
 
-The **block** spelling `key: - a` is equally invalid, but it does have a valid reading to
-fall back on, so [#325](https://github.com/rust-works/succinctly/issues/325) takes it
-rather than refusing it: the loader emits the block sequence the author plainly
-meant, which keeps the structure the author wrote.
+The **block** spelling `key: - a` is equally invalid.
+In the library loader (`YamlIndex::build`), [#325](https://github.com/rust-works/succinctly/issues/325) emits the block sequence the author plainly meant (`{"key":["a"]}`), with a continuation line at the same column joining that sequence (`key: - a\n     - b` is `{"key":["a","b"]}`) and a bare `key: -` read as an empty item (`{"key":[null]}`) rather than silently dropping the content.
+Since [#6355](https://github.com/rust-works/succinctly/issues/6355), `succinctly yq` (`yq_mode`) refuses it as `yq` does:
 
 ```
 $ printf 'key: - a\n' | succinctly yq -o json -I0 '.'
-{"key":["a"]}             # yq: block sequence entries are not allowed in this context
+Error: YAML parse error: unexpected character '-' at offset 5: block sequence entries are not allowed in this context   # yq: block sequence entries are not allowed in this context
 ```
-
-A continuation line at the same column joins that sequence (`key: - a\n     - b` is
-`{"key":["a","b"]}`), and a bare `key: -` is an empty item, `{"key":[null]}` — the `-` is
-an indicator, so there is no text to preserve.
 
 A continuation line can also be invalid the other way: out-dented, sitting strictly between
 the sequence's own indent and whatever encloses it, rather than on the mapping key's line.
