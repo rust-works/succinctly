@@ -330,10 +330,15 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         } if cx.wide => {
             patterns.len() == 1 && settles(source, budget, cx) && settles(body, budget, cx)
         }
-        Expr::Object(entries) if cx.wide => entries.iter().all(|entry| {
+        // An object construction yields at most one value when every entry is a
+        // key/value pair whose key and value settle; walking it here (rather
+        // than falling through to `yields_at_most_one_value`) keeps `budget`
+        // and yq mode's computed-index refusal (`!cx.jq`) in effect.
+        Expr::Object(entries) => entries.iter().all(|entry| {
             (match &entry.key {
                 ObjectKey::Expr(key) => settles(key, budget, cx),
-                ObjectKey::Literal(_) | ObjectKey::Bare => true,
+                ObjectKey::Literal(_) => true,
+                ObjectKey::Bare => false,
             }) && settles(&entry.value, budget, cx)
         }),
         // #7795: `first(f)` stops `f` at its first output, but a `?//` in `f` is still retried by a
@@ -1367,6 +1372,8 @@ mod tests {
             ("select(. > 1)", true),
             ("tostring | length", true),
             ("[.[] | . + 1]", true),
+            ("{a: . + 1, (. | type): 1}", true),
+            ("{a: (1, 2)}", false),
             // Composed of parts that settle, across the two recognitions.
             ("(length * 0) + 1", true),
             ("if length > 1 then . + 1 else sort end", true),
@@ -1401,11 +1408,24 @@ mod tests {
     /// computed key or bound does not settle in yq mode.
     #[test]
     fn a_computed_index_settles_in_jq_mode_only_5379() {
-        for src in [".a[select(false)]", ".[.n]", ".a[1:.n]", "(.a)[.n] + 1"] {
+        for src in [
+            ".a[select(false)]",
+            ".[.n]",
+            ".a[1:.n]",
+            "(.a)[.n] + 1",
+            "{k: .a[select(false)]}",
+        ] {
             let expr = parse(src).expect("parses");
             assert!(stage_settles(&expr, true), "jq: `{src}`");
             assert!(!stage_settles(&expr, false), "yq: `{src}`");
         }
+        // A bare entry (yq's `COLLECT_OBJECT`) can fan out and never settles.
+        let bare = Expr::Object(vec![crate::jq::expr::ObjectEntry {
+            key: ObjectKey::Bare,
+            value: Expr::Identity,
+        }]);
+        assert!(!stage_settles(&bare, false));
+        assert!(!stage_settles(&bare, true));
         // A literal key reads one child in both.
         let expr = parse(".a[1] + .a[0:1][0]").expect("parses");
         assert!(stage_settles(&expr, false));

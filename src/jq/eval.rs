@@ -52678,6 +52678,20 @@ pub(crate) fn yields_at_most_one_value(expr: &Expr) -> bool {
         // up (`getpath([(1,2)])`) are ones nobody writes, and a uniform rule
         // is the one that stays correct as variants are added.
         Expr::Array(inner) => yields_at_most_one_value(inner),
+        // #5506: an object construction takes the cartesian product of its keys
+        // and values, so when every entry is a key/value pair whose key and
+        // value yield at most one value, it yields at most one object (one
+        // times one is one) and raises only before yielding. `ObjectKey::Bare`
+        // (yq's `COLLECT_OBJECT` bare entry, #2783) is refused: it splats a
+        // node's children and can fan out even over a single value.
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            yields_at_most_one_value(&entry.value)
+                && match &entry.key {
+                    ObjectKey::Literal(_) => true,
+                    ObjectKey::Expr(key) => yields_at_most_one_value(key),
+                    ObjectKey::Bare => false,
+                }
+        }),
         // `first(f)` truncates to one output whatever `f` produces, but
         // recursing keeps this whitelist free of any shape that can emit a
         // value and then raise -- see `Expr::Try` above, which relies on it.
@@ -188152,6 +188166,132 @@ mod tests {
                     let gated = consumer.replace("COND", cond);
                     let driven = gated.replace(".[]?;", ".[]? | .;");
                     assert_ne!(gated, driven);
+                    assert_eq!(
+                        outputs_and_end(doc, &gated),
+                        outputs_and_end(doc, &driven),
+                        "`{gated}` on {}",
+                        String::from_utf8_lossy(doc)
+                    );
+                }
+            }
+        }
+    }
+
+    /// #5506: [`yields_at_most_one_value`] admits an object construction when
+    /// every entry is a key/value pair whose key and value yield at most one
+    /// value, and refuses multi-output keys or values, refused leaves (`?`,
+    /// `try`, `line`, `column`), and yq's [`ObjectKey::Bare`].
+    #[test]
+    fn yields_at_most_one_value_object_construction_5506() {
+        for admitted in [
+            "{}",
+            "{a: 1}",
+            "{a: .}",
+            "{a}",
+            "{(. | type): 1}",
+            r#"{"k\(. | type)": .}"#,
+            "{a: {b: .}}",
+            "{a: select(false)}",
+            "{a: empty}",
+            "{a: 1, b: type}",
+        ] {
+            let expr = parse(admitted).unwrap();
+            assert!(
+                yields_at_most_one_value(&expr),
+                "expected `{admitted}` to be admitted"
+            );
+        }
+        for refused in [
+            "{a: (1, 2)}",
+            r#"{(("a", "b")): 1}"#,
+            r#"{"k\(1, 2)": 1}"#,
+            "{a: .[]}",
+            "{a: {b: (1, 2)}}",
+            "{a: (try . catch null)}",
+            "{a: .x?}",
+        ] {
+            let expr = parse(refused).unwrap();
+            assert!(
+                !yields_at_most_one_value(&expr),
+                "expected `{refused}` to be refused"
+            );
+        }
+        // `ObjectKey::Bare` (yq's `COLLECT_OBJECT` bare entry) can splat a
+        // single node into many outputs and must be refused even when its
+        // expression is single-valued.
+        let bare_only = Expr::Object(vec![ObjectEntry {
+            key: ObjectKey::Bare,
+            value: Expr::Identity,
+        }]);
+        assert!(!yields_at_most_one_value(&bare_only));
+        let bare_with_pair = Expr::Object(vec![
+            ObjectEntry {
+                key: ObjectKey::Literal("a".to_string()),
+                value: Expr::Literal(Literal::Int(1)),
+            },
+            ObjectEntry {
+                key: ObjectKey::Bare,
+                value: Expr::Identity,
+            },
+        ]);
+        assert!(!yields_at_most_one_value(&bare_with_pair));
+        // `line` and `column` stay off the allow-list inside objects too.
+        for pos_builtin in [Builtin::Line, Builtin::Column] {
+            let pos_obj = Expr::Object(vec![ObjectEntry {
+                key: ObjectKey::Literal("p".to_string()),
+                value: Expr::Builtin(pos_builtin),
+            }]);
+            assert!(!yields_at_most_one_value(&pos_obj));
+        }
+    }
+
+    /// #5506: gated structural descent with object-construction `cond`s agrees
+    /// with the evaluator-driven walk (`.[]? | .`), and multi-output object
+    /// `cond`s remain un-gated.
+    #[test]
+    fn walk_descendants_gated_object_cond_agrees_with_evaluator_driven_walk_5506() {
+        let docs: [&[u8]; 3] = [
+            b"0",
+            br#"{"a":{"x":1,"y":[1,2]},"c":{"x":99}}"#,
+            br#"[[1,2],{"k":"v"},null]"#,
+        ];
+        let admitted_conds = [
+            "{}",
+            "{a: .} != {}",
+            r#"{t: type} != {t: "number"}"#,
+            "{(. | type): 1} != {}",
+            "{a: select(false)}",
+            "{(.): 1} != {}",
+            "objects | {x} != {x: 99}",
+        ];
+        for cond in admitted_conds {
+            assert!(
+                matches!(
+                    parse(&format!("recurse(.[]?; {cond})")).unwrap(),
+                    Expr::Builtin(Builtin::RecurseCond(f, c)) if is_gated_structural_descent(&f, Some(&c))
+                ),
+                "`{cond}` is not admitted"
+            );
+        }
+        for refused in ["{a: (1, 2)} != {}", r#"{(("a", "b")): 1} != {}"#] {
+            assert!(
+                matches!(
+                    parse(&format!("recurse(.[]?; {refused})")).unwrap(),
+                    Expr::Builtin(Builtin::RecurseCond(f, c)) if !is_gated_structural_descent(&f, Some(&c))
+                ),
+                "`{refused}` should not be admitted"
+            );
+        }
+        for doc in docs {
+            for cond in admitted_conds {
+                for consumer in [
+                    "[recurse(.[]?; COND)]",
+                    "[first(recurse(.[]?; COND))]",
+                    "[limit(3; recurse(.[]?; COND))]",
+                    "try [recurse(.[]?; COND)] catch .",
+                ] {
+                    let gated = consumer.replace("COND", cond);
+                    let driven = gated.replace(".[]?;", ".[]? | .;");
                     assert_eq!(
                         outputs_and_end(doc, &gated),
                         outputs_and_end(doc, &driven),

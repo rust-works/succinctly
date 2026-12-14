@@ -1,7 +1,7 @@
 //! #5506: `recurse(.[]?; cond)` (a `--jq-extensions` builtin in yq mode) took the cursor walk only for the
 //! `cond`s a hand-written allow-list admitted, and `tag`, `kind`, `style`, `anchor`, `tojson`, `test`,
-//! `any`, `all` and `isempty` were not on it. Such a `cond` kept the owned walk, which expands every
-//! alias (a ladder of aliases doubles per level) and answers more nodes than `..` does.
+//! `any`, `all`, `isempty` and object constructions were not on it. Such a `cond` kept the owned walk,
+//! which expands every alias (a ladder of aliases doubles per level) and answers more nodes than `..` does.
 //!
 //! `recurse(f; cond)` is not a real yq builtin, so there is no yq capture to pin: the rows pin the
 //! extension to `..` for a `cond` that is true of every node.
@@ -32,6 +32,11 @@ const CONDS: &[&str] = &[
     "(isempty(.[]?) | not or true)",
     "((arrays | any) // true) or true",
     "((arrays | all) // true) or true",
+    "{}",
+    "{a: .} != {}",
+    r#"{t: type} != {t: "~"}"#,
+    "{(. | type): 1} != {}",
+    r#"{"k\(. | type)": 1} != {}"#,
 ];
 
 /// Anchors, aliases, a merge key, a tag and a comment: the shapes where the owned walk's alias
@@ -66,6 +71,10 @@ fn test_recurse_cond_tag_stops_at_an_alias_like_type_5506() -> Result<()> {
         r#"type != "!!null""#,
         r#"tag != "!!null""#,
         r#"kind != "x""#,
+        "{}",
+        "{a: .} != {}",
+        r#"{t: type} != {t: "!!null"}"#,
+        "{(. | type): 1} != {}",
     ] {
         assert_eq!(
             run(&format!("[recurse(.[]?; {cond})] | length"), doc)?,
@@ -74,6 +83,25 @@ fn test_recurse_cond_tag_stops_at_an_alias_like_type_5506() -> Result<()> {
         );
     }
     assert_eq!(run("[..] | length", doc)?, "7");
+    // A field-reading object construction also stops at an alias: on a map-only document,
+    // `recurse(.[]?; {k: .x} != {k: 99})` visits root, `a`, `a.y` and `*b` (4, matching `..`),
+    // where the owned walk expands `*b` and visits `*b.y` too (5).
+    let map_doc = "a: &b {x: 1, y: {x: 2}}\nc: *b\n";
+    assert_eq!(
+        run("[recurse(.[]?; {k: .x} != {k: 99})] | length", map_doc)?,
+        "4"
+    );
+    assert_eq!(
+        run("[.. | select({k: .x} != {k: 99})] | length", map_doc)?,
+        "4"
+    );
+    assert_eq!(
+        run(
+            "def f(c): [recurse(.[]?; c)] | length; f({k: .x} != {k: 99})",
+            map_doc
+        )?,
+        "5"
+    );
     Ok(())
 }
 
@@ -138,6 +166,17 @@ fn test_recurse_cond_of_the_gained_builtins_agrees_with_the_owned_walk_5506() ->
         r#"anchor == """#,
         "(tojson | length) < 5",
         r#"(tojson | test("1"))"#,
+        "{}",
+        "{a: .} != {}",
+        r#"{t: type} != {t: "!!null"}"#,
+        "{(. | type): 1} != {}",
+        "{(.): 1} != {}",
+        "{k: .x} != {k: 99}",
+        "{a: select(false)}",
+        "{a: empty}",
+        "{a: (1, 2)} != {}",
+        r#"{(("a", "b")): 1} != {}"#,
+        "{.}",
     ] {
         let direct = format!("[recurse(.[]?; {cond}) | tojson]");
         let owned = format!("def f(c): [recurse(.[]?; c) | tojson]; f({cond})");
@@ -145,5 +184,38 @@ fn test_recurse_cond_of_the_gained_builtins_agrees_with_the_owned_walk_5506() ->
         let (want, _, want_code) = run_yq_stdin_with_stderr(&owned, doc, ARGS)?;
         assert_eq!((out.trim(), code), (want.trim(), want_code), "`{cond}`");
     }
+    Ok(())
+}
+
+/// Multi-output object keys/values and yq's bare `COLLECT_OBJECT` entry (`{.}`) must not be
+/// admitted as single-valued: each keeps multi-output recursion semantics, while an empty-yielding
+/// entry (`{a: select(false)}`) stops recursion cleanly at the root.
+#[test]
+fn test_recurse_cond_object_multi_output_and_empty_controls_5506() -> Result<()> {
+    let small = "a: [1]\n";
+    // Multi-output value and computed key: root (1) + 2*([1] + 2*(1)) = 7, matching jq 1.7.1.
+    assert_eq!(
+        run("[recurse(.[]?; {a: (1, 2)} != {})] | length", small)?,
+        "7"
+    );
+    assert_eq!(
+        run(
+            r#"[recurse(.[]?; {(("a", "b")): 1} != {})] | length"#,
+            small
+        )?,
+        "7"
+    );
+    // Empty-yielding entry prunes all children, leaving only the root.
+    assert_eq!(
+        run("[recurse(.[]?; {a: select(false)})] | length", small)?,
+        "1"
+    );
+    // Bare entry `{.}` splats `[[1, 2], [3, 4]]` into four truthy scalars, visiting `a` four
+    // times; must match the owned walk.
+    let nested = "a: [[1, 2], [3, 4]]\n";
+    assert_eq!(
+        run("[recurse(.[]?; {.})] | length", nested)?,
+        run("def f(c): [recurse(.[]?; c)] | length; f({.})", nested)?,
+    );
     Ok(())
 }
