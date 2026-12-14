@@ -40,6 +40,8 @@ fn int(n: i64) -> OwnedValue {
 enum ArrOp {
     /// `slice` of the window (a `&self` op, checked on its result).
     Slice(usize, usize),
+    /// `slice_of_slice(outer, inner)` (a `&self` op, checked on its result).
+    SliceOfSlice(usize, usize, usize, usize),
     Cut(usize, usize),
     Push(i64),
     Extend(Vec<i64>),
@@ -58,6 +60,8 @@ enum ArrOp {
 fn arr_op() -> impl Strategy<Value = ArrOp> {
     prop_oneof![
         (0usize..12, 0usize..12).prop_map(|(a, b)| ArrOp::Slice(a, b)),
+        (0usize..12, 0usize..12, 0usize..12, 0usize..12)
+            .prop_map(|(a, b, c, d)| ArrOp::SliceOfSlice(a, b, c, d)),
         (0usize..12, 0usize..12).prop_map(|(a, b)| ArrOp::Cut(a, b)),
         (-5i64..5).prop_map(ArrOp::Push),
         prop::collection::vec(-5i64..5, 0..3).prop_map(ArrOp::Extend),
@@ -81,7 +85,7 @@ fn clamp_range(a: usize, b: usize, len: usize) -> std::ops::Range<usize> {
 fn apply_arr(arr: &mut ArrayVec, op: &ArrOp) -> bool {
     let len = arr.len();
     match op {
-        ArrOp::Slice(..) => unreachable!("checked separately"),
+        ArrOp::Slice(..) | ArrOp::SliceOfSlice(..) => unreachable!("checked separately"),
         ArrOp::Cut(a, b) => {
             let r = clamp_range(*a, *b, len);
             let whole = r.start == 0 && r.end == len;
@@ -153,8 +157,10 @@ proptest! {
         steps in prop::collection::vec((arr_op(), any::<bool>(), any::<bool>()), 1..24),
     ) {
         let mut arr: ArrayVec = init.into_iter().map(int).collect();
+        let mut srcs = Vec::new();
         for (n, (op, attach, keep_sibling)) in steps.into_iter().enumerate() {
             let src = fresh_src(n as u32);
+            srcs.push(Rc::clone(&src));
             if attach {
                 arr.set_source(Rc::clone(&src));
             }
@@ -173,6 +179,21 @@ proptest! {
                     prop_assert!(out.source().is_none(), "a proper sub-slice drops the source");
                 }
                 prop_assert_eq!(arr.source(), had.as_ref(), "slice leaves its receiver alone");
+                continue;
+            }
+            if let ArrOp::SliceOfSlice(a, b, c, d) = op {
+                let outer = clamp_range(a, b, arr.len());
+                let inner = clamp_range(c, d, outer.len());
+                let composed = outer.start + inner.start..outer.start + inner.end;
+                let whole = composed.start == 0 && composed.end == arr.len();
+                let out = arr.slice_of_slice(outer, inner);
+                prop_assert_eq!(&out[..], &before[composed]);
+                if whole {
+                    prop_assert_eq!(out.source(), had.as_ref(), "a whole-window slice of a slice keeps the source");
+                } else {
+                    prop_assert!(out.source().is_none(), "a proper sub-slice of a slice drops the source");
+                }
+                prop_assert_eq!(arr.source(), had.as_ref(), "slice_of_slice leaves its receiver alone");
                 continue;
             }
 
@@ -194,6 +215,10 @@ proptest! {
                 prop_assert_eq!(sibling.source(), had.as_ref(), "a sibling's source is untouched");
             }
         }
+        drop(arr);
+        for (n, src) in srcs.iter().enumerate() {
+            prop_assert_eq!(Rc::strong_count(src), 1, "source {} leaked a handle", n);
+        }
     }
 }
 
@@ -210,8 +235,8 @@ enum ObjOp {
     OwnKeys,
     Collapse,
     PushOccurrence(usize, i64),
-    /// `shadow_replaced(slot, old)` after replacing the slot's live value, as
-    /// a duplicate-key builder calls it.
+    /// `shadow_replaced(slot % len, old)` straight on the sourced map, so its
+    /// own `clear_source` is the one under test (a no-op on an empty map).
     ShadowReplaced(usize, i64),
     FirstOccurrenceMut(usize, Option<i64>),
     GetMut(usize, Option<i64>),
@@ -320,13 +345,14 @@ fn apply_obj(map: &mut ObjectMap, op: &ObjOp) -> bool {
             false
         }
         ObjOp::ShadowReplaced(slot, v) => {
-            if *slot < map.len() {
-                let old = std::mem::replace(map.get_index_mut(*slot).expect("in range").1, int(*v));
-                map.shadow_replaced(*slot, old);
-            } else {
-                // Nothing to replace: still a `&mut` call that clears.
-                map.clear_source();
+            // Only `shadow_replaced` itself may clear here: the shadowed value
+            // is a fresh one, not taken out through a `&mut` accessor that
+            // would clear the source first.
+            if map.is_empty() {
+                return true;
             }
+            let slot = slot % map.len();
+            map.shadow_replaced(slot, int(*v));
             false
         }
         ObjOp::FirstOccurrenceMut(i, v) => {
@@ -450,8 +476,10 @@ proptest! {
         for (i, v) in init {
             m.push_occurrence(KEYS[i].into(), int(v));
         }
+        let mut srcs = Vec::new();
         for (n, (op, attach, keep_sibling)) in steps.into_iter().enumerate() {
             let src = fresh_src(n as u32);
+            srcs.push(Rc::clone(&src));
             if attach {
                 m.set_source(Rc::clone(&src));
             }
@@ -478,6 +506,10 @@ proptest! {
                 prop_assert_eq!(snapshot(&sibling), before, "a sibling's value is untouched");
                 prop_assert_eq!(sibling.source(), had.as_ref(), "a sibling's source is untouched");
             }
+        }
+        drop(m);
+        for (n, src) in srcs.iter().enumerate() {
+            prop_assert_eq!(Rc::strong_count(src), 1, "source {} leaked a handle", n);
         }
     }
 }
