@@ -1432,10 +1432,10 @@ mod yq_update_self_delete {
         pub(crate) fn enter() -> Self {
             Self(STATE.with(|c| c.replace(ARMED)))
         }
+    }
 
-        pub(crate) fn was_deleted(&self) -> bool {
-            STATE.with(Cell::get) == DELETED
-        }
+    pub(crate) fn was_deleted() -> bool {
+        STATE.with(Cell::get) == DELETED
     }
 
     impl Drop for Guard {
@@ -1576,10 +1576,10 @@ mod yq_update_self_delete {
         pub(crate) fn enter() -> Self {
             Self
         }
+    }
 
-        pub(crate) fn was_deleted(&self) -> bool {
-            false
-        }
+    pub(crate) fn was_deleted() -> bool {
+        false
     }
 }
 
@@ -1595,6 +1595,10 @@ mod yq_update_target_is_alias {
     pub(crate) fn enter(_is_alias: bool) -> Guard {
         Guard
     }
+}
+
+pub(crate) fn yq_update_target_is_alias_active() -> bool {
+    yq_update_target_is_alias::active()
 }
 
 /// What #8059 knows of the one right side it may decide as written, that of the write in tail
@@ -15763,6 +15767,9 @@ fn eval_pipe_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     exprs: &[Expr],
     value: &StandardJson<'a, W>,
 ) -> Option<(OwnedValue, usize)> {
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return None;
+    }
     if let Fused::Answered(answer) = bridged_slice_of_slice::<S, W>(exprs, value) {
         return answer.map(|owned| (owned, 2));
     }
@@ -15938,6 +15945,9 @@ fn eval_each_fused_slice_read<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Option<Flow> {
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return None;
+    }
     let (owned, rest) = match bridged_slice_of_slice::<S, W>(exprs, value) {
         Fused::Answered(answer) => (answer?, &exprs[2..]),
         Fused::NotAsked => super::eval_generic::fused_slice_pipe_head::<S, StandardJson<'a, W>>(
@@ -56627,10 +56637,7 @@ fn update_root_with_filter_step<S: EvalSemantics>(
         }
         None => run()?,
     };
-    if self_delete
-        .as_ref()
-        .is_some_and(yq_update_self_delete::Guard::was_deleted)
-    {
+    if self_delete.is_some() && yq_update_self_delete::was_deleted() {
         return Ok(UpdateStep::SelfDeleted);
     }
     let wrote = output.is_some();
@@ -57675,27 +57682,6 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
 /// length; genuinely adversarial nesting there is bounded elsewhere (a fanned
 /// `Iterate` needs real container elements to recurse over, and actual data
 /// depth is already capped by `MAX_VALUE_TREE_DEPTH`).
-fn update_path_steps<S: EvalSemantics>(
-    root: &mut OwnedValue,
-    steps: &[Expr],
-    filter_expr: &Expr,
-    optional: bool,
-    scalar_noop: ScalarNoop,
-    pos: Option<&UpdatePos<'_>>,
-    deletes: Option<&mut DeferredUpdateDeletes>,
-) -> Result<bool, EvalEscape> {
-    update_path_steps_impl::<S>(
-        root,
-        steps,
-        filter_expr,
-        optional,
-        scalar_noop,
-        pos,
-        deletes.map(UpdateDeletes::Jq),
-    )
-    .map(UpdateStep::wrote)
-}
-
 fn update_path_steps_impl<S: EvalSemantics>(
     root: &mut OwnedValue,
     steps: &[Expr],
@@ -57838,15 +57824,18 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         let child_pos =
                             pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
                         let slot = map.entry(name.clone()).or_insert(OwnedValue::Null);
-                        let step = update_path_steps_impl::<S>(
-                            slot,
-                            rest,
-                            filter_expr,
-                            optional,
-                            scalar_noop,
-                            child_pos.as_ref(),
-                            None,
-                        )?;
+                        let step = {
+                            let _arm = yq_update_self_delete::Guard::enter();
+                            update_path_steps_impl::<S>(
+                                slot,
+                                rest,
+                                filter_expr,
+                                optional,
+                                scalar_noop,
+                                child_pos.as_ref(),
+                                None,
+                            )?
+                        };
                         if step == UpdateStep::SelfDeleted {
                             map.shift_remove(name);
                             if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
@@ -57898,18 +57887,23 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         );
                     }
                 }
-                let step = update_path_steps_impl::<S>(
-                    &mut scratch,
-                    remainder,
-                    filter_expr,
-                    optional,
-                    scalar_noop,
-                    inner.as_ref(),
-                    deletes
-                        .as_mut()
-                        .and_then(UpdateDeletes::jq)
-                        .map(UpdateDeletes::Jq),
-                )?;
+                let step = {
+                    let _arm = (S::TAG == EvalTag::Yq
+                        && rest_is_yq_slice_or_identity_run(remainder))
+                    .then(yq_update_self_delete::Guard::enter);
+                    update_path_steps_impl::<S>(
+                        &mut scratch,
+                        remainder,
+                        filter_expr,
+                        optional,
+                        scalar_noop,
+                        inner.as_ref(),
+                        deletes
+                            .as_mut()
+                            .and_then(UpdateDeletes::jq)
+                            .map(UpdateDeletes::Jq),
+                    )?
+                };
                 if let Some(deletes) = deletes.as_mut() {
                     deletes.truncate(entry_depth);
                 }
@@ -58004,15 +57998,18 @@ fn update_path_steps_impl<S: EvalSemantics>(
                             };
                             let child_pos =
                                 pos.map(|pos| pos.child(OwnedValue::Int(actual_idx as i64)));
-                            let step = update_path_steps_impl::<S>(
-                                &mut arr[actual_idx],
-                                rest,
-                                filter_expr,
-                                optional,
-                                scalar_noop,
-                                child_pos.as_ref(),
-                                None,
-                            )?;
+                            let step = {
+                                let _arm = yq_update_self_delete::Guard::enter();
+                                update_path_steps_impl::<S>(
+                                    &mut arr[actual_idx],
+                                    rest,
+                                    filter_expr,
+                                    optional,
+                                    scalar_noop,
+                                    child_pos.as_ref(),
+                                    None,
+                                )?
+                            };
                             if step == UpdateStep::SelfDeleted {
                                 arr.make_vec().remove(actual_idx);
                                 if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
@@ -58059,18 +58056,23 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         );
                     }
                 }
-                let step = update_path_steps_impl::<S>(
-                    &mut scratch,
-                    remainder,
-                    filter_expr,
-                    optional,
-                    scalar_noop,
-                    inner.as_ref(),
-                    deletes
-                        .as_mut()
-                        .and_then(UpdateDeletes::jq)
-                        .map(UpdateDeletes::Jq),
-                )?;
+                let step = {
+                    let _arm = (S::TAG == EvalTag::Yq
+                        && rest_is_yq_slice_or_identity_run(remainder))
+                    .then(yq_update_self_delete::Guard::enter);
+                    update_path_steps_impl::<S>(
+                        &mut scratch,
+                        remainder,
+                        filter_expr,
+                        optional,
+                        scalar_noop,
+                        inner.as_ref(),
+                        deletes
+                            .as_mut()
+                            .and_then(UpdateDeletes::jq)
+                            .map(UpdateDeletes::Jq),
+                    )?
+                };
                 if let Some(deletes) = deletes.as_mut() {
                     deletes.truncate(entry_depth);
                 }
@@ -58125,15 +58127,18 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                 let child = outer
                                     .as_ref()
                                     .map(|pos| pos.child(OwnedValue::Int(index as i64)));
-                                let step = update_path_steps_impl::<S>(
-                                    elem,
-                                    rest,
-                                    filter_expr,
-                                    optional,
-                                    scalar_noop,
-                                    child.as_ref(),
-                                    None,
-                                )?;
+                                let step = {
+                                    let _arm = yq_update_self_delete::Guard::enter();
+                                    update_path_steps_impl::<S>(
+                                        elem,
+                                        rest,
+                                        filter_expr,
+                                        optional,
+                                        scalar_noop,
+                                        child.as_ref(),
+                                        None,
+                                    )?
+                                };
                                 if step == UpdateStep::SelfDeleted {
                                     removed.get_or_insert_with(Vec::new).push(index);
                                 }
@@ -58158,15 +58163,18 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                 let child = outer
                                     .as_ref()
                                     .map(|pos| pos.child(OwnedValue::String(key.clone().into())));
-                                let step = update_path_steps_impl::<S>(
-                                    value,
-                                    rest,
-                                    filter_expr,
-                                    optional,
-                                    scalar_noop,
-                                    child.as_ref(),
-                                    None,
-                                )?;
+                                let step = {
+                                    let _arm = yq_update_self_delete::Guard::enter();
+                                    update_path_steps_impl::<S>(
+                                        value,
+                                        rest,
+                                        filter_expr,
+                                        optional,
+                                        scalar_noop,
+                                        child.as_ref(),
+                                        None,
+                                    )?
+                                };
                                 if step == UpdateStep::SelfDeleted {
                                     removed.get_or_insert_with(Vec::new).push(key.clone());
                                 }

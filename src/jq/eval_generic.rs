@@ -41412,6 +41412,9 @@ fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<(GenericResult<V>, bool)> {
+    if S::TAG == EvalTag::Yq && crate::jq::eval::yq_update_target_is_alias_active() {
+        return None;
+    }
     // jq's `first` is `.[0]` and `last` is `.[-1]`; yq's are other builtins. Decided before
     // anything is evaluated, so yq pays nothing for the decline.
     if matches!(read, SliceRead::First | SliceRead::Last) && S::TAG != EvalTag::Jq {
@@ -41496,7 +41499,9 @@ pub(crate) fn eval_owned_fused_slice_read<S: EvalSemantics>(
     pair: &[Expr],
     input: &OwnedValue,
 ) -> Option<OwnedValue> {
-    if pair.len() != 2 {
+    if pair.len() != 2
+        || (S::TAG == EvalTag::Yq && crate::jq::eval::yq_update_target_is_alias_active())
+    {
         return None;
     }
     let (slice, read) = fusable_slice_read(pair)?;
