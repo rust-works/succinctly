@@ -16,7 +16,7 @@ use succinctly::jq::escape::{
     write_json_body_jq, write_json_body_jq_ascii, write_json_body_yq, write_json_body_yq_ascii,
 };
 use succinctly::jq::{
-    assert_value_tree_depth, format_i64_bytes, format_number_jq_compat, is_jq_canonical_number,
+    assert_value_tree_depth, format_number_jq_compat, is_jq_canonical_number,
     nonfinite_display_string, write_jq_bare_float, EvalError, JqSemantics, JqValue, NumberRepr,
     OwnedValue, StreamError, JQ_MAX_PRINT_DEPTH, SKIPPED_TOO_DEEP,
 };
@@ -1148,9 +1148,8 @@ fn push_scalar_json_text(out: &mut String, value: &OwnedValue, opts: &JsonFormat
         OwnedValue::Bool(true) => out.push_str("true"),
         OwnedValue::Bool(false) => out.push_str("false"),
         OwnedValue::Int(i) => {
-            let mut buf = [0u8; 20];
-            let s = format_i64_bytes(*i, &mut buf);
-            out.push_str(core::str::from_utf8(s).expect("int digits are ASCII"));
+            use core::fmt::Write as _;
+            let _ = write!(out, "{i}");
         }
         OwnedValue::Float(f) => {
             if f.is_nan() {

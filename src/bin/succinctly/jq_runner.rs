@@ -4182,27 +4182,22 @@ impl<Out: Write> core::fmt::Write for IoFmtWriter<'_, Out> {
     }
 }
 
-/// Write a JSON-escaped object key and its trailing `:` (plus optional space)
-/// in minimal writes (coalescing `"` + `:` + optional space into one slice).
-#[inline]
-fn write_json_key_escaped<Out: Write>(
-    out: &mut Out,
-    s: &str,
-    ascii_output: bool,
-    compact: bool,
-) -> std::io::Result<()> {
-    out.write_all(b"\"")?;
-    let mut adapter = IoFmtWriter { out, err: None };
-    let res = if ascii_output {
-        write_json_body_jq_ascii(&mut adapter, s)
-    } else {
-        write_json_body_jq(&mut adapter, s)
-    };
-    if let Some(e) = adapter.err {
-        return Err(e);
+#[cold]
+#[inline(never)]
+fn validate_raw_utf8_strict(raw: &[u8]) -> Result<()> {
+    if std::str::from_utf8(raw).is_err() {
+        return Err(MalformedJsonError::new(EvalError::decode_failure(
+            succinctly::json::light::JsonError::InvalidUtf8.message(),
+        ))
+        .into());
     }
-    debug_assert!(res.is_ok());
-    out.write_all(if compact { b"\":" } else { b"\": " })
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn decode_failure_malformed(msg: &'static str) -> anyhow::Error {
+    MalformedJsonError::new(EvalError::decode_failure(msg)).into()
 }
 
 /// Stream a JSON-escaped string (with surrounding `"..."`) directly into `out`
@@ -4236,18 +4231,15 @@ fn write_json_string_zero_copy<Out: Write>(
     config: &OutputConfig,
 ) -> Result<()> {
     if !(config.ascii_output || escaped || has_del && config.convention.uses_jq_escape_table()) {
-        if (config.sort_keys || config.color_output) && std::str::from_utf8(raw).is_err() {
-            return Err(MalformedJsonError::new(EvalError::decode_failure(
-                succinctly::json::light::JsonError::InvalidUtf8.message(),
-            ))
-            .into());
+        if config.sort_keys | config.color_output {
+            validate_raw_utf8_strict(raw)?;
         }
         out.write_all(raw)?;
     } else {
         match s.as_str() {
             Ok(decoded) => write_json_string_escaped(out, &decoded, config.ascii_output)?,
             Err(e) if config.sort_keys || config.color_output || config.ascii_output => {
-                return Err(MalformedJsonError::new(EvalError::decode_failure(e.message())).into());
+                return Err(decode_failure_malformed(e.message()));
             }
             Err(_) => out.write_all(raw)?,
         }
@@ -24760,70 +24752,11 @@ where
                             scratch.len() - base
                         };
                         if config.sort_keys && count > 1 {
-                            let fields_slice = &mut scratch[base..base + count];
-                            if fields_slice.iter().all(|f| !f.escaped) {
-                                succinctly::util::sort::sort_slice_by(fields_slice, |a, b| {
-                                    let ka = a
-                                        .raw
-                                        .get(1..a.raw.len().saturating_sub(1))
-                                        .unwrap_or(a.raw);
-                                    let kb = b
-                                        .raw
-                                        .get(1..b.raw.len().saturating_sub(1))
-                                        .unwrap_or(b.raw);
-                                    ka.cmp(kb)
-                                });
-                            } else {
-                                let mut keyed: Vec<(Cow<'_, str>, PreparedField<'_>)> =
-                                    Vec::with_capacity(count);
-                                for &field in fields_slice.iter() {
-                                    let key = if !field.escaped {
-                                        let inner = field
-                                            .raw
-                                            .get(1..field.raw.len().saturating_sub(1))
-                                            .unwrap_or(field.raw);
-                                        match std::str::from_utf8(inner) {
-                                            Ok(s) => Cow::Borrowed(s),
-                                            Err(_) => {
-                                                scratch.truncate(base);
-                                                return Err(MalformedJsonError::new(
-                                                    EvalError::decode_failure(
-                                                        succinctly::json::light::JsonError::InvalidUtf8
-                                                            .message(),
-                                                    ),
-                                                )
-                                                .into());
-                                            }
-                                        }
-                                    } else {
-                                        match frame.cursor(field.key_bp).value() {
-                                            StandardJson::String(k) => match k.as_str() {
-                                                Ok(s) => s,
-                                                Err(e) => {
-                                                    scratch.truncate(base);
-                                                    return Err(MalformedJsonError::new(
-                                                        EvalError::decode_failure(e.message()),
-                                                    )
-                                                    .into());
-                                                }
-                                            },
-                                            _ => {
-                                                scratch.truncate(base);
-                                                return Err(MalformedJsonError::new(
-                                                    EvalError::malformed_json_text(frame.text),
-                                                )
-                                                .into());
-                                            }
-                                        }
-                                    };
-                                    keyed.push((key, field));
-                                }
-                                succinctly::util::sort::sort_slice_by(&mut keyed, |a, b| {
-                                    a.0.cmp(&b.0)
-                                });
-                                for (dst, (_, field)) in fields_slice.iter_mut().zip(keyed) {
-                                    *dst = field;
-                                }
+                            if let Err(e) =
+                                sort_cursor_object_fields(&mut scratch[base..base + count], &frame)
+                            {
+                                scratch.truncate(base);
+                                return Err(e);
                             }
                         }
 
@@ -24915,30 +24848,15 @@ where
         }
         JqValue::Object(obj) => {
             if config.sort_keys && obj.len() > 1 {
-                let mut sorted: Vec<(&String, &JqValue<'a, Wrd>)> = obj.iter().collect();
-                succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
-                write_json_container(
+                print_jq_object_sorted(
                     out,
-                    sorted,
-                    obj.len(),
-                    (b'{', b'}'),
+                    obj,
+                    formatter,
+                    config,
+                    level,
                     &container_layout,
-                    |out, (k, v)| {
-                        write_json_key_escaped(out, k, config.ascii_output, compact)?;
-                        if let Some(span) = echoable_span(v, config, level + 1) {
-                            return Ok(out.write_all(span.as_bytes())?);
-                        }
-                        print_json(
-                            out,
-                            v,
-                            formatter,
-                            config,
-                            level + 1,
-                            scratch,
-                            array_scratch,
-                            None,
-                        )
-                    },
+                    scratch,
+                    array_scratch,
                 )?;
             } else {
                 write_json_container(
@@ -24948,7 +24866,8 @@ where
                     (b'{', b'}'),
                     &container_layout,
                     |out, (k, v)| {
-                        write_json_key_escaped(out, k, config.ascii_output, compact)?;
+                        write_json_string_escaped(out, k, config.ascii_output)?;
+                        out.write_all(if compact { b":" } else { b": " })?;
                         // #3909: as the array arm above.
                         if let Some(span) = echoable_span(v, config, level + 1) {
                             return Ok(out.write_all(span.as_bytes())?);
@@ -25206,20 +25125,7 @@ where
         }
         OwnedValue::Object(obj) => {
             if config.sort_keys && obj.len() > 1 {
-                let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
-                succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
-                let count = sorted.len();
-                write_json_container(
-                    out,
-                    sorted,
-                    count,
-                    (b'{', b'}'),
-                    &container_layout,
-                    |out, (k, v)| {
-                        write_json_key_escaped(out, k, config.ascii_output, compact)?;
-                        print_owned_json(out, v, formatter, config, level + 1)
-                    },
-                )?;
+                print_owned_object_sorted(out, obj, formatter, config, level, &container_layout)?;
             } else {
                 write_json_container(
                     out,
@@ -25228,7 +25134,8 @@ where
                     (b'{', b'}'),
                     &container_layout,
                     |out, (k, v)| {
-                        write_json_key_escaped(out, k, config.ascii_output, compact)?;
+                        write_json_string_escaped(out, k, config.ascii_output)?;
+                        out.write_all(if compact { b":" } else { b": " })?;
                         print_owned_json(out, v, formatter, config, level + 1)
                     },
                 )?;
@@ -25236,6 +25143,144 @@ where
         }
     }
     Ok(())
+}
+
+/// Out-of-line `-S` key sorter for cursor-backed JSON objects so the recursive
+/// `print_json` frame stays small when `-S` is off.
+#[cold]
+#[inline(never)]
+fn sort_cursor_object_fields<Wrd: Clone + AsRef<[u64]>>(
+    fields_slice: &mut [PreparedField],
+    frame: &Frame<'_, Wrd>,
+) -> Result<()> {
+    let text = frame.text;
+    if fields_slice.iter().all(|f| !f.escaped) {
+        succinctly::util::sort::sort_slice_by(fields_slice, |a, b| {
+            let ra = a.raw(text);
+            let rb = b.raw(text);
+            let ka = ra.get(1..ra.len().saturating_sub(1)).unwrap_or(ra);
+            let kb = rb.get(1..rb.len().saturating_sub(1)).unwrap_or(rb);
+            ka.cmp(kb)
+        });
+    } else {
+        let mut keyed: Vec<(Cow<'_, str>, PreparedField)> = Vec::with_capacity(fields_slice.len());
+        for &field in fields_slice.iter() {
+            let key = if !field.escaped {
+                let raw = field.raw(text);
+                let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or(raw);
+                match std::str::from_utf8(inner) {
+                    Ok(s) => Cow::Borrowed(s),
+                    Err(_) => {
+                        return Err(decode_failure_malformed(
+                            succinctly::json::light::JsonError::InvalidUtf8.message(),
+                        ));
+                    }
+                }
+            } else {
+                match frame.cursor(field.key_bp).value() {
+                    StandardJson::String(k) => match k.as_str() {
+                        Ok(s) => s,
+                        Err(e) => return Err(decode_failure_malformed(e.message())),
+                    },
+                    _ => {
+                        return Err(MalformedJsonError::new(EvalError::malformed_json_text(
+                            frame.text,
+                        ))
+                        .into());
+                    }
+                }
+            };
+            keyed.push((key, field));
+        }
+        succinctly::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+        for (dst, (_, field)) in fields_slice.iter_mut().zip(keyed) {
+            *dst = field;
+        }
+    }
+    Ok(())
+}
+
+/// Out-of-line `-S` object writer for `JqValue::Object` so the recursive
+/// `print_json` frame stays small when `-S` is off.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn print_jq_object_sorted<'a, F, Out, Wrd>(
+    out: &mut Out,
+    obj: &succinctly::jq::ObjectMapOf<JqValue<'a, Wrd>>,
+    formatter: &F,
+    config: &OutputConfig,
+    level: usize,
+    container_layout: &JsonContainerLayout<'_>,
+    scratch: &mut Vec<PreparedField>,
+    array_scratch: &mut Vec<(usize, usize)>,
+) -> Result<()>
+where
+    F: LiteralFormatter,
+    Out: Write,
+    Wrd: Clone + AsRef<[u64]>,
+{
+    let compact = config.compact;
+    let mut sorted: Vec<(&String, &JqValue<'a, Wrd>)> = obj.iter().collect();
+    succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
+    write_json_container(
+        out,
+        sorted,
+        obj.len(),
+        (b'{', b'}'),
+        container_layout,
+        |out, (k, v)| {
+            write_json_string_escaped(out, k, config.ascii_output)?;
+            out.write_all(if compact { b":" } else { b": " })?;
+            if let Some(span) = echoable_span(v, config, level + 1) {
+                return Ok(out.write_all(span.as_bytes())?);
+            }
+            print_json(
+                out,
+                v,
+                formatter,
+                config,
+                level + 1,
+                scratch,
+                array_scratch,
+                None,
+            )
+        },
+    )
+}
+
+/// Out-of-line `-S` object writer for `OwnedValue::Object` so the recursive
+/// `print_owned_json` frame stays small when `-S` is off.
+#[cold]
+#[inline(never)]
+fn print_owned_object_sorted<F, Out>(
+    out: &mut Out,
+    obj: &succinctly::jq::ObjectMapOf<OwnedValue>,
+    formatter: &F,
+    config: &OutputConfig,
+    level: usize,
+    container_layout: &JsonContainerLayout<'_>,
+) -> Result<()>
+where
+    F: LiteralFormatter,
+    Out: Write,
+{
+    let compact = config.compact;
+    let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+    succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
+    let count = sorted.len();
+    write_json_container(
+        out,
+        sorted,
+        count,
+        (b'{', b'}'),
+        container_layout,
+        |out, (k, v)| {
+            write_json_string_escaped(out, k, config.ascii_output)?;
+            out.write_all(if compact { b":" } else { b": " })?;
+            print_owned_json(out, v, formatter, config, level + 1)
+        },
+    )
 }
 
 /// Format a value as JSON.
