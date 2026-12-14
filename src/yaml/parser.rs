@@ -1259,10 +1259,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let counts = if self.documents_started == 1 {
             self.yq_no_head && matches!(lead, Some((_, Some(_))))
         } else {
-            self.yq_mode && matches!(lead, Some((false, Some(_))))
+            self.yq_mode && matches!(lead, Some((false, Some(_)) | (_, None)))
         };
         if !counts || item_with_a_comment {
             return;
+        }
+        if self.documents_started > 1 && matches!(lead, Some((_, None))) {
+            // An empty later document whose opening `---` carries a comment owns that comment and
+            // any lines below it as its own foot; they do not reach back onto the previous
+            // document (#8788).
+            self.document_boundary_fallback_bp = None;
         }
         self.first_marker_comment |= self.documents_started == 1;
         let start = self.pos;
@@ -1600,14 +1606,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     return;
                 }
                 // Falls through to the head/root arms below.
-            } else if let Some(old_root) = self.document_boundary_fallback_bp {
+            } else if let Some(old_root) = (!self.pending_block.blank_before)
+                .then(|| self.document_boundary_fallback_bp.take())
+                .flatten()
+            {
                 // No `PREV` in *this* document -- if nothing has opened here
-                // yet because we just crossed a `---`/`...` boundary, the
-                // block reaches back across it onto the document that just
-                // closed, rather than forward into this one (measured against
-                // pinned yq v4.53.3: `a: 1\n---\n# mid\n\nb: 2\n` puts `mid`
-                // on the first document's own foot, not `.b`'s head, #798).
-                self.drain_pending_into_foot(old_root);
+                // yet because we just crossed a `---`/`...` boundary and no
+                // blank line stood between the marker and this block, the
+                // block reaches back across the boundary onto the document
+                // that just closed, replacing any foot it already held (#798,
+                // #8788). A blank line after the marker (`---\n\n# h`) leaves
+                // the block with this document instead.
+                self.replace_pending_into_foot(old_root);
                 return;
             } else if self.yq_no_head
                 && next.is_some()
@@ -1681,7 +1691,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // but as its *head* when the document never opened a node at all
             // (a comment-only document, where real yq answers
             // `. | head_comment`, not `foot_comment`).
-            None if self.saw_head_foot_node => {
+            None if !self.in_document => {
+                // The last document already ended at `...`, and this block did not reach back
+                // across it (a blank line stood after `...`, or an earlier block already claimed
+                // that document's foot): nothing owns it (#8788).
+                self.pending_head_lines.clear();
+            }
+            None if self.saw_head_foot_node || self.documents_started > 1 => {
                 self.mark_blank_runs_in_pending();
                 self.drain_pending_into_foot(root);
             }
@@ -2062,6 +2078,18 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.comments.entry(bp).or_default().foot.append(pending);
     }
 
+    /// Like [`Self::drain_pending_into_foot`], but replaces `bp`'s existing foot comment: when a
+    /// block directly after `---`/`...` reaches back across the boundary onto the closing
+    /// document's root, go-yaml overwrites that document's foot instead of appending (#8788).
+    fn replace_pending_into_foot(&mut self, bp: usize) {
+        self.floated_item_comment = None;
+        self.block_passed_absent_item = false;
+        let pending = &mut self.pending_head_lines;
+        let foot = &mut self.comments.entry(bp).or_default().foot;
+        foot.clear();
+        foot.append(pending);
+    }
+
     /// Whether the block sequence [`SeqFrame::serial`] names is still on the
     /// stack (#1079). Entries whose frame has been popped are dropped here;
     /// a sequence that closed and had another opened at the same depth has
@@ -2315,8 +2343,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         }
         if let Some(prev) = self.attached_prev() {
             self.drain_pending_into_foot(prev);
-        } else if let Some(old_root) = self.document_boundary_fallback_bp {
-            self.drain_pending_into_foot(old_root);
+        } else if let Some(old_root) = (!self.pending_block.blank_before)
+            .then(|| self.document_boundary_fallback_bp.take())
+            .flatten()
+        {
+            self.replace_pending_into_foot(old_root);
         } else if self.yq_no_head && !self.saw_head_foot_node && !self.first_document_marker_leads()
         {
             self.drain_pending_into_document_head();
@@ -4531,6 +4562,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// Start a new document within the virtual root sequence.
     /// This doesn't open a container - the document IS its content.
     fn start_document(&mut self) {
+        self.start_document_with_fallback(true);
+    }
+
+    /// [`Self::start_document`], with `from_open_doc` false when a `...` end marker already closed
+    /// the preceding document and settled its comments (#8788): comments pending between `...` and
+    /// `---` stay for the new document, and comments below `---` do not reach back across `...`.
+    fn start_document_with_fallback(&mut self, from_open_doc: bool) {
         self.in_document = true;
         // Every frame of the closing document has been closed, each key with its value or null.
         self.pending_explicit_key_below.clear();
@@ -4540,7 +4578,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // still holds its root right up until the overwrite below.
         // `seen_any_document` is the only way to tell "no previous document"
         // apart from "its root happens to be bp 0" (#798).
-        let old_root_bp = self.seen_any_document.then_some(self.document_start_bp_pos);
+        let old_root_bp =
+            (from_open_doc && self.seen_any_document).then_some(self.document_start_bp_pos);
         // A foot deferred to a sequence item's first key/scalar (#2811) has
         // no such node left to claim it once the document that deferred it
         // closes at this `---`/`...` boundary with nothing having claimed
@@ -4585,7 +4624,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // Except behind a byte-order mark: yq sets no header aside there (#6762), so the block at the
         // top of the first document is the first node's by the ordinary rules, which the node that
         // opens next applies (#7084).
-        if !(self.yq_no_head && self.documents_started == 1) {
+        if from_open_doc && !(self.yq_no_head && self.documents_started == 1) {
             self.flush_pending_head_lines_at_boundary(Some((root_bp, 0)), old_root_bp);
         }
         self.last_head_foot_bp = None;
@@ -10939,6 +10978,23 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         self.err_unexpected_char(self.pos, "did not find expected node content")
                     );
                 }
+                if self.in_document {
+                    let old_root = self.document_start_bp_pos;
+                    if !self.deferred_foot_lines.is_empty() {
+                        let deferred = &mut self.deferred_foot_lines;
+                        self.comments
+                            .entry(old_root)
+                            .or_default()
+                            .foot
+                            .append(deferred);
+                    }
+                    self.flush_pending_head_lines_at_boundary(None, Some(old_root));
+                    self.last_head_foot_bp = None;
+                    self.block_passed_absent_item = false;
+                    self.document_boundary_fallback_bp = Some(old_root);
+                } else {
+                    self.document_boundary_fallback_bp = None;
+                }
                 self.end_document();
                 self.skip_document_marker();
 
@@ -10968,9 +11024,23 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
                 // If there's a document start marker, skip it and check for inline content
                 if self.is_document_start() {
+                    // A comment block directly after `...` that a blank line separates from the
+                    // next `---` reaches back onto the closed document's foot
+                    // (`a: 1\n...\n# g\n\n---\nb: 2`); one flush against `---` (or preceded by a
+                    // blank line) stays for the new document (#8788).
+                    if let Some(old_root) = (!self.pending_block.blank_before
+                        && self.pending_head_lines.last().is_some_and(|&(_, end)| {
+                            self.blank_line_between(end as usize, self.pos)
+                        }))
+                    .then(|| self.document_boundary_fallback_bp.take())
+                    .flatten()
+                    {
+                        self.replace_pending_into_foot(old_root);
+                    }
+                    self.document_boundary_fallback_bp = None;
                     self.skip_document_marker();
                     // Unconditional, as above: `---` always starts a document (#225).
-                    self.start_document();
+                    self.start_document_with_fallback(false);
                     if self.has_content_on_line() {
                         self.parse_inline_document_value()?;
                     } else {
@@ -12007,17 +12077,17 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                                 .then(|| self.document_boundary_fallback_bp.take())
                                 .flatten();
                             if let Some(old_root) = boundary_fallback {
-                                if self
-                                    .pending_head_lines
-                                    .last()
-                                    .is_some_and(|&(_, block_end)| {
-                                        self.blank_line_between(
-                                            block_end as usize,
-                                            properties_start,
-                                        )
-                                    })
+                                if !self.pending_block.blank_before
+                                    && self.pending_head_lines.last().is_some_and(
+                                        |&(_, block_end)| {
+                                            self.blank_line_between(
+                                                block_end as usize,
+                                                properties_start,
+                                            )
+                                        },
+                                    )
                                 {
-                                    self.drain_pending_into_foot(old_root);
+                                    self.replace_pending_into_foot(old_root);
                                 }
                             }
                             if self.type_stack.len() > 1

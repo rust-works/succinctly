@@ -346,8 +346,9 @@ fn marker_comments_that_keep_mains_answer_8201() -> Result<()> {
         &["a: 1\n--- # e\n- # d\n  1\n"],
         "a: 1\n# d\n- 1\n",
     )?;
-    // yq prints `a: 1` and an empty line: the comment after the last marker is dropped.
-    check(&["-N"], ".", &["a: 1\n--- # e\n# f"], "a: 1\n# f\n\n")?;
+    // Now matches yq (#8788): the comment after a `--- # e` line stays on the empty last document
+    // rather than leaking back onto `a: 1`.
+    check(&["-N"], ".", &["a: 1\n--- # e\n# f"], "a: 1\n\n")?;
     // yq prints `# c` above `b = 2`.
     check(
         &["ea", "-o=props"],
