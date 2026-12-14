@@ -79,16 +79,16 @@ fn a_selection_over_a_merge_key_keeps_its_paths() -> Result<()> {
         )
     );
     // #8623: a selection that reads no node metadata keeps the position of the node it passes on,
-    // so the missing key has a path of its own and the write is the one `(.. | .nokey) = 9` makes,
-    // which expands the merge key where yq keeps it (with #8482 matching yq's expanded key order:
-    // `timeout`, `nokey`, `host`).
-    let expanded = "defaults: &def\n  timeout: 30\n  nokey: 9\nprod:\n  timeout: 30\n  nokey: 9\n  host: a\nnokey: 9\n";
+    // so the missing key has a path of its own and the write matches yq (preserving `!!merge <<: *def`,
+    // #8721).
+    let expected =
+        "defaults: &def\n  timeout: 30\n  nokey: 9\nprod:\n  !!merge <<: *def\n  host: a\nnokey: 9\n";
     for filter in [
         r#"(.. | select(kind == "map") | .nokey) = 9"#,
         "(.. | .nokey) = 9",
     ] {
         let (out, code) = run_yq_stdin(filter, doc, &[])?;
-        assert_eq!((out.as_str(), code), (expanded, 0), "{filter}");
+        assert_eq!((out.as_str(), code), (expected, 0), "{filter}");
     }
     Ok(())
 }

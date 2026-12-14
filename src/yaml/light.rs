@@ -11364,6 +11364,167 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         }
     }
 
+    fn mapping_merge_record(&self) -> Option<crate::jq::eval_generic::MappingMergeRecord> {
+        use crate::jq::eval_generic::{MappingMergeRecord, MergeEntryRecord, MergeSlotRecord};
+        if !self.index.may_have_merge_keys(self.text)
+            || !self.index.has_aliases()
+            || self.is_alias()
+        {
+            return None;
+        }
+        if !matches!(classify_merge_node(*self), MergeNode::Mapping) {
+            return None;
+        }
+        let spec_mode = merge_anchor_to_spec();
+        let has_standalone = DocumentCursor::document_has_standalone_comments(self);
+        let mut slots: Vec<MergeSlotRecord> = Vec::new();
+        let mut has_foldable_merge = false;
+        let mut locals_before: BTreeSet<String> = BTreeSet::new();
+
+        fn alias_target_mapping<W: AsRef<[u64]>>(
+            cursor: YamlCursor<'_, W>,
+        ) -> Option<(String, YamlCursor<'_, W>)> {
+            if !cursor.is_alias() {
+                return None;
+            }
+            let name = cursor.alias()?.to_string();
+            let target = cursor.resolve_alias_target_cursor()?;
+            if !matches!(classify_merge_node(target), MergeNode::Mapping) {
+                return None;
+            }
+            Some((name, target))
+        }
+
+        fn target_shadows_any<W: AsRef<[u64]>>(
+            target: YamlCursor<'_, W>,
+            locals: &BTreeSet<String>,
+        ) -> bool {
+            if locals.is_empty() {
+                return false;
+            }
+            for field in YamlFields::raw(target.first_child()) {
+                let (name, is_fallback) = field.key().key_string_kind();
+                if !is_fallback && locals.contains(name.as_ref()) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn elem_has_comment<W: AsRef<[u64]> + Clone>(
+            cursor: &YamlCursor<'_, W>,
+            has_standalone: bool,
+        ) -> bool {
+            YamlCursor::line_comment_raw(cursor).is_some()
+                || (has_standalone
+                    && (!DocumentCursor::head_comment_raw(cursor).is_empty()
+                        || !DocumentCursor::foot_comment_raw(cursor).is_empty()))
+        }
+
+        for raw_field in YamlFields::raw(self.first_child()) {
+            let key_value = raw_field.key();
+            let is_merge = if spec_mode {
+                is_spec_merge_key(&raw_field.key_cursor, &key_value)
+            } else {
+                is_merge_key_value(&key_value)
+            };
+            if is_merge {
+                // Decline quoted/non-plain merge keys (`"<<": *c`, `'<<': *c`), explicit
+                // non-`!!merge` tags (`!!str <<: *c`), and anchored `<<` keys (`&k <<: *c`) so
+                // folding never rewrites their spelling or drops the key anchor (#8721).
+                if !YamlCursor::style(&raw_field.key_cursor).is_empty()
+                    || DocumentCursor::anchor(&raw_field.key_cursor).is_some()
+                    || raw_field
+                        .key_cursor
+                        .explicit_tag()
+                        .is_some_and(|tag| reported_tag(tag) != "!!merge")
+                {
+                    return None;
+                }
+                let val_cursor = raw_field.value_cursor;
+                let (anchors, is_sequence, seq_is_flow) =
+                    if let Some((name, target)) = alias_target_mapping(val_cursor) {
+                        if !spec_mode && target_shadows_any(target, &locals_before) {
+                            return None;
+                        }
+                        (alloc::vec![name], false, false)
+                    } else if let MergeNode::Sequence(elements) = classify_merge_node(val_cursor) {
+                        let mut anchors = Vec::new();
+                        let mut rest = elements;
+                        while let Some((raw_elem, tail)) = rest.uncons_raw_cursor() {
+                            let elem = raw_elem.resolve_bare_seq_item();
+                            // Decline folding when any sequence item carries per-item comments
+                            // (e.g. `- *a # ca`), so folding never drops them (#8721).
+                            if elem_has_comment(&raw_elem, has_standalone)
+                                || (elem.bp_pos != raw_elem.bp_pos
+                                    && elem_has_comment(&elem, has_standalone))
+                            {
+                                return None;
+                            }
+                            let (name, target) = alias_target_mapping(elem)?;
+                            if !spec_mode && target_shadows_any(target, &locals_before) {
+                                return None;
+                            }
+                            anchors.push(name);
+                            rest = tail;
+                        }
+                        if anchors.is_empty() {
+                            return None;
+                        }
+                        (anchors, true, YamlCursor::style(&val_cursor) == "flow")
+                    } else {
+                        // Inline mapping (`<<: {a: 1}`), scalar, or non-mapping alias: decline to
+                        // fold this mapping.
+                        return None;
+                    };
+                let (head_comment, foot_comment) = if has_standalone {
+                    (
+                        DocumentCursor::head_comment_raw(&raw_field.key_cursor),
+                        DocumentCursor::foot_comment_raw(&raw_field.key_cursor),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let line_comment =
+                    YamlCursor::line_comment_raw(&val_cursor).map(ToString::to_string);
+                let key_comment = {
+                    let mut comments = YamlCursor::line_comments_raw(&raw_field.key_cursor);
+                    comments.next().map(|first| {
+                        let mut joined = first.to_string();
+                        for next in comments {
+                            joined.push('\n');
+                            joined.push_str(next);
+                        }
+                        joined
+                    })
+                };
+                slots.push(MergeSlotRecord::Merge(MergeEntryRecord {
+                    anchors,
+                    is_sequence,
+                    seq_is_flow,
+                    head_comment,
+                    foot_comment,
+                    line_comment,
+                    key_comment,
+                }));
+                has_foldable_merge = true;
+            } else {
+                let (name, is_fallback) = key_value.key_string_kind();
+                if is_fallback || name == "<<" {
+                    return None;
+                }
+                let owned = name.into_owned();
+                locals_before.insert(owned.clone());
+                slots.push(MergeSlotRecord::Local(owned));
+            }
+        }
+        has_foldable_merge.then_some(MappingMergeRecord {
+            slots,
+            spec_mode,
+            folded_keys: None,
+        })
+    }
+
     #[inline]
     fn style(&self) -> &'static str {
         YamlCursor::style(self)

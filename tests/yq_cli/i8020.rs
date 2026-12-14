@@ -463,17 +463,16 @@ const LESS_ROWS: &[(&str, &str, &str)] = &[
         "del(.. | select(has(\"p\")) | line)",
         ALIAS_LIKE,
     ),
-    // The merge key is printed expanded, as it was before this change for a `del()` that deletes
-    // nothing.
+    // A `del()` that deletes nothing preserves sound alias merge keys (#8721).
     (
         MERGED,
         "del(.[] | select(has(\"x\")) | key)",
-        "base: &b {x: 1, y: 2}\nm: {x: 1, y: 2, z: 3}\nal: *b\n",
+        "base: &b {x: 1, y: 2}\nm: {!!merge <<: *b, z: 3}\nal: *b\n",
     ),
     (
         MERGED,
         "del(.. | select(has(\"x\")) | line)",
-        "base: &b {x: 1, y: 2}\nm: {x: 1, y: 2, z: 3}\nal: *b\n",
+        "base: &b {x: 1, y: 2}\nm: {!!merge <<: *b, z: 3}\nal: *b\n",
     ),
     (SPELLED, "del(.[] | select(. == true) | line)", SPELLED),
     (

@@ -54,9 +54,10 @@ fn every_route_writes_a_nested_merge_that_reads_back_8502() -> Result<()> {
 
 #[test]
 fn deleting_a_merge_source_writes_its_members_8502() -> Result<()> {
+    // `mid` loses `&base` so it expands, while `a[0]` still merges surviving `&mid` (#8721).
     assert_eq!(
         yq(CHAIN, "del(.base)", &[])?,
-        "mid: &mid\n  p: 1\n  q: 2\n  r: 3\na:\n  - p: 1\n    q: 2\n    r: 3\n    z: 3\n"
+        "mid: &mid\n  p: 1\n  q: 2\n  r: 3\na:\n  - !!merge <<: *mid\n    z: 3\n"
     );
     Ok(())
 }
@@ -164,7 +165,7 @@ fn a_member_keeps_its_keys_presentation_8502() -> Result<()> {
     assert_eq!(yq(input, ".a | .", &[])?, want);
     assert_eq!(
         yq(input, "del(.base)", &[])?,
-        "mid: &mid\n  # about p\n  \"p\": 1 # one\n  'q': 2\n  r: 3\na:\n  # about p\n  \"p\": 1 # one\n  'q': 2\n  r: 3\n  z: 3\n"
+        "mid: &mid\n  # about p\n  \"p\": 1 # one\n  'q': 2\n  r: 3\na:\n  !!merge <<: *mid\n  z: 3\n"
     );
     Ok(())
 }

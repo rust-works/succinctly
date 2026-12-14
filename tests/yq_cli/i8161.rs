@@ -342,11 +342,12 @@ const ALIAS_ROWS: &[(&str, &str, &str)] = &[
         "a: &k b\nm: {*k : {1: z}}\n",
         "a: &k b\nm: {*k: {1: 9}}\n",
     ),
-    // #8193: a key only the merge brings in is not one `?` merges into (yq keeps `a`).
+    // #8193: a key only the merge brings in is not one `?` merges into (yq keeps `a` and
+    // `!!merge <<: *x`, #8721).
     (
         ".m *=? {\"1\": {}}",
         "x: &x {1: a}\nm: {<<: *x, 3: c}\n",
-        "x: &x {1: a}\nm: {1: a, 3: c}\n",
+        "x: &x {1: a}\nm: {!!merge <<: *x, 3: c}\n",
     ),
     (
         ".m *= {\"1\": {\"1\": 9}}",

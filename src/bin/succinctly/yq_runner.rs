@@ -22,8 +22,9 @@ use succinctly::jq::eval_generic::{
     eval_with_cursor_using, eval_yq_slice_of_nodes, is_quoted_string_style,
     to_owned as generic_to_owned, to_owned_cursor as generic_to_owned_cursor,
     to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor,
-    validate_streamed_cursors, AnchorMark, CommentTree, GenericResult, LazyElem, NodeMeta,
-    ObjectBuilder, SilentKind, KEY_STYLE_STRING, VALUE_STYLE_STRING,
+    validate_streamed_cursors, AnchorMark, CommentTree, GenericResult, LazyElem,
+    MappingMergeRecord, MergeEntryRecord, MergeSlotRecord, NodeMeta, ObjectBuilder, SilentKind,
+    KEY_STYLE_STRING, VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
@@ -7479,7 +7480,7 @@ fn reconcile_presentation_at_depth(
     }
     match (pristine_value, result_value) {
         (OwnedValue::Object(p_fields), OwnedValue::Object(r_fields)) => {
-            let own_meta = grown_container_meta(
+            let mut own_meta = grown_container_meta(
                 pristine_tree.meta(),
                 p_fields.is_empty() && !r_fields.is_empty() && !has_copy_here(targets),
             );
@@ -7489,6 +7490,17 @@ fn reconcile_presentation_at_depth(
             // have inherited anything: real yq prints `.o = {"a": "1"}` with
             // no comment on `a`, even where the value is unchanged.
             let fresh_write = has_fresh_set_here(targets);
+            // #8721: replacing the mapping or explicitly deleting `<<` drops any recorded merge;
+            // deleting a local override key (`del(.y.r)`) removes it from the local slot list so
+            // the uncovered merged key can fold back into `<<`.
+            if fresh_write || has_copy_here(targets) || key_deleted_here(targets, "<<") {
+                own_meta.clear_merge_record();
+            } else if let Some(record) = own_meta.merge_record_mut() {
+                record.slots.retain(|slot| match slot {
+                    MergeSlotRecord::Local(k) => !key_deleted_here(targets, k),
+                    MergeSlotRecord::Merge(_) => true,
+                });
+            }
             for (k, r_v) in r_fields {
                 // Object children are otherwise matched by key: a key names
                 // the same node before and after a write however the map is
@@ -8241,13 +8253,16 @@ fn enforce_anchor_soundness_printed(
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
 ) {
-    let merges = enforce_anchor_soundness_from(value, comments, sort_keys, origin);
-    if merges.is_empty() {
-        return;
+    let merges = enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
+    if !merges.is_empty() {
+        splice_unresolved_merges(value, comments, &merges);
+        // The splice moves members, so an alias inside one may now come before its anchor.
+        enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
     }
-    splice_unresolved_merges(value, comments, &merges);
-    // The splice moves members, so an alias inside one may now come before its anchor.
-    enforce_anchor_soundness_from(value, comments, sort_keys, origin);
+    // #8721: validate recorded `<<: *anchor` merges AFTER any `#8502` merge splicing so a mapping
+    // whose copied `"<<"` key just got spliced into its members keeps its merge record and folds
+    // against its surviving source anchor (e.g. `del(.base)` on `base -> mid -> a`).
+    validate_merge_records(value, comments, sort_keys);
 }
 
 /// Replace the `<<` entry of each mapping in `merges` by the members it names (#8502).
@@ -8364,6 +8379,22 @@ fn enforce_anchor_soundness_from(
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
 ) -> Vec<Vec<MetaPathStep>> {
+    let merges = enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
+    // #8721: validate any recorded `<<: *anchor` merges against the surviving `&anchor`
+    // declarations in exact emission order, marking sound ones for folding and clearing any that
+    // fail order, both-directions value equality, or pre-merge shadow checks.
+    validate_merge_records(value, comments, sort_keys);
+    merges
+}
+
+/// Alias-mark soundness half of [`enforce_anchor_soundness_from`], run before
+/// [`validate_merge_records`] (and before/after [`splice_unresolved_merges`] on the printed route).
+fn enforce_anchor_soundness_aliases(
+    value: &OwnedValue,
+    comments: &mut CommentTree,
+    sort_keys: bool,
+    origin: Option<&ReplayOrigin>,
+) -> Vec<Vec<MetaPathStep>> {
     // Scoped so the scan's immutable borrow of `*comments` (and the anchor
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
@@ -8409,6 +8440,502 @@ fn enforce_anchor_soundness_from(
         .collect();
     crate::util::sort::sort_slice_by_key(&mut merges, |path| core::cmp::Reverse(path.len()));
     merges
+}
+
+/// Whether `y_parent` and `a_parent` carry identical key presentation for `key`, and `y_parent`
+/// does not declare a `&key_anchor` of its own (#8721).
+fn key_presentation_matches_anchor(
+    y_parent: &CommentTree,
+    a_parent: &CommentTree,
+    key: &str,
+) -> bool {
+    y_parent.key_anchor(key).is_none()
+        && y_parent.key_comment(key) == a_parent.key_comment(key)
+        && y_parent.key_style(key) == a_parent.key_style(key)
+        && y_parent.key_tag(key) == a_parent.key_tag(key)
+        && y_parent.key_alias(key) == a_parent.key_alias(key)
+}
+
+/// Whether `y_node`'s own presentation matches `a_node`'s, ignoring any `&anchor` declared on
+/// `a_node` (which `#2513` strips when copying merged members into `y`) while rejecting any
+/// `&anchor` declared on `y_node` itself (#8721).
+fn node_presentation_matches_anchor(y_node: &CommentTree, a_node: &CommentTree) -> bool {
+    let ym = y_node.meta();
+    let am = a_node.meta();
+    y_node.declared_anchor().is_none()
+        && y_node.alias_name() == a_node.alias_name()
+        && ym.comment == am.comment
+        && ym.style == am.style
+        && ym.head_comment() == am.head_comment()
+        && ym.foot_comment() == am.foot_comment()
+        && ym.tag() == am.tag()
+        && ym.spelling() == am.spelling()
+        && ym.merge_record() == am.merge_record()
+}
+
+/// Whether the entire subtree of merged field `key` in `y` matches the winning anchor's field
+/// presentation (iterative, zero recursion stack, #8721).
+///
+/// Rejects folding whenever `y`'s field carries a `&anchor` declaration (value or key) or any
+/// comment/style/tag/spelling/merge difference from the anchor (e.g. `.y.r line_comment = "hi"` or
+/// `.y.r tag = "!custom"`), so folding never silently discards a metadata write (ADR-0018 Rule 4(b)).
+fn field_presentation_matches_anchor(
+    val: &OwnedValue,
+    y_parent: &CommentTree,
+    a_parent: &CommentTree,
+    key: &str,
+) -> bool {
+    if !key_presentation_matches_anchor(y_parent, a_parent, key) {
+        return false;
+    }
+    let mut stack = vec![(val, y_parent.field(key), a_parent.field(key))];
+    while let Some((v, yn, an)) = stack.pop() {
+        if !node_presentation_matches_anchor(yn, an) {
+            return false;
+        }
+        if matches!(yn, CommentTree::Silent(_)) && matches!(an, CommentTree::Silent(_)) {
+            continue;
+        }
+        match v {
+            OwnedValue::Object(map) => {
+                for (k, cv) in map {
+                    if !key_presentation_matches_anchor(yn, an, k) {
+                        return false;
+                    }
+                    stack.push((cv, yn.field(k), an.field(k)));
+                }
+            }
+            OwnedValue::Array(items) => {
+                for (i, cv) in items.iter().enumerate() {
+                    stack.push((cv, yn.at_index(i), an.at_index(i)));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Collect every `&anchor` declared on `root` or any descendant (value or mapping key),
+/// iteratively with zero recursion stack (#8721).
+fn collect_declared_anchors_in_tree<'c>(
+    root: &'c CommentTree,
+    out: &mut std::collections::BTreeSet<&'c str>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(name) = node.declared_anchor() {
+            out.insert(name);
+        }
+        match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+            CommentTree::Array(_, items) => stack.extend(items.iter()),
+            CommentTree::Object(_, fields, _) => {
+                for (k, v) in fields.iter() {
+                    if let Some(name) = node.key_anchor(k) {
+                        out.insert(name);
+                    }
+                    stack.push(v);
+                }
+            }
+        }
+    }
+}
+
+/// A previously emitted `&anchor` mapping and its presentation tree, tracked by
+/// [`scan_merge_records`] (#8721).
+type DeclaredMergeAnchor<'v, 'c> = (&'v OwnedValue, &'c CommentTree);
+
+/// Validation verdict for one mapping's `MappingMergeRecord`: `Some(folded_keys)` to fold, or
+/// `None` to clear the merge record and expand cleanly (#8721).
+type MergeDecision<'v> = (Vec<TreeStep<'v>>, Option<Vec<String>>);
+
+/// Checks every soundness condition for folding `record` back into `<<: *anchor` on `obj` (#8721).
+///
+/// Returns `Some(folded_keys)` (the keys supplied by `<<` that are omitted from local emission)
+/// when every soundness condition holds, or `None` to decline folding and expand cleanly.
+/// Marked `#[inline(never)]` so its local collections never bloat [`scan_merge_records`]'s
+/// recursive stack frame (`i3260_depth_capacity`).
+#[inline(never)]
+fn compute_validated_folded_keys<'v, 'c>(
+    obj: &'v ObjectMap,
+    comments: &'c CommentTree,
+    record: &MappingMergeRecord,
+    declared: &IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    sort_keys: bool,
+) -> Option<Vec<String>> {
+    if obj.has_shadows() || obj.contains_key("<<") {
+        return None;
+    }
+
+    // Order & anchor kind: every source anchor must have been emitted earlier as a mapping.
+    let mut has_merge = false;
+    for slot in &record.slots {
+        if let MergeSlotRecord::Merge(entry) = slot {
+            if entry.anchors.is_empty() {
+                return None;
+            }
+            for anchor in &entry.anchors {
+                if !matches!(
+                    declared.get(anchor.as_str()).copied(),
+                    Some((OwnedValue::Object(_), _))
+                ) {
+                    return None;
+                }
+            }
+            has_merge = true;
+        }
+    }
+    if !has_merge {
+        return None;
+    }
+
+    // Collect surviving original local keys (in slot order, deduplicated).
+    let mut slot_locals: Vec<&str> = Vec::new();
+    let mut slot_local_set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for slot in &record.slots {
+        if let MergeSlotRecord::Local(k) = slot {
+            if obj.contains_key(k.as_str()) && slot_local_set.insert(k.as_str()) {
+                slot_locals.push(k.as_str());
+            }
+        }
+    }
+
+    // If not sorting keys, decline when surviving local keys were reordered relative to `slots`
+    // (e.g. `sort_keys(..)` reordered local keys around `<<`).
+    if !sort_keys && slot_locals.len() > 1 {
+        let obj_locals: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| slot_local_set.contains(k))
+            .collect();
+        if obj_locals != slot_locals {
+            return None;
+        }
+    }
+
+    // v1 pre-merge shadow check: in default mode, decline if any surviving local key written
+    // BEFORE a `<<` is present in any anchor referenced by that (or a later) `<<`.
+    if !record.spec_mode {
+        let mut locals_so_far: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for slot in &record.slots {
+            match slot {
+                MergeSlotRecord::Local(k) => {
+                    if obj.contains_key(k.as_str()) {
+                        locals_so_far.insert(k.as_str());
+                    }
+                }
+                MergeSlotRecord::Merge(entry) => {
+                    if !locals_so_far.is_empty() {
+                        for anchor in &entry.anchors {
+                            if let Some((OwnedValue::Object(anchor_obj), _)) =
+                                declared.get(anchor.as_str()).copied()
+                            {
+                                if anchor_obj
+                                    .keys()
+                                    .any(|ak| locals_so_far.contains(ak.as_str()))
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute what value and presentation each key receives from the merge slots alone (earlier
+    // source wins within a sequence; in default mode, a later `<<` slot overwrites an earlier
+    // `<<` slot).
+    let mut expected_merged: IndexMap<&'v str, (&'v OwnedValue, &'c CommentTree)> = IndexMap::new();
+    if record.spec_mode {
+        for slot in &record.slots {
+            if let MergeSlotRecord::Merge(entry) = slot {
+                for anchor in &entry.anchors {
+                    if let Some((OwnedValue::Object(anchor_obj), anchor_tree)) =
+                        declared.get(anchor.as_str()).copied()
+                    {
+                        for (ak, av) in anchor_obj {
+                            expected_merged
+                                .entry(ak.as_str())
+                                .or_insert((av, anchor_tree));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for slot in &record.slots {
+            if let MergeSlotRecord::Merge(entry) = slot {
+                for anchor in entry.anchors.iter().rev() {
+                    if let Some((OwnedValue::Object(anchor_obj), anchor_tree)) =
+                        declared.get(anchor.as_str()).copied()
+                    {
+                        for (ak, av) in anchor_obj {
+                            expected_merged.insert(ak.as_str(), (av, anchor_tree));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Both-directions soundness check:
+    // - Every non-local anchor key MUST exist in `obj` (otherwise reading back `<<: *c` would
+    //   silently resurrect a deleted key).
+    // - If its value in `obj` is identical to the anchor's expected value AND its presentation
+    //   (comments, style, tag, spelling, key/value anchors) matches the winning anchor, it folds
+    //   into `<<`. If presentation diverged (e.g. `.y.r line_comment = "hi"` or `.y.r tag = "!x"`),
+    //   decline folding so the metadata write is never silently discarded (ADR-0018 Rule 4(b)).
+    // - If its value in `obj` diverged (e.g. `.y |= . + {r: 3}`), it is left out of `folded_keys`
+    //   and emitted as a local override after `<<`.
+    let mut folded_keys: Vec<String> = Vec::new();
+    for (&ak, &(expected_val, anchor_tree)) in &expected_merged {
+        if slot_local_set.contains(ak) {
+            continue;
+        }
+        let actual_val = obj.get(ak)?;
+        if actual_val.identical(expected_val) {
+            if !field_presentation_matches_anchor(actual_val, comments, anchor_tree, ak) {
+                return None;
+            }
+            folded_keys.push(ak.to_string());
+        }
+    }
+
+    // Redeclaration soundness check (ADR-0018 Rule 4(a)): if any emitted local key placed BEFORE
+    // a `<<` slot declares an `&anchor` (on its key or value subtree) with the same name as a
+    // merge source anchor, emitting `<<: *c` would resolve `*c` to that local declaration on
+    // read-back. Check source slot order (used by `!sort_keys` and flow mappings), and when
+    // `sort_keys` is set also check sorted order (`k < "<<"` emitted before `!!merge <<:`).
+    {
+        let mut redeclared_before_merge: std::collections::BTreeSet<&'c str> =
+            std::collections::BTreeSet::new();
+        for slot in &record.slots {
+            match slot {
+                MergeSlotRecord::Local(k) => {
+                    if obj.contains_key(k.as_str()) && !folded_keys.iter().any(|f| f == k) {
+                        if let Some(ka) = comments.key_anchor(k) {
+                            redeclared_before_merge.insert(ka);
+                        }
+                        collect_declared_anchors_in_tree(
+                            comments.field(k),
+                            &mut redeclared_before_merge,
+                        );
+                    }
+                }
+                MergeSlotRecord::Merge(entry) => {
+                    if entry
+                        .anchors
+                        .iter()
+                        .any(|a| redeclared_before_merge.contains(a.as_str()))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if sort_keys {
+        let mut redeclared_before_sorted_merge: std::collections::BTreeSet<&'c str> =
+            std::collections::BTreeSet::new();
+        for k in obj.keys() {
+            if k.as_str() < "<<" && !folded_keys.iter().any(|f| f == k) {
+                if let Some(ka) = comments.key_anchor(k) {
+                    redeclared_before_sorted_merge.insert(ka);
+                }
+                collect_declared_anchors_in_tree(
+                    comments.field(k),
+                    &mut redeclared_before_sorted_merge,
+                );
+            }
+        }
+        if !redeclared_before_sorted_merge.is_empty()
+            && record.slots.iter().any(|slot| match slot {
+                MergeSlotRecord::Merge(entry) => entry
+                    .anchors
+                    .iter()
+                    .any(|a| redeclared_before_sorted_merge.contains(a.as_str())),
+                MergeSlotRecord::Local(_) => false,
+            })
+        {
+            return None;
+        }
+    }
+
+    // Sorted pre-merge shadow check (ADR-0018 Rule 4(a)): under `--sort-keys` in default mode,
+    // `collect_folded_emit_items` sorts `Merge` as `"<<"`, so any non-folded override key `< "<<"`
+    // (e.g. `"1": 999`) would be emitted before `!!merge <<: *c` and clobbered on read-back.
+    if sort_keys && !record.spec_mode {
+        for k in obj.keys() {
+            if k.as_str() < "<<"
+                && !folded_keys.iter().any(|f| f == k)
+                && expected_merged.contains_key(k.as_str())
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(folded_keys)
+}
+
+/// Non-folded local keys of `obj` in their exact folded emission order (#8721).
+#[inline(never)]
+fn folded_emit_key_order<'v>(
+    obj: &'v ObjectMap,
+    record: &MappingMergeRecord,
+    folded_keys: &[String],
+    sort_keys: bool,
+) -> Vec<&'v String> {
+    if sort_keys {
+        let mut order: Vec<&'v String> = obj
+            .keys()
+            .filter(|k| !folded_keys.iter().any(|f| f == *k))
+            .collect();
+        order.sort();
+        return order;
+    }
+    let mut order: Vec<&'v String> = Vec::with_capacity(obj.len());
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for slot in &record.slots {
+        if let MergeSlotRecord::Local(k) = slot {
+            if !folded_keys.iter().any(|f| f == k) {
+                if let Some((ok, _)) = obj.get_key_value(k.as_str()) {
+                    if seen.insert(ok.as_str()) {
+                        order.push(ok);
+                    }
+                }
+            }
+        }
+    }
+    for k in obj.keys() {
+        if !folded_keys.iter().any(|f| f == k) && seen.insert(k.as_str()) {
+            order.push(k);
+        }
+    }
+    order
+}
+
+/// Keys of `obj` in standard YAML emission order (sorted if `sort_keys`).
+fn sorted_object_keys<'v>(obj: &'v ObjectMap, sort_keys: bool) -> Vec<&'v String> {
+    let mut keys: Vec<&'v String> = obj.keys().collect();
+    if sort_keys {
+        keys.sort();
+    }
+    keys
+}
+
+/// Validates every `MappingMergeRecord` in `comments` in exact YAML emission order (#8721).
+///
+/// Split into an immutable scan pass (borrowing both `value` and `comments` so `declared` holds
+/// `(&OwnedValue, &CommentTree)` with zero cloning) and a mutable apply pass, mirroring
+/// [`enforce_anchor_soundness_from`].
+fn validate_merge_records(value: &OwnedValue, comments: &mut CommentTree, sort_keys: bool) {
+    let decisions: Vec<MergeDecision<'_>> = {
+        let mut declared: IndexMap<&str, DeclaredMergeAnchor<'_, '_>> = IndexMap::new();
+        let mut decisions = Vec::new();
+        let mut path = Vec::new();
+        scan_merge_records(
+            value,
+            comments,
+            sort_keys,
+            &mut declared,
+            &mut decisions,
+            &mut path,
+            0,
+        );
+        decisions
+    };
+    for (steps, outcome) in decisions {
+        if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
+            match outcome {
+                Some(folded_keys) => {
+                    if let Some(rec) = node.meta_mut().merge_record_mut() {
+                        rec.folded_keys = Some(folded_keys);
+                    }
+                }
+                None => {
+                    node.meta_mut().clear_merge_record();
+                }
+            }
+        }
+    }
+}
+
+fn scan_merge_records<'v, 'c>(
+    value: &'v OwnedValue,
+    comments: &'c CommentTree,
+    sort_keys: bool,
+    declared: &mut IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    decisions: &mut Vec<MergeDecision<'v>>,
+    path: &mut Vec<TreeStep<'v>>,
+    depth: usize,
+) {
+    assert_value_tree_depth(depth);
+    // An alias node prints as `*name` without descending into its children or declaring anchors.
+    if matches!(comments.anchor_mark(), Some(AnchorMark::Aliases(_))) {
+        return;
+    }
+    match value {
+        OwnedValue::Object(obj) => {
+            let keys: Vec<&'v String> = if let Some(record) = comments.meta().merge_record() {
+                match compute_validated_folded_keys(obj, comments, record, declared, sort_keys) {
+                    Some(folded_keys) => {
+                        let order = folded_emit_key_order(obj, record, &folded_keys, sort_keys);
+                        decisions.push((path.clone(), Some(folded_keys)));
+                        order
+                    }
+                    None => {
+                        decisions.push((path.clone(), None));
+                        sorted_object_keys(obj, sort_keys)
+                    }
+                }
+            } else {
+                sorted_object_keys(obj, sort_keys)
+            };
+            for k in keys {
+                if let Some(key_anc) = comments.key_anchor(k) {
+                    declared.shift_remove(key_anc);
+                }
+                if let Some(v) = obj.get(k.as_str()) {
+                    path.push(TreeStep::Key(k.as_str()));
+                    scan_merge_records(
+                        v,
+                        comments.field(k),
+                        sort_keys,
+                        declared,
+                        decisions,
+                        path,
+                        depth + 1,
+                    );
+                    path.pop();
+                }
+            }
+        }
+        OwnedValue::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                path.push(TreeStep::Index(i));
+                scan_merge_records(
+                    item,
+                    comments.at_index(i),
+                    sort_keys,
+                    declared,
+                    decisions,
+                    path,
+                    depth + 1,
+                );
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+    // Record `&anchor` on exit so a mapping can never fold an ancestor anchor, while every
+    // subsequent sibling or later subtree sees it in exact emission order.
+    if let Some(AnchorMark::Declares(name)) = comments.anchor_mark() {
+        declared.insert(name.as_str(), (value, comments));
+    }
 }
 
 /// Whether `expr` holds an arithmetic operator or an op-assignment anywhere (#8273): `+`, `-`, `*`
@@ -11146,6 +11673,9 @@ enum MetaEffect {
     /// `None` clears the anchor (live-verified: `.a anchor = ""` on
     /// `a: &z 1` => `a: 1`).
     Anchor(Option<String>),
+    /// `explode(f)` (#5483, #8721): clears anchor/alias marks AND any folded `<<` merge record on
+    /// the node, unlike plain `anchor = ""` which leaves `<<` merges intact.
+    Explode,
     /// `alias = "x"` (#5483): the node becomes a `*x` of the anchor `x`. Only the mark is written:
     /// the node keeps its value, and [`enforce_anchor_soundness`] keeps `*x` only where an earlier
     /// `&x` holds an identical value, so an alias of nothing prints as the value it has, where yq
@@ -11209,6 +11739,8 @@ enum WritableSlot {
     LineComment,
     Style,
     Anchor,
+    /// `explode(f)` (#5483, #8721): see [`MetaEffect::Explode`].
+    Explode,
     /// `alias = "x"` (#5483): see [`MetaEffect::Alias`].
     Alias,
     /// `tag = "!!str"` (#2796): see [`MetaEffect::Tag`].
@@ -11227,6 +11759,7 @@ impl WritableSlot {
             MetaSlot::LineComment => Some(Self::LineComment),
             MetaSlot::Style => Some(Self::Style),
             MetaSlot::Anchor => Some(Self::Anchor),
+            MetaSlot::Explode => Some(Self::Explode),
             MetaSlot::Alias => Some(Self::Alias),
             MetaSlot::HeadComment => Some(Self::HeadComment),
             MetaSlot::FootComment => Some(Self::FootComment),
@@ -13107,7 +13640,11 @@ fn resolve_one_meta_assign(
     if (with_keys || key_prefix.is_some() || mixed_keys)
         && matches!(
             slot,
-            WritableSlot::Style | WritableSlot::Anchor | WritableSlot::Alias | WritableSlot::Tag
+            WritableSlot::Style
+                | WritableSlot::Anchor
+                | WritableSlot::Explode
+                | WritableSlot::Alias
+                | WritableSlot::Tag
         )
     {
         // Their key-node counterparts (a quoted key, an `&anchor` on a key, a tag on a key) are not modelled for
@@ -13192,6 +13729,7 @@ fn resolve_one_meta_assign(
                 | WritableSlot::Style
                 | WritableSlot::Tag
                 | WritableSlot::Anchor
+                | WritableSlot::Explode
                 | WritableSlot::Alias
         );
     // A `|=` right side that reads a tag reads each target's as yq does where no target is a
@@ -13438,6 +13976,7 @@ fn resolve_one_meta_assign(
                     return false;
                 }
             },
+            WritableSlot::Explode => MetaEffect::Explode,
             WritableSlot::Alias => match meta_alias_name(&s) {
                 Ok(Some(name)) => MetaEffect::Alias(name),
                 // An empty text leaves the node as it is, a leftover `*x` included.
@@ -13698,6 +14237,10 @@ fn apply_meta_assign_writes(
             }
             MetaEffect::Anchor(name) => {
                 node.meta_mut().anchor = name.clone().map(AnchorMark::Declares);
+            }
+            MetaEffect::Explode => {
+                node.meta_mut().anchor = None;
+                node.meta_mut().clear_merge_record();
             }
             MetaEffect::Alias(name) => {
                 node.meta_mut().anchor = Some(AnchorMark::Aliases(name.clone()));
@@ -15970,10 +16513,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     };
     let alias_rebased;
+    let cleared_merges;
     let mut docs = match comma_branches {
         None => {
             let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
             alias_rebased = alias_identity::was_rebased();
+            cleared_merges = alias_identity::cleared_merges();
             drop(alias_identity_guard.take());
             convert(sink, result)
         }
@@ -15997,6 +16542,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 }
             }
             alias_rebased = alias_identity::was_rebased();
+            cleared_merges = alias_identity::cleared_merges();
             drop(alias_identity_guard.take());
             Ok(if failed { Vec::new() } else { all })
         }
@@ -16265,6 +16811,30 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 defer_held_line_comments(value, comments, strip_style);
+            }
+        }
+    }
+
+    // #8721: drop merge records on mappings whose `<<` key was deleted (`del(.y["<<"])`,
+    // `delpaths`, `(.y) |= del(.["<<"])`), even when all merged keys had local overrides.
+    if !cleared_merges.is_empty() {
+        if let Ok(docs) = &mut docs {
+            for (_value, comments) in docs.iter_mut() {
+                for path in &cleared_merges {
+                    let steps: Option<Vec<TreeStep<'_>>> = path
+                        .iter()
+                        .map(|step| match step {
+                            OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
+                            OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(steps) = steps {
+                        if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
+                            node.meta_mut().clear_merge_record();
+                        }
+                    }
+                }
             }
         }
     }
@@ -16691,14 +17261,19 @@ fn strip_presentation_style_at_depth(
                 OwnedValue::Object(members) => Some(members),
                 _ => None,
             };
-            let style = if members.is_some_and(|m| m.is_empty()) && meta.style == "flow" {
+            let style = if members.is_some_and(|m| m.is_empty())
+                && meta.merge_record().is_none()
+                && meta.style == "flow"
+            {
                 "flow"
             } else {
                 ""
             };
             CommentTree::object(
                 strip_core_tag(
-                    meta.with_style(style).forgetting_alias_flow(),
+                    meta.with_style(style)
+                        .forgetting_alias_flow()
+                        .with_merge_block_style(),
                     Some("!!map"),
                 ),
                 fields
@@ -17288,7 +17863,7 @@ fn compact_child_indent(indent: &str, indent_str: &str) -> String {
 fn defers_to_own_block(value: &OwnedValue, comments: &CommentTree) -> bool {
     comments.alias_name().is_none()
         && !is_flow_safe(value, comments)
-        && (matches!(value, OwnedValue::Object(o) if !o.is_empty())
+        && (matches!(value, OwnedValue::Object(o) if !o.is_empty() || comments.meta().has_validated_merge())
             || matches!(value, OwnedValue::Array(a) if !a.is_empty()))
 }
 
@@ -17899,7 +18474,7 @@ fn emit_yaml_value_at_depth(
                             let item = with_foot_trailing_comma(
                                 item,
                                 flow_collection
-                                    && matches!(v, OwnedValue::Object(o) if !o.is_empty())
+                                    && matches!(v, OwnedValue::Object(o) if !o.is_empty() || elem_comments.meta().has_validated_merge())
                                     && !elem_comments.meta().foot_comment().is_empty(),
                             );
                             let comment_suffix = trailing_comment_suffix(elem_comments, indent);
@@ -17918,7 +18493,7 @@ fn emit_yaml_value_at_depth(
                             && elem_comments.style() != "flow"
                             && !elem_comments.meta().foot_comment().is_empty()
                             && (matches!(v, OwnedValue::Array(a) if !a.is_empty())
-                                || matches!(v, OwnedValue::Object(o) if !o.is_empty()))
+                                || matches!(v, OwnedValue::Object(o) if !o.is_empty() || elem_comments.meta().has_validated_merge()))
                         {
                             let outer =
                                 &indent[..indent.len().saturating_sub(config.indent_str.len())];
@@ -17940,276 +18515,417 @@ fn emit_yaml_value_at_depth(
             }
         }
         OwnedValue::Object(obj) => {
-            if obj.is_empty() {
+            let validated_merge = comments
+                .meta()
+                .merge_record()
+                .filter(|r| r.folded_keys.is_some());
+            if obj.is_empty() && validated_merge.is_none() {
                 with_container_tag(value, comments, "{}".to_string())
             } else if in_flow || is_flow_safe(value, comments) {
                 // Flow style for nested in flow context
                 let ci = flow_continuation(indent, &config.indent_str);
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
-                let entries: Vec<_> = ObjectEntries::of(obj, comments, false)
-                    .map(|(k, v, live, ordinal)| {
-                        let kc = key_comments_of(comments, live);
-                        let key = with_key_anchor(
-                            kc,
-                            k,
-                            yaml_quote_key(k, kc.key_style(k), true, config.json_sourced_floats),
-                            true,
-                        );
-                        let field_comments = field_comments_of(comments, k, live, ordinal);
-                        let val = emit_yaml_value_at_depth(
-                            v,
-                            field_comments,
-                            config,
-                            &child_indent,
-                            true,
-                            depth + 1,
-                            &ci,
-                        );
-                        // `{x: &y 1, z: *y}` (#763).
-                        let anchor = anchor_decl_prefix(field_comments);
-                        flow_item(format!("{key}:{anchor} {val}"), v, field_comments)
-                    })
-                    .collect();
+                let render_flow_field = |k: &String, v: &OwnedValue, live: bool, ordinal: usize| {
+                    let kc = key_comments_of(comments, live);
+                    let key = with_key_anchor(
+                        kc,
+                        k,
+                        yaml_quote_key(k, kc.key_style(k), true, config.json_sourced_floats),
+                        true,
+                    );
+                    let field_comments = field_comments_of(comments, k, live, ordinal);
+                    let val = emit_yaml_value_at_depth(
+                        v,
+                        field_comments,
+                        config,
+                        &child_indent,
+                        true,
+                        depth + 1,
+                        &ci,
+                    );
+                    // `{x: &y 1, z: *y}` (#763).
+                    let anchor = anchor_decl_prefix(field_comments);
+                    flow_item(format!("{key}:{anchor} {val}"), v, field_comments)
+                };
+                let entries: Vec<_> = match validated_merge {
+                    Some(record) => collect_folded_emit_items(obj, record, false)
+                        .into_iter()
+                        .map(|item| match item {
+                            MappedEmitItem::Merge(entry) => render_flow_merge_entry(entry),
+                            MappedEmitItem::Local(k, v) => render_flow_field(k, v, true, 0),
+                        })
+                        .collect(),
+                    None => ObjectEntries::of(obj, comments, false)
+                        .map(|(k, v, live, ordinal)| render_flow_field(k, v, live, ordinal))
+                        .collect(),
+                };
                 let rendered = render_flow('{', '}', entries, &ci, owner_indent);
                 with_container_tag(value, comments, rendered)
             } else {
                 // Block style mapping
-                let entries: Vec<_> = ObjectEntries::of(obj, comments, config.sort_keys).collect();
-
-                let items: Vec<(String, bool)> = entries
-                    .iter()
-                    .map(|(k, v, live, ordinal)| {
-                        let kc = key_comments_of(comments, *live);
-                        // #1485/#1881: rounded up from the field's own
-                        // column -- see `compact_child_indent`.
-                        //
-                        // #7025 (`-c`): a block sequence under a key sits two columns left of
-                        // where the default puts it: at that column less two, whatever column the
-                        // key is at (measured against yq at `-I 2`, 3, 4 and 6 over ten nestings
-                        // of mappings and sequences).
-                        let base_indent = compact_child_indent(indent, &config.indent_str);
-                        // The key scalar of an explicit key is built from the uncompacted
-                        // column, as yq builds it (#8785): `-c` shortens only a sequence under a
-                        // simple key.
-                        let val_indent = base_indent.clone();
-                        // #3587: a key go-yaml cannot write as a simple key (a line break, over
-                        // 128 bytes) is `? key` and the `:` on a line of its own at the
-                        // mapping's column. A key with no style, anchor or tag of its own (JSON
-                        // or computed, or cleared by `-P`) takes go-yaml's choice of scalar; a
-                        // YAML key keeps the spelling it was written in (#4950).
-                        // #6230: a quoted key `-P` stripped is a string with no style left, so a
-                        // break in it takes go-yaml's choice too (`? |-` and a literal block).
-                        let plain_key = (kc.key_style(k).is_empty()
-                            || kc.key_style(k) == KEY_STYLE_STRING)
-                            && kc.key_anchor(k).is_none()
-                            && kc.key_tag(k).is_none();
-                        // An alias key is `*name` however long its target is (#5469).
-                        let explicit_key = if go_yaml_key_is_simple(k) || kc.key_alias(k).is_some()
-                        {
-                            None
-                        } else if plain_key
-                            && (config.json_sourced_floats
-                                || k.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']))
-                        {
-                            // A YAML key too long for a simple key but with no break keeps
-                            // the text it was written with: go-yaml's choice would quote a
-                            // key that reads as a number, which it did not (#4950).
-                            go_yaml_explicit_key_scalar(
-                                k,
-                                &val_indent,
-                                block_digit(config, &val_indent, indent),
-                            )
-                        } else if let Some(scalar) = (kc.key_style(k) == "single")
-                            .then(|| go_yaml_single_quoted_line_feed(k, &val_indent))
-                            .flatten()
-                        {
-                            // #6075: a source single-quoted key with an empty line keeps its
-                            // quotes across the break, the continuation one step in.
-                            Some(with_key_anchor(kc, k, scalar, false))
-                        } else {
-                            Some(with_key_anchor(
-                                kc,
-                                k,
-                                yaml_quote_key(
-                                    k,
-                                    kc.key_style(k),
-                                    false,
-                                    config.json_sourced_floats,
-                                ),
-                                false,
-                            ))
-                        }
-                        .map(|scalar| format!("? {scalar}\n{indent}"));
-                        let is_explicit_key = explicit_key.is_some();
-                        // `--tab` is succinctly's own flag (yq has none), so there is nothing to
-                        // compare a compact tab layout with: it stays as it was.
-                        let compact_here = config.compact_seq_indent
-                            && !is_explicit_key
+                let render_block_field = |k: &String,
+                                          v: &OwnedValue,
+                                          live: bool,
+                                          ordinal: usize|
+                 -> (String, bool) {
+                    let kc = key_comments_of(comments, live);
+                    // #1485/#1881: rounded up from the field's own
+                    // column -- see `compact_child_indent`.
+                    //
+                    // #7025 (`-c`): a block sequence under a key sits two columns left of
+                    // where the default puts it: at that column less two, whatever column the
+                    // key is at (measured against yq at `-I 2`, 3, 4 and 6 over ten nestings
+                    // of mappings and sequences).
+                    let base_indent = compact_child_indent(indent, &config.indent_str);
+                    // The key scalar of an explicit key is built from the uncompacted
+                    // column, as yq builds it (#8785): `-c` shortens only a sequence under a
+                    // simple key.
+                    let val_indent = base_indent.clone();
+                    // #3587: a key go-yaml cannot write as a simple key (a line break, over
+                    // 128 bytes) is `? key` and the `:` on a line of its own at the
+                    // mapping's column. A key with no style, anchor or tag of its own (JSON
+                    // or computed, or cleared by `-P`) takes go-yaml's choice of scalar; a
+                    // YAML key keeps the spelling it was written in (#4950).
+                    // #6230: a quoted key `-P` stripped is a string with no style left, so a
+                    // break in it takes go-yaml's choice too (`? |-` and a literal block).
+                    let plain_key = (kc.key_style(k).is_empty()
+                        || kc.key_style(k) == KEY_STYLE_STRING)
+                        && kc.key_anchor(k).is_none()
+                        && kc.key_tag(k).is_none();
+                    // An alias key is `*name` however long its target is (#5469).
+                    let explicit_key = if go_yaml_key_is_simple(k) || kc.key_alias(k).is_some() {
+                        None
+                    } else if plain_key
+                        && (config.json_sourced_floats
+                            || k.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']))
+                    {
+                        // A YAML key too long for a simple key but with no break keeps
+                        // the text it was written with: go-yaml's choice would quote a
+                        // key that reads as a number, which it did not (#4950).
+                        go_yaml_explicit_key_scalar(
+                            k,
+                            &val_indent,
+                            block_digit(config, &val_indent, indent),
+                        )
+                    } else if let Some(scalar) = (kc.key_style(k) == "single")
+                        .then(|| go_yaml_single_quoted_line_feed(k, &val_indent))
+                        .flatten()
+                    {
+                        // #6075: a source single-quoted key with an empty line keeps its
+                        // quotes across the break, the continuation one step in.
+                        Some(with_key_anchor(kc, k, scalar, false))
+                    } else {
+                        Some(with_key_anchor(
+                            kc,
+                            k,
+                            yaml_quote_key(k, kc.key_style(k), false, config.json_sourced_floats),
+                            false,
+                        ))
+                    }
+                    .map(|scalar| format!("? {scalar}\n{indent}"));
+                    let is_explicit_key = explicit_key.is_some();
+                    // `--tab` is succinctly's own flag (yq has none), so there is nothing to
+                    // compare a compact tab layout with: it stays as it was.
+                    let compact_here = config.compact_seq_indent
+                        && !is_explicit_key
+                        && !config.indent_str.starts_with('\t')
+                        && matches!(v, OwnedValue::Array(a) if !a.is_empty());
+                    let val_indent = if compact_here {
+                        base_indent[..base_indent.len().saturating_sub(2)].to_string()
+                    } else {
+                        base_indent
+                    };
+                    let key = explicit_key.unwrap_or_else(|| {
+                        with_key_anchor(
+                            kc,
+                            k,
+                            yaml_quote_key(k, kc.key_style(k), false, config.json_sourced_floats),
+                            false,
+                        )
+                    });
+                    let field_comments = field_comments_of(comments, k, live, ordinal);
+                    let comment_suffix = trailing_comment_suffix(field_comments, indent);
+                    let anchor = anchor_decl_prefix(field_comments);
+                    // Check if value needs to be on next line - a
+                    // flow-styled container stays on the key's own line
+                    // instead, the same as a scalar (#739), and so does
+                    // an alias, however large its target (#763).
+                    let rendered = if defers_to_own_block(v, field_comments) {
+                        // A comment trailing the key's own line, when the
+                        // value is deferred to the next line, belongs to
+                        // the key, not the value (#765).
+                        let key_comment_suffix = comments
+                            .key_comment(k)
+                            .map_or_else(String::new, |c| comment_suffix_text(c, indent));
+                        // For nested containers, emit one `config.indent_str`
+                        // step deeper, which handles its own indentation.
+                        // The value's own comment goes on its own line
+                        // rather than glued onto its last grandchild's
+                        // line (#793).
+                        let val = emit_yaml_value_at_depth(
+                            v,
+                            field_comments,
+                            config,
+                            &val_indent,
+                            false,
+                            depth + 1,
+                            &val_indent,
+                        );
+                        let val = append_own_comment_line(val, field_comments.own(), &val_indent);
+                        // `&x` goes before the key's own comment, not
+                        // after it: a `#` runs to end of line, so the
+                        // reverse order would bury the anchor inside the
+                        // comment text (#763).
+                        let tag = block_container_tag(v, field_comments)
+                            .map_or_else(String::new, |tag| format!(" {tag}"));
+                        // #8785: the first entry sits where the rest do, at `val_indent`, so
+                        // the `:` is padded out to that column; `val_indent` is the key's
+                        // column rounded up to a multiple of the step, which can leave less
+                        // than the one space `: ` needs (`-I 3` below a sequence item), and
+                        // under `--tab` space padding cannot align with `\t` continuations
+                        // (#8797), so in either case the entry starts on the next line.
+                        let room = val_indent.len().saturating_sub(indent.len());
+                        if is_explicit_key
+                            && anchor.is_empty()
+                            && tag.is_empty()
+                            && key_comment_suffix.is_empty()
                             && !config.indent_str.starts_with('\t')
-                            && matches!(v, OwnedValue::Array(a) if !a.is_empty());
-                        let val_indent = if compact_here {
-                            base_indent[..base_indent.len().saturating_sub(2)].to_string()
+                            && room >= 2
+                        {
+                            // `? key` / `: a: 1`: the value's first entry shares the
+                            // `:` line (#3587). With an anchor, tag or comment it starts on
+                            // the next line, as yq's does.
+                            let first = val.strip_prefix(val_indent.as_str()).unwrap_or(&val);
+                            let pad = " ".repeat(room - 1);
+                            format!("{indent}{key}:{pad}{first}")
                         } else {
-                            base_indent
-                        };
-                        let key = explicit_key.unwrap_or_else(|| {
-                            with_key_anchor(
-                                kc,
-                                k,
-                                yaml_quote_key(
-                                    k,
-                                    kc.key_style(k),
-                                    false,
-                                    config.json_sourced_floats,
-                                ),
-                                false,
-                            )
-                        });
-                        let field_comments = field_comments_of(comments, k, *live, *ordinal);
-                        let comment_suffix = trailing_comment_suffix(field_comments, indent);
-                        let anchor = anchor_decl_prefix(field_comments);
-                        // Check if value needs to be on next line - a
-                        // flow-styled container stays on the key's own line
-                        // instead, the same as a scalar (#739), and so does
-                        // an alias, however large its target (#763).
-                        let rendered = if defers_to_own_block(v, field_comments) {
-                            // A comment trailing the key's own line, when the
-                            // value is deferred to the next line, belongs to
-                            // the key, not the value (#765).
-                            let key_comment_suffix = comments
-                                .key_comment(k)
-                                .map_or_else(String::new, |c| comment_suffix_text(c, indent));
-                            // For nested containers, emit one `config.indent_str`
-                            // step deeper, which handles its own indentation.
-                            // The value's own comment goes on its own line
-                            // rather than glued onto its last grandchild's
-                            // line (#793).
-                            let val = emit_yaml_value_at_depth(
-                                v,
-                                field_comments,
-                                config,
-                                &val_indent,
-                                false,
-                                depth + 1,
-                                &val_indent,
-                            );
-                            let val =
-                                append_own_comment_line(val, field_comments.own(), &val_indent);
-                            // `&x` goes before the key's own comment, not
-                            // after it: a `#` runs to end of line, so the
-                            // reverse order would bury the anchor inside the
-                            // comment text (#763).
-                            let tag = block_container_tag(v, field_comments)
-                                .map_or_else(String::new, |tag| format!(" {tag}"));
-                            // #8785: the first entry sits where the rest do, at `val_indent`, so
-                            // the `:` is padded out to that column; `val_indent` is the key's
-                            // column rounded up to a multiple of the step, which can leave less
-                            // than the one space `: ` needs (`-I 3` below a sequence item), and
-                            // under `--tab` space padding cannot align with `\t` continuations
-                            // (#8797), so in either case the entry starts on the next line.
-                            let room = val_indent.len().saturating_sub(indent.len());
-                            if is_explicit_key
-                                && anchor.is_empty()
-                                && tag.is_empty()
-                                && key_comment_suffix.is_empty()
-                                && !config.indent_str.starts_with('\t')
-                                && room >= 2
+                            format!("{indent}{key}:{anchor}{tag}{key_comment_suffix}\n{val}")
+                        }
+                    } else if let Some(kc) = kc.key_comment_if_value_absent(k) {
+                        // The deferred value materialized as nothing at
+                        // all - the key's own comment stands alone with
+                        // no value token, matching real yq (#765). An
+                        // anchor on that absent value still writes
+                        // (`? k # c\n: &anc` -> `k: &anc # c`), the DOM
+                        // twin of `write_deferred_value`'s own rule
+                        // (#1077/#1113).
+                        format!("{indent}{key}:{anchor}{}", comment_suffix_text(kc, indent))
+                    } else {
+                        // A flow collection closes at its mapping's own indent
+                        // (#2708); everything else steps from its own.
+                        let val = emit_yaml_value_at_depth(
+                            v,
+                            field_comments,
+                            config,
+                            &val_indent,
+                            false,
+                            depth + 1,
+                            if field_comments.style() == "flow"
+                                || !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
                             {
-                                // `? key` / `: a: 1`: the value's first entry shares the
-                                // `:` line (#3587). With an anchor, tag or comment it starts on
-                                // the next line, as yq's does.
-                                let first = val.strip_prefix(val_indent.as_str()).unwrap_or(&val);
-                                let pad = " ".repeat(room - 1);
-                                format!("{indent}{key}:{pad}{first}")
+                                indent
                             } else {
-                                format!("{indent}{key}:{anchor}{tag}{key_comment_suffix}\n{val}")
-                            }
-                        } else if let Some(kc) = kc.key_comment_if_value_absent(k) {
-                            // The deferred value materialized as nothing at
-                            // all - the key's own comment stands alone with
-                            // no value token, matching real yq (#765). An
-                            // anchor on that absent value still writes
-                            // (`? k # c\n: &anc` -> `k: &anc # c`), the DOM
-                            // twin of `write_deferred_value`'s own rule
-                            // (#1077/#1113).
-                            format!("{indent}{key}:{anchor}{}", comment_suffix_text(kc, indent))
-                        } else {
-                            // A flow collection closes at its mapping's own indent
-                            // (#2708); everything else steps from its own.
-                            let val = emit_yaml_value_at_depth(
-                                v,
-                                field_comments,
-                                config,
-                                &val_indent,
-                                false,
-                                depth + 1,
-                                if field_comments.style() == "flow"
-                                    || !matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_))
-                                {
-                                    indent
+                                &val_indent
+                            },
+                        );
+                        // The value's own comment takes priority; fall
+                        // back to the key's own comment when the value
+                        // has none - covers an explicit key's trailing
+                        // comment (`? k # key comment\n: v\n`), which
+                        // otherwise has no write site once key and
+                        // value collapse onto one output line (#795).
+                        // A no-op for the ordinary implicit-key case
+                        // (`comment_suffix` is already non-empty then).
+                        let comment_suffix = if comment_suffix.is_empty() {
+                            // A scalar keeps both of a key's comments, the second on a
+                            // line of its own (`b: 5 # floated` / `# own`). A container
+                            // here is flow or empty, where yq moves both onto the next
+                            // entry (`b: {c: 1}` / `d: 3 # floated` / `# own`): the first
+                            // alone stays on the key's line, as before, rather than a
+                            // standalone second line that would re-attach to that entry
+                            // (#2806).
+                            let scalar = !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
+                            kc.key_comment(k).map_or_else(String::new, |c| {
+                                if scalar {
+                                    comment_suffix_text(c, indent)
                                 } else {
-                                    &val_indent
-                                },
-                            );
-                            // The value's own comment takes priority; fall
-                            // back to the key's own comment when the value
-                            // has none - covers an explicit key's trailing
-                            // comment (`? k # key comment\n: v\n`), which
-                            // otherwise has no write site once key and
-                            // value collapse onto one output line (#795).
-                            // A no-op for the ordinary implicit-key case
-                            // (`comment_suffix` is already non-empty then).
-                            let comment_suffix = if comment_suffix.is_empty() {
-                                // A scalar keeps both of a key's comments, the second on a
-                                // line of its own (`b: 5 # floated` / `# own`). A container
-                                // here is flow or empty, where yq moves both onto the next
-                                // entry (`b: {c: 1}` / `d: 3 # floated` / `# own`): the first
-                                // alone stays on the key's line, as before, rather than a
-                                // standalone second line that would re-attach to that entry
-                                // (#2806).
-                                let scalar =
-                                    !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
-                                kc.key_comment(k).map_or_else(String::new, |c| {
-                                    if scalar {
-                                        comment_suffix_text(c, indent)
-                                    } else {
-                                        format!(" {}", c.split('\n').next().unwrap_or_default())
-                                    }
-                                })
-                            } else {
-                                comment_suffix
-                            };
-                            entry_line(indent, &format!("{key}:"), &anchor, val, &comment_suffix)
+                                    format!(" {}", c.split('\n').next().unwrap_or_default())
+                                }
+                            })
+                        } else {
+                            comment_suffix
                         };
-                        let rendered = prepend_head_comment_lines(
-                            rendered,
-                            field_comments.meta().head_comment(),
-                            indent,
-                        );
-                        let (rendered, had_foot) = append_foot_comment_lines(
-                            rendered,
-                            field_comments.meta().foot_comment(),
-                            indent,
-                        );
-                        // #7025 (`-c` at `-I 2`): the foot comment of the sequence's last item is
-                        // written at the key's own column, where yq puts a blank line before the
-                        // next entry, as it does after an entry's own foot.
-                        let compact_foot = compact_here
-                            && val_indent.len() == indent.len()
-                            && matches!(v, OwnedValue::Array(a)
+                        entry_line(indent, &format!("{key}:"), &anchor, val, &comment_suffix)
+                    };
+                    let rendered = prepend_head_comment_lines(
+                        rendered,
+                        field_comments.meta().head_comment(),
+                        indent,
+                    );
+                    let (rendered, had_foot) = append_foot_comment_lines(
+                        rendered,
+                        field_comments.meta().foot_comment(),
+                        indent,
+                    );
+                    // #7025 (`-c` at `-I 2`): the foot comment of the sequence's last item is
+                    // written at the key's own column, where yq puts a blank line before the
+                    // next entry, as it does after an entry's own foot.
+                    let compact_foot = compact_here
+                        && val_indent.len() == indent.len()
+                        && matches!(v, OwnedValue::Array(a)
                                 if field_comments.style() != "flow"
                                     && !field_comments
                                         .at_index(a.len() - 1)
                                         .meta()
                                         .foot_comment()
                                         .is_empty());
-                        (rendered, had_foot || compact_foot)
-                    })
-                    .collect();
+                    (rendered, had_foot || compact_foot)
+                };
+                let items: Vec<(String, bool)> = match validated_merge {
+                    Some(record) => collect_folded_emit_items(obj, record, config.sort_keys)
+                        .into_iter()
+                        .map(|item| match item {
+                            MappedEmitItem::Merge(entry) => {
+                                render_block_merge_entry(entry, config, indent)
+                            }
+                            MappedEmitItem::Local(k, v) => render_block_field(k, v, true, 0),
+                        })
+                        .collect(),
+                    None => ObjectEntries::of(obj, comments, config.sort_keys)
+                        .map(|(k, v, live, ordinal)| render_block_field(k, v, live, ordinal))
+                        .collect(),
+                };
                 join_block_entries(items)
             }
         }
     }
+}
+
+/// One entry emitted for a mapping whose `<<` merge record passed soundness (#8721).
+enum MappedEmitItem<'a> {
+    Merge(&'a MergeEntryRecord),
+    Local(&'a String, &'a OwnedValue),
+}
+
+/// Builds the exact ordered list of `Merge` and `Local` entries to emit for a mapping with a
+/// validated `MappingMergeRecord` (#8721).
+fn collect_folded_emit_items<'a>(
+    obj: &'a ObjectMap,
+    record: &'a MappingMergeRecord,
+    sort_keys: bool,
+) -> Vec<MappedEmitItem<'a>> {
+    let folded_keys = record.folded_keys.as_deref().unwrap_or(&[]);
+    let is_folded = |k: &str| folded_keys.iter().any(|f| f == k);
+    let mut items: Vec<MappedEmitItem<'a>> = Vec::with_capacity(obj.len() + 1);
+    let mut emitted_locals: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+
+    for slot in &record.slots {
+        match slot {
+            MergeSlotRecord::Merge(entry) => items.push(MappedEmitItem::Merge(entry)),
+            MergeSlotRecord::Local(k) => {
+                if !is_folded(k) {
+                    if let Some(v) = obj.get(k.as_str()) {
+                        if emitted_locals.insert(k.as_str()) {
+                            items.push(MappedEmitItem::Local(k, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Append any newly added local keys (e.g. `.y.new = 5`) or diverged overrides (e.g.
+    // `.y |= . + {r: 3}`) after the recorded slots, matching yq.
+    for (k, v) in obj {
+        if !is_folded(k) && emitted_locals.insert(k.as_str()) {
+            items.push(MappedEmitItem::Local(k, v));
+        }
+    }
+
+    if sort_keys {
+        items.sort_by(|a, b| {
+            let ka = match a {
+                MappedEmitItem::Merge(_) => "<<",
+                MappedEmitItem::Local(k, _) => k.as_str(),
+            };
+            let kb = match b {
+                MappedEmitItem::Merge(_) => "<<",
+                MappedEmitItem::Local(k, _) => k.as_str(),
+            };
+            ka.cmp(kb)
+        });
+    }
+    items
+}
+
+/// Renders one folded `!!merge <<: ...` entry inside a flow mapping (#8721).
+fn render_flow_merge_entry(entry: &MergeEntryRecord) -> FlowItem {
+    let text = if entry.is_sequence {
+        let aliases: Vec<String> = entry.anchors.iter().map(|a| format!("*{a}")).collect();
+        format!("!!merge <<: [{}]", aliases.join(", "))
+    } else {
+        format!("!!merge <<: *{}", entry.anchors[0])
+    };
+    FlowItem {
+        text,
+        comment: entry
+            .line_comment
+            .clone()
+            .or_else(|| entry.key_comment.clone()),
+        container: false,
+        mapping: false,
+        head: entry.head_comment.clone(),
+        foot: entry.foot_comment.clone(),
+    }
+}
+
+/// Renders one folded `!!merge <<: ...` entry inside a block mapping (#8721).
+fn render_block_merge_entry(
+    entry: &MergeEntryRecord,
+    config: &OutputConfig,
+    indent: &str,
+) -> (String, bool) {
+    let rendered = if !entry.is_sequence {
+        let comment_suffix = entry
+            .line_comment
+            .as_deref()
+            .or(entry.key_comment.as_deref())
+            .map_or_else(String::new, |c| comment_suffix_text(c, indent));
+        format!("{indent}!!merge <<: *{}{comment_suffix}", entry.anchors[0])
+    } else if entry.seq_is_flow {
+        let aliases: Vec<String> = entry.anchors.iter().map(|a| format!("*{a}")).collect();
+        let comment_suffix = entry
+            .line_comment
+            .as_deref()
+            .or(entry.key_comment.as_deref())
+            .map_or_else(String::new, |c| comment_suffix_text(c, indent));
+        format!(
+            "{indent}!!merge <<: [{}]{comment_suffix}",
+            aliases.join(", ")
+        )
+    } else {
+        let base_indent = compact_child_indent(indent, &config.indent_str);
+        let compact_here = config.compact_seq_indent && !config.indent_str.starts_with('\t');
+        let val_indent = if compact_here {
+            &base_indent[..base_indent.len().saturating_sub(2)]
+        } else {
+            &base_indent
+        };
+        let key_comment_suffix = entry
+            .key_comment
+            .as_deref()
+            .map_or_else(String::new, |c| comment_suffix_text(c, indent));
+        let seq_lines = entry
+            .anchors
+            .iter()
+            .map(|a| format!("{val_indent}- *{a}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = format!("{indent}!!merge <<:{key_comment_suffix}\n{seq_lines}");
+        append_own_comment_line(block, entry.line_comment.as_deref(), val_indent)
+    };
+    let rendered = prepend_head_comment_lines(rendered, &entry.head_comment, indent);
+    append_foot_comment_lines(rendered, &entry.foot_comment, indent)
 }
 
 /// Quote a YAML string if needed.
@@ -18308,7 +19024,7 @@ fn flow_item(text: String, value: &OwnedValue, comments: &CommentTree) -> FlowIt
         comment: comments.own().map(str::to_string),
         container,
         mapping: comments.alias_name().is_none()
-            && matches!(value, OwnedValue::Object(o) if !o.is_empty()),
+            && matches!(value, OwnedValue::Object(o) if !o.is_empty() || comments.meta().has_validated_merge()),
         // #6334: a mapping entry's are its key's, which the tree keeps on the value's node.
         head: comments.meta().head_comment().to_vec(),
         foot: comments.meta().foot_comment().to_vec(),

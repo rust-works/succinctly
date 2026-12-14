@@ -76,6 +76,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (THREE, "del(.a.z)", "{\"a\":{\"x\":1},\"b\":{\"y\":2,\"z\":2},\"c\":{\"w\":3,\"z\":3},\"item\":{\"w\":3,\"z\":2,\"y\":2,\"x\":1,\"k\":0}}\n"),
     (THREE, "del(.b.z)", "{\"a\":{\"x\":1,\"z\":1},\"b\":{\"y\":2},\"c\":{\"w\":3,\"z\":3},\"item\":{\"w\":3,\"z\":1,\"y\":2,\"x\":1,\"k\":0}}\n"),
     (THREE, ".item.z = 9", "{\"a\":{\"x\":1,\"z\":1},\"b\":{\"y\":2,\"z\":2},\"c\":{\"w\":3,\"z\":9},\"item\":{\"w\":3,\"z\":1,\"y\":2,\"x\":1,\"k\":0}}\n"),
+    (ONE, ".base = {\"q\": 1}", "{\"base\":{\"q\":1},\"item\":{\"q\":1,\"k\":0},\"list\":[{\"q\":1,\"i\":0},{\"q\":1,\"i\":1}]}\n"),
 ];
 
 #[test]
@@ -93,28 +94,18 @@ fn test_a_write_through_a_merged_member_reaches_its_source_6785() -> Result<()> 
 
 #[test]
 fn test_the_writes_that_still_change_only_the_mappings_copy_6785() -> Result<()> {
-    // Not yq's answers, recorded in docs/compliance/yq/limitations.md: a source replaced by a
-    // mapping with other keys (`.base = {"q": 1}`) drops the members it held, where yq shows the
-    // new keys (`{"q":1,"k":0}`); and a member of an inline `<<: {q: 1}` has no node of its own to
-    // write (yq renders the mapping without it, `{"k":0}`).
-    for (document, filter, want) in [
-        (
-            ONE,
-            ".base = {\"q\": 1}",
-            "{\"base\":{\"q\":1},\"item\":{\"k\":0},\"list\":[{\"i\":0},{\"i\":1}]}\n",
-        ),
-        (
-            "inl: {<<: {q: 1}, k: 0}\n",
-            ".inl.q = 5",
-            "{\"inl\":{\"q\":5,\"k\":0}}\n",
-        ),
-    ] {
-        let (stdout, code) = run_yq_stdin(filter, document, JSON)?;
-        assert_eq!(
-            (stdout.as_str(), code),
-            (want, 0),
-            "{filter} on {document:?}"
-        );
-    }
+    // Not yq's answer, recorded in docs/compliance/yq/limitations.md: a member of an inline
+    // `<<: {q: 1}` has no node of its own to write (yq renders the mapping without it, `{"k":0}`).
+    let (document, filter, want) = (
+        "inl: {<<: {q: 1}, k: 0}\n",
+        ".inl.q = 5",
+        "{\"inl\":{\"q\":5,\"k\":0}}\n",
+    );
+    let (stdout, code) = run_yq_stdin(filter, document, JSON)?;
+    assert_eq!(
+        (stdout.as_str(), code),
+        (want, 0),
+        "{filter} on {document:?}"
+    );
     Ok(())
 }

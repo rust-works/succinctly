@@ -666,12 +666,12 @@ fn yaml_output_explode_inplace_multidoc_and_eval_all() -> Result<()> {
         )
     );
 
-    // Default YAML output of `del(.b.k)` expands `m` in yq's merged key order.
+    // Default YAML output of `del(.b.k)` preserves `!!merge <<: [*a, *b]` as in yq (#8721).
     let (out, code) = run_yq_stdin("del(.b.k)", BASE_BLOCK, &[])?;
     assert_eq!(
         (out.as_str(), code),
         (
-            "a: &a {k: 1, arr: [1, 2]}\nb: &b {j: 5}\nm:\n  j: 5\n  k: 1\n  arr: [1, 2]\n  z: 3\n",
+            "a: &a {k: 1, arr: [1, 2]}\nb: &b {j: 5}\nm:\n  !!merge <<: [*a, *b]\n  z: 3\n",
             0
         )
     );
