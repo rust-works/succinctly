@@ -102,8 +102,10 @@ pub fn render_flow(
         }
         for line in &item.head {
             out.push('\n');
-            out.push_str(continuation);
-            out.push_str(line);
+            if !line.is_empty() {
+                out.push_str(continuation);
+                out.push_str(line);
+            }
         }
         if headed {
             out.push('\n');

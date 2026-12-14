@@ -7329,12 +7329,8 @@ through (#4231: `.a[0].b = 5` over `- b: 1\n- # own\n  c: 2\n` keeps `# own`; it
 One gap remains on the cursor route: printing such an item by itself (`.a[1]` over that document)
 omits the comment, where yq prints `# own` above `c: 2` ([#4256](https://github.com/rust-works/succinctly/issues/4256)).
 One other shape keeps losing it: an alias item (`- # al` / `  *x`; the DOM writer has no head
-comment for an alias, the explicit #2796 error). A scalar or flow item answers its dash comment as
-its head, and comment lines between the dash and such a value head it too
-([#4268](https://github.com/rust-works/succinctly/issues/4268), a blank line between the own-line
-comment and the value included since #4996); one shape still differs, pinned by `test_4268_c` in
-`tests/yq_cli/i4268.rs`: a comment on the dash line together with one below it (the printed order is
-the own-line one first, yq's the dash one first; the `head_comment` getter answers in yq's order).
+comment for an alias, the explicit #2796 error).
+A scalar or flow item answers its dash comment as its head, and comment lines between the dash and such a value head it too ([#4268](https://github.com/rust-works/succinctly/issues/4268), a blank line between the own-line comment and the value included since #4996), including a comment on the dash line together with one below it (printed dash-comment first since [#8783](https://github.com/rust-works/succinctly/issues/8783)).
 
 A block scalar whose `|`/`>` header is on a line of its own below the owning `-` or `key:`
 (`a:` / `  >` / `  text`) reads its text since #4259, and so does one with an anchor or tag in
@@ -8693,12 +8689,10 @@ These differ:
   `!!binary aGVsbG8=` has the tag `!!str`, not `!!binary`.
   The node keeps no style, anchor or spelling of its own: `[1, 2]` has no `style` (yq: `flow`), an alias reads as its value, and a comment-only value is `null` where yq prints the comment.
 
-### Comments above a value written below its key or dash ([#8694](https://github.com/rust-works/succinctly/issues/8694))
+### Comments above a value written below its key or dash ([#8694](https://github.com/rust-works/succinctly/issues/8694), [#8716](https://github.com/rust-works/succinctly/issues/8716), [#8783](https://github.com/rust-works/succinctly/issues/8783))
 
-yq holds comment lines such as `a:` / `  # h` / `  x` as the value's head comment, and `to_yaml` and `@yaml` of the value write them in `succinctly yq` too.
-The `head_comment` operator still answers `""` for such a value, and `.a` of a flow collection prints without the line.
-Where the collection's first entry holds the line (`{a:` / `  # h` / `  [1]}`), `.a | to_yaml` prints it inside the brackets, where yq prints it above them.
-After `- # d` / `  # h`, a flow collection prints `# h` before `# d`, where yq prints `# d` first.
+yq holds comment lines such as `a:` / `  # h` / `  x` as the value's head comment, and `succinctly yq` now matches yq across `head_comment`, `foot_comment`, `to_yaml`, `@yaml`, whole-document printing (`.`), member selection (`.a`), collection (`[.a]`), writes, and `- # d` / `  # h` dash ordering.
+One shape still differs: where the collection's first entry holds the line (`{a:` / `  # h` / `  [1]}`), `.a | to_yaml` prints it inside the brackets, where yq prints it above them.
 
 ### Comments below a null document that has no text ([#8682](https://github.com/rust-works/succinctly/issues/8682), [#8751](https://github.com/rust-works/succinctly/issues/8751), [#8790](https://github.com/rust-works/succinctly/issues/8790))
 

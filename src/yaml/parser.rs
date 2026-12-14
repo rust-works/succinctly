@@ -2578,13 +2578,26 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.flush_pending_head_lines(Some((bp, column)));
     }
 
+    /// Attach pending standalone comment lines to a mapping entry's value node that opened on a
+    /// line below its key (or after `? key` / `# h` / `:`), instead of leaving them pending to
+    /// leak onto the following sibling's head or this key's foot (#8783).
+    ///
+    /// Leaves `last_head_foot_bp` on the mapping key so comments that follow the value still
+    /// belong to the key's foot, as yq attaches them.
+    fn attach_mapping_value_head(&mut self, value_bp: usize, column: usize) {
+        if !self.pending_head_lines.is_empty() {
+            self.flush_pending_head_lines(Some((value_bp, column)));
+        }
+    }
+
     /// A scalar or flow collection about to open as a document's own
     /// content node is the node real yq answers the document's
     /// `head_comment`/`foot_comment` from (#2811): `# lead` / `42` /
     /// `# foot` is head `lead`, foot `foot` -- without this the trailing
-    /// block had no `PREV` and joined the head. A no-op inside any
-    /// container, where the node is a mapping value or sequence item
-    /// whose owner is already decided.
+    /// block had no `PREV` and joined the head. Also attaches pending
+    /// lines to a bare sequence item's deferred value (`-` / `  # f` /
+    /// `  z`, #4268) or a mapping entry's deferred value (`a:` / `  # h` /
+    /// `  x`, #8783).
     fn attach_document_root_node(&mut self, column: usize) {
         if self.type_stack.len() <= 1 {
             self.document_root_node_taken = true;
@@ -2600,6 +2613,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // is the scalar itself, where they used to ride on to the next item.
             self.flush_pending_head_lines(Some((self.bp_pos, column)));
             self.claim_deferred_foot(self.bp_pos);
+        } else if self.current_type == Some(NodeType::Mapping) {
+            self.attach_mapping_value_head(self.bp_pos, column);
         }
     }
 
@@ -6696,6 +6711,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // stops at the first `: ` it sees, including one inside
                     // the quotes, stranding the cursor mid-string and
                     // corrupting whatever follows on the document.
+                    self.attach_mapping_value_head(self.bp_pos, next_indent);
                     self.set_ib();
                     self.write_bp_open();
                     let end_pos = match self.peek() {
@@ -7534,6 +7550,27 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         // This value is for the pending explicit key
         self.clear_pending_explicit_key();
 
+        // #8783: a floated comment from a closed sequence explicit key (`? - a` / `  - # c` /
+        // `: v`) settles onto the key's foot before the value opens, whether the value sits on
+        // the `:` line or on a later line.
+        if let Some(floated) = self.floated_item_comment {
+            if !self.sequence_still_open(floated.seq_serial) && indent < floated.seq_indent {
+                self.floated_item_comment = None;
+                self.block_passed_absent_item = false;
+                self.settle_float_if_sequence_closed(floated, Some((0, indent, false)));
+            }
+        }
+        // #8783: a blank line between a comment after `? key` and `:` detaches it onto the key's
+        // foot (`? a b` / `# h` / `` / `: x`); without a blank line, `# h` stays pending for the
+        // value node so `.["a b"] | head_comment` reads it.
+        if let Some(&(_, block_end)) = self.pending_head_lines.last() {
+            if self.blank_line_between(block_end as usize, self.pos) {
+                if let Some(prev) = self.attached_prev() {
+                    self.drain_pending_into_foot(prev);
+                }
+            }
+        }
+
         // Skip `:`
         let colon = self.pos;
         self.advance();
@@ -7607,6 +7644,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             self.parse_compact_mapping_entry(self.current_column())?;
             return Ok(());
         }
+        if matches!(self.peek(), Some(b'[' | b'{' | b'|' | b'>')) {
+            self.attach_mapping_value_head(self.bp_pos, indent);
+        }
         if self.try_dispatch_flow_or_block_value(indent, true)? {
             return Ok(());
         }
@@ -7638,6 +7678,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.parse_compact_mapping_entry(self.current_column())?;
             }
             Some(b'"') => {
+                self.attach_mapping_value_head(self.bp_pos, indent);
                 self.set_ib();
                 self.write_bp_open();
                 self.parse_double_quoted()?;
@@ -7653,6 +7694,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // this function is never entered at all once `json_strict` is set
             // (#2778 review; confirmed empirically).
             Some(b'\'') => {
+                self.attach_mapping_value_head(self.bp_pos, indent);
                 self.set_ib();
                 self.write_bp_open();
                 self.parse_single_quoted()?;
@@ -7663,9 +7705,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             }
             Some(b'*') => {
                 // Alias as value
+                self.attach_mapping_value_head(self.bp_pos, indent);
                 self.parse_alias()?;
             }
             _ => {
+                self.attach_mapping_value_head(self.bp_pos, indent);
                 self.set_ib();
                 self.write_bp_open();
                 let end_pos = self.parse_unquoted_value_with_indent(indent);
