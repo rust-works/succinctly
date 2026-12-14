@@ -295,3 +295,124 @@ fn eval_all_per_left_output_origin_and_pos_6973() -> Result<()> {
     }
     Ok(())
 }
+
+/// Pinned live yq v4.53.3 regression rows for #6973 review fixes:
+/// - `as` bindings whose body reads `line`/`column` inside a prefetch (both `e` and `ea`)
+/// - multi-output outer operand paired against an inner operand that sets `together` (`.[] == .`)
+/// - write-in-place stages in `eval_yq_context_pipe` clearing `exact` and `META_CHILD` appropriately
+/// - slice operand under `!=` (`allow_absent = false`)
+#[rustfmt::skip]
+const REVIEW_FIX_ROWS: &[(&str, &str, &str, &str)] = &[
+    // #1: `as` bindings with `line` in `body` inside `path_context_resolve_constants`
+    ("e", "md", "(.x + 1) | [1 as $v | ($v | line), key]", "[0,\"x\"]\n[0,\"x\"]\n"),
+    ("e", "md", "(.x + 1) | [. as $v | ($v | line), key]", "[1,\"x\"]\n[4,\"x\"]\n"),
+    ("e", "md", "(.x == 1) | [. as $v | ($v | line), key]", "[0,\"x\"]\n[0,\"x\"]\n"),
+    ("ea", "md", "(.x + 1) | [1 as $v | ($v | line)]", "[0]\n[0]\n[0]\n[0]\n"),
+    ("ea", "md", "(.x + 1) | [. as $v | ($v | line)]", "[1]\n[1]\n[4]\n[4]\n"),
+    ("ea", "md", "(.x == 1) | [. as $v | ($v | line)]", "[0]\n[0]\n[0]\n[0]\n"),
+    ("ea", "md", "(.x + 1) | . as $v | $v | line", "1\n1\n4\n4\n"),
+    ("ea", "md", "(.x + 1) | [1 as $v | (($v | line), (. style = \"\" | select(false)))]", "[0]\n[0]\n[0]\n[0]\n"),
+    // #3: inner operand does not clobber `cur.tag`/`cur.item_id` between multi-output outer items
+    ("ea", "arr", ".[] == . | document_index", "0\n0\n0\n0\n1\n1\n1\n1\n"),
+    ("ea", "arr", ".[] == . | [document_index, file_index, path]", "[0,0,[0]]\n[0,0,[0]]\n[0,0,[1]]\n[0,0,[1]]\n[1,0,[0]]\n[1,0,[0]]\n[1,0,[1]]\n[1,0,[1]]\n"),
+    ("ea", "arr2", ".[] == . | document_index", "0\n0\n0\n0\n0\n0\n1\n1\n1\n1\n1\n1\n0\n0\n0\n0\n0\n0\n"),
+    ("ea", "arr2", ".[] == . | [document_index, file_index]", "[0,0]\n[0,0]\n[0,0]\n[0,0]\n[0,0]\n[0,0]\n[1,0]\n[1,0]\n[1,0]\n[1,0]\n[1,0]\n[1,0]\n[0,1]\n[0,1]\n[0,1]\n[0,1]\n[0,1]\n[0,1]\n"),
+    ("ea", "arr", ".[] + 1 | [document_index, line, path]", "[0,1,[0]]\n[0,1,[0]]\n[0,2,[1]]\n[0,2,[1]]\n[1,4,[0]]\n[1,4,[0]]\n[1,5,[1]]\n[1,5,[1]]\n"),
+    // #4: write-in-place stages in `eval_yq_context_pipe` clear `exact` and mask `META_CHILD`
+    ("ea", "md", "(. = {\"x\": 99}, {\"x\": 2}) | .x | line", "0\n0\n0\n0\n"),
+    ("ea", "md", "(. = {\"x\": 99}, {\"x\": 2}) | line", "1\n4\n0\n0\n"),
+    ("ea", "md", "(. = {\"x\": 99}) | (.x, .y) | line", "0\n0\n0\n0\n"),
+    ("ea", "md", "(.x = 99, {\"x\": 2}) | .x | line", "1\n4\n0\n0\n"),
+    ("ea", "md", "(. = {\"x\": 99}) + {\"z\": 1} | .x | line", "0\n0\n0\n0\n"),
+    ("ea", "md", "(. = {\"x\": 99}) + {\"z\": 1} | line", "1\n1\n4\n4\n"),
+    // #7: slice left operand under `!=` (`KeepPositions::Slices`)
+    ("ea", "ar2", ".a[0:1] != [1] | [line, column, path]", "[0,0,[\"a\"]]\n[0,0,[\"a\"]]\n"),
+];
+
+#[test]
+fn eval_all_review_fixes_6973() -> Result<()> {
+    let dir = TempDir::new()?;
+    let md = dir.path().join("md.yaml");
+    std::fs::write(&md, "x: 1\ny: 2\n---\nx: 3\ny: 4\n")?;
+    let arr = dir.path().join("arr.yaml");
+    std::fs::write(&arr, "- 1\n- 2\n---\n- 3\n- 4\n")?;
+    let arr2_file = dir.path().join("arr2.yaml");
+    std::fs::write(&arr2_file, "- 5\n- 6\n")?;
+    let ar2 = dir.path().join("ar2.yaml");
+    std::fs::write(&ar2, "a:\n  - 1\n  - 2\n---\na:\n  - 3\n  - 4\n")?;
+
+    for &(mode, which, filter, expected) in REVIEW_FIX_ROWS {
+        let paths: Vec<&std::path::Path> = match which {
+            "md" => vec![md.as_path()],
+            "arr" => vec![arr.as_path()],
+            "arr2" => vec![arr.as_path(), arr2_file.as_path()],
+            "ar2" => vec![ar2.as_path()],
+            other => unreachable!("no fixture {other}"),
+        };
+        let (stdout, stderr, status) = run_yq_files(filter, &paths, &[mode, "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), status),
+            (expected, "", 0),
+            "{mode} {filter} over {which}"
+        );
+    }
+
+    // #6: `error(line)` inside `eval_owned_identity_stages` resolves `line` from the kept identity
+    // (live yq v4.53.3: `Error: 1` for arithmetic, `Error: 0` for comparison, `Error: 1:x` in `e`).
+    for (mode, filter, expected_msg) in [
+        ("ea", "(.x + 1) | error(line)", "Error: 1"),
+        ("ea", "(.x == 1) | error(line)", "Error: 0"),
+        ("e", "(.x + 1) | error(line + \":\" + key)", "Error: 1:x"),
+    ] {
+        let (stdout, stderr, status) =
+            run_yq_files(filter, &[md.as_path()], &[mode, "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.trim_end(), status),
+            ("", expected_msg, 1),
+            "{mode} {filter}"
+        );
+    }
+
+    // #1 & #2 (`--jq-extensions`): `AnyCond`/`AllCond`/`AnyF`/`AllF` evaluate `line` at each
+    // generated item rather than resolving to the container's position, and an `AsPattern` not
+    // admitted by `owned_identity_pipe_supported` never prefetches an unbound `$var` pipe.
+    for (filter, expected) in [
+        ("(.x = 99, {\"x\": 2}) | any(.[]; line == 2)", "true\nfalse\nfalse\nfalse\n"),
+        ("(.x = 99, {\"x\": 2}) | all(.[]; line == 1)", "false\nfalse\nfalse\nfalse\n"),
+        (
+            "(.x = 99, {\"x\": 2}) | [any(.[]; line == 2), all(.[]; line == 1)]",
+            "[true,false]\n[false,false]\n[false,false]\n[false,false]\n",
+        ),
+        (
+            "(.x = 99, {\"x\": 2}) | [any(line == 2), all(line == 1)]",
+            "[true,false]\n[false,false]\n[false,false]\n[false,false]\n",
+        ),
+        ("(. + {\"z\": 1}) | all(.[]; line == 1)", "false\nfalse\nfalse\nfalse\n"),
+        ("(. + {\"z\": 1}) | all(line == 1)", "false\nfalse\nfalse\nfalse\n"),
+        (
+            "(. + {\"z\": 1}) | [any(.[]; line == 0), all(.[]; line == 1)]",
+            "[true,false]\n[true,false]\n[true,false]\n[true,false]\n",
+        ),
+        (
+            "(. + {\"z\": 1}) | [any(line == 0), all(line == 1)]",
+            "[true,false]\n[true,false]\n[true,false]\n[true,false]\n",
+        ),
+        (
+            "(. + {\"z\": 1}) | [any(.[]; (. style = \"\") | line == 1), all(.[]; (. style = \"\") | line == 1)]",
+            "[false,false]\n[false,false]\n[false,false]\n[false,false]\n",
+        ),
+    ] {
+        let (stdout, stderr, status) = run_yq_files(
+            filter,
+            &[md.as_path()],
+            &["ea", "--jq-extensions", "-o=json", "-I=0"],
+        )?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), status),
+            (expected, "", 0),
+            "ea --jq-extensions {filter}"
+        );
+    }
+
+    Ok(())
+}

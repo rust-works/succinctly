@@ -28891,6 +28891,7 @@ fn bind_origin_of_identity<V: DocumentValue>(id: &OwnedIdentity<V>, navigated: b
         root: id.root,
         navigated,
         unplaced: id.is_unplaced(),
+        meta: id.meta,
     }
 }
 
@@ -28980,6 +28981,7 @@ fn identity_from_origin<V: DocumentValue>(
             exact,
             root,
             unplaced,
+            meta,
             ..
         } => {
             let anchor = anchor?;
@@ -28996,10 +28998,14 @@ fn identity_from_origin<V: DocumentValue>(
                 root: *root,
                 meta: if *unplaced {
                     META_UNPLACED
-                } else if jq_mode && *exact && chain.is_empty() {
-                    META_ALL
+                } else if jq_mode {
+                    if *exact && chain.is_empty() {
+                        META_ALL
+                    } else {
+                        0
+                    }
                 } else {
-                    0
+                    *meta
                 },
                 origin_detached: *unplaced || ambient_origin_detached(),
                 origin_at_root: chain.is_empty() && base_c.document_parent().is_none(),
@@ -33817,6 +33823,15 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         // own gate consults the same function, so a declined pipe takes the
         // path-context routes rather than looping back here.
         let preserves = stages.iter().all(yq_stage_preserves_node);
+        let writes_in_place = preserves && stages.iter().any(yq_stage_writes_in_place);
+        let kept_meta = if writes_in_place {
+            stages
+                .iter()
+                .fold(META_ALL, |m, s| m & stage_keeps_node_metadata(s))
+                | META_UNPLACED
+        } else {
+            META_ALL
+        };
         // #6943: whether anything came out, for the stage that re-emits over an empty list.
         let mut produced = false;
         let budget = sink.budget();
@@ -33858,7 +33873,16 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             if cur.track_pos {
                 let id = if preserves {
                     match item.owned_identity::<S>(!stages.is_empty(), &mut base_cache) {
-                        Ok(id) => id,
+                        Ok(mut id) => {
+                            if writes_in_place {
+                                if let Some(inner) = id.as_mut() {
+                                    inner.exact = false;
+                                    inner.root = fresh_owned_root();
+                                    inner.meta &= kept_meta;
+                                }
+                            }
+                            id
+                        }
                         Err(e) => {
                             cur.clear_item_id();
                             return Flow::Escaped(Control::Error(e));
@@ -36406,9 +36430,9 @@ fn yq_operand_needs_positioned_walk(stages: &[Expr], allow_absent: bool) -> bool
 }
 
 /// Derive the [`OwnedIdentity`] carried by a [`cross_together`] output from its noted operand's
-/// identity: arithmetic copies the left node (keeping `line`/`column` via `META_POS`, clearing
-/// `META_CHILD`), while comparisons create a fresh boolean at the same path/parent (`meta = 0`)
-/// (#6973).
+/// identity: arithmetic copies the left node (keeping `line`/`column` via `META_POS` and
+/// `META_UNPLACED`, clearing `META_CHILD`), while comparisons create a fresh boolean at the same
+/// path/parent (keeping only `META_UNPLACED`) (#6973).
 #[inline(never)]
 fn yq_cross_result_identity<V: DocumentValue>(
     mut id: OwnedIdentity<V>,
@@ -36421,7 +36445,7 @@ fn yq_cross_result_identity<V: DocumentValue>(
     id.meta = if is_comparison {
         id.meta & META_UNPLACED
     } else {
-        id.meta & (META_ALL & !META_CHILD)
+        id.meta & ((META_ALL & !META_CHILD) | META_UNPLACED)
     };
     id.origin_detached = tag.detached;
     id.origin_at_root = tag.at_doc_root;
@@ -36496,7 +36520,11 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
                         context,
                         false,
                         cur,
-                        KeepPositions::SlicesAndAbsent,
+                        if allow_absent {
+                            KeepPositions::SlicesAndAbsent
+                        } else {
+                            KeepPositions::Slices
+                        },
                     ) {
                         Ok(items) => Some(items),
                         Err(control) => return Flow::Escaped(control),
@@ -36508,7 +36536,8 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             let mut noting = forward_budget(budget, |item: GenericItem<V>| -> Demand {
                 noted_seen.set(true);
                 noted_origin.set(node_origin::current());
-                noted_together.set(cur.get().together);
+                let saved_tag = cur.get();
+                noted_together.set(saved_tag.together);
                 noted_detached.set(ambient_origin_detached());
                 noted_at_root.set(match &item {
                     GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
@@ -36516,18 +36545,26 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
                     }
                     _ => crate::jq::eval::yq_owned_at_doc_root::active(),
                 });
-                if cur.track_pos {
-                    let id = cur.clone_item_id().or_else(|| match &item {
+                let saved_id = if cur.track_pos {
+                    let existing = cur.clone_item_id();
+                    let id = existing.clone().or_else(|| match &item {
                         GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
                             Some(OwnedIdentity::kept(*c))
                         }
                         _ => None,
                     });
                     *noted_id.borrow_mut() = id;
-                }
+                    existing
+                } else {
+                    None
+                };
                 in_pairing.set(true);
                 let demand = outside.push(item);
                 in_pairing.set(false);
+                cur.set(saved_tag);
+                if cur.track_pos {
+                    cur.set_item_id(saved_id);
+                }
                 demand
             });
             match &positioned_items {
@@ -55264,6 +55301,9 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     && exprs[1..]
                         .iter()
                         .any(crate::jq::walk::uses_position_builtins)
+                    && !exprs.iter().any(|e| {
+                        crate::jq::walk::any_subexpr(e, &mut |n| matches!(n, Expr::Var(_)))
+                    })
                     && owned_identity_pipe_supported(exprs)) =>
         {
             match at.prefetch {
@@ -55412,6 +55452,32 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 }
             }
         }
+        // #6973: in yq mode, `line`/`column` inside `cond` under a navigating `gen` stands at each
+        // `gen` output, not at the container; prefetch when the owned identity pipe admits the
+        // stage, else leave `line`/`column` in `cond` unresolved rather than binding the container.
+        Expr::Builtin(Builtin::AnyCond(gen, cond) | Builtin::AllCond(gen, cond))
+            if S::TAG == EvalTag::Yq
+                && at.jq_meta.is_some()
+                && !gen_hands_stage_input_on(gen)
+                && crate::jq::walk::uses_position_builtins(cond) =>
+        {
+            if let Some(prefetch) = at.prefetch {
+                if owned_identity_pipe_supported(core::slice::from_ref(expr)) {
+                    return Ok(prefetched_literal(prefetch(expr)?));
+                }
+            }
+            let cond_at = PathContextAt {
+                jq_meta: None,
+                ..*at
+            };
+            let g = boxed(gen)?;
+            let c = Box::new(path_context_resolve_constants::<S>(cond, &cond_at)?);
+            if matches!(expr, Expr::Builtin(Builtin::AnyCond(..))) {
+                Expr::Builtin(Builtin::AnyCond(g, c))
+            } else {
+                Expr::Builtin(Builtin::AllCond(g, c))
+            }
+        }
         Expr::Builtin(Builtin::AnyCond(gen, cond)) => {
             Expr::Builtin(Builtin::AnyCond(boxed(gen)?, boxed(cond)?))
         }
@@ -55438,6 +55504,15 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     expr.clone() // patchcov: coverage tolerate-line reason="unreachable by construction, see above"
                 }
             }
+        }
+        Expr::Builtin(Builtin::AnyF(cond) | Builtin::AllF(cond))
+            if S::TAG == EvalTag::Yq
+                && at.jq_meta.is_some()
+                && at.prefetch.is_some()
+                && crate::jq::walk::uses_position_builtins(cond)
+                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
+        {
+            prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
         Expr::Try { expr, catch } => Expr::Try {
             expr: boxed(expr)?,
@@ -55610,6 +55685,18 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         }
         Expr::As { .. } | Expr::AsPattern { .. }
             if S::TAG == EvalTag::Jq && at.prefetch.is_some() =>
+        {
+            prefetched_literal(at.prefetch.expect("checked")(expr)?)
+        }
+        // #6973: in yq mode, an `as` binding whose body reads `line`/`column` must bind its
+        // variable through `eval_owned_identity_as` before a nested pipe in `body` is prefetched,
+        // otherwise recursing into `body` without binding leaves `$var` unbound.
+        Expr::As { body, .. } | Expr::AsPattern { body, .. }
+            if S::TAG == EvalTag::Yq
+                && at.jq_meta.is_some()
+                && at.prefetch.is_some()
+                && crate::jq::walk::uses_position_builtins(body)
+                && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
@@ -59457,6 +59544,7 @@ pub(crate) fn unplaced_bind_origin() -> BindOrigin {
         root: fresh_owned_root(),
         navigated: false,
         unplaced: true,
+        meta: META_UNPLACED,
     }
 }
 
@@ -60997,7 +61085,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             // bodies of this pipe. A `cond` that reads nothing keeps the
             // ruled arm, whose rewrite resolves `gen`'s own reads.
             Expr::Builtin(Builtin::AnyCond(gen, cond) | Builtin::AllCond(gen, cond))
-                if needs_path_context(cond) =>
+                if needs_path_context(cond) || crate::jq::walk::uses_position_builtins(cond) =>
             {
                 if !body(gen) || !body(cond) {
                     return false;
@@ -61005,7 +61093,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             }
             // #2658: `any(cond)` is the same stage over `.[]`.
             Expr::Builtin(Builtin::AnyF(cond) | Builtin::AllF(cond))
-                if needs_path_context(cond) =>
+                if needs_path_context(cond) || crate::jq::walk::uses_position_builtins(cond) =>
             {
                 if !body(cond) {
                     return false;
@@ -64454,7 +64542,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
             prefetch: Some(&prefetch),
             prefetch_escaped: Some(&prefetch_escaped),
             prefetch_catch_break: Some(&prefetch_catch_break),
-            jq_meta: Some(&node_meta as &_),
+            jq_meta: Some(&node_meta),
             resolving: Some(stage as *const Expr),
         },
     )
@@ -65407,6 +65495,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::AnyCond(gen, cond))
             if needs_path_context(cond)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
+                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(cond))
                 || (S::CONSUMERS_DRIVE_PREFETCHED_BODY && any_all_gen_prefetches(gen, cond)) =>
         {
             eval_owned_identity_any_all::<S, V>(gen, cond, true, rest, value, id, optional, tail)
@@ -65414,6 +65503,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::AllCond(gen, cond))
             if needs_path_context(cond)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
+                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(cond))
                 || (S::CONSUMERS_DRIVE_PREFETCHED_BODY && any_all_gen_prefetches(gen, cond)) =>
         {
             eval_owned_identity_any_all::<S, V>(gen, cond, false, rest, value, id, optional, tail)
@@ -65426,7 +65516,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // arm, whose prefetch of this stage would arrive straight back here.
         Expr::Builtin(Builtin::AnyF(cond) | Builtin::AllF(cond))
             if needs_path_context(cond)
-                || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond)) =>
+                || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
+                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(cond)) =>
         {
             let target_truthy = matches!(stage, Expr::Builtin(Builtin::AnyF(_)));
             if !matches!(&*value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
@@ -65611,7 +65702,8 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // and `.b | . as $v | error(key)` raised `aborted`.
         Expr::Error(Some(message))
             if needs_path_context(message)
-                || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(message)) =>
+                || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(message))
+                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(message)) =>
         {
             let escaped = core::cell::RefCell::new(None);
             let resolved =
@@ -93447,6 +93539,7 @@ mod deferred_bind_tests_3856 {
             root: 0,
             navigated: false,
             unplaced: false,
+            meta: 0,
         }));
         assert_eq!(
             message(eval_with_cursor_using::<JqSemantics, _>(
