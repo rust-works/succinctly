@@ -15878,9 +15878,6 @@ fn eval_static_nav_on_written_doc(
     let Some(steps) = static_nav_steps_in(nav, Some(value)) else {
         return Ok(None);
     };
-    if steps.is_empty() {
-        return Ok(None);
-    }
     let navigated = match descend_value_and_tree(value, tree, &steps) {
         Some((mut nv, mut sub)) => {
             if !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
@@ -16056,6 +16053,9 @@ fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
             .any(|k| !matches!(k, BranchKind::Other));
         if !later_writes {
             return false;
+        }
+        if matches!(strip_parens(read_expr), Expr::Identity) {
+            return true;
         }
         let Some(steps) = static_nav_steps(read_expr) else {
             return false;

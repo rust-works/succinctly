@@ -292,6 +292,11 @@ const ROWS: &[(&str, &str, &str)] = &[
     (SEQ, r"., (del(.x) | .y)", "{\"y\":[1,2,3]}\n[1,2,3]"),
     (
         SEQ,
+        r"., (select(false) | .y[0] = 9)",
+        r#"{"x":[1,2,3],"y":[1,2,3]}"#,
+    ),
+    (
+        SEQ,
         r"(.x | length), .y[0] = 9",
         "3\n{\"x\":[9,2,3],\"y\":[9,2,3]}",
     ),
@@ -480,7 +485,7 @@ const ROWS: &[(&str, &str, &str)] = &[
         r"[[9,2,3]]",
     ),
     (SEQ, r#"delpaths([["y", 0], ["y", 1]]) | [.x]"#, r"[[3]]"),
-    (SEQ, r#"delpaths([]) | [.x]"#, r"[[1,2,3]]"),
+    (SEQ, r"delpaths([]) | [.x]", r"[[1,2,3]]"),
     (SEQ, r#"setpath((. | ["x", 0]); 9) | length"#, r"2"),
     (SEQ, r#"delpaths((. | [["x", 0]])) | length"#, r"2"),
     (SEQ, r#"setpath(["x", -1]; 9) | length"#, r"2"),
@@ -499,7 +504,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         SEQ_EXTRA,
-        r#"{(.x[0] | tostring): (.z[0] = 9 | .z)}"#,
+        r"{(.x[0] | tostring): (.z[0] = 9 | .z)}",
         r#"{"1":[9]}"#,
     ),
     (
@@ -683,7 +688,7 @@ fn def_wrapped_alias_writes_reach_later_stages_8717() -> Result<()> {
         ("def f: .y[0] = 9 | .x; f, .y", "[9,2,3]\n[9,2,3]"),
         ("9 as $v | def f: .y[0] = $v | .x; f", "[9,2,3]"),
         ("(.y[0] = 9 | .x), halt, .y", "[9,2,3]"),
-        ("(9, 8) as $v | (.y[0] = $v | .x), halt", "[9,2,3]"),
+        ("(9, 8) as $v | ((.y[0] = $v | .x), halt)", "[9,2,3]"),
         ("(.y[0] = 9, .x) | ., halt", "{\"x\":[9,2,3],\"y\":[9,2,3]}"),
     ] {
         let (out, code) = run_yq_stdin(filter, SEQ, &["--jq-extensions", "-o=json", "-I=0"])?;
