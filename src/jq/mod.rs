@@ -163,10 +163,13 @@ pub use eval::{
     MergedMapping, MergedMember, MergedSlot, MergedSource, QueryResult, SecurityScope,
     SharedNodesScope, SourcePositionsScope, VisibleDef, YqSemantics,
 };
+// #8462: the CLI driver replays runtime self-delete RemovalOps onto CommentTree.
 pub use eval::{
     eval_full, eval_full_prechecked, eval_owned_scalar_fast, eval_reindexed_document,
     with_stderr_muted,
 };
+#[doc(hidden)]
+pub use eval::{yq_self_delete_log, RemovalOp};
 // #8315: the call machine is on by default in the library too; this is its opt-out.
 pub use path_mode::set_call_machine;
 // #8322: a run-scoped handle so a caller evaluating one program many times compiles it once.

@@ -41538,6 +41538,9 @@ fn try_fused_slice_read_node<S: EvalSemantics, V: DocumentValue>(
     value: V,
     cursor: Option<V::Cursor>,
 ) -> Option<(GenericResult<V>, bool)> {
+    if S::TAG == EvalTag::Yq && crate::jq::eval::yq_update_target_is_alias_active() {
+        return None;
+    }
     // jq's `first` is `.[0]` and `last` is `.[-1]`; yq's are other builtins. Decided before
     // anything is evaluated, so yq pays nothing for the decline.
     if matches!(read, SliceRead::First | SliceRead::Last) && S::TAG != EvalTag::Jq {
@@ -41622,7 +41625,9 @@ pub(crate) fn eval_owned_fused_slice_read<S: EvalSemantics>(
     pair: &[Expr],
     input: &OwnedValue,
 ) -> Option<OwnedValue> {
-    if pair.len() != 2 {
+    if pair.len() != 2
+        || (S::TAG == EvalTag::Yq && crate::jq::eval::yq_update_target_is_alias_active())
+    {
         return None;
     }
     let (slice, read) = fusable_slice_read(pair)?;
@@ -46363,6 +46368,58 @@ fn each_path_descent_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// #8462: in yq mode, indexing past the end of an owned sequence (such as an empty alias slice
+/// `.a[1:][0] | parent` -> `[null]`) pads that owned parent sequence with `null` up to the
+/// indexed slot.
+fn yq_padded_owned_array_for_index(
+    idx: i64,
+    value: &OwnedValue,
+) -> Result<Option<OwnedValue>, EvalError> {
+    if idx < 0 {
+        return Ok(None);
+    }
+    let OwnedValue::Array(arr) = value else {
+        return Ok(None);
+    };
+    let slot =
+        usize::try_from(idx).map_err(|_| crate::jq::eval::array_too_large(idx as u64, true))?;
+    if slot < arr.len() {
+        return Ok(None);
+    }
+    let mut padded = arr.clone();
+    crate::jq::eval::pad_with_nulls(&mut padded.make_vec(), slot, true)?;
+    Ok(Some(OwnedValue::Array(padded)))
+}
+
+fn yq_padded_owned_array(expr: &Expr, value: &OwnedValue) -> Result<Option<OwnedValue>, EvalError> {
+    let idx = match expr {
+        Expr::Index { idx, .. } => *idx,
+        Expr::Field(name) => match crate::jq::eval::yq_field_name_as_index::<YqSemantics>(name) {
+            Some(i) => i,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    yq_padded_owned_array_for_index(idx, value)
+}
+
+fn yq_padded_owned_array_for_component(
+    component: &OwnedValue,
+    value: &OwnedValue,
+) -> Result<Option<OwnedValue>, EvalError> {
+    let idx = match component {
+        OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => *i,
+        OwnedValue::String(name) => {
+            match crate::jq::eval::yq_field_name_as_index::<YqSemantics>(name) {
+                Some(i) => i,
+                None => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    yq_padded_owned_array_for_index(idx, value)
+}
+
 /// One literal navigation step (`.a`, `.[i]`, `.[]`) from an owned value in
 /// the path-context walk (spine 2416, walk residue): the children
 /// [`owned_nav_children`] names, each an owned node at the extended path.
@@ -46374,6 +46431,12 @@ fn path_step_owned<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
     out: &mut Vec<(T, PathNode<V>)>,
 ) -> Result<(), EvalError> {
     let (children, control) = owned_nav_children::<S>(expr, value, false);
+    let padded_parent = if S::TAG == EvalTag::Yq && T::LOCATES && !children.is_empty() {
+        yq_padded_owned_array(expr, value)?.map(|v| PathNode::Owned(Rc::new(v), None))
+    } else {
+        None
+    };
+    let parent_node = padded_parent.as_ref().unwrap_or(node);
     let members = match node {
         PathNode::Owned(_, members) => members.as_deref(),
         PathNode::At(_) | PathNode::Absent => None,
@@ -46404,7 +46467,7 @@ fn path_step_owned<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>>(
                         }
                     }
                 }
-                path.extend_from(component, node)
+                path.extend_from(component, parent_node)
             }
             None => path.clone(),
         };
@@ -60457,7 +60520,12 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
         // folded in here behind a `matches!` guard.
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => {
             let (children, control) = owned_nav_children::<S>(expr, value, optional);
-            let parent = Rc::new(value.clone());
+            let padded = if S::TAG == EvalTag::Yq && !children.is_empty() {
+                yq_padded_owned_array(expr, value).map_err(Control::Error)?
+            } else {
+                None
+            };
+            let parent = Rc::new(padded.unwrap_or_else(|| value.clone()));
             out.extend(children.into_iter().map(|(component, v)| {
                 let vid = match component {
                     Some(component) => jq_step_identity::<S, V>(id, &parent, component),
@@ -60873,7 +60941,19 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                 for v in values {
                     let component =
                         owned_index_component::<S, V>(target_value, target_id, k.clone());
-                    out.push((v, jq_step_identity::<S, V>(target_id, parent, component)));
+                    let step_parent = if S::TAG == EvalTag::Yq {
+                        match yq_padded_owned_array_for_component(&component, target_value) {
+                            Ok(Some(padded)) => Rc::new(padded),
+                            Ok(None) => Rc::clone(parent),
+                            Err(err) => return walk_error.stop(Control::Error(err)),
+                        }
+                    } else {
+                        Rc::clone(parent)
+                    };
+                    out.push((
+                        v,
+                        jq_step_identity::<S, V>(target_id, &step_parent, component),
+                    ));
                 }
                 match control {
                     Some(control) => walk_error.stop(control),

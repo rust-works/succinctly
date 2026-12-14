@@ -7549,8 +7549,8 @@ values applies its body once (yq: once per value, `with(.a; .[] as $v | .[0] = $
 stage: `with(.[]; . + 1)` over a million-element array, a no-op in yq too, takes 649 ms where it took
 299 ms; an update with an assignment is unchanged.
 A `del(...)` or `delpaths(...)` in the update is applied like an assignment (#6840): `with(.a; del(.x))` removes `x`, and an assignment piped after it still runs.
-Still different: `with(.b[]; del(.))` empties the array in yq and changes nothing here.
-A value-producing head that yq changes in place and hands on (`with(.a; sort_keys(.) | .z = 1)` writes `z` in yq) drops the assignment after it here.
+Since [#8462](https://github.com/rust-works/succinctly/issues/8462), a self-deleting `del` inside `with` or `|=` (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.b[]; del(.))`, `with(.x[1:]; del(.))`) also deletes the target slot from its enclosing container while preserving comments (`tests/yq_cli/i8462.rs`).
+Still different: a value-producing head that yq changes in place and hands on (`with(.a; sort_keys(.) | .z = 1)` writes `z` in yq) drops the assignment after it here.
 A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is dropped here and applied in yq.
 
 `from_yaml` of text the semi-index does not reject still decodes where yq fails: `"--- \n..."` is
@@ -8398,6 +8398,7 @@ Indexing, iteration and a field read through it to the anchored value, but `leng
 Since [#8444](https://github.com/rust-works/succinctly/issues/8444) that includes a slice with computed bounds (`.k as $i | .c[$i:]`, `.c[(length - 1):]`), the reads after a slice (`.c[1:] | length`, `.c[1:][0]`, `.c | (.[0:1] | length)`), and an alias inside a sequence (`[.l[] | .[1:] | length]`).
 A `del` whose path ends in a slice of an alias removes the alias position, as yq does: `del(.c[0:1])` and `.k as $i | del(.c[$i:])` over `c: *x` delete `c` and leave the anchor's `x` alone (`tests/yq_cli/i8444_alias.rs`).
 A path that goes on below the slice (`del(.c[1:][0])`, `.c[1:][0] = 9`) leaves the document unchanged in both.
+Since [#8462](https://github.com/rust-works/succinctly/issues/8462), writes and `del` below a slice of an alias (`.a[1:][-1] = 9`, `.k as $i | del(.a[$i:][-1])`, `.a[1:][0] += 9`, `.s[1:] += [9]`, `.s[1:].x = 9`) evaluate against yq's detached empty sequence rather than the anchored value, and `.a[1:][0] | parent` pads the owned sequence parent (`[null]`) (`tests/yq_cli/i8462.rs`).
 A slice `del` of the anchor's own position deletes it in both, and the soundness rule then writes the value at each alias (`del(.a[1:])` over `a: &s [1, 2, 3]` / `b: *s` prints `b: [1, 2, 3]` in block style here, and `b: *s` with no `&s` in yq), as `del(.a)` does.
 Where the alias is an element of a sequence and not its last, such a `del` removes the right element but shifts the comments, anchors and aliases of the elements after it onto the wrong ones, and `-i` writes the file that way ([#8461](https://github.com/rust-works/succinctly/issues/8461)).
 That is not specific to aliases: any `del` whose path ends in a slice of a sequence element (`del(.s[0][0:])`) does it, on main too, because the comment side-tree never counts such a `del` as removing a slot.

@@ -5113,6 +5113,60 @@ fn static_del_paths(lhs: &Expr) -> Option<Vec<Vec<PathStep>>> {
     }
 }
 
+/// Whether `expr` addresses only the current target or a slice run of it (`.`, `.[1:]`,
+/// `.[$i:]`, `. | .[1:]`) without descending into a named child slot (#8462).
+fn is_root_or_slice_run(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Slice { .. } => true,
+        Expr::SliceExpr { target, .. } => is_root_or_slice_run(target),
+        Expr::Paren(inner) | Expr::Optional(inner) => is_root_or_slice_run(inner),
+        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_root_or_slice_run),
+        _ => false,
+    }
+}
+
+/// Whether `path` in a self-deleting `Expr::Update` names a non-root slot (`with(.x; del(.[1:]))`,
+/// `with(.[0]; del(.[1:]))`), rather than a root no-op (`with(.; del(.[1:]))`,
+/// `with(.[1:]; del(.))`) that leaves the root document intact (#8462).
+fn is_non_root_update_del_path(path: &Expr) -> bool {
+    !is_root_or_slice_run(path)
+}
+
+/// Whether an `Expr::Update` filter unconditionally self-deletes its target node in yq mode
+/// (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.x; del(.))`, `with(.x; .[1:] |= del(.))`),
+/// so comment and presentation reconciliation treats the update as a deletion of `path` (#8462).
+///
+/// Uses a strict allowlist for pipe prefixes: only identity-only stages (`.` / `(.)`) may precede
+/// the self-deleting stage, so conditional or fan-out prefixes (`select(...)`, `.[]`, etc.) are
+/// never misclassified as unconditional deletions.
+fn is_self_deleting_update_filter(filter: &Expr) -> bool {
+    fn is_identity_only(expr: &Expr) -> bool {
+        match strip_parens(expr) {
+            Expr::Identity => true,
+            Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_identity_only),
+            _ => false,
+        }
+    }
+    match strip_parens(filter) {
+        Expr::Builtin(Builtin::Del(path)) => is_root_or_slice_run(path),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if is_self_deleting_update_filter(stage) {
+                    return true;
+                }
+                if !is_identity_only(stage) {
+                    return false;
+                }
+            }
+            false
+        }
+        Expr::Update { path, filter } => {
+            is_root_or_slice_run(path) && is_self_deleting_update_filter(filter)
+        }
+        _ => false,
+    }
+}
+
 /// Resolve which paths `expr` writes to, or `None` when any write stage's
 /// left-hand side is not a static navigation chain (#870).
 ///
@@ -5246,6 +5300,16 @@ fn collect_write_targets_with_aliases(
                     && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
             }
             Expr::Update { path, filter } => {
+                // #8462: `with(.x; del(.[1:]))` / `.x |= del(.[1:])` deletes `path` itself; a
+                // root-only target (`with(.; del(.[1:]))`, `with(.[1:]; del(.))`) is a no-op that
+                // leaves the root document intact.
+                if is_self_deleting_update_filter(filter) {
+                    return if is_non_root_update_del_path(path) {
+                        push(path, WriteKind::Del, (false, false), out)
+                    } else {
+                        true
+                    };
+                }
                 // `.a |= . + "z"`.
                 let appends = matches!(
                     strip_parens(filter),
@@ -7081,6 +7145,24 @@ fn chained_write_stages<'e>(
             }
             Expr::Builtin(Builtin::Del(path)) => {
                 // #8461: as `collect_write_targets` reads it.
+                match del_slice_run_prefix(path)
+                    .map(as_slots)
+                    .or_else(|| static_path(path))
+                {
+                    Some(removed) => stages.push(ChainStage::Del(removed)),
+                    None => {
+                        let (parent, slots) = items_removed(path)?;
+                        stages.push(ChainStage::DelItems(as_slots(parent), slots));
+                    }
+                }
+            }
+            Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
+                // #8462: a self-deleting `with`/`|=` removes `path` just like `del(path)`, while a
+                // root-only target (`with(.; del(.[1:]))`, `with(.[1:]; del(.))`) is a no-op.
+                if !is_non_root_update_del_path(path) {
+                    stages.push(ChainStage::Identity);
+                    continue;
+                }
                 match del_slice_run_prefix(path)
                     .map(as_slots)
                     .or_else(|| static_path(path))
@@ -10403,6 +10485,22 @@ fn collect_alias_mark_stages(expr: &Expr) -> Option<Vec<AliasMarkStage<'_>>> {
                 }
             }])
         }
+        Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
+            if !is_non_root_update_del_path(path) {
+                return Some(Vec::new());
+            }
+            let has_slice = jq::walk::any_subexpr(path, &mut |e| {
+                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+            });
+            Some(vec![if has_slice {
+                AliasMarkStage::UnknownDel
+            } else {
+                match static_del_paths(path) {
+                    Some(paths) => AliasMarkStage::Del(paths),
+                    None => AliasMarkStage::UnknownDel,
+                }
+            }])
+        }
         Expr::Builtin(Builtin::DelPaths(paths)) => {
             let Expr::Array(inner) = paths.as_ref() else {
                 return Some(vec![AliasMarkStage::UnknownDel]);
@@ -11124,6 +11222,259 @@ fn propagate_assign_alias_marks_with_dels(
                 false,
                 tree,
             );
+        }
+    }
+}
+
+/// Whether `expr` contains an unconditional non-root self-deleting `Expr::Update` that
+/// [`collect_write_targets`] already records as `WriteKind::Del` (#8462).
+fn has_unconditional_self_deleting_update(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Update { path, filter }
+                if is_non_root_update_del_path(path) && is_self_deleting_update_filter(filter)
+        )
+    })
+}
+
+/// Replay runtime self-delete [`jq::RemovalOp`] batches from `with` / `|=` updates onto a
+/// cloned `(pristine_value, pristine_tree)` pair before positional [`reconcile_presentation`]
+/// runs (#8462), so surviving elements keep their exact comments, styles, anchors, and aliases.
+fn apply_self_delete_batches(
+    pristine_value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    batches: &[Vec<jq::RemovalOp>],
+) -> Option<(OwnedValue, CommentTree)> {
+    fn owned_path_to_path_steps(path: &[OwnedValue]) -> Option<Vec<PathStep>> {
+        path.iter()
+            .map(|step| match step {
+                OwnedValue::String(k) => Some(PathStep::Key(k.as_str().to_string())),
+                OwnedValue::Int(i) => (*i >= 0).then_some(PathStep::Index(*i)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let mut value = pristine_value.clone();
+    let mut tree = pristine_tree.clone();
+    for ops in batches {
+        let mut next = value.clone();
+        let mut targets = Vec::new();
+        for op in ops {
+            match op {
+                jq::RemovalOp::ArrayIndices(container, indices) => {
+                    let base = owned_path_to_path_steps(container)?;
+                    let OwnedValue::Array(arr) = read_owned_at(&next, &base)? else {
+                        return None;
+                    };
+                    let len = arr.len();
+                    if indices.iter().any(|&slot| slot >= len) {
+                        return None;
+                    }
+                    for &slot in indices.iter().rev() {
+                        let mut path = base.clone();
+                        path.push(PathStep::Index(slot as i64));
+                        del_owned_at(&mut next, &path)?;
+                    }
+                    for &slot in indices {
+                        let mut path = base.clone();
+                        path.push(PathStep::Index(slot as i64));
+                        targets.push(WriteTarget {
+                            path,
+                            kind: WriteKind::Del,
+                            fresh: false,
+                            copies: false,
+                            stage: 0,
+                            appends: false,
+                            literal_keys: None,
+                            spelled_keys: Vec::new(),
+                        });
+                    }
+                }
+                jq::RemovalOp::ObjectKeys(container, keys) => {
+                    let base = owned_path_to_path_steps(container)?;
+                    let OwnedValue::Object(map) = read_owned_at(&next, &base)? else {
+                        return None;
+                    };
+                    if keys.iter().any(|key| !map.contains_key(key.as_str())) {
+                        return None;
+                    }
+                    for key in keys {
+                        let mut path = base.clone();
+                        path.push(PathStep::Key(key.clone()));
+                        del_owned_at(&mut next, &path)?;
+                        targets.push(WriteTarget {
+                            path,
+                            kind: WriteKind::Del,
+                            fresh: false,
+                            copies: false,
+                            stage: 0,
+                            appends: false,
+                            literal_keys: None,
+                            spelled_keys: Vec::new(),
+                        });
+                    }
+                }
+                jq::RemovalOp::Root | jq::RemovalOp::MergeCleared(_) => return None,
+            }
+        }
+        if !targets.is_empty() {
+            tree = reconcile_presentation(&value, &tree, &next, &targets);
+            value = next;
+        }
+    }
+    Some((value, tree))
+}
+
+/// Restore anchor/alias marks on a positionally reconciled [`CommentTree`] when `alias_identity`
+/// rebased tracked groups past a non-static deletion (e.g.
+/// `with(.l[]; select(length == 3) | del(.[1:])) | .l[0][0] = 99`) that
+/// [`reconcile_presentation_by_stage`] could not replay statically (#8462).
+fn restore_rebased_alias_marks(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    comments: &mut CommentTree,
+    rebased_groups: &[alias_identity::RebasedAliasGroup],
+) {
+    fn owned_path_to_tree_steps(path: &[OwnedValue]) -> Option<Vec<TreeStep<'_>>> {
+        path.iter()
+            .map(|step| match step {
+                OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
+                OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn owned_value_at_path<'a>(
+        mut cur: &'a OwnedValue,
+        path: &[OwnedValue],
+    ) -> Option<&'a OwnedValue> {
+        for step in path {
+            cur = match (cur, step) {
+                (OwnedValue::Object(map), OwnedValue::String(k)) => map.get(k.as_str())?,
+                (OwnedValue::Array(arr), OwnedValue::Int(i)) => {
+                    arr.get(usize::try_from(*i).ok()?)?
+                }
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    fn path_matches_owned(steps: &[PathStep], path: &[OwnedValue]) -> bool {
+        steps.len() == path.len()
+            && steps.iter().zip(path.iter()).all(|(s, p)| match (s, p) {
+                (PathStep::Key(k), OwnedValue::String(s)) => k == s.as_str(),
+                (PathStep::Index(i), OwnedValue::Int(idx)) => *i >= 0 && *i == *idx,
+                _ => false,
+            })
+    }
+
+    fn collect_direct_literal_assigns(
+        expr: &Expr,
+        after_update: &mut bool,
+        out: &mut Vec<Vec<PathStep>>,
+    ) {
+        match strip_parens(expr) {
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    collect_direct_literal_assigns(stage, after_update, out);
+                }
+            }
+            Expr::Update { .. } => {
+                *after_update = true;
+            }
+            Expr::Assign { path, value }
+                if *after_update && (is_closed_literal(value) || builds_bool(value)) =>
+            {
+                let mut steps = Vec::new();
+                if static_path_steps(path, &mut steps) {
+                    out.push(steps);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut direct_assigns = Vec::new();
+    let mut after_update = false;
+    collect_direct_literal_assigns(expr, &mut after_update, &mut direct_assigns);
+
+    // First pass: clear stale anchor declarations left at old indices when an anchor shifted, so
+    // they do not collide with another surviving node moving into that slot.
+    for group in rebased_groups {
+        if group.pristine_def == group.def {
+            continue;
+        }
+        let Some(orig_steps) = owned_path_to_tree_steps(&group.pristine_def) else {
+            continue;
+        };
+        let Some(anchor_name) = comment_tree_at_path(pristine_tree, &orig_steps).and_then(|node| {
+            match node.anchor_mark() {
+                Some(AnchorMark::Declares(name)) => Some(name.as_str()),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+        if let Some(node) = comment_tree_at_path_mut(comments, &orig_steps) {
+            if matches!(node.anchor_mark(), Some(AnchorMark::Declares(name)) if name == anchor_name)
+            {
+                node.meta_mut().anchor = None;
+            }
+        }
+    }
+
+    // Second pass: restore shifted anchor declarations (preserving container style) and surviving
+    // alias marks at their post-rebase positions whenever the live values still agree.
+    for group in rebased_groups {
+        let Some(orig_steps) = owned_path_to_tree_steps(&group.pristine_def) else {
+            continue;
+        };
+        let Some(pristine_def_node) = comment_tree_at_path(pristine_tree, &orig_steps) else {
+            continue;
+        };
+        let Some(AnchorMark::Declares(anchor_name)) = pristine_def_node.anchor_mark() else {
+            continue;
+        };
+        let Some(def_val) = owned_value_at_path(value, &group.def) else {
+            continue;
+        };
+        if group.pristine_def != group.def {
+            if let Some(def_steps) = owned_path_to_tree_steps(&group.def) {
+                if let Some(node) = comment_tree_at_path_or_create_mut(comments, &def_steps) {
+                    node.meta_mut().anchor = Some(AnchorMark::Declares(anchor_name.clone()));
+                    if node.meta().style.is_empty() && !pristine_def_node.meta().style.is_empty() {
+                        node.meta_mut().style = pristine_def_node.meta().style;
+                    }
+                }
+            }
+        }
+        for alias_path in &group.aliases {
+            let Some(alias_steps) = owned_path_to_tree_steps(alias_path) else {
+                continue;
+            };
+            if direct_assigns
+                .iter()
+                .any(|assigned| path_matches_owned(assigned, alias_path))
+            {
+                if let Some(node) = comment_tree_at_path_mut(comments, &alias_steps) {
+                    node.meta_mut().anchor = None;
+                    node.meta_mut().style = "";
+                }
+                continue;
+            }
+            if owned_value_at_path(value, alias_path) != Some(def_val) {
+                continue;
+            }
+            if let Some(node) = comment_tree_at_path_or_create_mut(comments, &alias_steps) {
+                if !matches!(node.anchor_mark(), Some(AnchorMark::Declares(_))) {
+                    node.meta_mut().anchor = Some(AnchorMark::Aliases(anchor_name.clone()));
+                }
+            }
         }
     }
 }
@@ -17372,6 +17723,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #8137: only a filter that is one write and nothing else, so that the pristine node a key is
     // checked against is the node the write saw and nothing after it replaces or re-creates the key.
     let lone_write = is_lone_write(expr);
+    let self_del_batches: std::cell::RefCell<Vec<Vec<jq::RemovalOp>>> =
+        std::cell::RefCell::new(Vec::new());
+    let has_unconditional_self_del = has_unconditional_self_deleting_update(expr);
     let no_comments = |v: OwnedValue| {
         let mut comments =
             presentation_sync_ctx
@@ -17382,6 +17736,21 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     });
                     staged.set(staged.get() || by_stage.is_some());
                     by_stage.unwrap_or_else(|| {
+                        let batches = self_del_batches.borrow();
+                        if !batches.is_empty()
+                            && (write_targets.is_empty() || !has_unconditional_self_del)
+                        {
+                            if let Some((adj_val, adj_tree)) =
+                                apply_self_delete_batches(pristine, tree, &batches)
+                            {
+                                return reconcile_presentation(
+                                    &adj_val,
+                                    &adj_tree,
+                                    &v,
+                                    &write_targets,
+                                );
+                            }
+                        }
                         reconcile_presentation(pristine, tree, &v, &write_targets)
                     })
                 });
@@ -17619,12 +17988,19 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     };
     let alias_rebased;
+    let rebased_groups;
     let cleared_merges;
     let mut docs = match comma_branches {
         None => {
+            let self_del_guard = presentation_sync_ctx
+                .is_some()
+                .then(jq::yq_self_delete_log::enter);
             let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
             alias_rebased = alias_identity::was_rebased();
+            rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
+            drop(self_del_guard);
             drop(alias_identity_guard.take());
             convert(sink, result)
         }
@@ -17632,11 +18008,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             // Each branch is evaluated and converted on its own: a node keeps the comments, style
             // and anchors its cursor carries, a computed value has none (#4856). An error anywhere
             // prints nothing, as for the whole query (#2392), and a `halt` keeps what came before.
+            let self_del_guard = presentation_sync_ctx
+                .is_some()
+                .then(jq::yq_self_delete_log::enter);
             let mut all: Vec<ResultWithComments> = Vec::new();
             let mut failed = false;
             for branch in branches {
+                let _ = jq::yq_self_delete_log::take();
                 let reports = sink.report_count();
                 let branch_result = eval_with_cursor_using::<YqSemantics, _>(branch, cursor);
+                *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
                 let converted = convert(sink, branch_result)?;
                 if sink.report_count() != reports {
                     failed = true;
@@ -17648,7 +18029,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 }
             }
             alias_rebased = alias_identity::was_rebased();
+            rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            drop(self_del_guard);
             drop(alias_identity_guard.take());
             Ok(if failed { Vec::new() } else { all })
         }
@@ -17817,6 +18200,20 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .as_ref()
                 .map(|(value, tree)| (value, tree));
             for (value, comments) in docs.iter_mut() {
+                if !self_del_batches.borrow().is_empty()
+                    && !rebased_groups.is_empty()
+                    && !staged.get()
+                {
+                    if let Some((_, pristine_tree)) = pristine_ctx {
+                        restore_rebased_alias_marks(
+                            pass_expr,
+                            value,
+                            pristine_tree,
+                            comments,
+                            &rebased_groups,
+                        );
+                    }
+                }
                 propagate_assign_alias_marks(
                     pass_expr,
                     value,
