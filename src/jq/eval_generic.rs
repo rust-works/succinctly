@@ -3696,6 +3696,11 @@ struct HeadFootComment {
     /// so `NodeMeta` and `CommentTree` stay unchanged in size and merge-free documents pay zero
     /// allocations.
     merge_record: Option<MappingMergeRecord>,
+    /// Standalone `#` lines written between a mapping key (`a:` or `? k` / `:`) and a deferred
+    /// value below it (#8783). Distinct from `head` (which holds the key's own head comment on a
+    /// mapping field): non-empty flow collections and empty `{}` embed these inside their opening
+    /// bracket, while scalars, aliases and empty `[]` print them below the entry.
+    value_head: Vec<String>,
 }
 
 /// One `<<: *anchor` or `<<: [*a, *b]` merge entry recorded on a mapping for output folding
@@ -3759,13 +3764,14 @@ impl HeadFootComment {
             && self.preamble.is_none()
             && self.alias_flow.is_none()
             && self.merge_record.is_none()
+            && self.value_head.is_empty()
     }
 
-    /// `None` when there is no head, foot, tag, spelling or preamble, else boxed -- the one place
-    /// this "only allocate when there's something to say" rule is defined, shared by every
-    /// [`NodeMeta`] construction site that can produce head/foot/tag data (#2795 PR B, #4078,
-    /// #4086). `head_is_header` marks the head lines as the ones read before the first document
-    /// (#5416).
+    /// `None` when there is no head, foot, tag, spelling or preamble, else boxed --
+    /// the one place this "only allocate when there's something to say" rule is defined, shared by
+    /// every [`NodeMeta`] construction site that can produce head/foot/tag data (#2795 PR B,
+    /// #4078, #4086). `head_is_header` marks the head lines as the ones read before the
+    /// first document (#5416).
     fn boxed_if_any_full(
         head: Vec<String>,
         foot: Vec<String>,
@@ -3791,6 +3797,7 @@ impl HeadFootComment {
                 head_is_header,
                 alias_flow: None,
                 merge_record: None,
+                value_head: Vec::new(),
             }))
         }
     }
@@ -3895,6 +3902,39 @@ impl NodeMeta {
     /// [`Self::head_comment`].
     pub fn foot_comment(&self) -> &[String] {
         self.head_foot_comment.as_deref().map_or(&[], |hf| &hf.foot)
+    }
+
+    /// Standalone comment lines written between a mapping key and this deferred value below it
+    /// (#8783). Empty for every other node.
+    pub fn value_head(&self) -> &[String] {
+        self.head_foot_comment
+            .as_deref()
+            .map_or(&[], |hf| &hf.value_head)
+    }
+
+    /// This node's own metadata with its deferred-value head comment lines replaced, everything
+    /// else kept (#8783).
+    #[must_use]
+    pub fn with_value_head(&self, value_head: Vec<String>) -> Self {
+        let mut next = self.clone();
+        if let Some(hf) = next.head_foot_comment.as_mut() {
+            hf.value_head = value_head;
+            if hf.is_unset() {
+                next.head_foot_comment = None;
+            }
+        } else if !value_head.is_empty() {
+            next.head_foot_comment = Some(Box::new(HeadFootComment {
+                value_head,
+                ..HeadFootComment::default()
+            }));
+        }
+        next
+    }
+
+    fn set_value_head(&mut self, value_head: Vec<String>) {
+        self.head_foot_comment
+            .get_or_insert_with(Default::default)
+            .value_head = value_head;
     }
 
     /// [`Self::empty`] with `anchor` overridden — no comment, style or
@@ -5415,8 +5455,12 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             if key_cursor.document_has_standalone_comments() {
                 let field_head = key_cursor.head_comment_raw();
                 let field_foot = key_cursor.foot_comment_raw();
+                let value_head = value_cursor.head_comment_raw();
                 if !field_head.is_empty() || !field_foot.is_empty() {
                     *c.meta_mut() = c.meta().with_head_foot(field_head, field_foot);
+                }
+                if !value_head.is_empty() {
+                    c.meta_mut().set_value_head(value_head);
                 }
             }
             if silent == SilentSubtrees::Collapse {
@@ -7579,15 +7623,19 @@ fn yq_node_yaml_text<S: EvalSemantics, C: DocumentCursor>(
     let indent = if indent > 9 { 2 } else { indent };
     let mut text = String::new();
     // A node that is not a document's content carries its own standalone head and foot comments,
-    // which the node encoded alone prints. The writer prints a container sequence item's itself
-    // (#8498), so an alias's, a scalar's (#8662) and a node's outside a sequence are written here.
-    let own_lines = !cursor.is_document_content()
-        && (alias.is_some() || !container || !cursor.is_sequence_item_with_comments());
-    // #8694: the lines between a value and the key or dash above it. A scalar's or an alias's are
-    // its whole head; a flow collection's are what its writer leaves out.
+    // which the node encoded alone prints. The container writer prints every non-document
+    // collection's itself (#8498, #8783), so only an alias's and a scalar's (#8662) are written
+    // here.
+    let own_lines = !cursor.is_document_content() && (alias.is_some() || !container);
+    // #8694: the lines between a value and the key or dash above it, when the index did not
+    // record them on the node itself (e.g. inside a flow mapping).
     let above = cursor.head_comment_above_deferred_value();
-    if own_lines && (above.is_empty() || alias.is_none() && container) {
-        for line in cursor.head_comment_raw() {
+    if own_lines && above.is_empty() {
+        let mut head = cursor.head_comment_yq_raw();
+        while head.last().is_some_and(String::is_empty) {
+            head.pop();
+        }
+        for line in head {
             text.push_str(&line);
             text.push('\n');
         }

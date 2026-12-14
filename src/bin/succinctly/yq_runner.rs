@@ -7751,11 +7751,15 @@ fn kind_changed_leaf(
     let meta = match rewritten_document {
         // A nested node keeps the standalone comments around it: yq holds them on the key, which a
         // write over the value does not touch (`a: 1` / `# c` / blank / `d: 2` written `.a = {}` keeps `# c`).
-        None => meta.with_head_foot_of(
-            pristine_tree.meta().head_comment().to_vec(),
-            pristine_tree.meta().foot_comment().to_vec(),
-            pristine_tree.meta(),
-        ),
+        // It also keeps any comment written between the key and a deferred value below it (`a:\n  # h\n  [1]`
+        // written `.a = 99` prints `a: 99\n# h`, #8783).
+        None => meta
+            .with_head_foot_of(
+                pristine_tree.meta().head_comment().to_vec(),
+                pristine_tree.meta().foot_comment().to_vec(),
+                pristine_tree.meta(),
+            )
+            .with_value_head(pristine_tree.meta().value_head().to_vec()),
         Some(container) => meta.with_head_foot_of(
             pristine_tree.meta().head_comment().to_vec(),
             if container {
@@ -17991,7 +17995,18 @@ fn write_result<W: Write>(
         // pinned real `yq` binary, `# lead\n42\n` keeps `# lead` on both the
         // streaming and DOM routes (the streaming route's own `foot` root
         // exclusion just below is scalar-only).
-        let head = prepend_head_comment_lines(String::new(), comments.meta().head_comment(), "");
+        // #8783: a navigated mapping value (`split_trailing_static_nav`, e.g. `.z = 1 | .a`)
+        // carries any comment written between its key and the deferred value below it in
+        // `value_head` (having dropped the key's own `head_comment`). At root (`depth == 0`), a
+        // container prints those lines above the value rather than inside flow brackets.
+        let head_lines = if comments.meta().head_comment().is_empty()
+            && matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+        {
+            comments.meta().value_head()
+        } else {
+            comments.meta().head_comment()
+        };
+        let head = prepend_head_comment_lines(String::new(), head_lines, "");
         let head_is_leading = comments.meta().head_is_header();
         let body = if head_is_leading || head.is_empty() {
             body
@@ -18701,7 +18716,7 @@ fn emit_yaml_value_at_depth(
                 // Flow style for nested in flow context
                 let ci = flow_continuation(indent, &config.indent_str);
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
-                let items: Vec<_> = arr
+                let mut items: Vec<_> = arr
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
@@ -18725,6 +18740,14 @@ fn emit_yaml_value_at_depth(
                         flow_item(item, v, elem_comments)
                     })
                     .collect();
+                // #8783: a flow sequence below its mapping key embeds its head comments inside `[`.
+                if depth > 0 && !in_flow && !comments.meta().value_head().is_empty() {
+                    if let Some(first) = items.first_mut() {
+                        if first.head.is_empty() {
+                            first.head = comments.meta().value_head().to_vec();
+                        }
+                    }
+                }
                 let rendered = render_flow('[', ']', items, &ci, owner_indent);
                 with_container_tag(value, comments, rendered)
             } else {
@@ -18904,7 +18927,22 @@ fn emit_yaml_value_at_depth(
                 .merge_record()
                 .filter(|r| r.folded_keys.is_some());
             if obj.is_empty() && validated_merge.is_none() {
-                with_container_tag(value, comments, "{}".to_string())
+                if depth > 0 && !in_flow && !comments.meta().value_head().is_empty() {
+                    // #8783: an empty flow mapping below its key embeds its head comments inside `{}`.
+                    let ci = flow_continuation(indent, &config.indent_str);
+                    let mut rendered = String::from("{");
+                    for line in comments.meta().value_head() {
+                        rendered.push('\n');
+                        if !line.is_empty() {
+                            rendered.push_str(&ci);
+                            rendered.push_str(line);
+                        }
+                    }
+                    rendered.push_str("\n}");
+                    with_container_tag(value, comments, rendered)
+                } else {
+                    with_container_tag(value, comments, "{}".to_string())
+                }
             } else if in_flow || is_flow_safe(value, comments) {
                 // Flow style for nested in flow context
                 let ci = flow_continuation(indent, &config.indent_str);
@@ -18931,7 +18969,7 @@ fn emit_yaml_value_at_depth(
                     let anchor = anchor_decl_prefix(field_comments);
                     flow_item(format!("{key}:{anchor} {val}"), v, field_comments)
                 };
-                let entries: Vec<_> = match validated_merge {
+                let mut entries: Vec<_> = match validated_merge {
                     Some(record) => collect_folded_emit_items(obj, record, false)
                         .into_iter()
                         .map(|item| match item {
@@ -18943,6 +18981,14 @@ fn emit_yaml_value_at_depth(
                         .map(|(k, v, live, ordinal)| render_flow_field(k, v, live, ordinal))
                         .collect(),
                 };
+                // #8783: a flow mapping below its mapping key embeds its head comments inside `{`.
+                if depth > 0 && !in_flow && !comments.meta().value_head().is_empty() {
+                    if let Some(first) = entries.first_mut() {
+                        if first.head.is_empty() {
+                            first.head = comments.meta().value_head().to_vec();
+                        }
+                    }
+                }
                 let rendered = render_flow('{', '}', entries, &ci, owner_indent);
                 with_container_tag(value, comments, rendered)
             } else {
@@ -18950,7 +18996,8 @@ fn emit_yaml_value_at_depth(
                 let render_block_field = |k: &String,
                                           v: &OwnedValue,
                                           live: bool,
-                                          ordinal: usize|
+                                          ordinal: usize,
+                                          next_has_head: bool|
                  -> (String, bool) {
                     let kc = key_comments_of(comments, live);
                     // #1485/#1881: rounded up from the field's own
@@ -19028,13 +19075,15 @@ fn emit_yaml_value_at_depth(
                         )
                     });
                     let field_comments = field_comments_of(comments, k, live, ordinal);
+                    let value_head = field_comments.meta().value_head();
                     let comment_suffix = trailing_comment_suffix(field_comments, indent);
                     let anchor = anchor_decl_prefix(field_comments);
                     // Check if value needs to be on next line - a
                     // flow-styled container stays on the key's own line
                     // instead, the same as a scalar (#739), and so does
                     // an alias, however large its target (#763).
-                    let rendered = if defers_to_own_block(v, field_comments) {
+                    let defers_block = defers_to_own_block(v, field_comments);
+                    let rendered = if defers_block {
                         // A comment trailing the key's own line, when the
                         // value is deferred to the next line, belongs to
                         // the key, not the value (#765).
@@ -19056,6 +19105,7 @@ fn emit_yaml_value_at_depth(
                             &val_indent,
                         );
                         let val = append_own_comment_line(val, field_comments.own(), &val_indent);
+                        let val = prepend_head_comment_lines(val, value_head, &val_indent);
                         // `&x` goes before the key's own comment, not
                         // after it: a `#` runs to end of line, so the
                         // reverse order would bury the anchor inside the
@@ -19073,6 +19123,7 @@ fn emit_yaml_value_at_depth(
                             && anchor.is_empty()
                             && tag.is_empty()
                             && key_comment_suffix.is_empty()
+                            && value_head.is_empty()
                             && !config.indent_str.starts_with('\t')
                             && room >= 2
                         {
@@ -19127,15 +19178,24 @@ fn emit_yaml_value_at_depth(
                             // entry (`b: {c: 1}` / `d: 3 # floated` / `# own`): the first
                             // alone stays on the key's line, as before, rather than a
                             // standalone second line that would re-attach to that entry
-                            // (#2806).
+                            // (#2806). When a flow container has head comment lines of its
+                            // own (`a: # lc` / `  # h` / `  [1]`), yq drops the key's inline
+                            // comment (#8783).
                             let scalar = !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
-                            kc.key_comment(k).map_or_else(String::new, |c| {
-                                if scalar {
-                                    comment_suffix_text(c, indent)
-                                } else {
-                                    format!(" {}", c.split('\n').next().unwrap_or_default())
-                                }
-                            })
+                            if !scalar
+                                && !value_head.is_empty()
+                                && field_comments.alias_name().is_none()
+                            {
+                                String::new()
+                            } else {
+                                kc.key_comment(k).map_or_else(String::new, |c| {
+                                    if scalar {
+                                        comment_suffix_text(c, indent)
+                                    } else {
+                                        format!(" {}", c.split('\n').next().unwrap_or_default())
+                                    }
+                                })
+                            }
                         } else {
                             comment_suffix
                         };
@@ -19151,33 +19211,89 @@ fn emit_yaml_value_at_depth(
                         field_comments.meta().foot_comment(),
                         indent,
                     );
+                    let embedded_value_head = defers_block
+                        || (field_comments.alias_name().is_none()
+                            && (matches!(v, OwnedValue::Array(a) if !a.is_empty() && is_flow_safe(v, field_comments))
+                                || matches!(v, OwnedValue::Object(o) if o.is_empty() || is_flow_safe(v, field_comments))));
+                    let (rendered, had_foot) =
+                        if !value_head.is_empty() && !embedded_value_head && !next_has_head {
+                            let mut out = rendered;
+                            if had_foot {
+                                out.push('\n');
+                            }
+                            for line in value_head {
+                                out.push('\n');
+                                if !line.is_empty() {
+                                    out.push_str(indent);
+                                    out.push_str(line);
+                                }
+                            }
+                            (out, false)
+                        } else {
+                            (rendered, had_foot)
+                        };
                     // #7025 (`-c` at `-I 2`): the foot comment of the sequence's last item is
                     // written at the key's own column, where yq puts a blank line before the
                     // next entry, as it does after an entry's own foot.
                     let compact_foot = compact_here
                         && val_indent.len() == indent.len()
                         && matches!(v, OwnedValue::Array(a)
-                                if field_comments.style() != "flow"
-                                    && !field_comments
-                                        .at_index(a.len() - 1)
-                                        .meta()
-                                        .foot_comment()
-                                        .is_empty());
+                            if field_comments.style() != "flow"
+                                && !field_comments
+                                    .at_index(a.len() - 1)
+                                    .meta()
+                                    .foot_comment()
+                                    .is_empty());
                     (rendered, had_foot || compact_foot)
                 };
                 let items: Vec<(String, bool)> = match validated_merge {
-                    Some(record) => collect_folded_emit_items(obj, record, config.sort_keys)
-                        .into_iter()
-                        .map(|item| match item {
-                            MappedEmitItem::Merge(entry) => {
-                                render_block_merge_entry(entry, config, indent)
-                            }
-                            MappedEmitItem::Local(k, v) => render_block_field(k, v, true, 0),
-                        })
-                        .collect(),
-                    None => ObjectEntries::of(obj, comments, config.sort_keys)
-                        .map(|(k, v, live, ordinal)| render_block_field(k, v, live, ordinal))
-                        .collect(),
+                    Some(record) => {
+                        let emit_items = collect_folded_emit_items(obj, record, config.sort_keys);
+                        emit_items
+                            .iter()
+                            .enumerate()
+                            .map(|(entry_idx, item)| match item {
+                                MappedEmitItem::Merge(entry) => {
+                                    render_block_merge_entry(entry, config, indent)
+                                }
+                                MappedEmitItem::Local(k, v) => {
+                                    let next_has_head = emit_items.get(entry_idx + 1).is_some_and(
+                                        |next| match next {
+                                            MappedEmitItem::Merge(entry) => {
+                                                !entry.head_comment.is_empty()
+                                            }
+                                            MappedEmitItem::Local(nk, _) => {
+                                                !field_comments_of(comments, nk, true, 0)
+                                                    .meta()
+                                                    .head_comment()
+                                                    .is_empty()
+                                            }
+                                        },
+                                    );
+                                    render_block_field(k, v, true, 0, next_has_head)
+                                }
+                            })
+                            .collect()
+                    }
+                    None => {
+                        let entries: Vec<_> =
+                            ObjectEntries::of(obj, comments, config.sort_keys).collect();
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(|(entry_idx, &(k, v, live, ordinal))| {
+                                let next_has_head = entries.get(entry_idx + 1).is_some_and(
+                                    |&(nk, _, nlive, nord)| {
+                                        !field_comments_of(comments, nk, nlive, nord)
+                                            .meta()
+                                            .head_comment()
+                                            .is_empty()
+                                    },
+                                );
+                                render_block_field(k, v, live, ordinal, next_has_head)
+                            })
+                            .collect()
+                    }
                 };
                 join_block_entries(items)
             }

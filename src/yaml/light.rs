@@ -33,7 +33,9 @@ use super::encode_style::{
 };
 use super::flow_layout::{flow_continuation, render_flow, FlowItem};
 use super::index::YamlIndex;
-use super::line_break::{blank_line_between, is_line_break, line_break_len};
+use super::line_break::{
+    blank_line_between, crlf_comment_blank_between, is_line_break, line_break_len,
+};
 use super::scalar::{
     could_be_null_or_bool, is_non_specific_tag, is_overflowed_int_literal,
     is_preservable_float_literal, is_spelled_int, is_zero_padded_with_8_or_9,
@@ -746,6 +748,57 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         Ok(())
     }
 
+    /// Write a sequence item's standalone head comments together with a bare `- # d` wrapper's
+    /// trailing comment (`dash_span`), ordered by source position (#8783).
+    ///
+    /// Comments above the dash print before `# d`, and comments between the dash and the value
+    /// (`- # d` / `  # h` / `  [1]`) print after `# d`, keeping any blank line between `# d` and
+    /// `# h` (`- # d` / `` / `  # h` / `  [1]` -> `# d\n\n# h\n`).
+    fn write_item_head_comments_with_dash<Out: core::fmt::Write>(
+        &self,
+        out: &mut Out,
+        indent: &str,
+        raw_bp: usize,
+        cursor_bp: usize,
+        dash_span: Option<(u32, u32)>,
+    ) -> core::fmt::Result {
+        let Some(dash) = dash_span else {
+            return self.write_item_head_comments_at(out, indent, raw_bp, cursor_bp);
+        };
+        let cursor_ranges = if self.index.has_standalone_comments() {
+            self.index.get_head_comments(cursor_bp)
+        } else {
+            &[]
+        };
+        let raw_ranges = if raw_bp != cursor_bp && self.index.has_standalone_comments() {
+            self.index.get_head_comments(raw_bp)
+        } else {
+            &[]
+        };
+        if cursor_ranges.is_empty() && raw_ranges.is_empty() {
+            if let Ok(line) = core::str::from_utf8(&self.text[dash.0 as usize..dash.1 as usize]) {
+                out.write_str(line)?;
+                out.write_char('\n')?;
+                out.write_str(indent)?;
+            }
+            return Ok(());
+        }
+        let mut combined: Vec<(u32, u32)> =
+            Vec::with_capacity(cursor_ranges.len() + raw_ranges.len() + 1);
+        combined.extend_from_slice(cursor_ranges);
+        combined.extend_from_slice(raw_ranges);
+        combined.push(dash);
+        combined.sort_unstable_by_key(|&(start, _)| start);
+        write_head_comment_lines(
+            out,
+            indent,
+            self.text,
+            &combined,
+            self.header_end(),
+            self.index.after_bom(),
+        )
+    }
+
     /// Whether a sequence item has a foot comment, on its content node or its bare `-` wrapper's
     /// (the two positions [`Self::write_item_foot_comments_at`] writes from, #5058).
     #[inline]
@@ -1243,9 +1296,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// is the comment's text only, which the caller adds unless its lines already end in a blank
     /// entry (a node at column 0 keeps the blank lines themselves, #4093).
     fn head_comment_break_after(&self, block_end: usize) -> bool {
-        let Some(own) = self.text_position() else {
+        let Some(text_pos) = self.text_position() else {
             return false;
         };
+        let own = self
+            .index
+            .property_start(self.bp_pos)
+            .filter(|&p| p >= block_end && p < text_pos)
+            .unwrap_or(text_pos);
         let pos = match self
             .sequence_item_wrapper_of_value()
             .and_then(|wrapper| wrapper.text_position())
@@ -1258,7 +1316,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             && self.text[block_end..pos]
                 .iter()
                 .all(u8::is_ascii_whitespace)
-            && blank_lines_between(self.text, block_end, pos) > 0
+            && (blank_lines_between(self.text, block_end, pos) > 0
+                || crlf_comment_blank_between(self.text, block_end, pos))
             || self.blank_line_before_first_marker(block_end, pos)
     }
 
@@ -1294,6 +1353,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         let wrapper = self.parent()?;
         let comment = wrapper.line_comment_raw()?;
         (wrapper.resolve_bare_seq_item().bp_pos == self.bp_pos).then(|| comment.to_string())
+    }
+
+    /// Raw byte span of [`Self::dash_wrapper_comment`], for ordering it against standalone head
+    /// comments above and below the dash (#8783).
+    fn dash_wrapper_comment_span(&self) -> Option<(u32, u32)> {
+        let wrapper = self.parent()?;
+        let span = *self.index.get_line_comments(wrapper.bp_pos).first()?;
+        (wrapper.resolve_bare_seq_item().bp_pos == self.bp_pos).then_some(span)
     }
 
     /// Whether `write_leading_anchor` ends this container's anchor/tag with a line break: it has
@@ -1948,7 +2015,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         let _alias_floor = AliasFloorGuard::enter(&resolved);
         let value = resolved.value();
         let is_collection_root = matches!(value, YamlValue::Mapping(_) | YamlValue::Sequence(_));
-        let mut dash_comment: Option<String> = None;
+        let mut dash_span: Option<(u32, u32)> = None;
         // #8498: a collection that is a sequence item keeps the item's head and foot comments when
         // it is printed as its own result; a scalar item's are dropped, as yq drops them. Held as
         // the wrapper's and the item's own positions: the comments stay on an alias item.
@@ -1965,16 +2032,23 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             // #4256: a container that is a bare-dash item's value prints the comment after its
             // dash as a head line (`.a[1]` on `- # own` / `  c: 2` is `# own` / `c: 2` in yq);
             // a scalar item's comment is dropped, as yq drops it.
-            dash_comment = self_.dash_wrapper_comment();
+            dash_span = self_.dash_wrapper_comment_span();
             // yq puts a block container's anchor/tag line *above* those comments, and a flow
             // container's comments above its `&x [..]` line.
             if !self_.anchor_or_tag_on_own_line() {
                 if let Some((wrapper_bp, item_bp)) = item {
-                    self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
-                }
-                if let Some(comment) = dash_comment.take() {
-                    out.write_str(&comment)?;
-                    out.write_char('\n')?;
+                    self_.write_item_head_comments_with_dash(
+                        out,
+                        "",
+                        wrapper_bp,
+                        item_bp,
+                        dash_span.take(),
+                    )?;
+                } else {
+                    // #8783: a non-document collection outside a block sequence (a flow value
+                    // below its key, anchored/tagged/aliased included, or a flow-sequence
+                    // element) prints its own head comments above it.
+                    self_.write_head_comments_at(out, "", self_.bp_pos)?;
                 }
             }
         }
@@ -1991,20 +2065,22 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // this on the pre-resolution cursor is always a no-op when `self_`
         // is an alias, exactly as needed.
         self_.write_leading_anchor(out)?;
-        if let Some((wrapper_bp, item_bp)) = item {
-            if self_.anchor_or_tag_on_own_line() {
-                self_.write_item_head_comments_at(out, "", wrapper_bp, item_bp)?;
+        if self_.anchor_or_tag_on_own_line() {
+            if let Some((wrapper_bp, item_bp)) = item {
+                self_.write_item_head_comments_with_dash(
+                    out,
+                    "",
+                    wrapper_bp,
+                    item_bp,
+                    dash_span.take(),
+                )?;
             }
         }
-        if let Some(ref comment) = dash_comment {
-            out.write_str(comment)?;
-            out.write_char('\n')?;
-        }
-        // #8783: the lines between a key or dash and a flow collection written below it are the
-        // collection's head, which yq prints above it when it is the result.
+        // #8783: fallback for a flow collection whose deferred lines are not recorded on the node
+        // itself (e.g. inside a flow mapping, `{a:\n  # h\n  []}`).
         if !is_document
             && is_collection_root
-            && dash_comment.is_none()
+            && item.is_none()
             && resolved.style() == "flow"
             && self_.alias().is_none()
             && self_.anchor().is_none()
@@ -2033,6 +2109,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // `main`, which dropped it too): the alias's *own* trailing comment
         // (e.g. `b: *x # kept`) is not carried over here, only the target's.
         // Same family as #1085 (a node can carry only one comment slot).
+        let orig_self = self_;
         let self_ = resolved;
         if let YamlValue::String(s) = &value {
             // #5416: yq prints a scalar result bare, with no YAML around it to color.
@@ -2102,6 +2179,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                 self_.write_foot_comments_at(out, "", self_.bp_pos)?;
             } else if let Some((wrapper_bp, item_bp)) = item {
                 self_.write_item_foot_comments_at(out, "", wrapper_bp, item_bp)?;
+            } else {
+                orig_self.write_foot_comments_at(out, "", orig_self.bp_pos)?;
             }
         }
         Ok(())
@@ -2338,6 +2417,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             known_not_flow,
             None,
             None,
+            false,
         )
     }
 
@@ -2357,6 +2437,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
     /// A mapping value's is one indent step and a sequence item's two (`- ` is two wide whatever
     /// `-I` is); a reader that counts from the other column takes the content for something else
     /// or refuses the block (#8750). `None` where the caller does not know it: the step.
+    ///
+    /// `embed_flow_head` places this flow collection's own head comment lines inside its opening
+    /// bracket (`a: [\n  # h\n  1]`, `a: {\n  # h\n}`) when written as a mapping value (#8783).
     #[allow(clippy::too_many_arguments)] // STYLE-0004: every param is threaded through this function's own recursion (it's `stream_yaml_value`'s own body, plus `known_value`); a struct would hide the 1:1 relationship each has to a specific rendering decision
     fn stream_yaml_value_at<Out: core::fmt::Write>(
         &self,
@@ -2369,6 +2452,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         known_not_flow: bool,
         nested_flow: Option<(&str, usize)>,
         block_digit: Option<usize>,
+        embed_flow_head: bool,
     ) -> StreamResult {
         match known_value.unwrap_or_else(|| self.value()) {
             YamlValue::Null => Ok(out.write_str("null")?),
@@ -2548,6 +2632,28 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     }
                 }
                 if fields.is_empty() {
+                    if embed_flow_head {
+                        if let Some((continuation, _)) =
+                            flow_comment_layout(indent, indent_spaces, unit, nested_flow)
+                        {
+                            let head = head_comment_lines_with_blanks(
+                                self.text,
+                                self.index.get_head_comments(self.bp_pos),
+                                self.index.after_bom(),
+                            );
+                            if !head.is_empty() {
+                                out.write_char('{')?;
+                                for line in &head {
+                                    out.write_char('\n')?;
+                                    if !line.is_empty() {
+                                        out.write_str(&continuation)?;
+                                        out.write_str(line)?;
+                                    }
+                                }
+                                return Ok(out.write_str("\n}")?);
+                            }
+                        }
+                    }
                     return Ok(out.write_str("{}")?);
                 }
                 if indent_spaces == 0 || (!known_not_flow && self.style() == "flow") {
@@ -2564,12 +2670,21 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     // comma.
                     if let Some((continuation, owner)) =
                         flow_comment_layout(indent, indent_spaces, unit, nested_flow).filter(|_| {
-                            self.index.has_comments()
-                                && items.iter().any(|field| {
-                                    field.value_cursor().line_comment_raw().is_some()
-                                        || field.key_cursor().head_comment_raw().next().is_some()
-                                        || field.key_cursor().foot_comment_raw().next().is_some()
-                                })
+                            embed_flow_head
+                                || (self.index.has_comments()
+                                    && items.iter().any(|field| {
+                                        field.value_cursor().line_comment_raw().is_some()
+                                            || field
+                                                .key_cursor()
+                                                .head_comment_raw()
+                                                .next()
+                                                .is_some()
+                                            || field
+                                                .key_cursor()
+                                                .foot_comment_raw()
+                                                .next()
+                                                .is_some()
+                                    }))
                         })
                     {
                         let child_flow = if indent_spaces != 0 {
@@ -2595,6 +2710,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 field.value_cursor(),
                                 field.key_cursor(),
                             ));
+                        }
+                        if embed_flow_head {
+                            if let Some(first) = entries.first_mut() {
+                                if first.head.is_empty() {
+                                    first.head = head_comment_lines_with_blanks(
+                                        self.text,
+                                        self.index.get_head_comments(self.bp_pos),
+                                        self.index.after_bom(),
+                                    );
+                                }
+                            }
                         }
                         let rendered = render_flow('{', '}', entries, &continuation, &owner);
                         return Ok(out.write_str(&rendered)?);
@@ -2649,7 +2775,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     // writes as `? key` (#4950); asked once per mapping, so the usual document
                     // keeps the key writer it always had.
                     let long_keys_possible = self.index.may_have_long_key(self.text);
-                    for field in items {
+                    for (field_idx, &field) in items.iter().enumerate() {
                         if !first {
                             if prev_had_foot {
                                 out.write_char('\n')?;
@@ -2798,10 +2924,26 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // #1485/#1881: same step as the container
                             // branch above.
                             let child_indent = deeper_yaml_indent(indent, indent_spaces, unit);
+                            // #8783: comment lines written between `key:` and a deferred value
+                            // below it live on `value`'s own head slot. Non-empty flow
+                            // collections and empty `{}` embed them inside the opening bracket;
+                            // scalars, aliases and empty `[]` emit them below the entry unless
+                            // the next sibling key has its own head comment.
+                            let value_head_ranges = if self.index.has_standalone_comments() {
+                                self.index.get_head_comments(value.bp_pos)
+                            } else {
+                                &[]
+                            };
+                            let value_has_head = !value_head_ranges.is_empty();
+                            let value_embeds_head = value_has_head
+                                && !value.is_alias()
+                                && value.is_container()
+                                && value.style() == "flow"
+                                && !matches!(value.value(), YamlValue::Sequence(elems) if elems.is_empty());
                             // #8749: the key's comment (`a: # c` above `|-`) goes on a block
                             // scalar's header too; after the body it would be content.
                             let mut header_key_comments = None;
-                            if value.line_comment_raw().is_none() {
+                            if !value_embeds_head && value.line_comment_raw().is_none() {
                                 let mut comments = key_cursor.line_comments_raw();
                                 if let Some(first) = comments.next() {
                                     if matches!(value.style(), "literal" | "folded") {
@@ -2809,31 +2951,49 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                     }
                                 }
                             }
-                            let header_comment = match header_key_comments {
-                                Some((first, rest)) => {
-                                    write_with_header_comment(out, first, |buf| {
-                                        write_deferred_value(
-                                            buf,
-                                            &value,
-                                            &child_indent,
-                                            indent.chars().count(),
-                                            indent_spaces,
-                                            unit,
-                                            sort_keys,
-                                        )
-                                    })?;
-                                    write_extra_line_comments(out, indent, rest)?;
-                                    true
-                                }
-                                None => write_deferred_value_with_header_comment(
+                            let header_comment = if value_embeds_head {
+                                write_anchor_tag(out, value.anchor(), value.explicit_tag_at(None))?;
+                                out.write_char(' ')?;
+                                value.stream_yaml_value_at(
+                                    None,
                                     out,
-                                    &value,
                                     &child_indent,
-                                    indent.chars().count(),
                                     indent_spaces,
                                     unit,
                                     sort_keys,
-                                )?,
+                                    false,
+                                    None,
+                                    None,
+                                    true,
+                                )?;
+                                false
+                            } else {
+                                match header_key_comments {
+                                    Some((first, rest)) => {
+                                        write_with_header_comment(out, first, |buf| {
+                                            write_deferred_value(
+                                                buf,
+                                                &value,
+                                                &child_indent,
+                                                indent.chars().count(),
+                                                indent_spaces,
+                                                unit,
+                                                sort_keys,
+                                            )
+                                        })?;
+                                        write_extra_line_comments(out, indent, rest)?;
+                                        true
+                                    }
+                                    None => write_deferred_value_with_header_comment(
+                                        out,
+                                        &value,
+                                        &child_indent,
+                                        indent.chars().count(),
+                                        indent_spaces,
+                                        unit,
+                                        sort_keys,
+                                    )?,
+                                }
                             };
                             // The value's own comment takes priority; fall
                             // back to the key's comment(s) when the value
@@ -2866,6 +3026,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 Some(_) if header_comment => {}
                                 Some(comment) => write_line_comment(out, Some(comment))?,
                                 None if header_comment => {}
+                                // #8783: yq drops a key's inline comment (`a: # lc`) when a flow
+                                // collection below it carries head comment lines of its own.
+                                None if value_has_head
+                                    && !value.is_alias()
+                                    && value.is_container()
+                                    && value.style() == "flow" => {}
                                 None => {
                                     let mut key_comments = key_cursor.line_comments_raw();
                                     if let Some(first) = key_comments.next() {
@@ -2876,6 +3042,34 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             }
                             prev_had_foot =
                                 self.write_foot_comments_at(out, indent, key_cursor.bp_pos)?;
+                            if value_has_head && !value_embeds_head {
+                                let next_has_head = items.get(field_idx + 1).is_some_and(|next| {
+                                    !self
+                                        .index
+                                        .get_head_comments(next.key_cursor().bp_pos)
+                                        .is_empty()
+                                });
+                                if !next_has_head {
+                                    let lines = head_comment_lines_with_blanks(
+                                        self.text,
+                                        value_head_ranges,
+                                        self.index.after_bom(),
+                                    );
+                                    if !lines.is_empty() {
+                                        if prev_had_foot {
+                                            out.write_char('\n')?;
+                                        }
+                                        for line in lines {
+                                            out.write_char('\n')?;
+                                            if !line.is_empty() {
+                                                out.write_str(indent)?;
+                                                out.write_str(&line)?;
+                                            }
+                                        }
+                                        prev_had_foot = false;
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -2893,7 +3087,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                     // after the comma and before the next element.
                     if let Some((continuation, owner)) =
                         flow_comment_layout(indent, indent_spaces, unit, nested_flow).filter(|_| {
-                            self.index.has_comments() && flow_elements_have_comment(elements)
+                            embed_flow_head
+                                || (self.index.has_comments()
+                                    && flow_elements_have_comment(elements))
                         })
                     {
                         let child_flow = if indent_spaces != 0 {
@@ -2910,6 +3106,17 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             )?;
                             items.push(flow_item_of(text, cursor, cursor, cursor));
                             elems = rest;
+                        }
+                        if embed_flow_head {
+                            if let Some(first) = items.first_mut() {
+                                if first.head.is_empty() {
+                                    first.head = head_comment_lines_with_blanks(
+                                        self.text,
+                                        self.index.get_head_comments(self.bp_pos),
+                                        self.index.after_bom(),
+                                    );
+                                }
+                            }
                         }
                         let rendered = render_flow('[', ']', items, &continuation, &owner);
                         return Ok(out.write_str(&rendered)?);
@@ -2974,12 +3181,6 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             out.write_str(indent)?;
                         }
                         first = false;
-                        self.write_item_head_comments_at(
-                            out,
-                            indent,
-                            raw.bp_position(),
-                            cursor.bp_position(),
-                        )?;
                         // A comment captured on a bare `-` wrapper itself
                         // (#1079) -- only present when this item really was
                         // a bare wrapper whose value deferred to the next
@@ -2992,6 +3193,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         // line, where `uncons_cursor` already returns the
                         // value's own cursor and the two positions are
                         // equal).
+                        let wrapper_comment_span = (raw.bp_position() != cursor.bp_position())
+                            .then(|| {
+                                self.index
+                                    .get_line_comments(raw.bp_position())
+                                    .first()
+                                    .copied()
+                            })
+                            .flatten();
                         let wrapper_comment = (raw.bp_position() != cursor.bp_position())
                             .then(|| raw.line_comment_raw())
                             .flatten();
@@ -3021,6 +3230,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         // pre-existing gap, out of scope for #785.)
                         let style = cursor.style();
                         if is_yaml_cursor_container(&cursor) && style != "flow" {
+                            self.write_item_head_comments_at(
+                                out,
+                                indent,
+                                raw.bp_position(),
+                                cursor.bp_position(),
+                            )?;
                             let anchor = cursor.anchor();
                             // #2619: `is_yaml_cursor_container` above already
                             // proves `cursor` isn't `Alias` (structural, an
@@ -3108,19 +3323,18 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                             // "compact" in real yq, deferred scalar values
                             // included -- `compact_yaml_indent`, not
                             // `deeper_yaml_indent`, is the right step here.
-                            if let Some(comment) = wrapper_comment {
-                                // #1079: real yq attaches a bare item's own
-                                // comment to the scalar node it defers to
-                                // (case C). The parser only parks a comment
-                                // on the wrapper when a child node follows
-                                // that is not empty; an item whose value is
-                                // a tag or anchor with nothing after it
-                                // (`- # c\n  !!str`) floats it instead
-                                // (#2835).
-                                out.write_str(comment)?;
-                                out.write_char('\n')?;
-                                out.write_str(indent)?;
-                            }
+                            //
+                            // #1079/#8783: a bare `- # d` item's own comment
+                            // prints above `-` in source order with any
+                            // standalone comments above the dash and between
+                            // the dash and its value (`# d` before `# h`).
+                            self.write_item_head_comments_with_dash(
+                                out,
+                                indent,
+                                raw.bp_position(),
+                                cursor.bp_position(),
+                                wrapper_comment_span,
+                            )?;
                             out.write_char('-')?;
                             let child_indent = compact_yaml_indent(indent);
                             let header_comment = if self
@@ -3978,8 +4192,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         };
         let printed_elsewhere = |at: usize| {
             holds(node.index.get_foot_comments(node.bp_pos), at)
+                || holds(node.index.get_head_comments(node.bp_pos), at)
                 || collection
-                    && [Some(node), wrapper, node.first_child()]
+                    && [wrapper, node.first_child()]
                         .into_iter()
                         .flatten()
                         .any(|holder| holds(holder.index.get_head_comments(holder.bp_pos), at))
@@ -4014,9 +4229,6 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             } else if !properties_only(line) {
                 break;
             }
-        }
-        if let Some((_, _, comment)) = node.dash_comment_of_scalar_item().filter(|_| !collection) {
-            push(&mut lines, &mut blank, comment.as_bytes());
         }
         lines.reverse();
         lines
@@ -10754,7 +10966,13 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
         // empty entries; and a first document's comment above a leading `---` is one text with the
         // comment under it.
         let header_end = self.header_end();
-        let ranges = self.index.get_head_comments(self.bp_pos);
+        let skip_header = raw && header_end > 0 && !self.index.after_bom();
+        let raw_ranges = self.index.get_head_comments(self.bp_pos);
+        let ranges = if skip_header {
+            &raw_ranges[raw_ranges.partition_point(|&(start, _)| (start as usize) < header_end)..]
+        } else {
+            raw_ranges
+        };
         let strip = |line: String| {
             if raw {
                 return line;
@@ -10765,12 +10983,7 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
             }
         };
         let header_lines: Option<Vec<String>> = if raw {
-            // The properties encoder prints the header ahead of the first property, and the node
-            // keeps none of it. After a byte-order mark yq sets no header aside (#6762).
-            (header_end > 0
-                && !self.index.after_bom()
-                && matches!(ranges.first(), Some(&(start, _)) if (start as usize) < header_end))
-            .then(Vec::new)
+            None
         } else {
             let in_header = header_end > 0
                 && (self.is_first_document_content()
@@ -10788,6 +11001,13 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
                 } else {
                     Some(Vec::new())
                 }
+            } else if in_header && self.is_first_document_content() {
+                header_head_lines(
+                    &self.text[..header_end],
+                    self.index.synthesized_empty(),
+                    false,
+                )
+                .map(|lines| lines.into_iter().map(strip).collect())
             } else {
                 None
             }
@@ -10795,6 +11015,9 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
         let from_header = header_lines.is_some();
         let mut lines: Vec<String> = match header_lines {
             Some(lines) => lines,
+            None if skip_header => {
+                head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom())
+            }
             None => <Self as DocumentCursor>::head_comment_raw(self)
                 .into_iter()
                 .map(strip)
@@ -10819,24 +11042,11 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
                 }
             }
         }
-        // #4268: a scalar item's `- # c` comment is the scalar's head comment in yq, after any
-        // standalone block above the dash. A head that is itself a floated dash comment of an
-        // absent item before this one (`- # c1` / `- # c2` / `  x`, #1079) is yq's whole answer.
-        // Asked only once there is a dash comment, the rare case.
-        let floated = || {
-            ranges.iter().any(|&(start, _)| {
-                let line_start = self.text[..start as usize]
-                    .iter()
-                    .rposition(|&b| b == b'\n')
-                    .map_or(0, |i| i + 1);
-                self.text[line_start..start as usize]
-                    .iter()
-                    .any(|b| !matches!(b, b' ' | b'\t'))
-            })
-        };
-        if let Some((start, end, comment)) =
-            self.dash_comment_of_scalar_item().filter(|_| !floated())
-        {
+        // #4268/#8716/#8783: a scalar or flow item's `- # c` comment is part of the item's head
+        // comment in yq, after any standalone block (or floated comment) above the dash and
+        // before any own-line comments below it, keeping a blank line between `- # c` and what
+        // follows below it (`- # d` / `` / `  # h` / `  x` -> `d\n\nh`).
+        if let Some((start, end, comment)) = self.dash_comment_of_scalar_item() {
             // After the standalone block above the dash, before the own-line lines below it
             // (`- # c` / `  # f` / `  z` is `c` then `f`): by position in the text.
             let before = ranges
@@ -10859,6 +11069,11 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
                 }
                 if seen < before {
                     at = lines.len();
+                }
+            }
+            if let Some(&(after_start, _)) = ranges.get(before) {
+                if blank_line_between(self.text, end, after_start as usize) {
+                    lines.insert(at, String::new());
                 }
             }
             lines.insert(at, strip(comment.to_string()));
@@ -12820,6 +13035,7 @@ fn write_deferred_value<Out: core::fmt::Write, W: AsRef<[u64]>>(
             false,
             None,
             Some(child_indent.chars().count().saturating_sub(parent_col)),
+            false,
         )?;
     }
     Ok(())
@@ -13528,6 +13744,7 @@ fn write_yaml_child_inline<W: AsRef<[u64]>, Out: core::fmt::Write>(
         false,
         nested_flow,
         None,
+        false,
     )
 }
 
@@ -14680,16 +14897,15 @@ where
                 write_yaml_indent(out, current_indent, unit)?;
             }
             first = false;
-            if let Some(wrapper) = &item_wrapper {
-                cursor.write_item_head_comments_at(
-                    out,
-                    &level_indent,
-                    wrapper.bp_pos,
-                    cursor.bp_pos,
-                )?;
-            }
             // A comment on a bare `-` whose value deferred to the next line (#1079, #6736), as the
             // `Sequence` arm of `stream_yaml_value` reads it: it lives on the item's wrapper.
+            let wrapper_comment_span = item_wrapper.as_ref().and_then(|wrapper| {
+                wrapper
+                    .index
+                    .get_line_comments(wrapper.bp_pos)
+                    .first()
+                    .copied()
+            });
             let wrapper_comment = item_wrapper.as_ref().and_then(YamlCursor::line_comment_raw);
             // Whether this element owns a foot comment (an item's, or the document's for `[.]`), which
             // a non-empty flow mapping marks with a trailing `,` (#5058, #3475).
@@ -14707,6 +14923,16 @@ where
             // comment there).
             let style = cursor.style();
             if is_yaml_cursor_container(&cursor) && style != "flow" {
+                if let Some(wrapper) = &item_wrapper {
+                    cursor.write_item_head_comments_at(
+                        out,
+                        &level_indent,
+                        wrapper.bp_pos,
+                        cursor.bp_pos,
+                    )?;
+                } else if !cursor.is_document_content() {
+                    cursor.write_head_comments_at(out, &level_indent, cursor.bp_pos)?;
+                }
                 let anchor = cursor.anchor();
                 // #2619: `is_yaml_cursor_container` above already proves
                 // `cursor` isn't `Alias`, so `None` skips a second resolve.
@@ -14777,11 +15003,18 @@ where
                 // yq -- `child_indent` (already computed above), not a
                 // fresh normal step off `own_indent`, is the right value
                 // here.
-                if let Some(comment) = wrapper_comment {
-                    // A bare item's own comment is the scalar's it defers to (#1079).
-                    out.write_str(comment)?;
-                    out.write_char('\n')?;
-                    out.write_str(&level_indent)?;
+                if let Some(wrapper) = &item_wrapper {
+                    cursor.write_item_head_comments_with_dash(
+                        out,
+                        &level_indent,
+                        wrapper.bp_pos,
+                        cursor.bp_pos,
+                        wrapper_comment_span,
+                    )?;
+                } else if !cursor.is_document_content() {
+                    // #8783: `[.a]` over a value written below its key keeps the value's own head
+                    // comments above its `- ` entry.
+                    cursor.write_head_comments_at(out, &level_indent, cursor.bp_pos)?;
                 }
                 out.write_char('-')?;
                 let header_comment = if owns_foot

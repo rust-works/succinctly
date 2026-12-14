@@ -81,16 +81,15 @@ fn test_4268_b_the_getters_follow() -> Result<()> {
     Ok(())
 }
 
-/// A shape that still differs from yq, pinned with this tool's answer so a change is deliberate
-/// (recorded in `limitations.md`): a comment on the dash line as well as one below it (the printed
-/// order is the own-line one first, yq's the dash one first; the `head_comment` getter has the yq order).
+/// A comment on the dash line together with one below it prints the dash comment before the
+/// own-line comment, matching yq since #8783 (previously pinned as a divergence in `limitations.md`).
 #[test]
-fn test_4268_c_neighbouring_shapes_still_differ() -> Result<()> {
-    let rows: &[(&str, &str)] = &[("- # c\n  # f\n  z\n- y\n", "# f\n# c\n- z\n- y\n")];
-    for (input, ours) in rows {
+fn test_4268_c_dash_and_below_dash_order_matches_yq() -> Result<()> {
+    let rows: &[(&str, &str)] = &[("- # c\n  # f\n  z\n- y\n", "# c\n# f\n- z\n- y\n")];
+    for (input, expected) in rows {
         let (out, code) = run_yq_stdin(".", input, &[])?;
         assert_eq!(code, 0, "{input:?}");
-        assert_eq!(&out, ours, "{input:?}");
+        assert_eq!(&out, expected, "{input:?}");
     }
     Ok(())
 }
