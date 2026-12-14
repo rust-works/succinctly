@@ -8776,14 +8776,8 @@ fn test_nul_output_separator_kept_when_earlier_result_in_doc_succeeds_1709() -> 
     let input = "b:\n  - ignored\n---\nb:\n  - 1\n  - \"x\\0y\"\n";
     let (output, stderr, code) = run_yq_stdin_with_stderr(".b[]?", input, &["-0"])?;
     assert_eq!(code, 1);
-    // Own newline-before-`---` divergence (#1701/ADR-0018 carve-out) is
-    // orthogonal to what this test pins -- only that the separator survives.
-    assert!(
-        output.contains("---"),
-        "expected the second document's separator to survive, got: {output:?}"
-    );
-    assert!(output.starts_with("ignored\0"));
-    assert!(output.ends_with("---\n1\0"), "got: {output:?}");
+    // Matches pinned yq v4.53.3 byte-for-byte (#1709, #8512).
+    assert_eq!(output, "ignored\0---\n1\0");
     assert!(stderr.contains("NUL"), "got: {stderr}");
     Ok(())
 }
@@ -8907,13 +8901,12 @@ fn test_nul_output_colors_multidoc_separator_survives_1709() -> Result<()> {
         output.contains("---"),
         "expected the document separator to survive --colors + -0, got: {output:?}"
     );
-    // Byte-exact: ANSI-colorized "a: 1" (with its own trailing reset),
-    // NUL terminator, newline-guarded `---`, colorized "b: 2" (own
-    // trailing reset), NUL terminator (#1701's own established divergence
-    // for the newline-before-`---` fix, unaffected by this PR).
+    // Byte-exact against pinned yq v4.53.3 (#1709, #8512): ANSI-colorized
+    // "a: 1" (with its own trailing reset), NUL terminator, `---\n`,
+    // colorized "b: 2" (own trailing reset), NUL terminator.
     assert_eq!(
         output,
-        "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0\n---\n\u{1b}[36mb\u{1b}[0m:\u{1b}[95m 2\u{1b}[0m\0"
+        "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0---\n\u{1b}[36mb\u{1b}[0m:\u{1b}[95m 2\u{1b}[0m\0"
     );
     Ok(())
 }
@@ -8969,7 +8962,7 @@ fn test_nul_output_colors_no_stray_separator_around_empty_document_1709() -> Res
     assert_eq!(output.matches("---").count(), 1, "got: {output:?}");
     assert_eq!(
         output,
-        "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0\n---\n\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 3\u{1b}[0m\0"
+        "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0---\n\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 3\u{1b}[0m\0"
     );
     Ok(())
 }
@@ -9034,7 +9027,7 @@ fn test_nul_output_split_doc_separator_kept_when_earlier_result_succeeds_1709() 
         output.contains("---"),
         "expected the split_doc separator between the two surviving results, got: {output:?}"
     );
-    assert_eq!(output, "ok1\0\n---\nok2\0");
+    assert_eq!(output, "ok1\0---\nok2\0");
     assert!(stderr.contains("NUL"), "got: {stderr}");
     Ok(())
 }
@@ -9371,17 +9364,15 @@ fn test_color_terminator_ordering_terminator_is_final_byte_1708() -> Result<()> 
     Ok(())
 }
 
-/// Same fix, `-0`/`--nul-output` (#1701 code review). `-0`'s own glued-`---` case was confirmed byte-identical to real
-/// yq's own multi-doc `-0` output -- but real yq can't reparse that output
-/// either, so this fix's extra newline is a permitted divergence under
-/// ADR-0018's carve-out for reference output the tool can't read back, not
-/// a fidelity violation.
+/// Multi-document `-0`/`--nul-output` (#1701, #8512): matches pinned yq v4.53.3
+/// byte-for-byte, writing `---\n` directly after the previous document's NUL
+/// terminator without inserting an extra newline ahead of `---`.
 #[test]
 fn test_nul_output_multidoc_separator_stays_on_its_own_line_1701() -> Result<()> {
     let input = "a: 1\n---\nb: 2\n";
     let (output, code) = run_yq_stdin(".", input, &["-0"])?;
     assert_eq!(code, 0);
-    assert_eq!(output, "a: 1\0\n---\nb: 2\0");
+    assert_eq!(output, "a: 1\0---\nb: 2\0");
     Ok(())
 }
 
@@ -9397,31 +9388,32 @@ fn test_slurp_nul_output_1701() -> Result<()> {
     Ok(())
 }
 
-/// #1701 code review round 4 gap sweep: the standard multi-file DOM loop's
-/// separator guard under `-0`.
+/// Standard multi-file DOM loop separator under `-0` (#1701, #8512):
+/// matches pinned yq v4.53.3 (`1\0---\n2\0`).
 #[test]
 fn test_nul_output_multidoc_dom_path_does_not_corrupt_1701() -> Result<()> {
     let input = "a: 1\n---\na: 2\n";
 
     let (output, code) = run_yq_stdin(".a + 0", input, &["-0"])?;
     assert_eq!(code, 0);
-    assert_eq!(output, "1\0\n---\n2\0");
+    assert_eq!(output, "1\0---\n2\0");
 
     Ok(())
 }
 
-/// `-0` counterpart of the above (#1701 code review round 4 gap sweep).
+/// `--eval-all` multi-document separator under `-0` (#1701, #8512):
+/// matches pinned yq v4.53.3 (`a: 1\0---\nb: 2\0`).
 #[test]
 fn test_nul_output_eval_all_does_not_corrupt_1701() -> Result<()> {
     let input = "a: 1\n---\nb: 2\n";
     let (output, code) = run_yq_stdin(".", input, &["--eval-all", "-0"])?;
     assert_eq!(code, 0);
-    assert_eq!(output, "a: 1\0\n---\nb: 2\0");
+    assert_eq!(output, "a: 1\0---\nb: 2\0");
     Ok(())
 }
 
-/// #1701 code review round 4 gap sweep: the `--inplace` DOM path's
-/// separator guard under `-0`.
+/// `--inplace` DOM path separator under `-0` (#1701, #8512):
+/// matches pinned yq v4.53.3 (`1\0---\n2\0`).
 #[test]
 fn test_nul_output_inplace_dom_path_does_not_corrupt_1701() -> Result<()> {
     let mut input_file = NamedTempFile::new()?;
@@ -9440,7 +9432,7 @@ fn test_nul_output_inplace_dom_path_does_not_corrupt_1701() -> Result<()> {
 
     assert!(output.status.success());
     let rewritten = std::fs::read(input_file.path())?;
-    assert_eq!(rewritten, b"1\0\n---\n2\0");
+    assert_eq!(rewritten, b"1\0---\n2\0");
 
     Ok(())
 }
@@ -24399,22 +24391,19 @@ fn test_front_matter_process_inplace_rewrites_file() -> Result<()> {
     Ok(())
 }
 
-/// `-0` counterpart of the above.
+/// `-0` counterpart of `--front-matter=process` (#1701, #8512): matches
+/// pinned yq v4.53.3 (`---\na: 1\0---\nbody one\n`).
 #[test]
 fn test_nul_output_front_matter_process_does_not_corrupt_1701() -> Result<()> {
     let input = "---\na: 1\n---\nbody one\n";
     let (output, code) = run_yq_stdin(".", input, &["--front-matter", "process", "-0"])?;
     assert_eq!(code, 0);
-    assert_eq!(output, "---\na: 1\0\n---\nbody one\n");
+    assert_eq!(output, "---\na: 1\0---\nbody one\n");
     Ok(())
 }
 
-/// Edge case the guard must not regress: when the document loop produces
-/// zero real output (e.g. `empty`), the closing fence must NOT gain a
-/// spurious leading blank line -- the guard is gated on
-/// `any_output_this_file`/`any_real_output`, not applied unconditionally,
-/// specifically to avoid this (the reason this fix was originally
-/// deferred as #1712 rather than attempted blindly).
+/// When the document loop produces zero real output (e.g. `empty`), the
+/// closing front-matter fence must NOT gain a spurious leading blank line.
 #[test]
 fn test_front_matter_process_empty_filter_no_spurious_blank_line_1701() -> Result<()> {
     let input = "---\na: 1\n---\nbody one\n";

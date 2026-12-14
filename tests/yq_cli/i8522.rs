@@ -222,14 +222,14 @@ fn a_comma_with_failing_lazy_branch_writes_no_separator_8522() -> Result<()> {
 
 /// Deferring `---` until output reaches the sink must still emit separators for empty scalars
 /// (`""`) and empty documents, which write zero body bytes before their terminator.
-/// Captured from yq v4.53.3 (with succinctly's rule 4(a) `\n---` newline guard under `-0`).
+/// Captured live from yq v4.53.3 (#8522, #8512).
 #[test]
 fn empty_scalar_and_empty_document_still_get_separators_8522() -> Result<()> {
     for &(flags, expected) in &[
         (&[][..], "1\n---\n\n"),
         (&["-C"], "1\n---\n\n"),
-        (&["-0"], "1\0\n---\n\0"),
-        (&["-0", "-C"], "1\0\n---\n\0"),
+        (&["-0"], "1\0---\n\0"),
+        (&["-0", "-C"], "1\0---\n\0"),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(".a", "a: 1\n---\na: \"\"\n", flags)?;
         assert_eq!(
@@ -242,8 +242,8 @@ fn empty_scalar_and_empty_document_still_get_separators_8522() -> Result<()> {
     for &(flags, expected) in &[
         (&[][..], "\n---\n\n"),
         (&["-C"], "\n---\n\n"),
-        (&["-0"], "\0\n---\n\0"),
-        (&["-0", "-C"], "\0\n---\n\0"),
+        (&["-0"], "\0---\n\0"),
+        (&["-0", "-C"], "\0---\n\0"),
     ] {
         let (stdout, stderr, code) =
             run_yq_stdin_with_stderr(".a", "a: \"\"\n---\na: \"\"\n", flags)?;
@@ -261,10 +261,10 @@ fn empty_scalar_and_empty_document_still_get_separators_8522() -> Result<()> {
                 &["-C"],
                 "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\n---\n\n",
             ),
-            (&["-0"], "a: 1\0\n---\n\0"),
+            (&["-0"], "a: 1\0---\n\0"),
             (
                 &["-0", "-C"],
-                "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0\n---\n\0",
+                "\u{1b}[36ma\u{1b}[0m:\u{1b}[95m 1\u{1b}[0m\0---\n\0",
             ),
         ] {
             let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, "a: 1\n---\n\n", flags)?;

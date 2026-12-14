@@ -387,7 +387,6 @@ struct PendingSeparator<'a> {
     /// already succeeded earlier.
     doc_streamed: &'a mut bool,
     no_doc: bool,
-    terminator: Terminator,
 }
 
 /// Emits a taken [`PendingSeparator`] to `writer` (#8522). Kept `#[cold]` and
@@ -396,7 +395,7 @@ struct PendingSeparator<'a> {
 #[cold]
 #[inline(never)]
 fn emit_pending<W: Write>(writer: &mut W, sep: PendingSeparator<'_>) -> core::fmt::Result {
-    emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc, sep.terminator)
+    emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc)
         .map_err(|_| core::fmt::Error)
 }
 
@@ -800,7 +799,6 @@ fn stream_maybe_colored<W: Write, T>(
     let pending = separator.map(|s| PendingSeparator {
         doc_streamed: s.doc_streamed,
         no_doc: s.no_doc,
-        terminator,
     });
     if use_color && !(terminator == Terminator::Nul && pending.is_some()) {
         let mut sink = ColorSink::Colored(writer, Colorizer::new(syntax), pending);
@@ -8006,16 +8004,14 @@ fn write_split_result(
     let mut buf = Vec::new();
     let mut no_color_config = output_config.clone();
     no_color_config.use_color = false;
-    // The separator opens a file that is not the run's first, so the byte before it is no document's
-    // end and `-0`'s terminator is not to be guarded. JSON has no separator; every encoder but kyaml
-    // is `--no-doc` (see `run_yq`).
+    // The separator opens a file that is not the run's first. JSON has no separator; every
+    // encoder but kyaml is `--no-doc` (see `run_yq`).
     if first_in_doc && no_color_config.output_format == OutputFormat::Yaml {
         emit_yaml_doc_separator(
             &mut buf,
             &mut files.doc_streamed,
             true,
             no_color_config.no_doc,
-            Terminator::Newline,
         )?;
     }
     output_value(&mut buf, content, content_comments, &no_color_config, None)?;
@@ -16552,9 +16548,9 @@ fn strip_presentation_style_at_depth(
     }
 }
 
-/// Write the `---` document separator for fast-path YAML output (#175).
+/// Write the `---` document separator for YAML output (#175, #8512).
 ///
-/// yq separates YAML documents with `---` only between documents that produce
+/// yq separates YAML documents with `---\n` only between documents that produce
 /// output: never before the first, and never around a document whose query
 /// yields no results. `will_output` says whether the current document is about
 /// to emit anything; `streamed` records that an earlier document already did.
@@ -16565,73 +16561,19 @@ fn strip_presentation_style_at_depth(
 /// the DOM path (the eval-all loop further below) already respects
 /// `--no-doc`, but this macro-shared M2 path wrote `---` unconditionally.
 ///
-/// `terminator` (#1701 code review) says whether the *previous* document's
-/// own output already ended in a newline: only `Terminator::Newline` does.
-/// `-0` ends a document in `\0` instead, and this
-/// function used to assume a trailing `\n` unconditionally -- gluing `---`
-/// directly onto the prior document's own last byte with no boundary
-/// between them. Confirmed live: join-output (then a `succinctly yq` flag, since
-/// removed by #1731) on two YAML documents
-/// `a: 1`/`b: 2` produced `a: 1---\nb: 2`, which *reparses* as the single,
-/// silently corrupted document `{"a": "1---", "b": 2}` -- `-i` persists
-/// that corruption to disk. Inserting an explicit `\n` first whenever the
-/// terminator wasn't already one keeps `---` a valid, position-independent
-/// YAML document boundary regardless of which terminator style produced the
-/// document before it (this needed no divergence-registry entry: `-0`'s own
-/// glued-`---` case was verified byte-identical to real yq's own output for
-/// the same input, but real yq can't parse that output back either --
-/// ADR-0018's carve-out for reference output the tool can't itself read
-/// back applies, so fixing it here isn't a fidelity violation).
+/// No extra line break is inserted ahead of `---` under `-0` (#8512): yq writes
+/// `---\n` directly after the previous document's NUL terminator (`a: 1\0---\nb: 2\0`).
 fn emit_yaml_doc_separator<W: std::io::Write>(
     writer: &mut W,
     streamed: &mut bool,
     will_output: bool,
     no_doc: bool,
-    terminator: Terminator,
 ) -> std::io::Result<()> {
     if *streamed && will_output && !no_doc {
-        write_doc_separator_marker(writer, terminator)?;
+        writeln!(writer, "---")?;
     }
     *streamed |= will_output;
     Ok(())
-}
-
-/// Writes a `\n` iff `terminator` isn't already one -- the shared guard
-/// behind every `---`/front-matter-fence write in this file (#1701 code
-/// review): each one used to assume the byte immediately before it was
-/// already a newline (true for the default terminator, false for
-/// `-0`), gluing the marker directly onto the previous
-/// document's own last byte and corrupting it on reparse. Called
-/// immediately before every such write, never after -- so it composes with
-/// whichever exact trailing form (`writeln!(..., "---")`, a bare
-/// `write_all(b"---")` followed by the caller's own line-ending logic, etc.)
-/// that call site already used.
-fn write_doc_marker_newline_guard<W: std::io::Write>(
-    writer: &mut W,
-    terminator: Terminator,
-) -> std::io::Result<()> {
-    if !matches!(terminator, Terminator::Newline) {
-        writer.write_all(b"\n")?;
-    }
-    Ok(())
-}
-
-/// `write_doc_marker_newline_guard` immediately followed by the `---`
-/// separator itself -- the pairing every ordinary (non-front-matter-fence)
-/// `---` write in this file needs. Folded into one call after review found
-/// the two-line pair repeated verbatim at every such site: each repeat was
-/// itself a chance for a future writer to add a 6th and forget the guard,
-/// which is exactly how #1701 needed four separate review rounds to find
-/// every site that had. The two front-matter fence sites don't use this --
-/// they follow the guard with `extend_from_slice`/`write_all` of `---` plus
-/// a caller-supplied line ending and body bytes, not a bare `---`+`\n`, so
-/// they call `write_doc_marker_newline_guard` directly instead.
-fn write_doc_separator_marker<W: std::io::Write>(
-    writer: &mut W,
-    terminator: Terminator,
-) -> std::io::Result<()> {
-    write_doc_marker_newline_guard(writer, terminator)?;
-    writeln!(writer, "---")
 }
 
 /// State for tracking split_doc output separators.
@@ -16663,12 +16605,6 @@ impl SplitDocState {
     /// live that a `split_doc`-tagged result whose value contains an
     /// embedded NUL left a dangling `---` for content that was never
     /// actually emitted.
-    ///
-    /// Same `---`-must-start-on-its-own-line fix as `emit_yaml_doc_separator`
-    /// (#1701 code review) for the eager case: the previous document's own
-    /// terminator might have been `\0`/nothing rather than `\n`, and gluing
-    /// `---` directly onto that document's last byte corrupts it on
-    /// reparse.
     fn write_separator<W: Write>(
         &mut self,
         writer: &mut W,
@@ -16684,7 +16620,7 @@ impl SplitDocState {
             }));
         }
         if self.any_output {
-            write_doc_separator_marker(writer, terminator_from_config(config))?;
+            writeln!(writer, "---")?;
         }
         self.any_output = true;
         Ok(None)
@@ -16737,26 +16673,23 @@ fn reject_nul_output(rendered: &str, config: &OutputConfig) -> Result<()> {
 
 /// Writes a pending `---` document separator, once its caller's own
 /// [`reject_nul_output`] check has already passed (#1709 code review):
-/// every `output_value` call site that precedes it with an eager
-/// `write_doc_separator_marker` call has the identical bug the M2 path's
-/// own `PendingSeparator` was built to close -- a document whose first
-/// result fails the NUL check still leaves its separator already on the
-/// writer. `None` for a call site with no separator concept of its own
-/// (most of `output_value`'s callers -- `-n`, `--raw-input`, `--slurp`,
-/// `--split-exp`, ...), matching `DocSeparatorArgs`'s own YAML-only use in
-/// `stream_maybe_colored`.
+/// every `output_value` call site that precedes it with an eager `---` write
+/// has the identical bug the M2 path's own `PendingSeparator` was built to
+/// close -- a document whose first result fails the NUL check still leaves
+/// its separator already on the writer. `None` for a call site with no
+/// separator concept of its own (most of `output_value`'s callers -- `-n`,
+/// `--raw-input`, `--slurp`, `--split-exp`, ...), matching
+/// `DocSeparatorArgs`'s own YAML-only use in `stream_maybe_colored`.
 fn write_pending_separator<W: Write>(
     writer: &mut W,
     separator: Option<DocSeparatorArgs<'_>>,
-    terminator: Terminator,
 ) -> Result<()> {
     if let Some(sep) = separator {
-        // Reuses the same guard/write/set-flag logic every other terminator
-        // mode's separator goes through, rather than hand-duplicating it
-        // here (#1709 code review) -- `true` for `will_output` since
+        // Reuses the same write/set-flag logic every other separator path goes
+        // through (#1709 code review) -- `true` for `will_output` since
         // reaching this point already means this result survived
         // `output_value`'s own NUL check.
-        emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc, terminator)?;
+        emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc)?;
     }
     Ok(())
 }
@@ -16797,7 +16730,7 @@ fn write_result<W: Write>(
                 s
             };
             reject_nul_output(s, config)?;
-            write_pending_separator(writer, separator, terminator_from_config(config))?;
+            write_pending_separator(writer, separator)?;
             write!(writer, "{s}")?;
             write_terminator(writer, config)?;
             return Ok(());
@@ -16812,7 +16745,7 @@ fn write_result<W: Write>(
                     || succinctly::yaml::is_spelled_int(literal)
                     || succinctly::yaml::NONFINITE_LITERALS.contains(&&**literal)
                 {
-                    write_pending_separator(writer, separator, terminator_from_config(config))?;
+                    write_pending_separator(writer, separator)?;
                     write!(writer, "{literal}")?;
                     write_terminator(writer, config)?;
                     return Ok(());
@@ -16822,7 +16755,7 @@ fn write_result<W: Write>(
             // (`-r -o=json '1 / 0'` is `+Inf`) where the JSON writer has none.
             if let OwnedValue::Float(f) = value {
                 if !f.is_finite() {
-                    write_pending_separator(writer, separator, terminator_from_config(config))?;
+                    write_pending_separator(writer, separator)?;
                     write!(writer, "{}", OwnedValue::go_non_finite_float_text(*f))?;
                     write_terminator(writer, config)?;
                     return Ok(());
@@ -17027,7 +16960,7 @@ fn write_result<W: Write>(
         for part in [&leading, &body, &trailing] {
             reject_nul_output(part, config)?;
         }
-        write_pending_separator(writer, separator, terminator_from_config(config))?;
+        write_pending_separator(writer, separator)?;
         if config.use_color {
             // No boundary here -- `write_terminator` below writes directly
             // to `writer`, after the colored text (#1708).
@@ -17116,7 +17049,7 @@ fn write_result<W: Write>(
         }
     }
     reject_nul_output(&json_str, config)?;
-    write_pending_separator(writer, separator, terminator_from_config(config))?;
+    write_pending_separator(writer, separator)?;
     if config.use_color {
         write!(
             writer,
@@ -21351,11 +21284,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // `---` BETWEEN results (not before the first) -- deliberately
                 // different from --slurp's no-separator convention, since
                 // eval-all is explicitly a multi-document-stream feature (#715).
-                // Same `---`-must-start-on-its-own-line fix as
-                // `emit_yaml_doc_separator`/`SplitDocState::write_separator`
-                // (#1701 code review): the previous result's own
-                // `write_terminator` call (inside `output_value` below)
-                // might have written `\0`/nothing rather than `\n`.
                 //
                 // Skipped under `-0` (#1709 code review): a NUL-checked
                 // result can still fail `output_value`'s own check, and
@@ -21364,7 +21292,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // class the M2 streaming path's `PendingSeparator` exists
                 // to close. `output_value` writes it lazily instead, below,
                 // once its own check has passed.
-                write_doc_separator_marker(&mut writer, terminator_from_config(&output_config))?;
+                writeln!(writer, "---")?;
                 None
             } else {
                 (wants_doc_separator && output_config.nul_output).then_some(DocSeparatorArgs {
@@ -22370,14 +22298,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         // survive `output_value`'s NUL check.
                         let defer_to_nul_check = wants_doc_separator && output_config.nul_output;
                         if wants_doc_separator && !output_config.nul_output {
-                            // #1701 code review: same fix as
-                            // `emit_yaml_doc_separator` -- the previous
-                            // document's own terminator might not have been
-                            // `\n`.
-                            write_doc_separator_marker(
-                                &mut buf_writer,
-                                terminator_from_config(&output_config),
-                            )?;
+                            writeln!(buf_writer, "---")?;
                         }
                         if !defer_to_nul_check {
                             doc_had_output = true;
@@ -22414,22 +22335,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
 
             // An empty body is a front matter that nothing closes: the closing line is never empty.
             if let Some(body) = front_matter_body.as_ref().filter(|body| !body.is_empty()) {
-                // #1701 code review round 4: same fix as every other `---`
-                // writer -- but gated on `any_real_output`, not applied
-                // unconditionally: `output_buffer` at this point holds only
-                // the opening fence's own hardcoded (always-`\n`-terminated)
-                // `writeln!` when no document produced real output (e.g. a
-                // halt before evaluating anything), and the guard would
-                // insert a spurious leading blank line there instead of
-                // fixing anything -- it's only the *document content*
-                // `output_value` wrote, subject to `-0`,
-                // that can need it.
-                if any_real_output {
-                    write_doc_marker_newline_guard(
-                        &mut output_buffer,
-                        terminator_from_config(&output_config),
-                    )?;
-                }
                 // The body starts with the closing line, written as the input had it (#6910).
                 output_buffer.extend_from_slice(body);
             }
@@ -22640,13 +22545,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 output_basis_format(&args, &input_files, source_format),
             );
 
-            // Tracks "did this file's own document loop write any real
-            // output" (#1701 code review round 4), separately from
-            // `any_yaml_doc_output` above (invocation-wide, drives the
-            // *inter-document* `---` decision, not this file's closing
-            // front-matter fence) -- mirrors the `--inplace` path's own
-            // `any_real_output`.
-            let mut any_output_this_file = false;
             for results in doc_results {
                 // Add document separator in YAML mode for multi-doc,
                 // between YAML-resolved documents only, not before the
@@ -22676,13 +22574,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // `output_value`'s NUL check.
                 let defer_to_nul_check = wants_doc_separator && file_output_config.nul_output;
                 if wants_doc_separator && !file_output_config.nul_output {
-                    // #1701 code review: same fix as
-                    // `emit_yaml_doc_separator` -- the previous document's
-                    // own terminator might not have been `\n`.
-                    write_doc_separator_marker(
-                        &mut writer,
-                        terminator_from_config(&file_output_config),
-                    )?;
+                    writeln!(writer, "---")?;
                 }
                 if file_output_config.output_format == OutputFormat::Yaml && !defer_to_nul_check {
                     any_yaml_doc_output = true;
@@ -22732,23 +22624,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         separator,
                     )?;
                     first_result_in_doc = false;
-                    any_output_this_file = true;
                 }
             }
             if let Some(body) = front_matter_body.filter(|body| !body.is_empty()) {
                 let line_ending = front_matter::body_line_ending(body);
-                // #1701 code review round 4: same fix as the `--inplace`
-                // path's closing fence -- gated on whether this file's
-                // document loop actually wrote anything (subject to
-                // `-0`), not applied unconditionally: with
-                // zero real output, `writer` at this point holds only the
-                // opening fence's own always-`\n`-terminated `writeln!`.
-                if any_output_this_file {
-                    write_doc_marker_newline_guard(
-                        &mut writer,
-                        terminator_from_config(&file_output_config),
-                    )?;
-                }
                 // The body starts with the closing line, written as the input had it (#6910).
                 writer.write_all(body)?;
                 // A body with no trailing line break would otherwise run
@@ -23668,8 +23547,8 @@ mod tests {
         for (use_color, terminator, expected_sep) in [
             (false, Terminator::Newline, "---\n"),
             (true, Terminator::Newline, "---\n"),
-            (false, Terminator::Nul, "\n---\n"),
-            (true, Terminator::Nul, "\n---\n"),
+            (false, Terminator::Nul, "---\n"),
+            (true, Terminator::Nul, "---\n"),
         ] {
             // A render that writes nothing (or only empty strings) emits no separator and leaves
             // `doc_streamed` unchanged whether it started `true` or `false`.
