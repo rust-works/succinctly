@@ -11472,13 +11472,18 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 } else {
                     let from = last_end as usize;
                     let mut end = self.blank_lines_end(from, pos);
-                    // An anchor or tag on a line ahead of the node ends the blank lines under the
-                    // block: its own line is not one of them (#8635).
+                    // An anchor, tag, directive, or document marker (`---`/`...`) on a line ahead
+                    // of the node ends the blank lines under the block: its own line is not a
+                    // blank line (#8635, #8788).
                     if let Some(at) = self.text[from..end]
                         .iter()
                         .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
                     {
-                        if matches!(self.text[from + at], b'&' | b'!') {
+                        let rest = &self.text[from + at..end];
+                        if matches!(rest[0], b'&' | b'!' | b'%')
+                            || rest.starts_with(b"---")
+                            || rest.starts_with(b"...")
+                        {
                             end = from + at;
                         }
                     }

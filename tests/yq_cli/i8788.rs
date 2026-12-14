@@ -86,6 +86,16 @@ fn comments_across_later_markers_replace_foot_and_empty_marker_comments_stay_878
             "a: 1\nz: 1\n---\nz: 1\n# f\n---\n# g\nb: 2\nz: 1\n",
         ),
         (
+            "a: 1\n# f\n...\n# g\n---\n\nb: 2\n",
+            ".z = 1",
+            "a: 1\nz: 1\n# f\n---\n# g\nb: 2\nz: 1\n",
+        ),
+        (
+            "a: 1\n...\n# g\n%YAML 1.1\n---\nb: 2\n",
+            ".z = 1",
+            "a: 1\nz: 1\n---\n# g\nb: 2\nz: 1\n",
+        ),
+        (
             "a: 1\n---\nnull\n# f\n...\n---\n# g\n",
             ".z = 1",
             "a: 1\nz: 1\n---\nz: 1\n# f\n---\nz: 1\n# g\n",
@@ -111,6 +121,11 @@ fn comments_across_later_markers_replace_foot_and_empty_marker_comments_stay_878
             "a: 1\n...\n# g\n...\n---\nb: 2\n",
             ".",
             "a: 1\n---\n# g\nb: 2\n",
+        ),
+        (
+            "a: 1\n...\n# g\n...\n---\nb: 2\n",
+            ".z = 1",
+            "a: 1\nz: 1\n---\n# g\nb: 2\nz: 1\n",
         ),
         (
             "a: 1\n---\nnull\n# f\n---\n# g\n\nb: 2\n",
