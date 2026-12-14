@@ -11379,9 +11379,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         let mut has_foldable_merge = false;
         let mut locals_before: BTreeSet<String> = BTreeSet::new();
 
-        fn alias_target_mapping<'a, W: AsRef<[u64]>>(
-            cursor: YamlCursor<'a, W>,
-        ) -> Option<(String, YamlCursor<'a, W>)> {
+        fn alias_target_mapping<W: AsRef<[u64]>>(
+            cursor: YamlCursor<'_, W>,
+        ) -> Option<(String, YamlCursor<'_, W>)> {
             if !cursor.is_alias() {
                 return None;
             }

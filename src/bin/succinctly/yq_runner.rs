@@ -30,10 +30,9 @@ use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
-    sync_aliased_paths, sync_merged_mappings, sync_merged_members, ArithOp, AssignOp, Builtin,
-    DefScope, EvalError, Expr, FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr,
-    ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
-    YqSemantics,
+    sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
+    FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey, ObjectMap,
+    OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -8241,13 +8240,16 @@ fn enforce_anchor_soundness_printed(
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
 ) {
-    let merges = enforce_anchor_soundness_from(value, comments, sort_keys, origin);
-    if merges.is_empty() {
-        return;
+    let merges = enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
+    if !merges.is_empty() {
+        splice_unresolved_merges(value, comments, &merges);
+        // The splice moves members, so an alias inside one may now come before its anchor.
+        enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
     }
-    splice_unresolved_merges(value, comments, &merges);
-    // The splice moves members, so an alias inside one may now come before its anchor.
-    enforce_anchor_soundness_from(value, comments, sort_keys, origin);
+    // #8721: validate recorded `<<: *anchor` merges AFTER any `#8502` merge splicing so a mapping
+    // whose copied `"<<"` key just got spliced into its members keeps its merge record and folds
+    // against its surviving source anchor (e.g. `del(.base)` on `base -> mid -> a`).
+    validate_merge_records(value, comments, sort_keys);
 }
 
 /// Replace the `<<` entry of each mapping in `merges` by the members it names (#8502).
@@ -8364,6 +8366,22 @@ fn enforce_anchor_soundness_from(
     sort_keys: bool,
     origin: Option<&ReplayOrigin>,
 ) -> Vec<Vec<MetaPathStep>> {
+    let merges = enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
+    // #8721: validate any recorded `<<: *anchor` merges against the surviving `&anchor`
+    // declarations in exact emission order, marking sound ones for folding and clearing any that
+    // fail order, both-directions value equality, or pre-merge shadow checks.
+    validate_merge_records(value, comments, sort_keys);
+    merges
+}
+
+/// Alias-mark soundness half of [`enforce_anchor_soundness_from`], run before
+/// [`validate_merge_records`] (and before/after [`splice_unresolved_merges`] on the printed route).
+fn enforce_anchor_soundness_aliases(
+    value: &OwnedValue,
+    comments: &mut CommentTree,
+    sort_keys: bool,
+    origin: Option<&ReplayOrigin>,
+) -> Vec<Vec<MetaPathStep>> {
     // Scoped so the scan's immutable borrow of `*comments` (and the anchor
     // names `declared` keys on, which live in it) has certainly ended
     // before the second pass takes a mutable one. The flagged paths borrow
@@ -8396,10 +8414,6 @@ fn enforce_anchor_soundness_from(
             node.clear_key_alias(key);
         }
     }
-    // #8721: validate any recorded `<<: *anchor` merges against the surviving `&anchor`
-    // declarations in exact emission order, marking sound ones for folding and clearing any that
-    // fail order, both-directions value equality, or pre-merge shadow checks.
-    validate_merge_records(value, comments, sort_keys);
     // #8502: the mappings whose `<<` (or an item of its sequence) lost its mark, deepest first.
     let mut merges: Vec<Vec<MetaPathStep>> = unresolvable
         .iter()
@@ -8471,7 +8485,7 @@ fn field_presentation_matches_anchor(
         }
         match v {
             OwnedValue::Object(map) => {
-                for (k, cv) in map.iter() {
+                for (k, cv) in map {
                     if !key_presentation_matches_anchor(yn, an, k) {
                         return false;
                     }
@@ -16460,11 +16474,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // fallback here would read stale positions and risk overwriting an item that shifted into an
     // anchor's old index.
     if !alias_rebased {
-        if let Some((pristine, groups, merged, merged_mappings)) = alias_sync_ctx {
+        if let Some((pristine, groups, merged, _)) = alias_sync_ctx {
             if let Ok(docs) = &mut docs {
                 for (value, _comments) in docs.iter_mut() {
                     sync_merged_members(value, pristine, merged);
-                    sync_merged_mappings(value, pristine, merged_mappings);
                     sync_aliased_paths(value, pristine, groups);
                 }
             }
@@ -18705,7 +18718,7 @@ fn collect_folded_emit_items<'a>(
 
     // Append any newly added local keys (e.g. `.y.new = 5`) or diverged overrides (e.g.
     // `.y |= . + {r: 3}`) after the recorded slots, matching yq.
-    for (k, v) in obj.iter() {
+    for (k, v) in obj {
         if !is_folded(k) && emitted_locals.insert(k.as_str()) {
             items.push(MappedEmitItem::Local(k, v));
         }

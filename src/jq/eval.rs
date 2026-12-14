@@ -2132,7 +2132,7 @@ pub mod alias_identity {
             for m in &self.merged {
                 if m.member
                     .split_last()
-                    .is_some_and(|(_, parent)| cleared_containers.iter().any(|c| *c == parent))
+                    .is_some_and(|(_, parent)| cleared_containers.contains(&parent))
                 {
                     continue;
                 }
@@ -2200,10 +2200,7 @@ pub mod alias_identity {
             }
             let mut new_mappings = vec_with_capacity(self.merged_mappings.len());
             for mm in &self.merged_mappings {
-                if cleared_containers
-                    .iter()
-                    .any(|c| *c == mm.mapping.as_slice())
-                {
+                if cleared_containers.contains(&mm.mapping.as_slice()) {
                     continue;
                 }
                 let Some(new_mapping) = rebase_path(&mm.mapping, ops) else {
@@ -110910,10 +110907,7 @@ fn reorder_merged_mappings(
     for _ in 0..mappings.len() {
         let mut round_changed = false;
         for mm in mappings {
-            if cleared_containers
-                .iter()
-                .any(|c| *c == mm.mapping.as_slice())
-            {
+            if cleared_containers.contains(&mm.mapping.as_slice()) {
                 continue;
             }
             let post_mapping_path: alloc::borrow::Cow<'_, [OwnedValue]> = match ops {
@@ -111566,7 +111560,7 @@ fn refresh_merged_members(
             {
                 continue;
             }
-            let mut holders: Vec<Vec<OwnedValue>> = Vec::new();
+            let mut holders: Vec<Option<Vec<OwnedValue>>> = Vec::new();
             for slot in &mm.slots {
                 let MergedSlot::Merge(sources) = slot else {
                     continue;
@@ -111577,9 +111571,13 @@ fn refresh_merged_members(
                             if src_obj.contains_key(k.as_str()) {
                                 let mut h = p.to_vec();
                                 h.push(OwnedValue::String(k.clone().into()));
-                                holders.push(h);
+                                holders.push(Some(h));
                             }
                         }
+                    } else if src.keys.contains(k) {
+                        // Whole source mapping was deleted (#8762): keep its slot as a detached
+                        // sentinel so a surviving earlier source does not become `write_home`.
+                        holders.push(None);
                     }
                 };
                 if mm.spec_mode {
@@ -111592,20 +111590,24 @@ fn refresh_merged_members(
                     }
                 }
             }
+            let mut member_path = mm.mapping.clone();
+            member_path.push(OwnedValue::String(k.clone().into()));
             let mut render_home = render_src.clone();
             render_home.push(OwnedValue::String(k.clone().into()));
             let write_home = if mm.spec_mode {
                 render_home.clone()
             } else {
-                holders
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| render_home.clone())
+                match holders.last() {
+                    Some(Some(h)) => h.clone(),
+                    Some(None) => member_path.clone(),
+                    None => render_home.clone(),
+                }
             };
-            let fallbacks: Vec<Vec<OwnedValue>> =
-                holders.into_iter().filter(|h| h != &render_home).collect();
-            let mut member_path = mm.mapping.clone();
-            member_path.push(OwnedValue::String(k.clone().into()));
+            let fallbacks: Vec<Vec<OwnedValue>> = holders
+                .into_iter()
+                .flatten()
+                .filter(|h| h != &render_home)
+                .collect();
             if let Some(existing) = merged.iter_mut().find(|m| m.member == member_path) {
                 existing.write_home = write_home;
                 existing.render_home = render_home;

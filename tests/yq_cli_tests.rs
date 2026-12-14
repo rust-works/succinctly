@@ -6208,7 +6208,7 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             SAME_SOURCE_REPEATED_COMPLEX,
             ".b.z = 1",
-            "a: &a\n  '': x\nb:\n  '': x\n  z: 1\n",
+            "a: &a\n  '': x\nb:\n  !!merge <<: [*a, *a, *a]\n  z: 1\n",
         ),
         (SAME_ALIAS_KEY_MERGED_AND_LOCAL, "[.b[]] | length", "1\n"),
         (
@@ -6263,7 +6263,7 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             TWO_SOURCES_SHARING_A_COMPLEX_KEY,
             ".b.z = 1",
-            "a: &a\n  '': x\nc: &c\n  '': w\nb:\n  '': x\n  z: 1\n",
+            "a: &a\n  '': x\nc: &c\n  '': w\nb:\n  !!merge <<: [*a, *c]\n  z: 1\n",
         ),
         (ORDINARY, "[.b[]] | length", "3\n"),
         // yq lists `<<`, `p`, `r` here (#4954); `p` is replaced by an own key after the merge, so
@@ -6279,8 +6279,9 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
         (
             GENUINE_EMPTY,
             ".b.z = 1",
-            // The source quoted the empty key, so a write keeps it as `""` (#3601), as yq does.
-            "a: &a\n  \"\": 1\nb:\n  \"\": 2\n  z: 1\n",
+            // The source quoted the empty key, so a write keeps it as `""` (#3601) and preserves
+            // `!!merge <<: *a` (#8721), matching yq v4.53.3.
+            "a: &a\n  \"\": 1\nb:\n  !!merge <<: *a\n  \"\": 2\n  z: 1\n",
         ),
     ];
     for &(yaml, filter, expected) in rows {
