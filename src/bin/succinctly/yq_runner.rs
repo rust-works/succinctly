@@ -10801,6 +10801,107 @@ fn propagate_assign_alias_marks_with_dels(
     }
 }
 
+/// Whether `expr` contains an unconditional non-root self-deleting `Expr::Update` that
+/// [`collect_write_targets`] already records as `WriteKind::Del` (#8462).
+fn has_unconditional_self_deleting_update(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Update { path, filter }
+                if is_non_root_update_del_path(path) && is_self_deleting_update_filter(filter)
+        )
+    })
+}
+
+/// Replay runtime self-delete [`jq::RemovalOp`] batches from `with` / `|=` updates onto a
+/// cloned `(pristine_value, pristine_tree)` pair before positional [`reconcile_presentation`]
+/// runs (#8462), so surviving elements keep their exact comments, styles, anchors, and aliases.
+fn apply_self_delete_batches(
+    pristine_value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    batches: &[Vec<jq::RemovalOp>],
+) -> Option<(OwnedValue, CommentTree)> {
+    fn owned_path_to_path_steps(path: &[OwnedValue]) -> Option<Vec<PathStep>> {
+        path.iter()
+            .map(|step| match step {
+                OwnedValue::String(k) => Some(PathStep::Key(k.as_str().to_string())),
+                OwnedValue::Int(i) => (*i >= 0).then_some(PathStep::Index(*i)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let mut value = pristine_value.clone();
+    let mut tree = pristine_tree.clone();
+    for ops in batches {
+        let mut next = value.clone();
+        let mut targets = Vec::new();
+        for op in ops {
+            match op {
+                jq::RemovalOp::ArrayIndices(container, indices) => {
+                    let base = owned_path_to_path_steps(container)?;
+                    let OwnedValue::Array(arr) = read_owned_at(&next, &base)? else {
+                        return None;
+                    };
+                    let len = arr.len();
+                    if indices.iter().any(|&slot| slot >= len) {
+                        return None;
+                    }
+                    for &slot in indices.iter().rev() {
+                        let mut path = base.clone();
+                        path.push(PathStep::Index(slot as i64));
+                        del_owned_at(&mut next, &path)?;
+                    }
+                    for &slot in indices {
+                        let mut path = base.clone();
+                        path.push(PathStep::Index(slot as i64));
+                        targets.push(WriteTarget {
+                            path,
+                            kind: WriteKind::Del,
+                            fresh: false,
+                            copies: false,
+                            stage: 0,
+                            appends: false,
+                            literal_keys: None,
+                            spelled_keys: Vec::new(),
+                        });
+                    }
+                }
+                jq::RemovalOp::ObjectKeys(container, keys) => {
+                    let base = owned_path_to_path_steps(container)?;
+                    let OwnedValue::Object(map) = read_owned_at(&next, &base)? else {
+                        return None;
+                    };
+                    if keys.iter().any(|key| !map.contains_key(key.as_str())) {
+                        return None;
+                    }
+                    for key in keys {
+                        let mut path = base.clone();
+                        path.push(PathStep::Key(key.clone()));
+                        del_owned_at(&mut next, &path)?;
+                        targets.push(WriteTarget {
+                            path,
+                            kind: WriteKind::Del,
+                            fresh: false,
+                            copies: false,
+                            stage: 0,
+                            appends: false,
+                            literal_keys: None,
+                            spelled_keys: Vec::new(),
+                        });
+                    }
+                }
+                jq::RemovalOp::Root | jq::RemovalOp::MergeCleared(_) => return None,
+            }
+        }
+        if !targets.is_empty() {
+            tree = reconcile_presentation(&value, &tree, &next, &targets);
+            value = next;
+        }
+    }
+    Some((value, tree))
+}
+
 /// Restore anchor/alias marks on a positionally reconciled [`CommentTree`] when `alias_identity`
 /// rebased tracked groups past a non-static deletion (e.g.
 /// `with(.l[]; select(length == 3) | del(.[1:])) | .l[0][0] = 99`) that
@@ -17148,6 +17249,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #8137: only a filter that is one write and nothing else, so that the pristine node a key is
     // checked against is the node the write saw and nothing after it replaces or re-creates the key.
     let lone_write = is_lone_write(expr);
+    let self_del_batches: std::cell::RefCell<Vec<Vec<jq::RemovalOp>>> =
+        std::cell::RefCell::new(Vec::new());
+    let has_unconditional_self_del = has_unconditional_self_deleting_update(expr);
     let no_comments = |v: OwnedValue| {
         let mut comments =
             presentation_sync_ctx
@@ -17158,6 +17262,21 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     });
                     staged.set(staged.get() || by_stage.is_some());
                     by_stage.unwrap_or_else(|| {
+                        let batches = self_del_batches.borrow();
+                        if !batches.is_empty()
+                            && (write_targets.is_empty() || !has_unconditional_self_del)
+                        {
+                            if let Some((adj_val, adj_tree)) =
+                                apply_self_delete_batches(pristine, tree, &batches)
+                            {
+                                return reconcile_presentation(
+                                    &adj_val,
+                                    &adj_tree,
+                                    &v,
+                                    &write_targets,
+                                );
+                            }
+                        }
                         reconcile_presentation(pristine, tree, &v, &write_targets)
                     })
                 });
@@ -17399,10 +17518,15 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let cleared_merges;
     let mut docs = match comma_branches {
         None => {
+            let self_del_guard = presentation_sync_ctx
+                .is_some()
+                .then(jq::yq_self_delete_log::enter);
             let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
+            drop(self_del_guard);
             drop(alias_identity_guard.take());
             convert(sink, result)
         }
@@ -17410,11 +17534,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             // Each branch is evaluated and converted on its own: a node keeps the comments, style
             // and anchors its cursor carries, a computed value has none (#4856). An error anywhere
             // prints nothing, as for the whole query (#2392), and a `halt` keeps what came before.
+            let self_del_guard = presentation_sync_ctx
+                .is_some()
+                .then(jq::yq_self_delete_log::enter);
             let mut all: Vec<ResultWithComments> = Vec::new();
             let mut failed = false;
             for branch in branches {
+                let _ = jq::yq_self_delete_log::take();
                 let reports = sink.report_count();
                 let branch_result = eval_with_cursor_using::<YqSemantics, _>(branch, cursor);
+                *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
                 let converted = convert(sink, branch_result)?;
                 if sink.report_count() != reports {
                     failed = true;
@@ -17428,6 +17557,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            drop(self_del_guard);
             drop(alias_identity_guard.take());
             Ok(if failed { Vec::new() } else { all })
         }

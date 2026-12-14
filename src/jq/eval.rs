@@ -1601,6 +1601,121 @@ pub(crate) fn yq_update_target_is_alias_active() -> bool {
     yq_update_target_is_alias::active()
 }
 
+/// Records runtime self-delete [`RemovalOp`] batches performed by top-level yq `with` / `|=`
+/// updates (`with(.l[]; select(length == 3) | del(.[1:]))`) so CLI presentation reconciliation can
+/// replay exact deletions onto `(pristine_value, CommentTree)` before positional reconciliation
+/// when static stage replay cannot run (#8462).
+#[cfg(feature = "std")]
+pub mod yq_self_delete_log {
+    use super::RemovalOp;
+    use alloc::vec::Vec;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static SUSPENDED: Cell<u32> = const { Cell::new(0) };
+        static BATCHES: RefCell<Vec<Vec<RemovalOp>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[must_use]
+    pub struct Guard {
+        prev_active: bool,
+        prev_suspended: u32,
+        prev_batches: Vec<Vec<RemovalOp>>,
+    }
+
+    /// Install a fresh recording scope for one evaluation.
+    pub fn enter() -> Guard {
+        let prev_active = ACTIVE.with(|a| a.replace(true));
+        let prev_suspended = SUSPENDED.with(|s| s.replace(0));
+        let prev_batches = BATCHES.with(|b| core::mem::take(&mut *b.borrow_mut()));
+        Guard {
+            prev_active,
+            prev_suspended,
+            prev_batches,
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|a| a.set(self.prev_active));
+            SUSPENDED.with(|s| s.set(self.prev_suspended));
+            BATCHES.with(|b| *b.borrow_mut() = core::mem::take(&mut self.prev_batches));
+        }
+    }
+
+    /// Drain all batches recorded since [`enter`] (or the previous [`take`]).
+    pub fn take() -> Vec<Vec<RemovalOp>> {
+        if !ACTIVE.with(Cell::get) {
+            return Vec::new();
+        }
+        BATCHES.with(|b| core::mem::take(&mut *b.borrow_mut()))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_recording() -> bool {
+        ACTIVE.with(Cell::get) && SUSPENDED.with(Cell::get) == 0
+    }
+
+    pub(crate) fn record(ops: Vec<RemovalOp>) {
+        if is_recording() && !ops.is_empty() {
+            BATCHES.with(|b| b.borrow_mut().push(ops));
+        }
+    }
+
+    #[must_use]
+    pub(crate) struct SuspendGuard(bool);
+
+    /// Temporarily suspend recording inside a nested update body or isolated subexpression so
+    /// relative paths inside a child or RHS never pollute the document-root deletion log.
+    pub(crate) fn suspend() -> SuspendGuard {
+        let active = ACTIVE.with(Cell::get);
+        if active {
+            SUSPENDED.with(|s| s.set(s.get() + 1));
+        }
+        SuspendGuard(active)
+    }
+
+    impl Drop for SuspendGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                SUSPENDED.with(|s| s.set(s.get() - 1));
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub mod yq_self_delete_log {
+    use super::RemovalOp;
+    use alloc::vec::Vec;
+
+    #[must_use]
+    pub struct Guard;
+
+    pub fn enter() -> Guard {
+        Guard
+    }
+
+    pub fn take() -> Vec<Vec<RemovalOp>> {
+        Vec::new()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_recording() -> bool {
+        false
+    }
+
+    pub(crate) fn record(_ops: Vec<RemovalOp>) {}
+
+    #[must_use]
+    pub(crate) struct SuspendGuard;
+
+    pub(crate) fn suspend() -> SuspendGuard {
+        SuspendGuard
+    }
+}
+
 /// What #8059 knows of the one right side it may decide as written, that of the write in tail
 /// position of the whole program ([`yq_tail_write`]).
 ///
@@ -2076,7 +2191,7 @@ pub struct MergedMapping {
 /// it, so all ops in one batch commute independently.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
-pub(crate) enum RemovalOp {
+pub enum RemovalOp {
     /// The root document itself was deleted (`del(.)`, `delpaths([[]])`).
     Root,
     /// Mapping keys removed from the object at `container`.
@@ -30370,6 +30485,7 @@ fn builtin_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let cond_result = {
         let _iso = alias_identity::isolate_subexpr::<S>();
         let _scope = yq_as_source_scope::<S>();
+        let _suspend_log = (S::TAG == EvalTag::Yq).then(yq_self_delete_log::suspend);
         eval_single::<W, S>(cond, value.clone(), optional)
     };
     let mut already_emitted = false;
@@ -51194,8 +51310,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // of time and therefore always collects.
     let defer_deletes = S::TAG == EvalTag::Jq && paths.len() > 1;
     let mut deletes = DeferredUpdateDeletes::default();
-    let mut self_del_log =
-        (S::TAG == EvalTag::Yq && (paths.len() > 1 || pre.is_some())).then(DeleteRemovals::default);
+    let mut self_del_log = (S::TAG == EvalTag::Yq
+        && (paths.len() > 1 || pre.is_some() || yq_self_delete_log::is_recording()))
+    .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
     for idx in 0..paths.len() {
@@ -51215,6 +51332,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let target_is_alias = S::TAG == EvalTag::Yq && !root_path && target_was_alias[idx];
         let outcome = if let Some((prefix, tail)) = alias_slice {
             let _body = pre.is_some().then(alias_identity::enter_update_body);
+            let _suspend_log =
+                (S::TAG == EvalTag::Yq && !prefix.is_empty()).then(yq_self_delete_log::suspend);
             let _not_root = (S::TAG == EvalTag::Yq && !prefix.is_empty())
                 .then(|| yq_owned_at_doc_root::enter(false));
             let _not_alias = yq_update_target_is_alias::enter(false);
@@ -51257,6 +51376,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // comes after an earlier write (`(.a, .) |= f`) has a body whose paths are the
             // document's.
             let _body = (pre.is_some() && !root_path).then(alias_identity::enter_update_body);
+            let _suspend_log =
+                (S::TAG == EvalTag::Yq && !root_path).then(yq_self_delete_log::suspend);
             let _not_root =
                 (S::TAG == EvalTag::Yq && !root_path).then(|| yq_owned_at_doc_root::enter(false));
             let _target_alias = (S::TAG == EvalTag::Yq && !root_path)
@@ -51290,6 +51411,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 if let Some(log) = self_del_log.as_mut() {
                     if !log.ops.is_empty() {
                         let step_ops = core::mem::take(&mut log.ops);
+                        if yq_self_delete_log::is_recording() {
+                            yq_self_delete_log::record(step_ops.clone());
+                        }
                         if idx + 1 < paths.len() {
                             rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
                         }
@@ -51816,6 +51940,7 @@ fn collect_rhs_outputs<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let _iso = alias_identity::isolate_subexpr::<S>();
     let _scope = S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(yq_read_only_context::enter);
     let _write_rhs = yq_write_rhs::enter();
+    let _suspend_log = (S::TAG == EvalTag::Yq).then(yq_self_delete_log::suspend);
     // #2481: `eval_owned_input` round-trips the working copy through a
     // throwaway document, so a node's own *position* (`line`/`column`/
     // `style`) is not preserved across it -- which is why `rhs_document`

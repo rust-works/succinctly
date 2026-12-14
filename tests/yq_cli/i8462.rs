@@ -535,6 +535,27 @@ fn with_and_update_del_of_slice_removes_target_8462() -> Result<()> {
                 "a: &a [9]\nb: *a\nl:\n  - [1, 2]\n  - 0\n",
                 "a: &a [9]\nb: *a\nl:\n  - [1, 2]\n  - *a\n",
             ),
+            // Commented selective fan-out self-deletes preserve surviving elements' comments.
+            (
+                "with(.l[]; select(length == 3) | del(.[1:]))",
+                "l:\n  - [1, 2, 3] # first\n  - [4, 5] # second\n",
+                "l:\n  - [4, 5] # second\n",
+            ),
+            (
+                "with(.l[]; select(length == 3) | del(.[1:]))",
+                "l:\n  - [1, 2, 3] # first\n  - [4, 5] # second\n  - [6, 7, 8] # third\n  - [9] # fourth\n",
+                "l:\n  - [4, 5] # second\n  - [9] # fourth\n",
+            ),
+            (
+                "with(.l[]; select(length == 3) | del(.[1:])) | .l[0][0] = 99",
+                "l:\n  - [1, 2, 3] # first\n  - [4, 5] # second\n",
+                "l:\n  - [99, 5] # second\n",
+            ),
+            (
+                "with(.m[]; select(length == 3) | del(.[1:]))",
+                "# top\nm:\n  x: [1, 2, 3] # xline\n  # before y\n  y: [4, 5] # yline\n",
+                "# top\nm:\n  # before y\n  y: [4, 5] # yline\n",
+            ),
             // Partial fan-out and multi-path self-deletes record exact removals and rebase aliases.
             (
                 "with(.l[]; select(length == 3) | del(.[1:])) | .l[0][0] = 99",
