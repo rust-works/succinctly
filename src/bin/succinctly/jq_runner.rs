@@ -3729,15 +3729,21 @@ impl OutputConfig {
             "  ".to_string() // Default: 2 spaces
         };
 
-        // Priority is documented on `resolve_color`.
-        let color_output = crate::cli::env_config::resolve_color(
-            crate::cli::env_config::ColorChoice::from_flags(
-                args.monochrome_output,
-                args.color_output,
-            ),
-            crate::cli::env_config::no_color_from_env(),
-            std::io::stdout().is_terminal(),
+        // Priority is documented on `resolve_color`. Avoid `NO_COLOR` lookup and
+        // `isatty(stdout)` when `-M` or `-C` explicitly decides color output.
+        let color_choice = crate::cli::env_config::ColorChoice::from_flags(
+            args.monochrome_output,
+            args.color_output,
         );
+        let color_output = match color_choice {
+            crate::cli::env_config::ColorChoice::Never => false,
+            crate::cli::env_config::ColorChoice::Always => true,
+            crate::cli::env_config::ColorChoice::Auto => crate::cli::env_config::resolve_color(
+                color_choice,
+                crate::cli::env_config::no_color_from_env(),
+                std::io::stdout().is_terminal(),
+            ),
+        };
 
         // Get color scheme from JQ_COLORS env var (or defaults)
         let color_scheme = ColorScheme::from_env();
@@ -5514,11 +5520,14 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
 
     // jq's `main.c` takes `.` for a missing program unless standard input and output are both
     // terminals, where it prints its usage and exits 2 instead of waiting for input there (#7462).
-    if no_program_is_a_usage_error(
-        args.filter.is_some() || args.program_file.is_some(),
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-    ) {
+    // Short-circuit before calling `is_terminal()` when a program is already provided.
+    if !(args.filter.is_some() || args.program_file.is_some())
+        && no_program_is_a_usage_error(
+            false,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+    {
         eprint!("{}", jq_short_usage());
         return Ok(exit_codes::USAGE_ERROR);
     }
@@ -5668,19 +5677,24 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     // names one slot that those keys read, and a substituted literal would stand in its place
     // (`--arg x o '. as {a: $x, ($x): $v} ?// $z | $v'` read `"o"`, where jq reads the `.a` the
     // pattern stored). Bound, the name is a variable the call machine's router sees and binds.
-    let slot_names = jq::path_mode::alternation_slot_names(&expr);
-    let (bound, all_vars): (Vec<_>, Vec<_>) = all_vars
-        .into_iter()
-        .partition(|(name, _)| slot_names.iter().any(|slot| slot == name));
-    let mut expr = jq::substitute_named_args(&expr, all_vars);
-    for (name, value) in bound.into_iter().rev() {
-        let literal = jq::substitute_vars(&jq::Expr::Var(name.to_string()), [(name, value)]);
-        expr = jq::Expr::As {
-            expr: Box::new(literal),
-            var: name.to_string(),
-            body: Box::new(expr),
-        };
-    }
+    let mut expr = if all_vars.is_empty() {
+        expr
+    } else {
+        let slot_names = jq::path_mode::alternation_slot_names(&expr);
+        let (bound, all_vars): (Vec<_>, Vec<_>) = all_vars
+            .into_iter()
+            .partition(|(name, _)| slot_names.iter().any(|slot| slot == name));
+        let mut expr = jq::substitute_named_args(&expr, all_vars);
+        for (name, value) in bound.into_iter().rev() {
+            let literal = jq::substitute_vars(&jq::Expr::Var(name.to_string()), [(name, value)]);
+            expr = jq::Expr::As {
+                expr: Box::new(literal),
+                var: name.to_string(),
+                body: Box::new(expr),
+            };
+        }
+        expr
+    };
 
     // #1473: resolve every function call against the `def`s, parameters and
     // builtins in scope at its position, exactly as real jq's compiler does —
@@ -5772,6 +5786,12 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     PROGRAM_READS_INPUTS.with(|reads| reads.set(program_reads_inputs));
     PROGRAM_PULLS_INPUTS.with(|pulls| pulls.set(jq::walk::pulls_inputs(&expr)));
     PROGRAM_HALTS.with(|halts| halts.set(jq::walk::can_halt(&expr)));
+    let uses_cursor_metadata = jq::walk::uses_cursor_metadata_builtins(&expr);
+    let owned_input_route = if uses_cursor_metadata {
+        OwnedRoute::Off
+    } else {
+        OwnedRoute::Always
+    };
     // #7859: whether a construction's argument may have an effect is a property of the program
     // text, asked here once for the whole run instead of per record of every construction.
     let _program_effects = jq::enter_program_effects_scope(&expr);
@@ -6027,13 +6047,17 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                     // each output must reach stdout before the next one is
                     // evaluated, or a mid-stream `debug`/`stderr`/`error`
                     // side effect lands ahead of output that preceded it.
-                    evaluate_input_streaming(
+                    // The row is already an OwnedValue array with no JSON
+                    // source text, so evaluate it directly on the owned route
+                    // instead of serializing to JSON and building a JsonIndex.
+                    evaluate_input_streaming_via(
                         &row_value,
                         &expr,
                         &context,
                         &at,
                         &mut sink,
                         &output_config,
+                        owned_input_route,
                         &mut |sink, result| {
                             had_output = true;
                             let stop = route_write_error(
@@ -7164,7 +7188,44 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
             std::mem::forget(raw_inputs);
         }
     }
-    if !lazy_path_taken || seq_tail_handed_on {
+    if !lazy_path_taken && args.null_input && !uses_input_builtins && !seq_tail_handed_on {
+        // Plain `-n` without `input`/`inputs`: evaluate directly on `OwnedValue::Null`
+        // via the owned route, avoiding `get_inputs`, `Box<dyn Iterator>`, `"null"` JSON
+        // serialization, and `JsonIndex::build`.
+        jq::cli_context::set_input_names(vec![None]);
+        jq::cli_context::set_current_source(None);
+        if finished.next_input(args.on_error, &mut sink, &mut had_output, &mut last_output) {
+            let at = ErrorAt::Fixed(InputLocation::unknown());
+            evaluate_input_streaming_via(
+                &OwnedValue::Null,
+                &expr,
+                &context,
+                &at,
+                &mut sink,
+                &output_config,
+                owned_input_route,
+                &mut |sink, result| {
+                    had_output = true;
+                    let stop = route_write_error(
+                        sink,
+                        &mut out,
+                        || at.resolve(),
+                        |o| write_output_owned_value(o, &result, &output_config),
+                    )?;
+                    if !stop {
+                        observe_exit_status(args.exit_status, &mut last_output, || {
+                            result.is_truthy()
+                        });
+                    }
+                    Ok(!stop)
+                },
+            )?;
+            if let Some(code) = sink.halted() {
+                out.flush()?;
+                return Ok(halt_exit_code(code, open_failed));
+            }
+        }
+    } else if !lazy_path_taken || seq_tail_handed_on {
         // The materializing path: reads every document up front into a
         // `Vec<OwnedValue>`, which is what the input-builtin queue below needs
         // to seed from and what `-R`/`--seq`/DSV input need in order to
@@ -7325,13 +7386,14 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 // not `<unknown>` (#1309, item 5).
                 // Streaming, not collect-then-write (#1653) -- see
                 // `evaluate_input_streaming`.
-                evaluate_input_streaming(
+                evaluate_input_streaming_via(
                     &OwnedValue::Null,
                     &expr,
                     &context,
                     &ErrorAt::Live(&locations),
                     &mut sink,
                     &output_config,
+                    owned_input_route,
                     &mut |sink, result| {
                         had_output = true;
                         let stop = route_write_error(
@@ -21673,6 +21735,7 @@ fn is_identity_filter(expr: &jq::Expr) -> bool {
     }
 }
 
+#[cfg(test)]
 fn evaluate_input_streaming(
     input: &OwnedValue,
     expr: &jq::Expr,

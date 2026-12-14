@@ -2787,6 +2787,8 @@ fn try_parse_jq_fast(argv: &[std::ffi::OsString]) -> Option<JqCommand> {
     };
 
     let mut options_ended = false;
+    let mut bound_names: Vec<String> = Vec::new();
+    let mut pending_argjson: Vec<usize> = Vec::new();
     let mut i = 1;
     while i < argv.len() {
         let word = argv[i].as_os_str();
@@ -2840,6 +2842,36 @@ fn try_parse_jq_fast(argv: &[std::ffi::OsString]) -> Option<JqCommand> {
                     cmd.compact_output = false;
                     cmd.tab = false;
                 }
+                "arg" => {
+                    let name = argv.get(i)?;
+                    let val = argv.get(i + 1)?;
+                    i += 2;
+                    let name_text = jq_word_text(name.as_os_str());
+                    let val_text = jq_word_text(val.as_os_str());
+                    if !bound_names.iter().any(|b| b == &name_text) {
+                        bound_names.push(name_text.clone());
+                    }
+                    cmd.named_order.push(jq_runner::NamedFlag::Arg);
+                    cmd.arg.push(name_text);
+                    cmd.arg.push(val_text);
+                }
+                "argjson" => {
+                    let name = argv.get(i)?;
+                    let val_idx = i + 1;
+                    let val = argv.get(val_idx)?;
+                    i += 2;
+                    let name_text = jq_word_text(name.as_os_str());
+                    if !bound_names.iter().any(|b| b == &name_text) {
+                        // Defer `check_argjson` until all of `argv` is accepted so a later
+                        // fallback to `read_jq_argv` never parses the same `--argjson` twice (#7881).
+                        pending_argjson.push(val_idx);
+                        bound_names.push(name_text.clone());
+                    }
+                    let val_text = jq_word_text(val.as_os_str());
+                    cmd.named_order.push(jq_runner::NamedFlag::ArgJson);
+                    cmd.argjson.push(name_text);
+                    cmd.argjson.push(val_text);
+                }
                 "from-file" => cmd.from_file = true,
                 "seq" => cmd.seq = true,
                 "stream" => cmd.stream = true,
@@ -2873,6 +2905,17 @@ fn try_parse_jq_fast(argv: &[std::ffi::OsString]) -> Option<JqCommand> {
                 _ => return None,
             }
         }
+    }
+    for val_idx in pending_argjson {
+        if !cmd
+            .checked_json
+            .check_argjson(argv[val_idx].as_os_str(), val_idx)
+        {
+            return None;
+        }
+    }
+    if cmd.checked_json.kept_any() {
+        cmd.checked_json.set_words(argv.to_vec());
     }
     Some(cmd)
 }
@@ -2932,6 +2975,10 @@ fn try_fast_jq_on_main_thread() -> Option<Result<()>> {
         || args.seq
         || args.validate
         || args.input_dsv.is_some()
+        || args
+            .argjson
+            .iter()
+            .any(|v| v.len() > MAX_MAIN_THREAD_FILE_BYTES as usize)
     {
         return None;
     }
@@ -2956,7 +3003,7 @@ fn try_fast_jq_on_main_thread() -> Option<Result<()>> {
         }
     }
 
-    let stack = main_thread_stack::available()?;
+    let stack = main_thread_stack::available_fast()?;
     if stack < 4 * 1024 * 1024 {
         return None;
     }
@@ -5311,6 +5358,35 @@ mod jq_startup_fast_path_tests {
         assert_eq!(cmd3.indent, Some(3));
         assert!(!cmd3.compact_output && !cmd3.tab);
         assert_eq!(cmd3.filter.as_deref(), Some(std::ffi::OsStr::new("-1")));
+        let cmd4 = fast(&[
+            "jq",
+            "--arg",
+            "x",
+            "hello",
+            "--argjson",
+            "n",
+            "42",
+            "--argjson",
+            "x",
+            "not-json-but-ignored-duplicate",
+            "-nc",
+            "[$x, $n]",
+        ])
+        .expect("--arg and --argjson succeed on fast path");
+        assert_eq!(cmd4.arg, vec!["x", "hello"]);
+        assert_eq!(
+            cmd4.argjson,
+            vec!["n", "42", "x", "not-json-but-ignored-duplicate"]
+        );
+        assert_eq!(
+            cmd4.named_order,
+            vec![
+                super::jq_runner::NamedFlag::Arg,
+                super::jq_runner::NamedFlag::ArgJson,
+                super::jq_runner::NamedFlag::ArgJson,
+            ]
+        );
+        assert!(cmd4.checked_json.kept_any());
     }
 
     #[test]
@@ -5320,7 +5396,9 @@ mod jq_startup_fast_path_tests {
             &["jq", "-h"][..],
             &["jq", "-V"][..],
             &["jq", "--version"][..],
-            &["jq", "--arg", "x", "1", "."][..],
+            &["jq", "--arg", "x"][..],
+            &["jq", "--argjson", "x", "{bad", "."][..],
+            &["jq", "--slurpfile", "x", "a.json", "."][..],
             &["jq", "-L", "lib", "."][..],
             &["jq", "--indent", "99", "."][..],
             &["jq", "--indent"][..],

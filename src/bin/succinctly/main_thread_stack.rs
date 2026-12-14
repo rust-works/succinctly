@@ -20,6 +20,46 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MAIN_STACK_GOAL: usize = 64 * 1024 * 1024;
 
+/// Fast conservative lower bound on the main thread's available stack for
+/// [`super::try_fast_jq_on_main_thread`], avoiding `pthread_getattr_np`'s
+/// `/proc/self/maps` open/read/parse on Linux when the soft `RLIMIT_STACK` is
+/// at least 8 MiB.
+///
+/// Linux `execve` caps `argv + env` at `RLIMIT_STACK / 4` (`fs/exec.c`), so at
+/// entry to `main` at least `3/4 * RLIMIT_STACK - 256 KiB` lies below the
+/// current frame without needing to inspect `/proc/self/maps` or call
+/// `setrlimit`. Small or `RLIM_INFINITY` limits fall back to [`available`].
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(test, not(debug_assertions))
+))]
+pub fn available_fast() -> Option<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes only into the `rlimit` it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) } == 0
+        && limit.rlim_cur != libc::RLIM_INFINITY
+        && limit.rlim_cur >= 8 * 1024 * 1024
+    {
+        let cur = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+        return Some((cur / 4).saturating_mul(3).saturating_sub(256 * 1024));
+    }
+    available()
+}
+
+/// Fast conservative lower bound on the main thread's available stack. On
+/// macOS `pthread_get_stackaddr_np`/`pthread_get_stacksize_np` are already
+/// in-process TLS reads with no syscalls.
+#[cfg(all(
+    not(any(target_os = "linux", target_os = "android")),
+    any(test, not(debug_assertions))
+))]
+pub fn available_fast() -> Option<usize> {
+    available()
+}
+
 /// How many bytes of stack lie below the caller on the main thread, or `None` where this platform
 /// cannot tell. Call it on the main thread only.
 pub fn available() -> Option<usize> {
@@ -100,4 +140,20 @@ fn lowest_address() -> Option<usize> {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 fn lowest_address() -> Option<usize> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{available, available_fast};
+
+    #[test]
+    fn available_fast_is_conservative_lower_bound() {
+        if let (Some(fast), Some(exact)) = (available_fast(), available()) {
+            assert!(fast > 0);
+            assert!(
+                fast <= exact,
+                "available_fast ({fast}) exceeded exact available ({exact})"
+            );
+        }
+    }
 }

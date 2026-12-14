@@ -553,8 +553,31 @@ pub(super) struct WindowedFile {
     /// How much of the front was validated before the file was read: a carry the file before
     /// validated whole ([`Place::carry_validated`]), or 0.
     front_validated: usize,
+    /// Resumable container-end scan across `read_more` iterations when a single
+    /// top-level `{...}` or `[...]` spans multiple windows: `(from, start, scanner)`.
+    /// Cleared whenever `drop_consumed` shifts `buf`.
+    pending_container: Option<(usize, usize, succinctly::json::light::ContainerEndScanner)>,
     #[cfg(test)]
     bytes_read: u64,
+}
+
+/// Hint sequential readahead to the kernel for regular files spanning multiple windows.
+#[allow(unsafe_code)]
+fn hint_sequential_read(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `posix_fadvise` is advisory and operates on the valid open descriptor.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `F_RDAHEAD` is advisory and operates on the valid open descriptor.
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1) };
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let _ = file;
 }
 
 impl WindowedFile {
@@ -566,6 +589,10 @@ impl WindowedFile {
 
     /// `file`, one of several read as one stream (#7024).
     pub(super) fn in_stream(file: Rc<File>, len: u64, block: usize, place: Place) -> Self {
+        let block = block.max(1);
+        if len >= (block as u64).saturating_mul(2) {
+            hint_sequential_read(&file);
+        }
         let carry_len = place.carry.len();
         let track_raw = place.hold_tail || carry_len > 0;
         let carry_validated = if place.carry_validated { carry_len } else { 0 };
@@ -574,7 +601,7 @@ impl WindowedFile {
             remaining: if len == 0 { u64::MAX } else { len },
             unknown_len: len == 0,
             stop_at_len: false,
-            block: block.max(1),
+            block,
             // The carry is on the front, unread as text: its lines are not searched for a break,
             // so the first region the text is judged in covers all of it.
             carry_raw: Vec::new(),
@@ -624,6 +651,7 @@ impl WindowedFile {
             tail_read_to: 0,
             open_check: None,
             front_validated: carry_validated,
+            pending_container: None,
             #[cfg(test)]
             bytes_read: 0,
         }
@@ -650,7 +678,6 @@ impl WindowedFile {
         }
         self.drop_consumed();
         let mut grow = self.block;
-        let mut first = true;
         // #7266: a pipe's probe that still holds bytes past the text handed out gives the window,
         // ending at its last line break within a block of what is validated, with no read onto it,
         // so a stream of lines never grows the probe's buffer. A window of the probe with no
@@ -684,10 +711,9 @@ impl WindowedFile {
             if from_front && self.validated == before && !self.eof {
                 // What is left of the probe is part of a line: the next read completes it.
                 in_front = false;
-                first = false;
                 continue;
             }
-            if !self.eof && self.validated == before && !first {
+            if !self.eof && self.validated == before && !from_front {
                 // No line break came with that read: the next asks for twice as much, so a file with
                 // few of them is read in a linear amount of work, and once that is several windows
                 // (it is one long document, or a file of one line) for all of what is left, as
@@ -699,25 +725,16 @@ impl WindowedFile {
                 };
                 continue;
             }
-            first = false;
             let from = self.skip;
             // #7750: a value the files before left open, still open after what this read added, is no
             // document yet, as the splitter would find of it from its first byte.
             let carried_open = self.carried_value_open(from);
-            #[cfg(test)]
-            if !carried_open {
-                self.split_bytes += self.validated - from;
-            }
-            let (mut values, split_error) = if carried_open {
-                (Vec::new(), Some(0))
+            let (mut values, mut split_error) = if carried_open {
+                self.pending_container = None;
+                (Vec::new(), Some(from))
             } else {
-                split_json_values(&self.buf[from..self.validated])
+                self.split_validated_from(from)
             };
-            for span in &mut values {
-                span.0 += from;
-                span.1 += from;
-            }
-            let mut split_error = split_error.map(|at| at + from);
             // The end of a file that another follows: a token still open there continues in the next
             // file (jq reads them as one stream, #4305), so it is not run, nor a fault, but handed on.
             let mut tail_start = None;
@@ -969,7 +986,86 @@ impl WindowedFile {
     /// #7260: the last window's text may be shared with the thread that certifies it ([`Self::held`]):
     /// it is the buffer again once the thread is done with it, and while it is not, what is kept goes
     /// to a buffer of its own, so no window is copied for the thread.
+    /// Split `self.buf[from..self.validated]` into absolute document spans and an
+    /// optional absolute error offset, resuming an in-progress top-level container
+    /// scan across window growths so a single multi-window JSON document is scanned
+    /// once instead of up to three times.
+    fn split_validated_from(&mut self, from: usize) -> (Vec<Span>, Option<usize>) {
+        use succinctly::json::light::{ContainerEndScanner, ContainerScan};
+
+        let validated = self.validated;
+        let text = &self.buf[..validated];
+        if let Some((saved_from, container_start, mut scanner)) = self.pending_container.take() {
+            if saved_from == from && container_start <= validated {
+                #[cfg(test)]
+                let prev = scanner.scanned_to();
+                let outcome = scanner.advance(text);
+                #[cfg(test)]
+                {
+                    self.split_bytes += validated.saturating_sub(prev);
+                }
+                match outcome {
+                    ContainerScan::Open | ContainerScan::Rejected => {
+                        self.pending_container = Some((saved_from, container_start, scanner));
+                        return (Vec::new(), Some(container_start));
+                    }
+                    ContainerScan::Closed(end) => {
+                        let (rest_vals, rest_err) = split_json_values(&text[end..validated]);
+                        let mut values = Vec::with_capacity(1 + rest_vals.len());
+                        values.push((container_start, end));
+                        for (s, e) in rest_vals {
+                            values.push((s + end, e + end));
+                        }
+                        return (values, rest_err.map(|at| at + end));
+                    }
+                }
+            }
+        }
+
+        // Skip leading JSON whitespace to see if the first token is a container.
+        let mut start = from;
+        while start < validated && matches!(text[start], b' ' | b'\t' | b'\n' | b'\r') {
+            start += 1;
+        }
+        if start < validated && matches!(text[start], b'{' | b'[') {
+            if let Some(mut scanner) = ContainerEndScanner::new(text[start], start) {
+                let outcome = scanner.advance(text);
+                #[cfg(test)]
+                {
+                    self.split_bytes += validated - from;
+                }
+                return match outcome {
+                    ContainerScan::Open | ContainerScan::Rejected => {
+                        self.pending_container = Some((from, start, scanner));
+                        (Vec::new(), Some(start))
+                    }
+                    ContainerScan::Closed(end) => {
+                        let (rest_vals, rest_err) = split_json_values(&text[end..validated]);
+                        let mut values = Vec::with_capacity(1 + rest_vals.len());
+                        values.push((start, end));
+                        for (s, e) in rest_vals {
+                            values.push((s + end, e + end));
+                        }
+                        (values, rest_err.map(|at| at + end))
+                    }
+                };
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.split_bytes += validated - from;
+        }
+        let (mut values, split_error) = split_json_values(&text[from..validated]);
+        for span in &mut values {
+            span.0 += from;
+            span.1 += from;
+        }
+        (values, split_error.map(|at| at + from))
+    }
+
     fn drop_consumed(&mut self) {
+        self.pending_container = None;
         let held = self.held.take();
         let (consumed, line_start, dropped) = {
             let text = held.as_deref().unwrap_or(&self.buf);
@@ -1145,9 +1241,16 @@ impl WindowedFile {
         } else {
             usize::try_from(self.remaining).map_or(n, |left| n.min(left))
         };
+        let reserve_exact = !self.unknown_len && (n as u64) == self.remaining;
         if n == 0 {
             self.eof = true;
-        } else if self.buf.try_reserve(n).is_err() {
+        } else if (if reserve_exact {
+            self.buf.try_reserve_exact(n)
+        } else {
+            self.buf.try_reserve(n)
+        })
+        .is_err()
+        {
             self.read_error = Some(io::Error::from(io::ErrorKind::OutOfMemory));
             self.eof = true;
         } else {
@@ -1181,17 +1284,39 @@ impl WindowedFile {
     /// one a writer appended to meanwhile is read on, a window at a time, to the end it has when the
     /// reads get there, as jq reads it.
     fn read_on_past_len(&mut self) {
-        match (&*self.file)
-            .take(self.block as u64)
-            .read_to_end(&mut self.buf)
-        {
-            Ok(read) => {
-                self.file_read += read as u64;
+        // Probe EOF into a stack buffer first so a file whose buffer is already at exact
+        // capacity does not trigger a 2x realloc+memcpy just to observe 0 bytes at EOF.
+        let mut probe = [0u8; 4096];
+        match (&*self.file).read(&mut probe) {
+            Ok(0) => {
+                self.eof = true;
+            }
+            Ok(first) => {
+                self.buf.extend_from_slice(&probe[..first]);
+                let mut total = first;
+                let more = self.block.saturating_sub(first);
+                if more > 0 {
+                    match (&*self.file).take(more as u64).read_to_end(&mut self.buf) {
+                        Ok(read) => total += read,
+                        // patchcov: coverage tolerate reason="untestable: a read that fails after the file opened"
+                        Err(error) => {
+                            self.file_read += total as u64;
+                            #[cfg(test)]
+                            {
+                                self.bytes_read += total as u64;
+                            }
+                            self.read_error = Some(error);
+                            self.eof = true;
+                            return;
+                        } // patchcov: coverage end
+                    }
+                }
+                self.file_read += total as u64;
                 #[cfg(test)]
                 {
-                    self.bytes_read += read as u64;
+                    self.bytes_read += total as u64;
                 }
-                if read < self.block {
+                if total < self.block {
                     self.eof = true;
                 }
             }
@@ -4488,7 +4613,11 @@ mod tests {
         assert_same(&small, block);
         let long = document(20 * block);
         assert!(long.len() > MAX_READ_WHOLE_WINDOWS * block);
-        assert!(read_on(&long) > long.len(), "grown by doubling");
+        assert_eq!(
+            read_on(&long),
+            long.len(),
+            "final read reserves exact remaining bytes"
+        );
         assert_same(&long, block);
     }
 

@@ -3462,99 +3462,175 @@ fn next_string_special<const PREFIX: usize>(bytes: &[u8], i: usize) -> usize {
 /// bits masked off, so nothing past `bytes.len()` is read or reported.
 /// `#[inline(never)]` keeps the loop out of its caller's register allocation
 /// (#3350); the call is paid once per top-level container, never per byte.
+/// Outcome of advancing a [`ContainerEndScanner`] across a prefix of a
+/// top-level JSON container.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerScan {
+    /// Matching close bracket not yet reached within the bytes supplied so far.
+    Open,
+    /// Container closed; the exclusive end offset of the container is stored.
+    Closed(usize),
+    /// A raw control byte (`< 0x20`) appeared inside a string literal, so the
+    /// container is permanently rejected.
+    Rejected,
+}
+
+/// Resumable state for [`container_end`], allowing callers that grow an input
+/// buffer incrementally (such as windowed file readers) to scan newly appended
+/// bytes without rescanning the prefix already examined.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ContainerEndScanner {
+    open: u8,
+    close: u8,
+    depth: usize,
+    in_string: bool,
+    skip_first: bool,
+    base: usize,
+    rejected: bool,
+}
+
+impl ContainerEndScanner {
+    /// Begin scanning a container whose opening `{` or `[` sits at `start`.
+    #[inline]
+    pub fn new(open: u8, start: usize) -> Option<Self> {
+        let close = match open {
+            b'{' => b'}',
+            b'[' => b']',
+            _ => return None,
+        };
+        Some(Self {
+            open,
+            close,
+            depth: 1,
+            in_string: false,
+            skip_first: false,
+            base: start + 1,
+            rejected: false,
+        })
+    }
+
+    /// Byte offset up to which the scanner has already inspected input.
+    #[inline]
+    pub fn scanned_to(&self) -> usize {
+        self.base
+    }
+
+    /// Advance the scan through `bytes` (whose prefix `..self.scanned_to()`
+    /// must match the bytes previously scanned).
+    #[inline(never)]
+    pub fn advance(&mut self, bytes: &[u8]) -> ContainerScan {
+        if self.rejected {
+            return ContainerScan::Rejected;
+        }
+        let open = self.open;
+        let close = self.close;
+        let mut depth = self.depth;
+        let mut in_string = self.in_string;
+        let mut skip_first = self.skip_first;
+        let mut base = self.base;
+        while base < bytes.len() {
+            let tail;
+            let (block, len): (&[u8; 64], usize) = match bytes
+                .get(base..base + 64)
+                .and_then(|s| <&[u8; 64]>::try_from(s).ok())
+            {
+                Some(block) => (block, 64),
+                None => {
+                    // Fewer than 64 bytes left (and at least one, by the loop guard).
+                    let rest = &bytes[base..];
+                    let mut buf = [b' '; 64];
+                    buf[..rest.len()].copy_from_slice(rest);
+                    tail = buf;
+                    (&tail, rest.len())
+                }
+            };
+            let live = if len < 64 {
+                (1u64 << len) - 1
+            } else {
+                u64::MAX
+            };
+            let all = crate::util::simd::specials::classify_container_64(block, open, close) & live;
+            let mut mask = all;
+            // `mask` holds `all` minus the brackets for the rest of a string that
+            // held one (see below); `all` is restored when that string ends.
+            let mut narrowed = false;
+            if skip_first {
+                mask &= !1;
+                skip_first = false;
+            }
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let b = block[k];
+                if in_string {
+                    match b {
+                        b'"' => {
+                            in_string = false;
+                            if narrowed {
+                                narrowed = false;
+                                mask = all & high_bits_from(k + 1);
+                            }
+                        }
+                        b'\\' => {
+                            if k == len - 1 {
+                                skip_first = true;
+                            } else {
+                                mask &= !(1u64 << (k + 1));
+                            }
+                        }
+                        // This container's bracket inside a string: content, not a
+                        // decision. Drop the brackets from the rest of the string
+                        // so a bracket-dense one costs a hit per byte no more.
+                        _ if b >= 0x20 => {
+                            narrowed = true;
+                            mask = crate::util::simd::specials::classify_string_64(block)
+                                & live
+                                & high_bits_from(k + 1);
+                        }
+                        // A raw control character: the whole string is rejected.
+                        _ => {
+                            self.rejected = true;
+                            return ContainerScan::Rejected;
+                        }
+                    }
+                } else if b == b'"' {
+                    in_string = true;
+                } else if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.depth = 0;
+                        self.in_string = false;
+                        self.skip_first = false;
+                        self.base = base + k + 1;
+                        return ContainerScan::Closed(base + k + 1);
+                    }
+                }
+                // else: a stray `\` or a whitespace control byte outside a string.
+            }
+            base += len;
+        }
+        self.depth = depth;
+        self.in_string = in_string;
+        self.skip_first = skip_first;
+        self.base = base;
+        ContainerScan::Open
+    }
+}
+
 #[inline(never)]
 pub fn container_end(bytes: &[u8], start: usize) -> Option<usize> {
     // `start` must hold an opener; anything else (or a `start` past the end)
     // is not a container, so there is no end to report.
     let open = *bytes.get(start)?;
-    let close = match open {
-        b'{' => b'}',
-        b'[' => b']',
-        _ => return None,
-    };
-    let mut depth = 1usize;
-    let mut in_string = false;
-    // The previous block ended on the `\` of an escape: this block's first
-    // byte is the escaped one.
-    let mut skip_first = false;
-    let mut base = start + 1;
-    while base < bytes.len() {
-        let tail;
-        let (block, len): (&[u8; 64], usize) = match bytes
-            .get(base..base + 64)
-            .and_then(|s| <&[u8; 64]>::try_from(s).ok())
-        {
-            Some(block) => (block, 64),
-            None => {
-                // Fewer than 64 bytes left (and at least one, by the loop guard).
-                let rest = &bytes[base..];
-                let mut buf = [b' '; 64];
-                buf[..rest.len()].copy_from_slice(rest);
-                tail = buf;
-                (&tail, rest.len())
-            }
-        };
-        let live = if len < 64 {
-            (1u64 << len) - 1
-        } else {
-            u64::MAX
-        };
-        let all = crate::util::simd::specials::classify_container_64(block, open, close) & live;
-        let mut mask = all;
-        // `mask` holds `all` minus the brackets for the rest of a string that
-        // held one (see below); `all` is restored when that string ends.
-        let mut narrowed = false;
-        if skip_first {
-            mask &= !1;
-            skip_first = false;
-        }
-        while mask != 0 {
-            let k = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let b = block[k];
-            if in_string {
-                match b {
-                    b'"' => {
-                        in_string = false;
-                        if narrowed {
-                            narrowed = false;
-                            mask = all & high_bits_from(k + 1);
-                        }
-                    }
-                    b'\\' => {
-                        if k == 63 {
-                            skip_first = true;
-                        } else {
-                            mask &= !(1u64 << (k + 1));
-                        }
-                    }
-                    // This container's bracket inside a string: content, not a
-                    // decision. Drop the brackets from the rest of the string
-                    // so a bracket-dense one costs a hit per byte no more.
-                    _ if b >= 0x20 => {
-                        narrowed = true;
-                        mask = crate::util::simd::specials::classify_string_64(block)
-                            & live
-                            & high_bits_from(k + 1);
-                    }
-                    // A raw control character: the whole string is rejected.
-                    _ => return None,
-                }
-            } else if b == b'"' {
-                in_string = true;
-            } else if b == open {
-                depth += 1;
-            } else if b == close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(base + k + 1);
-                }
-            }
-            // else: a stray `\` or a whitespace control byte outside a string.
-        }
-        base += len;
+    let mut scanner = ContainerEndScanner::new(open, start)?;
+    match scanner.advance(bytes) {
+        ContainerScan::Closed(end) => Some(end),
+        ContainerScan::Open | ContainerScan::Rejected => None,
     }
-    None
 }
 
 /// A mask of bits `from..64` (empty for `from >= 64`).
