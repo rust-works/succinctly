@@ -84,23 +84,23 @@ fn test_recurse_cond_tag_stops_at_an_alias_like_type_5506() -> Result<()> {
     }
     assert_eq!(run("[..] | length", doc)?, "7");
     // A field-reading object construction also stops at an alias: on a map-only document,
-    // `recurse(.[]?; {k: .x} != {k: 99})` visits root, `a`, `a.y` and `*b` (4, matching `..`),
-    // where the owned walk expands `*b` and visits `*b.y` too (5).
+    // `recurse(.[]?; {k: .x} != {k: 99})` visits root, `a`, `a.x`, `a.y`, `a.y.x` and `*b`
+    // (6, matching `..`), where the owned walk expands `*b` and visits its 3 descendants too (9).
     let map_doc = "a: &b {x: 1, y: {x: 2}}\nc: *b\n";
     assert_eq!(
         run("[recurse(.[]?; {k: .x} != {k: 99})] | length", map_doc)?,
-        "4"
+        "6"
     );
     assert_eq!(
         run("[.. | select({k: .x} != {k: 99})] | length", map_doc)?,
-        "4"
+        "6"
     );
     assert_eq!(
         run(
             "def f(c): [recurse(.[]?; c)] | length; f({k: .x} != {k: 99})",
             map_doc
         )?,
-        "5"
+        "9"
     );
     Ok(())
 }

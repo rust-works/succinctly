@@ -1372,7 +1372,7 @@ mod tests {
             ("select(. > 1)", true),
             ("tostring | length", true),
             ("[.[] | . + 1]", true),
-            ("{a: . + 1, (. | type): 1}", true),
+            ("{a: (. + 1), (. | type): 1}", true),
             ("{a: (1, 2)}", false),
             // Composed of parts that settle, across the two recognitions.
             ("(length * 0) + 1", true),
