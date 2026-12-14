@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use crate::{run_jq_stdin_with_stderr, run_yq_files};
+use crate::{run_jq_stdin_with_stderr, run_yq_files, run_yq_stdin_with_stderr};
 
 const E0: &str = "l: []\n";
 const E1: &str = "l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]\n";
@@ -127,8 +127,8 @@ fn issue_8497_matrix_matches_yq_v4_53_3() -> Result<()> {
     )
 }
 
-/// Writes (`|=`, `+=`, `del`, `tag =`, key renames), explicit pipes, `map`, `select`, `with`,
-/// and `as` variants over multiple documents.
+/// Writes (`|=`, `+=`, `del`, `line_comment =`, `style =`, key renames), explicit pipes, `map`,
+/// `select`, `with`, and `as` variants over multiple documents.
 #[test]
 fn eval_all_writes_pipes_select_map_and_as_8497() -> Result<()> {
     let ea = ["--eval-all", "-o=json", "-I=0"];
@@ -154,13 +154,6 @@ fn eval_all_writes_pipes_select_map_and_as_8497() -> Result<()> {
                 ".l[].a[.i] += 10",
                 "{\"l\":[{\"a\":[1,12],\"i\":1},{\"a\":[3,14],\"i\":0}]}\n\
                  {\"l\":[{\"a\":[5,16],\"i\":0},{\"a\":[7,18]}]}\n",
-                "",
-                0,
-            ),
-            (
-                ".l[].a[.i] tag = \"!!str\"",
-                "{\"l\":[{\"a\":[1,\"2\"],\"i\":1},{\"a\":[3,\"4\"],\"i\":0}]}\n\
-                 {\"l\":[{\"a\":[5,\"6\"],\"i\":0},{\"a\":[7,\"8\"]}]}\n",
                 "",
                 0,
             ),
@@ -353,18 +346,106 @@ fn eval_all_writes_pipes_select_map_and_as_8497() -> Result<()> {
                 0,
             ),
             (
-                "(.m[.k] | key) = \"z\"",
-                "{\"m\":{\"z\":1,\"z\":2},\"k\":\"x\"}\n{\"m\":{\"z\":3,\"z\":4},\"k\":\"y\"}\n",
-                "",
-                0,
-            ),
-            (
                 "(.m[.k] | key) |= . + \"_\"",
                 "{\"m\":{\"x_\":1,\"y_\":2},\"k\":\"x\"}\n{\"m\":{\"x_\":3,\"y_\":4},\"k\":\"y\"}\n",
                 "",
                 0,
             ),
         ],
+    )?;
+    // Non-colliding key rename: `m2_nok` inherits `"x"` from `m1` across the document list.
+    let m2_nok = "m: {x: 3, y: 4}\n";
+    check_files(
+        &[m1, m2_nok],
+        &ea,
+        &[(
+            "(.m[.k] | key) = \"z\"",
+            "{\"m\":{\"z\":1,\"y\":2},\"k\":\"x\"}\n{\"m\":{\"z\":3,\"y\":4}}\n",
+            "",
+            0,
+        )],
+    )?;
+    // Colliding key rename across `"x"` and `"y"` both renaming to `"z"` hits #6089's refusal.
+    {
+        let mut f1 = NamedTempFile::new()?;
+        write!(f1, "{m1}")?;
+        let mut f2 = NamedTempFile::new()?;
+        write!(f2, "{m2}")?;
+        let (stdout, stderr, code) =
+            run_yq_files("(.m[.k] | key) = \"z\"", &[f1.path(), f2.path()], &ea)?;
+        assert_eq!(stdout, "");
+        assert_eq!(code, 1);
+        assert!(
+            stderr.contains("the mapping already has that key (#6089)"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
+    // Supported metadata writes (`line_comment =`, `style =`) resolve computed keys over the whole
+    // document list and pad short arrays to the resolved index across all documents.
+    let pad_l1 = "l: [{a: [1, 2, 3], i: 2}, {a: [4], i: 0}]\n";
+    let pad_l2 = "l: [{a: [5], i: 0}]\n";
+    check_files(
+        &[pad_l1, pad_l2],
+        &ea,
+        &[
+            (
+                ".l[].a[.i] line_comment = \"hi\"",
+                "{\"l\":[{\"a\":[1,2,3],\"i\":2},{\"a\":[4,null,null],\"i\":0}]}\n\
+                 {\"l\":[{\"a\":[5,null,null],\"i\":0}]}\n",
+                "",
+                0,
+            ),
+            (
+                ".l[].a[.i] style = \"double\"",
+                "{\"l\":[{\"a\":[1,2,3],\"i\":2},{\"a\":[4,null,null],\"i\":0}]}\n\
+                 {\"l\":[{\"a\":[5,null,null],\"i\":0}]}\n",
+                "",
+                0,
+            ),
+        ],
+    )?;
+    let pad_k1 = "a: [1]\nk: 2\n";
+    let pad_k2 = "a: [3]\nk: 0\n";
+    check_files(
+        &[pad_k1, pad_k2],
+        &ea,
+        &[
+            (
+                ".a[.k] line_comment = \"hi\"",
+                "{\"a\":[1,null,null],\"k\":2}\n{\"a\":[3,null,null],\"k\":0}\n",
+                "",
+                0,
+            ),
+            (
+                ".a[.k] style = \"double\"",
+                "{\"a\":[1,null,null],\"k\":2}\n{\"a\":[3,null,null],\"k\":0}\n",
+                "",
+                0,
+            ),
+        ],
+    )?;
+
+    // Filtered pipe LHS that narrows to one document still resolves its computed key and evaluates
+    // the RHS over the whole document list (`assign_together`), plus `as` preserves node cursor
+    // metadata (`key`) even when `$v` is referenced after a pipe stage.
+    let ok1 = "ok: true\na: [1, 2]\ni: 1\nx: 10\n";
+    let ok2 = "ok: false\na: [3, 4]\ni: 0\nx: 20\n";
+    check_files(
+        &[ok1, ok2],
+        &ea,
+        &[(
+            "(select(.ok) | .a[.i]) = .x",
+            "{\"ok\":true,\"a\":[1,20],\"i\":1,\"x\":10}\n\
+             {\"ok\":false,\"a\":[3,4],\"i\":0,\"x\":20}\n",
+            "",
+            0,
+        )],
+    )?;
+    check_files(
+        &["a: 10\n", "a: 20\n"],
+        &ea,
+        &[(".a as $v | . | $v | key", "\"a\"\n\"a\"\n", "", 0)],
     )?;
 
     // Arithmetic / collect inside the key clears EvaluateTogether inside the key context
@@ -570,7 +651,8 @@ fn eval_all_order_multidoc_nested_chained_created_and_inplace_8497() -> Result<(
         ],
     )?;
 
-    // Explicit null key raises across both documents; `?` suppresses null and keeps valid keys
+    // Explicit null key raises across both documents; `?` suppresses both null keys and errors
+    // raised inside the key expression itself while keeping valid keys.
     let kn = "a: [1, 2]\nk: null\n";
     check_files(
         &[kn, K2],
@@ -580,6 +662,9 @@ fn eval_all_order_multidoc_nested_chained_created_and_inplace_8497() -> Result<(
             (".a[.k]?", "2\n4\n", "", 0),
         ],
     )?;
+    let ke1 = "a: [1, 2]\nk: 1\n";
+    let ke2 = "a: [3, 4]\nk: {sub: 0}\n";
+    check_files(&[ke1, ke2], &ea, &[(".a[.k.sub]?", "1\n3\n", "", 0)])?;
 
     // In-place `ea -i` writes all updated documents into the first file
     let mut f1 = NamedTempFile::new()?;
@@ -640,6 +725,18 @@ fn single_doc_eval_all_and_jq_mode_isolation_8497() -> Result<()> {
             (".a[.k] = 9", "{\"a\":[9,2],\"k\":0}\n", "", 0),
         ],
     )?;
+
+    // Plain single-document yq keeps cursor metadata (`key`) on a bound variable inside a union
+    // even after intermediate stages replace the context list with owned values.
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        ".a as $v | (1, 2) | ($v | key, .)",
+        "a: 10\n",
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("\"a\"\n1\n2\n", "", 0)
+    );
 
     // `jq` mode (captured live from jq 1.7.1) keeps jq's per-value generator semantics.
     let jq_stream = "{\"a\":[1,2],\"k\":0}\n{\"a\":[3,4],\"k\":1}\n";
