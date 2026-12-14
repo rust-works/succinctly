@@ -168,9 +168,8 @@ mark and prints the computed value, rather than emitting `*x` and discarding the
 
 A filter whose later stages only read the document gets the redirect too: `.a.p = 2 | [.b]` over `a: &x {p: 1}` / `b: *x` is `[{"p":2}]`, as in yq ([#8774](https://github.com/rust-works/succinctly/issues/8774)).
 That takes writes which are assignments, or deletions of a key, at fixed paths, touching no alias's place and replacing no node with an anchor below it.
-Any other write before a read still reaches the node it was written through only: `.a.p = 2 | sort_keys(.) | [.b]` is `[{"p":1}]` here and `[{"p":2}]` in yq.
-A `..` after a write is left as before, since it walks into an alias's copy where yq's stops at the alias.
-A write inside a construction or a comma branch is another such case: `[.a.p = 2 | .b]` is `[{"p":1}]` here.
+Commas (`.y[0] = 9, .x`, `.x, .y[0] = 9`, `del(.y[0]), .x`), constructions (`[.y[0] = 9, .x]`, `[.a.p = 2 | .b]`, `{"v": (.y[0] = 9 | .x)}`), `as`/`def`/parenthesis wrappers, writes after a read (`.y[0] = 9 | .x | .[1] = 7`), element deletions and `sort_keys(.)` before a read, and recursive descents (`..`, `...`, `[.. | path]`, `[.. | select(tag == "!!int")]`) after a write through an alias now run the write prefix first and evaluate the remainder against the updated live YAML document, so aliases keep their updated values and descents still stop at alias nodes as in yq ([#8717](https://github.com/rust-works/succinctly/issues/8717)).
+Writes with dynamic targets before a read, or writes that replace a node above an anchor or rebind an alias slot, still leave the remainder on the positional route so detached-node reads match yq.
 
 The redirect runs wherever a write goes through `evaluate_yaml_cursor` — stdout,
 `--split-exp`, `--front-matter`, and since

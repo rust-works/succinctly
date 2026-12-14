@@ -15186,11 +15186,13 @@ fn clear_head_foot(node: &mut CommentTree, head: bool, foot: bool) {
     *node.meta_mut() = written;
 }
 
-/// The top-level pipe stages of `expr`, looking through a parenthesised pipe only.
+/// The top-level pipe stages of `expr`, looking through parenthesised pipes only.
 fn flatten_plain_pipe<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match expr {
         Expr::Pipe(stages) => stages.iter().for_each(|s| flatten_plain_pipe(s, out)),
-        Expr::Paren(inner) if matches!(**inner, Expr::Pipe(_)) => flatten_plain_pipe(inner, out),
+        Expr::Paren(inner) if matches!(strip_parens(inner), Expr::Pipe(_)) => {
+            flatten_plain_pipe(strip_parens(inner), out);
+        }
         other => out.push(other),
     }
 }
@@ -15286,6 +15288,1000 @@ fn writes_leave_aliases_in_place(
         // A cycle of aliases.
         false
     })
+}
+
+/// Output presentation flags threaded through the `#8717` alias write-then-tail helpers.
+#[derive(Clone, Copy)]
+struct AliasEvalFlags {
+    need_comments: bool,
+    strip_style: bool,
+    sort_keys: bool,
+}
+
+impl AliasEvalFlags {
+    /// Intermediate document evaluation that preserves presentation and anchors for a later stage.
+    const INNER: Self = Self {
+        need_comments: true,
+        strip_style: false,
+        sort_keys: false,
+    };
+
+    /// Value-only evaluation (inside a construction or variable binding).
+    const VALUE_ONLY: Self = Self {
+        need_comments: false,
+        strip_style: false,
+        sort_keys: false,
+    };
+}
+
+/// Static path steps from a literal array expression (`["y", 0]`) for `setpath`/`delpaths`.
+fn literal_path_steps(expr: &Expr) -> Option<Vec<OwnedValue>> {
+    let Expr::Array(inner) = strip_parens(expr) else {
+        return None;
+    };
+    let items: Vec<&Expr> = match strip_parens(inner) {
+        Expr::Comma(items) => items.iter().collect(),
+        Expr::Builtin(Builtin::Empty) => return Some(Vec::new()),
+        single => vec![single],
+    };
+    let mut path = Vec::with_capacity(items.len());
+    for item in items {
+        match strip_parens(item) {
+            Expr::Literal(Literal::String(s)) => path.push(OwnedValue::String(s.clone())),
+            Expr::Literal(Literal::Int(i)) if *i >= 0 => path.push(OwnedValue::Int(*i)),
+            Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(i), _)) if *i >= 0 => {
+                path.push(OwnedValue::Int(*i));
+            }
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+/// Static path steps as `OwnedValue` keys/indices, matching `collect_alias_groups`.
+fn steps_to_owned_path(steps: &[TreeStep<'_>]) -> Vec<OwnedValue> {
+    steps
+        .iter()
+        .map(|step| match step {
+            TreeStep::Key(name) => OwnedValue::String((*name).to_string().into()),
+            TreeStep::Index(slot) => OwnedValue::Int(*slot as i64),
+        })
+        .collect()
+}
+
+/// Static `(all_targets, del_targets)` inside a shape-preserving write prefix (including `del`,
+/// `setpath`, `delpaths`, `sort_keys`, `as`, and zero-arity `def` calls); `None` if any write
+/// target is dynamic or unrecognised, or if `expr` contains a metadata write (#8717).
+fn prefix_write_and_del_targets(
+    expr: &Expr,
+) -> Option<(Vec<Vec<OwnedValue>>, Vec<Vec<OwnedValue>>)> {
+    fn walk<'e>(
+        expr: &'e Expr,
+        scope: &mut DefScope<'e>,
+        targets: &mut Vec<Vec<OwnedValue>>,
+        dels: &mut Vec<Vec<OwnedValue>>,
+    ) -> bool {
+        match expr {
+            Expr::Identity
+            | Expr::Builtin(
+                Builtin::Select(_)
+                | Builtin::Empty
+                | Builtin::Debug
+                | Builtin::DebugMsg(_)
+                | Builtin::SortKeys(_),
+            ) => true,
+            Expr::Assign { path, .. }
+            | Expr::Update { path, .. }
+            | Expr::CompoundAssign { path, .. }
+            | Expr::AlternativeAssign { path, .. } => {
+                let Some(steps) = static_nav_steps(path) else {
+                    return false;
+                };
+                targets.push(steps_to_owned_path(&steps));
+                true
+            }
+            Expr::Builtin(Builtin::Del(path)) => {
+                let Some(steps) = static_nav_steps(path) else {
+                    return false;
+                };
+                let owned = steps_to_owned_path(&steps);
+                dels.push(owned.clone());
+                targets.push(owned);
+                true
+            }
+            Expr::Builtin(Builtin::SetPath(path_expr, _)) => {
+                let Some(path) = literal_path_steps(path_expr) else {
+                    return false;
+                };
+                targets.push(path);
+                true
+            }
+            Expr::Builtin(Builtin::DelPaths(paths_expr)) => {
+                let Expr::Array(inner) = strip_parens(paths_expr) else {
+                    return false;
+                };
+                let items: Vec<&Expr> = match strip_parens(inner) {
+                    Expr::Comma(items) => items.iter().collect(),
+                    Expr::Builtin(Builtin::Empty) => return true,
+                    single => vec![single],
+                };
+                for item in items {
+                    let Some(path) = literal_path_steps(item) else {
+                        return false;
+                    };
+                    dels.push(path.clone());
+                    targets.push(path);
+                }
+                true
+            }
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, scope, targets, dels),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, scope, targets, dels)),
+            Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
+                walk(body, scope, targets, dels)
+            }
+            Expr::FuncDef {
+                name,
+                params,
+                body,
+                then,
+                ..
+            } => {
+                let def = jq::VisibleDef {
+                    name,
+                    arity: params.len(),
+                    body,
+                    outer: scope.depth(),
+                };
+                scope.with_def(def, |scope| walk(then, scope, targets, dels))
+            }
+            Expr::FuncCall { name, args, .. } => {
+                let Some(def) = scope.resolve(name, args.len()) else {
+                    return false;
+                };
+                scope.in_def_body(def, false, |scope| walk(def.body, scope, targets, dels))
+            }
+            _ => false,
+        }
+    }
+
+    let mut targets = Vec::new();
+    let mut dels = Vec::new();
+    walk(expr, &mut DefScope::default(), &mut targets, &mut dels).then_some((targets, dels))
+}
+
+/// Follow alias prefixes in `groups` to map `target` onto the anchor's path.
+fn redirect_path_through_groups(
+    target: &[OwnedValue],
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    include_terminal: bool,
+) -> Vec<OwnedValue> {
+    let hops = groups
+        .iter()
+        .map(|(_, aliases)| aliases.len())
+        .sum::<usize>()
+        + 1;
+    let mut path = target.to_vec();
+    for _ in 0..hops {
+        let max_cut = if include_terminal {
+            path.len() + 1
+        } else {
+            path.len()
+        };
+        let through = (1..max_cut).find_map(|cut| {
+            let (anchor, _) = groups
+                .iter()
+                .find(|(_, aliases)| aliases.iter().any(|a| a[..] == path[..cut]))?;
+            Some(anchor.iter().chain(&path[cut..]).cloned().collect())
+        });
+        match through {
+            Some(moved) => path = moved,
+            None => break,
+        }
+    }
+    path
+}
+
+/// Whether deleting `del` removes the node at `read` or shifts an index along `read`.
+fn path_invalidated_by_del(read: &[OwnedValue], del: &[OwnedValue]) -> bool {
+    if read.starts_with(del) {
+        return true;
+    }
+    if let Some((OwnedValue::Int(del_idx), parent)) = del.split_last() {
+        if let Some(OwnedValue::Int(read_idx)) =
+            read.strip_prefix(parent).and_then(|rest| rest.first())
+        {
+            return *read_idx >= *del_idx;
+        }
+    }
+    false
+}
+
+/// If `expr` is a shape-preserving write whose targets leave tracked anchors/aliases in place,
+/// return its redirected `del` targets; `None` otherwise (#8717).
+fn safe_alias_write_dels(
+    expr: &Expr,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Option<Vec<Vec<OwnedValue>>> {
+    if !is_alias_sensitive_assign(expr) {
+        return None;
+    }
+    let (targets, dels) = prefix_write_and_del_targets(expr)?;
+    writes_leave_aliases_in_place(&targets, groups).then(|| {
+        dels.iter()
+            .map(|del| redirect_path_through_groups(del, groups, false))
+            .collect()
+    })
+}
+
+/// Peel enclosing `Paren` and `FuncDef` wrappers from `expr`, returning the outer `FuncDef`s in
+/// outermost-first order beside the inner expression.
+fn peel_func_defs(mut expr: &Expr) -> (Vec<&Expr>, &Expr) {
+    let mut defs = Vec::new();
+    loop {
+        expr = strip_parens(expr);
+        if let Expr::FuncDef { then, .. } = expr {
+            defs.push(expr);
+            expr = then;
+        } else {
+            return (defs, expr);
+        }
+    }
+}
+
+/// Re-wrap `inner` with `defs` (outermost-first), resetting each `FuncDef`'s cached `bound` field
+/// because `then` changed.
+fn wrap_func_defs(defs: &[&Expr], mut inner: Expr) -> Expr {
+    for def in defs.iter().rev() {
+        if let Expr::FuncDef {
+            name, params, body, ..
+        } = def
+        {
+            inner = Expr::FuncDef {
+                name: name.clone(),
+                params: params.clone(),
+                body: body.clone(),
+                then: Box::new(inner),
+                bound: Default::default(),
+            };
+        }
+    }
+    inner
+}
+
+/// If `inner` is a zero-arity call to the innermost definition in `defs` and that definition is
+/// not self-recursive, return a clone of its body so a pipe/comma inside the `def` can be split.
+fn expand_tail_zero_arity_call(defs: &[&Expr], inner: &Expr) -> Option<Expr> {
+    let Expr::FuncCall { name, args, .. } = strip_parens(inner) else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    let Some(Expr::FuncDef {
+        name: def_name,
+        params,
+        body,
+        ..
+    }) = defs.last().copied()
+    else {
+        return None;
+    };
+    let recursive = jq::walk::any_subexpr(
+        body,
+        &mut |e| matches!(e, Expr::FuncCall { name: n, .. } if n == def_name),
+    );
+    (def_name == name && params.is_empty() && !recursive).then(|| (**body).clone())
+}
+
+/// Split a pipe (possibly wrapped in `FuncDef`/`Paren`) into its longest leading safe alias-write
+/// prefix, non-empty tail, and redirected `del` targets (#8717).
+fn split_safe_alias_write_prefix(
+    expr: &Expr,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> Option<(Expr, Expr, Vec<Vec<OwnedValue>>)> {
+    let (defs, inner) = peel_func_defs(expr);
+    let expanded;
+    let inner = match expand_tail_zero_arity_call(&defs, inner) {
+        Some(body) => {
+            expanded = body;
+            &expanded
+        }
+        None => inner,
+    };
+    let mut stages = Vec::new();
+    flatten_plain_pipe(inner, &mut stages);
+    if stages.len() < 2 {
+        return None;
+    }
+    for split in (0..stages.len() - 1).rev() {
+        let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
+        if let Some(dels) = safe_alias_write_dels(&prefix, groups) {
+            let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
+            return Some((prefix, tail, dels));
+        }
+    }
+    None
+}
+
+/// Whether any branch of `raw_branches` (wrapped with `defs`) is a safe alias write or starts with
+/// one.
+fn any_safe_comma_write(
+    raw_branches: &[&Expr],
+    defs: &[&Expr],
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> bool {
+    raw_branches.iter().any(|b| {
+        let wrapped = wrap_func_defs(defs, (*b).clone());
+        safe_alias_write_dels(&wrapped, groups).is_some()
+            || split_safe_alias_write_prefix(&wrapped, groups).is_some()
+    })
+}
+
+/// Whether `expr` has a shape handled by [`evaluate_alias_write_remainder`] (or
+/// [`split_trailing_static_nav`]), checked statically before evaluating an `as` source or
+/// construction (#8717).
+fn has_alias_write_remainder_shape(
+    expr: &Expr,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> bool {
+    if count_meta_assigns(expr) > 0 || !holds_write(expr) {
+        return false;
+    }
+    if split_trailing_static_nav(expr).is_some() {
+        return true;
+    }
+    let (defs, inner) = peel_func_defs(expr);
+    let expanded;
+    let inner = match expand_tail_zero_arity_call(&defs, inner) {
+        Some(body) => {
+            expanded = body;
+            &expanded
+        }
+        None => inner,
+    };
+    if let Expr::As { body, .. } = inner {
+        return has_alias_write_remainder_shape(&wrap_func_defs(&defs, (**body).clone()), groups);
+    }
+    if let Some(raw_branches) = top_level_comma_branches(inner) {
+        return any_safe_comma_write(&raw_branches, &defs, groups);
+    }
+    if let Expr::Array(body) = inner {
+        let wrapped = wrap_func_defs(&defs, (**body).clone());
+        return safe_alias_write_dels(&wrapped, groups).is_some()
+            || has_alias_write_remainder_shape(&wrapped, groups);
+    }
+    if let Expr::Object(entries) = inner {
+        return entries
+            .iter()
+            .all(|e| matches!(e.key, ObjectKey::Literal(_)))
+            && entries.iter().any(|e| {
+                let wrapped = wrap_func_defs(&defs, e.value.clone());
+                safe_alias_write_dels(&wrapped, groups).is_some()
+                    || has_alias_write_remainder_shape(&wrapped, groups)
+            });
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(inner, &mut stages);
+    stages.len() >= 2
+        && (top_level_comma_branches(stages[0])
+            .is_some_and(|branches| any_safe_comma_write(&branches, &defs, groups))
+            || (0..stages.len() - 1).rev().any(|split| {
+                safe_alias_write_dels(&wrap_func_defs(&defs, pipe_of(&stages[..=split])), groups)
+                    .is_some()
+            }))
+}
+
+/// Serialize a written `(value, comments)` pair into sound YAML text for re-indexing into a live
+/// [`YamlCursor`], preserving anchors, aliases, merge keys, tags, styles and comments (#8717).
+fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
+    let mut value = value.clone();
+    let mut comments = comments.clone();
+    enforce_anchor_soundness_printed(&mut value, &mut comments, false, None);
+    let config = OutputConfig {
+        output_format: OutputFormat::Yaml,
+        compact: false,
+        raw_output: false,
+        nul_output: false,
+        join_output: false,
+        ascii_output: false,
+        sort_keys: false,
+        no_doc: true,
+        no_doc_flag: true,
+        indent_str: "  ".to_string(),
+        compact_seq_indent: false,
+        use_color: false,
+        json_sourced_floats: false,
+    };
+    let root_indent = if matches!(value, OwnedValue::String(_)) {
+        config.indent_str.as_str()
+    } else {
+        ""
+    };
+    let rendered = emit_yaml_value(&value, &comments, &config, root_indent, false);
+    let anchor = comments
+        .declared_anchor()
+        .filter(|_| matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_)));
+    let tag = block_container_tag(&value, &comments);
+    let mut body = match (anchor, tag.as_deref()) {
+        (None, None) => rendered,
+        (Some(anchor), None) if is_flow_safe(&value, &comments) => {
+            format!("&{anchor} {rendered}")
+        }
+        _ => format!("{}\n{rendered}", block_header(anchor, tag.as_deref())),
+    };
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body
+}
+
+/// Which entry point [`eval_with_reindexed_doc`] calls on the freshly built cursor.
+#[derive(Clone, Copy)]
+enum ReindexEval {
+    Document(AliasEvalFlags),
+    CoreInner,
+}
+
+/// Re-index `(value, tree)` into a live YAML cursor and evaluate `expr` against it, falling back
+/// to owned evaluation if re-indexing declines (#8717).
+fn eval_with_reindexed_doc(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    mode: ReindexEval,
+) -> Result<Vec<ResultWithComments>> {
+    let yaml = serialize_for_reindex(value, tree);
+    let bytes = yaml.as_bytes();
+    if let Ok(index) = YamlIndex::build_yq(bytes) {
+        let root = index.root(bytes);
+        if let YamlValue::Sequence(docs) = root.value() {
+            if let Some((doc_cursor, _)) = docs.uncons_cursor() {
+                return match mode {
+                    ReindexEval::Document(flags) => evaluate_yaml_cursor_in_document(
+                        doc_cursor,
+                        expr,
+                        sink,
+                        flags.need_comments,
+                        flags.strip_style,
+                        flags.sort_keys,
+                    ),
+                    ReindexEval::CoreInner => evaluate_yaml_cursor_core(
+                        doc_cursor,
+                        expr,
+                        sink,
+                        true,
+                        false,
+                        false,
+                        CoreRoute::inner(None),
+                    ),
+                };
+            }
+        }
+    }
+    Ok(evaluate_input(value, expr, sink)?
+        .into_iter()
+        .map(|v| (v, CommentTree::empty()))
+        .collect())
+}
+
+/// Run a shape-preserving write `write_expr` against either `state` (re-indexed) or `cursor`.
+fn eval_write_on_state<W: AsRef<[u64]> + Clone>(
+    state: &Option<(OwnedValue, CommentTree)>,
+    cursor: YamlCursor<'_, W>,
+    write_expr: &Expr,
+    sink: &mut ErrorSink,
+) -> Result<Vec<ResultWithComments>> {
+    if let Some((val, tree)) = state {
+        eval_with_reindexed_doc(val, tree, write_expr, sink, ReindexEval::CoreInner)
+    } else {
+        evaluate_yaml_cursor_core(
+            cursor,
+            write_expr,
+            sink,
+            true,
+            false,
+            false,
+            CoreRoute::inner(None),
+        )
+    }
+}
+
+/// Evaluate `expr` against either `state` (re-indexed) or `cursor`.
+fn eval_expr_on_state<W: AsRef<[u64]> + Clone>(
+    state: &Option<(OwnedValue, CommentTree)>,
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Vec<ResultWithComments>> {
+    if let Some((val, tree)) = state {
+        eval_with_reindexed_doc(val, tree, expr, sink, ReindexEval::Document(flags))
+    } else {
+        evaluate_yaml_cursor_in_document(
+            cursor,
+            expr,
+            sink,
+            flags.need_comments,
+            flags.strip_style,
+            flags.sort_keys,
+        )
+    }
+}
+
+/// Evaluate `tail` over a written `(value, tree)` document. When `tail` begins with a static
+/// navigation followed by a context-free write (`.x | .[1] = 7`, `.x | del(.[1])`), slice the
+/// navigated subtree first so its own presentation and any nested aliases inside it survive while
+/// outer aliases do not leak onto the write (#8717).
+fn eval_tail_on_written_doc(
+    value: OwnedValue,
+    tree: CommentTree,
+    tail: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Vec<ResultWithComments>> {
+    let mut tail_stages = Vec::new();
+    flatten_plain_pipe(tail, &mut tail_stages);
+    let lead = tail_stages
+        .iter()
+        .take_while(|stage| static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()))
+        .count();
+    if lead > 0 && lead < tail_stages.len() {
+        let (nav_stages, rest_stages) = tail_stages.split_at(lead);
+        let rest = pipe_of(rest_stages);
+        if holds_write(&rest) && !reads_node_context(&rest) {
+            let nav_expr = pipe_of(nav_stages);
+            if let Some(steps) = static_nav_steps_in(&nav_expr, Some(&value)) {
+                if let Some((sub_val, sub_tree)) = descend_value_and_tree(&value, &tree, &steps) {
+                    return eval_with_reindexed_doc(
+                        &sub_val,
+                        &sub_tree,
+                        &rest,
+                        sink,
+                        ReindexEval::Document(flags),
+                    );
+                }
+            }
+        }
+    }
+    eval_with_reindexed_doc(&value, &tree, tail, sink, ReindexEval::Document(flags))
+}
+
+/// Run `tail` across every `(value, tree)` in `docs`, aborting with empty output on any new error.
+fn eval_tail_over_docs(
+    docs: Vec<ResultWithComments>,
+    tail: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+    reports_start: usize,
+) -> Result<Vec<ResultWithComments>> {
+    let mut out = Vec::new();
+    for (val, tree) in docs {
+        let res = eval_tail_on_written_doc(val, tree, tail, sink, flags)?;
+        if sink.report_count() != reports_start {
+            return Ok(Vec::new());
+        }
+        out.extend(res);
+        if sink.halted().is_some() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Finalize a document held by `CoreRoute::inner` for user-facing YAML/JSON output.
+fn finalize_written_doc(value: &mut OwnedValue, tree: &mut CommentTree, flags: AliasEvalFlags) {
+    if !flags.need_comments {
+        *tree = CommentTree::empty();
+        return;
+    }
+    defer_held_line_comments(value, tree, flags.strip_style);
+    if flags.strip_style {
+        *tree = strip_presentation_style(value, tree);
+    }
+    enforce_anchor_soundness_printed(value, tree, flags.sort_keys, None);
+}
+
+/// Evaluate a top-level comma on a document with aliases where at least one branch writes through
+/// or to an alias-tracked position (`.y[0] = 9, .x`, `.x, .y[0] = 9`, `del(.y[0]), .x`,
+/// `.y[0] = 9 | .x, .y`, #8717).
+fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    branches: &[Expr],
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    enum BranchKind {
+        WholeWrite,
+        PrefixWrite { prefix: Expr, tail: Expr },
+        Other,
+    }
+    enum CommaSlot {
+        Ready(Vec<ResultWithComments>),
+        FinalRoot,
+        FinalRead(Expr),
+    }
+
+    let mut kinds = Vec::with_capacity(branches.len());
+    let mut del_targets: Vec<Vec<Vec<OwnedValue>>> = Vec::with_capacity(branches.len());
+    let mut any_write = false;
+    for branch in branches {
+        if let Some(dels) = safe_alias_write_dels(branch, groups) {
+            any_write = true;
+            del_targets.push(dels);
+            kinds.push(BranchKind::WholeWrite);
+        } else if let Some((prefix, tail, dels)) = split_safe_alias_write_prefix(branch, groups) {
+            any_write = true;
+            del_targets.push(dels);
+            kinds.push(BranchKind::PrefixWrite { prefix, tail });
+        } else {
+            del_targets.push(Vec::new());
+            kinds.push(BranchKind::Other);
+        }
+    }
+    if !any_write {
+        return Ok(None);
+    }
+
+    let can_defer_read = |idx: usize, read_expr: &Expr| -> bool {
+        let later_writes = kinds[idx + 1..]
+            .iter()
+            .any(|k| !matches!(k, BranchKind::Other));
+        if !later_writes {
+            return false;
+        }
+        let Some(steps) = static_nav_steps(read_expr) else {
+            return false;
+        };
+        if steps.is_empty() {
+            return false;
+        }
+        let read_path = redirect_path_through_groups(&steps_to_owned_path(&steps), groups, true);
+        !del_targets[idx + 1..]
+            .iter()
+            .flatten()
+            .any(|del| path_invalidated_by_del(&read_path, del))
+    };
+
+    let mut state: Option<(OwnedValue, CommentTree)> = None;
+    let mut slots: Vec<CommaSlot> = Vec::with_capacity(branches.len());
+    let reports_start = sink.report_count();
+    for (idx, (branch, kind)) in branches.iter().zip(&kinds).enumerate() {
+        match kind {
+            BranchKind::WholeWrite => {
+                let mut docs = eval_write_on_state(&state, cursor, branch, sink)?;
+                if sink.report_count() != reports_start {
+                    return Ok(Some(Vec::new()));
+                }
+                if docs.len() == 1 {
+                    state = Some(docs.remove(0));
+                    slots.push(CommaSlot::FinalRoot);
+                } else {
+                    for (val, tree) in &mut docs {
+                        finalize_written_doc(val, tree, flags);
+                    }
+                    slots.push(CommaSlot::Ready(docs));
+                }
+            }
+            BranchKind::PrefixWrite { prefix, tail } => {
+                let mut docs = eval_write_on_state(&state, cursor, prefix, sink)?;
+                if sink.report_count() != reports_start {
+                    return Ok(Some(Vec::new()));
+                }
+                if docs.len() == 1 {
+                    let (val, tree) = docs.remove(0);
+                    if can_defer_read(idx, tail) {
+                        state = Some((val, tree));
+                        slots.push(CommaSlot::FinalRead(tail.clone()));
+                    } else {
+                        let res =
+                            eval_tail_on_written_doc(val.clone(), tree.clone(), tail, sink, flags)?;
+                        if sink.report_count() != reports_start {
+                            return Ok(Some(Vec::new()));
+                        }
+                        state = Some((val, tree));
+                        slots.push(CommaSlot::Ready(res));
+                    }
+                } else {
+                    let res = eval_tail_over_docs(docs, tail, sink, flags, reports_start)?;
+                    if sink.report_count() != reports_start {
+                        return Ok(Some(Vec::new()));
+                    }
+                    slots.push(CommaSlot::Ready(res));
+                }
+            }
+            BranchKind::Other => {
+                if can_defer_read(idx, branch) {
+                    slots.push(CommaSlot::FinalRead(branch.clone()));
+                } else {
+                    let res = eval_expr_on_state(&state, cursor, branch, sink, flags)?;
+                    if sink.report_count() != reports_start {
+                        return Ok(Some(Vec::new()));
+                    }
+                    slots.push(CommaSlot::Ready(res));
+                }
+            }
+        }
+        if sink.halted().is_some() {
+            break;
+        }
+    }
+
+    let mut out = Vec::new();
+    for slot in slots {
+        match slot {
+            CommaSlot::Ready(res) => out.extend(res),
+            CommaSlot::FinalRoot => {
+                if let Some((mut val, mut tree)) = state.clone() {
+                    finalize_written_doc(&mut val, &mut tree, flags);
+                    out.push((val, tree));
+                }
+            }
+            CommaSlot::FinalRead(read_expr) => {
+                let res = eval_expr_on_state(&state, cursor, &read_expr, sink, flags)?;
+                if sink.report_count() != reports_start {
+                    return Ok(Some(Vec::new()));
+                }
+                out.extend(res);
+                if sink.halted().is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Evaluate a literal-key object construction whose entries contain an alias write
+/// (`{"v": (.y[0] = 9 | .x)}`, #8717), threading document mutations left to right.
+fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    defs: &[&Expr],
+    entries: &[jq::ObjectEntry],
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    sink: &mut ErrorSink,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    if !entries
+        .iter()
+        .all(|e| matches!(e.key, ObjectKey::Literal(_)))
+        || !entries.iter().any(|e| {
+            let wrapped = wrap_func_defs(defs, e.value.clone());
+            safe_alias_write_dels(&wrapped, groups).is_some()
+                || has_alias_write_remainder_shape(&wrapped, groups)
+        })
+    {
+        return Ok(None);
+    }
+    let mut pairs: Vec<(&str, Vec<OwnedValue>)> = Vec::with_capacity(entries.len());
+    let mut state: Option<(OwnedValue, CommentTree)> = None;
+    let reports_start = sink.report_count();
+    for entry in entries {
+        let ObjectKey::Literal(key) = &entry.key else {
+            return Ok(None);
+        };
+        let wrapped = wrap_func_defs(defs, entry.value.clone());
+        let res = if safe_alias_write_dels(&wrapped, groups).is_some() {
+            let mut docs = eval_write_on_state(&state, cursor, &wrapped, sink)?;
+            if docs.len() == 1 && sink.report_count() == reports_start {
+                let (val, tree) = docs.remove(0);
+                state = Some((val.clone(), tree));
+                vec![(val, CommentTree::empty())]
+            } else {
+                docs
+            }
+        } else if let Some((prefix, tail, _)) = split_safe_alias_write_prefix(&wrapped, groups) {
+            let mut docs = eval_write_on_state(&state, cursor, &prefix, sink)?;
+            if sink.report_count() != reports_start {
+                return Ok(Some(Vec::new()));
+            }
+            if docs.len() == 1 {
+                let (val, tree) = docs.remove(0);
+                let out = eval_tail_on_written_doc(
+                    val.clone(),
+                    tree.clone(),
+                    &tail,
+                    sink,
+                    AliasEvalFlags::VALUE_ONLY,
+                )?;
+                state = Some((val, tree));
+                out
+            } else {
+                eval_tail_over_docs(docs, &tail, sink, AliasEvalFlags::VALUE_ONLY, reports_start)?
+            }
+        } else {
+            eval_expr_on_state(&state, cursor, &wrapped, sink, AliasEvalFlags::VALUE_ONLY)?
+        };
+        if sink.report_count() != reports_start || sink.halted().is_some() || res.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        pairs.push((key.as_str(), res.into_iter().map(|(v, _)| v).collect()));
+    }
+    let mut rows: Vec<Vec<(&str, OwnedValue)>> = vec![Vec::with_capacity(pairs.len())];
+    for (key, vals) in pairs {
+        let mut next = Vec::new();
+        for row in &rows {
+            for val in &vals {
+                let mut copy = row.clone();
+                copy.push((key, val.clone()));
+                next.push(copy);
+            }
+        }
+        rows = next;
+    }
+    let out = rows
+        .into_iter()
+        .map(|row| {
+            let mut builder = ObjectBuilder::new();
+            for (key, val) in row {
+                builder.push::<YqSemantics>(key.to_string(), val);
+            }
+            (OwnedValue::Object(builder.finish()), CommentTree::empty())
+        })
+        .collect();
+    Ok(Some(out))
+}
+
+/// Handle the remaining `#8717` shapes where a write through an alias is followed by, wrapped in,
+/// or joined beside another stage of the same program:
+/// - `as` and `def` wrappers (`. as $r | .y[0] = 9 | .x`, `def f: .y[0] = 9; f | .x`),
+/// - commas (`.y[0] = 9, .x`, `.x, .y[0] = 9`, `del(.y[0]), .x`, `.y[0] = 9 | .x, .y`),
+/// - constructions (`[.y[0] = 9, .x]`, `[.y[0] = 9 | .x]`, `{"v": (.y[0] = 9 | .x)}`),
+/// - a write after a read (`.y[0] = 9 | .x | .[1] = 7`, `del(.y[0]) | .x | .[0] = 7`),
+/// - recursive descents after a write (`.y[0] = 9 | ..`, `.y[0] = 9 | [.. | path]`,
+///   `.y[0] = 9 | [.. | select(tag == "!!int")]`), plus `del(.y[0]) | [...]` and `sort_keys`.
+///
+/// Returns `Ok(None)` when `expr` is outside these shapes (including metadata writes and
+/// `#8774`'s direct read-only-tail path), leaving evaluation to `evaluate_yaml_cursor_core`.
+fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    if count_meta_assigns(expr) > 0 || !holds_write(expr) {
+        return Ok(None);
+    }
+    let (defs, inner) = peel_func_defs(expr);
+    if defs.is_empty() && writes_before_reads(expr).is_some() {
+        return Ok(None);
+    }
+    let expanded;
+    let inner = match expand_tail_zero_arity_call(&defs, inner) {
+        Some(body) => {
+            expanded = body;
+            &expanded
+        }
+        None => inner,
+    };
+    let groups = collect_alias_groups(cursor);
+
+    // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`,
+    //    and re-enter the document route so `BODY` gets the full alias-write handling.
+    if let Expr::As {
+        expr: source,
+        var,
+        body,
+    } = inner
+    {
+        let wrapped_body = wrap_func_defs(&defs, (**body).clone());
+        if !has_alias_write_remainder_shape(&wrapped_body, &groups) {
+            return Ok(None);
+        }
+        let wrapped_source = wrap_func_defs(&defs, (**source).clone());
+        let reports_start = sink.report_count();
+        let bound_vals =
+            evaluate_yaml_cursor_in_document(cursor, &wrapped_source, sink, false, false, false)?;
+        if sink.report_count() != reports_start || sink.halted().is_some() {
+            return Ok(Some(Vec::new()));
+        }
+        let uses_var = jq::walk::any_subexpr(
+            &wrapped_body,
+            &mut |e| matches!(e, Expr::Var(v) if v == var),
+        );
+        let mut out = Vec::new();
+        for (val, _) in bound_vals {
+            let iter_body = if uses_var {
+                jq::substitute_vars(&wrapped_body, [(var.as_str(), &val)])
+            } else {
+                wrapped_body.clone()
+            };
+            let res = evaluate_yaml_cursor_in_document(
+                cursor,
+                &iter_body,
+                sink,
+                flags.need_comments,
+                flags.strip_style,
+                flags.sort_keys,
+            )?;
+            if sink.report_count() != reports_start {
+                return Ok(Some(Vec::new()));
+            }
+            out.extend(res);
+            if sink.halted().is_some() {
+                break;
+            }
+        }
+        return Ok(Some(out));
+    }
+
+    // 2. Top-level comma (`.y[0] = 9, .x`, `.x, .y[0] = 9`, `del(.y[0]), .x`, ...).
+    if let Some(raw_branches) = top_level_comma_branches(inner) {
+        let branches: Vec<Expr> = raw_branches
+            .into_iter()
+            .map(|b| wrap_func_defs(&defs, b.clone()))
+            .collect();
+        return eval_alias_comma(cursor, &branches, &groups, sink, flags);
+    }
+
+    // 3. Array construction (`[.y[0] = 9, .x]`, `[.y[0] = 9 | .x]`, `[.a.p = 2 | .b]`).
+    if let Expr::Array(body) = inner {
+        let wrapped = wrap_func_defs(&defs, (**body).clone());
+        if safe_alias_write_dels(&wrapped, &groups).is_some()
+            || has_alias_write_remainder_shape(&wrapped, &groups)
+        {
+            let reports_start = sink.report_count();
+            let items =
+                evaluate_yaml_cursor_in_document(cursor, &wrapped, sink, false, false, false)?;
+            if sink.report_count() != reports_start || sink.halted().is_some() {
+                return Ok(Some(Vec::new()));
+            }
+            let array = OwnedValue::Array(items.into_iter().map(|(v, _)| v).collect());
+            return Ok(Some(vec![(array, CommentTree::empty())]));
+        }
+        return Ok(None);
+    }
+
+    // 4. Literal-key object construction (`{"v": (.y[0] = 9 | .x)}`).
+    if let Expr::Object(entries) = inner {
+        return eval_alias_object_construction(cursor, &defs, entries, &groups, sink);
+    }
+
+    // 5. Pipe with a comma head (`(.y[0] = 9, .x) | length`) or a safe write prefix followed by
+    //    any tail (`.y[0] = 9 | .x | .[1] = 7`, `.y[0] = 9 | ..`, `.y[0] = 9 | [.. | path]`,
+    //    `def f: .y[0] = 9; f | .x`, `del(.y[0]) | [.x]`, `.a.p = 2 | sort_keys(.) | [.b]`).
+    let mut stages = Vec::new();
+    flatten_plain_pipe(inner, &mut stages);
+    if stages.len() < 2 {
+        return Ok(None);
+    }
+    if let Some(raw_branches) = top_level_comma_branches(stages[0]) {
+        let branches: Vec<Expr> = raw_branches
+            .into_iter()
+            .map(|b| wrap_func_defs(&defs, b.clone()))
+            .collect();
+        let reports_start = sink.report_count();
+        if let Some(head_docs) =
+            eval_alias_comma(cursor, &branches, &groups, sink, AliasEvalFlags::INNER)?
+        {
+            if sink.report_count() != reports_start {
+                return Ok(Some(Vec::new()));
+            }
+            let tail = wrap_func_defs(&defs, pipe_of(&stages[1..]));
+            return eval_tail_over_docs(head_docs, &tail, sink, flags, reports_start).map(Some);
+        }
+    }
+    for split in (0..stages.len() - 1).rev() {
+        let prefix = wrap_func_defs(&defs, pipe_of(&stages[..=split]));
+        if safe_alias_write_dels(&prefix, &groups).is_some() {
+            let tail = wrap_func_defs(&defs, pipe_of(&stages[split + 1..]));
+            let reports_start = sink.report_count();
+            let docs = evaluate_yaml_cursor_core(
+                cursor,
+                &prefix,
+                sink,
+                true,
+                false,
+                false,
+                CoreRoute::inner(None),
+            )?;
+            if sink.report_count() != reports_start {
+                return Ok(Some(Vec::new()));
+            }
+            return eval_tail_over_docs(docs, &tail, sink, flags, reports_start).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `expr` writes nothing: reads, constructions and operators over them. An allow-list, so
@@ -16012,6 +17008,16 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         None
     };
     let Some((prefix, nav, steps)) = split else {
+        if cursor.index().has_aliases() && !is_alias_sensitive_assign(expr) {
+            let flags = AliasEvalFlags {
+                need_comments,
+                strip_style,
+                sort_keys,
+            };
+            if let Some(results) = evaluate_alias_write_remainder(cursor, expr, sink, flags)? {
+                return Ok(results);
+            }
+        }
         return evaluate_yaml_cursor_core(
             cursor,
             expr,
