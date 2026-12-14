@@ -5113,6 +5113,60 @@ fn static_del_paths(lhs: &Expr) -> Option<Vec<Vec<PathStep>>> {
     }
 }
 
+/// Whether `expr` addresses only the current target or a slice run of it (`.`, `.[1:]`,
+/// `.[$i:]`, `. | .[1:]`) without descending into a named child slot (#8462).
+fn is_root_or_slice_run(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Slice { .. } => true,
+        Expr::SliceExpr { target, .. } => is_root_or_slice_run(target),
+        Expr::Paren(inner) | Expr::Optional(inner) => is_root_or_slice_run(inner),
+        Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_root_or_slice_run),
+        _ => false,
+    }
+}
+
+/// Whether `path` in a self-deleting `Expr::Update` names a non-root slot (`with(.x; del(.[1:]))`,
+/// `with(.[0]; del(.[1:]))`), rather than a root no-op (`with(.; del(.[1:]))`,
+/// `with(.[1:]; del(.))`) that leaves the root document intact (#8462).
+fn is_non_root_update_del_path(path: &Expr) -> bool {
+    !is_root_or_slice_run(path)
+}
+
+/// Whether an `Expr::Update` filter unconditionally self-deletes its target node in yq mode
+/// (`with(.x; del(.[1:]))`, `.x |= del(.[1:])`, `with(.x; del(.))`, `with(.x; .[1:] |= del(.))`),
+/// so comment and presentation reconciliation treats the update as a deletion of `path` (#8462).
+///
+/// Uses a strict allowlist for pipe prefixes: only identity-only stages (`.` / `(.)`) may precede
+/// the self-deleting stage, so conditional or fan-out prefixes (`select(...)`, `.[]`, etc.) are
+/// never misclassified as unconditional deletions.
+fn is_self_deleting_update_filter(filter: &Expr) -> bool {
+    fn is_identity_only(expr: &Expr) -> bool {
+        match strip_parens(expr) {
+            Expr::Identity => true,
+            Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_identity_only),
+            _ => false,
+        }
+    }
+    match strip_parens(filter) {
+        Expr::Builtin(Builtin::Del(path)) => is_root_or_slice_run(path),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if is_self_deleting_update_filter(stage) {
+                    return true;
+                }
+                if !is_identity_only(stage) {
+                    return false;
+                }
+            }
+            false
+        }
+        Expr::Update { path, filter } => {
+            is_root_or_slice_run(path) && is_self_deleting_update_filter(filter)
+        }
+        _ => false,
+    }
+}
+
 /// Resolve which paths `expr` writes to, or `None` when any write stage's
 /// left-hand side is not a static navigation chain (#870).
 ///
@@ -5246,6 +5300,16 @@ fn collect_write_targets_with_aliases(
                     && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
             }
             Expr::Update { path, filter } => {
+                // #8462: `with(.x; del(.[1:]))` / `.x |= del(.[1:])` deletes `path` itself; a
+                // root-only target (`with(.; del(.[1:]))`, `with(.[1:]; del(.))`) is a no-op that
+                // leaves the root document intact.
+                if is_self_deleting_update_filter(filter) {
+                    return if is_non_root_update_del_path(path) {
+                        push(path, WriteKind::Del, (false, false), out)
+                    } else {
+                        true
+                    };
+                }
                 // `.a |= . + "z"`.
                 let appends = matches!(
                     strip_parens(filter),
@@ -7081,6 +7145,24 @@ fn chained_write_stages<'e>(
             }
             Expr::Builtin(Builtin::Del(path)) => {
                 // #8461: as `collect_write_targets` reads it.
+                match del_slice_run_prefix(path)
+                    .map(as_slots)
+                    .or_else(|| static_path(path))
+                {
+                    Some(removed) => stages.push(ChainStage::Del(removed)),
+                    None => {
+                        let (parent, slots) = items_removed(path)?;
+                        stages.push(ChainStage::DelItems(as_slots(parent), slots));
+                    }
+                }
+            }
+            Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
+                // #8462: a self-deleting `with`/`|=` removes `path` just like `del(path)`, while a
+                // root-only target (`with(.; del(.[1:]))`, `with(.[1:]; del(.))`) is a no-op.
+                if !is_non_root_update_del_path(path) {
+                    stages.push(ChainStage::Identity);
+                    continue;
+                }
                 match del_slice_run_prefix(path)
                     .map(as_slots)
                     .or_else(|| static_path(path))
@@ -9973,6 +10055,22 @@ fn collect_alias_mark_stages(expr: &Expr) -> Option<Vec<AliasMarkStage<'_>>> {
                 AliasMarkStage::UnknownDel
             } else {
                 match static_del_paths(inner) {
+                    Some(paths) => AliasMarkStage::Del(paths),
+                    None => AliasMarkStage::UnknownDel,
+                }
+            }])
+        }
+        Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
+            if !is_non_root_update_del_path(path) {
+                return Some(Vec::new());
+            }
+            let has_slice = jq::walk::any_subexpr(path, &mut |e| {
+                matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+            });
+            Some(vec![if has_slice {
+                AliasMarkStage::UnknownDel
+            } else {
+                match static_del_paths(path) {
                     Some(paths) => AliasMarkStage::Del(paths),
                     None => AliasMarkStage::UnknownDel,
                 }

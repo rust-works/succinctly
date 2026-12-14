@@ -1392,6 +1392,90 @@ pub(crate) mod yq_owned_at_doc_root {
     }
 }
 
+/// Tracks whether a yq-mode `|=` / `with` update body is running on a non-root node (so a `del`
+/// targeting that node itself — `del(.)`, `del(.[1:])`, `del(.[1:][0:])`, `del(.[$i:])` — deletes
+/// the node from its enclosing parent rather than treating it as a parentless document root), and
+/// records whether any `del` in the body deleted that target node (#8462).
+///
+/// Nested updates (`with(.m; with(.x; del(.[1:])))`) save and restore the enclosing state on
+/// [`Guard`], so deleting `.x` sets `DELETED` only for `.x`'s update frame and never leaks to `.m`.
+#[cfg(feature = "std")]
+mod yq_update_self_delete {
+    use std::cell::Cell;
+
+    const INACTIVE: u8 = 0;
+    const ARMED: u8 = 1;
+    const DELETED: u8 = 2;
+
+    thread_local! {
+        static STATE: Cell<u8> = const { Cell::new(INACTIVE) };
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_armed() -> bool {
+        STATE.with(Cell::get) != INACTIVE
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_deleted() {
+        STATE.with(|c| {
+            if c.get() == ARMED {
+                c.set(DELETED);
+            }
+        });
+    }
+
+    #[must_use]
+    pub(crate) struct Guard(u8);
+
+    impl Guard {
+        pub(crate) fn enter() -> Self {
+            Self(STATE.with(|c| c.replace(ARMED)))
+        }
+
+        pub(crate) fn was_deleted(&self) -> bool {
+            STATE.with(Cell::get) == DELETED
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STATE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+/// Tracks whether the current yq-mode `|=` / `with` update body is running directly on an
+/// un-redirected alias node (e.g. `with(.a; .[1:][-1] = 9)` or `with(.a; del(.[1:][-1]))` over
+/// `a: *s`), so slicing `.` inside that body sees the alias node's own empty sequence `[]` rather
+/// than the anchored value (#8462).
+#[cfg(feature = "std")]
+mod yq_update_target_is_alias {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[inline(always)]
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(is_alias: bool) -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(is_alias)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
 /// Set while an `--eval-all` update is run again in the documents' own order for the error main
 /// raised, because yq's order cannot be replayed for one of them (#8209,
 /// `eval_generic::update_together`): each update then keeps its first failing target's error.
@@ -1474,6 +1558,42 @@ pub(crate) mod yq_owned_at_doc_root {
 
     pub(crate) fn with<R>(_at_root: bool, f: impl FnOnce() -> R) -> R {
         f()
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod yq_update_self_delete {
+    pub(crate) fn is_armed() -> bool {
+        false
+    }
+
+    pub(crate) fn mark_deleted() {}
+
+    #[must_use]
+    pub(crate) struct Guard;
+
+    impl Guard {
+        pub(crate) fn enter() -> Self {
+            Self
+        }
+
+        pub(crate) fn was_deleted(&self) -> bool {
+            false
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+mod yq_update_target_is_alias {
+    pub(crate) fn active() -> bool {
+        false
+    }
+
+    #[must_use]
+    pub(crate) struct Guard;
+
+    pub(crate) fn enter(_is_alias: bool) -> Guard {
+        Guard
     }
 }
 
@@ -2725,15 +2845,35 @@ pub mod alias_identity {
     /// the shared node), `false` otherwise — `.b |= 5` rebinds, and so does
     /// every `=`/compound assign/`del()` whose path ends at the alias.
     pub(crate) fn redirect_paths(paths: &mut Vec<Expr>, doc: &OwnedValue, opts: Redirect) {
-        with_table(|table| {
+        if !active() {
+            return;
+        }
+        let input = core::mem::take(paths);
+        *paths = redirect_paths_marked(input, doc, opts)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+    }
+
+    /// Like [`redirect_paths`], also recording for each resulting path whether its terminal
+    /// position before any `through_terminal` redirect was an active alias node (#8462).
+    pub(crate) fn redirect_paths_marked(
+        paths: Vec<Expr>,
+        doc: &OwnedValue,
+        opts: Redirect,
+    ) -> Vec<(Expr, bool)> {
+        if let Some(marked) = with_table(|table| {
             let mut out = vec_with_capacity(paths.len());
-            for path in paths.drain(..) {
+            for path in &paths {
                 let mut components = Vec::new();
-                push_path_components(&mut components, &path);
-                redirect_components(components, doc, table, opts, 0, &mut out);
+                push_path_components(&mut components, path);
+                redirect_components(components, doc, table, opts, 0, false, &mut out);
             }
-            *paths = out;
-        });
+            out
+        }) {
+            return marked;
+        }
+        paths.into_iter().map(|path| (path, false)).collect()
     }
 
     /// Whether `components` (a path from the document root) currently stands at an active alias
@@ -2876,7 +3016,8 @@ pub mod alias_identity {
         table: &AliasTable,
         opts: Redirect,
         hops: usize,
-        out: &mut Vec<Expr>,
+        mut terminal_alias: bool,
+        out: &mut Vec<(Expr, bool)>,
     ) {
         let mut prefix: Vec<OwnedValue> = Vec::new();
         let mut i = 0;
@@ -2948,7 +3089,15 @@ pub mod alias_identity {
                                 let mut fanned = components[..i].to_vec();
                                 fanned.push(element);
                                 fanned.extend(components[i + 1..].iter().cloned());
-                                redirect_components(fanned, doc, table, opts, hops, out);
+                                redirect_components(
+                                    fanned,
+                                    doc,
+                                    table,
+                                    opts,
+                                    hops,
+                                    terminal_alias,
+                                    out,
+                                );
                             }
                             return;
                         }
@@ -2962,7 +3111,7 @@ pub mod alias_identity {
                         collapse_slice_member(&components, i, &prefix, doc, table, opts, hops)
                     {
                         for path in collapsed {
-                            redirect_components(path, doc, table, opts, hops, out);
+                            redirect_components(path, doc, table, opts, hops, terminal_alias, out);
                         }
                         return;
                     }
@@ -2972,13 +3121,15 @@ pub mod alias_identity {
             }
             i += 1;
             // Reaching here with `i == components.len()` means every component
-            // was static, so the whole path names one concrete position. A path that goes on
-            // only by slicing ends here too (#8444): yq's slice of a node is a copy that keeps the
-            // node's own path, so `del(.a[1:])` over `a: *s` deletes `a`, the alias position,
-            // where a path that passes through the alias deletes in the anchor.
-            let is_proper_prefix = components[i..]
-                .iter()
-                .any(|c| !matches!(unwrap_path_component(c).0, Expr::Slice { .. }));
+            // was static, so the whole path names one concrete position. A path whose next step is
+            // a slice never dereferences the alias (#8444, #8462): yq's slice reads the alias
+            // node's own empty content and returns a detached `[]` carrying the alias's own path,
+            // so `del(.a[1:])` deletes `a` and writes/deletes below the slice (`.a[1:][-1] = 9`,
+            // `del(.a[1:][-1])`, `.s[1:].x = 9`) run against that empty `[]`, not the anchor.
+            let next_is_slice = components
+                .get(i)
+                .is_some_and(|c| matches!(unwrap_path_component(c).0, Expr::Slice { .. }));
+            let is_proper_prefix = i < components.len() && !next_is_slice;
             // A merged member is the source's node whether the path goes on or ends here: yq
             // writes `.item.x = 5` into the anchor, where `.b = 5` over an alias rebinds (#6785).
             if let Some(member) = table
@@ -2998,24 +3149,42 @@ pub mod alias_identity {
                     redirected.push(last.clone());
                 }
                 redirected.extend(components[i..].iter().cloned());
-                redirect_components(redirected, doc, table, opts, hops + 1, out);
+                redirect_components(redirected, doc, table, opts, hops + 1, terminal_alias, out);
                 return;
             }
-            if (is_proper_prefix || opts.through_terminal) && hops < table.hop_bound() {
+            if i == components.len() {
+                if let Some(def) = table.anchor_for(&prefix) {
+                    if same_node(doc, &prefix, def) {
+                        terminal_alias = true;
+                    }
+                }
+            }
+            if !next_is_slice
+                && (is_proper_prefix || opts.through_terminal)
+                && hops < table.hop_bound()
+            {
                 if let Some(def) = table.anchor_for(&prefix) {
                     if same_node(doc, &prefix, def) {
                         if let Some(mut redirected) =
                             def.iter().map(step_to_expr).collect::<Option<Vec<Expr>>>()
                         {
                             redirected.extend(components[i..].iter().cloned());
-                            redirect_components(redirected, doc, table, opts, hops + 1, out);
+                            redirect_components(
+                                redirected,
+                                doc,
+                                table,
+                                opts,
+                                hops + 1,
+                                terminal_alias,
+                                out,
+                            );
                             return;
                         } // patchcov: coverage tolerate-line reason="unreachable: def is always a collect_alias_groups anchor path, which step_to_expr never fails on (#1351)"
                     }
                 }
             }
         }
-        out.push(rebuild(components));
+        out.push((rebuild(components), terminal_alias));
     }
 
     /// `components` with the run of slices at `at` and the index after it collapsed into the
@@ -4263,6 +4432,14 @@ pub mod alias_identity {
     }
 
     pub(crate) fn redirect_paths(_paths: &mut Vec<Expr>, _doc: &OwnedValue, _opts: Redirect) {}
+
+    pub(crate) fn redirect_paths_marked(
+        paths: Vec<Expr>,
+        _doc: &OwnedValue,
+        _opts: Redirect,
+    ) -> Vec<(Expr, bool)> {
+        paths.into_iter().map(|path| (path, false)).collect()
+    }
 
     /// No anchor is known without a table, so nothing splits.
     pub(crate) fn split_below_deleted_anchors(
@@ -6782,6 +6959,12 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
         Expr::SliceExpr { target, start, end } => {
             eval_slice_expr::<W, S>(target, start, end, value, optional)
+        }
+
+        // #8462: inside `with(.a; ...)` / `.a |= ...` over an alias node, slicing `.` yields an
+        // empty sequence `[]` rather than the anchored value.
+        Expr::Slice { .. } if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() => {
+            QueryResult::Owned(OwnedValue::array())
         }
 
         Expr::Slice { start, end, .. } => match value {
@@ -15355,6 +15538,9 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     let yq_at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
     let yq_first_is_root = yq_at_root && yq_stage_first_item_is_doc_root(first);
+    let yq_leaves_alias = S::TAG == EvalTag::Yq
+        && yq_update_target_is_alias::active()
+        && !yq_stage_keeps_alias_target(first);
 
     // Whatever ended the *downstream* stages, recorded out-of-band because the
     // driver closure can only answer `Demand`. A downstream stop or escape has
@@ -15383,6 +15569,8 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let leave_root = yq_first_is_root && emitted_first;
             emitted_first = true;
             let _at_root_guard = leave_root.then(|| yq_owned_at_doc_root::enter(false));
+            let _alias_target_guard =
+                yq_leaves_alias.then(|| yq_update_target_is_alias::enter(false));
             let flow = match item {
                 // The whole pipe needs no path context, so no suffix of it does
                 // (#5417): not walked again at each stage.
@@ -15525,6 +15713,28 @@ fn yq_stage_stays_at_doc_root(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
         Expr::Optional(inner) => yq_stage_stays_at_doc_root(inner),
+        _ => false,
+    }
+}
+
+/// Whether `stage` keeps `.` on the same alias target node for [`yq_update_target_is_alias`]
+/// (#8462): identity, `select(...)`, `debug`/`stderr`, `del` below `.`, or an in-place write
+/// whose target is not `.` itself. Constructing or replacing `.` disarms the alias-target flag
+/// for downstream stages.
+fn yq_stage_keeps_alias_target(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Identity
+        | Expr::Builtin(
+            Builtin::Select(_) | Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr,
+        ) => true,
+        Expr::Optional(inner) => yq_stage_keeps_alias_target(inner),
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => !is_root_path(path),
+        Expr::Builtin(Builtin::Del(path)) => !is_root_path(path) && !path_starts_with_slice(path),
+        Expr::Pipe(stages) => stages.iter().all(yq_stage_keeps_alias_target),
+        Expr::As { body, .. } | Expr::AsPattern { body, .. } => yq_stage_keeps_alias_target(body),
         _ => false,
     }
 }
@@ -21493,10 +21703,15 @@ fn projection_peel<S: EvalSemantics>(
         // `[.. | parent?] | .[0:2]` -- an array of n shared copies of the
         // document -- is quadratic in its size.
         (None, Expr::Slice { start, end, .. }) => {
-            let Ok(Some(child)) = slice_owned_value_read::<S>(input, *start, *end, optional) else {
-                return None;
-            };
-            child
+            if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+                OwnedValue::array()
+            } else {
+                let Ok(Some(child)) = slice_owned_value_read::<S>(input, *start, *end, optional)
+                else {
+                    return None;
+                };
+                child
+            }
         }
         // #4068: jq defines `first`/`last` as `.[0]`/`.[-1]`, so they are that
         // navigation (jq mode only, see [`is_peelable_head`]): an array's
@@ -21540,6 +21755,8 @@ fn projection_peel<S: EvalSemantics>(
         child = stepped;
         rest = tail;
     }
+    let _not_alias = (S::TAG == EvalTag::Yq && yq_update_target_is_alias::active())
+        .then(|| yq_update_target_is_alias::enter(false));
     Some(RestPipe::new(rest).run_owned::<S>(&child, optional, Reentry::REBUILT, sink))
 }
 
@@ -44517,6 +44734,10 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let yq_first_is_root = yq_at_root && yq_stage_first_item_is_doc_root(first);
     let yq_leaves_root = yq_at_root && !yq_stage_stays_at_doc_root(first) && !yq_first_is_root;
     let _at_root_guard = yq_leaves_root.then(|| yq_owned_at_doc_root::enter(false));
+    let yq_leaves_alias = S::TAG == EvalTag::Yq
+        && yq_update_target_is_alias::active()
+        && !yq_stage_keeps_alias_target(first);
+    let _alias_target_guard = yq_leaves_alias.then(|| yq_update_target_is_alias::enter(false));
     let _detach_guard = if track_yq {
         match unwrap_paren(first) {
             Expr::TrackedVar(var) => var
@@ -46814,6 +47035,17 @@ fn slice_pair<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }};
     }
 
+    // #8462: slicing `.` directly inside an update over an alias node yields `[]` (after
+    // validating the computed bounds against an empty sequence).
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() && is_root_path(target) {
+        match slice_owned_value_read_computed::<S>(&OwnedValue::array(), s, e, optional) {
+            Ok(Some(v)) => out.push(v),
+            Ok(None) => {}
+            Err(err) => return (out, Some(Control::Error(err))),
+        }
+        return (out, None);
+    }
+
     'process_pair: {
         // Borrowed and owned targets are kept apart so the common
         // (borrowed) case never materializes the document --
@@ -48264,6 +48496,16 @@ fn yq_del_walk_pads(root: &OwnedValue, steps: &[DeleteStep]) -> bool {
 /// or a scalar yields nothing to fail on. A component it does not model (a computed index, a
 /// recursive descent) ends that branch as a no-op.
 fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalError> {
+    let mut prefix = Vec::new();
+    yq_del_walk_error_at(current, current, steps, Some(&mut prefix))
+}
+
+fn yq_del_walk_error_at(
+    doc: &OwnedValue,
+    current: &OwnedValue,
+    steps: &[DeleteStep],
+    prefix: Option<&mut Vec<Expr>>,
+) -> Option<EvalError> {
     let (step, rest) = steps.split_first()?;
     match &step.component {
         Expr::Field(name) => match current {
@@ -48273,7 +48515,17 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
             // path-step error: confirmed live, real yq no-ops here rather than raising.
             OwnedValue::Array(_) if step.optional => None,
             OwnedValue::Array(_) => Some(EvalError::cannot_index_with_field("array", name)),
-            OwnedValue::Object(map) => yq_del_walk_error(map.get(name)?, rest),
+            OwnedValue::Object(map) => {
+                let next = map.get(name)?;
+                if let Some(prefix) = prefix {
+                    prefix.push(Expr::Field(name.clone()));
+                    let res = yq_del_walk_error_at(doc, next, rest, Some(prefix));
+                    prefix.pop();
+                    res
+                } else {
+                    yq_del_walk_error_at(doc, next, rest, None)
+                }
+            }
             _ => None,
         },
         // #4568: a negative index below the start raises `index [N] out of range, array size is
@@ -48283,33 +48535,92 @@ fn yq_del_walk_error(current: &OwnedValue, steps: &[DeleteStep]) -> Option<EvalE
         // row. A scalar, string or mapping takes no index at all and ends the branch quietly.
         Expr::Index { idx, .. } => match current {
             OwnedValue::Array(arr) => match resolve_read_index(&OwnedValue::Int(*idx), arr.len()) {
-                Some(slot) => yq_del_walk_error(&arr[slot], rest),
+                Some(slot) => {
+                    if let Some(prefix) = prefix {
+                        prefix.push(Expr::Index {
+                            idx: slot as i64,
+                            key: None,
+                        });
+                        let res = yq_del_walk_error_at(doc, &arr[slot], rest, Some(prefix));
+                        prefix.pop();
+                        res
+                    } else {
+                        yq_del_walk_error_at(doc, &arr[slot], rest, None)
+                    }
+                }
                 None if *idx < 0 => {
                     Some(EvalError::yq_negative_index_out_of_range(*idx, arr.len()))
                 }
-                None => yq_del_walk_error(&OwnedValue::Null, rest),
+                None => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
             },
             OwnedValue::Null if *idx < 0 => {
                 Some(EvalError::yq_negative_index_out_of_range(*idx, 0))
             }
-            OwnedValue::Null => yq_del_walk_error(&OwnedValue::Null, rest),
+            OwnedValue::Null => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
             _ => None,
         },
         Expr::Iterate => match current {
-            OwnedValue::Array(arr) => arr.iter().find_map(|e| yq_del_walk_error(e, rest)),
-            OwnedValue::Object(map) => map.values().find_map(|v| yq_del_walk_error(v, rest)),
+            OwnedValue::Array(arr) => {
+                if let Some(prefix) = prefix {
+                    for (slot, e) in arr.iter().enumerate() {
+                        prefix.push(Expr::Index {
+                            idx: slot as i64,
+                            key: None,
+                        });
+                        let res = yq_del_walk_error_at(doc, e, rest, Some(prefix));
+                        prefix.pop();
+                        if res.is_some() {
+                            return res;
+                        }
+                    }
+                    None
+                } else {
+                    arr.iter()
+                        .find_map(|e| yq_del_walk_error_at(doc, e, rest, None))
+                }
+            }
+            OwnedValue::Object(map) => {
+                if let Some(prefix) = prefix {
+                    for (k, v) in map {
+                        prefix.push(Expr::Field(k.clone()));
+                        let res = yq_del_walk_error_at(doc, v, rest, Some(prefix));
+                        prefix.pop();
+                        if res.is_some() {
+                            return res;
+                        }
+                    }
+                    None
+                } else {
+                    map.values()
+                        .find_map(|v| yq_del_walk_error_at(doc, v, rest, None))
+                }
+            }
             _ => None,
         },
-        Expr::Slice { start, end, .. } => match current {
-            OwnedValue::String(_) => None,
-            _ => match slice_owned_value_read::<YqSemantics>(current, *start, *end, false) {
-                Ok(Some(sliced)) => yq_del_walk_error(&sliced, rest),
-                // `Array`, `Object` and every scalar but a string always slice to `Ok(Some(_))`.
-                // Unreachable in practice; falling through to the pre-existing no-op is the safe
-                // default if that ever changes.
-                _ => None,
-            },
-        },
+        Expr::Slice { start, end, .. } => {
+            // #8462: slicing an alias node produces an empty sequence `[]`, whatever its anchor
+            // holds (including a string or `null`), so downstream steps validate against `[]`.
+            let on_alias = prefix.as_deref().is_some_and(|p| {
+                if p.is_empty() {
+                    yq_update_target_is_alias::active()
+                } else {
+                    alias_identity::active() && alias_identity::is_alias_at(doc, p)
+                }
+            });
+            if on_alias {
+                return yq_del_walk_error_at(doc, &OwnedValue::array(), rest, None);
+            }
+            match current {
+                OwnedValue::String(_) => None,
+                _ => match slice_owned_value_read::<YqSemantics>(current, *start, *end, false) {
+                    Ok(Some(sliced)) => yq_del_walk_error_at(doc, &sliced, rest, None),
+                    // `Array`, `Object` and every scalar but a string always slice to `Ok(Some(_))`.
+                    // Unreachable in practice; falling through to the pre-existing no-op is the safe
+                    // default if that ever changes.
+                    _ => None,
+                },
+            }
+        }
         _ => None,
     }
 }
@@ -50711,8 +51022,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // *terminal* alias position is also redirected, and only when the filter
     // is itself a shape-preserving write (`.b |= (.p = 9)` mutates the shared
     // node in yq; `.b |= 5` rebinds the position) -- see `alias_identity`.
-    alias_identity::redirect_paths(
-        &mut paths,
+    let mut targeted = alias_identity::redirect_paths_marked(
+        paths,
         &result,
         alias_identity::Redirect {
             through_terminal: is_alias_sensitive_assign(filter_expr)
@@ -50721,7 +51032,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             collapse_slices: !is_alias_sensitive_assign(filter_expr),
         },
     );
-    let pre = alias_identity::active().then(|| result.clone());
+    let mut pre = alias_identity::active().then(|| result.clone());
     // #6087: yq updates the *nodes* a descent selects, so an outer node's update cannot move an inner
     // one out of reach: `(.. | select(tag == "!!map")) |= with_entries(.key |= "K_" + .)` renames every
     // level. These writes address nodes by path, and an outer rename invalidates the path an inner
@@ -50730,7 +51041,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // expression with no descent in it keeps the order it was named in (`(.a, .a.b) |= f`). A descent
     // reached through a user `def` or another builtin is not recognised here.
     if S::TAG == EvalTag::Yq
-        && paths.len() > 1
+        && targeted.len() > 1
         && any_subexpr(path_expr, &mut |e| {
             matches!(
                 e,
@@ -50741,12 +51052,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         })
     {
         // Cached: the key spells out a path's components, once per path and not once per comparison.
-        paths.sort_by_cached_key(|path| {
+        targeted.sort_by_cached_key(|(path, _)| {
             let mut steps = Vec::new();
             push_path_components(&mut steps, path);
             core::cmp::Reverse(steps.len())
         });
     }
+    let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
@@ -50811,8 +51123,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // of time and therefore always collects.
     let defer_deletes = S::TAG == EvalTag::Jq && paths.len() > 1;
     let mut deletes = DeferredUpdateDeletes::default();
+    let mut self_del_log =
+        (S::TAG == EvalTag::Yq && (paths.len() > 1 || pre.is_some())).then(DeleteRemovals::default);
     let mut untouched = true;
-    for path in &paths {
+    let mut last_rebased_idx = 0usize;
+    for idx in 0..paths.len() {
         let pos = positioned.then(|| UpdatePos {
             path: base.clone(),
             base_len: base.len(),
@@ -50822,37 +51137,118 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // #3036: a root path before any successful write still updates the
         // original document. A pending deletion leaves it untouched (#3030),
         // so a later root filter still sees `$x`'s own node.
-        let outcome = if untouched && is_root_path(path) {
-            update_root_with_filter::<S>(
+        let path = &paths[idx];
+        let root_path = is_root_path(path);
+        // #8462: capture alias status before entering `_body` (which disables `alias_identity`).
+        let alias_slice = yq_alias_slice_split::<S>(&result, path);
+        let target_is_alias = S::TAG == EvalTag::Yq && !root_path && target_was_alias[idx];
+        let outcome = if let Some((prefix, tail)) = alias_slice {
+            let _body = pre.is_some().then(alias_identity::enter_update_body);
+            let _not_root = (S::TAG == EvalTag::Yq && !prefix.is_empty())
+                .then(|| yq_owned_at_doc_root::enter(false));
+            let _not_alias = yq_update_target_is_alias::enter(false);
+            let mut throwaway = OwnedValue::array();
+            match update_path_steps_impl::<S>(
+                &mut throwaway,
+                &tail,
+                filter_expr,
+                false,
+                scalar_noop,
+                None,
+                None,
+            ) {
+                Ok(UpdateStep::SelfDeleted) if !prefix.is_empty() => {
+                    let prefix_expr = Expr::pipe(prefix);
+                    if let Some(log) = self_del_log.as_mut() {
+                        collect_single_del_removals(&result, &prefix_expr, &mut log.ops);
+                    }
+                    delete_at_path(&mut result, &prefix_expr, false, true, true)
+                        .map(|()| UpdateStep::RemovedChild)
+                        .map_err(EvalEscape::from)
+                }
+                Ok(UpdateStep::SelfDeleted) => Ok(UpdateStep::SelfDeleted),
+                Ok(step) => Ok(step),
+                Err(e) => Err(e),
+            }
+        } else if untouched && root_path {
+            let armed = S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed();
+            update_root_with_filter_step::<S>(
                 &mut result,
                 filter_expr,
                 pos.as_ref(),
                 Reentry::Proven,
                 defer_deletes.then_some(&mut deletes),
+                armed,
             )
         } else {
             // #6839: the body's own writes are relative to this target, not to the root. Only an
             // update that has a table (`pre`) has anything to switch off, and a root path that
             // comes after an earlier write (`(.a, .) |= f`) has a body whose paths are the
             // document's.
-            let _body =
-                (pre.is_some() && !is_root_path(path)).then(alias_identity::enter_update_body);
-            let _not_root = (S::TAG == EvalTag::Yq && !is_root_path(path))
-                .then(|| yq_owned_at_doc_root::enter(false));
-            update_path_with_deletes::<S>(
+            let _body = (pre.is_some() && !root_path).then(alias_identity::enter_update_body);
+            let _not_root =
+                (S::TAG == EvalTag::Yq && !root_path).then(|| yq_owned_at_doc_root::enter(false));
+            let _target_alias = (S::TAG == EvalTag::Yq && !root_path)
+                .then(|| yq_update_target_is_alias::enter(target_is_alias));
+            let update_deletes = if defer_deletes {
+                Some(UpdateDeletes::Jq(&mut deletes))
+            } else {
+                self_del_log.as_mut().map(UpdateDeletes::Yq)
+            };
+            update_path_with_deletes_step::<S>(
                 &mut result,
                 path,
                 filter_expr,
                 false,
                 scalar_noop,
                 pos.as_ref(),
-                defer_deletes.then_some(&mut deletes),
+                update_deletes,
             )
         };
         match outcome {
-            Ok(wrote) => {
-                if wrote {
+            Ok(step) => {
+                if step == UpdateStep::SelfDeleted
+                    && S::TAG == EvalTag::Yq
+                    && yq_update_self_delete::is_armed()
+                {
+                    yq_update_self_delete::mark_deleted();
+                }
+                if step.wrote() {
                     untouched = false;
+                }
+                if let Some(log) = self_del_log.as_mut() {
+                    if !log.ops.is_empty() {
+                        let step_ops = core::mem::take(&mut log.ops);
+                        if idx + 1 < paths.len() {
+                            rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
+                        }
+                        if let Some(prev) = pre.as_mut() {
+                            let mut body_removals = if writes_only_below_target(filter_expr) {
+                                alias_identity::adopt_body_member_edits(
+                                    prev,
+                                    &mut result,
+                                    &paths[last_rebased_idx..=idx],
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            if expr_deletes_merge_key(filter_expr) {
+                                body_removals.extend(alias_identity::apply_body_merge_key_deletes(
+                                    prev,
+                                    &mut result,
+                                    &paths[last_rebased_idx..=idx],
+                                ));
+                            }
+                            body_removals.extend(step_ops);
+                            alias_identity::mirror_and_rebase_after_del(
+                                prev,
+                                &mut result,
+                                &body_removals,
+                            );
+                            *prev = result.clone();
+                            last_rebased_idx = idx + 1;
+                        }
+                    }
                 }
             }
             // #3663: see the streaming route above.
@@ -50897,9 +51293,10 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     if let Some(pre) = &pre {
+        let remaining = &paths[last_rebased_idx..];
         // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
         let mut body_removals = if writes_only_below_target(filter_expr) {
-            alias_identity::adopt_body_member_edits(pre, &mut result, &paths)
+            alias_identity::adopt_body_member_edits(pre, &mut result, remaining)
         } else {
             Vec::new()
         };
@@ -50907,7 +51304,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             body_removals.extend(alias_identity::apply_body_merge_key_deletes(
                 pre,
                 &mut result,
-                &paths,
+                remaining,
             ));
         }
         if body_removals.is_empty() {
@@ -54019,12 +54416,132 @@ fn autovivify_array(root: &mut OwnedValue) {
 /// `optional`/`here` flag at any call site; only `set_path`'s
 /// `Expr::Optional` arm ever needs to tell it apart from a suppressible
 /// error, via [`EvalError::is_write_time_application_error`] (#498, #1303).
-fn write_index(arr: &mut ArrayVec, idx: i64, yq_mode: bool) -> Result<&mut OwnedValue, EvalError> {
+fn write_index_slot(arr: &mut ArrayVec, idx: i64, yq_mode: bool) -> Result<usize, EvalError> {
     let actual_idx = resolve_setpath_index(&OwnedValue::Int(idx), arr.len(), yq_mode)?;
     if actual_idx >= arr.len() {
         pad_with_nulls(&mut arr.make_vec(), actual_idx, yq_mode)?;
     }
+    Ok(actual_idx)
+}
+
+fn write_index(arr: &mut ArrayVec, idx: i64, yq_mode: bool) -> Result<&mut OwnedValue, EvalError> {
+    let actual_idx = write_index_slot(arr, idx, yq_mode)?;
     Ok(&mut arr[actual_idx])
+}
+
+/// #8462: in yq mode, slicing an alias node produces an empty sequence detached from the
+/// anchor, keeping the alias's own slot. Splits `path` at the first `Expr::Slice` whose target
+/// is an active alias (or the alias target of an enclosing update body), returning
+/// `(prefix_before_slice, steps_after_slice)`.
+fn yq_alias_slice_split<S: EvalSemantics>(
+    doc: &OwnedValue,
+    path: &Expr,
+) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let mut flat = Vec::new();
+    push_path_components(&mut flat, path);
+    for (i, step) in flat.iter().enumerate() {
+        if !matches!(unwrap_path_component(step).0, Expr::Slice { .. }) {
+            continue;
+        }
+        let is_alias = if i == 0 {
+            yq_update_target_is_alias::active()
+        } else {
+            alias_identity::active() && alias_identity::is_alias_at(doc, &flat[..i])
+        };
+        if is_alias {
+            return Some((flat[..i].to_vec(), flat[i + 1..].to_vec()));
+        }
+    }
+    None
+}
+
+/// Whether `path` begins with a slice of the current input (` .[1:]`, `.[1:][-1]`, `.[$i:]`, ...),
+/// through parens, `?`, and leading `.` stages (#8462).
+fn path_starts_with_slice(path: &Expr) -> bool {
+    match path {
+        Expr::Slice { .. } => true,
+        Expr::SliceExpr { target, .. } => is_root_path(target) || path_starts_with_slice(target),
+        Expr::IndexExpr { target, .. } => path_starts_with_slice(target),
+        Expr::Paren(inner) | Expr::Optional(inner) => path_starts_with_slice(inner),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if is_root_path(stage) {
+                    continue;
+                }
+                return path_starts_with_slice(stage);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_yq_slice_or_identity_step(expr: &Expr) -> bool {
+    match unwrap_path_component(expr).0 {
+        Expr::Slice { .. } | Expr::Identity => true,
+        Expr::Pipe(stages) => stages.iter().all(is_yq_slice_or_identity_step),
+        _ => false,
+    }
+}
+
+fn rest_is_yq_slice_or_identity_run(rest: &[Expr]) -> bool {
+    !rest.is_empty() && rest.iter().all(is_yq_slice_or_identity_step)
+}
+
+/// Rebase remaining paths in a multi-path yq update past array removals performed by an earlier
+/// sibling path (`with((.[0], .[1]); del(.[1:]))`, #8462).
+fn rebase_remaining_update_paths(remaining: &mut [Expr], ops: &[RemovalOp]) {
+    for op in ops {
+        let RemovalOp::ArrayIndices(container, indices) = op else {
+            continue;
+        };
+        if indices.is_empty() {
+            continue;
+        }
+        for path in remaining.iter_mut() {
+            let mut flat = Vec::new();
+            push_path_components(&mut flat, path);
+            if flat.len() <= container.len() {
+                continue;
+            }
+            let prefix_matches =
+                flat[..container.len()]
+                    .iter()
+                    .zip(container.iter())
+                    .all(|(step, c)| match (unwrap_path_component(step).0, c) {
+                        (Expr::Field(name), OwnedValue::String(k)) => name == k.as_str(),
+                        (Expr::Index { idx, .. }, OwnedValue::Int(i)) => *idx == *i,
+                        _ => false,
+                    });
+            if !prefix_matches {
+                continue;
+            }
+            let (component, optional) = unwrap_path_component(&flat[container.len()]);
+            let Expr::Index { idx, .. } = component else {
+                continue;
+            };
+            if *idx < 0 {
+                continue;
+            }
+            let shift = indices.iter().filter(|&&r| (r as i64) < *idx).count() as i64;
+            if shift == 0 {
+                continue;
+            }
+            let rebased = Expr::Index {
+                idx: *idx - shift,
+                key: None,
+            };
+            flat[container.len()] = if optional {
+                Expr::Optional(Box::new(rebased))
+            } else {
+                rebased
+            };
+            *path = Expr::pipe(flat);
+        }
+    }
 }
 
 /// #1428: does this path step reach its target *through* an `Iterate`?
@@ -54132,6 +54649,21 @@ fn set_path<S: EvalSemantics>(
     // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
     if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
         return set_path::<S>(root, &rewritten, new_value, scalar_noop, container_noop);
+    }
+    // #8462: a slice of an alias in yq evaluates on a detached empty sequence without touching
+    // the alias or its anchor.
+    if let Some((_, tail)) = yq_alias_slice_split::<S>(root, path_expr) {
+        let _body = alias_identity::active().then(alias_identity::enter_update_body);
+        let _not_alias = yq_update_target_is_alias::enter(false);
+        let mut throwaway = OwnedValue::array();
+        return set_path_steps::<S>(
+            &mut throwaway,
+            &tail,
+            new_value,
+            scalar_noop,
+            container_noop,
+            iterate_suffix_len(&tail),
+        );
     }
     match path_expr {
         Expr::Identity => {
@@ -55949,15 +56481,23 @@ fn is_root_path(path: &Expr) -> bool {
 fn assigns_to_its_own_target(body: &Expr) -> bool {
     match body {
         Expr::Assign { path, .. }
-        | Expr::Update { path, .. }
         | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. }
-        | Expr::Builtin(Builtin::Del(path)) => is_root_path(path),
+        | Expr::AlternativeAssign { path, .. } => is_root_path(path),
+        Expr::Update { path, filter } => {
+            is_root_path(path)
+                || (path_starts_with_slice(path) && assigns_to_its_own_target(filter))
+        }
+        Expr::Builtin(Builtin::Del(path)) => is_root_path(path) || path_starts_with_slice(path),
         // `setpath([]; X)` names the whole node.
         Expr::Builtin(Builtin::SetPath(path, _)) => is_empty_array_literal(path),
         Expr::Paren(inner) | Expr::Optional(inner) => assigns_to_its_own_target(inner),
         Expr::Pipe(stages) => stages.iter().any(assigns_to_its_own_target),
         Expr::As { body, .. } | Expr::AsPattern { body, .. } => assigns_to_its_own_target(body),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => assigns_to_its_own_target(then_branch) || assigns_to_its_own_target(else_branch),
         _ => false,
     }
 }
@@ -55971,8 +56511,10 @@ fn writes_only_below_target(body: &Expr) -> bool {
         Expr::Assign { path, .. }
         | Expr::Update { path, .. }
         | Expr::CompoundAssign { path, .. }
-        | Expr::AlternativeAssign { path, .. } => !is_root_path(path),
-        Expr::Builtin(Builtin::Del(path)) => !is_root_path(path),
+        | Expr::AlternativeAssign { path, .. } => {
+            !is_root_path(path) && !path_starts_with_slice(path)
+        }
+        Expr::Builtin(Builtin::Del(path)) => !is_root_path(path) && !path_starts_with_slice(path),
         Expr::Paren(inner) | Expr::Optional(inner) => writes_only_below_target(inner),
         // A `del` followed by a write to the same key makes a new own entry in yq, which the
         // comparison of the two documents cannot tell from a changed member.
@@ -55993,6 +56535,34 @@ fn contains_del(stage: &Expr) -> bool {
     }
 }
 
+/// Outcome of applying an update filter at a target slot (#8462).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateStep {
+    /// Filter produced no output (left the slot unchanged in yq, or triggered delete in jq).
+    Unchanged,
+    /// Filter produced an output and wrote back (or was a discarded yq slice write).
+    Wrote,
+    /// A child slot was removed by a yq self-deleting filter (`with(.x; del(.[1:]))`, etc.).
+    RemovedChild,
+    /// The target slot itself was deleted by a yq self-deleting filter; the enclosing container
+    /// arm removes it from its parent.
+    SelfDeleted,
+}
+
+impl UpdateStep {
+    fn from_wrote(wrote: bool) -> Self {
+        if wrote {
+            Self::Wrote
+        } else {
+            Self::Unchanged
+        }
+    }
+
+    fn wrote(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+}
+
 /// `|=`'s own leaf: run `filter_expr` on `root` and write its first output
 /// back -- [`update_path`]'s `Expr::Identity` arm, shared with
 /// [`eval_update_impl`]'s lone-root-path case.
@@ -56008,10 +56578,24 @@ fn update_root_with_filter<S: EvalSemantics>(
     filter_expr: &Expr,
     pos: Option<&UpdatePos<'_>>,
     reentry: Reentry,
-    mut deletes: Option<&mut DeferredUpdateDeletes>,
+    deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    update_root_with_filter_step::<S>(root, filter_expr, pos, reentry, deletes, false)
+        .map(UpdateStep::wrote)
+}
+
+fn update_root_with_filter_step<S: EvalSemantics>(
+    root: &mut OwnedValue,
+    filter_expr: &Expr,
+    pos: Option<&UpdatePos<'_>>,
+    reentry: Reentry,
+    mut deletes: Option<&mut DeferredUpdateDeletes>,
+    arm_self_delete: bool,
+) -> Result<UpdateStep, EvalEscape> {
     // An update's filter at the root is a write's right side too (#8096).
     let _write_rhs = yq_write_rhs::enter();
+    let self_delete =
+        (S::TAG == EvalTag::Yq && arm_self_delete).then(yq_update_self_delete::Guard::enter);
     let positioned = position_update_filter::<S>(filter_expr, pos)?;
     let as_written = positioned.is_some().then_some(filter_expr);
     // #8059: the program's tail write inside the filter decides its empty-stage re-emit as written
@@ -56043,6 +56627,12 @@ fn update_root_with_filter<S: EvalSemantics>(
         }
         None => run()?,
     };
+    if self_delete
+        .as_ref()
+        .is_some_and(yq_update_self_delete::Guard::was_deleted)
+    {
+        return Ok(UpdateStep::SelfDeleted);
+    }
     let wrote = output.is_some();
     if !wrote {
         if let Some(deletes) = deletes.as_mut() {
@@ -56052,7 +56642,7 @@ fn update_root_with_filter<S: EvalSemantics>(
     if wrote || (S::TAG != EvalTag::Yq && deletes.is_none()) {
         *root = output.unwrap_or(OwnedValue::Null);
     }
-    Ok(wrote)
+    Ok(UpdateStep::from_wrote(wrote))
 }
 
 /// jq's `_modify` carries the paths whose update emitted nothing until its
@@ -56267,6 +56857,71 @@ fn update_path<S: EvalSemantics>(
     )
 }
 
+/// Per-mode delete tracking threaded through `update_path_with_deletes_step` and
+/// `update_path_steps_impl`: jq queues deferred `delpaths` entries, while yq records exact
+/// [`RemovalOp`]s for self-deleting updates (`with(.l[]; select(...) | del(.[1:]))`, #8462).
+enum UpdateDeletes<'a> {
+    Jq(&'a mut DeferredUpdateDeletes),
+    Yq(&'a mut DeleteRemovals),
+}
+
+impl UpdateDeletes<'_> {
+    fn reborrow(&mut self) -> UpdateDeletes<'_> {
+        match self {
+            Self::Jq(deletes) => UpdateDeletes::Jq(deletes),
+            Self::Yq(log) => UpdateDeletes::Yq(log),
+        }
+    }
+
+    fn is_jq(&self) -> bool {
+        matches!(self, Self::Jq(_))
+    }
+
+    fn jq(&mut self) -> Option<&mut DeferredUpdateDeletes> {
+        match self {
+            Self::Jq(deletes) => Some(deletes),
+            Self::Yq(_) => None,
+        }
+    }
+
+    fn yq(&mut self) -> Option<&mut DeleteRemovals> {
+        match self {
+            Self::Jq(_) => None,
+            Self::Yq(log) => Some(log),
+        }
+    }
+
+    fn enter(&mut self, key: OwnedValue) {
+        match self {
+            Self::Jq(deletes) => deletes.enter(key),
+            Self::Yq(log) => log.path.push(key),
+        }
+    }
+
+    fn leave(&mut self) {
+        match self {
+            Self::Jq(deletes) => deletes.leave(),
+            Self::Yq(log) => {
+                log.path.pop();
+            }
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Self::Jq(deletes) => deletes.at.len(),
+            Self::Yq(log) => log.path.len(),
+        }
+    }
+
+    fn truncate(&mut self, depth: usize) {
+        match self {
+            Self::Jq(deletes) => deletes.at.truncate(depth),
+            Self::Yq(log) => log.path.truncate(depth),
+        }
+    }
+}
+
 fn update_path_with_deletes<S: EvalSemantics>(
     root: &mut OwnedValue,
     path_expr: &Expr,
@@ -56274,13 +56929,34 @@ fn update_path_with_deletes<S: EvalSemantics>(
     optional: bool,
     scalar_noop: ScalarNoop,
     pos: Option<&UpdatePos<'_>>,
-    mut deletes: Option<&mut DeferredUpdateDeletes>,
+    deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    update_path_with_deletes_step::<S>(
+        root,
+        path_expr,
+        filter_expr,
+        optional,
+        scalar_noop,
+        pos,
+        deletes.map(UpdateDeletes::Jq),
+    )
+    .map(UpdateStep::wrote)
+}
+
+fn update_path_with_deletes_step<S: EvalSemantics>(
+    root: &mut OwnedValue,
+    path_expr: &Expr,
+    filter_expr: &Expr,
+    optional: bool,
+    scalar_noop: ScalarNoop,
+    pos: Option<&UpdatePos<'_>>,
+    mut deletes: Option<UpdateDeletes<'_>>,
+) -> Result<UpdateStep, EvalEscape> {
     // An update's filter is a write's right side (#8096).
     let _write_rhs = yq_write_rhs::enter();
     // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
     if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
-        return update_path_with_deletes::<S>(
+        return update_path_with_deletes_step::<S>(
             root,
             &rewritten,
             filter_expr,
@@ -56289,6 +56965,48 @@ fn update_path_with_deletes<S: EvalSemantics>(
             pos,
             deletes,
         );
+    }
+    // #8462: a slice of an alias in yq runs on a detached empty sequence, keeping the alias slot.
+    if let Some((prefix, tail)) = yq_alias_slice_split::<S>(root, path_expr) {
+        let _body = alias_identity::active().then(alias_identity::enter_update_body);
+        let _not_alias = yq_update_target_is_alias::enter(false);
+        let mut throwaway = OwnedValue::array();
+        return match update_path_steps_impl::<S>(
+            &mut throwaway,
+            &tail,
+            filter_expr,
+            optional,
+            scalar_noop,
+            None,
+            None,
+        ) {
+            Ok(UpdateStep::SelfDeleted) if !prefix.is_empty() => {
+                let prefix_expr = Expr::pipe(prefix);
+                if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                    let base_len = log.path.len();
+                    let ops_start = log.ops.len();
+                    collect_single_del_removals(root, &prefix_expr, &mut log.ops);
+                    if base_len > 0 {
+                        for op in &mut log.ops[ops_start..] {
+                            match op {
+                                RemovalOp::ObjectKeys(container, _)
+                                | RemovalOp::ArrayIndices(container, _)
+                                | RemovalOp::MergeCleared(container) => {
+                                    let mut full = log.path.clone();
+                                    full.append(container);
+                                    *container = full;
+                                }
+                                RemovalOp::Root => {}
+                            }
+                        }
+                    }
+                }
+                delete_at_path(root, &prefix_expr, false, true, true)
+                    .map(|()| UpdateStep::RemovedChild)
+                    .map_err(EvalEscape::from)
+            }
+            other => other,
+        };
     }
     // yq's slice-write container no-op (#1142) is unconditional on the
     // operator, unlike `scalar_noop` (a caller-gated parameter: `On` for `|=`/`+=`,
@@ -56360,7 +57078,14 @@ fn update_path_with_deletes<S: EvalSemantics>(
             // nested assignment inside the filter (`.a | .b |= (.c |= path)`),
             // which reaches `eval_update` through the ordinary dispatch with
             // no parameter to ride on.
-            update_root_with_filter::<S>(root, filter_expr, pos, Reentry::REBUILT, deletes)
+            update_root_with_filter_step::<S>(
+                root,
+                filter_expr,
+                pos,
+                Reentry::REBUILT,
+                deletes.as_mut().and_then(UpdateDeletes::jq),
+                S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed(),
+            )
         }
         Expr::Field(name) => {
             let root_was_null = matches!(root, OwnedValue::Null);
@@ -56369,21 +57094,29 @@ fn update_path_with_deletes<S: EvalSemantics>(
                 let child = pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
                 let existed = map.contains_key(name);
                 let current = map.entry(name.clone()).or_insert(OwnedValue::Null);
-                if let Some(deletes) = deletes.as_deref_mut() {
+                if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     deletes.enter(OwnedValue::String(name.clone().into()));
                 }
-                let wrote = update_path_with_deletes::<S>(
+                let step = update_root_with_filter_step::<S>(
                     current,
-                    &Expr::Identity,
                     filter_expr,
-                    optional,
-                    scalar_noop,
                     child.as_ref(),
-                    deletes.as_deref_mut(),
+                    Reentry::REBUILT,
+                    deletes.as_mut().and_then(UpdateDeletes::jq),
+                    S::TAG == EvalTag::Yq,
                 )?;
-                if let Some(deletes) = deletes.as_deref_mut() {
+                if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     deletes.leave();
                 }
+                if S::TAG == EvalTag::Yq && step == UpdateStep::SelfDeleted {
+                    map.shift_remove(name);
+                    if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                        log.ops
+                            .push(RemovalOp::ObjectKeys(log.path.clone(), vec![name.clone()]));
+                    }
+                    return Ok(UpdateStep::RemovedChild);
+                }
+                let wrote = step.wrote();
                 // #1916 is jq-mode only. An update filter that produced no
                 // output at all (`.a |= empty`) deletes the key instead of
                 // leaving it `null` -- jq's `_modify` falls back to
@@ -56413,13 +57146,16 @@ fn update_path_with_deletes<S: EvalSemantics>(
                 // pre-#1916 behavior exactly, rather than trading one
                 // undocumented divergence for a worse one. Closing yq's
                 // own gap is left to a follow-up issue.
-                if !wrote && S::TAG != EvalTag::Yq && (deletes.is_none() || !existed) {
+                if !wrote
+                    && S::TAG != EvalTag::Yq
+                    && (!deletes.as_ref().is_some_and(UpdateDeletes::is_jq) || !existed)
+                {
                     map.shift_remove(name);
                 }
                 if !wrote && root_was_null && map.is_empty() {
                     *root = OwnedValue::Null;
                 }
-                Ok(wrote)
+                Ok(step)
             } else if optional
                 // #1181: unconditional on the operator, unlike `scalar_noop`
                 // above (which is `container_noop`'s slice-only, #1101
@@ -56430,7 +57166,7 @@ fn update_path_with_deletes<S: EvalSemantics>(
                 // doesn't implement yet (#1340's own follow-up).
                 || noop_scalar
             {
-                Ok(false)
+                Ok(UpdateStep::Unchanged)
             } else {
                 Err(EvalError::cannot_index_with_field(owned_type_name(root), name).into())
             }
@@ -56452,15 +57188,24 @@ fn update_path_with_deletes<S: EvalSemantics>(
                     // index 10. Keep the original eager `write_index`
                     // call, unconditional on the filter's outcome.
                     let child = index_child_pos(pos, *idx, arr.len());
-                    update_path_with_deletes::<S>(
-                        write_index(arr, *idx, S::TAG == EvalTag::Yq)?,
-                        &Expr::Identity,
+                    let slot = write_index_slot(arr, *idx, true)?;
+                    let step = update_root_with_filter_step::<S>(
+                        &mut arr[slot],
                         filter_expr,
-                        optional,
-                        scalar_noop,
                         child.as_ref(),
-                        deletes.as_deref_mut(),
-                    )
+                        Reentry::REBUILT,
+                        None,
+                        true,
+                    )?;
+                    if step == UpdateStep::SelfDeleted {
+                        arr.make_vec().remove(slot);
+                        if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                            log.ops
+                                .push(RemovalOp::ArrayIndices(log.path.clone(), vec![slot]));
+                        }
+                        return Ok(UpdateStep::RemovedChild);
+                    }
+                    Ok(step)
                 } else {
                     // #1916: bounds-checking is deferred behind the
                     // filter, mirroring `delete_at_path`'s own
@@ -56480,7 +57225,7 @@ fn update_path_with_deletes<S: EvalSemantics>(
                         Some(actual_idx) => {
                             let child =
                                 pos.map(|pos| pos.child(OwnedValue::Int(actual_idx as i64)));
-                            if let Some(deletes) = deletes.as_deref_mut() {
+                            if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                                 deletes.enter(index_component_value(*idx, key.as_ref()));
                             }
                             // jq's `_modify` removes an emptied path with
@@ -56490,7 +57235,7 @@ fn update_path_with_deletes<S: EvalSemantics>(
                             // update below overwrites the slot before the
                             // filter's emptiness is known, so that rare
                             // band keeps a copy to put back.
-                            let kept = (deletes.is_none()
+                            let kept = (!deletes.as_ref().is_some_and(UpdateDeletes::is_jq)
                                 && !matches!(
                                     resolve_dels_index(
                                         &index_component_value(*idx, key.as_ref()),
@@ -56507,12 +57252,12 @@ fn update_path_with_deletes<S: EvalSemantics>(
                                 optional,
                                 scalar_noop,
                                 child.as_ref(),
-                                deletes.as_deref_mut(),
+                                deletes.as_mut().and_then(UpdateDeletes::jq),
                             )?;
-                            if let Some(deletes) = deletes.as_deref_mut() {
+                            if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                                 deletes.leave();
                             }
-                            if !wrote && deletes.is_none() {
+                            if !wrote && !deletes.as_ref().is_some_and(UpdateDeletes::is_jq) {
                                 match kept {
                                     Some(original) => arr[actual_idx] = original,
                                     None => {
@@ -56534,7 +57279,7 @@ fn update_path_with_deletes<S: EvalSemantics>(
                             // out-of-range index either direction.
                             let mut scratch = OwnedValue::Null;
                             let child = index_child_pos(pos, *idx, arr.len());
-                            if let Some(deletes) = deletes.as_deref_mut() {
+                            if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                                 deletes.enter(index_component_value(*idx, key.as_ref()));
                             }
                             let wrote = update_path_with_deletes::<S>(
@@ -56544,14 +57289,14 @@ fn update_path_with_deletes<S: EvalSemantics>(
                                 optional,
                                 scalar_noop,
                                 child.as_ref(),
-                                deletes.as_deref_mut(),
+                                deletes.as_mut().and_then(UpdateDeletes::jq),
                             )?;
-                            if let Some(deletes) = deletes.as_deref_mut() {
+                            if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                                 deletes.leave();
                             }
                             if wrote {
                                 *write_index(arr, *idx, S::TAG == EvalTag::Yq)? = scratch;
-                            } else if deletes.is_none() {
+                            } else if !deletes.as_ref().is_some_and(UpdateDeletes::is_jq) {
                                 // jq's `_modify` ends in `delpaths`, which answers
                                 // a new array even for an index that names
                                 // nothing, as `delete_at_path` does (#5761).
@@ -56563,10 +57308,10 @@ fn update_path_with_deletes<S: EvalSemantics>(
                     if !wrote && root_was_null {
                         *root = OwnedValue::Null;
                     }
-                    Ok(wrote)
+                    Ok(UpdateStep::from_wrote(wrote))
                 }
             } else if optional || noop_scalar {
-                Ok(false)
+                Ok(UpdateStep::Unchanged)
             } else {
                 Err(EvalError::cannot_index_with_type(owned_type_name(root), "number").into())
             }
@@ -56583,10 +57328,13 @@ fn update_path_with_deletes<S: EvalSemantics>(
             }
             match root {
                 OwnedValue::Array(arr) => {
-                    if deletes.is_some() {
+                    if deletes.as_ref().is_some_and(UpdateDeletes::is_jq) {
                         for (index, elem) in arr.iter_mut().enumerate() {
                             let child = pos.map(|pos| pos.child(OwnedValue::Int(index as i64)));
-                            let deletes = deletes.as_deref_mut().expect("deferred jq update");
+                            let deletes = deletes
+                                .as_mut()
+                                .and_then(UpdateDeletes::jq)
+                                .expect("deferred jq update");
                             deletes.enter(OwnedValue::Int(index as i64));
                             update_path_with_deletes::<S>(
                                 elem,
@@ -56601,17 +57349,33 @@ fn update_path_with_deletes<S: EvalSemantics>(
                         }
                     } else if S::TAG == EvalTag::Yq {
                         // #1916 is jq-mode only -- see the `Field` arm's
-                        // comment above.
+                        // comment above. #8462: a self-deleting filter (`with(.b[]; del(.))`)
+                        // removes the element from its parent sequence.
+                        let mut removed: Option<Vec<usize>> = None;
                         for (index, elem) in arr.iter_mut().enumerate() {
                             let child = pos.map(|pos| pos.child(OwnedValue::Int(index as i64)));
-                            update_path::<S>(
+                            let step = update_root_with_filter_step::<S>(
                                 elem,
-                                &Expr::Identity,
                                 filter_expr,
-                                optional,
-                                scalar_noop,
                                 child.as_ref(),
+                                Reentry::REBUILT,
+                                None,
+                                true,
                             )?;
+                            if step == UpdateStep::SelfDeleted {
+                                removed.get_or_insert_with(Vec::new).push(index);
+                            }
+                        }
+                        if let Some(removed) = removed {
+                            let vec = arr.make_vec();
+                            for &index in removed.iter().rev() {
+                                vec.remove(index);
+                            }
+                            if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                                log.ops
+                                    .push(RemovalOp::ArrayIndices(log.path.clone(), removed));
+                            }
+                            return Ok(UpdateStep::RemovedChild);
                         }
                     } else {
                         // #1916: `.[] |= empty` removes every element
@@ -56641,14 +57405,17 @@ fn update_path_with_deletes<S: EvalSemantics>(
                         }
                         *arr = retained.into();
                     }
-                    Ok(true)
+                    Ok(UpdateStep::Wrote)
                 }
                 OwnedValue::Object(map) => {
-                    if deletes.is_some() {
+                    if deletes.as_ref().is_some_and(UpdateDeletes::is_jq) {
                         for (key, value) in map.iter_mut() {
                             let child =
                                 pos.map(|pos| pos.child(OwnedValue::String(key.clone().into())));
-                            let deletes = deletes.as_deref_mut().expect("deferred jq update");
+                            let deletes = deletes
+                                .as_mut()
+                                .and_then(UpdateDeletes::jq)
+                                .expect("deferred jq update");
                             deletes.enter(OwnedValue::String(key.clone().into()));
                             update_path_with_deletes::<S>(
                                 value,
@@ -56662,17 +57429,31 @@ fn update_path_with_deletes<S: EvalSemantics>(
                             deletes.leave();
                         }
                     } else if S::TAG == EvalTag::Yq {
+                        let mut removed: Option<Vec<String>> = None;
                         for (key, value) in map.iter_mut() {
                             let child =
                                 pos.map(|pos| pos.child(OwnedValue::String(key.clone().into())));
-                            update_path::<S>(
+                            let step = update_root_with_filter_step::<S>(
                                 value,
-                                &Expr::Identity,
                                 filter_expr,
-                                optional,
-                                scalar_noop,
                                 child.as_ref(),
+                                Reentry::REBUILT,
+                                None,
+                                true,
                             )?;
+                            if step == UpdateStep::SelfDeleted {
+                                removed.get_or_insert_with(Vec::new).push(key.clone());
+                            }
+                        }
+                        if let Some(removed) = removed {
+                            for key in &removed {
+                                map.shift_remove(key);
+                            }
+                            if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                                log.ops
+                                    .push(RemovalOp::ObjectKeys(log.path.clone(), removed));
+                            }
+                            return Ok(UpdateStep::RemovedChild);
                         }
                     } else {
                         let mut retained = FieldMap::with_capacity(map.len());
@@ -56698,13 +57479,13 @@ fn update_path_with_deletes<S: EvalSemantics>(
                         }
                         **map = retained;
                     }
-                    Ok(true)
+                    Ok(UpdateStep::Wrote)
                 }
-                _ if optional || noop_scalar => Ok(false),
+                _ if optional || noop_scalar => Ok(UpdateStep::Unchanged),
                 _ => Err(EvalError::cannot_iterate_with(S::TAG, root).into()),
             }
         }
-        Expr::Pipe(exprs) if !exprs.is_empty() => update_path_steps::<S>(
+        Expr::Pipe(exprs) if !exprs.is_empty() => update_path_steps_impl::<S>(
             root,
             exprs,
             filter_expr,
@@ -56713,13 +57494,19 @@ fn update_path_with_deletes<S: EvalSemantics>(
             pos,
             deletes,
         ),
-        Expr::Optional(inner) => {
-            update_path_with_deletes::<S>(root, inner, filter_expr, true, scalar_noop, pos, deletes)
-        }
+        Expr::Optional(inner) => update_path_with_deletes_step::<S>(
+            root,
+            inner,
+            filter_expr,
+            true,
+            scalar_noop,
+            pos,
+            deletes,
+        ),
         // `(EXPR)` at the top of a resolved path (e.g. `(.[0:1]) |= 99`) —
         // see `set_path`'s matching `Expr::Paren` arm for why this was
         // never needed before #1116.
-        Expr::Paren(inner) => update_path_with_deletes::<S>(
+        Expr::Paren(inner) => update_path_with_deletes_step::<S>(
             root,
             inner,
             filter_expr,
@@ -56742,7 +57529,7 @@ fn update_path_with_deletes<S: EvalSemantics>(
             start_key,
             end_key,
         } => {
-            if let Some(deletes) = deletes.as_deref_mut() {
+            if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                 deletes.enter(slice_component_value(
                     *start,
                     start_key.as_ref(),
@@ -56750,6 +57537,8 @@ fn update_path_with_deletes<S: EvalSemantics>(
                     end_key.as_ref(),
                 ));
             }
+            let mut self_deleted = false;
+            let defer_delete = deletes.as_ref().is_some_and(UpdateDeletes::is_jq);
             let result = through_slice(
                 root,
                 *start,
@@ -56759,7 +57548,7 @@ fn update_path_with_deletes<S: EvalSemantics>(
                     scalar_noop,
                     container_noop,
                     terminal_write: true,
-                    defer_delete: deletes.is_some(),
+                    defer_delete,
                     fresh_array: !container_noop,
                     non_integer_bound: slice_has_non_integer_bound(
                         start_key.as_ref(),
@@ -56774,21 +57563,25 @@ fn update_path_with_deletes<S: EvalSemantics>(
                 // wrongly; `.a[0:1] |= key` answers exactly as it did before
                 // #2522.
                 |sub| {
-                    update_path_with_deletes::<S>(
+                    let step = update_root_with_filter_step::<S>(
                         sub,
-                        &Expr::Identity,
                         filter_expr,
-                        optional,
-                        scalar_noop,
                         None,
-                        deletes.as_deref_mut(),
-                    )
+                        Reentry::REBUILT,
+                        deletes.as_mut().and_then(UpdateDeletes::jq),
+                        S::TAG == EvalTag::Yq,
+                    )?;
+                    self_deleted = step == UpdateStep::SelfDeleted;
+                    Ok(step.wrote())
                 },
             );
-            if let Some(deletes) = deletes {
+            if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                 deletes.leave();
             }
-            result
+            if S::TAG == EvalTag::Yq && self_deleted {
+                return result.map(|_| UpdateStep::SelfDeleted);
+            }
+            result.map(UpdateStep::from_wrote)
         }
         // Unreachable: `resolve_dynamic_indexes` rewrites every computed key
         // into a static component before this runs. Explicit rather than left
@@ -56814,16 +57607,16 @@ fn update_path_with_deletes<S: EvalSemantics>(
             // jq's `delpaths` leaves a `null` or absent parent as it is (`{"c":null} | .c[nan] |=
             // empty`), and never returns on an array. The document stays as it is.
             if !wrote && is_nan_index_key(key) {
-                return Ok(false);
+                return Ok(UpdateStep::Unchanged);
             }
             // #7562: with several paths, `_modify` queues the deletion and runs one `delpaths`
             // once every path is collected, so a later path's error comes first and this key's
             // refusal is `delpaths`' own, raised at the end.
-            if let (false, Some(deletes)) = (wrote, deletes) {
+            if let (false, Some(deletes)) = (wrote, deletes.as_mut().and_then(UpdateDeletes::jq)) {
                 deletes.enter(OwnedValue::clone(key));
                 deletes.record();
                 deletes.leave();
-                return Ok(false);
+                return Ok(UpdateStep::Unchanged);
             }
             Err(array_key_write_error(
                 key,
@@ -56889,8 +57682,29 @@ fn update_path_steps<S: EvalSemantics>(
     optional: bool,
     scalar_noop: ScalarNoop,
     pos: Option<&UpdatePos<'_>>,
-    mut deletes: Option<&mut DeferredUpdateDeletes>,
+    deletes: Option<&mut DeferredUpdateDeletes>,
 ) -> Result<bool, EvalEscape> {
+    update_path_steps_impl::<S>(
+        root,
+        steps,
+        filter_expr,
+        optional,
+        scalar_noop,
+        pos,
+        deletes.map(UpdateDeletes::Jq),
+    )
+    .map(UpdateStep::wrote)
+}
+
+fn update_path_steps_impl<S: EvalSemantics>(
+    root: &mut OwnedValue,
+    steps: &[Expr],
+    filter_expr: &Expr,
+    optional: bool,
+    scalar_noop: ScalarNoop,
+    pos: Option<&UpdatePos<'_>>,
+    mut deletes: Option<UpdateDeletes<'_>>,
+) -> Result<UpdateStep, EvalEscape> {
     // `undo_stranded`: #1428 is a jq-mode divergence, and deliberately stays
     // one -- real yq *wants* the chain a suppressed write leaves behind
     // (`null | .a[] = 99` is `{"a": []}` there, #1181), so undoing it in yq
@@ -56909,47 +57723,42 @@ fn update_path_steps<S: EvalSemantics>(
 
     let mut root = root;
     let mut steps = steps;
-    let entry_depth = deletes.as_ref().map_or(0, |deletes| deletes.at.len());
+    let entry_depth = deletes.as_ref().map_or(0, UpdateDeletes::depth);
     // #2522: extended in place as the loop peels components, so the
     // frame-free walk this function exists to perform still names every
     // position it passes through.
     let mut pos = pos.cloned();
     loop {
         let (first, rest) = match steps {
-            // Only ever reached via the fresh-run shortcut below, standing in
-            // for a chain whose leaf position is `Expr::Identity` -- calls
-            // straight into `update_path`'s own terminal `Expr::Identity`
-            // arm rather than keeping a second copy of it, so a rule that
-            // arm gains (#2484's yq-mode "leave untouched") can't drift
-            // between the two the way CLAUDE.md's "duplicated predicates
-            // diverge silently" warns about.
+            // Only ever reached via the fresh-run shortcut below or an alias-slice tail, standing
+            // in for a chain whose leaf position is `Expr::Identity` -- calls straight into
+            // `update_root_with_filter_step` with self-delete armed in yq mode.
             [] => {
-                let result = update_path_with_deletes::<S>(
+                let result = update_root_with_filter_step::<S>(
                     root,
-                    &Expr::Identity,
                     filter_expr,
-                    optional,
-                    scalar_noop,
                     pos.as_ref(),
-                    deletes.as_deref_mut(),
+                    Reentry::REBUILT,
+                    deletes.as_mut().and_then(UpdateDeletes::jq),
+                    S::TAG == EvalTag::Yq,
                 );
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
                 return result;
             }
             [last] => {
-                let result = update_path_with_deletes::<S>(
+                let result = update_path_with_deletes_step::<S>(
                     root,
                     last,
                     filter_expr,
                     optional,
                     scalar_noop,
                     pos.as_ref(),
-                    deletes.as_deref_mut(),
+                    deletes.as_mut().map(UpdateDeletes::reborrow),
                 );
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
                 return result;
             }
@@ -56973,17 +57782,17 @@ fn update_path_steps<S: EvalSemantics>(
             )
             && trailing_identity_optional(rest, false).is_some()
         {
-            let result = update_path_with_deletes::<S>(
+            let result = update_path_with_deletes_step::<S>(
                 root,
                 first,
                 filter_expr,
                 optional,
                 scalar_noop,
                 pos.as_ref(),
-                deletes.as_deref_mut(),
+                deletes.as_mut().map(UpdateDeletes::reborrow),
             );
-            if let Some(deletes) = deletes.as_deref_mut() {
-                deletes.at.truncate(entry_depth);
+            if let Some(deletes) = deletes.as_mut() {
+                deletes.truncate(entry_depth);
             }
             return result;
         }
@@ -57005,7 +57814,10 @@ fn update_path_steps<S: EvalSemantics>(
                         // `Expr::Field` arm's #1181 no-op check.
                         || noop_scalar =>
                     {
-                        return Ok(false);
+                        if let Some(deletes) = deletes.as_mut() {
+                            deletes.truncate(entry_depth);
+                        }
+                        return Ok(UpdateStep::Unchanged);
                     }
                     _ => {
                         return Err(EvalError::cannot_index_with_field(
@@ -57016,6 +57828,43 @@ fn update_path_steps<S: EvalSemantics>(
                     }
                 };
                 if already_exists {
+                    // #8462: when the rest of the path is only slices/identities in yq mode
+                    // (`with(.a[1:]; del(.))`, `(.a | .) |= del(.[1:])`), keep the parent map in
+                    // hand so a self-deleting filter can remove `name` from it.
+                    if S::TAG == EvalTag::Yq && rest_is_yq_slice_or_identity_run(rest) {
+                        let OwnedValue::Object(map) = root else {
+                            unreachable!("already_exists only set true for an Object root")
+                        };
+                        let child_pos =
+                            pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
+                        let slot = map.entry(name.clone()).or_insert(OwnedValue::Null);
+                        let step = update_path_steps_impl::<S>(
+                            slot,
+                            rest,
+                            filter_expr,
+                            optional,
+                            scalar_noop,
+                            child_pos.as_ref(),
+                            None,
+                        )?;
+                        if step == UpdateStep::SelfDeleted {
+                            map.shift_remove(name);
+                            if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                                log.ops.push(RemovalOp::ObjectKeys(
+                                    log.path.clone(),
+                                    vec![name.clone()],
+                                ));
+                            }
+                            if let Some(deletes) = deletes.as_mut() {
+                                deletes.truncate(entry_depth);
+                            }
+                            return Ok(UpdateStep::RemovedChild);
+                        }
+                        if let Some(deletes) = deletes.as_mut() {
+                            deletes.truncate(entry_depth);
+                        }
+                        return Ok(step);
+                    }
                     // #1428: `slot_was_stranded`'s `created` gate is `false`
                     // here, so this step can never strand no matter what the
                     // rest of the chain does -- nothing to come back for, so
@@ -57027,7 +57876,7 @@ fn update_path_steps<S: EvalSemantics>(
                     };
                     root = map.entry(name.clone()).or_insert(OwnedValue::Null);
                     pos = pos.map(|pos| pos.child(OwnedValue::String(name.clone().into())));
-                    if let Some(deletes) = deletes.as_deref_mut() {
+                    if let Some(deletes) = deletes.as_mut() {
                         deletes.enter(OwnedValue::String(name.clone().into()));
                     }
                     steps = rest;
@@ -57042,25 +57891,40 @@ fn update_path_steps<S: EvalSemantics>(
                 let (fresh, remainder) = steps.split_at(run_len);
                 let mut scratch = OwnedValue::Null;
                 let inner = fresh_run_pos(pos.as_ref(), fresh);
-                if let Some(deletes) = deletes.as_deref_mut() {
+                if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     for component in fresh {
                         deletes.enter(
                             update_delete_component(component).expect("fresh path component"),
                         );
                     }
                 }
-                let wrote = update_path_steps::<S>(
+                let step = update_path_steps_impl::<S>(
                     &mut scratch,
                     remainder,
                     filter_expr,
                     optional,
                     scalar_noop,
                     inner.as_ref(),
-                    deletes.as_deref_mut(),
+                    deletes
+                        .as_mut()
+                        .and_then(UpdateDeletes::jq)
+                        .map(UpdateDeletes::Jq),
                 )?;
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
+                if S::TAG == EvalTag::Yq && step == UpdateStep::SelfDeleted {
+                    if fresh.len() == 1 {
+                        return Ok(UpdateStep::RemovedChild);
+                    }
+                    let value = wrap_fresh_self_deleted(&fresh[1..], true)?;
+                    let OwnedValue::Object(map) = root else {
+                        unreachable!("already_exists only set false for an Object root")
+                    };
+                    map.insert(name.clone(), value);
+                    return Ok(UpdateStep::RemovedChild);
+                }
+                let wrote = step.wrote();
                 if !wrote && undo_stranded {
                     // Nothing was ever really written -- leave the object
                     // exactly as it was, and collapse it back to `Null` too
@@ -57078,14 +57942,14 @@ fn update_path_steps<S: EvalSemantics>(
                     if root_was_null && map.is_empty() {
                         *root = OwnedValue::Null;
                     }
-                    return Ok(wrote);
+                    return Ok(step);
                 }
                 let value = wrap_fresh(&fresh[1..], scratch, S::TAG == EvalTag::Yq)?;
                 let OwnedValue::Object(map) = root else {
                     unreachable!("already_exists only set false for an Object root")
                 };
                 map.insert(name.clone(), value);
-                return Ok(wrote);
+                return Ok(step);
             }
             Expr::Index { idx, .. } => {
                 let root_was_null = matches!(root, OwnedValue::Null);
@@ -57115,7 +57979,12 @@ fn update_path_steps<S: EvalSemantics>(
                         arr.len(),
                         S::TAG == EvalTag::Yq,
                     )?),
-                    _ if here || noop_scalar => return Ok(false),
+                    _ if here || noop_scalar => {
+                        if let Some(deletes) = deletes.as_mut() {
+                            deletes.truncate(entry_depth);
+                        }
+                        return Ok(UpdateStep::Unchanged);
+                    }
                     _ => {
                         return Err(EvalError::cannot_index_with_type(
                             owned_type_name(root),
@@ -57129,13 +57998,51 @@ fn update_path_steps<S: EvalSemantics>(
                         unreachable!("actual_idx was only resolved for an Array root")
                     };
                     if actual_idx < arr.len() {
+                        if S::TAG == EvalTag::Yq && rest_is_yq_slice_or_identity_run(rest) {
+                            let OwnedValue::Array(arr) = root else {
+                                unreachable!("actual_idx was only resolved for an Array root")
+                            };
+                            let child_pos =
+                                pos.map(|pos| pos.child(OwnedValue::Int(actual_idx as i64)));
+                            let step = update_path_steps_impl::<S>(
+                                &mut arr[actual_idx],
+                                rest,
+                                filter_expr,
+                                optional,
+                                scalar_noop,
+                                child_pos.as_ref(),
+                                None,
+                            )?;
+                            if step == UpdateStep::SelfDeleted {
+                                arr.make_vec().remove(actual_idx);
+                                if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                                    log.ops.push(RemovalOp::ArrayIndices(
+                                        log.path.clone(),
+                                        vec![actual_idx],
+                                    ));
+                                }
+                                if let Some(deletes) = deletes.as_mut() {
+                                    deletes.truncate(entry_depth);
+                                }
+                                return Ok(UpdateStep::RemovedChild);
+                            }
+                            if let Some(deletes) = deletes.as_mut() {
+                                deletes.truncate(entry_depth);
+                            }
+                            return Ok(step);
+                        }
                         let OwnedValue::Array(arr) = root else {
                             unreachable!("actual_idx was only resolved for an Array root")
                         };
                         root = &mut arr[actual_idx];
                         pos = pos.map(|pos| pos.child(OwnedValue::Int(actual_idx as i64)));
-                        if let Some(deletes) = deletes.as_deref_mut() {
-                            deletes.enter(update_delete_component(first).expect("index component"));
+                        if let Some(deletes) = deletes.as_mut() {
+                            let key = if deletes.is_jq() {
+                                update_delete_component(first).expect("index component")
+                            } else {
+                                OwnedValue::Int(actual_idx as i64)
+                            };
+                            deletes.enter(key);
                         }
                         steps = rest;
                         continue;
@@ -57145,25 +58052,45 @@ fn update_path_steps<S: EvalSemantics>(
                 let (fresh, remainder) = steps.split_at(run_len);
                 let mut scratch = OwnedValue::Null;
                 let inner = fresh_run_pos(pos.as_ref(), fresh);
-                if let Some(deletes) = deletes.as_deref_mut() {
+                if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     for component in fresh {
                         deletes.enter(
                             update_delete_component(component).expect("fresh path component"),
                         );
                     }
                 }
-                let wrote = update_path_steps::<S>(
+                let step = update_path_steps_impl::<S>(
                     &mut scratch,
                     remainder,
                     filter_expr,
                     optional,
                     scalar_noop,
                     inner.as_ref(),
-                    deletes.as_deref_mut(),
+                    deletes
+                        .as_mut()
+                        .and_then(UpdateDeletes::jq)
+                        .map(UpdateDeletes::Jq),
                 )?;
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
+                if S::TAG == EvalTag::Yq && step == UpdateStep::SelfDeleted {
+                    if fresh.len() == 1 {
+                        let OwnedValue::Array(arr) = root else {
+                            unreachable!("actual_idx was only resolved for an Array root")
+                        };
+                        let slot = write_index_slot(arr, *idx, true)?;
+                        arr.make_vec().remove(slot);
+                        return Ok(UpdateStep::RemovedChild);
+                    }
+                    let value = wrap_fresh_self_deleted(&fresh[1..], true)?;
+                    let OwnedValue::Array(arr) = root else {
+                        unreachable!("actual_idx was only resolved for an Array root")
+                    };
+                    *write_index(arr, *idx, true)? = value;
+                    return Ok(UpdateStep::RemovedChild);
+                }
+                let wrote = step.wrote();
                 if !wrote && undo_stranded {
                     // See the `Field` arm's matching comment above:
                     // `wrap_fresh` is never called on this path either, and
@@ -57176,46 +58103,122 @@ fn update_path_steps<S: EvalSemantics>(
                     if root_was_null && arr.is_empty() {
                         *root = OwnedValue::Null;
                     }
-                    return Ok(wrote);
+                    return Ok(step);
                 }
                 let value = wrap_fresh(&fresh[1..], scratch, S::TAG == EvalTag::Yq)?;
                 let OwnedValue::Array(arr) = root else {
                     unreachable!("actual_idx was only resolved for an Array root")
                 };
                 *write_index(arr, *idx, S::TAG == EvalTag::Yq)? = value;
-                return Ok(wrote);
+                return Ok(step);
             }
             Expr::Iterate => {
                 if S::TAG == EvalTag::Yq {
                     autovivify_array(root);
                 }
+                if S::TAG == EvalTag::Yq && rest_is_yq_slice_or_identity_run(rest) {
+                    let outer = pos.clone();
+                    let result = match root {
+                        OwnedValue::Array(arr) => {
+                            let mut removed: Option<Vec<usize>> = None;
+                            for (index, elem) in arr.iter_mut().enumerate() {
+                                let child = outer
+                                    .as_ref()
+                                    .map(|pos| pos.child(OwnedValue::Int(index as i64)));
+                                let step = update_path_steps_impl::<S>(
+                                    elem,
+                                    rest,
+                                    filter_expr,
+                                    optional,
+                                    scalar_noop,
+                                    child.as_ref(),
+                                    None,
+                                )?;
+                                if step == UpdateStep::SelfDeleted {
+                                    removed.get_or_insert_with(Vec::new).push(index);
+                                }
+                            }
+                            if let Some(removed) = removed {
+                                let vec = arr.make_vec();
+                                for &index in removed.iter().rev() {
+                                    vec.remove(index);
+                                }
+                                if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                                    log.ops
+                                        .push(RemovalOp::ArrayIndices(log.path.clone(), removed));
+                                }
+                                Ok(UpdateStep::RemovedChild)
+                            } else {
+                                Ok(UpdateStep::Wrote)
+                            }
+                        }
+                        OwnedValue::Object(map) => {
+                            let mut removed: Option<Vec<String>> = None;
+                            for (key, value) in map.iter_mut() {
+                                let child = outer
+                                    .as_ref()
+                                    .map(|pos| pos.child(OwnedValue::String(key.clone().into())));
+                                let step = update_path_steps_impl::<S>(
+                                    value,
+                                    rest,
+                                    filter_expr,
+                                    optional,
+                                    scalar_noop,
+                                    child.as_ref(),
+                                    None,
+                                )?;
+                                if step == UpdateStep::SelfDeleted {
+                                    removed.get_or_insert_with(Vec::new).push(key.clone());
+                                }
+                            }
+                            if let Some(removed) = removed {
+                                for key in &removed {
+                                    map.shift_remove(key);
+                                }
+                                if let Some(log) = deletes.as_mut().and_then(UpdateDeletes::yq) {
+                                    log.ops
+                                        .push(RemovalOp::ObjectKeys(log.path.clone(), removed));
+                                }
+                                Ok(UpdateStep::RemovedChild)
+                            } else {
+                                Ok(UpdateStep::Wrote)
+                            }
+                        }
+                        _ if here || noop_scalar => Ok(UpdateStep::Unchanged),
+                        _ => Err(EvalError::cannot_iterate_with(S::TAG, root).into()),
+                    };
+                    if let Some(deletes) = deletes.as_mut() {
+                        deletes.truncate(entry_depth);
+                    }
+                    return result;
+                }
                 let outer = pos.clone();
                 let fanned = for_each_container_entry(root, |component, slot| {
                     let child = outer.as_ref().map(|pos| pos.child(component.clone()));
-                    if let Some(deletes) = deletes.as_deref_mut() {
+                    if let Some(deletes) = deletes.as_mut() {
                         deletes.enter(component);
                     }
-                    let result = update_path_steps::<S>(
+                    let result = update_path_steps_impl::<S>(
                         slot,
                         rest,
                         filter_expr,
                         optional,
                         scalar_noop,
                         child.as_ref(),
-                        deletes.as_deref_mut(),
+                        deletes.as_mut().map(UpdateDeletes::reborrow),
                     )
                     .map(|_| ());
-                    if let Some(deletes) = deletes.as_deref_mut() {
+                    if let Some(deletes) = deletes.as_mut() {
                         deletes.leave();
                     }
                     result
                 });
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
                 return match fanned {
-                    Some(result) => result.map(|()| true),
-                    None if here || noop_scalar => Ok(false),
+                    Some(result) => result.map(|()| UpdateStep::Wrote),
+                    None if here || noop_scalar => Ok(UpdateStep::Unchanged),
                     None => Err(EvalError::cannot_iterate_with(S::TAG, root).into()),
                 };
             }
@@ -57224,17 +58227,17 @@ fn update_path_steps<S: EvalSemantics>(
             // rather than recursing on it alone, which would strand `rest`.
             Expr::Pipe(inner) => {
                 let spliced = splice_optional_group(inner, rest, here);
-                let result = update_path_steps::<S>(
+                let result = update_path_steps_impl::<S>(
                     root,
                     &spliced,
                     filter_expr,
                     optional,
                     scalar_noop,
                     pos.as_ref(),
-                    deletes.as_deref_mut(),
+                    deletes.as_mut().map(UpdateDeletes::reborrow),
                 );
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
                 return result;
             }
@@ -57244,7 +58247,7 @@ fn update_path_steps<S: EvalSemantics>(
                 start_key,
                 end_key,
             } => {
-                if let Some(deletes) = deletes.as_deref_mut() {
+                if let Some(deletes) = deletes.as_mut().and_then(UpdateDeletes::jq) {
                     deletes.enter(slice_component_value(
                         *start,
                         start_key.as_ref(),
@@ -57252,6 +58255,8 @@ fn update_path_steps<S: EvalSemantics>(
                         end_key.as_ref(),
                     ));
                 }
+                let mut self_deleted = false;
+                let defer_delete = deletes.as_ref().is_some_and(UpdateDeletes::is_jq);
                 let result = through_slice(
                     root,
                     *start,
@@ -57265,7 +58270,7 @@ fn update_path_steps<S: EvalSemantics>(
                         // arm inline against the slice `rest` directly, with
                         // no need to allocate the `Pipe` just to check it.
                         terminal_write: rest.iter().all(is_effectively_identity),
-                        defer_delete: deletes.is_some(),
+                        defer_delete,
                         fresh_array: !container_noop,
                         non_integer_bound: slice_has_non_integer_bound(
                             start_key.as_ref(),
@@ -57275,21 +58280,29 @@ fn update_path_steps<S: EvalSemantics>(
                     // `None` for the same reason `update_path`'s own
                     // `Expr::Slice` arm drops the position -- see its comment.
                     |sub| {
-                        update_path_steps::<S>(
+                        let step = update_path_steps_impl::<S>(
                             sub,
                             rest,
                             filter_expr,
                             optional,
                             scalar_noop,
                             None,
-                            deletes.as_deref_mut(),
-                        )
+                            deletes
+                                .as_mut()
+                                .and_then(UpdateDeletes::jq)
+                                .map(UpdateDeletes::Jq),
+                        )?;
+                        self_deleted = step == UpdateStep::SelfDeleted;
+                        Ok(step.wrote())
                     },
                 );
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
-                return result;
+                if S::TAG == EvalTag::Yq && self_deleted && rest_is_yq_slice_or_identity_run(rest) {
+                    return result.map(|_| UpdateStep::SelfDeleted);
+                }
+                return result.map(UpdateStep::from_wrote);
             }
             // #2241: a *mid-chain* bare `.` (`.a | . | .b`) is a transparent
             // pass-through, same as everywhere else in this file that walks
@@ -57330,24 +58343,28 @@ fn update_path_steps<S: EvalSemantics>(
                 let mut read = index_one_owned::<S>(root, key, false)?
                     .expect("non-optional index yields a value or errors");
                 let nan = is_nan_index_key(key);
-                let mut queue = if nan { None } else { deletes.as_deref_mut() };
+                let mut queue = if nan {
+                    None
+                } else {
+                    deletes.as_mut().and_then(UpdateDeletes::jq)
+                };
                 if let Some(queue) = queue.as_deref_mut() {
                     queue.enter(OwnedValue::clone(key));
                 }
-                let wrote = update_path_steps::<S>(
+                let step = update_path_steps_impl::<S>(
                     &mut read,
                     rest,
                     filter_expr,
                     here,
                     scalar_noop,
                     None,
-                    queue,
+                    queue.map(UpdateDeletes::Jq),
                 )?;
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
-                if !wrote && (nan || deletes.is_some()) {
-                    return Ok(false);
+                if !step.wrote() && (nan || deletes.as_ref().is_some_and(UpdateDeletes::is_jq)) {
+                    return Ok(UpdateStep::Unchanged);
                 }
                 return Err(array_key_write_error(
                     key,
@@ -57356,22 +58373,43 @@ fn update_path_steps<S: EvalSemantics>(
                 .into());
             }
             _ => {
-                let result = update_path_with_deletes::<S>(
+                let result = update_path_with_deletes_step::<S>(
                     root,
                     first,
                     filter_expr,
                     here,
                     scalar_noop,
                     pos.as_ref(),
-                    deletes.as_deref_mut(),
+                    deletes.as_mut().map(UpdateDeletes::reborrow),
                 );
-                if let Some(deletes) = deletes.as_deref_mut() {
-                    deletes.at.truncate(entry_depth);
+                if let Some(deletes) = deletes.as_mut() {
+                    deletes.truncate(entry_depth);
                 }
                 return result;
             }
         }
     }
+}
+
+/// Build the vivified container for a yq fresh `Field`/`Index` run whose last slot was deleted
+/// by a self-deleting update filter (`with(.m.z; del(.[1:]))` -> `m: {}`,
+/// `with(.m[2]; del(.[1:]))` -> `m: [null, null]`, #8462).
+fn wrap_fresh_self_deleted(steps: &[Expr], yq_mode: bool) -> Result<OwnedValue, EvalError> {
+    let (last, mid) = steps
+        .split_last()
+        .expect("wrap_fresh_self_deleted requires at least one step");
+    let (component, _optional) = unwrap_path_component(last);
+    let inner = match component {
+        Expr::Field(_) => OwnedValue::object(),
+        Expr::Index { idx, .. } => {
+            let mut arr = ArrayVec::new();
+            let slot = write_index_slot(&mut arr, *idx, yq_mode)?;
+            arr.make_vec().remove(slot);
+            OwnedValue::Array(arr)
+        }
+        _ => unreachable!("wrap_fresh_self_deleted only ever walks a fresh Field/Index run"),
+    };
+    wrap_fresh(mid, inner, yq_mode)
 }
 
 /// How many of `steps`' leading components are `Field`/`Index` (through any
@@ -68722,6 +69760,40 @@ fn recurse_untracked_error<'a>(value: &OwnedValue) -> (Vec<PathBranch<'a>>, Eval
     (Vec::new(), EvalError::invalid_path_expression(value).into())
 }
 
+/// Whether `frame` (extended by `extra`, if any) stands on an active yq alias node (#8462).
+fn frame_is_alias_at<S: EvalSemantics>(frame: &Frame, extra: Option<&PathPrefix>) -> bool {
+    if S::TAG != EvalTag::Yq || frame.at_key {
+        return false;
+    }
+    if yq_update_target_is_alias::active() {
+        let base_empty = match frame.at.as_ref() {
+            Some(at) => at.depth() == 0,
+            None => true,
+        };
+        let extra_empty = match extra {
+            Some(e) => e.depth() == 0,
+            None => true,
+        };
+        if base_empty && extra_empty {
+            return true;
+        }
+    }
+    if !alias_identity::active() {
+        return false;
+    }
+    let Some(base) = frame.at.as_ref() else {
+        return false;
+    };
+    let Some(doc) = invocation_roots::get(frame.invocation) else {
+        return false;
+    };
+    let mut at = base.to_vec();
+    if let Some(extra) = extra {
+        at.extend(extra.to_vec());
+    }
+    !at.is_empty() && alias_identity::is_alias_at(&doc, &at)
+}
+
 /// [`resolve_leaf`]'s general (non-primitive) case, delivered to a sink as
 /// each value is produced rather than collected first (#2694).
 ///
@@ -68758,6 +69830,18 @@ fn resolve_leaf_sink<'a, S: EvalSemantics>(
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     let register_loss = &frame.register_loss;
+    // #8462: in yq mode, slicing an alias node yields an empty sequence, not the anchor's slice.
+    if trackable && matches!(expr, Expr::Slice { .. }) && frame_is_alias_at::<S>(frame, None) {
+        let branch = PathBranch::new(
+            PathPrefix::from_components(vec![expr.clone()]),
+            Cow::Owned(OwnedValue::array()),
+            true,
+        );
+        return match sink(branch) {
+            Demand::Continue => ResolveFlow::Exhausted,
+            Demand::Stop => ResolveFlow::Stopped,
+        };
+    }
     // #4226: the lone-scalar `.` bypasses `resolve_leaf`'s `Vec` of one branch, which
     // `drain_path_result` would empty into this sink on the next line. Any `keep` takes it:
     // it produces exactly one branch and consumes no generator.
@@ -69181,6 +70265,14 @@ fn resolve_leaf<'a, S: EvalSemantics>(
     keep: Keep,
 ) -> PathResolveResult<'a> {
     let register_loss = &frame.register_loss;
+    // #8462: in yq mode, slicing an alias node yields an empty sequence, not the anchor's slice.
+    if trackable && matches!(expr, Expr::Slice { .. }) && frame_is_alias_at::<S>(frame, None) {
+        return Ok(vec![PathBranch::new(
+            PathPrefix::from_components(vec![expr.clone()]),
+            Cow::Owned(OwnedValue::array()),
+            true,
+        )]);
+    }
     if let Some(bounded) =
         resolve_leaf_bounded::<S>(expr, value, trackable, snapshot, register_loss)
     {
@@ -91331,7 +92423,12 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             // `path(.[(0,"x",1):]?)` resumes with `1` instead of
             // raising at the pull site.
             //
-            let kind = SliceTargetKind::of_type_name(owned_type_name(target_value));
+            let alias_target = frame_is_alias_at::<S>(frame, Some(components.as_ref()));
+            let kind = if alias_target {
+                SliceTargetKind::Sliceable
+            } else {
+                SliceTargetKind::of_type_name(owned_type_name(target_value))
+            };
             let (start, end) = match kind {
                 // A null target is where the value-mode rule and a
                 // *path* part ways: jq's `INDEX` answers `null` without
@@ -91395,10 +92492,14 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             // (`eval_update`'s `scalar_slice_noop`), still reach
             // `through_slice`'s catch-all for a scalar target and raise
             // the identical error this used to raise here instead.
-            let next_value = match slice_owned_value_read::<S>(target_value, start, end, false) {
-                Ok(v) => v.expect("non-optional slice yields a value or errors"),
-                Err(_) if optional => continue,
-                Err(e) => escape!(e.into()),
+            let next_value = if alias_target {
+                OwnedValue::array()
+            } else {
+                match slice_owned_value_read::<S>(target_value, start, end, false) {
+                    Ok(v) => v.expect("non-optional slice yields a value or errors"),
+                    Err(_) if optional => continue,
+                    Err(e) => escape!(e.into()),
+                }
             };
             let path = PathPrefix::extend(
                 components,
@@ -110979,7 +112080,7 @@ fn cannot_grow_array(len: u64) -> EvalError {
 /// bounds `jv_array_set` and answers that sentence; 1.7.1 has no bound and dies, #7536).
 /// `succinctly yq` keeps [`cannot_grow_array`]: the mode decides, and yq has no sentence to
 /// copy.
-fn array_too_large(len: u64, yq_mode: bool) -> EvalError {
+pub(crate) fn array_too_large(len: u64, yq_mode: bool) -> EvalError {
     if yq_mode {
         cannot_grow_array(len)
     } else {
@@ -111027,7 +112128,7 @@ fn check_paddable_len(len: usize, yq_mode: bool) -> Result<(), EvalError> {
 /// [`MAX_PADDED_ARRAY_LEN`], or one that does not fit in memory. Every shorter
 /// one still grows, which is what keeps `[1,2] | setpath([5]; 9)` agreeing with
 /// jq.
-fn pad_with_nulls(
+pub(crate) fn pad_with_nulls(
     arr: &mut crate::jq::ArrayVecMut<'_, OwnedValue>,
     index: usize,
     yq_mode: bool,
@@ -116537,11 +117638,13 @@ impl YqDelNode {
         slice_source: Option<(Vec<YqDelPathStep>, usize)>,
     ) -> Self {
         match self {
-            Self::Live { path, .. } if !path.is_empty() => Self::Live {
-                path,
-                value_override: Some(new_val),
-                slice_source,
-            },
+            Self::Live { path, .. } if !path.is_empty() || yq_update_self_delete::is_armed() => {
+                Self::Live {
+                    path,
+                    value_override: Some(new_val),
+                    slice_source,
+                }
+            }
             Self::Live { .. } | Self::Parentless { .. } => Self::Parentless {
                 value: new_val,
                 slice_source,
@@ -116553,6 +117656,39 @@ impl YqDelNode {
             },
         }
     }
+}
+
+/// Whether `node` in yq's `del()` walker stands directly on an untouched alias node (#8462).
+fn yq_del_node_is_alias(node: &YqDelNode, doc: &OwnedValue) -> bool {
+    let YqDelNode::Live {
+        path,
+        value_override: None,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    if path.is_empty() {
+        return yq_update_target_is_alias::active();
+    }
+    if !alias_identity::active() {
+        return false;
+    }
+    let mut at = vec_with_capacity(path.len());
+    for step in path {
+        match step {
+            YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name) => {
+                at.push(Expr::Field(name.clone()));
+            }
+            YqDelPathStep::Index(idx) => {
+                let Ok(i) = i64::try_from(*idx) else {
+                    return false;
+                };
+                at.push(Expr::Index { idx: i, key: None });
+            }
+        }
+    }
+    alias_identity::is_alias_at(doc, &at)
 }
 
 fn yq_del_lookup_doc<'a>(doc: &'a OwnedValue, path: &[YqDelPathStep]) -> Option<&'a OwnedValue> {
@@ -118018,6 +119154,10 @@ fn yq_del_walk_expr_inner(
         } => {
             let mut out = Vec::new();
             for node in nodes {
+                if yq_del_node_is_alias(&node, doc) {
+                    out.push(node.replace_with_slice_source(OwnedValue::array(), None));
+                    continue;
+                }
                 let slice_source = yq_del_slice_provenance(&node, doc, *start, *end);
                 match slice_owned_value_read::<YqSemantics>(node.value(doc), *start, *end, false) {
                     Ok(Some(sliced)) => {
@@ -118043,6 +119183,10 @@ fn yq_del_walk_expr_inner(
                 for tnode in target_nodes {
                     let s = yq_del_eval_slice_bound(start, &tnode, doc, f64::floor)?;
                     let e = yq_del_eval_slice_bound(end, &tnode, doc, f64::ceil)?;
+                    if yq_del_node_is_alias(&tnode, doc) {
+                        out.push(tnode.replace_with_slice_source(OwnedValue::array(), None));
+                        continue;
+                    }
                     let slice_source = yq_del_slice_provenance(&tnode, doc, s, e);
                     match slice_owned_value_read::<YqSemantics>(tnode.value(doc), s, e, false) {
                         Ok(Some(sliced)) => {
@@ -118514,6 +119658,10 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
             || matches!(n, YqDelNode::Live { path, .. } if path.is_empty())
     }) {
         Some(at) if matches!(&targets[at], YqDelNode::Live { path, .. } if path.is_empty()) => {
+            if yq_update_self_delete::is_armed() {
+                yq_update_self_delete::mark_deleted();
+                return QueryResult::Owned(result);
+            }
             return QueryResult::None;
         }
         Some(at) => targets[at + 1..]
@@ -118749,6 +119897,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     if S::TAG == EvalTag::Yq
         && matches!(resolved, DelPaths::Root)
         && del_target_is_bound_variable_only(path_expr)
+        && !yq_update_self_delete::is_armed()
     {
         return QueryResult::Owned(result);
     }
@@ -118816,6 +119965,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // (which asks whether the whole path *is* a slice), so an
             // unassembled `None` here settles the `all` immediately.
             if S::TAG == EvalTag::Yq
+                && !yq_update_self_delete::is_armed()
                 && slice_paths
                     .iter()
                     .all(|p| p.as_ref().is_some_and(is_yq_scalar_slice_assign_path))
@@ -118848,16 +119998,19 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // #8444: a slice branch through an alias position reaches the shared node
                     // too, as the single-path walk below does, so a comma that pads through
                     // `y: *x` (`del(.y[2].q[$i:], .x[0])`) pads the anchor and keeps the alias.
-                    Some(path) => match yq_del_slice_outcome(path, &result, false) {
-                        YqDelSliceOutcome::DropParent(rewritten) => {
-                            sink.insert(&rewritten, &result, del_redirect)
+                    Some(path) => {
+                        match yq_del_slice_outcome(path, &result, yq_update_self_delete::is_armed())
+                        {
+                            YqDelSliceOutcome::DropParent(rewritten) => {
+                                sink.insert(&rewritten, &result, del_redirect)
+                            }
+                            YqDelSliceOutcome::Noop => Ok(()),
+                            YqDelSliceOutcome::NotApplicable => {
+                                sink.insert(path, &result, del_redirect)
+                            }
+                            YqDelSliceOutcome::Error(e) => Err(e),
                         }
-                        YqDelSliceOutcome::Noop => Ok(()),
-                        YqDelSliceOutcome::NotApplicable => {
-                            sink.insert(path, &result, del_redirect)
-                        }
-                        YqDelSliceOutcome::Error(e) => Err(e),
-                    },
+                    }
                 };
                 if let Err(e) = inserted {
                     failed = Some(e);
@@ -118900,6 +120053,10 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // `start == 0`: an exhausted path deletes this entire subtree, which
         // subsumes whatever any sibling would have deleted from within it.
         if trie.root_is_terminal() {
+            if S::TAG == EvalTag::Yq && yq_update_self_delete::is_armed() {
+                yq_update_self_delete::mark_deleted();
+                return QueryResult::Owned(result);
+            }
             return QueryResult::Owned(OwnedValue::Null);
         }
         // Releases the borrow the branches hold on `result`, so the apply
@@ -118964,7 +120121,10 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // nothing chained before or after it) matters now; the target's own
     // type no longer restricts this, matching real yq's uniform bare-root
     // no-op for scalar/array/string/object/null alike (verified live).
-    if S::TAG == EvalTag::Yq && paths.iter().all(is_yq_scalar_slice_assign_path) {
+    if S::TAG == EvalTag::Yq
+        && !yq_update_self_delete::is_armed()
+        && paths.iter().all(is_yq_scalar_slice_assign_path)
+    {
         return QueryResult::Owned(result);
     }
 
@@ -118987,7 +120147,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // whole resolved path, not a per-element `rest` after `.[]`, so
         // an empty residual prefix means "no-op," not "delete the root."
         let outcome = if S::TAG == EvalTag::Yq {
-            yq_del_slice_outcome(path, &result, false)
+            yq_del_slice_outcome(path, &result, yq_update_self_delete::is_armed())
         } else {
             YqDelSliceOutcome::NotApplicable
         };
@@ -119017,7 +120177,13 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // all" through its `Result<(), EvalError>` return type.
         if S::TAG == EvalTag::Yq {
             match effective_path {
-                Expr::Identity => return QueryResult::None,
+                Expr::Identity => {
+                    if yq_update_self_delete::is_armed() {
+                        yq_update_self_delete::mark_deleted();
+                        return QueryResult::Owned(result);
+                    }
+                    return QueryResult::None;
+                }
                 Expr::Optional(inner) if matches!(inner.as_ref(), Expr::Identity) => {
                     continue;
                 }

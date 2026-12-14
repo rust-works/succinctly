@@ -96,6 +96,8 @@ const ROWS: &[(&str, &str)] = &[
         "with(.a; ({}) | del(.x))",
         "{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2,3]}\n",
     ),
+    // #8462: a self-deleting `del(.)` inside a fan-out `with` empties the container.
+    ("with(.b[]; del(.))", "{\"a\":{\"x\":1,\"y\":2},\"b\":[]}\n"),
 ];
 
 #[test]
@@ -109,17 +111,12 @@ fn test_with_applies_a_delete_in_its_update_6840() -> Result<()> {
 }
 
 /// What still differs, pinned so a change to it is a decision (the yq answers are in
-/// `docs/compliance/yq/limitations.md`, captured from v4.53.3): a delete of every element of a
-/// fan-out path, a value-producing head that yq changes in place and hands on, and a write
-/// wrapped in `//`. Each row is `(filter, what succinctly prints, what yq prints)`.
+/// `docs/compliance/yq/limitations.md`, captured from v4.53.3): a value-producing head that yq
+/// changes in place and hands on, and a write wrapped in `//`. Each row is
+/// `(filter, what succinctly prints, what yq prints)`.
 #[test]
 fn test_with_delete_residuals_stay_recorded_6840() -> Result<()> {
     let rows: &[(&str, &str, &str)] = &[
-        (
-            "with(.b[]; del(.))",
-            "{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2,3]}\n",
-            "{\"a\":{\"x\":1,\"y\":2},\"b\":[]}\n",
-        ),
         (
             "with(.a; sort_keys(.) | .z = 1)",
             "{\"a\":{\"x\":1,\"y\":2},\"b\":[1,2,3]}\n",
