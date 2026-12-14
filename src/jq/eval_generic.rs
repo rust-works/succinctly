@@ -70,33 +70,37 @@ use super::eval::{
     each_range_batches, each_recurse_walk, enter_def_call, enter_def_call_in, entries_to_object,
     eval_each_owned, eval_each_owned_answered, eval_full_unrouted as full_eval, finish_fork_flow,
     finish_fork_from_flow, finish_short_circuit, fold_escaped_generator_prefix, foreach_forks,
-    format_owned, has_type_mismatch_is_permissive, index_component_value, index_in_array_bounds,
-    index_one_owned_read_of as index_owned_by_key, is_assignment_expr, is_eager_arg,
-    is_identity_passthrough, is_retryable_control, is_retryable_stop, key_arrays_eq, limit_raising,
-    literal_to_owned, mark_nonretryable_escape, native_stack_exhausted, needs_path_context,
-    numeric_key_to_array_index, numeric_key_to_index, numeric_length_owned, owned_bound_to_i64_for,
-    owned_index_key_to_expr, owned_to_string, pattern_alternatives_var_names, pipe_holds_bind,
-    pipe_needs_path_context, prefer_pending_control, probe_def_call, range_from_literal_override,
-    range_max_exceeded_error, range_num, reads_parent, recurse_walk_flow, reduce_forks,
+    format_owned, has_live_yq_bind_slot, has_type_mismatch_is_permissive, index_component_value,
+    index_in_array_bounds, index_one_owned_read_of as index_owned_by_key, is_assignment_expr,
+    is_eager_arg, is_identity_passthrough, is_retryable_control, is_retryable_stop, key_arrays_eq,
+    limit_raising, literal_to_owned, mark_nonretryable_escape, native_stack_exhausted,
+    needs_path_context, numeric_key_to_array_index, numeric_key_to_index, numeric_length_owned,
+    owned_bound_to_i64_for, owned_index_key_to_expr, owned_to_string,
+    pattern_alternatives_var_names, pipe_holds_bind, pipe_needs_path_context,
+    prefer_pending_control, probe_def_call, range_from_literal_override, range_max_exceeded_error,
+    range_num, reads_parent, rebase_yq_bind_slots, rebase_yq_bind_slots_unplaced,
+    rebase_yq_stages_for_prefix, rebase_yq_stages_unplaced, recurse_walk_flow, reduce_forks,
     replay_settled, reroot_for_reentry, reroot_markers, resolve_computed_slice_bounds,
     resolve_computed_slice_bounds_for, resume_from_escape, reverse_length_is_empty, select_emits,
     settle_then_replay, settle_then_replay_yq, settle_within, settles_before_consumer,
     settles_both, shared_arg_depth_refusal, slice_component_value, slice_object_as_yq_children,
     slice_owned_value_read_computed, sort_by_owned_key_jq, stop_with_downstream, stop_with_error,
     stop_with_escape, streams_escaped_generator_prefix, streams_unbounded,
-    substitute_bound_var_from, substitute_deferred_var, substitute_vars, suppresses,
-    tonumber_from_str, tostring_owned, tostring_owned_styled, tostring_text, try_compare_op,
-    try_handler_root, vec_with_capacity, yq_absent_key_read_is_empty, yq_assign_rhs_document,
-    yq_construction_key, yq_dedup_key, yq_empty_context_reemit, yq_empty_input_reemit,
-    yq_empty_left_skips_right, yq_empty_operand_output, yq_field_index_on_scalar_is_empty,
+    substitute_bound_var_from, substitute_bound_var_from_with_yq_slot, substitute_deferred_var,
+    substitute_vars, suppresses, tonumber_from_str, tostring_owned, tostring_owned_styled,
+    tostring_text, try_compare_op, try_handler_root, vec_with_capacity,
+    yq_absent_key_read_is_empty, yq_assign_rhs_document, yq_construction_key, yq_dedup_key,
+    yq_empty_context_reemit, yq_empty_input_reemit, yq_empty_left_skips_right,
+    yq_empty_operand_output, yq_empty_reemit, yq_field_index_on_scalar_is_empty,
     yq_first_of_each_key, yq_index_key_is_numeric, yq_literal_index_text, yq_mapping_index_text,
     yq_negative_index_check, yq_negative_index_error, yq_non_numeric_mapping_key_text,
     yq_numeric_index_on_object_is_null, yq_pipe_may_reemit, yq_read_only_context, yq_scalar_text,
-    yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in, yq_together_rhs, BinaryFanoutRules,
-    ComputedSliceBound, Control, Demand, EmptyOperandOp, EvalError, EvalSemantics, EvalTag, Flow,
-    JqSemantics, LimitN, PathTrail, QueryResult, RangeEnd, RangeNum, Reentry, RestPipe, RestTail,
-    RootWitness, SliceTargetKind, StashedEscape, StashedVerdict, YqSemantics,
-    DEFERRED_BIND_UNRESOLVED, MAX_RANGE_TOTAL,
+    yq_sort_by, yq_stage_can_reemit, yq_stage_can_reemit_in, yq_stage_keeps_doc_for_bind_slot,
+    yq_together_rhs, yq_update_self_delete_is_armed, BinaryFanoutRules, ComputedSliceBound,
+    Control, Demand, EmptyOperandOp, EvalError, EvalSemantics, EvalTag, Flow, JqSemantics, LimitN,
+    PathTrail, QueryResult, RangeEnd, RangeNum, Reentry, RestPipe, RestTail, RootWitness,
+    SliceTargetKind, StashedEscape, StashedVerdict, YqSemantics, DEFERRED_BIND_UNRESOLVED,
+    MAX_RANGE_TOTAL,
 };
 use super::eval::{
     collect_tostream_events, share_path_component, yq_yaml_unwrapped_text, LoopAbort,
@@ -117,7 +121,7 @@ use super::expr::YqOutputEncoder;
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BoundBody, Builtin, CompareOp, Expr,
     FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Origin, Pattern,
-    PipeStages, PureArgRoute, SharedArg, StringPart, Tracked,
+    PipeStages, PureArgRoute, SharedArg, StringPart, Tracked, YqBindSlot, YqBindStep,
 };
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
 use super::slice::{
@@ -8262,6 +8266,8 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     // this call's own root first (a no-op, `Cow::Borrowed`, unless `expr`
     // actually contains one).
     let root = RootWitness::of(cursor.as_ref());
+    let rebased = rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref());
+    let expr = rebased.as_ref();
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
         Ok(owned) => {
@@ -8298,6 +8304,8 @@ fn bridge_to_full_evaluator_flow<S: EvalSemantics, V: DocumentValue>(
     // #2642: same rebuilt-root demotion as `bridge_to_full_evaluator`'s own
     // sibling fix -- see its comment.
     let root = RootWitness::of(cursor.as_ref());
+    let rebased = rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref());
+    let expr = rebased.as_ref();
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
         Ok(owned) => {
@@ -8353,6 +8361,8 @@ fn bridge_to_each_owned_flow<S: EvalSemantics, V: DocumentValue>(
     // #2642: same rebuilt-root demotion as `bridge_to_full_evaluator`'s own
     // fix -- see its comment.
     let root = RootWitness::of(cursor.as_ref());
+    let rebased = rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref());
+    let expr = rebased.as_ref();
     match bridge_ambient_input::<_, S>(expr, &value, cursor) {
         Ok(owned) => {
             // #7260: an assignment the owned route answers writes into `owned` itself, which this
@@ -8407,6 +8417,8 @@ fn bridge_update_flow<S: EvalSemantics, V: DocumentValue>(
         }
     }
     let root = RootWitness::of(cursor.as_ref());
+    let rebased = rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref());
+    let expr = rebased.as_ref();
     match bridge_ambient_input::<_, S>(expr, &value, cursor) {
         Ok(owned) => {
             // #7260: see `bridge_to_each_owned_flow`.
@@ -25121,7 +25133,12 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // one that *is* it (`.a as $y | .a | ($y.b) = 9`, #3037).
             let at_doc_root = is_yq_root_or_owned_root::<S, _>(cursor);
             let root = RootWitness::of(cursor.as_ref());
-            let expr = reroot_for_reentry::<S>(expr, &root);
+            // Chain rebase + reroot into a single `Cow<'_, Expr>` local so `eval_single`'s
+            // stack frame stays within ADR-0025's budget (#8454).
+            let expr = match rebase_yq_del_for_cursor::<S, _>(expr, cursor.as_ref()) {
+                Cow::Borrowed(e) => reroot_for_reentry::<S>(e, &root),
+                Cow::Owned(e) => Cow::Owned(reroot_for_reentry::<S>(&e, &root).into_owned()),
+            };
             let expr = expr.as_ref();
             //
             // #3479: when `value` is the root of the DOM document the CLI
@@ -28995,7 +29012,9 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                 // Asked only once `reads_var.reads` is true.
                 || {
                     !(S::TAG == EvalTag::Yq
-                        && (previous.was_detached() || ambient_origin_detached()))
+                        && (previous.was_detached()
+                            || ambient_origin_detached()
+                            || may_delete_var(body)))
                         && body_reads().is_some()
                 },
             )
@@ -29032,8 +29051,18 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     );
                     // #7471: a body that does not read `$var` is evaluated as it is.
                     let substituted_body = if reads_var.reads {
-                        alloc::borrow::Cow::Owned(substitute_bound_var_from::<S>(
-                            expr, body, var, &bound_val, origin,
+                        let yq_bind_slot = if S::TAG == EvalTag::Yq && may_delete_var(body) {
+                            yq_bind_slot_from_origin(expr, origin.as_ref(), cursor.as_ref())
+                        } else {
+                            None
+                        };
+                        alloc::borrow::Cow::Owned(substitute_bound_var_from_with_yq_slot::<S>(
+                            expr,
+                            body,
+                            var,
+                            &bound_val,
+                            origin,
+                            yq_bind_slot,
                         ))
                     } else {
                         alloc::borrow::Cow::Borrowed(body)
@@ -29041,6 +29070,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     // Restore read-only scope, outer origin, and rootness AFTER
                     // `substitute_bound_var_from` captured the bound value's origin (#8495, #7180).
                     let _body_scope = node_origin::restore_as_scope::<S>(&previous);
+                    let _suspend_reemit = yq_empty_reemit::suspend();
                     eval_each_generic::<S, V>(
                         &substituted_body,
                         value.clone(),
@@ -29180,10 +29210,20 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
      -> Flow {
         let _body_alias = alias_scope.enter_body();
         let substituted = if reads_var.reads {
+            let yq_bind_slot = if S::TAG == EvalTag::Yq && may_delete_var(body) {
+                yq_bind_slot_from_origin(source, origin.as_ref(), Some(&root))
+            } else {
+                None
+            };
             crate::jq::eval::yq_owned_at_doc_root::with(bound_at_root, || {
                 with_opt_node_origin(bound_origin, || {
-                    Cow::Owned(substitute_bound_var_from::<S>(
-                        source, body, var, &bound, origin,
+                    Cow::Owned(substitute_bound_var_from_with_yq_slot::<S>(
+                        source,
+                        body,
+                        var,
+                        &bound,
+                        origin,
+                        yq_bind_slot,
                     ))
                 })
             })
@@ -31705,6 +31745,7 @@ fn eval_yq_empty_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
         // #8053: a dotless bracket after it splats (`yq_reemit_rest`).
         let reemitted = Expr::pipe(super::eval::yq_reemit_rest(head, &exprs[at + 1..]));
+        let _reemit = yq_empty_reemit::enter();
         return eval_each_generic::<S, V>(&reemitted, value, optional, cursor, sink);
     }
     flow
@@ -31896,6 +31937,28 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     // Same once-per-driver cache as `drive_pipe_elements_generic` (#1598):
     // this closure also runs once per item stage 1 produces.
     let mut rest = RestPipe::of_tail(tail.rest());
+    // #8454: when `first` emits a detached/owned value (anything other than a root-preserving
+    // in-place write or passthrough), detach live yq bind slots in `rest` so `del($v)` cannot
+    // mutate a freshly constructed value (`. + {...}`, `. * {...}`, `.[1:]`, `{"a": 9}`, etc.).
+    // If `first` is root-preserving at a non-root cursor, rebase `rest` before `first` drops the
+    // cursor. Borrowed/cursor outputs keep `rest` untouched so cursor rebasing applies normally.
+    let owned_rest_stages: Option<Vec<Expr>> = if S::TAG == EvalTag::Yq {
+        let rest_stages = tail.rest().stages();
+        if !yq_stage_keeps_doc_for_bind_slot(first) {
+            rebase_yq_stages_unplaced(rest_stages)
+        } else if rest_stages.iter().any(has_live_yq_bind_slot) {
+            cursor
+                .as_ref()
+                .filter(|c| c.document_parent().is_some())
+                .and_then(yq_bind_path_of_cursor)
+                .and_then(|prefix| rebase_yq_stages_for_prefix(rest_stages, &prefix))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut owned_rest = owned_rest_stages.as_deref().map(RestPipe::new);
     // #2666: the budget the consumer behind `sink` announced, read before
     // `driver` borrows `sink` mutably. `driver` is a forwarder -- it runs
     // `rest` on each item and pushes -- so it must carry that budget, or
@@ -31984,9 +32047,19 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                         Err(control) => Flow::Escaped(control),
                     },
                     FirstLeave::None | FirstLeave::JqAbsentNav(_) => {
+                        let target_rest = if matches!(
+                            item,
+                            GenericItem::OneCursor(_)
+                                | GenericItem::One(_)
+                                | GenericItem::OneCursorValue(..)
+                        ) {
+                            &mut rest
+                        } else {
+                            owned_rest.as_mut().unwrap_or(&mut rest)
+                        };
                         continue_pipe_element_generic::<S, V>(
                             item,
-                            &mut rest,
+                            target_rest,
                             rest_needs_path,
                             optional,
                             &mut *snk,
@@ -32130,11 +32203,20 @@ impl<C: DocumentCursor> YqContextCursor<'_, C> {
 struct YqContextItem<V: DocumentValue> {
     node: YqContextNode<V>,
     tag: YqContextTag,
+    /// Whether this item was constructed by a non-root-preserving stage (such as `Union`,
+    /// `Collect`, `Binary`, or `BuiltOnce`), so downstream `del($v)` must detach outer live
+    /// `yq_bind_slot`s without disturbing `tag.detached` (`NodeOrigin::detached` for
+    /// `document_index` / `file_index` / `filename`, #8454).
+    bind_slot_detached: bool,
 }
 
 impl<V: DocumentValue> YqContextItem<V> {
     fn new(node: YqContextNode<V>, tag: YqContextTag) -> Self {
-        Self { node, tag }
+        Self {
+            node,
+            tag,
+            bind_slot_detached: false,
+        }
     }
 
     /// Live document cursor for this context entry, if it stands at a document node.
@@ -33505,6 +33587,16 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Some(owner) => RestTail::whole(owner),
             None => RestTail::unowned(stages),
         });
+        let detached_stages: Option<Vec<Expr>> = if S::TAG == EvalTag::Yq
+            && inputs
+                .iter()
+                .any(|item| item.bind_slot_detached && matches!(item.node, YqContextNode::Owned(_)))
+        {
+            rebase_yq_stages_unplaced(stages)
+        } else {
+            None
+        };
+        let mut detached_rest = detached_stages.as_deref().map(RestPipe::new);
         let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
         for item in inputs {
             cur.set(YqContextTag {
@@ -33514,10 +33606,16 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 at_doc_root: item.tag.at_doc_root,
             });
             // A rest of the pipe the walk owns is one entry's (see `REEMIT_SUPPRESSED`).
+            let active_rest =
+                if item.bind_slot_detached && matches!(item.node, YqContextNode::Owned(_)) {
+                    detached_rest.as_mut().unwrap_or(&mut rest)
+                } else {
+                    &mut rest
+                };
             let flow = {
                 let _handed_off = ReemitSuppressed::raise(owner.is_some());
                 run_yq_stages_over_item_cached::<S, V>(
-                    &mut rest,
+                    active_rest,
                     item,
                     optional,
                     &mut base_cache,
@@ -33652,6 +33750,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                         if placed.get(i).copied().unwrap_or(false) {
                             place_computed_at_nodes(&mut branch_items, &context);
                         }
+                        if S::TAG == EvalTag::Yq && !yq_stage_keeps_doc_for_bind_slot(branch) {
+                            for item in &mut branch_items {
+                                if matches!(item.node, YqContextNode::Owned(_)) {
+                                    item.bind_slot_detached = true;
+                                }
+                            }
+                        }
                         united.extend(branch_items);
                     }
                     Err(control) => return Flow::Escaped(control),
@@ -33661,12 +33766,26 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
         YqListStage::Collect => {
             match collect_together::<S, V>(&stages[at], &context, optional, cur) {
-                Ok(item) => vec![item],
+                Ok(mut item) => {
+                    if S::TAG == EvalTag::Yq && matches!(item.node, YqContextNode::Owned(_)) {
+                        item.bind_slot_detached = true;
+                    }
+                    vec![item]
+                }
                 Err(flow) => return flow,
             }
         }
         YqListStage::Binary => match cross_together::<S, V>(&stages[at], &context, optional, cur) {
-            Ok(items) => items,
+            Ok(mut items) => {
+                if S::TAG == EvalTag::Yq {
+                    for item in &mut items {
+                        if matches!(item.node, YqContextNode::Owned(_)) {
+                            item.bind_slot_detached = true;
+                        }
+                    }
+                }
+                items
+            }
             Err(flow) => return flow,
         },
         YqListStage::Fold => match fold_together::<S, V>(&stages[at], &context, optional, cur) {
@@ -33698,7 +33817,16 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             }
         }
         YqListStage::BuiltOnce => match built_once::<S, V>(&stages[at], optional) {
-            Ok(items) => items,
+            Ok(mut items) => {
+                if S::TAG == EvalTag::Yq {
+                    for item in &mut items {
+                        if matches!(item.node, YqContextNode::Owned(_)) {
+                            item.bind_slot_detached = true;
+                        }
+                    }
+                }
+                items
+            }
             Err(flow) => return flow,
         },
         YqListStage::Delete => {
@@ -33802,6 +33930,17 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
     };
     drop(declined);
+
+    if S::TAG == EvalTag::Yq
+        && !produced.is_empty()
+        && produced
+            .iter()
+            .all(|item| item.bind_slot_detached && matches!(item.node, YqContextNode::Owned(_)))
+    {
+        if let Some(detached) = rebase_yq_stages_unplaced(rest) {
+            return eval_yq_context_pipe::<S, V>(&detached, &produced, optional, cur, sink);
+        }
+    }
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
 }
@@ -34023,6 +34162,7 @@ fn resolved_key_expr(value: OwnedValue) -> Expr {
             detached_origin: None,
             src: None,
             at_doc_root: None,
+            yq_bind_slot: None,
         })),
     }
 }
@@ -34384,11 +34524,14 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
-    let bound_items = {
+    let (bound_items, from_empty_reemit) = {
         let _source = super::eval::yq_as_source_scope::<S>();
         let mut expr_flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(bind_expr), &mut expr_flat);
-        collect_yq_context::<S, V>(&expr_flat, context, optional, cur).map_err(Flow::Escaped)?
+        let (res, saw) = yq_empty_reemit::track(|| {
+            collect_yq_context::<S, V>(&expr_flat, context, optional, cur)
+        });
+        (res.map_err(Flow::Escaped)?, saw)
     };
     let mut body_flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(core::slice::from_ref(body), &mut body_flat);
@@ -34398,6 +34541,8 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
     }
     let head_is_var =
         matches!(body_flat.first().map(unwrap_paren), Some(Expr::Var(name)) if name == var);
+    let single_bound = bound_items.len() == 1;
+    let doc_id = |o: NodeOrigin| (o.file, o.document.or(o.document_fallback));
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     for bound_item in bound_items {
         let bound_origin = || {
@@ -34407,40 +34552,45 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                     .map_or_else(unplaced_bind_origin, |c| bind_origin_of_cursor(&c)),
             )
         };
+        let slot_origin = || bound_item.cursor().map(|c| bind_origin_of_cursor(&c));
         let bound_at_doc_root = match &bound_item.node {
             YqContextNode::Cursor(c) => c.document_parent().is_none(),
             _ => bound_item.tag.at_doc_root,
         };
-        let substitute_with_bound_origin = |target_body: &Expr, bound_val: &OwnedValue| {
-            crate::jq::eval::yq_owned_at_doc_root::with(bound_at_doc_root, || {
-                match bound_item.tag.origin {
+        let substitute_with_bound_origin =
+            |target_body: &Expr, bound_val: &OwnedValue, yq_bind_slot: Option<YqBindSlot>| {
+                crate::jq::eval::yq_owned_at_doc_root::with(bound_at_doc_root, || match bound_item
+                    .tag
+                    .origin
+                {
                     Some(origin) => with_node_origin(
                         NodeOrigin {
                             detached: bound_item.tag.detached,
                             ..origin
                         },
                         || {
-                            substitute_bound_var_from::<S>(
+                            substitute_bound_var_from_with_yq_slot::<S>(
                                 bind_expr,
                                 target_body,
                                 var,
                                 bound_val,
                                 bound_origin(),
+                                yq_bind_slot,
                             )
                         },
                     ),
                     None => with_origin_detached(bound_item.tag.detached, || {
-                        substitute_bound_var_from::<S>(
+                        substitute_bound_var_from_with_yq_slot::<S>(
                             bind_expr,
                             target_body,
                             var,
                             bound_val,
                             bound_origin(),
+                            yq_bind_slot,
                         )
                     }),
-                }
-            })
-        };
+                })
+            };
         if head_is_var {
             let alone = YqContextItem::new(
                 bound_item.node.clone(),
@@ -34461,7 +34611,16 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                 let bound_val = generic_item_into_owned::<_, S>(bound_item.to_generic_item())
                     .map_err(Flow::Escaped)?;
                 let tail_expr = Expr::pipe(tail.to_vec());
-                let substituted = substitute_with_bound_origin(&tail_expr, &bound_val);
+                let yq_bind_slot =
+                    if S::TAG == EvalTag::Yq && !from_empty_reemit && may_delete_var(&tail_expr) {
+                        let base_cursor = bound_item.cursor();
+                        let s_origin = slot_origin();
+                        yq_bind_slot_from_origin(bind_expr, s_origin.as_ref(), base_cursor.as_ref())
+                    } else {
+                        None
+                    };
+                let substituted =
+                    substitute_with_bound_origin(&tail_expr, &bound_val, yq_bind_slot);
                 let mut sub_flat: Vec<Expr> = Vec::new();
                 yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
                 collect_yq_context::<S, V>(&sub_flat, core::slice::from_ref(&alone), optional, cur)
@@ -34475,7 +34634,48 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         }
         let bound_val =
             generic_item_into_owned::<_, S>(bound_item.to_generic_item()).map_err(Flow::Escaped)?;
-        let substituted = substitute_with_bound_origin(body, &bound_val);
+        let yq_bind_slot = if S::TAG == EvalTag::Yq && !from_empty_reemit && may_delete_var(body) {
+            let base_cursor = bound_item.cursor();
+            let s_origin = slot_origin();
+            yq_bind_slot_from_origin(bind_expr, s_origin.as_ref(), base_cursor.as_ref())
+        } else {
+            None
+        };
+        let has_live_slot = matches!(yq_bind_slot, Some(YqBindSlot::Live(_)));
+        let substituted = substitute_with_bound_origin(body, &bound_val, yq_bind_slot);
+        // When a single bound item belongs to a specific `--eval-all` document (e.g.
+        // `(.a | select(di == 0)) as $v | del($v)`), only that document sees the live delete
+        // slot; other documents in `context` see the detached slot and stay unchanged (#8454).
+        if single_bound && has_live_slot && context.len() > 1 {
+            if let Some(bound_doc) = bound_item.tag.origin.map(doc_id) {
+                let mut sub_flat: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
+                if sub_flat
+                    .iter()
+                    .all(|stage| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Del(_))))
+                {
+                    let detached = rebase_yq_bind_slots_unplaced(&substituted);
+                    let mut det_flat: Vec<Expr> = Vec::new();
+                    yq_flatten_pipe_stages(core::slice::from_ref(detached.as_ref()), &mut det_flat);
+                    for ctx_item in context {
+                        let stages = if ctx_item.tag.origin.map(doc_id) == Some(bound_doc) {
+                            &sub_flat
+                        } else {
+                            &det_flat
+                        };
+                        let items = collect_yq_context::<S, V>(
+                            stages,
+                            core::slice::from_ref(ctx_item),
+                            optional,
+                            cur,
+                        )
+                        .map_err(Flow::Escaped)?;
+                        out.extend(items);
+                    }
+                    continue;
+                }
+            }
+        }
         let mut sub_flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
         let items =
@@ -35652,6 +35852,7 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
             YqContextNode::Owned(OwnedValue::Null),
             YqContextTag::fresh(),
         )];
+        let _reemit = yq_empty_reemit::enter();
         return eval_yq_context_pipe::<S, V>(&reemitted, &stand_in, optional, cur, sink);
     }
     Flow::Exhausted
@@ -51821,6 +52022,364 @@ fn cursor_parent_and_slot<C: DocumentCursor>(
     Ok(scan_for_slot(c, &parent)?.map(|slot| (parent, slot)))
 }
 
+/// Whether `expr` contains a `del(...)` builtin anywhere (fast static precheck so yq bind-slot
+/// tracking and rebasing pay nothing on queries without `del`, #8454).
+#[inline(never)]
+pub(crate) fn may_delete_var(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_))))
+}
+
+/// Convert a document cursor into its static path of `Field` / `Index` steps from the document
+/// root, for yq's variable-delete slot tracking (#8454).
+#[inline(never)]
+pub(crate) fn yq_bind_path_of_cursor<C: DocumentCursor>(cursor: &C) -> Option<Vec<YqBindStep>> {
+    let mut rev_steps = Vec::new();
+    let mut cur = *cursor;
+    while let Some((parent, slot)) = cursor_parent_and_slot(&cur).ok()? {
+        let step = match slot {
+            CursorSlot::Value { key, .. } => match key {
+                OwnedValue::String(s) => YqBindStep::Field(String::from(s.as_str())),
+                OwnedValue::Int(i) => YqBindStep::Field(i.to_string()),
+                _ => return None,
+            },
+            CursorSlot::Element(idx) => YqBindStep::Index(usize::try_from(idx).ok()?),
+            CursorSlot::Key(_) => return None,
+        };
+        rev_steps.push(step);
+        cur = parent;
+    }
+    rev_steps.reverse();
+    Some(rev_steps)
+}
+
+#[inline(never)]
+fn yq_bind_steps_from_owned_path(path: &[OwnedValue]) -> Option<Vec<YqBindStep>> {
+    path.iter()
+        .map(|step| match step {
+            OwnedValue::String(s) => Some(YqBindStep::Field(String::from(s.as_str()))),
+            OwnedValue::Int(i) => usize::try_from(*i).ok().map(YqBindStep::Index),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cold]
+#[inline(never)]
+fn rebase_yq_stage_for_owned_id<'e, V: DocumentValue>(
+    stage_expr: &'e Expr,
+    id: &OwnedIdentity<V>,
+) -> Cow<'e, Expr> {
+    if !may_delete_var(stage_expr) {
+        return Cow::Borrowed(stage_expr);
+    }
+    if id.is_unplaced() {
+        return rebase_yq_bind_slots_unplaced(stage_expr);
+    }
+    match id
+        .path()
+        .ok()
+        .and_then(|p| yq_bind_steps_from_owned_path(&p))
+    {
+        Some(prefix) if !prefix.is_empty() => rebase_yq_bind_slots(stage_expr, &prefix),
+        _ => Cow::Borrowed(stage_expr),
+    }
+}
+
+/// Rebase yq variable delete slots inside `expr` when crossing from a non-root cursor into the
+/// full evaluator (#8454).
+fn rebase_yq_del_for_cursor<'e, S: EvalSemantics, C: DocumentCursor>(
+    expr: &'e Expr,
+    cursor: Option<&C>,
+) -> Cow<'e, Expr> {
+    if S::TAG != EvalTag::Yq {
+        return Cow::Borrowed(expr);
+    }
+    rebase_yq_del_for_cursor_cold(expr, cursor)
+}
+
+#[cold]
+#[inline(never)]
+fn rebase_yq_del_for_cursor_cold<'e, C: DocumentCursor>(
+    expr: &'e Expr,
+    cursor: Option<&C>,
+) -> Cow<'e, Expr> {
+    if !may_delete_var(expr) {
+        return Cow::Borrowed(expr);
+    }
+    let Some(c) = cursor.filter(|c| c.document_parent().is_some()) else {
+        return Cow::Borrowed(expr);
+    };
+    match yq_bind_path_of_cursor(c) {
+        Some(prefix) => rebase_yq_bind_slots(expr, &prefix),
+        None => Cow::Borrowed(expr),
+    }
+}
+
+/// Flatten `expr` into sequential stages for yq bind-slot inheritance analysis (#8454).
+fn yq_flatten_bind_stages<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match strip_parens(expr) {
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                yq_flatten_bind_stages(stage, out);
+            }
+        }
+        Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+            yq_flatten_bind_stages(target, out);
+            out.push(strip_parens(expr));
+        }
+        other => out.push(other),
+    }
+}
+
+/// Whether `stage` preserves its input node's yq parent/key slot (matches yq's `CreateReplacement`
+/// / `select` behavior as modeled in `yq_del_walk_expr_inner`, #8454).
+fn yq_bind_stage_preserves_slot(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Identity
+            | Expr::Slice { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Not
+            | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_))
+            | Expr::Array(_)
+            | Expr::Builtin(
+                Builtin::ToString
+                    | Builtin::Length
+                    | Builtin::ToJson
+                    | Builtin::Type
+                    | Builtin::Select(_)
+            )
+    )
+}
+
+/// Whether `stage` steps into a child of its input node (so stepping into a copied variable or a
+/// built collection yields a `Detached` child whose parent is the copy, not the document, #8454).
+fn yq_bind_stage_steps_child(stage: &Expr) -> bool {
+    matches!(
+        strip_parens(stage),
+        Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate
+    )
+}
+
+/// Outcome of [`yq_inherited_bind_slot`] (#8454).
+enum InheritedBindSlot {
+    /// Expression does not start with a substituted `Expr::TrackedVar`.
+    NotFromVar,
+    /// Expression starts with a `TrackedVar` and yields a parentless value (`None`).
+    Parentless,
+    /// Expression starts with a `TrackedVar` and yields a concrete [`YqBindSlot`].
+    Slot(YqBindSlot),
+}
+
+/// If `expr` starts with a substituted `Expr::TrackedVar`, compute the exact slot it yields, so
+/// `$v` / `$v[1:]` / `$v | length` inherit `$v`'s live slot while `$v[0]` / `$v[]` /
+/// `$v[1:] | .[0]` become `Detached` and `$v | 1` becomes `Parentless` (#8454).
+fn yq_inherited_bind_slot(expr: &Expr) -> InheritedBindSlot {
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(expr, &mut stages);
+    let Some(Expr::TrackedVar(tv)) = stages.first().copied() else {
+        return InheritedBindSlot::NotFromVar;
+    };
+    let mut slot = tv.yq_bind_slot.clone();
+    for stage in &stages[1..] {
+        if yq_bind_stage_preserves_slot(stage) {
+            // keeps `slot`
+        } else if yq_bind_stage_steps_child(stage) {
+            slot = Some(YqBindSlot::Detached);
+        } else {
+            slot = None;
+        }
+    }
+    match slot {
+        Some(slot) => InheritedBindSlot::Slot(slot),
+        None => InheritedBindSlot::Parentless,
+    }
+}
+
+/// Whether `expr` constructs a fresh collection (`[...]` or `{...}`) or slices a document node
+/// and then steps into a child of that copy (e.g. `([.a[]] | .[0])`, `(.a[1:] | .[0])`), which
+/// in yq carries a non-nil `Parent` pointing to the detached copy rather than being parentless
+/// (#8454).
+fn yq_expr_yields_detached_child(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(expr, &mut stages);
+    let mut detached_container = false;
+    let mut detached_child = false;
+    for stage in stages {
+        match stage {
+            Expr::Array(_) | Expr::Slice { .. } | Expr::SliceExpr { .. } => {
+                detached_container = true;
+            }
+            Expr::Object(_) => {
+                detached_container = true;
+                detached_child = false;
+            }
+            _ if detached_container && yq_bind_stage_steps_child(stage) => {
+                detached_child = true;
+            }
+            _ if (detached_container || detached_child) && yq_bind_stage_preserves_slot(stage) => {}
+            _ if detached_container || detached_child => {
+                detached_container = false;
+                detached_child = false;
+            }
+            _ => {}
+        }
+    }
+    detached_child
+}
+
+/// Extract the static navigation prefix (`Field` / non-negative `Index` steps) of a yq `as` source
+/// whose tail only applies slot-preserving stages (e.g. `.a[1:]`, `.a | length`, `.a[0][1:]`),
+/// returning `None` if any step is dynamic, constructs a new node, or steps into a child of a
+/// slice/copy (#8454).
+fn yq_static_nav_prefix_of_preserving_expr(expr: &Expr) -> Option<Vec<YqBindStep>> {
+    let mut stages = Vec::new();
+    yq_flatten_bind_stages(expr, &mut stages);
+    if stages.is_empty() {
+        return None;
+    }
+    let mut nav = Vec::new();
+    let mut in_tail = false;
+    for stage in stages {
+        if !in_tail {
+            match stage {
+                Expr::Identity => {}
+                Expr::Field(name) => nav.push(YqBindStep::Field(name.clone())),
+                Expr::Index { idx, key: None } if *idx >= 0 => {
+                    nav.push(YqBindStep::Index(usize::try_from(*idx).ok()?));
+                }
+                _ if yq_bind_stage_preserves_slot(stage) => {
+                    in_tail = true;
+                }
+                _ => return None,
+            }
+        } else if !yq_bind_stage_preserves_slot(stage) {
+            return None;
+        }
+    }
+    Some(nav)
+}
+
+/// Compute the [`YqBindSlot`] for a yq `as` binding from its source expression `expr`, its
+/// resolved `origin`, and the cursor at the bind site (#8454).
+pub(crate) fn yq_bind_slot_from_origin<C: DocumentCursor>(
+    expr: &Expr,
+    origin: Option<&BindOrigin>,
+    base_cursor: Option<&C>,
+) -> Option<YqBindSlot> {
+    yq_bind_slot_from_origin_with_base_path(expr, origin, base_cursor, None)
+}
+
+fn live_yq_bind_slot(steps: Vec<YqBindStep>) -> Option<YqBindSlot> {
+    if steps.is_empty() && !yq_update_self_delete_is_armed() {
+        None
+    } else {
+        Some(YqBindSlot::Live(steps))
+    }
+}
+
+/// Non-generic core of [`yq_bind_slot_from_origin_with_base_path`] so the slot inheritance and
+/// static-prefix analysis are compiled once instead of per [`DocumentCursor`] (#8454).
+#[inline(never)]
+fn yq_bind_slot_from_origin_inner(
+    expr: &Expr,
+    origin: Option<&BindOrigin>,
+    origin_path: Option<Vec<YqBindStep>>,
+    base_path: Option<&[YqBindStep]>,
+    base_cursor_has_parent: bool,
+) -> Option<YqBindSlot> {
+    match yq_inherited_bind_slot(expr) {
+        InheritedBindSlot::Slot(slot) => return Some(slot),
+        InheritedBindSlot::Parentless => return None,
+        InheritedBindSlot::NotFromVar => {}
+    }
+    if yq_expr_yields_detached_child(expr) {
+        return Some(YqBindSlot::Detached);
+    }
+    match origin {
+        Some(BindOrigin::Node { .. }) => {
+            if let Some(steps) = origin_path {
+                return live_yq_bind_slot(steps);
+            }
+        }
+        Some(BindOrigin::Owned {
+            base,
+            chain,
+            unplaced,
+            ..
+        }) => {
+            if *unplaced {
+                return (!chain.is_empty()).then_some(YqBindSlot::Detached);
+            }
+            let mut steps = match base {
+                Some(_) => origin_path?,
+                None => Vec::new(),
+            };
+            for (_, component) in chain {
+                match component {
+                    OwnedValue::String(s) => {
+                        steps.push(YqBindStep::Field(String::from(s.as_str())));
+                    }
+                    OwnedValue::Int(i) => {
+                        steps.push(YqBindStep::Index(usize::try_from(*i).ok()?));
+                    }
+                    _ => return None,
+                }
+            }
+            return live_yq_bind_slot(steps);
+        }
+        None => {}
+    }
+    let nav = yq_static_nav_prefix_of_preserving_expr(expr)?;
+    let mut full = match base_path {
+        Some(bp) => bp.to_vec(),
+        None if base_cursor_has_parent => return None,
+        None => Vec::new(),
+    };
+    full.extend(nav);
+    live_yq_bind_slot(full)
+}
+
+fn yq_bind_slot_from_origin_with_base_path<C: DocumentCursor>(
+    expr: &Expr,
+    origin: Option<&BindOrigin>,
+    base_cursor: Option<&C>,
+    base_path: Option<&[YqBindStep]>,
+) -> Option<YqBindSlot> {
+    if yq_empty_reemit::active() {
+        return None;
+    }
+    let origin_path = match origin {
+        Some(BindOrigin::Node { node, document }) => base_cursor
+            .filter(|c| c.document_token() == *document)
+            .and_then(|c| c.at_node_id(*node))
+            .and_then(|target| yq_bind_path_of_cursor(&target)),
+        Some(BindOrigin::Owned {
+            base: Some((base_node, base_doc)),
+            unplaced: false,
+            ..
+        }) => base_cursor
+            .filter(|c| c.document_token() == *base_doc)
+            .and_then(|c| c.at_node_id(*base_node))
+            .and_then(|target| yq_bind_path_of_cursor(&target)),
+        _ => None,
+    };
+    let base_cursor_has_parent =
+        base_path.is_none() && base_cursor.is_some_and(|c| c.document_parent().is_some());
+    let base_cursor_path = if base_cursor_has_parent {
+        base_cursor.and_then(yq_bind_path_of_cursor)
+    } else {
+        None
+    };
+    yq_bind_slot_from_origin_inner(
+        expr,
+        origin,
+        origin_path,
+        base_path.or(base_cursor_path.as_deref()),
+        base_cursor_has_parent,
+    )
+}
+
 /// Where `c` sits among `parent`'s members, by scanning them.
 fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSlot<C>>, EvalError> {
     if C::RESUMABLE_ELEMENT_SCAN {
@@ -58309,13 +58868,15 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 }
             }
             let root = RootWitness::of(cursor.as_ref());
-            let expr = builtin_expr(whole, builtin);
-            let rooted = reindexed_root_for::<S, _>(&expr, cursor.as_ref());
+            let built = builtin_expr(whole, builtin);
+            let rebased = rebase_yq_del_for_cursor::<S, _>(&built, cursor.as_ref());
+            let expr = rebased.as_ref();
+            let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
             let owned = owned_or_suppress!(
-                bridge_input_over::<_, S>(&expr, &value, cursor, rooted.as_deref()),
+                bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()),
                 optional
             );
-            eval_on_owned_over::<S, _>(&expr, owned, optional, Reentry::Against(root), rooted)
+            eval_on_owned_over::<S, _>(expr, owned, optional, Reentry::Against(root), rooted)
         }
     }
 }
@@ -62165,8 +62726,8 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     // #2650: the source alone reads under the read-only absent-key rule; see
     // `eval::yq_as_source_scope`.
     let source_scope = super::eval::yq_as_source_scope::<S>();
-    let (mut bound_values, mut control) =
-        owned_identity_bind_values::<S, V>(bind, value, id, optional);
+    let ((mut bound_values, mut control), mut from_empty_reemit) =
+        yq_empty_reemit::track(|| owned_identity_bind_values::<S, V>(bind, value, id, optional));
     // #5261: a source that bound nothing still runs its context-free stages
     // against the empty context it left, inside the scope that emptied it.
     if S::READ_ONLY_ABSENT_KEY_IS_EMPTY && bound_values.is_empty() && control.is_none() {
@@ -62178,6 +62739,7 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
                 .then(|| owned_identity_bind_values::<S, V>(reemit, value, id, optional))
         }) {
             (bound_values, control) = retried;
+            from_empty_reemit = true;
         }
     }
     drop(source_scope);
@@ -62201,11 +62763,46 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
     for (bound, origin, yq_origin) in bound_values {
         // `bind`, not the rewritten source: `is_identity_passthrough` is a
         // question about what the user wrote.
+        let yq_bind_slot = if S::TAG == EvalTag::Yq
+            && !from_empty_reemit
+            && (may_delete_var(body) || rest.iter().any(may_delete_var))
+        {
+            let base_cursor = id.base.or(id.anchor);
+            let id_path = (!id.is_unplaced())
+                .then(|| {
+                    id.path()
+                        .ok()
+                        .and_then(|p| yq_bind_steps_from_owned_path(&p))
+                })
+                .flatten();
+            yq_bind_slot_from_origin_with_base_path(
+                bind,
+                origin.as_ref(),
+                base_cursor.as_ref(),
+                id_path.as_deref(),
+            )
+        } else {
+            None
+        };
         let substituted = match yq_origin {
             Some(yo) => with_yq_bound_origin(&yo, || {
-                substitute_bound_var_from::<S>(bind, body, var, &bound, origin)
+                substitute_bound_var_from_with_yq_slot::<S>(
+                    bind,
+                    body,
+                    var,
+                    &bound,
+                    origin,
+                    yq_bind_slot,
+                )
             }),
-            None => substitute_bound_var_from::<S>(bind, body, var, &bound, origin),
+            None => substitute_bound_var_from_with_yq_slot::<S>(
+                bind,
+                body,
+                var,
+                &bound,
+                origin,
+                yq_bind_slot,
+            ),
         };
         if let Some(flow) = owned_identity_as_body_reemit::<S, V>(
             &substituted,
@@ -64801,6 +65398,12 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // `owned_identity_rule` (`map` detaches, `map_values` keeps,
             // `with_entries` detaches), so `rest` continues identically
             // either way.
+            let rebased_stage_expr = if S::TAG == EvalTag::Yq {
+                rebase_yq_stage_for_owned_id(stage_expr, &id)
+            } else {
+                Cow::Borrowed(stage_expr)
+            };
+            let stage_expr: &Expr = &rebased_stage_expr;
             let positioned = with_owned_identity_origin::<S, V, _>(&id, || {
                 map_family_positioned_in::<S>(stage).and_then(|(family, f)| {
                     eval_map_family_positioned::<S, V>(
@@ -68977,6 +69580,7 @@ mod tests {
             detached_origin: None,
             src: None,
             at_doc_root: None,
+            yq_bind_slot: None,
         });
 
         let result = eval_single::<JqSemantics, _>(

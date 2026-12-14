@@ -115,13 +115,15 @@ fn jq_mode_still_reads_the_variable_per_node_6821() -> Result<()> {
     Ok(())
 }
 
-/// A pipe in a write's path stays what it was: `del` refuses the variable stage as it did before
-/// this change, where yq makes it a no-op (#2643).
+/// A pipe in `del(...)` ending in a bound variable deletes the bound node in yq (#8454).
 #[test]
-fn del_through_a_variable_stage_still_refuses_6821() -> Result<()> {
+fn del_through_a_variable_stage_deletes_bound_node_6821() -> Result<()> {
     let (stdout, code) = run_yq_stdin(".n as $v | del(.x[] | $v)", DOC, &["-o", "json", "-I0"])?;
-    assert_eq!(code, 1);
-    assert_eq!(stdout, "");
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout,
+        "{\"x\":[1,2,3],\"m\":{\"a\":1},\"s\":\"hi\",\"e\":[],\"em\":{},\"sc\":5,\"nu\":null}\n"
+    );
     Ok(())
 }
 

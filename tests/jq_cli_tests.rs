@@ -105923,9 +105923,9 @@ fn test_try_wrapped_if_bind_source_yq_unchanged_3279() -> Result<()> {
         "2",
         "#3279 (yq): {output:?}"
     );
-    // Path position, where the widening lives: yq keeps refusing (real yq
-    // no-ops a write through a variable; a refusal is the safe side of
-    // that divergence, a write the corrupting one).
+    // Path position, where the widening lives: jq mode (#3279) deletes `.b`, while yq mode
+    // leaves the document unchanged (matching real yq v4.53.3 on `del((. | .) as $v0 | $v0.b)`,
+    // #8454): stepping into `$v0`'s copy never mutates the document.
     for filter in [
         "del((try (if true then . else . end) catch 1) as $v0 | $v0.b)",
         "del((. | .) as $v0 | $v0.b)",
@@ -105945,8 +105945,9 @@ fn test_try_wrapped_if_bind_source_yq_unchanged_3279() -> Result<()> {
                 child.wait_with_output()
             })?;
         assert!(
-            output.stdout.is_empty()
-                && String::from_utf8_lossy(&output.stderr).contains("Invalid path expression"),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout) == "{\"a\":1,\"b\":2}\n"
+                && output.stderr.is_empty(),
             "#3279 (yq): `{filter}`: {output:?}"
         );
     }

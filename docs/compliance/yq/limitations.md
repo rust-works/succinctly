@@ -3499,8 +3499,9 @@ yq still walks every step of such a target, and so does a `=` or `del()` here si
 The array-key refusal keeps jq's message (`Cannot index array with string "x"`), not yq's (`cannot index array with 'x'`).
 The walk is conservative: past a step that finds no node, at a negative index into a scalar or a reached `null`, and at a `null` key on a mapping (yq reads a missing key's `null` as every value of the mapping), the target keeps the answer it had before, a no-op for a static key and the refusal for a computed one (`(.a + .b)[.k][-5] = 9`, `(.a + .b)[.nul] = 9`).
 An update through a computed key (`(.a + .b)[.k] |= 9`, `(.l + .m)[.i] += 1`) still refuses, where yq runs its right side on the value the target reads and leaves the document alone unless that raises; a static key's update keeps its no-op without reading the right side (`(.a + .b)[0] |= error("e")`, as in yq).
-Also still refused where yq leaves the document unchanged: a literal array as the container (`[1,2][.i] = 9`, as its static form `[1,2][0] = 9` does) and any computed key under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
-Pinned in `tests/yq_cli/i8012.rs`.
+A built collection at the head of a write or `del()` (`([.a[]] | .[0]) = 1`, `[.a[]][0] = 1`, `[1,2][.i] = 9`, `({"x": .a} | .x) = 1`, `del([.a[]] | .[0])`, including `|=` and compound assignments) leaves the document unchanged since [#8454](https://github.com/rust-works/succinctly/issues/8454), while still propagating index, slice, constructor, and right-hand-side errors.
+Still refused where yq leaves the document unchanged: a computed key over a non-collection expression under `--eval-all`, where yq reads a computed container across the documents (`.a + .b` adds every document's `.a` to every one's `.b`).
+Pinned in `tests/yq_cli/i8012.rs` and `tests/yq_cli/i8454.rs`.
 
 ### `del()` with a field key against a scalar root: errors instead of no-op
 
@@ -6294,21 +6295,22 @@ Captured on `a: [1, 2, 3]`:
 The parser does it in yq mode (`yq_var_write_rebind` in [src/jq/parser.rs](../../../src/jq/parser.rs)): the first stage of an `as` body that writes a path rooted at `$x` becomes a rebinding of `$x` to the written copy, and a later such stage is rewritten the same way, so both evaluators and every output route see one shape.
 `succinctly jq` matches jq 1.7.1 (`Invalid path expression ...`, exit 5) and is not affected.
 
+Since [#8454](https://github.com/rust-works/succinctly/issues/8454), `del($x)`, `del($x | length)`, `del($x | tag)`, `del($x | kind)`, `del($x | key)`, `del($x[1:])`, `del($x[$i:])`, `del($x[0] | parent)`, `del(.a as $x | $x)`, `.a[1] as $y | del(.a[0]) | del($y)`, and relative subtree forms (`.a.b as $y | .a | del($y)`, `.a.b as $y | .c | del($y)`) also match yq: `$x` carries the bound node's live slot so `del($x)` and parent-preserving stages delete it from the document while stepping into `$x`'s copy (`del($x[0])`, `del($x[])`) still mutates only the copy.
+
 Still different, each in yq v4.53.3 against `succinctly yq`:
 
-- **A bare `del($x)`.**
-  yq deletes the node `$x` was bound to from its live parent, by key or index (`.a as $y | del($y)` is `{"c":{"b":1}}`, `.a as $y | .c | del($y)` is `{"b":1}`, `.a.b as $y | .a | del($y)` is `{}`), and keeps the document when `$y` is the root.
-  `succinctly yq` refuses a variable bound below the root with `Invalid path expression`.
 - **A variable-rooted path inside the left side of a write.**
-  `(.a as $y | .c | $y.b) = 5`, `(.a as $y | .a | $y.b) = 5` and `del(.a as $y | .c | $y)` keep the document, or delete `.a`, in yq, and refuse here.
+  `(.a as $y | .c | $y.b) = 5` and `(.a as $y | .a | $y.b) = 5` keep the document in yq, and refuse here.
   `(. as $y | $y.a) = 5` keeps the document in yq and writes `.a` here.
 - **A write inside a construction.**
   `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}` collect the unchanged document in yq, and refuse here.
   Only stages of the `as` body's pipe, of a pipe nested in it, and of the body of a nested `as` are rewritten.
-- **A stale index.**
-  `.a[1] as $y | del(.a[0]) | del($y)` deletes by the live parent and the old index in yq, and refuses here.
+- **Mutating a sibling subtree through `with(...)`.**
+  `.a.b as $v | with(.c; del($v))` mutates `.a` in place in yq (`{"a":{},"c":{"b":9}}`), while `succinctly yq` evaluates `with(.c; ...)` on `.c` alone and leaves `.a` unchanged.
 - **`.[] as $y | del($y)`.**
   Both results are the one mutated root in yq (`{}` twice), where each binding here has its own copy.
+- **Unadmitted collection transforms after `$x` inside `del(...)`.**
+  `del($x | reverse)`, `del($x | sort)`, and `del($x | to_entries)` delete `$x`'s slot in yq, and refuse here with `Invalid path expression` rather than silently leaving the document unchanged.
 - **The presentation of the copy.**
   A written copy of a flow mapping prints in block style (`.a as $y | $y.b = 5 | $y` over `a: {b: 1}` is `{b: 5}` in yq and `b: 5` here), as `.a as $y | $y | .b = 5` already did.
 
