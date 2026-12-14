@@ -4256,13 +4256,18 @@ fn walk_alias_groups<W: AsRef<[u64]> + Clone>(
         defs.insert(name.to_string(), path.clone());
     }
     match cursor.value() {
-        YamlValue::Mapping(fields) => {
-            for field in fields {
-                path.push(OwnedValue::String(
-                    field.key().key_string().into_owned().into(),
-                ));
-                walk_alias_groups(field.value_cursor(), path, defs, aliases);
-                path.pop();
+        val @ YamlValue::Mapping(_) => {
+            // Walk the rendered view (`MergeView::Rendering`), matching `OwnedValue` so a
+            // nested merge's copied `"<<"` alias (e.g. `mid: &mid {<<: *base}` merged into
+            // `a[0]: {<<: *mid}`) stays synced when `&base` is mutated (#8503).
+            if let Some(fields) = val.as_object_rendered() {
+                for field in fields {
+                    path.push(OwnedValue::String(
+                        field.key().key_string().into_owned().into(),
+                    ));
+                    walk_alias_groups(field.value_cursor(), path, defs, aliases);
+                    path.pop();
+                }
             }
         }
         YamlValue::Sequence(elements) => {
@@ -8542,9 +8547,89 @@ fn collect_declared_anchors_in_tree<'c>(
     }
 }
 
-/// A previously emitted `&anchor` mapping and its presentation tree, tracked by
-/// [`scan_merge_records`] (#8721).
-type DeclaredMergeAnchor<'v, 'c> = (&'v OwnedValue, &'c CommentTree);
+/// A previously emitted `&anchor` mapping, its presentation tree, and its validated folded-key
+/// set (when the anchor itself folds a `<<` merge), tracked by [`scan_merge_records`] (#8721,
+/// #8503).
+struct DeclaredMergeAnchor<'v, 'c> {
+    value: &'v OwnedValue,
+    comments: &'c CommentTree,
+    folded_keys: Option<Vec<String>>,
+}
+
+/// Whether `actual_val` (`obj["<<"]`) and `y_parent`'s `"<<"` presentation are an unmodified copy
+/// of a folded source anchor's `MergeEntryRecord` (#8503).
+///
+/// In default yq rendering (`!spec_mode`), merging `*mid` where `mid` itself folds `<<: *base`
+/// (or `<<: [*b1, *b2]`) copies `mid`'s raw `"<<"` entry into `obj` as key `"<<"` with alias
+/// mark(s) pointing to `base` (or `[b1, b2]`). Checking value identity, alias marks, and
+/// presentation ensures folding declines if the user rewrote or annotated `obj["<<"]` (e.g.
+/// `.a[0]."<<" = {"n": 1}`).
+fn copied_merge_field_matches_entry<'c>(
+    actual_val: &OwnedValue,
+    y_parent: &CommentTree,
+    entry: &MergeEntryRecord,
+    declared: &IndexMap<&'c str, DeclaredMergeAnchor<'_, 'c>>,
+) -> bool {
+    if y_parent.key_anchor("<<").is_some()
+        || y_parent.key_tag("<<").is_some()
+        || y_parent.key_alias("<<").is_some()
+        || !y_parent.key_style("<<").is_empty()
+        || y_parent.key_comment("<<") != entry.key_comment.as_deref()
+    {
+        return false;
+    }
+    let merge_tree = y_parent.field("<<");
+    let meta = merge_tree.meta();
+    if merge_tree.declared_anchor().is_some()
+        || meta.tag().is_some()
+        || meta.comment.as_deref() != entry.line_comment.as_deref()
+        || meta.head_comment() != entry.head_comment.as_slice()
+        || meta.foot_comment() != entry.foot_comment.as_slice()
+    {
+        return false;
+    }
+    if !entry.is_sequence {
+        let [src_anchor] = entry.anchors.as_slice() else {
+            return false;
+        };
+        let Some(src_decl) = declared.get(src_anchor.as_str()) else {
+            return false;
+        };
+        meta.style.is_empty()
+            && merge_tree.alias_name() == Some(src_anchor.as_str())
+            && actual_val.identical(src_decl.value)
+    } else {
+        let expected_style = if entry.seq_is_flow { "flow" } else { "" };
+        let OwnedValue::Array(items) = actual_val else {
+            return false;
+        };
+        if meta.style != expected_style
+            || merge_tree.alias_name().is_some()
+            || items.len() != entry.anchors.len()
+        {
+            return false;
+        }
+        for (i, (src_anchor, item)) in entry.anchors.iter().zip(items).enumerate() {
+            let Some(src_decl) = declared.get(src_anchor.as_str()) else {
+                return false;
+            };
+            let elem_tree = merge_tree.at_index(i);
+            let em = elem_tree.meta();
+            if elem_tree.declared_anchor().is_some()
+                || elem_tree.alias_name() != Some(src_anchor.as_str())
+                || em.comment.is_some()
+                || !em.head_comment().is_empty()
+                || !em.foot_comment().is_empty()
+                || em.tag().is_some()
+                || !em.style.is_empty()
+                || !item.identical(src_decl.value)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// Validation verdict for one mapping's `MappingMergeRecord`: `Some(folded_keys)` to fold, or
 /// `None` to clear the merge record and expand cleanly (#8721).
@@ -8564,7 +8649,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     declared: &IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
     sort_keys: bool,
 ) -> Option<Vec<String>> {
-    if obj.has_shadows() || obj.contains_key("<<") {
+    if obj.has_shadows() || (record.spec_mode && obj.contains_key("<<")) {
         return None;
     }
 
@@ -8577,8 +8662,11 @@ fn compute_validated_folded_keys<'v, 'c>(
             }
             for anchor in &entry.anchors {
                 if !matches!(
-                    declared.get(anchor.as_str()).copied(),
-                    Some((OwnedValue::Object(_), _))
+                    declared.get(anchor.as_str()),
+                    Some(DeclaredMergeAnchor {
+                        value: OwnedValue::Object(_),
+                        ..
+                    })
                 ) {
                     return None;
                 }
@@ -8628,8 +8716,10 @@ fn compute_validated_folded_keys<'v, 'c>(
                 MergeSlotRecord::Merge(entry) => {
                     if !locals_so_far.is_empty() {
                         for anchor in &entry.anchors {
-                            if let Some((OwnedValue::Object(anchor_obj), _)) =
-                                declared.get(anchor.as_str()).copied()
+                            if let Some(DeclaredMergeAnchor {
+                                value: OwnedValue::Object(anchor_obj),
+                                ..
+                            }) = declared.get(anchor.as_str())
                             {
                                 if anchor_obj
                                     .keys()
@@ -8649,17 +8739,18 @@ fn compute_validated_folded_keys<'v, 'c>(
     // source wins within a sequence; in default mode, a later `<<` slot overwrites an earlier
     // `<<` slot).
     let mut expected_merged: IndexMap<&'v str, (&'v OwnedValue, &'c CommentTree)> = IndexMap::new();
+    let mut expected_merge_entry: Option<&'c MergeEntryRecord> = None;
     if record.spec_mode {
         for slot in &record.slots {
             if let MergeSlotRecord::Merge(entry) = slot {
                 for anchor in &entry.anchors {
-                    if let Some((OwnedValue::Object(anchor_obj), anchor_tree)) =
-                        declared.get(anchor.as_str()).copied()
-                    {
-                        for (ak, av) in anchor_obj {
-                            expected_merged
-                                .entry(ak.as_str())
-                                .or_insert((av, anchor_tree));
+                    if let Some(decl) = declared.get(anchor.as_str()) {
+                        if let OwnedValue::Object(anchor_obj) = decl.value {
+                            for (ak, av) in anchor_obj {
+                                expected_merged
+                                    .entry(ak.as_str())
+                                    .or_insert((av, decl.comments));
+                            }
                         }
                     }
                 }
@@ -8669,11 +8760,42 @@ fn compute_validated_folded_keys<'v, 'c>(
         for slot in &record.slots {
             if let MergeSlotRecord::Merge(entry) = slot {
                 for anchor in entry.anchors.iter().rev() {
-                    if let Some((OwnedValue::Object(anchor_obj), anchor_tree)) =
-                        declared.get(anchor.as_str()).copied()
-                    {
-                        for (ak, av) in anchor_obj {
-                            expected_merged.insert(ak.as_str(), (av, anchor_tree));
+                    if let Some(decl) = declared.get(anchor.as_str()) {
+                        let OwnedValue::Object(anchor_obj) = decl.value else {
+                            continue;
+                        };
+                        if let Some(anchor_folded) = decl.folded_keys.as_deref() {
+                            // #8503: `anchor` itself folds its `<<` merge into emitted
+                            // `!!merge <<: ...`. In default yq rendering, merging `*anchor`
+                            // copies `anchor`'s raw entries: its `<<` merge entry plus its
+                            // non-folded keys. Decline folding if `anchor` has multiple `<<`
+                            // slots or a non-folded `"<<"` key.
+                            let anchor_record = decl.comments.meta().merge_record()?;
+                            let mut merge_slots =
+                                anchor_record.slots.iter().filter_map(|s| match s {
+                                    MergeSlotRecord::Merge(e) => Some(e),
+                                    MergeSlotRecord::Local(_) => None,
+                                });
+                            let anchor_merge_entry = merge_slots.next()?;
+                            if merge_slots.next().is_some() {
+                                return None;
+                            }
+                            expected_merge_entry = Some(anchor_merge_entry);
+                            for (ak, av) in anchor_obj {
+                                if !anchor_folded.contains(ak) {
+                                    if ak == "<<" {
+                                        return None;
+                                    }
+                                    expected_merged.insert(ak.as_str(), (av, decl.comments));
+                                }
+                            }
+                        } else {
+                            if anchor_obj.contains_key("<<") {
+                                return None;
+                            }
+                            for (ak, av) in anchor_obj {
+                                expected_merged.insert(ak.as_str(), (av, decl.comments));
+                            }
                         }
                     }
                 }
@@ -8691,6 +8813,20 @@ fn compute_validated_folded_keys<'v, 'c>(
     // - If its value in `obj` diverged (e.g. `.y |= . + {r: 3}`), it is left out of `folded_keys`
     //   and emitted as a local override after `<<`.
     let mut folded_keys: Vec<String> = Vec::new();
+    if let Some(anchor_merge_entry) = expected_merge_entry {
+        let actual_merge_val = obj.get("<<")?;
+        if !copied_merge_field_matches_entry(
+            actual_merge_val,
+            comments,
+            anchor_merge_entry,
+            declared,
+        ) {
+            return None;
+        }
+        folded_keys.push("<<".to_string());
+    } else if obj.contains_key("<<") {
+        return None;
+    }
     for (&ak, &(expected_val, anchor_tree)) in &expected_merged {
         if slot_local_set.contains(ak) {
             continue;
@@ -8771,7 +8907,19 @@ fn compute_validated_folded_keys<'v, 'c>(
         for k in obj.keys() {
             if k.as_str() < "<<"
                 && !folded_keys.iter().any(|f| f == k)
-                && expected_merged.contains_key(k.as_str())
+                && (expected_merged.contains_key(k.as_str())
+                    || record.slots.iter().any(|slot| match slot {
+                        MergeSlotRecord::Merge(entry) => entry.anchors.iter().any(|a| {
+                            matches!(
+                                declared.get(a.as_str()),
+                                Some(DeclaredMergeAnchor {
+                                    value: OwnedValue::Object(anchor_obj),
+                                    ..
+                                }) if anchor_obj.contains_key(k.as_str())
+                            )
+                        }),
+                        MergeSlotRecord::Local(_) => false,
+                    }))
             {
                 return None;
             }
@@ -8878,12 +9026,16 @@ fn scan_merge_records<'v, 'c>(
     if matches!(comments.anchor_mark(), Some(AnchorMark::Aliases(_))) {
         return;
     }
+    let mut own_folded_keys: Option<Vec<String>> = None;
     match value {
         OwnedValue::Object(obj) => {
             let keys: Vec<&'v String> = if let Some(record) = comments.meta().merge_record() {
                 match compute_validated_folded_keys(obj, comments, record, declared, sort_keys) {
                     Some(folded_keys) => {
                         let order = folded_emit_key_order(obj, record, &folded_keys, sort_keys);
+                        if matches!(comments.anchor_mark(), Some(AnchorMark::Declares(_))) {
+                            own_folded_keys = Some(folded_keys.clone());
+                        }
                         decisions.push((path.clone(), Some(folded_keys)));
                         order
                     }
@@ -8934,7 +9086,14 @@ fn scan_merge_records<'v, 'c>(
     // Record `&anchor` on exit so a mapping can never fold an ancestor anchor, while every
     // subsequent sibling or later subtree sees it in exact emission order.
     if let Some(AnchorMark::Declares(name)) = comments.anchor_mark() {
-        declared.insert(name.as_str(), (value, comments));
+        declared.insert(
+            name.as_str(),
+            DeclaredMergeAnchor {
+                value,
+                comments,
+                folded_keys: own_folded_keys,
+            },
+        );
     }
 }
 
