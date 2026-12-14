@@ -1018,65 +1018,6 @@ fn yq_runs_twice(stage: &Expr) -> bool {
 /// When the stages before `from` may answer several nodes, yq reads `K` once, over the first of
 /// them, and indexes every node with its keys ([`yq_first_node_key`]); `contexts` collects the
 /// bindings that reading needs, for the caller to wrap the finished chain in.
-/// Whether a yq computed key is parsed as it was before #8439: its target the whole chain before
-/// the bracket, read over the chain's input, with no first-node binding ([`yq_first_node_key`]).
-///
-/// yq reads a key over the whole context list, which under `--eval-all` over several documents is
-/// every document's nodes; reading it per document, over the context of the last field step or the
-/// first node of each document's own fan-out, can index one document by a key yq takes from
-/// another, so such a run keeps main's reading (#8497). The CLI re-parses the program inside this
-/// scope, and the evaluator holds it over the run, for `eval`'s text.
-#[cfg(any(feature = "std", test))]
-pub(crate) mod yq_main_key_reading {
-    use std::cell::Cell;
-
-    thread_local! {
-        static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(crate) fn active() -> bool {
-        ACTIVE.with(Cell::get)
-    }
-
-    /// Restores the previous setting when dropped.
-    pub struct Guard(bool);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            ACTIVE.with(|active| active.set(self.0));
-        }
-    }
-
-    pub(crate) fn enter(on: bool) -> Guard {
-        Guard(ACTIVE.with(|active| active.replace(on)))
-    }
-}
-
-#[cfg(not(any(feature = "std", test)))]
-pub(crate) mod yq_main_key_reading {
-    pub(crate) fn active() -> bool {
-        false
-    }
-
-    pub struct Guard;
-
-    pub(crate) fn enter(_on: bool) -> Guard {
-        Guard
-    }
-}
-
-/// The scope [`enter_yq_main_key_reading_scope`] opens; dropping it closes the scope.
-pub struct YqMainKeyReadingScope(#[allow(dead_code)] yq_main_key_reading::Guard);
-
-/// Parse yq computed keys as before #8439 while the returned scope lives, when `on`.
-///
-/// Each key's target is then the whole chain before its bracket, with no first-node binding. It is
-/// for a program run under `--eval-all` over several documents, where yq reads every key over the
-/// whole document list (#8497).
-pub fn enter_yq_main_key_reading_scope(on: bool) -> YqMainKeyReadingScope {
-    YqMainKeyReadingScope(yq_main_key_reading::enter(on))
-}
-
 fn push_bracket_from(
     chain: &mut Vec<Expr>,
     from: usize,
@@ -1090,12 +1031,7 @@ fn push_bracket_from(
         Bracket::Dynamic { key, optional } => {
             // A key that reads no input reads the same over any context, so it keeps the whole
             // chain as its target, as main did: no pipe stage per traversal.
-            // Under `--eval-all` over several documents the key reads as it did before #8439
-            // ([`yq_main_key_reading`]): over the chain's input, with no first-node binding.
-            let from = if yq
-                && (yq_main_key_reading::active()
-                    || crate::jq::eval_generic::yq_key_reads_no_input(&key))
-            {
+            let from = if yq && crate::jq::eval_generic::yq_key_reads_no_input(&key) {
                 0
             } else {
                 from.min(chain.len())
@@ -4280,7 +4216,7 @@ fn yq_map_union_body_over_the_list(
     let Expr::Builtin(Builtin::Map(body)) = &call else {
         return call;
     };
-    let has_list_key = !yq_main_key_reading::active() && yq_stage_has_list_key(body);
+    let has_list_key = yq_stage_has_list_key(body);
     let owned_by_the_list = has_flat_union(body)
         || yq_has_flat_built_once_stage(body)
         || has_flat_reemit_stage(body)
@@ -4298,9 +4234,7 @@ fn yq_map_union_body_over_the_list(
         _ => stages.push((**body).clone()),
     }
     let mut contexts = Vec::new();
-    if !yq_main_key_reading::active() {
-        yq_first_node_pipe(&mut stages, &mut contexts, next_var, env_args_pseudo);
-    }
+    yq_first_node_pipe(&mut stages, &mut contexts, next_var, env_args_pseudo);
     let mut inner = if var_stage_once {
         yq_var_stage_once(stages, env_args_pseudo)
     } else {
@@ -15927,14 +15861,12 @@ impl<'a> Parser<'a> {
 
         if self.mode == ParserMode::Yq {
             let mut contexts = Vec::new();
-            if !yq_main_key_reading::active() {
-                yq_first_node_pipe(
-                    &mut exprs,
-                    &mut contexts,
-                    &mut self.yq_key_context_seq,
-                    self.jq_extensions,
-                );
-            }
+            yq_first_node_pipe(
+                &mut exprs,
+                &mut contexts,
+                &mut self.yq_key_context_seq,
+                self.jq_extensions,
+            );
             let mut expr = if self.in_path_arg == 0 {
                 yq_var_stage_once(yq_assign_after_descent(exprs), self.jq_extensions)
             } else {
@@ -16781,8 +16713,7 @@ mod tests {
 
     /// #8491: explicit pipes and `map(...)` in yq mode bind a computed index key to the fan-out's
     /// first node, keep single-output prefixes and static/no-input keys untouched (zero overhead),
-    /// stop at per-candidate operators (`=`, `select`, `+`), skip the rewrite under
-    /// [`enter_yq_main_key_reading_scope`], and leave jq mode untouched.
+    /// stop at per-candidate operators (`=`, `select`, `+`), and leave jq mode untouched.
     #[test]
     fn yq_explicit_pipe_and_map_computed_keys_8491() {
         let has_key_ctx = |expr: &Expr| {
@@ -16908,24 +16839,6 @@ mod tests {
                 !trapped,
                 "expected no %key context binding trapped inside FirstExpr for {src}"
             );
-        }
-
-        // Under multi-document `--eval-all` (`enter_yq_main_key_reading_scope`), the rewrite is
-        // skipped (#8497).
-        {
-            let _scope = enter_yq_main_key_reading_scope(true);
-            for src in [
-                ".l[] | .a[.i]",
-                ".[] | .l[].a[.i]",
-                ".l | map(.a[.i])",
-                ".l[] | del(.a[.i])",
-            ] {
-                let expr = parse_with_mode(src, ParserMode::Yq).expect(src);
-                assert!(
-                    !has_key_ctx(&expr),
-                    "main key reading scope must skip binding for {src}"
-                );
-            }
         }
 
         // jq mode is 100% untouched.

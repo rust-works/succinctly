@@ -11,7 +11,8 @@
 //! - Operators that iterate per candidate (`=`, `select`, binary ops, array/object constructions,
 //!   `as`, `map`, `map_values`, and the update body of `with`/`|=`) stop outer list propagation and
 //!   keep their per-node reading.
-//! - Single-output left sides, multi-document `--eval-all` (#8497), and `jq` mode stay untouched.
+//! - Single-output left sides and `jq` mode stay untouched; multi-document `--eval-all` reads the
+//!   first node across all documents (#8497).
 //!
 //! Every yq row was captured live from yq v4.53.3 (`-o=json -I=0` unless noted), and every
 //! jq-mode row from jq 1.7.1.
@@ -697,8 +698,8 @@ fn yaml_style_and_inplace_comments_preserved_8491() -> Result<()> {
     Ok(())
 }
 
-/// Non-rerunnable fan-out prefixes refuse cleanly, multi-document `--eval-all` keeps #8497's
-/// refusal instead of silently indexing each document by its own key, and `jq` mode is untouched.
+/// Non-rerunnable fan-out prefixes refuse cleanly, multi-document `--eval-all` reads the first
+/// node across all documents (#8497), and `jq` mode is untouched.
 #[test]
 fn non_rerunnable_prefix_eval_all_and_jq_mode_8491() -> Result<()> {
     let refuse = "Error: succinctly yq: an index key after a stage that may answer several nodes \
@@ -735,20 +736,30 @@ fn non_rerunnable_prefix_eval_all_and_jq_mode_8491() -> Result<()> {
     )?;
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("1\n3\n", "", 0));
 
-    // Multi-document `--eval-all` keeps main's reading (#8497), whereas one document under `ea`
-    // and plain multi-document runs without `ea` use each document's own first node.
+    // Multi-document `--eval-all` reads the first node over all documents for fan-out pipes while
+    // `map(...)` evaluates per document (#8497); one document under `ea` and plain multi-document
+    // runs without `ea` use each document's own first node.
     const E1: &str = "l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]\n";
     const E2: &str = "l: [{a: [5, 6], i: 0}, {a: [7, 8]}]\n";
     let ea = ["--eval-all", "-o=json", "-I=0"];
-    let null_err = "Error: Cannot index array with null\n";
     check_files(
         &[E1, E2],
         &ea,
         &[
-            (".l[] | .a[.i]", "", null_err, 1),
-            (".l[] | .a[.i] |= 9", "", null_err, 1),
-            (".l[] | del(.a[.i])", "", null_err, 1),
-            (".l | map(.a[.i])", "", null_err, 1),
+            (".l[] | .a[.i]", "2\n4\n6\n8\n", "", 0),
+            (
+                ".l[] | .a[.i] |= 9",
+                "{\"a\":[1,9],\"i\":1}\n{\"a\":[3,9],\"i\":0}\n{\"a\":[5,9],\"i\":0}\n{\"a\":[7,9]}\n",
+                "",
+                0,
+            ),
+            (
+                ".l[] | del(.a[.i])",
+                "{\"a\":[1],\"i\":1}\n{\"a\":[3],\"i\":0}\n{\"a\":[5],\"i\":0}\n{\"a\":[7]}\n",
+                "",
+                0,
+            ),
+            (".l | map(.a[.i])", "[2,4]\n[5,7]\n", "", 0),
         ],
     )?;
     check_files(
