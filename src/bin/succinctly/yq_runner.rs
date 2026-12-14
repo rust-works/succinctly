@@ -10855,7 +10855,8 @@ fn restore_rebased_alias_marks(
                 }
             }
             Expr::Assign { path, value } if is_closed_literal(value) || builds_bool(value) => {
-                if let Some(steps) = static_path(path) {
+                let mut steps = Vec::new();
+                if static_path_steps(path, &mut steps) {
                     out.push(steps);
                 }
             }
