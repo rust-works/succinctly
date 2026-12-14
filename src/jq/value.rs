@@ -4049,7 +4049,7 @@ const TAG_SHARED_WORD: usize = (TAG_SHARED as usize) << (usize::BITS - 8);
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HeapStringParts {
-    ptr: core::ptr::NonNull<u8>,
+    ptr: *mut u8,
     len: usize,
     /// Allocation capacity (`0 < cap <= isize::MAX`), so its MSB (the last byte on little-endian)
     /// is strictly `< TAG_SHARED` (`0x80`).
@@ -4063,7 +4063,7 @@ struct HeapStringParts {
     /// Allocation capacity (`0 < cap <= isize::MAX`), so its MSB (byte 0 on big-endian) is
     /// strictly `< TAG_SHARED` (`0x80`).
     cap: usize,
-    ptr: core::ptr::NonNull<u8>,
+    ptr: *mut u8,
     len: usize,
 }
 
@@ -4071,9 +4071,10 @@ struct HeapStringParts {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SharedStringParts {
-    /// Raw pointer obtained from `Rc::into_raw`.
-    rc: *const String,
-    _pad: usize,
+    /// Data pointer from `Rc::<str>::into_raw`, at the exact same offset as `HeapStringParts::ptr`.
+    ptr: *const u8,
+    /// Byte length of the `Rc<str>` slice, at the exact same offset as `HeapStringParts::len`.
+    len: usize,
     tag_word: usize,
 }
 
@@ -4082,9 +4083,17 @@ struct SharedStringParts {
 #[derive(Clone, Copy)]
 struct SharedStringParts {
     tag_word: usize,
-    /// Raw pointer obtained from `Rc::into_raw`.
-    rc: *const String,
-    _pad: usize,
+    /// Data pointer from `Rc::<str>::into_raw`, at the exact same offset as `HeapStringParts::ptr`.
+    ptr: *const u8,
+    /// Byte length of the `Rc<str>` slice, at the exact same offset as `HeapStringParts::len`.
+    len: usize,
+}
+
+impl SharedStringParts {
+    #[inline]
+    const fn raw_str(self) -> *const str {
+        core::ptr::slice_from_raw_parts(self.ptr, self.len) as *const str
+    }
 }
 
 #[cfg(target_endian = "little")]
@@ -4119,12 +4128,14 @@ const _: () = {
 };
 
 /// The backing store for [`OwnedValue::String`]: 23-byte inline SSO, growable heap `String`, or
-/// refcounted `Rc<String>` once a bind has promoted it (#3191).
+/// single-allocation refcounted `Rc<str>` once a bind has promoted it (#3191).
 ///
 /// Short strings (`<= 23` bytes on 64-bit) live inline with zero heap allocation, zero drop cost,
 /// and trivial 24-byte clones. Longer strings stay in a growable heap buffer (`Owned`) with O(1)
-/// zero-copy conversion to/from `String`. Promotion (`promote`) moves into `Rc<String>` so later
-/// clones share storage and [`ptr_eq`](Self::ptr_eq) reports `jv_identical` identity.
+/// zero-copy conversion to/from `String`. Promotion (`promote`) moves into a single-allocation
+/// `Rc<str>` whose `(ptr, len)` sits at the same offsets as `HeapStringParts`, keeping `as_str()`
+/// a 2-way dispatch with no extra pointer indirection and [`ptr_eq`](Self::ptr_eq) reporting
+/// `jv_identical` identity.
 pub struct SharableString {
     repr: SharableStringRepr,
 }
@@ -4231,11 +4242,7 @@ impl SharableString {
         // MSB is `< TAG_SHARED`.
         Self {
             repr: SharableStringRepr {
-                heap: HeapStringParts {
-                    ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr) },
-                    len,
-                    cap,
-                },
+                heap: HeapStringParts { ptr, len, cap },
             },
         }
     }
@@ -4251,10 +4258,10 @@ impl SharableString {
         if self.tag() < TAG_SHARED {
             Self::from(self.as_str())
         } else {
-            // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared.rc` came from `Rc::into_raw`
-            // and has strong count >= 1 while `self` is live.
+            // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared` came from
+            // `Rc::<str>::into_raw` and has strong count >= 1 while `self` is live.
             unsafe {
-                alloc::rc::Rc::increment_strong_count(self.repr.shared.rc);
+                alloc::rc::Rc::increment_strong_count(self.repr.shared.raw_str());
             }
             Self { repr: self.repr }
         }
@@ -4268,12 +4275,13 @@ impl SharableString {
             // parts uniquely owned by `self`.
             unsafe {
                 let h = self.repr.heap;
-                drop(String::from_raw_parts(h.ptr.as_ptr(), h.len, h.cap));
+                drop(String::from_raw_parts(h.ptr, h.len, h.cap));
             }
         } else {
-            // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared.rc` came from `Rc::into_raw`.
+            // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared` came from
+            // `Rc::<str>::into_raw`.
             unsafe {
-                drop(alloc::rc::Rc::from_raw(self.repr.shared.rc));
+                drop(alloc::rc::Rc::from_raw(self.repr.shared.raw_str()));
             }
         }
     }
@@ -4286,13 +4294,16 @@ impl SharableString {
         if self.tag() == TAG_SHARED {
             return;
         }
-        let s = core::mem::take(self).into_string();
-        let rc = alloc::rc::Rc::new(s);
-        self.repr = SharableStringRepr {
-            shared: SharedStringParts {
-                rc: alloc::rc::Rc::into_raw(rc),
-                _pad: 0,
-                tag_word: TAG_SHARED_WORD,
+        let rc: alloc::rc::Rc<str> = alloc::rc::Rc::from(self.as_str());
+        let len = rc.len();
+        let raw = alloc::rc::Rc::into_raw(rc);
+        *self = Self {
+            repr: SharableStringRepr {
+                shared: SharedStringParts {
+                    ptr: raw as *const u8,
+                    len,
+                    tag_word: TAG_SHARED_WORD,
+                },
             },
         };
     }
@@ -4305,11 +4316,15 @@ impl SharableString {
     /// first and un-shares it, so while this is `true` neither has been
     /// written through since they were split.
     #[inline]
-    #[allow(unsafe_code)] // reads `repr.shared.rc` after verifying both arms are `TAG_SHARED`
+    #[allow(unsafe_code)] // reads `repr.shared` after verifying both arms are `TAG_SHARED`
     pub fn ptr_eq(&self, other: &Self) -> bool {
         if self.tag() == TAG_SHARED && other.tag() == TAG_SHARED {
-            // SAFETY: Both values have `tag == TAG_SHARED`, so `repr.shared.rc` is valid.
-            unsafe { core::ptr::eq(self.repr.shared.rc, other.repr.shared.rc) }
+            // SAFETY: Both values have `tag == TAG_SHARED`, so `repr.shared` holds a unique
+            // `Rc<str>` allocation address (even for empty strings).
+            unsafe {
+                core::ptr::eq(self.repr.shared.ptr, other.repr.shared.ptr)
+                    && self.repr.shared.len == other.repr.shared.len
+            }
         } else {
             false
         }
@@ -4330,18 +4345,19 @@ impl SharableString {
         if self.tag() != TAG_SHARED {
             return false;
         }
-        // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared.rc` came from `Rc::into_raw`;
+        // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared` came from `Rc::<str>::into_raw`;
         // wrapping in `ManuallyDrop` ensures the refcount is not decremented.
-        let rc =
-            core::mem::ManuallyDrop::new(unsafe { alloc::rc::Rc::from_raw(self.repr.shared.rc) });
+        let rc = core::mem::ManuallyDrop::new(unsafe {
+            alloc::rc::Rc::from_raw(self.repr.shared.raw_str())
+        });
         alloc::rc::Rc::strong_count(&rc) > 1
     }
 
     /// Consume the wrapper, yielding the `String` it wraps -- by move when
-    /// it is heap-owned or this handle was the last one, by copy otherwise.
+    /// it is heap-owned, by copy otherwise (recording a `StringCopy` when aliased).
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    #[allow(unsafe_code)] // takes ownership of heap or shared `String` parts while suppressing `Drop`
+    #[allow(unsafe_code)] // takes ownership of heap or shared string parts while suppressing `Drop`
     pub fn into_string(self) -> String {
         let this = core::mem::ManuallyDrop::new(self);
         let tag = this.tag();
@@ -4352,16 +4368,16 @@ impl SharableString {
             // and `ManuallyDrop` suppresses `Drop` on `self`.
             unsafe {
                 let h = this.repr.heap;
-                String::from_raw_parts(h.ptr.as_ptr(), h.len, h.cap)
+                String::from_raw_parts(h.ptr, h.len, h.cap)
             }
         } else {
-            // SAFETY: `tag == TAG_SHARED` guarantees `this.repr.shared.rc` came from `Rc::into_raw`
-            // and `ManuallyDrop` suppresses `Drop` on `self`.
-            let rc = unsafe { alloc::rc::Rc::from_raw(this.repr.shared.rc) };
-            alloc::rc::Rc::try_unwrap(rc).unwrap_or_else(|rc| {
+            // SAFETY: `tag == TAG_SHARED` guarantees `this.repr.shared` came from
+            // `Rc::<str>::into_raw` and `ManuallyDrop` suppresses `Drop` on `self`.
+            let rc = unsafe { alloc::rc::Rc::from_raw(this.repr.shared.raw_str()) };
+            if alloc::rc::Rc::strong_count(&rc) > 1 {
                 note_scalar_copy!(StringCopy);
-                (*rc).clone()
-            })
+            }
+            String::from(&*rc)
         }
     }
 
@@ -4370,8 +4386,9 @@ impl SharableString {
     #[allow(unsafe_code)] // reads the active union arm selected by `self.tag()`
     pub fn as_str(&self) -> &str {
         let tag = self.tag();
-        // SAFETY: `tag` uniquely identifies the initialized union variant, and all constructors
-        // preserve valid UTF-8.
+        // SAFETY: `tag` uniquely identifies inline (`>= TAG_INLINE_BASE`) vs out-of-line
+        // (`HeapStringParts` or `SharedStringParts`), which store `(ptr, len)` at the exact same
+        // offsets; all constructors preserve valid UTF-8.
         unsafe {
             if tag >= TAG_INLINE_BASE {
                 let len = (tag - TAG_INLINE_BASE) as usize;
@@ -4379,21 +4396,11 @@ impl SharableString {
                     self.repr.inline.buf.as_ptr(),
                     len,
                 ))
-            } else if tag < TAG_SHARED {
-                let h = self.repr.heap;
-                core::str::from_utf8_unchecked(core::slice::from_raw_parts(h.ptr.as_ptr(), h.len))
             } else {
-                self.as_str_shared()
+                let s = self.repr.shared;
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(s.ptr, s.len))
             }
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(unsafe_code)] // reads `repr.shared.rc` after `as_str` verified `tag == TAG_SHARED`
-    fn as_str_shared(&self) -> &str {
-        // SAFETY: Called only when `self.tag() == TAG_SHARED`.
-        unsafe { (*self.repr.shared.rc).as_str() }
     }
 
     /// Mutate the string in place via a temporary `&mut String`, un-sharing first if promoted
