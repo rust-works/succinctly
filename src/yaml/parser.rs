@@ -16354,6 +16354,7 @@ mod tests {
     /// `flow_level > 0`), so the enclosing flow container rejects the unexpected `?`. The library
     /// loader (`YamlIndex::build`) keeps YAML 1.2's reading (`JR7V`).
     #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // YAML flow mapping `{a:?}`, not a format string
     fn yq_mode_ends_flow_plain_scalar_at_question_blank_7174() {
         const SEQ_CTX: &str = "expected ',' or ']' in flow sequence";
         const MAP_VAL_CTX: &str = "expected ',' or '}' in flow mapping";
@@ -16444,7 +16445,7 @@ mod tests {
                     matches!(
                         res,
                         Err(YamlError::UnexpectedCharacter {
-                            character: '?',
+                            char: '?',
                             context,
                             ..
                         }) if context == expected_ctx
@@ -16460,7 +16461,7 @@ mod tests {
         assert!(matches!(
             crate::yaml::YamlIndex::build_yq(jr7v),
             Err(YamlError::UnexpectedCharacter {
-                character: '?',
+                char: '?',
                 context: SEQ_CTX,
                 ..
             })
@@ -16482,7 +16483,7 @@ mod tests {
                 matches!(
                     res,
                     Err(YamlError::UnexpectedCharacter {
-                        character: '?',
+                        char: '?',
                         context,
                         ..
                     }) if context == expected_ctx

@@ -115,6 +115,7 @@ fn flow_mapping_plain_scalar_question_blank_is_refused_7174() -> Result<()> {
 }
 
 #[test]
+#[allow(clippy::literal_string_with_formatting_args)] // YAML flow mapping `{a:?}`, not a format string
 fn valid_question_mark_shapes_remain_accepted_7174() -> Result<()> {
     for (input, expected) in [
         // Flow sequences: `?` not followed by blank/break/EOI, or explicit `? ` key
