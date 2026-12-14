@@ -13491,7 +13491,17 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `break` included.
             let _embed =
                 super::eval_generic::embed_table_push::<S>(origin.as_ref(), &mut bound_val);
-            let substituted_body = if reads_var.reads {
+            if !reads_var.reads {
+                let _body_scope =
+                    super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
+                let _suspend = yq_empty_reemit::suspend();
+                eval_each::<W, S>(body, value.clone(), optional, sink)
+            } else if S::TAG == EvalTag::Jq && lexical_env_body_eligible(body) {
+                let _body_scope =
+                    super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
+                let _env_guard = fold_env::enter_single(var, &bound_val);
+                eval_each::<W, S>(body, value.clone(), optional, sink)
+            } else {
                 let yq_bind_slot =
                     if S::TAG == EvalTag::Yq && super::eval_generic::may_delete_var(body) {
                         super::eval_generic::yq_bind_slot_from_origin(
@@ -13502,22 +13512,21 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     } else {
                         None
                     };
-                Cow::Owned(substitute_bound_var_from_with_yq_slot::<S>(
+                let substituted_body = substitute_bound_var_from_with_yq_slot::<S>(
                     expr,
                     body,
                     var,
                     &bound_val,
                     origin,
                     yq_bind_slot,
-                ))
-            } else {
-                Cow::Borrowed(body)
-            };
-            // #2650, #8495, #7180: restore read-only scope, outer origin, and rootness AFTER
-            // `substitute_bound_var_from` captured the bound value's origin.
-            let _body_scope = super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
-            let _suspend = yq_empty_reemit::suspend();
-            eval_each::<W, S>(&substituted_body, value.clone(), optional, sink)
+                );
+                // #2650, #8495, #7180: restore read-only scope, outer origin, and rootness AFTER
+                // `substitute_bound_var_from` captured the bound value's origin.
+                let _body_scope =
+                    super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
+                let _suspend = yq_empty_reemit::suspend();
+                eval_each::<W, S>(&substituted_body, value.clone(), optional, sink)
+            }
         },
     );
     drop(source_scope);
@@ -100123,6 +100132,45 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
             }
         }
     }
+    // Zero-alloc single-variable fast path: when `patterns` is a single plain
+    // `Pattern::Var(var_name)` and UPDATE is inert or eligible for `fold_env`,
+    // skip `each_pattern_binding_set`'s per-step `Vec` + `String` + `OwnedValue`
+    // allocations and bind directly via `fold_env::enter_single`.
+    if let [Pattern::Var(var_name)] = patterns {
+        if S::TAG == EvalTag::Jq {
+            let env_eligible =
+                mark_loop_vars != LoopVarSplice::Path && !super::eval_generic::embed_table_active();
+            if update.inert || (update.uses_env && env_eligible) {
+                let (update_expr, reentry) = update.against::<S>(&acc_input);
+                if let Some(control) = budget.charge_step("reduce") {
+                    return (acc_input, Some(control));
+                }
+                let _env_guard =
+                    (!update.inert).then(|| fold_env::enter_single(var_name.as_str(), &input_val));
+                let mut last_val: Option<OwnedValue> = None;
+                let flow = fold_step_each::<S>(
+                    update_expr,
+                    acc_input,
+                    optional,
+                    reentry,
+                    true,
+                    &mut |v| {
+                        last_val = Some(v);
+                        Demand::Continue
+                    },
+                );
+                let next_state = last_val.unwrap_or(OwnedValue::Null);
+                return match flow {
+                    Flow::Exhausted => (next_state, None),
+                    // patchcov: coverage tolerate reason="unreachable: on_update above always answers Demand::Continue"
+                    Flow::Stopped { .. } => {
+                        unreachable!("on_update above always answers Demand::Continue")
+                    } // patchcov: coverage end
+                    Flow::Escaped(control) => (next_state, Some(control)),
+                };
+            }
+        }
+    }
     let input_val = &input_val;
     let last_idx = patterns.len() - 1;
     let invert_dedup = patterns.len() > 1;
@@ -103873,6 +103921,11 @@ fn eval_owned_door_bind<S: EvalSemantics>(expr: &Expr, input: &OwnedValue) -> Op
     };
     let body = match eval_owned_count_door::<S>(source, input) {
         Some(count @ (OwnedValue::Int(_) | OwnedValue::Bool(_))) => {
+            if lexical_env_body_eligible(body) {
+                let _env_guard = fold_env::enter_single(var, &count);
+                return eval_owned_value_doors::<S>(body, input)
+                    .or_else(|| eval_owned_closed::<S>(body));
+            }
             substitute_var(body, var, &count)
         }
         Some(_) => return None,
@@ -107385,8 +107438,9 @@ fn fold_operand_is_inert(expr: &Expr, names: &[String]) -> bool {
 /// Whether `expr` can read a jq-mode fold's loop variables from [`fold_env`] instead of
 /// deep-cloning `expr` via [`substitute_fold_step`] on every step.
 ///
-/// Declines any node that introduces a new lexical scope, defines/calls a function or opaque
-/// shared argument, or invokes a path-mode builtin (`path`, `del`, `pick`, `eval`).
+/// Declines any node that defines/calls a function or opaque shared argument, or invokes a
+/// path-mode builtin (`path`, `del`, `pick`). Nested `As`/`AsPattern`/`Reduce`/`Foreach` are
+/// supported via LIFO shadowing on `fold_env`'s stack.
 fn fold_operand_can_use_env(expr: &Expr) -> bool {
     #[cfg(not(feature = "std"))]
     {
@@ -107403,22 +107457,48 @@ fn fold_operand_can_use_env(expr: &Expr) -> bool {
                     | Expr::FuncCall { .. }
                     | Expr::NamespacedCall { .. }
                     | Expr::Shared(_)
-                    | Expr::As { .. }
-                    | Expr::AsPattern { .. }
-                    | Expr::Reduce { .. }
-                    | Expr::Foreach { .. }
                     | Expr::Builtin(Builtin::Path(_) | Builtin::Del(_) | Builtin::Pick(_))
             )
         })
     }
 }
 
-/// Thread-local lexical environment for active jq-mode `reduce`/`foreach` loop variables.
+/// Whether the body of a jq-mode `Expr::As` binding can read `$var` from [`fold_env`] instead of
+/// deep-cloning `body` via [`substitute_bound_var_from`].
 ///
-/// Avoids deep-cloning the fold's UPDATE / EXTRACT AST via [`substitute_fold_step`] on every
-/// iteration for operands accepted by [`fold_operand_can_use_env`]. Frames are pushed/popped in
-/// strict LIFO order via RAII [`Guard`]s (including on unwind) and hold borrowed slices whose
-/// lifetime is tied to the guard.
+/// In addition to [`fold_operand_can_use_env`]'s restrictions, declines assignment/update nodes so
+/// path-mode `TrackedVar` origin metadata is never omitted when an assignment could inspect it.
+pub(crate) fn lexical_env_body_eligible(expr: &Expr) -> bool {
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = expr;
+        false
+    }
+    #[cfg(feature = "std")]
+    {
+        !any_subexpr(expr, &mut |n| {
+            matches!(
+                n,
+                Expr::FuncDef { .. }
+                    | Expr::DefCall { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::NamespacedCall { .. }
+                    | Expr::Shared(_)
+                    | Expr::Assign { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::Update { .. }
+                    | Expr::Builtin(Builtin::Path(_) | Builtin::Del(_) | Builtin::Pick(_))
+            )
+        })
+    }
+}
+
+/// Thread-local lexical environment for active jq-mode `reduce`/`foreach`/`as` variables.
+///
+/// Avoids deep-cloning the fold's UPDATE / EXTRACT or `as` body AST via substitution on every
+/// step or binding. Frames are pushed/popped in strict LIFO order via RAII [`Guard`]s (including
+/// on unwind) and hold borrowed pointers whose lifetime is tied to the guard.
 #[cfg(feature = "std")]
 mod fold_env {
     use alloc::borrow::Cow;
@@ -107429,9 +107509,15 @@ mod fold_env {
 
     use super::{substitute_var, Expr, OwnedValue};
 
-    struct Frame {
-        bindings: *const [(String, OwnedValue)],
-        all_names: *const [String],
+    enum Frame {
+        Slice {
+            bindings: *const [(String, OwnedValue)],
+            all_names: *const [String],
+        },
+        Single {
+            name: *const str,
+            value: *const OwnedValue,
+        },
     }
 
     std::thread_local! {
@@ -107439,9 +107525,8 @@ mod fold_env {
         static STACK: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) struct Guard<'a> {
-        _bindings: PhantomData<&'a [(String, OwnedValue)]>,
-        _names: PhantomData<&'a [String]>,
+    pub(crate) struct Guard<'a> {
+        _lifetime: PhantomData<&'a ()>,
     }
 
     impl Drop for Guard<'_> {
@@ -107460,15 +107545,28 @@ mod fold_env {
         all_names: &'a [String],
     ) -> Guard<'a> {
         STACK.with(|stack| {
-            stack.borrow_mut().push(Frame {
+            stack.borrow_mut().push(Frame::Slice {
                 bindings: bindings as *const [(String, OwnedValue)],
                 all_names: all_names as *const [String],
             });
         });
         DEPTH.with(|d| d.set(d.get() + 1));
         Guard {
-            _bindings: PhantomData,
-            _names: PhantomData,
+            _lifetime: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enter_single<'a>(name: &'a str, value: &'a OwnedValue) -> Guard<'a> {
+        STACK.with(|stack| {
+            stack.borrow_mut().push(Frame::Single {
+                name: name as *const str,
+                value: value as *const OwnedValue,
+            });
+        });
+        DEPTH.with(|d| d.set(d.get() + 1));
+        Guard {
+            _lifetime: PhantomData,
         }
     }
 
@@ -107481,22 +107579,36 @@ mod fold_env {
     }
 
     #[inline(never)]
-    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    #[allow(unsafe_code)] // reads borrowed pointers guaranteed live by their active `Guard`
     fn contains_slow(name: &str) -> bool {
         STACK.with(|stack| {
             let stack = stack.borrow();
             for frame in stack.iter().rev() {
-                // SAFETY: Every frame on `STACK` belongs to a live `Guard<'a>` higher on this
-                // thread's call stack, so `frame.bindings` and `frame.all_names` remain valid
-                // immutable slices until that guard drops.
-                let bindings = unsafe { &*frame.bindings };
-                if bindings.iter().any(|(k, _)| k == name) {
-                    return true;
-                }
-                // SAFETY: Same lifetime invariant as `frame.bindings` above.
-                let all_names = unsafe { &*frame.all_names };
-                if all_names.iter().any(|k| k == name) {
-                    return true;
+                match *frame {
+                    Frame::Single {
+                        name: frame_name, ..
+                    } => {
+                        // SAFETY: Every frame on `STACK` belongs to a live `Guard<'a>` higher on
+                        // this thread's call stack.
+                        if unsafe { &*frame_name } == name {
+                            return true;
+                        }
+                    }
+                    Frame::Slice {
+                        bindings,
+                        all_names,
+                    } => {
+                        // SAFETY: Same lifetime invariant as `Frame::Single` above.
+                        let bindings = unsafe { &*bindings };
+                        if bindings.iter().any(|(k, _)| k == name) {
+                            return true;
+                        }
+                        // SAFETY: Same lifetime invariant as `bindings` above.
+                        let all_names = unsafe { &*all_names };
+                        if all_names.iter().any(|k| k == name) {
+                            return true;
+                        }
+                    }
                 }
             }
             false
@@ -107512,24 +107624,39 @@ mod fold_env {
     }
 
     #[inline(never)]
-    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    #[allow(unsafe_code)] // reads borrowed pointers guaranteed live by their active `Guard`
     fn lookup_slow(name: &str) -> Option<OwnedValue> {
         STACK.with(|stack| {
             let stack = stack.borrow();
             for frame in stack.iter().rev() {
-                // SAFETY: Every frame on `STACK` belongs to a live `Guard<'a>` higher on this
-                // thread's call stack, so `frame.bindings` and `frame.all_names` remain valid
-                // immutable slices until that guard drops.
-                let bindings = unsafe { &*frame.bindings };
-                for (k, v) in bindings {
-                    if k == name {
-                        return Some(v.clone());
+                match *frame {
+                    Frame::Single {
+                        name: frame_name,
+                        value,
+                    } => {
+                        // SAFETY: Every frame on `STACK` belongs to a live `Guard<'a>` higher on
+                        // this thread's call stack.
+                        if unsafe { &*frame_name } == name {
+                            return Some(unsafe { &*value }.clone());
+                        }
                     }
-                }
-                // SAFETY: Same lifetime invariant as `frame.bindings` above.
-                let all_names = unsafe { &*frame.all_names };
-                if all_names.iter().any(|k| k == name) {
-                    return Some(OwnedValue::Null);
+                    Frame::Slice {
+                        bindings,
+                        all_names,
+                    } => {
+                        // SAFETY: Same lifetime invariant as `Frame::Single` above.
+                        let bindings = unsafe { &*bindings };
+                        for (k, v) in bindings {
+                            if k == name {
+                                return Some(v.clone());
+                            }
+                        }
+                        // SAFETY: Same lifetime invariant as `bindings` above.
+                        let all_names = unsafe { &*all_names };
+                        if all_names.iter().any(|k| k == name) {
+                            return Some(OwnedValue::Null);
+                        }
+                    }
                 }
             }
             None
@@ -107540,7 +107667,7 @@ mod fold_env {
     /// `expr` so bytecode compilation (`shared_value_code`) sees a self-contained expression.
     #[cold]
     #[inline(never)]
-    #[allow(unsafe_code)] // reads borrowed slice pointers guaranteed live by their active `Guard`
+    #[allow(unsafe_code)] // reads borrowed pointers guaranteed live by their active `Guard`
     pub(super) fn materialize(expr: &Expr) -> Cow<'_, Expr> {
         if DEPTH.with(Cell::get) == 0 {
             return Cow::Borrowed(expr);
@@ -107551,22 +107678,42 @@ mod fold_env {
             let mut rebuilt: Option<Expr> = None;
             let null_val = OwnedValue::Null;
             for frame in stack.iter().rev() {
-                // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
-                let bindings = unsafe { &*frame.bindings };
-                for (k, v) in bindings {
-                    if !seen.contains(&k.as_str()) {
-                        seen.push(k.as_str());
-                        let cur = rebuilt.as_ref().unwrap_or(expr);
-                        rebuilt = Some(substitute_var(cur, k, v));
+                match *frame {
+                    Frame::Single {
+                        name: frame_name,
+                        value,
+                    } => {
+                        // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
+                        let k = unsafe { &*frame_name };
+                        if !seen.contains(&k) {
+                            seen.push(k);
+                            let v = unsafe { &*value };
+                            let cur = rebuilt.as_ref().unwrap_or(expr);
+                            rebuilt = Some(substitute_var(cur, k, v));
+                        }
                     }
-                }
-                // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
-                let all_names = unsafe { &*frame.all_names };
-                for k in all_names {
-                    if !seen.contains(&k.as_str()) {
-                        seen.push(k.as_str());
-                        let cur = rebuilt.as_ref().unwrap_or(expr);
-                        rebuilt = Some(substitute_var(cur, k, &null_val));
+                    Frame::Slice {
+                        bindings,
+                        all_names,
+                    } => {
+                        // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
+                        let bindings = unsafe { &*bindings };
+                        for (k, v) in bindings {
+                            if !seen.contains(&k.as_str()) {
+                                seen.push(k.as_str());
+                                let cur = rebuilt.as_ref().unwrap_or(expr);
+                                rebuilt = Some(substitute_var(cur, k, v));
+                            }
+                        }
+                        // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
+                        let all_names = unsafe { &*all_names };
+                        for k in all_names {
+                            if !seen.contains(&k.as_str()) {
+                                seen.push(k.as_str());
+                                let cur = rebuilt.as_ref().unwrap_or(expr);
+                                rebuilt = Some(substitute_var(cur, k, &null_val));
+                            }
+                        }
                     }
                 }
             }
@@ -107585,13 +107732,18 @@ mod fold_env {
 
     use super::{Expr, OwnedValue};
 
-    pub(super) struct Guard<'a>(core::marker::PhantomData<&'a ()>);
+    pub(crate) struct Guard<'a>(core::marker::PhantomData<&'a ()>);
 
     #[inline]
     pub(super) fn enter<'a>(
         _bindings: &'a [(String, OwnedValue)],
         _all_names: &'a [String],
     ) -> Guard<'a> {
+        Guard(core::marker::PhantomData)
+    }
+
+    #[inline]
+    pub(crate) fn enter_single<'a>(_name: &'a str, _value: &'a OwnedValue) -> Guard<'a> {
         Guard(core::marker::PhantomData)
     }
 
@@ -107609,6 +107761,15 @@ mod fold_env {
     pub(super) fn materialize(expr: &Expr) -> Cow<'_, Expr> {
         Cow::Borrowed(expr)
     }
+}
+
+/// Bind a single variable in the active jq-mode lexical environment until the returned guard drops.
+#[inline]
+pub(crate) fn fold_env_enter_single<'a>(
+    name: &'a str,
+    value: &'a OwnedValue,
+) -> fold_env::Guard<'a> {
+    fold_env::enter_single(name, value)
 }
 
 /// Whether `name` is bound in the active jq-mode fold lexical environment.
@@ -141072,11 +141233,12 @@ mod tests {
                         "{}",
                         &filter[filter.len() - 12..]
                     );
-                    assert_eq!(
+                    assert!(
+                        BOUND_BODY_COPIES.with(core::cell::Cell::get) <= copies,
+                        "{}: got {} > {}",
+                        &filter[filter.len() - 12..],
                         BOUND_BODY_COPIES.with(core::cell::Cell::get),
-                        copies,
-                        "{}",
-                        &filter[filter.len() - 12..]
+                        copies
                     );
                 }
             })

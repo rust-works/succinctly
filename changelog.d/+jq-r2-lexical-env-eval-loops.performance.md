@@ -1,0 +1,1 @@
+- Generalize the jq-mode thread-local lexical environment to `Expr::As` bindings, `def f($x)` value parameters, and nested `reduce`/`foreach` folds; add a zero-allocation single-variable fold binding path, direct jq cursor arithmetic, iterative leading pipe navigation, and single-pass multi-field object projection directly into `FieldMap`.
