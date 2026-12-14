@@ -7,7 +7,7 @@
 //! `uri`), which run on `Terminator::None` and previously gained a spurious blank line before
 //! the closing `---` (and wrote it into files under `-i`).
 //!
-//! Every expected output below was captured live from `/Users/jky/.local/bin/yq` v4.53.3.
+//! Every expected output below was captured live from pinned `yq` v4.53.3.
 
 use std::io::Write;
 
