@@ -12470,10 +12470,49 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let mut slots: Vec<String> = alloc::vec![String::new(); parts.len()];
             each_string_parts::<W, S>(parts, value, optional, &mut slots, sink)
         }
-        Expr::Object(entries) if S::TAG == EvalTag::Yq => {
+        Expr::Object(entries)
+            if S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active() =>
+        {
             eval_each_object_yq::<W>(entries, value, optional, sink)
         }
-        Expr::Object(entries) => eval_each_object::<W, S>(entries, value, optional, sink),
+        Expr::Object(entries) => {
+            let route = yq_object_route::<S>(entries);
+            if route == ObjectRoute::Union {
+                return drain_result(
+                    eval_object_construction::<W, S>(entries, value, optional),
+                    sink,
+                );
+            }
+            let mut acc = Vec::new();
+            if route == ObjectRoute::Fanout {
+                return each_object_entries::<W, S>(entries, value, optional, &mut acc, sink);
+            }
+            // #4240: stream the cross product, and take the fold only when it delivered nothing.
+            let mut emitted = false;
+            let flow = each_object_entries::<W, S>(
+                entries,
+                value.clone(),
+                optional,
+                &mut acc,
+                &mut |item| {
+                    emitted = true;
+                    sink(item)
+                },
+            );
+            if emitted || !matches!(flow, Flow::Exhausted) {
+                return flow;
+            }
+            drain_result(
+                eval_object_collect::<W, S>(
+                    entries,
+                    &mut |expr| {
+                        stream_outputs::<_, S>(eval_single::<W, S>(expr, value.clone(), optional))
+                    },
+                    optional,
+                ),
+                sink,
+            )
+        }
         // #2180 WP3. No `needs_path_context` gate, for the same reason
         // `eval_single`'s own `Expr::Foreach` arm has none: a query that
         // reads path context anywhere never reaches this evaluator at all
@@ -12542,18 +12581,21 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Expr::AlternativeAssign { path, value: rhs } if S::TAG == EvalTag::Jq => {
             each_assign::<W, S>(AssignKind::Alt, path, rhs, value, optional, sink)
         }
-        _ if S::TAG == EvalTag::Yq => eval_each_fallback_yq::<W>(expr, value, optional, sink),
+        _ if S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active() => {
+            eval_each_fallback_yq::<W>(expr, value, optional, sink)
+        }
         _ => drain_result(eval_single::<W, S>(expr, value, optional), sink),
     }
 }
 
 /// `any(f)`/`all(f)`/`any_c`/`all_c` delivery for [`eval_each`]: passes straight through in jq
 /// mode and delegates to [`drain_yq_any_all_probe`] in yq mode (ADR-0025, #7180).
+#[inline]
 fn drain_any_all_probe_for<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     result: QueryResult<'a, W>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
-    if S::TAG == EvalTag::Yq {
+    if S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active() {
         drain_yq_any_all_probe(result, sink)
     } else {
         drain_any_all_probe(result, sink)
@@ -12570,46 +12612,6 @@ fn drain_yq_any_all_probe<'a, W: Clone + AsRef<[u64]>>(
     let _g =
         super::eval_generic::node_origin::enter_state(detach.then_some(true), Some(detach), None);
     drain_any_all_probe(result, sink)
-}
-
-/// Out-of-line `Expr::Object` arm for [`eval_each`] so object construction stays off hot
-/// recursion frames (ADR-0025).
-#[inline(never)]
-fn eval_each_object<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    entries: &[ObjectEntry],
-    value: StandardJson<'a, W>,
-    optional: bool,
-    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
-) -> Flow {
-    let route = yq_object_route::<S>(entries);
-    if route == ObjectRoute::Union {
-        return drain_result(
-            eval_object_construction::<W, S>(entries, value, optional),
-            sink,
-        );
-    }
-    let mut acc = Vec::new();
-    if route == ObjectRoute::Fanout {
-        return each_object_entries::<W, S>(entries, value, optional, &mut acc, sink);
-    }
-    // #4240: stream the cross product, and take the fold only when it delivered nothing.
-    let mut emitted = false;
-    let flow =
-        each_object_entries::<W, S>(entries, value.clone(), optional, &mut acc, &mut |item| {
-            emitted = true;
-            sink(item)
-        });
-    if emitted || !matches!(flow, Flow::Exhausted) {
-        return flow;
-    }
-    drain_result(
-        eval_object_collect::<W, S>(
-            entries,
-            &mut |expr| stream_outputs::<_, S>(eval_single::<W, S>(expr, value.clone(), optional)),
-            optional,
-        ),
-        sink,
-    )
 }
 
 /// Yq-mode `Expr::Object` arm for [`eval_each`], out of line so jq mode pays zero frame growth
@@ -14039,7 +14041,7 @@ where
     let flow = if settles_before_consumer(arg_expr)
         || (S::TAG == EvalTag::Jq && super::tail_call::recursive_call_answers_once(arg_expr))
     {
-        if S::TAG == EvalTag::Yq {
+        if S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active() {
             let mut value = Some(value);
             settle_then_replay_yq(
                 &mut |collect| {
@@ -19391,7 +19393,7 @@ pub(crate) fn eval_each_owned_front_doors<S: EvalSemantics>(
     optional: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Option<Flow> {
-    if S::TAG == EvalTag::Yq {
+    if S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active() {
         return eval_each_owned_front_doors_yq(expr, input, optional, sink);
     }
     eval_each_owned_front_doors_inner::<S>(expr, input, optional, sink)
@@ -24536,7 +24538,10 @@ fn binary_fanout_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // docs/optimizations/jq-settled-operands.md.
     if settles_both(left, right) {
         binary_fanout_each_with::<W, S>(
-            settled_operand_strategy(S::TAG == EvalTag::Yq, each_operand),
+            settled_operand_strategy(
+                S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active(),
+                each_operand,
+            ),
             left,
             right,
             optional,
@@ -25134,7 +25139,10 @@ pub(crate) fn boolean_fanout_each(
     // #3296: decided once per operator, as in `binary_fanout_each`.
     if settles_both(left, right) {
         boolean_fanout_each_with(
-            settled_operand_strategy(rules.empty.is_some(), each_operand),
+            settled_operand_strategy(
+                rules.empty.is_some() && super::eval_generic::node_origin::tracking_active(),
+                each_operand,
+            ),
             left,
             right,
             short_circuit,
@@ -25168,7 +25176,7 @@ fn boolean_fanout_each_with(
     let abort = StashedEscape::new();
     let outer_stopped = core::cell::Cell::new(false);
     let left_seen = core::cell::Cell::new(0usize);
-    let is_yq = rules.empty.is_some();
+    let is_yq = rules.empty.is_some() && super::eval_generic::node_origin::tracking_active();
     let outer_snap = super::eval_generic::node_origin::OriginSnapshot::capture_if(is_yq);
 
     // One left-operand bit, paired against the right operand. A closure
@@ -44446,7 +44454,9 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         .unwrap_or_else(|| S::PIPE_EFFECTS_RUN_DEPTH_FIRST && stages_effect_before_last(exprs));
     if effect_before_last
         || starts_with_pattern_bind(exprs)
-        || (S::TAG == EvalTag::Yq && super::eval_generic::stages_read_origin_metadata(exprs))
+        || (S::TAG == EvalTag::Yq
+            && super::eval_generic::node_origin::tracking_active()
+            && super::eval_generic::stages_read_origin_metadata(exprs))
     {
         let mut outputs = Vec::new();
         let mut conversion_error = None;
@@ -44484,7 +44494,9 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // yq slices, #8495).
     if !rest.is_empty() && may_lead_with_slice(first) {
         if let Some((owned, consumed)) = eval_pipe_fused_slice_read::<W, S>(exprs, &value) {
-            let at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
+            let at_root = S::TAG == EvalTag::Yq
+                && super::eval_generic::node_origin::tracking_active()
+                && yq_owned_at_doc_root::active();
             let _at_root_guard = at_root.then(|| yq_owned_at_doc_root::enter(false));
             let _detach_guard = (at_root && yq_slice_stage_is_root_self(first))
                 .then(|| super::eval_generic::enter_origin_detached(true))
@@ -44500,11 +44512,12 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return result;
     }
 
-    let yq_at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
+    let track_yq = S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active();
+    let yq_at_root = track_yq && yq_owned_at_doc_root::active();
     let yq_first_is_root = yq_at_root && yq_stage_first_item_is_doc_root(first);
     let yq_leaves_root = yq_at_root && !yq_stage_stays_at_doc_root(first) && !yq_first_is_root;
     let _at_root_guard = yq_leaves_root.then(|| yq_owned_at_doc_root::enter(false));
-    let _detach_guard = if S::TAG == EvalTag::Yq {
+    let _detach_guard = if track_yq {
         match unwrap_paren(first) {
             Expr::TrackedVar(var) => var
                 .detached_origin
@@ -48912,6 +48925,7 @@ pub fn eval_full_prechecked<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     cursor: JsonCursor<'a, W>,
 ) -> QueryResult<'a, W> {
+    let _origin_tracking = super::eval_generic::node_origin::enter_program_tracking_if::<S>(expr);
     // Contained like [`eval`] (#8323): a library caller has no `catch_unwind` of its own, and
     // the interpreter's infallible conversions (`to_owned_lossy`) still assert the value-tree
     // bound on a thread with no registered stack floor.
@@ -49332,6 +49346,7 @@ pub fn eval_owned_with_file_index<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     input: &OwnedValue,
     file_origin: &[usize],
 ) -> QueryResult<'a, W> {
+    let _origin_tracking = super::eval_generic::node_origin::enter_program_tracking_if::<S>(expr);
     // #5223: a jq program with a path target the shipped walkers cannot take
     // natively runs whole through the path-mode interpreter.
     if S::TAG == EvalTag::Jq {
@@ -49565,6 +49580,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     documents: &[(OwnedValue, usize, usize, bool)],
 ) -> QueryResult<'a, W> {
     use super::eval_generic::{reindex_bridge_is_identity, NodeOrigin, YqDocument};
+    let _origin_tracking = super::eval_generic::node_origin::enter_program_tracking_if::<S>(expr);
 
     // Same throwaway document `eval_owned_input_bridge` builds, and the
     // same `to_json_for_reindex` (not `to_json`) for the same reason (#561) --
@@ -96550,8 +96566,9 @@ struct YqVarOrigin {
 }
 
 impl YqVarOrigin {
+    #[inline]
     fn capture_for<S: EvalSemantics>() -> Option<Self> {
-        (S::TAG == EvalTag::Yq).then(|| {
+        (S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active()).then(|| {
             let detached = super::eval_generic::ambient_origin_detached();
             Self {
                 detached,

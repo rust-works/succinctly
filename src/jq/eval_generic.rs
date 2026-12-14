@@ -8264,10 +8264,14 @@ fn bridge_to_full_evaluator<S: EvalSemantics, V: DocumentValue>(
     let root = RootWitness::of(cursor.as_ref());
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
-        Ok(owned) => crate::jq::eval::yq_owned_at_doc_root::with(
-            is_yq_root_or_owned_root::<S, _>(cursor),
-            || eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted),
-        ),
+        Ok(owned) => {
+            let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
+                crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
+                    cursor,
+                ))
+            });
+            eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
+        }
         Err(e) if suppresses(&e, optional) => GenericResult::None,
         Err(e) => GenericResult::Error(e),
     }
@@ -8296,21 +8300,17 @@ fn bridge_to_full_evaluator_flow<S: EvalSemantics, V: DocumentValue>(
     let root = RootWitness::of(cursor.as_ref());
     let rooted = reindexed_root_for::<S, _>(expr, cursor.as_ref());
     match bridge_input_over::<_, S>(expr, &value, cursor, rooted.as_deref()) {
-        Ok(owned) => drain_result_generic(
-            crate::jq::eval::yq_owned_at_doc_root::with(
-                is_yq_root_or_owned_root::<S, _>(cursor),
-                || {
-                    eval_on_owned_over::<S, V>(
-                        expr,
-                        owned,
-                        optional,
-                        Reentry::Against(root),
-                        rooted,
-                    )
-                },
-            ),
-            sink,
-        ),
+        Ok(owned) => {
+            let result = {
+                let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
+                    crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
+                        cursor,
+                    ))
+                });
+                eval_on_owned_over::<S, V>(expr, owned, optional, Reentry::Against(root), rooted)
+            };
+            drain_result_generic(result, sink)
+        }
         Err(e) if suppresses(&e, optional) => Flow::Exhausted,
         Err(e) => Flow::Escaped(Control::Error(e)),
     }
@@ -8420,10 +8420,14 @@ fn bridge_update_flow<S: EvalSemantics, V: DocumentValue>(
                 }
                 crate::jq::eval::OwnedStep::Declined(owned) => owned,
             };
-            let result = crate::jq::eval::yq_owned_at_doc_root::with(
-                is_yq_root_or_owned_root::<S, _>(cursor),
-                || eval_each_owned_collect::<S, V>(expr, &owned, optional, Reentry::Against(root)),
-            );
+            let result = {
+                let _root = (S::TAG == EvalTag::Yq && node_origin::tracking_active()).then(|| {
+                    crate::jq::eval::yq_owned_at_doc_root::enter(is_yq_root_or_owned_root::<S, _>(
+                        cursor,
+                    ))
+                });
+                eval_each_owned_collect::<S, V>(expr, &owned, optional, Reentry::Against(root))
+            };
             drop(owned);
             drain_result_generic(result, sink)
         }
@@ -14298,6 +14302,50 @@ pub(super) mod node_origin {
         static SAVED_ORIGINS: RefCell<Vec<Option<NodeOrigin>>> = const { RefCell::new(Vec::new()) };
         static AS_OUTER_ORIGINS: RefCell<Vec<Option<NodeOrigin>>> =
             const { RefCell::new(Vec::new()) };
+        // 3-state program-level origin-tracking gate (#7154, #7180):
+        // 0 = UNSET (behaves as active so internal/unit callers stay 100% sound),
+        // 1 = ACTIVE (outer program reads `di`/`fi`/`filename`/`eval`),
+        // 2 = INACTIVE (outer program never observes per-node origin).
+        static TRACKING_STATE: Cell<u8> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub(crate) fn tracking_active() -> bool {
+        TRACKING_STATE.with(Cell::get) != 2
+    }
+
+    /// Outermost program scope guard: sets `TRACKING_STATE` only when transitioning from `UNSET`
+    /// (0), so nested sub-evaluations inside an origin-reading program never lower tracking to
+    /// `INACTIVE` (#7154, #7180). Restores `UNSET` on drop.
+    #[must_use]
+    pub(crate) struct TrackingGuard(bool);
+
+    impl Drop for TrackingGuard {
+        #[inline]
+        fn drop(&mut self) {
+            if self.0 {
+                TRACKING_STATE.with(|c| c.set(0));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enter_program_tracking_with(reads_origin: bool) -> TrackingGuard {
+        if TRACKING_STATE.with(Cell::get) != 0 {
+            return TrackingGuard(false);
+        }
+        TRACKING_STATE.with(|c| c.set(if reads_origin { 1 } else { 2 }));
+        TrackingGuard(true)
+    }
+
+    #[inline]
+    pub(crate) fn enter_program_tracking_if<S: crate::jq::eval::EvalSemantics>(
+        expr: &super::Expr,
+    ) -> TrackingGuard {
+        if S::TAG != crate::jq::eval::EvalTag::Yq || TRACKING_STATE.with(Cell::get) != 0 {
+            return TrackingGuard(false);
+        }
+        enter_program_tracking_with(super::expr_reads_yq_origin(expr))
     }
 
     pub(crate) fn current() -> Option<NodeOrigin> {
@@ -14380,12 +14428,14 @@ pub(super) mod node_origin {
     pub(crate) struct OriginGuard(u8);
 
     impl OriginGuard {
+        #[inline]
         pub(crate) const fn noop() -> Self {
             Self(0)
         }
     }
 
     impl Drop for OriginGuard {
+        #[inline]
         fn drop(&mut self) {
             if (self.0 & 1) != 0 {
                 restore_origin_guard(self.0);
@@ -14466,82 +14516,106 @@ pub(super) mod node_origin {
     #[must_use]
     pub(crate) struct OriginSnapshot(u32);
 
+    #[inline(never)]
+    fn capture_origin_snapshot_slow(at_root: bool) -> OriginSnapshot {
+        let origin = CURRENT.with(Cell::get);
+        let idx = AS_OUTER_ORIGINS.with(|s| {
+            let mut stack = s.borrow_mut();
+            let idx = stack.len();
+            stack.push(origin);
+            idx
+        });
+        debug_assert!(idx < (1usize << 28));
+        let det = u32::from(origin.is_some_and(|o| o.detached));
+        OriginSnapshot(((idx as u32) << 4) | 1 | (det << 1) | (u32::from(at_root) << 2))
+    }
+
+    #[inline(never)]
+    fn capture_detached_snapshot_slow() -> OriginSnapshot {
+        let idx = AS_OUTER_ORIGINS.with(|s| {
+            let mut stack = s.borrow_mut();
+            let idx = stack.len();
+            stack.push(None);
+            idx
+        });
+        debug_assert!(idx < (1usize << 28));
+        OriginSnapshot(((idx as u32) << 4) | 1 | 2 | 4)
+    }
+
+    #[inline(never)]
+    fn enter_snapshot_slow(bits: u32, force_detach: bool, at_root: bool) -> OriginGuard {
+        let idx = (bits >> 4) as usize;
+        let origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
+        let target = if force_detach || (bits & 2) != 0 {
+            Some(super::detached_origin_from(origin))
+        } else {
+            origin
+        };
+        let prev = CURRENT.with(|c| c.replace(target));
+        SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev));
+        let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace(at_root);
+        OriginGuard(1 | (u8::from(prev_root) << 1))
+    }
+
     impl OriginSnapshot {
+        #[inline]
         pub(crate) fn capture<S: crate::jq::eval::EvalSemantics>() -> Self {
             Self::capture_if(S::TAG == crate::jq::eval::EvalTag::Yq)
         }
 
+        #[inline]
         pub(crate) fn capture_if(is_yq: bool) -> Self {
-            if !is_yq {
+            if !is_yq || !tracking_active() {
                 return Self(0);
             }
-            Self::capture_with_root(true, crate::jq::eval::yq_owned_at_doc_root::active())
+            capture_origin_snapshot_slow(crate::jq::eval::yq_owned_at_doc_root::active())
         }
 
+        #[inline]
         pub(crate) fn capture_with_root(is_yq: bool, at_root: bool) -> Self {
-            if !is_yq {
+            if !is_yq || !tracking_active() {
                 return Self(0);
             }
-            let origin = CURRENT.with(Cell::get);
-            let idx = AS_OUTER_ORIGINS.with(|s| {
-                let mut stack = s.borrow_mut();
-                let idx = stack.len();
-                stack.push(origin);
-                idx
-            });
-            debug_assert!(idx < (1usize << 28));
-            let det = u32::from(origin.is_some_and(|o| o.detached));
-            Self(((idx as u32) << 4) | 1 | (det << 1) | (u32::from(at_root) << 2))
+            capture_origin_snapshot_slow(at_root)
         }
 
+        #[inline]
         pub(crate) fn detached_if(is_yq: bool) -> Self {
-            if !is_yq {
+            if !is_yq || !tracking_active() {
                 return Self(0);
             }
-            let idx = AS_OUTER_ORIGINS.with(|s| {
-                let mut stack = s.borrow_mut();
-                let idx = stack.len();
-                stack.push(None);
-                idx
-            });
-            debug_assert!(idx < (1usize << 28));
-            Self(((idx as u32) << 4) | 1 | 2 | 4)
+            capture_detached_snapshot_slow()
         }
 
+        #[inline]
         pub(crate) fn is_detached(&self) -> bool {
             (self.0 & 2) != 0
         }
 
+        #[inline]
         pub(crate) fn is_at_root(&self) -> bool {
             (self.0 & 4) != 0
         }
 
+        #[inline]
         pub(crate) fn enter(&self) -> OriginGuard {
             if (self.0 & 1) == 0 {
                 return OriginGuard(0);
             }
-            self.enter_with(self.is_detached(), self.is_at_root())
+            enter_snapshot_slow(self.0, self.is_detached(), self.is_at_root())
         }
 
+        #[inline]
         pub(crate) fn enter_with(&self, force_detach: bool, at_root: bool) -> OriginGuard {
             if (self.0 & 1) == 0 {
                 return OriginGuard(0);
             }
-            let idx = (self.0 >> 4) as usize;
-            let origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
-            let target = if force_detach || self.is_detached() {
-                Some(super::detached_origin_from(origin))
-            } else {
-                origin
-            };
-            let prev = CURRENT.with(|c| c.replace(target));
-            SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev));
-            let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace(at_root);
-            OriginGuard(1 | (u8::from(prev_root) << 1))
+            enter_snapshot_slow(self.0, force_detach, at_root)
         }
     }
 
     impl Drop for OriginSnapshot {
+        #[inline]
         fn drop(&mut self) {
             if (self.0 & 1) != 0 {
                 pop_outer_origin((self.0 >> 4) as usize);
@@ -14550,6 +14624,7 @@ pub(super) mod node_origin {
     }
 
     impl Drop for DetachedGuard {
+        #[inline]
         fn drop(&mut self) {
             if self.0 != 0 {
                 restore_detached_code(self.0);
@@ -14582,44 +14657,46 @@ pub(super) mod node_origin {
         }
     }
 
-    /// 4-byte RAII guard holding the outer `as` scope in yq mode: pushes the outer
-    /// `Option<NodeOrigin>` onto `AS_OUTER_ORIGINS` on entry and pops it on drop, while packing
-    /// its slot index and outer read-only, detached, and owned-root flags into a `u32` so an
-    /// inner `as` inside the source expression cannot shadow the outer slot (ADR-0025, #8495,
-    /// #7180).
+    /// 4-byte RAII guard holding the outer `as`/`select` scope in yq mode: always preserves
+    /// `yq_read_only_context`, and when origin tracking is active also pushes the outer
+    /// `Option<NodeOrigin>` onto `AS_OUTER_ORIGINS` (ADR-0025, #8495, #7180).
     /// Encoding: `0` = no-op (jq mode); otherwise bit 0 = active, bit 1 = `yq_read_only_context`,
-    /// bit 2 = `detached`, bit 3 = `yq_owned_at_doc_root`, bits 4..32 = slot index in
-    /// `AS_OUTER_ORIGINS`.
+    /// bit 2 = `detached`, bit 3 = `yq_owned_at_doc_root`, bit 4 = `has_origin_slot`,
+    /// bits 5..32 = slot index in `AS_OUTER_ORIGINS`.
     #[must_use]
     pub(crate) struct AsOuterGuard(u32);
 
     impl AsOuterGuard {
+        #[inline]
         pub(crate) fn was_detached(&self) -> bool {
             (self.0 & 4) != 0
         }
     }
 
     impl Drop for AsOuterGuard {
+        #[inline]
         fn drop(&mut self) {
-            if (self.0 & 1) != 0 {
-                pop_outer_origin((self.0 >> 4) as usize);
+            if (self.0 & 16) != 0 {
+                pop_outer_origin((self.0 >> 5) as usize);
             }
         }
     }
 
-    /// Combined 1-byte RAII guard for `each_as_generic`'s body scope: restores
-    /// `yq_read_only_context`, the full `Option<NodeOrigin>` (via `SAVED_ORIGINS`), and
-    /// `yq_owned_at_doc_root` without widening `each_as_generic`'s hot debug recursion frame
-    /// (#8495, #7180, ADR-0025).
+    /// Combined 1-byte RAII guard for `each_as_generic`/`each_select_generic`'s body scope:
+    /// always restores `yq_read_only_context`, and when bit 3 is set also restores `CURRENT`
+    /// (via `SAVED_ORIGINS`) and `yq_owned_at_doc_root` (#8495, #7180, ADR-0025).
     /// Encoding: `0` = no-op; otherwise bit 0 = active, bit 1 = restore `yq_read_only_context`,
-    /// bit 2 = restore `yq_owned_at_doc_root`.
+    /// bit 2 = restore `yq_owned_at_doc_root`, bit 3 = has saved origin slot.
     #[must_use]
     pub(crate) struct AsBodyGuard(u8);
 
     impl Drop for AsBodyGuard {
+        #[inline]
         fn drop(&mut self) {
-            if (self.0 & 1) != 0 {
+            if (self.0 & 8) != 0 {
                 restore_as_body_guard(self.0);
+            } else if (self.0 & 1) != 0 {
+                let _ = crate::jq::eval::yq_read_only_context::replace((self.0 & 2) != 0);
             }
         }
     }
@@ -14632,10 +14709,8 @@ pub(super) mod node_origin {
         let _ = crate::jq::eval::yq_read_only_context::replace((code & 2) != 0);
     }
 
-    pub(crate) fn capture_as_scope<S: crate::jq::eval::EvalSemantics>() -> AsOuterGuard {
-        if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
-            return AsOuterGuard(0);
-        }
+    #[inline(never)]
+    fn capture_as_scope_slow() -> AsOuterGuard {
         let origin = CURRENT.with(Cell::get);
         let idx = AS_OUTER_ORIGINS.with(|s| {
             let mut stack = s.borrow_mut();
@@ -14643,32 +14718,73 @@ pub(super) mod node_origin {
             stack.push(origin);
             idx
         });
-        debug_assert!(idx < (1usize << 28));
+        debug_assert!(idx < (1usize << 27));
         let ro = u32::from(crate::jq::eval::yq_read_only_context::active());
         let det = u32::from(origin.is_some_and(|o| o.detached));
         let root = u32::from(crate::jq::eval::yq_owned_at_doc_root::active());
-        AsOuterGuard(((idx as u32) << 4) | 1 | (ro << 1) | (det << 2) | (root << 3))
+        AsOuterGuard(((idx as u32) << 5) | 16 | 1 | (ro << 1) | (det << 2) | (root << 3))
     }
 
+    #[inline(never)]
+    fn restore_as_scope_slow(bits: u32) -> AsBodyGuard {
+        let idx = (bits >> 5) as usize;
+        let outer_origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
+        let prev_origin = CURRENT.with(|c| c.replace(outer_origin));
+        SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev_origin));
+        let prev_ro = crate::jq::eval::yq_read_only_context::replace((bits & 2) != 0);
+        let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace((bits & 8) != 0);
+        AsBodyGuard(8 | 1 | (u8::from(prev_ro) << 1) | (u8::from(prev_root) << 2))
+    }
+
+    #[inline]
+    pub(crate) fn capture_as_scope<S: crate::jq::eval::EvalSemantics>() -> AsOuterGuard {
+        if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
+            return AsOuterGuard(0);
+        }
+        if !tracking_active() {
+            let ro = u32::from(crate::jq::eval::yq_read_only_context::active());
+            return AsOuterGuard(1 | (ro << 1));
+        }
+        capture_as_scope_slow()
+    }
+
+    #[inline]
     pub(crate) fn restore_as_scope<S: crate::jq::eval::EvalSemantics>(
         saved: &AsOuterGuard,
     ) -> AsBodyGuard {
         if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY || (saved.0 & 1) == 0 {
             return AsBodyGuard(0);
         }
-        let idx = (saved.0 >> 4) as usize;
-        let outer_origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
-        let prev_origin = CURRENT.with(|c| c.replace(outer_origin));
-        SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev_origin));
-        let prev_ro = crate::jq::eval::yq_read_only_context::replace((saved.0 & 2) != 0);
-        let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace((saved.0 & 8) != 0);
-        AsBodyGuard(1 | (u8::from(prev_ro) << 1) | (u8::from(prev_root) << 2))
+        if (saved.0 & 16) == 0 {
+            let prev_ro = crate::jq::eval::yq_read_only_context::replace((saved.0 & 2) != 0);
+            return AsBodyGuard(1 | (u8::from(prev_ro) << 1));
+        }
+        restore_as_scope_slow(saved.0)
     }
 }
 
 #[cfg(not(feature = "std"))]
 pub(super) mod node_origin {
     use super::NodeOrigin;
+
+    #[inline]
+    pub(crate) fn tracking_active() -> bool {
+        false
+    }
+
+    pub(crate) struct TrackingGuard;
+
+    #[inline]
+    pub(crate) fn enter_program_tracking_with(_reads_origin: bool) -> TrackingGuard {
+        TrackingGuard
+    }
+
+    #[inline]
+    pub(crate) fn enter_program_tracking_if<S: crate::jq::eval::EvalSemantics>(
+        _expr: &super::Expr,
+    ) -> TrackingGuard {
+        TrackingGuard
+    }
 
     pub(crate) fn current() -> Option<NodeOrigin> {
         None
@@ -14826,10 +14942,46 @@ fn ambient_json_sourced() -> bool {
     node_origin::current().is_some_and(|origin| origin.json_sourced)
 }
 
+/// Whether `expr` can observe per-node yq document/file origin (`document_index`/`di`,
+/// `file_index`/`fi`, `filename`, or dynamic `eval(...)` whose runtime text is unknown) (#7154,
+/// #7180). When `false`, per-node origin propagation is skipped completely for the program.
+pub(crate) fn expr_reads_yq_origin(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::DocumentIndex
+                    | Builtin::FileIndex
+                    | Builtin::Filename
+                    | Builtin::EvalExpr(..)
+            )
+        )
+    })
+}
+
+/// RAII guard pinning per-node yq origin tracking for a CLI run (#7154, #7180).
+#[doc(hidden)]
+pub struct YqOriginTrackingScope {
+    _guard: node_origin::TrackingGuard,
+}
+
+/// Decide and pin per-node yq origin tracking once for a whole CLI run (#7154, #7180).
+/// `force_active` keeps tracking enabled when an out-of-band consumer (such as `--split-exp`
+/// or `--debug-node-info`) may inspect origin metadata on results.
+#[doc(hidden)]
+pub fn enter_yq_origin_tracking_scope(expr: &Expr, force_active: bool) -> YqOriginTrackingScope {
+    YqOriginTrackingScope {
+        _guard: node_origin::enter_program_tracking_with(
+            force_active || expr_reads_yq_origin(expr),
+        ),
+    }
+}
+
 /// Whether the ambient node origin is detached from any document (e.g. a yq slice of a document's
 /// root, #8495, or a freshly built value, #7154, #7180).
+#[inline]
 pub(crate) fn ambient_origin_detached() -> bool {
-    node_origin::current().is_some_and(|origin| origin.detached)
+    node_origin::tracking_active() && node_origin::current().is_some_and(|origin| origin.detached)
 }
 
 /// Build an origin-only [`NodeSource`] handle from the currently installed attached ambient
@@ -15066,7 +15218,7 @@ pub(super) fn yq_origin_effect(stage: &Expr) -> Option<YqOriginEffect> {
 /// Whether `cursor` (or the owned-root flag when cursorless) stands at a document's root in yq
 /// mode (#7154, #7180, #8495).
 fn is_yq_root_or_owned_root<S: EvalSemantics, C: DocumentCursor>(cursor: Option<C>) -> bool {
-    if S::TAG != EvalTag::Yq {
+    if S::TAG != EvalTag::Yq || !node_origin::tracking_active() {
         return false;
     }
     match cursor {
@@ -16989,6 +17141,7 @@ pub(crate) fn run_in_anchor_scope<R>(scope: AnchorScope, f: impl FnOnce() -> R) 
 /// point already decided one -- a nested evaluation (a re-entry, a bridge)
 /// runs part of the same program, whose answer is already known.
 fn with_anchor_scope<S: EvalSemantics, R>(expr: &Expr, f: impl FnOnce() -> R) -> R {
+    let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     if anchor_scope::get() != AnchorScope::Unknown {
         return f();
     }
@@ -17820,6 +17973,7 @@ pub(crate) fn eval_prepared_with_cursor_prechecked<S: EvalSemantics, C: Document
     reads_var_in_path: bool,
     cursor: C,
 ) -> GenericResult<C::Value> {
+    let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     with_anchor_scope_known::<S, _>(reads_var_in_path, || {
         if S::TAG == EvalTag::Jq {
             match dispatch {
@@ -17847,6 +18001,7 @@ pub(crate) fn eval_prepared_each_with_cursor_prechecked<S: EvalSemantics, C: Doc
     cursor: C,
     on_value: &mut dyn FnMut(GenericResult<C::Value>) -> bool,
 ) -> Option<Control> {
+    let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     with_anchor_scope_known::<S, _>(reads_var_in_path, || {
         if S::TAG == EvalTag::Jq {
             let machine = match route.dispatch_document() {
@@ -23065,7 +23220,10 @@ fn eval_single_pipe<S: EvalSemantics, V: DocumentValue>(
     // #8495: in yq mode, a pipe that reads `document_index`/`file_index`/`filename` (or runs under
     // an already-detached origin) uses the sink route so root-slice detachment, alias
     // re-attachment, and bound-variable origins propagate dynamically per emitted item.
-    if S::TAG == EvalTag::Yq && (ambient_origin_detached() || stages_read_origin_metadata(exprs)) {
+    if S::TAG == EvalTag::Yq
+        && node_origin::tracking_active()
+        && (ambient_origin_detached() || stages_read_origin_metadata(exprs))
+    {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
     // #6943: a pipe with a stage that yq answers once over an empty context list is the sink
@@ -25011,7 +25169,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             // premise holds only as far as that document's own construction
             // does, which is the same one the sibling bridges' reuse (see
             // `bridge_input_over`) already relies on.
-            let _at_root = (S::TAG == EvalTag::Yq && at_doc_root)
+            let _at_root = (S::TAG == EvalTag::Yq && node_origin::tracking_active() && at_doc_root)
                 .then(|| crate::jq::eval::yq_owned_at_doc_root::enter(true));
             match full_eval::<Vec<u64>, S>(expr, cursor) {
                 QueryResult::One(v) => {
@@ -25472,7 +25630,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             cursor,
             sink,
         ),
-        Expr::Builtin(Builtin::Filter(inner)) if S::TAG != EvalTag::Yq => {
+        Expr::Builtin(Builtin::Filter(inner))
+            if S::TAG != EvalTag::Yq || !node_origin::tracking_active() =>
+        {
             eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
         }
         Expr::Paren(inner) => eval_each_generic::<S, V>(inner, value, optional, cursor, sink),
@@ -26167,7 +26327,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             bridge_update_flow::<S, V>(expr, value, cursor, optional, sink)
         }
 
-        _ if S::TAG == EvalTag::Yq => {
+        _ if S::TAG == EvalTag::Yq && node_origin::tracking_active() => {
             eval_each_generic_fallback::<V>(expr, value, optional, cursor, sink)
         }
         _ => drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink),
@@ -26245,13 +26405,14 @@ impl<V: DocumentValue> Sink<V> for YqFreshSink<'_, V> {
 
 /// Direct comparison verdict delivery for [`eval_each_generic`]: passes straight through in jq
 /// mode and delegates to [`push_yq_direct_compare_verdict`] in yq mode (ADR-0025, #7180).
+#[inline]
 fn push_direct_compare_verdict<S: EvalSemantics, V: DocumentValue>(
     left: &Expr,
     cursor: V::Cursor,
     verdict: bool,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if S::TAG == EvalTag::Yq {
+    if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
         push_yq_direct_compare_verdict::<V>(left, cursor, verdict, sink)
     } else {
         push_one_generic(GenericItem::Owned(OwnedValue::Bool(verdict)), sink)
@@ -26279,12 +26440,13 @@ fn push_yq_direct_compare_verdict<V: DocumentValue>(
 
 /// `any(f)`/`all(f)` verdict delivery for [`eval_each_generic`]: passes straight through in jq
 /// mode and delegates to [`drain_yq_any_all_probe_generic`] in yq mode (ADR-0025, #7180).
+#[inline]
 fn drain_any_all_probe_for<S: EvalSemantics, V: DocumentValue>(
     probe: GenericResult<V>,
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if S::TAG == EvalTag::Yq {
+    if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
         drain_yq_any_all_probe_generic::<V>(probe, cursor, sink)
     } else {
         drain_any_all_probe_generic::<V>(probe, sink)
@@ -26317,7 +26479,7 @@ fn each_iterate_generic<S: EvalSemantics, V: DocumentValue>(
     match value.as_array() {
         Some(elements) => match empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
             Ok(()) => {
-                if S::TAG == EvalTag::Yq {
+                if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
                     crate::jq::eval::yq_owned_at_doc_root::with(false, || {
                         each_lazy_array_iterate_sink::<S, V>(elements, cursor, sink)
                     })
@@ -26327,7 +26489,7 @@ fn each_iterate_generic<S: EvalSemantics, V: DocumentValue>(
             }
             Err(err) => Flow::Escaped(Control::Error(err)),
         },
-        None if S::TAG == EvalTag::Yq => {
+        None if S::TAG == EvalTag::Yq && node_origin::tracking_active() => {
             eval_each_generic_fallback::<V>(expr, value, optional, cursor, sink)
         }
         None => drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink),
@@ -32748,19 +32910,21 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             V,
         >| {
             let mut tag = cur.get();
-            tag.detached = ambient_origin_detached();
-            tag.at_doc_root = match &item {
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                    V::Cursor::document_parent(c).is_none()
+            if node_origin::tracking_active() {
+                tag.detached = ambient_origin_detached();
+                tag.at_doc_root = match &item {
+                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                        V::Cursor::document_parent(c).is_none()
+                    }
+                    _ => crate::jq::eval::yq_owned_at_doc_root::active(),
+                };
+                if tag.detached {
+                    if let Some(ref mut origin) = tag.origin {
+                        origin.detached = true;
+                    }
+                } else if let Some(live) = node_origin::current() {
+                    tag.origin = Some(live);
                 }
-                _ => crate::jq::eval::yq_owned_at_doc_root::active(),
-            };
-            if tag.detached {
-                if let Some(ref mut origin) = tag.origin {
-                    origin.detached = true;
-                }
-            } else if let Some(live) = node_origin::current() {
-                tag.origin = Some(live);
             }
             match yq_context_item::<_, S>(item, tag) {
                 Ok(entry) => {
@@ -35999,6 +36163,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     documents: &[YqDocument<C>],
 ) -> GenericResult<C::Value> {
+    let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     let inputs: Vec<YqContextItem<C::Value>> = documents
         .iter()
         .map(|doc| {
@@ -36066,6 +36231,7 @@ pub(crate) fn eval_yq_over_owned_list<S: EvalSemantics>(
     accumulators: Vec<OwnedValue>,
     optional: bool,
 ) -> Result<Vec<OwnedValue>, Control> {
+    let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     type Value = <crate::json::light::JsonCursor<'static> as DocumentCursor>::Value;
     let inputs: Vec<YqContextItem<Value>> = accumulators
         .into_iter()
@@ -36540,6 +36706,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         abort.begin();
         outer_seen.set(outer_seen.get() + 1);
         let left_is_root = S::TAG == EvalTag::Yq
+            && node_origin::tracking_active()
             && match &outer_item {
                 GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
                     c.document_parent().is_none()
@@ -36674,7 +36841,7 @@ fn settled_operand_strategy_generic<V: DocumentValue, S: EvalSemantics>(
     each_operand: impl Fn(&Expr, &mut dyn Sink<V>) -> Flow,
 ) -> impl Fn(&Expr, &mut dyn Sink<V>) -> Flow {
     move |expr: &Expr, sink: &mut dyn Sink<V>| {
-        if S::TAG == EvalTag::Yq {
+        if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
             settle_then_replay_yq(
                 &mut |collect| each_operand(expr, &mut |item| collect(item)),
                 &mut |item| sink.push(item),
@@ -37215,7 +37382,7 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
         optional,
         cursor,
         &mut |item: GenericItem<V>| {
-            let cursor_root = if S::TAG == EvalTag::Yq {
+            let cursor_root = if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
                 match &item {
                     GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
                         Some(V::Cursor::document_parent(c).is_none())
@@ -38315,7 +38482,7 @@ fn settled_each_generic<S: EvalSemantics, V: DocumentValue>(
     {
         return eval_each_generic::<S, V>(expr, value, optional, cursor, sink);
     }
-    if S::TAG == EvalTag::Yq {
+    if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
         let mut value = Some(value);
         return settle_then_replay_yq(
             &mut |collect| {
@@ -38478,7 +38645,7 @@ where
             // #3293: a stale consumer stop would hide the error the retry's own
             // call raises, the reverse of #2952.
             consumer_stopped_at = None;
-            let item_is_root = if S::TAG == EvalTag::Yq {
+            let item_is_root = if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
                 match &item {
                     GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) => {
                         Some(V::Cursor::document_parent(node).is_none())
@@ -50828,9 +50995,10 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     } else {
         sink
     };
-    let outer_origin = node_origin::OriginSnapshot::capture::<S>();
+    let track_origin = S::TAG == EvalTag::Yq && node_origin::tracking_active();
+    let outer_origin = node_origin::OriginSnapshot::capture_if(track_origin);
     let mut yq_origin_sink;
-    let sink: &mut dyn Sink<V> = if S::TAG == EvalTag::Yq {
+    let sink: &mut dyn Sink<V> = if track_origin {
         yq_origin_sink = YqObjectOriginSink {
             inner: sink,
             outer: &outer_origin,
@@ -50862,7 +51030,7 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
             inner: &mut *sink,
             emitted: false,
         };
-        let flow = if S::TAG == EvalTag::Yq {
+        let flow = if track_origin {
             each_object_entries_yq_generic::<V>(
                 entries,
                 value.clone(),
@@ -50888,7 +51056,7 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
         return drain_result_generic::<V>(collected, sink);
     }
-    if S::TAG == EvalTag::Yq {
+    if track_origin {
         each_object_entries_yq_generic::<V>(
             entries,
             value,
@@ -58813,11 +58981,12 @@ fn yq_document_index_inner(
 
 /// Run `f` with `id`'s yq document/file origin and rootness installed on the ambient scopes
 /// (#7154, #7180, ADR-0030 P3). No-op in jq mode.
+#[inline]
 fn with_owned_identity_origin<S: EvalSemantics, V: DocumentValue, R>(
     id: &OwnedIdentity<V>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let _guard = if S::TAG == EvalTag::Yq {
+    let _guard = if S::TAG == EvalTag::Yq && node_origin::tracking_active() {
         node_origin::enter_state(
             Some(id.origin_detached),
             Some(id.origin_at_root),
@@ -58831,6 +59000,7 @@ fn with_owned_identity_origin<S: EvalSemantics, V: DocumentValue, R>(
 
 /// Update `oid`'s yq origin fields after `stage` produced an output from `(input_value, input_id)`
 /// (#7154, #7180, ADR-0030 P3).
+#[inline]
 fn apply_yq_origin_transition_with_live<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     rule: OwnedIdentityRule,
@@ -58840,7 +59010,7 @@ fn apply_yq_origin_transition_with_live<S: EvalSemantics, V: DocumentValue>(
     live_detached: bool,
     live_at_root: bool,
 ) {
-    if S::TAG != EvalTag::Yq {
+    if S::TAG != EvalTag::Yq || !node_origin::tracking_active() {
         return;
     }
     apply_yq_origin_transition_inner(
@@ -64479,14 +64649,14 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let downstream = StashedVerdict::<Flow>::new();
             let mut emit = |output: OwnedValue| -> Demand {
                 downstream.begin();
-                let live_detached = S::TAG == EvalTag::Yq && ambient_origin_detached();
-                let live_at_root =
-                    S::TAG == EvalTag::Yq && crate::jq::eval::yq_owned_at_doc_root::active();
+                let track = S::TAG == EvalTag::Yq && node_origin::tracking_active();
+                let live_detached = track && ambient_origin_detached();
+                let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
                 let flow = match owned_identity_after_stage::<S, V>(
                     stage, rule, &value, &id, &output, optional,
                 ) {
                     Ok(Some(mut oid)) => {
-                        if S::TAG == EvalTag::Yq {
+                        if track {
                             apply_yq_origin_transition_with_live::<S, V>(
                                 stage,
                                 rule,
@@ -65922,8 +66092,9 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     // #3036: `output` is what `stage` built at the cursor's position, not
     // the cursor's own value -- see `OwnedIdentity::exact`. The rules that
     // go through `owned_identity_after_stage` below clear it there.
-    let live_detached = ambient_origin_detached();
-    let live_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
+    let track = node_origin::tracking_active();
+    let live_detached = track && ambient_origin_detached();
+    let live_at_root = track && crate::jq::eval::yq_owned_at_doc_root::active();
     let node_value = cursor.value();
     let non_empty_container = (cursor.first_child().is_some() || cursor.is_alias())
         && (node_value.as_array().is_some_and(|items| !items.is_empty())
