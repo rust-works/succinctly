@@ -5280,34 +5280,55 @@ pub mod int_mapping_keys {
         }
     }
 
+    /// Opaque `O(1)` snapshot of the currently installed `int_mapping_keys` table so push-based
+    /// pipe drivers (`eval_each_pipe`, `eval_each_pipe_generic_stages`) transition relative to the
+    /// pre-stage table even while a nested pipe stage holds inner guards on the stack (#8726).
+    pub(crate) struct Snapshot(Option<Rc<IntKeyTable>>);
+
+    /// Capture an `O(1)` [`Snapshot`] of the currently installed `int_mapping_keys` table.
+    #[inline(always)]
+    pub(crate) fn take_snapshot() -> Snapshot {
+        Snapshot(snapshot())
+    }
+
+    /// Shift all entries under `prefix` + `step` down to root from `snap` (or the live table when
+    /// `snap` is `None`), for `map`, `map_values`, `.[]`, and `.m[]` (#8726).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter_prefix_step_from(
+        snap: Option<&Snapshot>,
+        prefix: &[OwnedValue],
+        step: &OwnedValue,
+    ) -> Guard {
+        let need = prefix.len() + 1;
+        let shift_from = |table: &IntKeyTable| -> Vec<Vec<OwnedValue>> {
+            table
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.len() > need
+                        && entry[..prefix.len()] == prefix[..]
+                        && &entry[prefix.len()] == step
+                })
+                .map(|entry| entry[need..].to_vec())
+                .collect()
+        };
+        let shifted = if let Some(Snapshot(src)) = snap {
+            src.as_deref().map_or_else(Vec::new, shift_from)
+        } else if has_entries() {
+            TABLE.with(|t| t.borrow().as_deref().map_or_else(Vec::new, shift_from))
+        } else {
+            Vec::new()
+        };
+        enter(shifted)
+    }
+
     /// Shift all entries under `prefix` + `step` down to root (for `map`, `map_values`, `.[]`,
     /// and `.m[]`).
     #[cold]
     #[inline(never)]
     pub(crate) fn enter_prefix_step(prefix: &[OwnedValue], step: &OwnedValue) -> Guard {
-        let shifted = if has_entries() {
-            let need = prefix.len() + 1;
-            TABLE.with(|t| {
-                t.borrow()
-                    .as_ref()
-                    .map(|table| {
-                        table
-                            .entries
-                            .iter()
-                            .filter(|entry| {
-                                entry.len() > need
-                                    && entry[..prefix.len()] == prefix[..]
-                                    && &entry[prefix.len()] == step
-                            })
-                            .map(|entry| entry[need..].to_vec())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-        } else {
-            Vec::new()
-        };
-        enter(shifted)
+        enter_prefix_step_from(None, prefix, step)
     }
 
     /// Shift all entries under `step` down by one level (for `map`, `map_values`, and `.[]`).
@@ -5364,7 +5385,7 @@ pub mod int_mapping_keys {
         match last_branch_expr(k) {
             Expr::Literal(Literal::Int(n)) => Some((n.to_string(), true)),
             Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(_), raw)) => {
-                Some((raw.to_string(), true))
+                Some((raw.clone(), true))
             }
             Expr::Literal(Literal::String(s)) => Some((s.to_string(), false)),
             Expr::TrackedVar(var) => match &var.value {
@@ -5606,7 +5627,7 @@ pub mod int_mapping_keys {
                 // `.[0] | . = {"0": 1}`, `.[0] | .[1] = 2`, `.[0] | . += {1: 2}`).
                 let mut cur_entries = src_entries.to_vec();
                 let mut cur_doc = doc.cloned();
-                for sub in stages.iter() {
+                for sub in stages {
                     match unwrap_paren(sub) {
                         Expr::Assign { path, value } => {
                             let mut table = IntKeyTable::from_entries(cur_entries, None);
@@ -5684,24 +5705,41 @@ pub mod int_mapping_keys {
         }
     }
 
-    /// Transition `int_mapping_keys` past a pipe `stage` that produced an owned/computed value:
-    /// keeps the live table when `stage` stays at the current root, builds an exact child table
-    /// for object/array constructions and static paths, and clears it for any other non-root value
-    /// so stale root keys cannot leak into later stages (#8726).
+    /// Transition `int_mapping_keys` past a pipe `stage` relative to `snap` (or the live table
+    /// when `snap` is `None`): keeps the live table when `stage` stays at the current root, builds
+    /// an exact child table for object/array constructions and static paths, and clears it for any
+    /// other non-root value so stale root keys cannot leak into later stages (#8726).
     #[cold]
     #[inline(never)]
-    pub(crate) fn enter_after_stage(stage: &Expr, doc: Option<&OwnedValue>) -> Option<Guard> {
+    pub(crate) fn enter_after_stage_from(
+        snap: Option<&Snapshot>,
+        stage: &Expr,
+        doc: Option<&OwnedValue>,
+    ) -> Option<Guard> {
         if !has_scope() || stage_keeps_root(stage) {
             return None;
         }
-        let entries = TABLE.with(|t| {
-            let borrow = t.borrow();
-            let src_entries: &[Vec<OwnedValue>] = borrow
-                .as_ref()
-                .map_or(&[], |table| table.entries.as_slice());
+        let entries = if let Some(Snapshot(src)) = snap {
+            let src_entries: &[Vec<OwnedValue>] =
+                src.as_ref().map_or(&[], |table| table.entries.as_slice());
             entries_for_expr(stage, doc, src_entries)
-        });
+        } else {
+            TABLE.with(|t| {
+                let borrow = t.borrow();
+                let src_entries: &[Vec<OwnedValue>] = borrow
+                    .as_ref()
+                    .map_or(&[], |table| table.entries.as_slice());
+                entries_for_expr(stage, doc, src_entries)
+            })
+        };
         Some(enter(entries))
+    }
+
+    /// Transition `int_mapping_keys` past a pipe `stage` that produced an owned/computed value.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter_after_stage(stage: &Expr, doc: Option<&OwnedValue>) -> Option<Guard> {
+        enter_after_stage_from(None, stage, doc)
     }
 
     /// RAII guard for a `|=` update body scoped under `prefix` (#8726): restores the outer table on
@@ -6162,6 +6200,22 @@ pub mod int_mapping_keys {
         true
     }
 
+    /// No-op snapshot for `no_std` builds.
+    pub(crate) struct Snapshot;
+
+    #[inline(always)]
+    pub(crate) fn take_snapshot() -> Snapshot {
+        Snapshot
+    }
+
+    pub(crate) fn enter_prefix_step_from(
+        _snap: Option<&Snapshot>,
+        _prefix: &[OwnedValue],
+        _step: &OwnedValue,
+    ) -> Guard {
+        Guard
+    }
+
     pub(crate) fn enter_prefix_step(_prefix: &[OwnedValue], _step: &OwnedValue) -> Guard {
         Guard
     }
@@ -6171,6 +6225,14 @@ pub mod int_mapping_keys {
     }
 
     pub(crate) fn resolve_static_steps(_expr: &Expr, _doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
+        None
+    }
+
+    pub(crate) fn enter_after_stage_from(
+        _snap: Option<&Snapshot>,
+        _stage: &Expr,
+        _doc: Option<&OwnedValue>,
+    ) -> Option<Guard> {
         None
     }
 
@@ -17289,6 +17351,9 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
+    let int_keys_pre_table = (int_keys_active
+        && (int_keys_stage_leaves || int_keys_iterate.is_some() || int_keys_comma.is_some()))
+    .then(int_mapping_keys::take_snapshot);
 
     // Whatever ended the *downstream* stages, recorded out-of-band because the
     // driver closure can only answer `Demand`. A downstream stop or escape has
@@ -17340,13 +17405,21 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let _int_keys_guard = if int_keys_first_is_root {
                 (idx > 0).then(|| int_mapping_keys::enter(Vec::new()))
             } else if let Some(ref steps) = int_keys_iterate {
-                Some(steps.guard_for(idx))
+                Some(steps.guard_for_from(int_keys_pre_table.as_ref(), idx))
             } else if let Some(branches) = int_keys_comma {
-                branches
-                    .get(idx)
-                    .and_then(|b| int_mapping_keys::enter_after_stage(b, int_keys_pre_doc.as_ref()))
+                branches.get(idx).and_then(|b| {
+                    int_mapping_keys::enter_after_stage_from(
+                        int_keys_pre_table.as_ref(),
+                        b,
+                        int_keys_pre_doc.as_ref(),
+                    )
+                })
             } else if int_keys_stage_leaves {
-                int_mapping_keys::enter_after_stage(first, int_keys_pre_doc.as_ref())
+                int_mapping_keys::enter_after_stage_from(
+                    int_keys_pre_table.as_ref(),
+                    first,
+                    int_keys_pre_doc.as_ref(),
+                )
             } else {
                 None
             };
@@ -46949,17 +47022,25 @@ pub(crate) enum YqIterateSteps {
 }
 
 impl YqIterateSteps {
-    pub(crate) fn guard_for(&self, idx: usize) -> int_mapping_keys::Guard {
+    pub(crate) fn guard_for_from(
+        &self,
+        snap: Option<&int_mapping_keys::Snapshot>,
+        idx: usize,
+    ) -> int_mapping_keys::Guard {
         match self {
             Self::Array(prefix) => {
-                int_mapping_keys::enter_prefix_step(prefix, &OwnedValue::Int(idx as i64))
+                int_mapping_keys::enter_prefix_step_from(snap, prefix, &OwnedValue::Int(idx as i64))
             }
             Self::Object(prefix, keys) => match keys.get(idx) {
-                Some(step) => int_mapping_keys::enter_prefix_step(prefix, step),
+                Some(step) => int_mapping_keys::enter_prefix_step_from(snap, prefix, step),
                 None => int_mapping_keys::enter(Vec::new()),
             },
             Self::Empty => int_mapping_keys::enter(Vec::new()),
         }
+    }
+
+    pub(crate) fn guard_for(&self, idx: usize) -> int_mapping_keys::Guard {
+        self.guard_for_from(None, idx)
     }
 }
 

@@ -32684,6 +32684,12 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     let int_keys_iterate = int_keys_pre_doc
         .as_ref()
         .and_then(|doc| crate::jq::eval::yq_iterate_steps_from_owned(first, doc));
+    let int_keys_pre_table = (int_keys_active
+        && !int_keys_first_is_root
+        && (!crate::jq::eval::int_mapping_keys::stage_keeps_root(first)
+            || int_keys_iterate.is_some()
+            || int_keys_comma.is_some()))
+    .then(crate::jq::eval::int_mapping_keys::take_snapshot);
     let upstream = {
         let mut item_idx = 0usize;
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
@@ -32702,16 +32708,18 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 if int_keys_first_is_root {
                     (idx > 0).then(|| crate::jq::eval::int_mapping_keys::enter(Vec::new()))
                 } else if let Some(ref steps) = int_keys_iterate {
-                    Some(steps.guard_for(idx))
+                    Some(steps.guard_for_from(int_keys_pre_table.as_ref(), idx))
                 } else if let Some(branches) = int_keys_comma {
                     branches.get(idx).and_then(|b| {
-                        crate::jq::eval::int_mapping_keys::enter_after_stage(
+                        crate::jq::eval::int_mapping_keys::enter_after_stage_from(
+                            int_keys_pre_table.as_ref(),
                             b,
                             int_keys_pre_doc.as_ref(),
                         )
                     })
                 } else {
-                    crate::jq::eval::int_mapping_keys::enter_after_stage(
+                    crate::jq::eval::int_mapping_keys::enter_after_stage_from(
+                        int_keys_pre_table.as_ref(),
                         first,
                         int_keys_pre_doc.as_ref(),
                     )
