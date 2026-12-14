@@ -197753,18 +197753,19 @@ mod tests {
             &OwnedValue::object(),
             &body,
         ));
-        assert!(as_bind_can_use_lexical_env::<JqSemantics>(
-            true,
-            None,
-            &OwnedValue::array(),
-            &body,
-        ));
-        assert!(as_bind_can_use_lexical_env::<JqSemantics>(
-            true,
-            Some(&node),
-            &OwnedValue::Int(42),
-            &body,
-        ));
+        assert_eq!(
+            as_bind_can_use_lexical_env::<JqSemantics>(true, None, &OwnedValue::array(), &body),
+            cfg!(feature = "std")
+        );
+        assert_eq!(
+            as_bind_can_use_lexical_env::<JqSemantics>(
+                true,
+                Some(&node),
+                &OwnedValue::Int(42),
+                &body,
+            ),
+            cfg!(feature = "std")
+        );
     }
 
     /// `rewrite_markers`' own precheck (#3122 coverage review): its
