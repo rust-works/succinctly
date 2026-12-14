@@ -1099,6 +1099,14 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         self.explicit_tag()
     }
 
+    /// For a YAML mapping holding at least one foldable alias-based `<<: *anchor` (or
+    /// `<<: [*a, *b]`) merge key, returns the raw merge layout needed to fold it back on YAML
+    /// output (#8721). Returns `None` for non-YAML cursors, non-mappings, and mappings with no
+    /// foldable merge key.
+    fn mapping_merge_record(&self) -> Option<crate::jq::eval_generic::MappingMergeRecord> {
+        None
+    }
+
     /// The structural kind yq's `kind` reports for this node: `"scalar"`, `"seq"`, `"map"`, or
     /// `"alias"` for an unexploded `*name` reference (#4866).
     ///

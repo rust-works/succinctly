@@ -1,7 +1,8 @@
-//! #2513: a write expands a merge key (`<<: *base`), and the expansion copied the merge source's
-//! nested `&anchor` declarations next to the originals, so every later `*y` bound to the copy.
-//! The merged-in fields now carry no declaration of their own. (yq itself keeps `<<: *base`
-//! as written; that expansion is recorded in the yq limitations.)
+//! #2513: when a write expands a merge key (`<<: *base`), the expansion used to copy the merge
+//! source's nested `&anchor` declarations next to the originals, so every later `*y` bound to the
+//! copy. The merged-in fields carry no declaration of their own; since #8721, foldable alias
+//! merges keep `!!merge <<: *d` directly as yq does, while expanded merges (`explode(.item)`,
+//! inline sources, sibling sources, mixed alias/inline sequences) keep the non-redeclaration rule.
 
 use anyhow::Result;
 
@@ -9,23 +10,29 @@ use crate::run_yq_stdin;
 
 /// (document, filter, expected output).
 const ROWS: &[(&str, &str, &str)] = &[
-    // The issue's repro, with a later reference to the anchor.
+    // The issue's repro, with a later reference to the anchor (now folded as in yq, #8721).
     (
         "default: &d\n  a: &y 1\nitem:\n  <<: *d\n  b: 2\nz: *y\n",
         ".item.b = 3",
-        "default: &d\n  a: &y 1\nitem:\n  a: 1\n  b: 3\nz: *y\n",
+        "default: &d\n  a: &y 1\nitem:\n  !!merge <<: *d\n  b: 3\nz: *y\n",
+    ),
+    // When `item` is exploded, the expanded `a: 1` still does not re-declare `&y`.
+    (
+        "default: &d\n  a: &y 1\nitem:\n  <<: *d\n  b: 2\nz: *y\n",
+        "explode(.item)",
+        "default: &d\n  a: &y 1\nitem:\n  a: 1\n  b: 2\nz: *y\n",
     ),
     // A container under the source's anchor, and an anchor inside it.
     (
         "default: &d\n  a: &y {k: &w 1}\nitem:\n  <<: *d\n  b: 2\nz: *y\nq: *w\n",
         ".z = 5",
-        "default: &d\n  a: &y {k: &w 1}\nitem:\n  a: {k: 1}\n  b: 2\nz: 5\nq: *w\n",
+        "default: &d\n  a: &y {k: &w 1}\nitem:\n  !!merge <<: *d\n  b: 2\nz: 5\nq: *w\n",
     ),
     // The merging mapping keeps its own anchor.
     (
         "default: &d\n  a: &y 1\nitem: &i\n  <<: *d\n  b: 2\nj: *i\n",
         ".z = 5",
-        "default: &d\n  a: &y 1\nitem: &i\n  a: 1\n  b: 2\nj: *i\nz: 5\n",
+        "default: &d\n  a: &y 1\nitem: &i\n  !!merge <<: *d\n  b: 2\nj: *i\nz: 5\n",
     ),
     // An inline source is written nowhere else, so it keeps its declaration.
     (

@@ -9257,7 +9257,7 @@ impl<'a> Parser<'a> {
         };
         Ok(Expr::MetaAssign {
             target: Box::new(Expr::Paren(Box::new(selected))),
-            slot: MetaSlot::Anchor,
+            slot: MetaSlot::Explode,
             value: Box::new(Expr::Literal(Literal::String("".into()))),
             is_update: false,
         })

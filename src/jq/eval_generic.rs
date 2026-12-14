@@ -3691,6 +3691,55 @@ struct HeadFootComment {
     /// is dropped for the value it stood for, which is written as the target is. Same box, same
     /// reason as `tag`.
     alias_flow: Option<AliasFlow>,
+    /// On a mapping that held a `<<: *anchor` (or `<<: [*a, *b]`) merge key: the raw merge layout
+    /// needed to fold the merge back on YAML output (#8721). Kept inside this already-boxed slot
+    /// so `NodeMeta` and `CommentTree` stay unchanged in size and merge-free documents pay zero
+    /// allocations.
+    merge_record: Option<MappingMergeRecord>,
+}
+
+/// One `<<: *anchor` or `<<: [*a, *b]` merge entry recorded on a mapping for output folding
+/// (#8721).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeEntryRecord {
+    /// Source anchor names in listed order (`*c` -> `["c"]`; `[*a, *b]` -> `["a", "b"]`).
+    pub anchors: Vec<String>,
+    /// Whether the `<<` value was written as a sequence (`<<: [*a]` or block `- *a`), rather than
+    /// a single alias (`<<: *c`).
+    pub is_sequence: bool,
+    /// Whether a sequence `<<` value was written in flow style (`<<: [*a, *b]`). Cleared by `-P`.
+    pub seq_is_flow: bool,
+    /// Standalone `#` head comment lines directly above the `<<` key.
+    pub head_comment: Vec<String>,
+    /// Standalone `#` foot comment lines directly below the `<<` entry.
+    pub foot_comment: Vec<String>,
+    /// Trailing same-line comment on the `<<` value (`<<: *c # line merge`).
+    pub line_comment: Option<String>,
+    /// Trailing same-line comment on the `<<:` key when the value is deferred (`<<: # kc`).
+    pub key_comment: Option<String>,
+}
+
+/// One raw slot of a merging mapping in document order (#8721).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeSlotRecord {
+    /// A local (non-merge) key written directly in the mapping, by decoded name.
+    Local(String),
+    /// A `<<` merge entry whose sources are all `*anchor` aliases.
+    Merge(MergeEntryRecord),
+}
+
+/// The merge layout recorded on a mapping node so YAML output can fold `<<: *anchor` back when
+/// every soundness condition holds (#8721).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingMergeRecord {
+    /// Raw field slots of this mapping in document order.
+    pub slots: Vec<MergeSlotRecord>,
+    /// Whether collected under `--yaml-fix-merge-anchor-to-spec`.
+    pub spec_mode: bool,
+    /// Keys folded into `<<` (omitted from local emission), populated ONLY by the output
+    /// soundness pass once every soundness condition holds. `None` means unvalidated or declined,
+    /// so the emitter expands cleanly by default.
+    pub folded_keys: Option<Vec<String>>,
 }
 
 /// What [`HeadFootComment::alias_flow`] notes of a flow collection an alias names (#8521).
@@ -3709,6 +3758,7 @@ impl HeadFootComment {
             && self.spelling.is_none()
             && self.preamble.is_none()
             && self.alias_flow.is_none()
+            && self.merge_record.is_none()
     }
 
     /// `None` when there is no head, foot, tag, spelling or preamble, else boxed -- the one place
@@ -3740,6 +3790,7 @@ impl HeadFootComment {
                 preamble,
                 head_is_header,
                 alias_flow: None,
+                merge_record: None,
             }))
         }
     }
@@ -3907,17 +3958,23 @@ impl NodeMeta {
     #[must_use]
     pub fn with_head_foot_of(&self, head: Vec<String>, foot: Vec<String>, source: &Self) -> Self {
         let head_is_header = source.head_is_header() && head == source.head_comment();
-        Self {
-            head_foot_comment: HeadFootComment::boxed_if_any_full(
+        let mut next = self.clone();
+        if let Some(hf) = next.head_foot_comment.as_mut() {
+            hf.head = head;
+            hf.foot = foot;
+            hf.head_is_header = head_is_header;
+            if hf.is_unset() {
+                next.head_foot_comment = None;
+            }
+        } else if !head.is_empty() || !foot.is_empty() {
+            next.head_foot_comment = Some(Box::new(HeadFootComment {
                 head,
                 foot,
-                self.tag_owned(),
-                self.spelling_owned(),
-                self.preamble_owned(),
                 head_is_header,
-            ),
-            ..self.clone()
+                ..HeadFootComment::default()
+            }));
         }
+        next
     }
 
     /// Whether the head lines are the ones read from before the first document, unchanged
@@ -3936,14 +3993,6 @@ impl NodeMeta {
             .and_then(|hf| hf.tag.as_deref())
     }
 
-    fn tag_owned(&self) -> Option<String> {
-        self.tag().map(str::to_string)
-    }
-
-    fn preamble_owned(&self) -> Option<String> {
-        self.preamble().map(str::to_string)
-    }
-
     /// The text before the first document's content, when it holds an explicit `---`
     /// marker (#4086): the comments, blank lines and the marker, verbatim. Set only on
     /// a document's root node.
@@ -3957,25 +4006,19 @@ impl NodeMeta {
     /// kept (#4086).
     #[must_use]
     pub fn with_preamble(&self, preamble: Option<String>) -> Self {
-        let (head, foot) = self.head_foot_comment.as_deref().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |hf| (hf.head.clone(), hf.foot.clone()),
-        );
-        Self {
-            head_foot_comment: HeadFootComment::boxed_if_any_full(
-                head,
-                foot,
-                self.tag_owned(),
-                self.spelling_owned(),
+        let mut next = self.clone();
+        if let Some(hf) = next.head_foot_comment.as_mut() {
+            hf.preamble = preamble;
+            if hf.is_unset() {
+                next.head_foot_comment = None;
+            }
+        } else if preamble.is_some() {
+            next.head_foot_comment = Some(Box::new(HeadFootComment {
                 preamble,
-                self.head_is_header(),
-            ),
-            ..self.clone()
+                ..HeadFootComment::default()
+            }));
         }
-    }
-
-    fn spelling_owned(&self) -> Option<String> {
-        self.spelling().map(str::to_string)
+        next
     }
 
     /// How this node's plain scalar was spelled in the source when that differs from the
@@ -3991,42 +4034,88 @@ impl NodeMeta {
     /// (#3028).
     #[must_use]
     pub fn with_spelling(&self, spelling: Option<String>) -> Self {
-        let (head, foot) = self.head_foot_comment.as_deref().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |hf| (hf.head.clone(), hf.foot.clone()),
-        );
-        Self {
-            head_foot_comment: HeadFootComment::boxed_if_any_full(
-                head,
-                foot,
-                self.tag_owned(),
+        let mut next = self.clone();
+        if let Some(hf) = next.head_foot_comment.as_mut() {
+            hf.spelling = spelling;
+            if hf.is_unset() {
+                next.head_foot_comment = None;
+            }
+        } else if spelling.is_some() {
+            next.head_foot_comment = Some(Box::new(HeadFootComment {
                 spelling,
-                self.preamble_owned(),
-                self.head_is_header(),
-            ),
-            ..self.clone()
+                ..HeadFootComment::default()
+            }));
         }
+        next
     }
 
     /// This node's own metadata with its explicit tag replaced, everything else
     /// kept (#4078).
     #[must_use]
     pub fn with_tag(&self, tag: Option<String>) -> Self {
-        let (head, foot) = self.head_foot_comment.as_deref().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |hf| (hf.head.clone(), hf.foot.clone()),
-        );
-        Self {
-            head_foot_comment: HeadFootComment::boxed_if_any_full(
-                head,
-                foot,
+        let mut next = self.clone();
+        if let Some(hf) = next.head_foot_comment.as_mut() {
+            hf.tag = tag;
+            if hf.is_unset() {
+                next.head_foot_comment = None;
+            }
+        } else if tag.is_some() {
+            next.head_foot_comment = Some(Box::new(HeadFootComment {
                 tag,
-                self.spelling_owned(),
-                self.preamble_owned(),
-                self.head_is_header(),
-            ),
-            ..self.clone()
+                ..HeadFootComment::default()
+            }));
         }
+        next
+    }
+
+    /// This mapping's recorded `<<` merge layout, if any (#8721).
+    pub fn merge_record(&self) -> Option<&MappingMergeRecord> {
+        self.head_foot_comment
+            .as_deref()
+            .and_then(|hf| hf.merge_record.as_ref())
+    }
+
+    /// Mutable access to this mapping's recorded `<<` merge layout (#8721).
+    pub fn merge_record_mut(&mut self) -> Option<&mut MappingMergeRecord> {
+        self.head_foot_comment
+            .as_deref_mut()
+            .and_then(|hf| hf.merge_record.as_mut())
+    }
+
+    /// Attach a `<<` merge layout to this mapping node (#8721).
+    pub fn set_merge_record(&mut self, record: MappingMergeRecord) {
+        let hf = self.head_foot_comment.get_or_insert_with(Default::default);
+        hf.merge_record = Some(record);
+    }
+
+    /// Clear any recorded `<<` merge layout on this node, unboxing `head_foot_comment` if it is
+    /// now empty (#8721).
+    pub fn clear_merge_record(&mut self) {
+        if let Some(hf) = self.head_foot_comment.as_mut() {
+            hf.merge_record = None;
+            if hf.is_unset() {
+                self.head_foot_comment = None;
+            }
+        }
+    }
+
+    /// Whether this mapping carries a merge record that passed the output soundness check (#8721).
+    pub fn has_validated_merge(&self) -> bool {
+        self.merge_record().is_some_and(|r| r.folded_keys.is_some())
+    }
+
+    /// Return this metadata with any sequence `<<` merge entry forced to block style (for `-P`,
+    /// #8721).
+    #[must_use]
+    pub fn with_merge_block_style(mut self) -> Self {
+        if let Some(record) = self.merge_record_mut() {
+            for slot in &mut record.slots {
+                if let MergeSlotRecord::Merge(entry) = slot {
+                    entry.seq_is_flow = false;
+                }
+            }
+        }
+        self
     }
 }
 
@@ -5239,6 +5328,14 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
         }
     }
     if let Some(fields) = value.as_object_rendered() {
+        // #8721: record any alias-based `<<` merge layout on this mapping so YAML output can fold
+        // it back when all soundness conditions hold. Skipped under an alias (whose value is
+        // emitted as `*name`).
+        if !child_under_alias {
+            if let Some(record) = cursor.and_then(DocumentCursor::mapping_merge_record) {
+                own_meta.set_merge_record(record);
+            }
+        }
         let mut map = ObjectBuilder::new();
         let mut comment_map = IndexMap::new();
         let mut key_comment_map = IndexMap::new();

@@ -2050,6 +2050,10 @@ pub mod alias_identity {
         wrote: core::cell::Cell<bool>,
         /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
         rebased: bool,
+        /// Post-evaluation paths of mappings whose `<<` merge slots were deleted (`del(.y["<<"])`,
+        /// #8721), so the CLI presentation pass clears their merge records even when every merged
+        /// key had a local override.
+        cleared_merges: Vec<Vec<OwnedValue>>,
     }
 
     impl AliasTable {
@@ -2095,6 +2099,7 @@ pub mod alias_identity {
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
                 rebased: false,
+                cleared_merges: Vec::new(),
             }
         }
 
@@ -2263,11 +2268,24 @@ pub mod alias_identity {
                 });
             }
             super::refresh_merged_members(post, &new_mappings, &mut new_merged);
+            let mut new_cleared: Vec<Vec<OwnedValue>> = self
+                .cleared_merges
+                .iter()
+                .filter_map(|p| rebase_path(p, ops))
+                .collect();
+            for c in cleared_containers {
+                if let Some(rebased) = rebase_path(c, ops) {
+                    if !new_cleared.iter().any(|existing| existing == &rebased) {
+                        new_cleared.push(rebased);
+                    }
+                }
+            }
             let mut table = Self::from_groups(new_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
             table.wrote.set(true);
             table.rebased = true;
+            table.cleared_merges = new_cleared;
             table
         }
 
@@ -2419,6 +2437,20 @@ pub mod alias_identity {
     pub fn was_rebased() -> bool {
         HAS_TABLE.with(std::cell::Cell::get)
             && TABLE.with(|t| t.borrow().as_ref().is_some_and(|table| table.rebased))
+    }
+
+    /// Post-evaluation paths of mappings whose `<<` merge slots were deleted (`del(.y["<<"])`,
+    /// #8721).
+    pub fn cleared_merges() -> Vec<Vec<OwnedValue>> {
+        if !HAS_TABLE.with(std::cell::Cell::get) {
+            return Vec::new();
+        }
+        TABLE.with(|t| {
+            t.borrow()
+                .as_ref()
+                .map(|table| table.cleared_merges.clone())
+                .unwrap_or_default()
+        })
     }
 
     /// Zero-cost for `JqSemantics` (`S::TAG != EvalTag::Yq` folds away every check and `Drop`),
@@ -4231,6 +4263,11 @@ pub mod alias_identity {
     /// Always `false`: no table can be installed without `std`.
     pub fn active() -> bool {
         false
+    }
+
+    /// Always empty without `std`.
+    pub fn cleared_merges() -> Vec<Vec<OwnedValue>> {
+        Vec::new()
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -53388,6 +53425,7 @@ fn eval_meta_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         MetaSlot::LineComment
         | MetaSlot::Style
         | MetaSlot::Anchor
+        | MetaSlot::Explode
         | MetaSlot::Alias
         | MetaSlot::HeadComment
         | MetaSlot::FootComment

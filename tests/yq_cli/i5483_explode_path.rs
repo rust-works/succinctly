@@ -98,13 +98,14 @@ fn test_explode_of_a_path_writes_no_alias_it_cannot_read_back_5483() -> Result<(
 }
 
 #[test]
-fn test_explode_of_a_path_expands_merges_outside_it_too_5483() -> Result<()> {
-    // yq's `explode(.n)` keeps `m`'s `!!merge <<: *x`; a write expands every merge in the document.
+fn test_explode_of_a_path_keeps_merges_outside_it_5483() -> Result<()> {
+    // yq's `explode(.n)` expands `n` and keeps unrelated `m`'s `!!merge <<: *x` (#8721).
     let doc = "a: &x {p: 1}\nm:\n  <<: *x\n  q: 2\nn: *x\n";
     let (out, code) = run_yq_stdin("explode(.n)", doc, &[])?;
     assert_eq!(code, 0);
-    assert!(out.contains("m:\n  p: 1\n  q: 2\n"), "{out}");
+    assert!(out.contains("m:\n  !!merge <<: *x\n  q: 2\n"), "{out}");
     assert!(out.contains("a: &x {p: 1}\n"), "{out}");
+    assert!(out.contains("n:\n  p: 1\n"), "{out}");
     Ok(())
 }
 
