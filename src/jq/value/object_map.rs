@@ -1514,6 +1514,13 @@ impl<V: Teardown> FromIterator<(String, V)> for ObjectMapOf<V> {
 }
 
 impl<V: Teardown + Clone> ObjectMapOf<V> {
+    /// Reserve capacity for `additional` more fields without dropping repeated-key shadows.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn reserve(&mut self, additional: usize) {
+        map_mut(&mut self.map).reserve(additional);
+    }
+
     /// Merge all collapsed entries of `other` into `self`, pre-sizing (and
     /// pre-promoting `Small -> Large` when needed) and preserving promoted
     /// [`SharableString`] key sharing without cloning keys to owned `String`s.
