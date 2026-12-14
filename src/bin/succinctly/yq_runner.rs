@@ -21529,6 +21529,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 if first_holds_selected_doc {
                     if check_inplace_yaml_readback
                         && eval_all_outcome.emitted_string
+                        && !(args.no_doc && several_documents)
                         && !output.is_empty()
                         && YamlIndex::build_yq(&output).is_err()
                     {
@@ -22178,290 +22179,302 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // considered" apart from "the buffer merely has some bytes in
             // it" — see the guard's own comment for why that distinction
             // matters.
-            let (mut output_buffer, any_real_output, emitted_string, dom_doc_results) =
-                if can_inplace_fast_path {
-                    let mut output_buffer = Vec::new();
-                    // M2 streaming fast path (#478): stream cursor results
-                    // directly into this file's buffer, skipping the OwnedValue
-                    // DOM (and its IndexMap, which cannot represent duplicate
-                    // mapping keys) the same way the stdout M2 path above does.
-                    //
-                    // #2276: no `mark_json_sourced()` call here anymore --
-                    // `can_inplace_fast_path` now requires `!any_input_is_json`
-                    // (see its own doc comment), so `format` is never `Json`
-                    // for any file reaching this branch.
-                    let mut index = build_yq_source_with_controls(
-                        &input_bytes,
-                        had_bom,
-                        !glue_leading_marker_for(args.eval_all, file_index),
-                    )
-                    .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
-                    index.render_merges_through_aliases_only(); // #4987, see the stdin site
-                    note_synthesized_empty(&mut index); // #5008
-                    let root = index.root(&input_bytes);
+            let (
+                mut output_buffer,
+                any_real_output,
+                emitted_string,
+                file_is_multi_doc,
+                dom_doc_results,
+            ) = if can_inplace_fast_path {
+                let mut output_buffer = Vec::new();
+                let mut docs_with_output: usize = 0;
+                // M2 streaming fast path (#478): stream cursor results
+                // directly into this file's buffer, skipping the OwnedValue
+                // DOM (and its IndexMap, which cannot represent duplicate
+                // mapping keys) the same way the stdout M2 path above does.
+                //
+                // #2276: no `mark_json_sourced()` call here anymore --
+                // `can_inplace_fast_path` now requires `!any_input_is_json`
+                // (see its own doc comment), so `format` is never `Json`
+                // for any file reaching this branch.
+                let mut index = build_yq_source_with_controls(
+                    &input_bytes,
+                    had_bom,
+                    !glue_leading_marker_for(args.eval_all, file_index),
+                )
+                .map_err(|e| anyhow::anyhow!("YAML parse error in {file_path}: {e}"))?;
+                index.render_merges_through_aliases_only(); // #4987, see the stdin site
+                note_synthesized_empty(&mut index); // #5008
+                let root = index.root(&input_bytes);
 
-                    {
-                        let mut buf_writer = BufWriter::new(&mut output_buffer);
-                        // `---` separators start fresh per file, unlike the
-                        // stdout path where they persist across all input files.
-                        let mut yaml_doc_streamed = false;
+                {
+                    let mut buf_writer = BufWriter::new(&mut output_buffer);
+                    // `---` separators start fresh per file, unlike the
+                    // stdout path where they persist across all input files.
+                    let mut yaml_doc_streamed = false;
 
-                        match root.value() {
-                            YamlValue::Sequence(mut docs) => {
-                                while let Some((cursor, rest)) = docs.uncons_cursor() {
-                                    let should_process = args
-                                        .document
-                                        .map_or(true, |target| global_doc_index == target);
-                                    // Counted before the breaks below, so a halted document is this
-                                    // file's for the `--doc` check at the write-back (#8172).
-                                    global_doc_index += 1;
-                                    if should_process {
-                                        stream_cursor!(
-                                            cursor,
-                                            &mut buf_writer,
-                                            can_inplace_yaml_fast_path,
-                                            &mut yaml_doc_streamed,
-                                            false,
-                                            output_config
-                                        );
-                                        // halt/halt_error (#791): matches the DOM
-                                        // `--inplace` branch below — stop
-                                        // streaming further documents into this
-                                        // file, but still let the shared
-                                        // write-back-then-break-'inplace_files
-                                        // logic after this `if`/`else` run, so
-                                        // the prefix already streamed is still
-                                        // committed to disk.
-                                        if sink.halted().is_some() {
-                                            break;
-                                        }
-                                        // #1615: same reasoning as the halt break
-                                        // above. Once a document has been cut off
-                                        // mid-value there is no newline to close
-                                        // it, so continuing would weld the next
-                                        // document's `---` onto the truncated
-                                        // line. The buffer is discarded by the
-                                        // write-back guard either way; stopping
-                                        // keeps it from growing a fabricated
-                                        // value first.
-                                        if stream_truncated.get() {
-                                            break;
-                                        }
-                                    }
-                                    docs = rest;
-                                }
-                            }
-                            _ => {
-                                // Single document case. See the stdout M2 path's
-                                // identical fallback above: the root cursor
-                                // always reports the virtual document sequence,
-                                // so real documents go through the Sequence arm.
+                    match root.value() {
+                        YamlValue::Sequence(mut docs) => {
+                            while let Some((cursor, rest)) = docs.uncons_cursor() {
                                 let should_process = args
                                     .document
                                     .map_or(true, |target| global_doc_index == target);
+                                // Counted before the breaks below, so a halted document is this
+                                // file's for the `--doc` check at the write-back (#8172).
+                                global_doc_index += 1;
                                 if should_process {
-                                    if is_identity {
-                                        // #1615: a bare `map_err(|_| "Write
-                                        // error")` here would collapse a `Decode`
-                                        // into exactly the message-less error
-                                        // `StreamFailure` exists to escape -- and
-                                        // would leave `sink` unmarked, so the
-                                        // write-back guard above would still
-                                        // commit the truncated buffer.
-                                        let streamed = if can_inplace_yaml_fast_path {
-                                            root.stream_yaml_document(
-                                                &mut FmtWriter(&mut buf_writer),
-                                                yaml_indent,
-                                                sort_keys,
-                                            )
-                                        } else {
-                                            json_ascii!(
-                                                output_config.ascii_output,
-                                                &mut FmtWriter(&mut buf_writer),
-                                                |out| root.stream_json_document(
-                                                    out,
-                                                    json_indent,
-                                                    sort_keys
-                                                )
-                                            )
-                                        };
-                                        match streamed {
-                                            Ok(()) => {}
-                                            Err(StreamFailure::Decode(e)) => {
-                                                report_stream_decode_failure(&mut sink, &e);
-                                            }
-                                            Err(StreamFailure::Fmt) => {
-                                                anyhow::bail!("Write error")
-                                            }
-                                        }
-                                        write_terminator(&mut buf_writer, &output_config)?;
-                                        // patchcov: coverage tolerate reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (documented above, verified in d4c03a6ca); only the formatting changed when `is_falsy()` dropped its `JsonConvention` parameter (#3222)"
-                                        if args.exit_status {
-                                            any_truthy |=
-                                                root.first_child().is_some_and(|c| !c.is_falsy());
-                                        }
-                                        // patchcov: coverage end
-                                    } else if let Some(doc_cursor) = root.first_child() {
-                                        stream_cursor!(
-                                            doc_cursor,
-                                            &mut buf_writer,
-                                            can_inplace_yaml_fast_path,
-                                            &mut yaml_doc_streamed,
-                                            false,
-                                            output_config
-                                        );
+                                    let bytes_before =
+                                        buf_writer.get_ref().len() + buf_writer.buffer().len();
+                                    stream_cursor!(
+                                        cursor,
+                                        &mut buf_writer,
+                                        can_inplace_yaml_fast_path,
+                                        &mut yaml_doc_streamed,
+                                        false,
+                                        output_config
+                                    );
+                                    if buf_writer.get_ref().len() + buf_writer.buffer().len()
+                                        > bytes_before
+                                    {
+                                        docs_with_output += 1;
+                                    }
+                                    // halt/halt_error (#791): matches the DOM
+                                    // `--inplace` branch below — stop
+                                    // streaming further documents into this
+                                    // file, but still let the shared
+                                    // write-back-then-break-'inplace_files
+                                    // logic after this `if`/`else` run, so
+                                    // the prefix already streamed is still
+                                    // committed to disk.
+                                    if sink.halted().is_some() {
+                                        break;
+                                    }
+                                    // #1615: same reasoning as the halt break
+                                    // above. Once a document has been cut off
+                                    // mid-value there is no newline to close
+                                    // it, so continuing would weld the next
+                                    // document's `---` onto the truncated
+                                    // line. The buffer is discarded by the
+                                    // write-back guard either way; stopping
+                                    // keeps it from growing a fabricated
+                                    // value first.
+                                    if stream_truncated.get() {
+                                        break;
                                     }
                                 }
-                                global_doc_index += 1;
+                                docs = rest;
                             }
                         }
-                        buf_writer.flush()?;
-                    }
-                    // This branch never pre-writes speculative separator/fence
-                    // bytes (front matter forces the DOM branch below, and its
-                    // own `---` separators are only emitted after a document has
-                    // actually streamed real content), so the buffer's emptiness
-                    // already reflects whether any real output happened.
-                    let any_real_output = !output_buffer.is_empty();
-                    (
-                        output_buffer,
-                        any_real_output,
-                        stream_emitted_string.get(),
-                        None,
-                    )
-                } else {
-                    // Two routes to the same `Vec<Vec<ResultWithComments>>`,
-                    // picked by the file's *resolved* format (#1349).
-                    //
-                    // A YAML-sourced file goes through
-                    // `evaluate_yaml_direct_filtered`, the cursor-native
-                    // evaluator the stdout path has always used, so `--inplace`
-                    // finally preserves what every other route does: comments,
-                    // flow style, anchor marks, and #711's alias value sync.
-                    // Before this, `-i '.a = 99'` on `a: &x 1\nb: *x` wrote
-                    // `b: 1` where the identical query on stdout wrote `b: *x` --
-                    // the same filter silently producing a different *value*
-                    // depending on whether it edited the file or printed it.
-                    //
-                    // JSON-sourced files deliberately stay on the materializing
-                    // `parse_input_m2_parity` route. `evaluate_yaml_direct_filtered`
-                    // builds a `YamlIndex`, which accepts `[1,]` as a YAML flow
-                    // sequence, so rerouting them would reopen exactly the hole
-                    // #2276 closed (see
-                    // `test_yq_inplace_fast_path_rejects_trailing_comma_leaves_file_untouched_2276`).
-                    // JSON carries no comments, anchors or block style, so it
-                    // gives up nothing by staying put.
-                    let (doc_results, is_multi_doc) = if format == InputFormat::Json {
-                        // #2276: `parse_input_m2_parity`, not plain `parse_input`
-                        // -- this is `--inplace`'s own DOM fallback, reached
-                        // exactly when its M2 fast path declines JSON-sourced
-                        // input.
-                        let inputs = parse_input_m2_parity(&input_bytes, format, had_bom)?;
-                        // Count matching docs for multi-doc separator logic
-                        let matching_docs: usize = if let Some(target_doc) = args.document {
-                            usize::from(
-                                (global_doc_index..global_doc_index + inputs.len())
-                                    .contains(&target_doc),
-                            )
-                        } else {
-                            inputs.len()
-                        };
-                        let mut collected = Vec::new();
-                        for (local_idx, input) in inputs.iter().enumerate() {
-                            let current_doc_index = global_doc_index + local_idx;
-                            // Apply --doc filter if specified
-                            if let Some(target_doc) = args.document {
-                                if current_doc_index != target_doc {
-                                    continue;
+                        _ => {
+                            // Single document case. See the stdout M2 path's
+                            // identical fallback above: the root cursor
+                            // always reports the virtual document sequence,
+                            // so real documents go through the Sequence arm.
+                            let should_process = args
+                                .document
+                                .map_or(true, |target| global_doc_index == target);
+                            if should_process {
+                                if is_identity {
+                                    // #1615: a bare `map_err(|_| "Write
+                                    // error")` here would collapse a `Decode`
+                                    // into exactly the message-less error
+                                    // `StreamFailure` exists to escape -- and
+                                    // would leave `sink` unmarked, so the
+                                    // write-back guard above would still
+                                    // commit the truncated buffer.
+                                    let streamed = if can_inplace_yaml_fast_path {
+                                        root.stream_yaml_document(
+                                            &mut FmtWriter(&mut buf_writer),
+                                            yaml_indent,
+                                            sort_keys,
+                                        )
+                                    } else {
+                                        json_ascii!(
+                                            output_config.ascii_output,
+                                            &mut FmtWriter(&mut buf_writer),
+                                            |out| root.stream_json_document(
+                                                out,
+                                                json_indent,
+                                                sort_keys
+                                            )
+                                        )
+                                    };
+                                    match streamed {
+                                        Ok(()) => {}
+                                        Err(StreamFailure::Decode(e)) => {
+                                            report_stream_decode_failure(&mut sink, &e);
+                                        }
+                                        Err(StreamFailure::Fmt) => {
+                                            anyhow::bail!("Write error")
+                                        }
+                                    }
+                                    write_terminator(&mut buf_writer, &output_config)?;
+                                    // patchcov: coverage tolerate reason="unreachable: this whole `_ =>` arm is dead code -- `root.value()` always reports the virtual document sequence, so single-document YAML never falls through here (documented above, verified in d4c03a6ca); only the formatting changed when `is_falsy()` dropped its `JsonConvention` parameter (#3222)"
+                                    if args.exit_status {
+                                        any_truthy |=
+                                            root.first_child().is_some_and(|c| !c.is_falsy());
+                                    }
+                                    // patchcov: coverage end
+                                } else if let Some(doc_cursor) = root.first_child() {
+                                    stream_cursor!(
+                                        doc_cursor,
+                                        &mut buf_writer,
+                                        can_inplace_yaml_fast_path,
+                                        &mut yaml_doc_streamed,
+                                        false,
+                                        output_config
+                                    );
                                 }
                             }
-                            let results = evaluate_input(input, &program.expr, &mut sink)?;
-                            // A JSON-sourced result has no presentation to carry:
-                            // the empty tree is exactly what `output_value`
-                            // received here before #1349.
-                            collected.push(
-                                results
-                                    .into_iter()
-                                    .map(|v| (v, CommentTree::empty()))
-                                    .collect::<Vec<ResultWithComments>>(),
-                            );
-                            // halt/halt_error (#791): evaluate no further
-                            // documents in this file. `evaluate_yaml_direct_filtered`
-                            // makes the same check internally for the YAML arm.
-                            if sink.halted().is_some() {
-                                break;
+                            global_doc_index += 1;
+                        }
+                    }
+                    buf_writer.flush()?;
+                }
+                // This branch never pre-writes speculative separator/fence
+                // bytes (front matter forces the DOM branch below, and its
+                // own `---` separators are only emitted after a document has
+                // actually streamed real content), so the buffer's emptiness
+                // already reflects whether any real output happened.
+                let any_real_output = !output_buffer.is_empty();
+                (
+                    output_buffer,
+                    any_real_output,
+                    stream_emitted_string.get(),
+                    docs_with_output > 1,
+                    None,
+                )
+            } else {
+                // Two routes to the same `Vec<Vec<ResultWithComments>>`,
+                // picked by the file's *resolved* format (#1349).
+                //
+                // A YAML-sourced file goes through
+                // `evaluate_yaml_direct_filtered`, the cursor-native
+                // evaluator the stdout path has always used, so `--inplace`
+                // finally preserves what every other route does: comments,
+                // flow style, anchor marks, and #711's alias value sync.
+                // Before this, `-i '.a = 99'` on `a: &x 1\nb: *x` wrote
+                // `b: 1` where the identical query on stdout wrote `b: *x` --
+                // the same filter silently producing a different *value*
+                // depending on whether it edited the file or printed it.
+                //
+                // JSON-sourced files deliberately stay on the materializing
+                // `parse_input_m2_parity` route. `evaluate_yaml_direct_filtered`
+                // builds a `YamlIndex`, which accepts `[1,]` as a YAML flow
+                // sequence, so rerouting them would reopen exactly the hole
+                // #2276 closed (see
+                // `test_yq_inplace_fast_path_rejects_trailing_comma_leaves_file_untouched_2276`).
+                // JSON carries no comments, anchors or block style, so it
+                // gives up nothing by staying put.
+                let (doc_results, is_multi_doc) = if format == InputFormat::Json {
+                    // #2276: `parse_input_m2_parity`, not plain `parse_input`
+                    // -- this is `--inplace`'s own DOM fallback, reached
+                    // exactly when its M2 fast path declines JSON-sourced
+                    // input.
+                    let inputs = parse_input_m2_parity(&input_bytes, format, had_bom)?;
+                    // Count matching docs for multi-doc separator logic
+                    let matching_docs: usize = if let Some(target_doc) = args.document {
+                        usize::from(
+                            (global_doc_index..global_doc_index + inputs.len())
+                                .contains(&target_doc),
+                        )
+                    } else {
+                        inputs.len()
+                    };
+                    let mut collected = Vec::new();
+                    for (local_idx, input) in inputs.iter().enumerate() {
+                        let current_doc_index = global_doc_index + local_idx;
+                        // Apply --doc filter if specified
+                        if let Some(target_doc) = args.document {
+                            if current_doc_index != target_doc {
+                                continue;
                             }
                         }
-                        global_doc_index += inputs.len();
-                        (collected, matching_docs > 1)
-                    } else {
-                        // #1749's colliding-key guard. Since #2519 the
-                        // cursor-native evaluator raises on a complex-key
-                        // collision itself wherever it materializes the
-                        // mapping; this walk covers the filters that merge the
-                        // keys *before* any display-keyed map exists
-                        // (`to_entries | from_entries`) -- see the function's
-                        // own doc comment.
-                        //
-                        // Keys only, no values: the cursor-native route
-                        // materializes each result itself and raises any
-                        // value-level decode error on its own, so this walk has
-                        // nothing to add there. An earlier cut reused
-                        // `parse_input_m2_parity` for this instead and paid a
-                        // second full materialization of the document for it --
-                        // 2.1x slower and 2.9x peak RSS on a 5 MB file.
-                        validate_yaml_display_keys(&input_bytes, had_bom)?;
+                        let results = evaluate_input(input, &program.expr, &mut sink)?;
+                        // A JSON-sourced result has no presentation to carry:
+                        // the empty tree is exactly what `output_value`
+                        // received here before #1349.
+                        collected.push(
+                            results
+                                .into_iter()
+                                .map(|v| (v, CommentTree::empty()))
+                                .collect::<Vec<ResultWithComments>>(),
+                        );
+                        // halt/halt_error (#791): evaluate no further
+                        // documents in this file. `evaluate_yaml_direct_filtered`
+                        // makes the same check internally for the YAML arm.
+                        if sink.halted().is_some() {
+                            break;
+                        }
+                    }
+                    global_doc_index += inputs.len();
+                    (collected, matching_docs > 1)
+                } else {
+                    // #1749's colliding-key guard. Since #2519 the
+                    // cursor-native evaluator raises on a complex-key
+                    // collision itself wherever it materializes the
+                    // mapping; this walk covers the filters that merge the
+                    // keys *before* any display-keyed map exists
+                    // (`to_entries | from_entries`) -- see the function's
+                    // own doc comment.
+                    //
+                    // Keys only, no values: the cursor-native route
+                    // materializes each result itself and raises any
+                    // value-level decode error on its own, so this walk has
+                    // nothing to add there. An earlier cut reused
+                    // `parse_input_m2_parity` for this instead and paid a
+                    // second full materialization of the document for it --
+                    // 2.1x slower and 2.9x peak RSS on a 5 MB file.
+                    validate_yaml_display_keys(&input_bytes, had_bom)?;
 
-                        let (collected, num_docs) = evaluate_yaml_direct_filtered(
-                            &input_bytes,
-                            &program.expr,
-                            // `doc_filter`'s `(target, global_offset)` is exactly
-                            // the `--doc` arithmetic the JSON arm above does by
-                            // hand.
-                            args.document.map(|target| (target, global_doc_index)),
-                            &mut sink,
-                            DirectEvalOptions {
-                                need_comments: output_config.output_format == OutputFormat::Yaml,
-                                strip_style: args.pretty_print,
-                                sort_keys: output_config.sort_keys,
-                                mark_json_sourced: false,
-                                stop_at_error: false,
-                                after_bom: had_bom,
-                                controls_no_head: !glue_leading_marker_for(
-                                    args.eval_all,
-                                    file_index,
-                                ),
-                            },
-                        )?;
-                        global_doc_index += num_docs;
-                        // Documents that produced no results are dropped by
-                        // `evaluate_yaml_direct_filtered`, so this counts
-                        // documents that will actually emit -- the same measure
-                        // the stdout DOM path uses for its own separators.
-                        let is_multi_doc = collected.len() > 1;
-                        (collected, is_multi_doc)
-                    };
-
-                    // `--front-matter=process`: the opening `---` is part of the text read, and the
-                    // closing line + body are appended after the readback check below (#6910, #8520).
-                    let outcome = render_inplace_doc_results(
-                        &doc_results,
-                        &InplaceDocRender {
-                            is_multi_doc,
-                            has_split_doc,
-                            has_front_matter_body: front_matter_body.is_some(),
-                            output_config: &output_config,
-                            args_output_format_is_yaml: args.output_format == OutputFormat::Yaml,
+                    let (collected, num_docs) = evaluate_yaml_direct_filtered(
+                        &input_bytes,
+                        &program.expr,
+                        // `doc_filter`'s `(target, global_offset)` is exactly
+                        // the `--doc` arithmetic the JSON arm above does by
+                        // hand.
+                        args.document.map(|target| (target, global_doc_index)),
+                        &mut sink,
+                        DirectEvalOptions {
+                            need_comments: output_config.output_format == OutputFormat::Yaml,
+                            strip_style: args.pretty_print,
+                            sort_keys: output_config.sort_keys,
+                            mark_json_sourced: false,
+                            stop_at_error: false,
+                            after_bom: had_bom,
+                            controls_no_head: !glue_leading_marker_for(args.eval_all, file_index),
                         },
                     )?;
-                    any_truthy |= outcome.any_truthy;
-                    (
-                        outcome.buffer,
-                        outcome.any_real_output,
-                        outcome.emitted_string,
-                        Some((doc_results, is_multi_doc)),
-                    )
+                    global_doc_index += num_docs;
+                    // Documents that produced no results are dropped by
+                    // `evaluate_yaml_direct_filtered`, so this counts
+                    // documents that will actually emit -- the same measure
+                    // the stdout DOM path uses for its own separators.
+                    let is_multi_doc = collected.len() > 1;
+                    (collected, is_multi_doc)
                 };
+
+                // `--front-matter=process`: the opening `---` is part of the text read, and the
+                // closing line + body are appended after the readback check below (#6910, #8520).
+                let outcome = render_inplace_doc_results(
+                    &doc_results,
+                    &InplaceDocRender {
+                        is_multi_doc,
+                        has_split_doc,
+                        has_front_matter_body: front_matter_body.is_some(),
+                        output_config: &output_config,
+                        args_output_format_is_yaml: args.output_format == OutputFormat::Yaml,
+                    },
+                )?;
+                any_truthy |= outcome.any_truthy;
+                (
+                    outcome.buffer,
+                    outcome.any_real_output,
+                    outcome.emitted_string,
+                    is_multi_doc,
+                    Some((doc_results, is_multi_doc)),
+                )
+            };
 
             // #8172: a file holding no document `--doc` selects keeps its bytes.
             let holds_selected_doc = args.document.map_or(true, |target| {
@@ -22478,6 +22491,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if check_inplace_yaml_readback
                 && emitted_string
                 && will_hold_back
+                && !(args.no_doc && file_is_multi_doc)
                 && !output_buffer.is_empty()
                 && YamlIndex::build_yq(&output_buffer).is_err()
             {
@@ -27618,28 +27632,28 @@ mod tests {
             cursors.push(cursor);
             docs = rest;
         }
+        type R<'a> = GenericResult<YamlValue<'a, Vec<u64>>>;
         let expected = [false, false, false, false, false, true, true];
         assert_eq!(cursors.len(), expected.len());
         for (cursor, want) in cursors.iter().zip(expected) {
             assert_eq!(document_value_is_string(&cursor.value()), want);
             assert_eq!(
-                generic_result_has_top_level_string(&GenericResult::One(cursor.value())),
+                generic_result_has_top_level_string(&R::One(cursor.value())),
                 want
             );
             assert_eq!(
-                generic_result_has_top_level_string(&GenericResult::OneCursor(*cursor)),
+                generic_result_has_top_level_string(&R::OneCursor(*cursor)),
                 want
             );
             assert_eq!(
-                generic_result_has_top_level_string(&GenericResult::Many(vec![cursor.value()])),
+                generic_result_has_top_level_string(&R::Many(vec![cursor.value()])),
                 want
             );
             assert_eq!(
-                generic_result_has_top_level_string(&GenericResult::ManyCursor(vec![*cursor])),
+                generic_result_has_top_level_string(&R::ManyCursor(vec![*cursor])),
                 want
             );
         }
-        type R<'a> = GenericResult<YamlValue<'a, Vec<u64>>>;
         assert!(generic_result_has_top_level_string(&R::Owned(
             OwnedValue::String("x".into())
         )));

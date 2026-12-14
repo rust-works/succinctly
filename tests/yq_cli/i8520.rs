@@ -273,13 +273,9 @@ fn eval_all_inplace_quotes_or_refuses_unreadable_strings_8520() -> Result<()> {
     let dir = TempDir::new()?;
 
     // Multi-file `ea -i` writes quoted YAML into the first file and leaves the second untouched.
-    let f1 = write_file(&dir, "ea1.yaml", b"a: [&e0 1, *e0]\n")?;
+    let f1 = write_file(&dir, "ea1.yaml", b"a: |\n  *e0\n")?;
     let f2 = write_file(&dir, "ea2.yaml", b"b: 2\n")?;
-    let (_, stderr, code) = run_yq_files(
-        "select(fi == 0) | .a[1] | to_yaml",
-        &[&f1, &f2],
-        &["ea", "-i"],
-    )?;
+    let (_, stderr, code) = run_yq_files("select(fi == 0) | .a", &[&f1, &f2], &["ea", "-i"])?;
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(std::fs::read_to_string(&f1)?, "|\n  *e0\n");
     assert_eq!(read_back_json(&f1)?, "\"*e0\\n\"\n");
@@ -309,14 +305,12 @@ fn eval_all_inplace_quotes_or_refuses_unreadable_strings_8520() -> Result<()> {
     assert!(stderr.contains("--unwrapScalar=false"), "{stderr:?}");
     assert_eq!(std::fs::read_to_string(&bad)?, bad_input);
 
-    // Multi-file `ea -i -N` whose re-rendered output still fails (list route) refuses untouched.
-    let bad1 = write_file(&dir, "ea_bad1.yaml", bad_input.as_bytes())?;
-    let bad2 = write_file(&dir, "ea_bad2.yaml", b"a: []\n")?;
-    let (_, stderr, code) = run_yq_files(".a[]", &[&bad1, &bad2], &["ea", "-i", "-N"])?;
+    // Single-file `ea -i` on the list route whose re-rendered output still fails refuses untouched.
+    let bad_list = write_file(&dir, "ea_bad_list.yaml", b"a: 1\n")?;
+    let (_, stderr, code) = run_yq_files("\"a: 1\", \"- x\"", &[&bad_list], &["ea", "-i"])?;
     assert_ne!(code, 0);
     assert!(stderr.contains("--unwrapScalar=false"), "{stderr:?}");
-    assert_eq!(std::fs::read_to_string(&bad1)?, bad_input);
-    assert_eq!(std::fs::read_to_string(&bad2)?, "a: []\n");
+    assert_eq!(std::fs::read_to_string(&bad_list)?, "a: 1\n");
     Ok(())
 }
 
@@ -454,6 +448,19 @@ fn format_gating_json_in_yaml_out_vs_other_formats_8520() -> Result<()> {
     let (_, stderr, code) = run_yq_files(".a", &[&nul], &["-0", "-i"])?;
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(std::fs::read(&nul)?, b"hello\0");
+
+    // `-i -N` on a single-document file still quotes an unreadable top-level string, whereas
+    // `-i -N` over multiple documents respects the explicit separator suppression (`#8178`).
+    let no_doc_single = write_file(&dir, "no_doc_single.yaml", b"---\na: 1\n")?;
+    let (_, stderr, code) = run_yq_files("\"*e0\"", &[&no_doc_single], &["-i", "-N"])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(&no_doc_single)?, "'*e0'\n");
+    assert_eq!(read_back_json(&no_doc_single)?, "\"*e0\"\n");
+
+    let no_doc_multi = write_file(&dir, "no_doc_multi.yaml", b"a: 1\n---\nt\n")?;
+    let (_, stderr, code) = run_yq_files(".", &[&no_doc_multi], &["-i", "-N"])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(&no_doc_multi)?, "a: 1\nt\n");
     Ok(())
 }
 
