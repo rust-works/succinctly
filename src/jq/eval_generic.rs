@@ -33017,7 +33017,7 @@ fn resolved_key_expr(value: OwnedValue) -> Expr {
         OwnedValue::Int(n) => Expr::Literal(Literal::Int(n)),
         OwnedValue::Float(f) => Expr::Literal(Literal::Float(f)),
         OwnedValue::NumberLiteral(repr, text) => {
-            Expr::Literal(Literal::NumberLiteral(repr, text.as_str().to_string()))
+            Expr::Literal(Literal::NumberLiteral(repr, String::from(&*text)))
         }
         OwnedValue::String(s) => Expr::Literal(Literal::String(s)),
         other => Expr::TrackedVar(Rc::new(Tracked {
