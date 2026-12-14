@@ -10,14 +10,15 @@ use std::rc::Rc;
 // Aliased: this module already has an `escape_json_body` of its own, which
 // picks *which* convention to use; the library's runs a chosen writer.
 use succinctly::jq::document::JsonConvention;
+#[cfg(test)]
+use succinctly::jq::escape::escape_json_body as run_escaper;
 use succinctly::jq::escape::{
-    escape_json_body as run_escaper, write_json_body_jq, write_json_body_jq_ascii,
-    write_json_body_yq, write_json_body_yq_ascii,
+    write_json_body_jq, write_json_body_jq_ascii, write_json_body_yq, write_json_body_yq_ascii,
 };
 use succinctly::jq::{
-    assert_value_tree_depth, format_number_jq_compat, jq_bare_float_display,
-    nonfinite_display_string, EvalError, JqSemantics, JqValue, NumberRepr, OwnedValue, StreamError,
-    JQ_MAX_PRINT_DEPTH, SKIPPED_TOO_DEEP,
+    assert_value_tree_depth, format_i64_bytes, format_number_jq_compat, is_jq_canonical_number,
+    nonfinite_display_string, write_jq_bare_float, EvalError, JqSemantics, JqValue, NumberRepr,
+    OwnedValue, StreamError, JQ_MAX_PRINT_DEPTH, SKIPPED_TOO_DEEP,
 };
 pub use succinctly::yaml::format_float_yq;
 
@@ -778,6 +779,7 @@ pub fn print_build_configuration(tool: &str) {
 /// Returns the escaped body without surrounding quotes; callers add them. The
 /// escaping itself lives in `succinctly::jq::escape`, the one place either
 /// convention is defined — see `write_json_body_jq` for the full table.
+#[cfg(test)]
 pub fn escape_json_string(s: &str) -> String {
     run_escaper(write_json_body_jq, s)
 }
@@ -785,6 +787,7 @@ pub fn escape_json_string(s: &str) -> String {
 /// [`escape_json_string`], also escaping non-ASCII as \uXXXX — jq's `-a` mode.
 ///
 /// Returns the escaped body without surrounding quotes; callers add them.
+#[cfg(test)]
 pub fn escape_json_string_ascii(s: &str) -> String {
     run_escaper(write_json_body_jq_ascii, s)
 }
@@ -796,6 +799,7 @@ pub fn escape_json_string_ascii(s: &str) -> String {
 /// [`escape_json_string`] (jq style), backspace/form-feed stay as
 /// `\u0008`/`\u000c` (not `\b`/`\f`), and DEL (`0x7f`) plus the C1 controls
 /// (`0x80..=0x9f`) are emitted raw. Returns the body without surrounding quotes.
+#[cfg(test)]
 pub fn escape_json_string_yq(s: &str) -> String {
     run_escaper(write_json_body_yq, s)
 }
@@ -804,6 +808,7 @@ pub fn escape_json_string_yq(s: &str) -> String {
 /// non-ASCII as `\uXXXX`, for yq's ASCII output mode.
 ///
 /// Returns the escaped body without surrounding quotes; callers add them.
+#[cfg(test)]
 pub fn escape_json_string_ascii_yq(s: &str) -> String {
     run_escaper(write_json_body_yq_ascii, s)
 }
@@ -995,18 +1000,16 @@ impl SkippedKind {
     }
 }
 
-/// Escape a JSON string body per the opts' control-escape style and ASCII mode.
-fn escape_json_body(s: &str, opts: &JsonFormatOpts) -> String {
-    // The escape table is a *mode* rule, independent of the
-    // preserve-vs-reformat axis — that independence is exactly what #2209
-    // fixed, and `uses_jq_escape_table()` is the single place it is decided
-    // (`JqPreserveInput` preserves numbers but still escapes like jq).
-    match (opts.convention.uses_jq_escape_table(), opts.ascii) {
-        (true, false) => escape_json_string(s),
-        (true, true) => escape_json_string_ascii(s),
-        (false, false) => escape_json_string_yq(s),
-        (false, true) => escape_json_string_ascii_yq(s),
-    }
+/// Write an escaped JSON string body directly into `out` per the opts'
+/// control-escape style and ASCII mode (zero intermediate `String`).
+#[inline]
+fn write_json_body_into(out: &mut String, s: &str, opts: &JsonFormatOpts) {
+    let _ = match (opts.convention.uses_jq_escape_table(), opts.ascii) {
+        (true, false) => write_json_body_jq(out, s),
+        (true, true) => write_json_body_jq_ascii(out, s),
+        (false, false) => write_json_body_yq(out, s),
+        (false, true) => write_json_body_yq_ascii(out, s),
+    };
 }
 
 /// A JSON-sourced float's yq-mode display: `format_float_yq` -- shortest digits,
@@ -1092,26 +1095,38 @@ fn write_json_impl(out: &mut String, value: &OwnedValue, opts: &JsonFormatOpts, 
                 out.push_str("{}");
                 return;
             }
-            let mut entries: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
-            if opts.sort_keys {
-                crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
-            }
             out.push('{');
-            for (i, (k, v)) in entries.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+            let key_sep = if compact { "\":" } else { "\": " };
+            if opts.sort_keys {
+                let mut entries: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+                crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
+                for (i, (k, v)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !compact {
+                        out.push('\n');
+                        push_indent(out, level + 1);
+                    }
+                    out.push('"');
+                    write_json_body_into(out, k, opts);
+                    out.push_str(key_sep);
+                    write_json_impl(out, v, opts, level + 1);
                 }
-                if !compact {
-                    out.push('\n');
-                    push_indent(out, level + 1);
+            } else {
+                for (i, (k, v)) in obj.occurrences().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !compact {
+                        out.push('\n');
+                        push_indent(out, level + 1);
+                    }
+                    out.push('"');
+                    write_json_body_into(out, k, opts);
+                    out.push_str(key_sep);
+                    write_json_impl(out, v, opts, level + 1);
                 }
-                out.push('"');
-                out.push_str(&escape_json_body(k, opts));
-                out.push_str("\":");
-                if !compact {
-                    out.push(' ');
-                }
-                write_json_impl(out, v, opts, level + 1);
             }
             if !compact {
                 out.push('\n');
@@ -1119,90 +1134,51 @@ fn write_json_impl(out: &mut String, value: &OwnedValue, opts: &JsonFormatOpts, 
             }
             out.push('}');
         }
-        _ => out.push_str(&scalar_json_text(value, opts)),
+        _ => push_scalar_json_text(out, value, opts),
     }
 }
 
-/// The JSON text of a scalar (anything but an array or object).
-fn scalar_json_text(value: &OwnedValue, opts: &JsonFormatOpts) -> String {
+/// Append the JSON text of a scalar directly into `out` with zero intermediate
+/// `String` allocations on the common paths (`Null`, `Bool`, `Int`, `Float`,
+/// canonical `NumberLiteral`, and `String`).
+fn push_scalar_json_text(out: &mut String, value: &OwnedValue, opts: &JsonFormatOpts) {
     match value {
-        OwnedValue::SpelledScalar(kind, _) => scalar_json_text(&kind.canonical(), opts),
-        OwnedValue::Null => "null".to_string(),
-        OwnedValue::Bool(b) => b.to_string(),
-        OwnedValue::Int(i) => i.to_string(),
+        OwnedValue::SpelledScalar(kind, _) => push_scalar_json_text(out, &kind.canonical(), opts),
+        OwnedValue::Null => out.push_str("null"),
+        OwnedValue::Bool(true) => out.push_str("true"),
+        OwnedValue::Bool(false) => out.push_str("false"),
+        OwnedValue::Int(i) => {
+            let mut buf = [0u8; 20];
+            let s = format_i64_bytes(*i, &mut buf);
+            out.push_str(core::str::from_utf8(s).expect("int digits are ASCII"));
+        }
         OwnedValue::Float(f) => {
             if f.is_nan() {
                 if opts.convention == JsonConvention::Preserve {
                     note_non_finite_json_write();
                 }
-                // JSON doesn't support NaN; it prints as "null", but jq
-                // colors it differently from a real null (#3413) -- see
-                // `mark_nan_for_color`'s own doc comment.
                 if opts.mark_nan_for_color {
-                    NAN_COLOR_MARKER.to_string()
+                    out.push_str(NAN_COLOR_MARKER);
                 } else {
-                    "null".to_string()
+                    out.push_str("null");
                 }
             } else {
-                // #2874: an exhaustive match on the convention rather than a
-                // chain of `== ControlEscape::Yq` tests, so a fourth variant
-                // has to state its float spelling here instead of silently
-                // inheriting jq's.
                 match opts.convention {
                     JsonConvention::Preserve => {
                         if f.is_infinite() {
-                            // yq mode writes "null" here, and flags it: real yq's Go
-                            // encoding/json refuses to marshal an infinity and errors, which
-                            // the caller turns the flag into (#6867, #1087's open question).
                             note_non_finite_json_write();
-                            "null".to_string()
+                            out.push_str("null");
                         } else if opts.json_sourced {
-                            // A JSON-sourced float never keeps a decimal
-                            // point, in any output mode (#978, #1398) -- see
-                            // `json_sourced_float_display`.
-                            json_sourced_float_display(*f)
+                            out.push_str(&json_sourced_float_display(*f));
                         } else {
-                            // yq mode: scientific notation past yq's
-                            // magnitude threshold (#997),
-                            // decimal-with-fraction otherwise, regardless of
-                            // compact/pretty -- real yq's Float formatting
-                            // doesn't distinguish the two.
-                            format_float_yq(*f)
+                            out.push_str(&format_float_yq(*f));
                         }
                     }
                     JsonConvention::JqCompat | JsonConvention::JqPreserveInput => {
                         if f.is_infinite() {
-                            // jq mode: a computed Infinity has no source
-                            // literal to echo, so it renders jq's own
-                            // DBL_MAX text instead of "null" (#1087,
-                            // confirmed live against jq 1.7.1: `null |
-                            // infinite` is `1.7976931348623157e+308`).
-                            // Reuses #1075's `nonfinite_display_string`
-                            // rather than a fourth hand-rolled copy of the
-                            // same split (`value.rs`, `jq_runner.rs`'s two
-                            // `LiteralFormatter` impls).
-                            //
-                            // `--preserve-input` shares this arm: an
-                            // Infinity that was *computed* has no source
-                            // spelling for preserve mode to keep either, the
-                            // same reason `PreserveFormatter::format_float`
-                            // applies jq's rule too.
-                            nonfinite_display_string::<JqSemantics>(*f).to_string()
+                            out.push_str(nonfinite_display_string::<JqSemantics>(*f));
                         } else {
-                            // #2456: was a bare `f.to_string()`, which never
-                            // switches to scientific notation --
-                            // `jq_bare_float_display` is the same formatter
-                            // `OwnedValue::to_json` and the M2 streaming
-                            // writer use, so this CLI print path stops
-                            // diverging from them past the threshold. jq mode
-                            // has only ever had this one rendering here --
-                            // the `PreserveWholeFloat` alternative (#169's
-                            // whole-float rule) was unreachable dead code,
-                            // removed in #2988; that rule is pinned live by
-                            // `format_float_with_fraction`'s own callers and
-                            // tests (`yaml/scalar.rs`, `jq/stream.rs`,
-                            // `jq/value.rs`).
-                            jq_bare_float_display(*f)
+                            let _ = write_jq_bare_float(out, *f);
                         }
                     }
                 }
@@ -1213,105 +1189,51 @@ fn scalar_json_text(value: &OwnedValue, opts: &JsonFormatOpts) -> String {
                 if opts.convention == JsonConvention::Preserve {
                     note_non_finite_json_write();
                 }
-                // Same NaN-vs-null color distinction as the `Float` arm
-                // above (#3413) -- a parsed NaN literal takes this arm
-                // instead, but renders identically either way.
                 if opts.mark_nan_for_color {
-                    NAN_COLOR_MARKER.to_string()
+                    out.push_str(NAN_COLOR_MARKER);
                 } else {
-                    "null".to_string()
+                    out.push_str("null");
                 }
             } else {
-                // #2874: the point of the exercise. This is the
-                // preserve-vs-reformat decision itself, and it is now an
-                // exhaustive `match` on the one enum that owns the axis --
-                // adding a fourth `JsonConvention` variant fails to build
-                // here rather than silently inheriting one of these three
-                // bodies, which is literally the failure mode #2209 was.
                 match opts.convention {
-                    // yq's own bundle: byte-for-byte literal preservation.
                     JsonConvention::Preserve => match repr {
-                        // #1498 review: `json_sourced_float_display` (plain
-                        // `f64::to_string()`) renders an infinite `f` as
-                        // `inf`/`-inf`, not valid JSON -- the `Float` arm above
-                        // avoids this by special-casing `is_infinite()` before
-                        // its own `json_sourced` branch ever runs. No live path
-                        // reconstructs an *infinite* `NumberLiteral` for
-                        // JSON-sourced document input today (`to_json_for_reindex`'s
-                        // unparseable sentinel gets intercepted back to a plain
-                        // `Float` on reparse, never boxed into a `NumberLiteral`
-                        // -- see that function's own doc comment) -- but a
-                        // query-*text* literal like `1e400` reaches this same
-                        // arm via the parser directly, independent of the
-                        // reindex bridge, and `json_sourced` is a document-level
-                        // flag that doesn't distinguish the two origins. Guarded
-                        // here defensively, matching the `Float` arm's own
-                        // `"null"` answer, rather than relying on that
-                        // cross-file invariant to keep holding.
                         NumberRepr::Float(f) if opts.json_sourced && f.is_infinite() => {
                             note_non_finite_json_write();
-                            "null".to_string()
+                            out.push_str("null");
                         }
-                        // #1071: a document `.inf` is no JSON number text; the bare
-                        // infinity it replaced printed `null`.
                         NumberRepr::Float(f)
                             if f.is_infinite()
                                 && succinctly::yaml::NONFINITE_LITERALS.contains(&&**literal) =>
                         {
                             note_non_finite_json_write();
-                            "null".to_string()
+                            out.push_str("null");
                         }
-                        // #1498: a `NumberLiteral` can still reach here for
-                        // JSON-sourced input despite `to_owned_canonicalizing_numbers`
-                        // stripping it at parse time -- `--eval-all`'s
-                        // `eval_owned_input` reindex round-trip (serialize the
-                        // already-stripped `OwnedValue` back to JSON text, then
-                        // re-parse it through the library's own literal-preserving
-                        // `to_owned`, #918) reconstructs one. Same rule as the
-                        // `Float` arm above either way: a JSON-sourced *finite*
-                        // float never keeps a decimal point.
-                        NumberRepr::Float(f) if opts.json_sourced => json_sourced_float_display(*f),
-                        // Int literals have no such spelling ambiguity, and a
-                        // non-`json_sourced` float has no rule to apply here at
-                        // all -- both echo the source spelling verbatim (#1008),
-                        // matching real yq's documented byte-for-byte literal
-                        // preservation regardless of finiteness (confirmed live:
-                        // a genuine document `1e999` literal echoes verbatim in
-                        // real yq too).
-                        // #1129: but an integer past `i64` is encoded as the
-                        // double yq parsed, where its text is what `tostring`
-                        // and YAML output echo.
-                        // #6899: the float `08` is `8.0`, the `!!int 08` is `8`: the repr tells.
-                        _ => succinctly::yaml::yq_json_number_text_for(literal, repr.is_float())
-                            .unwrap_or_else(|| literal.to_string()),
+                        NumberRepr::Float(f) if opts.json_sourced => {
+                            out.push_str(&json_sourced_float_display(*f));
+                        }
+                        _ => match succinctly::yaml::yq_json_number_text_for(
+                            literal,
+                            repr.is_float(),
+                        ) {
+                            Some(reformatted) => out.push_str(&reformatted),
+                            None => out.push_str(literal),
+                        },
                     },
-                    // jq's default: `format_number_jq_compat`'s reformatting,
-                    // which itself already reformats a non-finite literal's
-                    // mantissa correctly (#1083/#1087) rather than assuming
-                    // finiteness. #2852 fixed its `-0.0`-sign-loss bug (also
-                    // #1008, since widening `is_preservable_float_literal` newly
-                    // exposed it via YAML), but it has other pre-existing
-                    // divergences from real jq, unrelated and left alone here.
-                    // (#2874: the example this comment used to give, `0.1e1` ->
-                    // `1E+0` vs real jq's `1`, is stale -- both spell it `1`
-                    // today, confirmed live against jq 1.7.1 and pinned by
-                    // `format_json_number_literal_is_exhaustive_over_conventions_2874`.)
-                    JsonConvention::JqCompat => format_number_jq_compat(literal.as_bytes()),
-                    // `--preserve-input`: echo the source spelling verbatim,
-                    // the same rule `PreserveFormatter::format_raw_number`
-                    // already applies on the default `-c` `print_json` route
-                    // (#2852) -- this `format_json` route (`-S`/`-a`/`-C`/`-s`)
-                    // had no such split until that fix. `literal` is already a
-                    // `Box<str>` here, so this is the infallible spelling of the
-                    // same verbatim echo `PreserveFormatter::format_raw_number`
-                    // and `stream::real_output_finite_literal` reach through
-                    // `String::from_utf8_lossy` from raw bytes (#2874).
-                    JsonConvention::JqPreserveInput => literal.to_string(),
+                    JsonConvention::JqCompat => {
+                        if is_jq_canonical_number(literal.as_bytes()) {
+                            out.push_str(literal);
+                        } else {
+                            out.push_str(&format_number_jq_compat(literal.as_bytes()));
+                        }
+                    }
+                    JsonConvention::JqPreserveInput => out.push_str(literal),
                 }
             }
         }
         OwnedValue::String(s) => {
-            format!("\"{}\"", escape_json_body(s, opts))
+            out.push('"');
+            write_json_body_into(out, s, opts);
+            out.push('"');
         }
         OwnedValue::Array(_) | OwnedValue::Object(_) => {
             unreachable!("write_json_impl writes the containers")
@@ -1852,15 +1774,41 @@ pub struct JsonColorWriter<'a, W: Write> {
     failed: Option<std::io::Error>,
 }
 
+struct ColorWriterScratch {
+    raw: Vec<u8>,
+    colored: String,
+    depth_stack: Vec<(char, bool)>,
+}
+
+std::thread_local! {
+    static COLOR_WRITER_SCRATCH: std::cell::RefCell<Option<ColorWriterScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const MAX_RETAINED_COLOR_SCRATCH: usize = COLOR_BLOCK_BYTES * 4;
+
 impl<'a, W: Write> JsonColorWriter<'a, W> {
     pub fn new(out: &'a mut W, scheme: &'a ColorScheme) -> Self {
+        let (raw, colored, depth_stack) = COLOR_WRITER_SCRATCH
+            .with(|cell| cell.borrow_mut().take())
+            .map_or_else(
+                || (Vec::new(), String::new(), Vec::new()),
+                |mut s| {
+                    s.raw.clear();
+                    s.colored.clear();
+                    s.depth_stack.clear();
+                    (s.raw, s.colored, s.depth_stack)
+                },
+            );
         Self {
             out,
             scheme,
-            lexer: JsonColorizer::default(),
-            // Grown as written: a result is often a few bytes, and this is made per result.
-            raw: Vec::new(),
-            colored: String::new(),
+            lexer: JsonColorizer {
+                depth_stack,
+                ..JsonColorizer::default()
+            },
+            raw,
+            colored,
             failed: None,
         }
     }
@@ -1878,19 +1826,25 @@ impl<'a, W: Write> JsonColorWriter<'a, W> {
     }
 
     /// Colors `raw` up to its last whole character (all of it when `all`) and
-    /// writes the result. The renderers write `str`s, so the only partial
-    /// character is a write that split one; any other invalid byte is
-    /// replaced, as `String::from_utf8_lossy` would.
+    /// writes the result. Fast-paths valid UTF-8 via `core::str::from_utf8`
+    /// without allocating a `Cow` before falling back to `from_utf8_lossy`.
     fn color_raw(&mut self, all: bool) -> std::io::Result<()> {
         let whole = if all {
             self.raw.len()
         } else {
             self.raw.len() - incomplete_tail(&self.raw)
         };
-        let text = String::from_utf8_lossy(&self.raw[..whole]);
-        self.lexer.push_str(&text, self.scheme, &mut self.colored);
-        drop(text);
-        self.raw.drain(..whole);
+        if let Ok(text) = core::str::from_utf8(&self.raw[..whole]) {
+            self.lexer.push_str(text, self.scheme, &mut self.colored);
+        } else {
+            let text = String::from_utf8_lossy(&self.raw[..whole]);
+            self.lexer.push_str(&text, self.scheme, &mut self.colored);
+        }
+        if whole == self.raw.len() {
+            self.raw.clear();
+        } else {
+            self.raw.drain(..whole);
+        }
         self.drain()
     }
 
@@ -1901,6 +1855,26 @@ impl<'a, W: Write> JsonColorWriter<'a, W> {
         let written = self.out.write_all(self.colored.as_bytes());
         self.colored.clear();
         written
+    }
+}
+
+impl<W: Write> Drop for JsonColorWriter<'_, W> {
+    fn drop(&mut self) {
+        if self.raw.capacity() <= MAX_RETAINED_COLOR_SCRATCH
+            && self.colored.capacity() <= MAX_RETAINED_COLOR_SCRATCH
+            && self.lexer.depth_stack.capacity() <= 1024
+        {
+            let scratch = ColorWriterScratch {
+                raw: core::mem::take(&mut self.raw),
+                colored: core::mem::take(&mut self.colored),
+                depth_stack: core::mem::take(&mut self.lexer.depth_stack),
+            };
+            let _ = COLOR_WRITER_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(scratch);
+                }
+            });
+        }
     }
 }
 

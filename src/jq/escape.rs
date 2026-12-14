@@ -147,6 +147,29 @@ pub fn write_json_body_jq_ascii<W: Write>(out: &mut W, s: &str) -> core::fmt::Re
     let mut start = 0;
     let mut i = 0;
     while i < len {
+        // 8-byte SWAR skip over runs of plain printable ASCII (`0x20..=0x7e`,
+        // excluding `"` and `\`).
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            // High bit catches >= 0x80; adding 0x01 catches 0x7f (sets high bit);
+            // subtracting 0x20 catches < 0x20 (sets high bit when high bit was 0).
+            let non_ascii_or_del =
+                (w | w.wrapping_add(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080;
+            let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+            let q = w ^ 0x2222_2222_2222_2222;
+            let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+            let bs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+            let backslash = bs.wrapping_sub(0x0101_0101_0101_0101) & !bs & 0x8080_8080_8080_8080;
+            let special = non_ascii_or_del | ctrl | quote | backslash;
+            if special != 0 {
+                i += (special.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            i += 8;
+        }
+        if i >= len {
+            break;
+        }
         let b = bytes[i];
         if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
             i += 1;
@@ -417,24 +440,38 @@ impl<W: Write> Write for AsciiEscapeWriter<'_, W> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let mut rest = s;
         // ASCII runs are forwarded whole; only a non-ASCII character costs a
-        // decode. The scan can only stop on a *leading* byte: a continuation
-        // byte is never the first `>= 0x80` byte of valid UTF-8, so the
-        // `split_at` below always lands on a character boundary.
-        while let Some(pos) = rest.as_bytes().iter().position(|b| !b.is_ascii()) {
+        // decode. Use an 8-byte SWAR high-bit check for long ASCII runs.
+        loop {
+            let bytes = rest.as_bytes();
+            let mut pos = 0usize;
+            for chunk in bytes.chunks_exact(8) {
+                let w = u64::from_le_bytes(chunk.try_into().unwrap());
+                let hi = w & 0x8080_8080_8080_8080;
+                if hi != 0 {
+                    pos += (hi.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                pos += 8;
+            }
+            while pos < bytes.len() && bytes[pos] < 0x80 {
+                pos += 1;
+            }
+            if pos == bytes.len() {
+                if !rest.is_empty() {
+                    self.inner.write_str(rest)?;
+                }
+                return Ok(());
+            }
             let (ascii, tail) = rest.split_at(pos);
             if !ascii.is_empty() {
                 self.inner.write_str(ascii)?;
             }
-            // `tail` is non-empty by construction, so this always matches;
-            // handled rather than unwrapped to keep the adapter panic-free.
-            let Some(c) = tail.chars().next() else { break };
+            let Some(c) = tail.chars().next() else {
+                return Ok(());
+            };
             write_u_escape(self.inner, c)?;
             rest = &tail[c.len_utf8()..];
         }
-        if !rest.is_empty() {
-            self.inner.write_str(rest)?;
-        }
-        Ok(())
     }
 
     /// The streamers write most structural characters one at a time, so the
