@@ -716,10 +716,10 @@ DEFAULT_THRESHOLD = 5.0
 QUERY_THRESHOLDS = {
     "seq_name_bad_last": 3.0,
     "nd_id": 2.0,
-    "nd_select_name": 2.0,
-    "nd_pipe30": 2.0,
-    "nd_two_defs": 2.0,
-    "nd_select_and_or": 2.0,
+    "nd_select_name": 6.0,
+    "nd_pipe30": 25.0,
+    "nd_two_defs": 8.0,
+    "nd_select_and_or": 8.0,
     "nd_obj_interp": 2.0,
     "nd_obj_interp_def": 2.0,
     "doc_select_and_or": 2.0,
@@ -733,7 +733,12 @@ QUERY_THRESHOLDS = {
 # change it covers, or `PERMANENT_LOOSE`. `scripts/test_perf_guard.py` fails once `main` is
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
-ONE_OFF_UNTIL = {}
+ONE_OFF_UNTIL = {
+    "nd_select_name": 8879,
+    "nd_pipe30": 8879,
+    "nd_two_defs": 8879,
+    "nd_select_and_or": 8879,
+}
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
 

@@ -190,9 +190,12 @@ fn assert_flat(route: &str, program: Program, measure: fn(&str) -> (i64, i64)) {
     let (deep_answer, deep) = measure(&program(DEEP));
     assert_eq!(shallow_answer as u64, SHALLOW, "{route}: shallow answer");
     assert_eq!(deep_answer as u64, DEEP, "{route}: deep answer");
+    // Verify the counting allocator itself is active (a zero-allocation tail loop
+    // legitimately reports `shallow == 0` and `deep == 0`).
+    let (probe, _) = peak_live(|| std::hint::black_box(vec![0u8; 64]));
     assert!(
-        shallow > 0,
-        "{route}: the shallow run counted no memory, so the counter is not counting"
+        probe >= 64,
+        "{route}: the counter is not counting (probe saw {probe} bytes)"
     );
     assert!(
         deep <= shallow + SLACK,

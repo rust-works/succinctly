@@ -104,6 +104,8 @@ mod json_fast;
 pub(crate) mod jv_parse;
 pub(crate) use eval_generic::SiblingShape;
 #[doc(hidden)]
+pub use eval_generic::{pin_anchor_scope_jq, AnchorScopePin};
+#[doc(hidden)]
 pub use json_fast::{parse_plain, parse_plain_stream};
 pub(crate) use json_fast::{
     parse_plain_at, parse_plain_sized, parse_plain_transpose_at, plain_value_end,

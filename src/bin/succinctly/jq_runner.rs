@@ -3856,7 +3856,7 @@ use std::collections::HashMap;
 /// +6.0 MB and +2.7 MB of peak RSS, and on a 1M-field object between
 /// +100 MB and +45 MB.
 #[derive(Clone, Copy)]
-struct PreparedField<'a> {
+struct PreparedField {
     /// BP position of the key cursor.
     key_bp: usize,
     /// BP position of the value cursor.
@@ -3871,8 +3871,13 @@ struct PreparedField<'a> {
     /// to `print_json` as `known_text_pos` so that recursive call doesn't
     /// redo the same rank/select lookup the check already paid for.
     value_start: usize,
-    /// The key's raw source span, quotes included.
-    raw: &'a [u8],
+    /// Byte offset of the key's raw source span in `Frame::text`, quotes
+    /// included. Stored as `(offset, len)` rather than `&'a [u8]` so the
+    /// shared `Vec<PreparedField>` scratch buffer is lifetime-free and can
+    /// be reused across documents in NDJSON / multi-document streams.
+    raw_start: usize,
+    /// Byte length of the key's raw source span, quotes included.
+    raw_len: usize,
     /// Whether that span contains a backslash escape.
     escaped: bool,
     /// Whether that span contains a raw DEL byte (`0x7f`) -- #2591: legal
@@ -3889,6 +3894,13 @@ struct PreparedField<'a> {
     /// before `JqPreserveInput` existed, but that convention preserves
     /// source *values* while still using jq's own escape table).
     has_del: bool,
+}
+
+impl PreparedField {
+    #[inline]
+    fn raw<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        &text[self.raw_start..self.raw_start + self.raw_len]
+    }
 }
 
 /// The `(text, index)` pair every cursor in one document shares, hoisted out
@@ -3930,18 +3942,23 @@ impl<'a, W: Clone + AsRef<[u64]>> Frame<'a, W> {
 /// sharing a 64-bit hash report `true`. [`collapse_duplicate_fields`]
 /// resolves it on the keys themselves and keeps every field when nothing
 /// actually collapsed, so a collision costs one exact pass.
-fn spans_repeat(prepared: &[PreparedField<'_>]) -> bool {
+fn spans_repeat(prepared: &[PreparedField], text: &[u8]) -> bool {
     if prepared.len() <= PAIRWISE_SPAN_SCAN_LIMIT {
         let mut marks = [0u64; PAIRWISE_SPAN_SCAN_LIMIT];
         for (slot, field) in marks.iter_mut().zip(prepared) {
-            *slot = key_span_fingerprint(field.raw);
+            *slot = key_span_fingerprint(field.raw(text));
         }
         return (0..prepared.len()).any(|i| {
             ((i + 1)..prepared.len())
-                .any(|j| marks[i] == marks[j] && prepared[i].raw == prepared[j].raw)
+                .any(|j| marks[i] == marks[j] && prepared[i].raw(text) == prepared[j].raw(text))
         });
     }
-    any_hash_repeats(prepared.iter().map(|field| key_hash(field.raw)).collect())
+    any_hash_repeats(
+        prepared
+            .iter()
+            .map(|field| key_hash(field.raw(text)))
+            .collect(),
+    )
 }
 
 /// jq's duplicate-key rule over an object's already-walked fields (#1385):
@@ -3971,15 +3988,15 @@ fn spans_repeat(prepared: &[PreparedField<'_>]) -> bool {
 ///
 /// `Err` is a malformed value under an earlier occurrence of a key (#7427):
 /// the printer writes every value it keeps, and jq parsed the one it drops.
-fn collapse_duplicate_fields<'a>(
-    prepared: &mut [PreparedField<'a>],
-    frame: &Frame<'a, impl Clone + AsRef<[u64]>>,
+fn collapse_duplicate_fields(
+    prepared: &mut [PreparedField],
+    frame: &Frame<'_, impl Clone + AsRef<[u64]>>,
 ) -> Result<usize, EvalError> {
     if prepared.len() < 2 {
         return Ok(prepared.len());
     }
     let any_escaped = prepared.iter().any(|field| field.escaped);
-    if !any_escaped && !spans_repeat(prepared) {
+    if !any_escaped && !spans_repeat(prepared, frame.text) {
         return Ok(prepared.len());
     }
     collapse_repeated_fields(prepared, frame)
@@ -3995,7 +4012,7 @@ fn collapse_duplicate_fields<'a>(
 #[cold]
 #[inline(never)]
 fn collapse_repeated_fields<'a>(
-    prepared: &mut [PreparedField<'a>],
+    prepared: &mut [PreparedField],
     frame: &Frame<'a, impl Clone + AsRef<[u64]>>,
 ) -> Result<usize, EvalError> {
     let shared = shared_key_hashes(
@@ -4043,12 +4060,13 @@ fn collapse_repeated_fields<'a>(
 
 /// A key's decoded spelling, or `None` when it will not decode.
 fn collapse_key_name<'a>(
-    field: &PreparedField<'a>,
+    field: &PreparedField,
     frame: &Frame<'a, impl Clone + AsRef<[u64]>>,
 ) -> Option<PreparedCow<'a, str>> {
     if !field.escaped {
         // An escape-free span between its quotes is the decoded key.
-        let inner = field.raw.get(1..field.raw.len().checked_sub(1)?)?;
+        let raw = field.raw(frame.text);
+        let inner = raw.get(1..raw.len().checked_sub(1)?)?;
         if let Ok(name) = std::str::from_utf8(inner) {
             return Some(PreparedCow::Borrowed(name));
         }
@@ -4064,7 +4082,7 @@ fn collapse_key_name<'a>(
 /// between its quotes is hashed as it stands, and only an escaped key is
 /// decoded first. `None` for a key that will not decode.
 fn collapse_key_hash(
-    field: &PreparedField<'_>,
+    field: &PreparedField,
     frame: &Frame<'_, impl Clone + AsRef<[u64]>>,
 ) -> Option<u64> {
     collapse_key_name(field, frame).map(|name| key_hash(name.as_bytes()))
@@ -4079,7 +4097,7 @@ fn collapse_key_hash(
 fn write_object_key<Out: Write, W: Clone + AsRef<[u64]>>(
     out: &mut Out,
     frame: &Frame<'_, W>,
-    field: &PreparedField<'_>,
+    field: &PreparedField,
     config: &OutputConfig,
     space_after_colon: &str,
 ) -> Result<()> {
@@ -4094,7 +4112,14 @@ fn write_object_key<Out: Write, W: Clone + AsRef<[u64]>>(
     let StandardJson::String(key) = frame.cursor(field.key_bp).value() else {
         return Err(MalformedJsonError::new(EvalError::malformed_json_text(frame.text)).into());
     };
-    write_json_string_zero_copy(out, field.raw, field.escaped, field.has_del, key, config)?;
+    write_json_string_zero_copy(
+        out,
+        field.raw(frame.text),
+        field.escaped,
+        field.has_del,
+        key,
+        config,
+    )?;
     out.write_all(b":")?;
     out.write_all(space_after_colon.as_bytes())?;
     Ok(())
@@ -5706,6 +5731,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
             return Ok(exit_codes::COMPILE_ERROR);
         }
     };
+    let _anchor_scope = jq::pin_anchor_scope_jq(&expr);
 
     // Whether the filter references `input`/`inputs`/`input_line_number`
     // (#723), which decides below whether the shared input queue gets seeded
@@ -5881,8 +5907,9 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     // Set up output writer (64 KiB matches typical OS pipe buffer size and cuts
     // write(2) syscalls 8x on large outputs; `--unbuffered` still flushes per record).
     let mut out = LoudFlushWriter::with_capacity(64 * 1024, super::output::JqStdout::new());
-    // One record's rendered body and array validation stack, reused across records (#3265).
+    // One record's rendered body and container validation stacks, reused across records (#3265).
     let mut record_scratch = Vec::new();
+    let mut field_scratch: Vec<PreparedField> = Vec::new();
     let mut array_scratch: Vec<(usize, usize)> = Vec::new();
 
     // Track last output for exit status: the current top-level input's, and
@@ -6383,6 +6410,8 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
         ) && !jq::path_mode::walks_recursively(&expr)
             && !jq::path_mode::mutates_document(&expr);
         let mut held_document: Option<OwnedValue> = None;
+        let uses_cursor_metadata = jq::walk::uses_cursor_metadata_builtins(&expr);
+        let mut primary_batch_limit = LAZY_BATCH_FIRST_BYTES;
         'files: loop {
             // The next file's text, or for a windowed file its next window with the documents the
             // window holds (#6920): the splitter already ran over it, and `lines_before` line
@@ -6631,9 +6660,8 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
             let batch_eligible = values.len() >= 2
                 && slurped.is_none()
                 && !use_identity_fast_path
-                && !jq::walk::uses_cursor_metadata_builtins(&expr);
+                && !uses_cursor_metadata;
             let mut primary_batch: Option<LazyBatch> = None;
-            let mut primary_batch_limit = LAZY_BATCH_FIRST_BYTES;
             for (span_idx, &(start, end)) in values.iter().enumerate() {
                 if !finished.next_input(args.on_error, &mut sink, &mut had_output, &mut last_output)
                 {
@@ -6967,8 +6995,8 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 // of this closure's write. `out`'s writer is not mid-record
                 // when either unwinds, and the other three are plain data
                 // regardless.
+                field_scratch.clear();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut field_scratch: Vec<PreparedField<'_>> = Vec::new();
                     evaluate_bytes_streaming_cursor(
                         doc_cursor,
                         &expr,
@@ -23050,12 +23078,12 @@ fn write_output_jq_value_colored<Out: Write, Wrd: Clone + AsRef<[u64]>>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_output_jq_value_with_scratch<'a, Out: Write, Wrd: Clone + AsRef<[u64]>>(
+fn write_output_jq_value_with_scratch<Out: Write, Wrd: Clone + AsRef<[u64]>>(
     out: &mut Out,
-    value: &JqValue<'a, Wrd>,
+    value: &JqValue<'_, Wrd>,
     config: &OutputConfig,
     scratch: &mut Vec<u8>,
-    field_scratch: &mut Vec<PreparedField<'a>>,
+    field_scratch: &mut Vec<PreparedField>,
     array_scratch: &mut Vec<(usize, usize)>,
     stream_color: bool,
 ) -> Result<()> {
@@ -23222,12 +23250,12 @@ const MAX_RETAINED_RECORD_SCRATCH: usize = 8 << 20;
 /// [`write_output_jq_value`]'s JSON body, rendered into the empty `out`
 /// with no prologue or terminator. It can fail after rendering part of the
 /// body, which is why it renders into a buffer rather than stdout (#3265).
-fn render_json_body<'a, Wrd: Clone + AsRef<[u64]>>(
+fn render_json_body<Wrd: Clone + AsRef<[u64]>>(
     out: &mut Vec<u8>,
-    value: &JqValue<'a, Wrd>,
+    value: &JqValue<'_, Wrd>,
     config: &OutputConfig,
     stream_color: bool,
-    field_scratch: &mut Vec<PreparedField<'a>>,
+    field_scratch: &mut Vec<PreparedField>,
     array_scratch: &mut Vec<(usize, usize)>,
 ) -> Result<()> {
     if writes_lazily(config) {
@@ -24217,13 +24245,13 @@ where
                                      // exists solely to give one specific container arm (object, array) a shared allocation instead
                                      // of a fresh `Vec` per container, so bundling them into one struct would hide that they're
                                      // independent, not a related group the way `DirectEvalOptions`'s bools are.
-fn print_json<'a, F, Out, Wrd>(
+fn print_json<F, Out, Wrd>(
     out: &mut Out,
-    value: &JqValue<'a, Wrd>,
+    value: &JqValue<'_, Wrd>,
     formatter: &F,
     config: &OutputConfig,
     level: usize,
-    scratch: &mut Vec<PreparedField<'a>>,
+    scratch: &mut Vec<PreparedField>,
     // #1643: shared stack for the array arm's own single-walk validation,
     // same `base`/`truncate` discipline as `scratch` above and for the same
     // reason -- a fresh `Vec` per array measured as a real cost here, not
@@ -24582,7 +24610,8 @@ where
                                 key_bp: field.key_cursor().bp_position(),
                                 value_bp: field.value_cursor().bp_position(),
                                 value_start: value_start.unwrap_or(usize::MAX),
-                                raw,
+                                raw_start: key_start,
+                                raw_len: raw.len(),
                                 escaped,
                                 has_del,
                             });

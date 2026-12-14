@@ -16372,6 +16372,26 @@ fn with_anchor_scope_known<S: EvalSemantics, R>(
     f()
 }
 
+/// RAII guard pinning the jq-mode [`AnchorScope`] for a whole CLI run so
+/// per-document evaluations skip re-walking `expr` in `reads_variable_in_path_position`.
+#[doc(hidden)]
+pub struct AnchorScopePin {
+    _guard: anchor_scope::Guard,
+}
+
+/// Decide and pin the jq-mode [`AnchorScope`] for `expr` once per run.
+#[doc(hidden)]
+pub fn pin_anchor_scope_jq(expr: &Expr) -> AnchorScopePin {
+    let scope = if reads_variable_in_path_position(expr) {
+        AnchorScope::On
+    } else {
+        AnchorScope::Off
+    };
+    AnchorScopePin {
+        _guard: anchor_scope::enter(scope),
+    }
+}
+
 /// Whether `expr` reads a variable in a path position, computed once by [`crate::jq::prepare`].
 pub(crate) fn expr_reads_variable_in_path_position(expr: &Expr) -> bool {
     reads_variable_in_path_position(expr)
@@ -30426,7 +30446,7 @@ fn eval_each_pipe_generic<S: EvalSemantics, V: DocumentValue>(
     // #6943: a stage that builds a node of its own re-emits once when the stage before it matched
     // nothing. Only the pipe as written is asked, not a rest a driver derived for one value of an
     // earlier stage: the emptiness is the whole context list's.
-    if tail.is_whole() && !take_reemit_suppression() {
+    if S::TAG == EvalTag::Yq && tail.is_whole() && !take_reemit_suppression() {
         if let Some(at) = yq_reemit_stage::<S>(tail.stages()) {
             // A pipe nested as a stage of one that runs it per node, or such a pipe's rest for one
             // node (#8101): that pipe answers the emptiness of its whole list, for this pipe and
