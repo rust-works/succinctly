@@ -27404,8 +27404,14 @@ fn direct_arith_cursor_scalar_jq<V: DocumentValue>(c: &V::Cursor) -> Option<Owne
         return Some(OwnedValue::Bool(b));
     }
     if let Some(i) = node.as_i64() {
-        if V::Cursor::HAS_DELIMITER_CHECKS && node.valid_number_text().is_none() {
+        if i.unsigned_abs() >= (1u64 << 53) {
             return None;
+        }
+        if V::Cursor::HAS_DELIMITER_CHECKS {
+            let raw = node.valid_number_text()?;
+            if raw.starts_with("-0") {
+                return None;
+            }
         }
         return Some(OwnedValue::Int(i));
     }
@@ -27413,9 +27419,7 @@ fn direct_arith_cursor_scalar_jq<V: DocumentValue>(c: &V::Cursor) -> Option<Owne
         if V::Cursor::HAS_DELIMITER_CHECKS {
             // #2936: JSON float literals longer than 17 bytes may have > 17
             // significant digits and require jq's 17-digit decimal rounding.
-            let Some(raw) = node.valid_number_text() else {
-                return None;
-            };
+            let raw = node.valid_number_text()?;
             if raw.len() > 17 {
                 return None;
             }
@@ -29302,7 +29306,10 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
                         let _suspend_reemit = yq_empty_reemit::suspend();
                         eval_each_generic::<S, V>(body, value.clone(), optional, cursor, sink)
-                    } else if S::TAG == EvalTag::Jq && super::eval::lexical_env_body_eligible(body)
+                    } else if S::TAG == EvalTag::Jq
+                        && (origin.is_none()
+                            || !matches!(bound_val, OwnedValue::Array(_) | OwnedValue::Object(_)))
+                        && super::eval::lexical_env_body_eligible(body)
                     {
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
                         let _env_guard = super::eval::fold_env_enter_single(var, &bound_val);
@@ -32189,6 +32196,26 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 }
                 value = cur_cursor.value();
                 cursor = Some(cur_cursor);
+                if tail.stages().first().is_some_and(is_slice_head) {
+                    if let Some(flow) = fused_slice_iterate_sink::<S, V>(
+                        tail.stages(),
+                        value.clone(),
+                        cursor,
+                        optional,
+                        sink,
+                    ) {
+                        return flow;
+                    }
+                    if let Some(flow) = try_fused_slice_pipe_sink::<S, V>(
+                        tail.stages(),
+                        value.clone(),
+                        cursor,
+                        optional,
+                        sink,
+                    ) {
+                        return flow;
+                    }
+                }
             }
         }
     }

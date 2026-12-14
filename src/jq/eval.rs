@@ -107457,6 +107457,8 @@ fn fold_operand_can_use_env(expr: &Expr) -> bool {
                     | Expr::FuncCall { .. }
                     | Expr::NamespacedCall { .. }
                     | Expr::Shared(_)
+                    | Expr::As { .. }
+                    | Expr::AsPattern { .. }
                     | Expr::Builtin(Builtin::Path(_) | Builtin::Del(_) | Builtin::Pick(_))
             )
         })
@@ -107466,8 +107468,9 @@ fn fold_operand_can_use_env(expr: &Expr) -> bool {
 /// Whether the body of a jq-mode `Expr::As` binding can read `$var` from [`fold_env`] instead of
 /// deep-cloning `body` via [`substitute_bound_var_from`].
 ///
-/// In addition to [`fold_operand_can_use_env`]'s restrictions, declines assignment/update nodes so
-/// path-mode `TrackedVar` origin metadata is never omitted when an assignment could inspect it.
+/// In addition to [`fold_operand_can_use_env`]'s restrictions, declines assignment/update and
+/// nested fold nodes so path-mode `TrackedVar` origin metadata and pre-loop outer substitution
+/// remain exact.
 pub(crate) fn lexical_env_body_eligible(expr: &Expr) -> bool {
     #[cfg(not(feature = "std"))]
     {
@@ -107488,6 +107491,8 @@ pub(crate) fn lexical_env_body_eligible(expr: &Expr) -> bool {
                     | Expr::CompoundAssign { .. }
                     | Expr::AlternativeAssign { .. }
                     | Expr::Update { .. }
+                    | Expr::Reduce { .. }
+                    | Expr::Foreach { .. }
                     | Expr::Builtin(Builtin::Path(_) | Builtin::Del(_) | Builtin::Pick(_))
             )
         })
@@ -207279,7 +207284,7 @@ mod fold_operand_inert_tests_5745 {
             ("[foreach range(3) as $i ((0,10); .+1)]", 0),
             (
                 "reduce range(3) as $i (0; reduce range(2) as $j (.; .+$i))",
-                3,
+                0,
             ),
         ] {
             let (_, counted) = run_and_count_rebuilds(program);
