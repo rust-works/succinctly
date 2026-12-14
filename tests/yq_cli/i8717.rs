@@ -142,6 +142,13 @@ const ROWS: &[(&str, &str, &str)] = &[
     (SEQ, r".y = 5, .x", "{\"x\":[1,2,3],\"y\":5}\n[1,2,3]"),
     (SEQ, r"del(.y), .x", "{\"x\":[1,2,3]}\n[1,2,3]"),
     (SEQ, r"(select(false) | .y[0] = 9), .x", "[1,2,3]"),
+    (SEQ, r"(.y[0] = 9 | select(false)), .x", "[9,2,3]"),
+    (SEQ, r".x, (.y[0] = 9 | select(false))", "[9,2,3]"),
+    (
+        SEQ,
+        r"(.y[0] = 9 | select(false) | .y[1] = 8), .x",
+        "[9,2,3]",
+    ),
     (
         SEQ,
         r"[.y[0] = 9, .x]",
@@ -174,6 +181,16 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         SEQ,
         r#"{"v": (.y[0] = 9 | select(false)), "w": .x}"#,
+        r#"{"w":[9,2,3]}"#,
+    ),
+    (
+        SEQ,
+        r#"{"v": (select(false) | .y[0] = 9), "w": .x}"#,
+        r#"{"w":[1,2,3]}"#,
+    ),
+    (
+        SEQ,
+        r#"{"v": (.y[0] = 9 | select(false) | .y[1] = 8), "w": .x}"#,
         r#"{"w":[9,2,3]}"#,
     ),
     (

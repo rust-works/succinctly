@@ -15412,13 +15412,11 @@ fn prefix_write_and_del_targets(expr: &Expr) -> Option<SafeAliasWriteTargets> {
     ) -> bool {
         match expr {
             Expr::Identity
-            | Expr::Builtin(
-                Builtin::Select(_)
-                | Builtin::Empty
-                | Builtin::Debug
-                | Builtin::DebugMsg(_)
-                | Builtin::SortKeys(_),
-            ) => true,
+            | Expr::Builtin(Builtin::Debug | Builtin::DebugMsg(_) | Builtin::SortKeys(_)) => true,
+            // Allow filtering stages (`select(...)`, `empty`) only *before* any write so a
+            // post-write filter (`(.y[0] = 9 | select(false)), .x`) splits off the write prefix
+            // and commits its mutation before the filter runs (#8717).
+            Expr::Builtin(Builtin::Select(_) | Builtin::Empty) => targets.is_empty(),
             Expr::Assign { path, .. }
             | Expr::Update { path, .. }
             | Expr::CompoundAssign { path, .. }
