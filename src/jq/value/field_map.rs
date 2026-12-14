@@ -728,13 +728,124 @@ impl<V> FieldMap<V> {
         }
     }
 
+    /// Removes `key` in one hash+probe, shifting every later field down and
+    /// returning `(pos, field)` without converting a shared `SharableString`
+    /// key to an owned `String`.
+    fn shift_remove_field_by_key<Q>(&mut self, key: &Q) -> Option<(usize, Field<V>)>
+    where
+        Q: ?Sized + AsRef<str>,
+    {
+        let key = key.as_ref();
+        match &mut self.0 {
+            Repr::Small(entries) => {
+                let pos = entries.iter().position(|(k, _)| k.as_str() == key)?;
+                Some((pos, entries.remove(pos)))
+            }
+            Repr::Large(large) => {
+                let hash = short_hash(&large.index.state, key);
+                let entries = &large.entries;
+                let found = large
+                    .index
+                    .table
+                    .find_entry(table_hash(hash), |&e| {
+                        element_hash(e) == hash && entries[element_pos(e)].0.as_str() == key
+                    })
+                    .ok()?;
+                let pos = element_pos(*found.get());
+                let len = large.entries.len();
+                if len - 1 <= SMALL_FIELDS {
+                    self.drop_index();
+                    let Repr::Small(entries) = &mut self.0 else {
+                        unreachable!("drop_index converts Large to Small");
+                    };
+                    Some((pos, entries.remove(pos)))
+                } else {
+                    found.remove();
+                    for e in &mut large.index.table {
+                        let at = element_pos(*e);
+                        if at > pos {
+                            *e = element(element_hash(*e), at - 1);
+                        }
+                    }
+                    Some((pos, large.entries.remove(pos)))
+                }
+            }
+        }
+    }
+
+    /// Removes `key` in one hash+probe, moving the last field into its place
+    /// and returning `(pos, field)` without converting a shared `SharableString`
+    /// key to an owned `String`.
+    fn swap_remove_field_by_key<Q>(&mut self, key: &Q) -> Option<(usize, Field<V>)>
+    where
+        Q: ?Sized + AsRef<str>,
+    {
+        let key = key.as_ref();
+        match &mut self.0 {
+            Repr::Small(entries) => {
+                let pos = entries.iter().position(|(k, _)| k.as_str() == key)?;
+                Some((pos, entries.swap_remove(pos)))
+            }
+            Repr::Large(large) => {
+                let hash = short_hash(&large.index.state, key);
+                let entries = &large.entries;
+                let found = large
+                    .index
+                    .table
+                    .find_entry(table_hash(hash), |&e| {
+                        element_hash(e) == hash && entries[element_pos(e)].0.as_str() == key
+                    })
+                    .ok()?;
+                let pos = element_pos(*found.get());
+                let len = large.entries.len();
+                if len - 1 <= SMALL_FIELDS {
+                    self.drop_index();
+                    let Repr::Small(entries) = &mut self.0 else {
+                        unreachable!("drop_index converts Large to Small");
+                    };
+                    Some((pos, entries.swap_remove(pos)))
+                } else {
+                    found.remove();
+                    let last = len - 1;
+                    if pos != last {
+                        let moved = short_hash(&large.index.state, large.entries[last].0.as_str());
+                        large.index.relocate(moved, last, pos);
+                    }
+                    Some((pos, large.entries.swap_remove(pos)))
+                }
+            }
+        }
+    }
+
+    /// Removes `key`, shifting every later field down; returns `(slot, value)`
+    /// without cloning a shared key.
+    #[inline]
+    pub(crate) fn shift_remove_slot_value<Q>(&mut self, key: &Q) -> Option<(usize, V)>
+    where
+        Q: ?Sized + AsRef<str>,
+    {
+        self.shift_remove_field_by_key(key)
+            .map(|(pos, (_, v))| (pos, v))
+    }
+
+    /// Removes `key`, moving the last field into its place; returns
+    /// `(slot, value)` without cloning a shared key.
+    #[inline]
+    pub(crate) fn swap_remove_slot_value<Q>(&mut self, key: &Q) -> Option<(usize, V)>
+    where
+        Q: ?Sized + AsRef<str>,
+    {
+        self.swap_remove_field_by_key(key)
+            .map(|(pos, (_, v))| (pos, v))
+    }
+
     /// Removes `key`, shifting every later field down; returns its value.
     #[inline]
     pub fn shift_remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         Q: ?Sized + AsRef<str>,
     {
-        self.shift_remove_full(key).map(|(_, _, v)| v)
+        self.shift_remove_field_by_key(key).map(|(_, (_, v))| v)
     }
 
     /// [`shift_remove`](Self::shift_remove), also returning the position and
@@ -743,9 +854,8 @@ impl<V> FieldMap<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
-        let pos = self.get_index_of(key)?;
-        let (k, v) = self.shift_remove_index(pos)?;
-        Some((pos, k, v))
+        self.shift_remove_field_by_key(key)
+            .map(|(pos, (k, v))| (pos, k.into_string(), v))
     }
 
     /// [`shift_remove`](Self::shift_remove), also returning the stored key.
@@ -762,7 +872,7 @@ impl<V> FieldMap<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
-        self.swap_remove_full(key).map(|(_, _, v)| v)
+        self.swap_remove_field_by_key(key).map(|(_, (_, v))| v)
     }
 
     /// [`swap_remove`](Self::swap_remove), also returning the position and
@@ -771,9 +881,8 @@ impl<V> FieldMap<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
-        let pos = self.get_index_of(key)?;
-        let (k, v) = self.swap_remove_index(pos)?;
-        Some((pos, k, v))
+        self.swap_remove_field_by_key(key)
+            .map(|(pos, (k, v))| (pos, k.into_string(), v))
     }
 
     /// Removes the last field.
@@ -1319,7 +1428,7 @@ impl<'a, V> OccupiedEntry<'a, V> {
     #[inline]
     pub fn shift_remove(self) -> V {
         self.map
-            .shift_remove_index(self.pos)
+            .shift_remove_field(self.pos)
             .map(|(_, v)| v)
             .expect("an occupied entry's field exists")
     }
@@ -1328,7 +1437,7 @@ impl<'a, V> OccupiedEntry<'a, V> {
     #[inline]
     pub fn swap_remove(self) -> V {
         self.map
-            .swap_remove_index(self.pos)
+            .swap_remove_field(self.pos)
             .map(|(_, v)| v)
             .expect("an occupied entry's field exists")
     }
@@ -1632,5 +1741,37 @@ mod tests {
             core::mem::size_of::<FieldMap<u64>>(),
             3 * core::mem::size_of::<usize>()
         );
+    }
+
+    #[test]
+    fn shift_and_swap_remove_single_probe_large_to_small() {
+        let mut map = FieldMap::new();
+        let mut shared_keys = Vec::new();
+        for i in 0..(SMALL_FIELDS + 4) {
+            let mut k = SharableString::from(alloc::format!("k{i:02}"));
+            k.promote();
+            shared_keys.push(k.clone());
+            map.insert_shared(k, i);
+        }
+        assert!(map.index().is_some());
+        assert_eq!(map.shift_remove("missing"), None);
+        assert_eq!(map.swap_remove("missing"), None);
+        // Remove while staying Large.
+        assert_eq!(map.shift_remove("k02"), Some(2));
+        assert!(map.index().is_some());
+        assert_eq!(map.get("k02"), None);
+        assert_eq!(map.get("k03"), Some(&3));
+        assert_eq!(map.swap_remove("k05"), Some(5));
+        assert!(map.index().is_some());
+        assert_eq!(map.get("k05"), None);
+        // Crossing Large -> Small via shift_remove and swap_remove.
+        assert_eq!(map.shift_remove("k00"), Some(0));
+        assert_eq!(map.swap_remove("k01"), Some(1));
+        assert!(map.index().is_none());
+        assert_eq!(map.len(), SMALL_FIELDS);
+        for (i, k) in shared_keys.iter().enumerate() {
+            let want = (!matches!(i, 0 | 1 | 2 | 5)).then_some(&i);
+            assert_eq!(map.get(k.as_str()), want);
+        }
     }
 }

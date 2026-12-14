@@ -221,10 +221,10 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
             // jq's printing of it, so it takes the eager conversion, which
             // `from_owned` turns into the NaN itself.
             Literal::NumberLiteral(NumberRepr::Float(f), _) if f.is_nan() => {
-                JqValue::from_owned(OwnedValue::from(lit.clone()))
+                JqValue::from_owned(OwnedValue::from(lit))
             }
             Literal::NumberLiteral(_repr, text) => JqValue::NumberLiteral(text.as_str().into()),
-            _ => JqValue::from_owned(OwnedValue::from(lit.clone())),
+            _ => JqValue::from_owned(OwnedValue::from(lit)),
         }
     }
 

@@ -2348,7 +2348,7 @@ fn is_surely_single_valued(expr: &Expr) -> bool {
 /// call, an interpolated string, and an operator that fails (`1+"x"`, `1/0`).
 fn fold_constant(expr: &Expr) -> Option<OwnedValue> {
     match expr {
-        Expr::Literal(literal) => Some(OwnedValue::from(literal.clone())),
+        Expr::Literal(literal) => Some(OwnedValue::from(literal)),
         Expr::Paren(inner) => fold_constant(inner),
         Expr::Array(inner) => {
             // `[]` is an array of an empty comma; a lone item has no comma at all.

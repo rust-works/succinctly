@@ -7156,20 +7156,11 @@ fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-/// Convert a literal to an owned value.
-///
-/// Delegates to `OwnedValue`'s own `From<Literal>` impl (#1062, see its doc
-/// comment for the two other conversions this crate carries: `eval_generic.rs`'s
-/// call site here, and `lazy.rs`'s partial one for `JqValue`) rather than
-/// re-listing the same six arms a third time. For the `String`/
-/// `NumberLiteral` variants this is the same single text-payload clone the
-/// old per-arm body paid directly; for the trivially-`Copy` variants
-/// (`Null`/`Bool`/`Int`/`Float`) it clones the whole (small, stack-only)
-/// `Literal` enum rather than reading the matched field alone -- no heap
-/// allocation either way, just a few extra bytes copied on the stack, not
-/// worth a second hand-matched arm to avoid.
+/// Convert a literal to an owned value without cloning intermediate `String` buffers
+/// for inline-eligible `NumberLiteral`s (`<= 14` bytes).
+#[inline]
 pub(crate) fn literal_to_owned(lit: &Literal) -> OwnedValue {
-    OwnedValue::from(lit.clone())
+    OwnedValue::from(lit)
 }
 
 /// **yq's "a context-free stage against an empty context still emits"
@@ -101185,21 +101176,33 @@ mod nonretryable_stop {
 /// `#[cfg(feature = "std")]` split for the same reason.
 #[cfg(feature = "std")]
 mod terminal_retry {
+    use core::sync::atomic::{AtomicBool, Ordering};
     use std::cell::Cell;
+
+    /// Set the first time `begin_attempt` runs in this process so ordinary queries
+    /// with no `?//` or `foreach` retries read `0` via a single relaxed load instead
+    /// of a thread-local lookup on every pipe stage.
+    static EVER_BUMPED: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
         static GENERATION: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn begin_attempt() {
+        EVER_BUMPED.store(true, Ordering::Relaxed);
         GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
     }
 
+    #[inline]
     pub(crate) fn current() -> u64 {
+        if !EVER_BUMPED.load(Ordering::Relaxed) {
+            return 0;
+        }
         GENERATION.with(Cell::get)
     }
 
     /// Whether an attempt began since `generation` was read.
+    #[inline]
     pub(crate) fn began_since(generation: u64) -> bool {
         current() != generation
     }

@@ -917,7 +917,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         Q: ?Sized + AsRef<str>,
     {
         let map = map_mut(&mut self.map);
-        let (slot, _, value) = map.shift_remove_full(key)?;
+        let (slot, value) = map.shift_remove_slot_value(key)?;
         if let Some(shadows) = live_shadows_mut(&mut self.shadows) {
             shadows.order.retain_mut(|entry| match entry {
                 Occurrence::Live(live) if *live == slot => false,
@@ -950,7 +950,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         Q: ?Sized + AsRef<str>,
     {
         let map = map_mut(&mut self.map);
-        let (slot, _, value) = map.swap_remove_full(key)?;
+        let (slot, value) = map.swap_remove_slot_value(key)?;
         if let Some(shadows) = live_shadows_mut(&mut self.shadows) {
             // The key that sat in the last slot now sits in `slot`.
             let moved_from = map.len();

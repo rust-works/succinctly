@@ -8283,6 +8283,33 @@ fn owned_value_eq_at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool
 /// also delegates here for every variant except `NumberLiteral` -- `JqValue`
 /// defers that one's parsing until read, a genuine target-type difference
 /// this impl doesn't share, so it can't fully delegate.
+impl From<&Literal> for OwnedValue {
+    #[inline]
+    fn from(lit: &Literal) -> Self {
+        match lit {
+            Literal::Null => Self::Null,
+            Literal::Bool(b) => Self::Bool(*b),
+            Literal::NumberLiteral(repr, text) => {
+                debug_assert!(
+                    Some(*repr) == parse_i64_or_f64_in::<JqSemantics>(text)
+                        || Some(*repr) == parse_i64_or_f64_in::<YqSemantics>(text)
+                        || matches!(repr, NumberRepr::Float(f) if is_nan_instance(*f) && text == "null")
+                        || matches!(repr, NumberRepr::Int(n)
+                            if crate::yaml::spelled_int_value(text) == Some(*n))
+                        || matches!(repr, NumberRepr::Float(f)
+                            if crate::yaml::nonfinite_literal_value(text)
+                                .is_some_and(|v| v.is_nan() == f.is_nan() && (v.is_nan() || v == *f))),
+                    "Literal::NumberLiteral's repr {repr:?} doesn't match a fresh parse of its own text {text:?} under either mode"
+                );
+                Self::NumberLiteral(*repr, SharableLiteral::from(text.as_str()))
+            }
+            Literal::Int(n) => Self::Int(*n),
+            Literal::Float(f) => Self::Float(*f),
+            Literal::String(s) => Self::String(s.clone()),
+        }
+    }
+}
+
 impl From<Literal> for OwnedValue {
     fn from(lit: Literal) -> Self {
         match lit {
@@ -9747,6 +9774,18 @@ mod tests {
                 assert_eq!(text.as_ref(), "1.500");
             }
             other => panic!("expected NumberLiteral, got {other:?}"),
+        }
+        // Borrowed `From<&Literal>` agrees with owned `From<Literal>` across every variant.
+        for lit in [
+            Literal::Null,
+            Literal::Bool(false),
+            Literal::Int(-7),
+            Literal::Float(3.5),
+            Literal::String("borrowed".into()),
+            Literal::number_literal("42".to_string()),
+            Literal::number_literal("12345678901234567890".to_string()),
+        ] {
+            assert_eq!(OwnedValue::from(&lit), OwnedValue::from(lit));
         }
     }
 

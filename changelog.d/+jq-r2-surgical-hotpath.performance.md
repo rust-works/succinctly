@@ -1,0 +1,1 @@
+- Optimize `succinctly jq` hot paths: zero-alloc borrowed `From<&Literal>` for inline `NumberLiteral`s, single-probe zero-key-clone `FieldMap`/`ObjectMapOf` removals, run-scoped jq `AnchorScope` pinning, persistent NDJSON `primary_batch_limit` and `field_scratch` reuse, and guarded `eval_generic` pipe TLS checks.
