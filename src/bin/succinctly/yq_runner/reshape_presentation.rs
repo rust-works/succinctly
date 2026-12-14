@@ -12,7 +12,8 @@ use succinctly::jq::document::{
     DistinctKeyCursors, DocumentCursor, DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
-    to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_STRING,
+    to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE,
+    KEY_STYLE_STRING,
 };
 use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
 use succinctly::jq::{
@@ -798,12 +799,7 @@ fn omit_is_rooted(expr: &Expr) -> bool {
     }
 }
 
-/// Skip ordinary navigation and writes, whose existing paths already carry
-/// metadata. A supported full expression must contain an actual reshape.
-pub(super) fn needed(expr: &Expr) -> bool {
-    if !supported(expr) || !omit_is_rooted(expr) || !env_replayable(expr) {
-        return false;
-    }
+fn has_reshape(expr: &Expr) -> bool {
     match expr {
         Expr::Builtin(_)
         | Expr::Arithmetic { .. }
@@ -811,14 +807,27 @@ pub(super) fn needed(expr: &Expr) -> bool {
             slot: MetaSlot::KeyName,
             ..
         } => true,
-        Expr::Pipe(parts) => parts.iter().any(needed),
-        Expr::Paren(inner) => needed(inner),
+        Expr::Pipe(parts) => parts.iter().any(has_reshape),
+        Expr::Paren(inner) => has_reshape(inner),
         // #5439: `. *= load("f")` writes the merge back, and `.a = load("f")` the loaded node.
         Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
         Expr::Update { filter, .. } => is_env(filter),
         _ => false,
     }
+}
+
+/// Skip ordinary navigation and writes, whose existing paths already carry
+/// metadata. A supported full expression must contain an actual reshape.
+pub(super) fn needed(expr: &Expr) -> bool {
+    supported(expr) && omit_is_rooted(expr) && env_replayable(expr) && has_reshape(expr)
+}
+
+/// Like [`needed`] for JSON output when a document may hold `<<` keys (#8740): `-o=json`
+/// prints no YAML comments, so unrooted `omit` (`.n | omit(["c"])`, #8262) can replay safely
+/// to keep alias marks on quoted `"<<"` entries.
+pub(super) fn needed_for_merge_tree(expr: &Expr) -> bool {
+    supported(expr) && env_replayable(expr) && has_reshape(expr)
 }
 
 /// Whether `expr` is a `load(..)` or an `env(NAME)` (in parentheses or not): a node decoded from text,
@@ -1340,10 +1349,17 @@ fn trace_at_depth(
                         // its `&anchor` rides along (`key: &k key`, #2598), and so
                         // does an alias used as the key (`key: *a`, #5469).
                         // And its explicit tag (`!foo q`, #5469), as the `keys` writers give it.
-                        let mut key_meta =
-                            NodeMeta::from_comment_and_style(None, tree.key_style(key)).with_tag(
+                        let raw_style = tree.key_style(key);
+                        let (entry_style, fallback_tag) = if raw_style == KEY_STYLE_PLAIN_MERGE {
+                            ("", Some("!!merge"))
+                        } else {
+                            (raw_style, None)
+                        };
+                        let mut key_meta = NodeMeta::from_comment_and_style(None, entry_style)
+                            .with_tag(
                                 tree.key_tag(key)
                                     .filter(|t| !succinctly::yaml::is_non_specific_tag(t))
+                                    .or(fallback_tag)
                                     .map(str::to_string),
                             );
                         key_meta.anchor = tree
@@ -2084,7 +2100,7 @@ fn tree_key_node<'a>(tree: &CommentTree, key: &'a str) -> Option<YqScalarNode<'a
     Some(YqScalarNode::of_document(
         key,
         tree.key_tag(key),
-        tree.key_style(key).is_empty(),
+        matches!(tree.key_style(key), "" | KEY_STYLE_PLAIN_MERGE),
     ))
 }
 

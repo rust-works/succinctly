@@ -24,7 +24,7 @@ use succinctly::jq::eval_generic::{
     to_owned_with_comments, to_owned_with_comments_pruned, to_owned_yaml_cursor,
     validate_streamed_cursors, AnchorMark, CommentTree, GenericResult, LazyElem,
     MappingMergeRecord, MergeEntryRecord, MergeSlotRecord, NodeMeta, ObjectBuilder, SilentKind,
-    KEY_STYLE_STRING, VALUE_STYLE_STRING,
+    KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING, VALUE_STYLE_STRING,
 };
 use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
@@ -8375,11 +8375,18 @@ fn splice_shadowed_copied_merges(
     }
 }
 
-/// Whether `map` holds a copied `"<<"` entry that is written as an alias and that
-/// [`splice_merge`] can write out as keys once its alias marks are dropped: one aliased mapping, or
-/// a sequence of mappings at least one of which is aliased (`<<: [*a, {k: 1}]` too, #8900). The one definition [`splice_shadowed_copied_merges`] and
-/// [`copied_merge_paths`] share, so a mapping the read-back check flags is one the splice handles.
+/// Whether `map` holds a copied `"<<"` merge entry that is written as an alias and that
+/// [`splice_merge`] can write out as keys once its alias marks are dropped: one aliased mapping,
+/// or a sequence of mappings at least one of which is aliased (`<<: [*a, {k: 1}]` too, #8900).
+///
+/// An ordinary quoted (`"<<"`, `'<<'`), block-scalar, `!!str <<`, or computed `"<<"` key is not
+/// a merge key and returns `None` (#8740). The one definition [`splice_shadowed_copied_merges`]
+/// and [`copied_merge_paths`] share, so a mapping the read-back check flags is one the splice
+/// handles.
 fn copied_merge_shape(map: &ObjectMap, tree: &CommentTree) -> Option<CopiedMerge> {
+    if !is_tree_merge_key(tree) {
+        return None;
+    }
     let merge = tree.field("<<");
     match map.get("<<") {
         Some(OwnedValue::Object(_)) if merge.alias_name().is_some() => Some(CopiedMerge::Single),
@@ -8434,11 +8441,371 @@ fn splice_unresolved_merges(
     }
 }
 
+/// Whether `tree`'s `"<<"` entry is an actual YAML merge key (`!!merge`), as opposed to an
+/// ordinary quoted (`"<<"`, `'<<'`), block-scalar, `!!str <<`, or computed `"<<"` key (#8740).
+fn is_tree_merge_key(tree: &CommentTree) -> bool {
+    tree.key_style("<<") == KEY_STYLE_PLAIN_MERGE
+        || tree
+            .key_tag("<<")
+            .is_some_and(succinctly::yaml::is_merge_tag)
+}
+
+/// Declared anchor metadata collected from the root `CommentTree` before any `explode` clears
+/// anchor declarations (#8740): `style` and `tag` let `owned_merge_source_tag` report the target's
+/// actual YAML tag (`!!str`, `!foo`, etc.) when refusing a non-mapping alias under `"<<"`, and
+/// `has_merge` tracks whether the anchor itself holds a `<<` merge (#8503).
+struct DeclaredAnchorInfo {
+    style: &'static str,
+    tag: Option<String>,
+    has_merge: bool,
+}
+
+type DeclaredAnchorMeta = IndexMap<String, DeclaredAnchorInfo>;
+
+fn collect_declared_anchors(tree: &CommentTree, out: &mut DeclaredAnchorMeta) {
+    if let Some(name) = tree.declared_anchor() {
+        out.entry(name.to_string())
+            .or_insert_with(|| DeclaredAnchorInfo {
+                style: tree.style(),
+                tag: tree.meta().tag().map(str::to_string),
+                has_merge: tree.meta().merge_record().is_some() || is_tree_merge_key(tree),
+            });
+    }
+    match tree {
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+        CommentTree::Array(_, items) => {
+            for item in items {
+                collect_declared_anchors(item, out);
+            }
+        }
+        CommentTree::Object(_, fields, _) => {
+            for child in fields.values() {
+                collect_declared_anchors(child, out);
+            }
+        }
+    }
+}
+
+fn owned_merge_source_tag(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    anchors: &DeclaredAnchorMeta,
+) -> String {
+    let target = tree.alias_name().and_then(|name| anchors.get(name));
+    if let Some(tag) = tree
+        .meta()
+        .tag()
+        .or_else(|| target.and_then(|info| info.tag.as_deref()))
+    {
+        return succinctly::yaml::reported_tag(tag);
+    }
+    let style = if !tree.style().is_empty() {
+        tree.style()
+    } else {
+        target.map_or("", |info| info.style)
+    };
+    match value.canonical().as_ref() {
+        OwnedValue::Null | OwnedValue::SpelledScalar(_, _) => "!!null".to_string(),
+        OwnedValue::Bool(_) => "!!bool".to_string(),
+        OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => {
+            "!!int".to_string()
+        }
+        OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _) => {
+            "!!float".to_string()
+        }
+        OwnedValue::String(s) => {
+            if style.is_empty() {
+                go_yaml_resolved_tag(s).to_string()
+            } else {
+                "!!str".to_string()
+            }
+        }
+        OwnedValue::Array(_) => "!!seq".to_string(),
+        OwnedValue::Object(_) => "!!map".to_string(),
+    }
+}
+
+fn refuse_owned_merge_source(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    anchors: &DeclaredAnchorMeta,
+) -> EvalError {
+    let tag = owned_merge_source_tag(value, tree, anchors);
+    EvalError::decode_failure(format!(
+        "can only use merge anchors with maps (!!map) or sequences (!!seq) of maps, \
+         but got sequence containing {tag}"
+    ))
+}
+
+/// The aliased mapping sources of a `"<<"` entry in yq's default JSON/`explode` reverse fold
+/// order (last listed first, matching `MergeView::JsonRendering`), refusing any alias that names
+/// a non-mapping (#8510, #8740). Non-alias values contribute no sources.
+fn collect_default_merge_sources<'a>(
+    merge_val: &'a OwnedValue,
+    merge_tree: &'a CommentTree,
+    anchors: &DeclaredAnchorMeta,
+) -> Result<Vec<(&'a ObjectMap, &'a CommentTree)>, EvalError> {
+    if merge_tree.alias_name().is_some() {
+        return match merge_val {
+            OwnedValue::Object(src) => Ok(vec![(src, merge_tree)]),
+            other => Err(refuse_owned_merge_source(other, merge_tree, anchors)),
+        };
+    }
+    if let OwnedValue::Array(items) = merge_val {
+        let mut sources = Vec::new();
+        for (i, item) in items.iter().enumerate().rev() {
+            let item_tree = merge_tree.at_index(i);
+            if item_tree.alias_name().is_some() {
+                match item {
+                    OwnedValue::Object(src) => sources.push((src, item_tree)),
+                    other => return Err(refuse_owned_merge_source(other, item_tree, anchors)),
+                }
+            }
+        }
+        return Ok(sources);
+    }
+    Ok(Vec::new())
+}
+
+fn clear_anchors_recursive(tree: &mut CommentTree) {
+    tree.meta_mut().anchor = None;
+    tree.meta_mut().clear_merge_record();
+    let key_names: Vec<String> = match tree {
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => return,
+        CommentTree::Array(_, items) => {
+            for item in items.iter_mut() {
+                clear_anchors_recursive(item);
+            }
+            return;
+        }
+        CommentTree::Object(_, fields, keys) => {
+            for child in fields.values_mut() {
+                clear_anchors_recursive(child);
+            }
+            keys.iter().map(|(k, _)| k.clone()).collect()
+        }
+    };
+    for k in key_names {
+        tree.clear_key_anchor(&k);
+        tree.clear_key_alias(&k);
+    }
+}
+
+/// Expand or drop a non-`!!merge` `"<<"` entry in `map` during `explode(...)` in default mode,
+/// matching yq v4.53.3's `explodeNode` which checks key text `"<<"` (#8740).
+fn explode_default_merge_at_node(
+    map: &mut ObjectMap,
+    tree: &mut CommentTree,
+    anchors: &DeclaredAnchorMeta,
+) -> Result<(), EvalError> {
+    if !map.contains_key("<<") || is_tree_merge_key(tree) {
+        return Ok(());
+    }
+    if !matches!(tree, CommentTree::Object(..)) {
+        return Ok(());
+    }
+    let Some(merge_val) = map.get("<<") else {
+        return Ok(());
+    };
+    let merge_tree = tree.field("<<");
+    let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
+    let meta = tree.meta().clone();
+    let entries: Vec<(&String, &OwnedValue)> = map.occurrences().collect();
+    let Some(merge_idx) = entries.iter().rposition(|(k, _)| k.as_str() == "<<") else {
+        return Ok(());
+    };
+    let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
+    for (idx, &(k, _)) in entries.iter().enumerate() {
+        last_idx.insert(k.as_str(), idx);
+    }
+    let later_own: std::collections::BTreeSet<&str> = entries[merge_idx + 1..]
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let mut new_map = ObjectMap::with_capacity(map.len());
+    let mut new_fields: IndexMap<String, CommentTree> = IndexMap::new();
+    let mut new_keys: IndexMap<String, succinctly::jq::eval_generic::KeyMeta> = IndexMap::new();
+    let mut put = |k: &String,
+                   v: &OwnedValue,
+                   field_tree: CommentTree,
+                   from_tree: &CommentTree,
+                   strip_key_anchors: bool| {
+        new_map.insert(k.clone(), v.clone());
+        new_fields.insert(k.clone(), field_tree);
+        new_keys.shift_remove(k);
+        if let Some(km) = from_tree.key_meta(k) {
+            let kept = if strip_key_anchors {
+                km.without_anchor_and_alias()
+            } else {
+                Some(km.clone())
+            };
+            if let Some(kept) = kept {
+                new_keys.insert(k.clone(), kept);
+            }
+        }
+    };
+    for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
+        if k.as_str() != "<<" && last_idx.get(k.as_str()) == Some(&idx) {
+            put(k, v, tree.field(k).clone(), tree, false);
+        }
+    }
+    let source_count = sources.len();
+    for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
+        let is_last = src_idx + 1 == source_count;
+        for (sk, sv) in src_map {
+            if is_last && later_own.contains(sk.as_str()) {
+                continue;
+            }
+            let mut copied_tree = src_tree.field(sk).clone();
+            clear_anchors_recursive(&mut copied_tree);
+            put(sk, sv, copied_tree, src_tree, true);
+        }
+    }
+    for (offset, &(k, v)) in entries[merge_idx + 1..].iter().enumerate() {
+        let idx = merge_idx + 1 + offset;
+        if last_idx.get(k.as_str()) == Some(&idx) {
+            put(k, v, tree.field(k).clone(), tree, false);
+        }
+    }
+    *map = new_map;
+    *tree = CommentTree::object(meta, new_fields, new_keys);
+    Ok(())
+}
+
+/// Whether any mapping in `(value, tree)` holds a `"<<"` key that yq's default JSON encoder may
+/// expand or drop (#8740, #8503). Fast-path gate so documents without such keys avoid cloning.
+fn has_non_merge_double_lt(value: &OwnedValue, tree: &CommentTree) -> bool {
+    match value {
+        OwnedValue::Object(map) => {
+            if matches!(tree, CommentTree::Object(..))
+                && map.contains_key("<<")
+                && (!is_tree_merge_key(tree) || tree.meta().merge_record().is_some())
+            {
+                return true;
+            }
+            map.iter()
+                .any(|(k, v)| has_non_merge_double_lt(v, tree.field(k)))
+        }
+        OwnedValue::Array(items) => items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| has_non_merge_double_lt(item, tree.at_index(i))),
+        _ => false,
+    }
+}
+
+/// Whether `tree`'s `"<<"` entry should be expanded or dropped in owned default-mode `-o=json`:
+/// - Any non-`!!merge` `"<<"` key (`"<<": ...`, `'<<': ...`, `!!str <<: ...`) expands or drops by
+///   key text (#8740).
+/// - A `!!merge <<` entry copied from a merged source anchor that is itself declared in the same
+///   output document (e.g. `mid: &mid {<<: *base, r: 3}` then `a[0]: {<<: *mid, z: 9}`, #8503)
+///   also expands, matching yq's in-place explosion of `&mid` before `a[0]` merges it.
+fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchorMeta) -> bool {
+    if !matches!(tree, CommentTree::Object(..)) {
+        return false;
+    }
+    if !is_tree_merge_key(tree) {
+        return true;
+    }
+    tree.meta().merge_record().is_some_and(|record| {
+        record.slots.iter().any(|slot| match slot {
+            MergeSlotRecord::Merge(entry) => entry
+                .anchors
+                .iter()
+                .any(|a| anchors.get(a).is_some_and(|info| info.has_merge)),
+            MergeSlotRecord::Local(_) => false,
+        })
+    })
+}
+
+/// Apply yq's default-mode JSON merge expansion to every mapping in `value` holding an expandable
+/// `"<<"` key (#8740, #8503), mirroring `MergeView::JsonRendering` for owned results.
+fn explode_default_merges_for_json(
+    value: &mut OwnedValue,
+    tree: &CommentTree,
+    anchors: &DeclaredAnchorMeta,
+) -> Result<(), EvalError> {
+    match value {
+        OwnedValue::Object(map) => {
+            if should_expand_double_lt_for_json(tree, anchors) {
+                if let Some(merge_val) = map.get("<<") {
+                    let merge_tree = tree.field("<<");
+                    let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
+                    let entries: Vec<(&String, &OwnedValue)> = map.occurrences().collect();
+                    if let Some(merge_idx) = entries.iter().rposition(|(k, _)| k.as_str() == "<<") {
+                        let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
+                        for (idx, &(k, _)) in entries.iter().enumerate() {
+                            last_idx.insert(k.as_str(), idx);
+                        }
+                        let later_own: std::collections::BTreeSet<&str> = entries[merge_idx + 1..]
+                            .iter()
+                            .map(|(k, _)| k.as_str())
+                            .collect();
+                        let mut new_map = ObjectMap::with_capacity(map.len());
+                        for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
+                            if k.as_str() != "<<" && last_idx.get(k.as_str()) == Some(&idx) {
+                                let mut cloned = v.clone();
+                                explode_default_merges_for_json(
+                                    &mut cloned,
+                                    tree.field(k),
+                                    anchors,
+                                )?;
+                                new_map.insert(k.clone(), cloned);
+                            }
+                        }
+                        let source_count = sources.len();
+                        for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
+                            let is_last = src_idx + 1 == source_count;
+                            for (sk, sv) in src_map {
+                                if is_last && later_own.contains(sk.as_str()) {
+                                    continue;
+                                }
+                                let mut cloned = sv.clone();
+                                explode_default_merges_for_json(
+                                    &mut cloned,
+                                    src_tree.field(sk),
+                                    anchors,
+                                )?;
+                                new_map.insert(sk.clone(), cloned);
+                            }
+                        }
+                        for (offset, &(k, v)) in entries[merge_idx + 1..].iter().enumerate() {
+                            let idx = merge_idx + 1 + offset;
+                            if last_idx.get(k.as_str()) == Some(&idx) {
+                                let mut cloned = v.clone();
+                                explode_default_merges_for_json(
+                                    &mut cloned,
+                                    tree.field(k),
+                                    anchors,
+                                )?;
+                                new_map.insert(k.clone(), cloned);
+                            }
+                        }
+                        *map = new_map;
+                        return Ok(());
+                    }
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                explode_default_merges_for_json(v, tree.field(k), anchors)?;
+            }
+            Ok(())
+        }
+        OwnedValue::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                explode_default_merges_for_json(item, tree.at_index(i), anchors)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// [`splice_unresolved_merges`] for one mapping and its presentation. A mapping with repeated keys,
 /// a `<<` that is not a mapping or a sequence of them, and one with a source still written `*name`
 /// are left as they are: that source merges, and by yq's rules replaces keys written before it.
 fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
-    if map.has_shadows() {
+    if map.has_shadows() || !is_tree_merge_key(tree) {
         return;
     }
     let Some(merge) = map.get("<<").cloned() else {
@@ -8704,7 +9071,7 @@ fn copied_merge_field_matches_entry<'c>(
     if y_parent.key_anchor("<<").is_some()
         || y_parent.key_tag("<<").is_some()
         || y_parent.key_alias("<<").is_some()
-        || !y_parent.key_style("<<").is_empty()
+        || !matches!(y_parent.key_style("<<"), "" | KEY_STYLE_PLAIN_MERGE)
         || y_parent.key_comment("<<") != entry.key_comment.as_deref()
     {
         return false;
@@ -8835,7 +9202,15 @@ fn compute_validated_folded_keys<'v, 'c>(
     declared: &IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
     sort_keys: bool,
 ) -> MergeVerdict {
-    if obj.has_shadows() || (record.spec_mode && obj.contains_key("<<")) {
+    let has_local_double_lt = record
+        .slots
+        .iter()
+        .any(|slot| matches!(slot, MergeSlotRecord::Local(k) if k == "<<"));
+    if obj.has_shadows()
+        || (record.spec_mode
+            && obj.contains_key("<<")
+            && (!has_local_double_lt || is_tree_merge_key(comments)))
+    {
         return MergeVerdict::Decline;
     }
 
@@ -8965,6 +9340,9 @@ fn compute_validated_folded_keys<'v, 'c>(
                             if merge_slots.next().is_some() {
                                 return MergeVerdict::Decline;
                             }
+                            if expected_merged.contains_key("<<") {
+                                return MergeVerdict::Decline;
+                            }
                             expected_merge_entry = Some(anchor_merge_entry);
                             for (ak, av) in anchor_obj {
                                 if !anchor_folded.contains(ak) {
@@ -8975,7 +9353,14 @@ fn compute_validated_folded_keys<'v, 'c>(
                                 }
                             }
                         } else {
-                            if anchor_obj.contains_key("<<") {
+                            // Decline if `anchor_obj` holds an un-folded `!!merge <<` key (or
+                            // conflicts with an already-recorded `expected_merge_entry`); an
+                            // ordinary quoted / `!!str` `"<<"` key on the anchor folds like any
+                            // other member (#8740).
+                            if anchor_obj.contains_key("<<")
+                                && (is_tree_merge_key(decl.comments)
+                                    || expected_merge_entry.is_some())
+                            {
                                 return MergeVerdict::Decline;
                             }
                             for (ak, av) in anchor_obj {
@@ -8999,6 +9384,9 @@ fn compute_validated_folded_keys<'v, 'c>(
     //   and emitted as a local override after `<<`.
     let mut folded_keys: Vec<String> = Vec::new();
     if let Some(anchor_merge_entry) = expected_merge_entry {
+        if slot_local_set.contains("<<") {
+            return MergeVerdict::Decline;
+        }
         let Some(actual_merge_val) = obj.get("<<") else {
             return MergeVerdict::Decline;
         };
@@ -9011,7 +9399,10 @@ fn compute_validated_folded_keys<'v, 'c>(
             return MergeVerdict::Decline;
         }
         folded_keys.push("<<".to_string());
-    } else if obj.contains_key("<<") {
+    } else if obj.contains_key("<<")
+        && !expected_merged.contains_key("<<")
+        && (!slot_local_set.contains("<<") || is_tree_merge_key(comments))
+    {
         return MergeVerdict::Decline;
     }
     for (&ak, &(expected_val, anchor_tree)) in &expected_merged {
@@ -9188,12 +9579,14 @@ fn validate_merge_records(
         }
         for path in &mismatched {
             let steps = tree_steps_of(path);
-            if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
+            let has_merge_key = comment_tree_at_path_mut(comments, &steps).is_some_and(|node| {
                 node.meta_mut().clear_merge_record();
-            }
+                is_tree_merge_key(node)
+            });
             // An expanded mapping that still holds a copied aliased `"<<"` would merge it again on
             // read-back; the printed route splices it out as it does a pre-merge shadow (#8503).
-            if matches!(owned_value_at(value, path), Some(OwnedValue::Object(map)) if map.contains_key("<<"))
+            if has_merge_key
+                && matches!(owned_value_at(value, path), Some(OwnedValue::Object(map)) if map.contains_key("<<"))
                 && !shadowed_merges.contains(path)
             {
                 shadowed_merges.push(path.clone());
@@ -9222,15 +9615,29 @@ fn tree_steps_of(path: &[MetaPathStep]) -> Vec<TreeStep<'_>> {
         .collect()
 }
 
+/// The subtree of `tree` at `path`, falling back to [`CommentTree::shared_empty`] for any
+/// unannotated step.
+fn comment_tree_at_meta_path<'t>(tree: &'t CommentTree, path: &[MetaPathStep]) -> &'t CommentTree {
+    let mut node = tree;
+    for step in path {
+        node = match step {
+            MetaPathStep::Key(key) => node.field(key),
+            MetaPathStep::Index(i) => node.at_index(*i),
+        };
+    }
+    node
+}
+
 /// The paths among `paths` whose mapping, as `value` and `comments` write it, a reader would
 /// resolve to a value other than the one in the pipeline (#8900, ADR-0018 rule 4(b)).
 ///
 /// The document is written as YAML and read back by the same reader every input takes, under the
 /// same merge order (yq's own by default, the spec's under `--yaml-fix-merge-anchor-to-spec`), so
 /// each `<<` is resolved against the anchors as they are written, folds of their own included.
-/// Both sides are compared with every `<<` entry they still hold resolved
-/// ([`merges_resolved`]). Text that does not read back at all fails every path. Called only with
-/// a path to check, so a document with no `<<` written never pays for it.
+/// Both sides are compared with every `<<` merge entry they still hold resolved
+/// ([`merges_resolved`]), leaving quoted or `!!str` `"<<"` keys intact (#8740). Text that does not
+/// read back at all fails every path. Called only with a path to check, so a document with no `<<`
+/// written never pays for it.
 #[inline(never)]
 fn merges_not_reading_back(
     value: &OwnedValue,
@@ -9240,7 +9647,7 @@ fn merges_not_reading_back(
 ) -> Vec<Vec<MetaPathStep>> {
     let config = OutputConfig::read_back_probe(sort_keys);
     let text = emit_yaml_value(value, comments, &config, "", false);
-    let Some(read) = read_back_yaml(text.as_bytes()) else {
+    let Some((read, read_comments)) = read_back_yaml(text.as_bytes()) else {
         return paths.to_vec();
     };
     paths
@@ -9248,7 +9655,9 @@ fn merges_not_reading_back(
         .filter(
             |path| match (owned_value_at(value, path), owned_value_at(&read, path)) {
                 (Some(ours), Some(theirs)) => {
-                    merges_resolved(ours, 0) != merges_resolved(theirs, 0)
+                    let ours_tree = comment_tree_at_meta_path(comments, path);
+                    let theirs_tree = comment_tree_at_meta_path(&read_comments, path);
+                    merges_resolved(ours, ours_tree, 0) != merges_resolved(theirs, theirs_tree, 0)
                 }
                 _ => true,
             },
@@ -9257,40 +9666,58 @@ fn merges_not_reading_back(
         .collect()
 }
 
-/// `value` with each mapping's `<<` entry replaced by the members it names, under the keys the
-/// mapping does not already hold, the earlier-listed source winning: what a lookup into the
-/// mapping answers, and the rule [`splice_merge`] writes such an entry out by (#8900). A mapping
-/// with repeated keys, and a `<<` that is not a mapping or a sequence of them, are kept as they
-/// are.
-fn merges_resolved(value: &OwnedValue, depth: usize) -> OwnedValue {
+/// `value` with each mapping's merge `<<` entry replaced by the members it names, under the keys
+/// the mapping does not already hold, the earlier-listed source winning (#8900).
+///
+/// Matches what a lookup into the mapping answers and the rule [`splice_merge`] writes such an
+/// entry out by. A mapping with repeated keys, a `<<` that is not a mapping or a sequence of them,
+/// and a quoted, block-scalar, `!!str`, or computed `"<<"` key (`!is_tree_merge_key`, #8740) are
+/// kept as they are.
+fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> OwnedValue {
     assert_value_tree_depth(depth);
     match value {
         OwnedValue::Array(items) => OwnedValue::Array(
             items
                 .iter()
-                .map(|item| merges_resolved(item, depth + 1))
+                .enumerate()
+                .map(|(i, item)| merges_resolved(item, tree.at_index(i), depth + 1))
                 .collect::<Vec<_>>()
                 .into(),
         ),
         OwnedValue::Object(map) if !map.has_shadows() => {
-            let sources: Option<Vec<&OwnedValue>> = match map.get("<<") {
-                None => Some(Vec::new()),
-                Some(source @ OwnedValue::Object(_)) => Some(vec![source]),
-                Some(OwnedValue::Array(items))
-                    if items.iter().all(|i| matches!(i, OwnedValue::Object(_))) =>
-                {
-                    Some(items.iter().collect())
+            let sources: Option<Vec<(&OwnedValue, &CommentTree)>> = if is_tree_merge_key(tree) {
+                let merge_tree = tree.field("<<");
+                match map.get("<<") {
+                    None => Some(Vec::new()),
+                    Some(source @ OwnedValue::Object(_)) => Some(vec![(source, merge_tree)]),
+                    Some(OwnedValue::Array(items))
+                        if items.iter().all(|i| matches!(i, OwnedValue::Object(_))) =>
+                    {
+                        Some(
+                            items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, item)| (item, merge_tree.at_index(i)))
+                                .collect(),
+                        )
+                    }
+                    Some(_) => None,
                 }
-                Some(_) => None,
+            } else {
+                None
             };
             let mut out = ObjectMap::with_capacity(map.len());
             for (key, member) in map {
                 if key != "<<" || sources.is_none() {
-                    out.insert(key.clone(), merges_resolved(member, depth + 1));
+                    out.insert(
+                        key.clone(),
+                        merges_resolved(member, tree.field(key), depth + 1),
+                    );
                 }
             }
-            for source in sources.unwrap_or_default() {
-                if let OwnedValue::Object(members) = merges_resolved(source, depth + 1) {
+            for (source, source_tree) in sources.unwrap_or_default() {
+                if let OwnedValue::Object(members) = merges_resolved(source, source_tree, depth + 1)
+                {
                     for (key, member) in &members {
                         if !out.contains_key(key) {
                             out.insert(key.clone(), member.clone());
@@ -9347,9 +9774,9 @@ fn copied_merge_paths(value: &OwnedValue, comments: &CommentTree) -> Vec<Vec<Met
     out
 }
 
-/// The value a reader takes from the first document of the YAML `bytes`, merges resolved as the
-/// input of a run resolves them; `None` when it does not read.
-fn read_back_yaml(bytes: &[u8]) -> Option<OwnedValue> {
+/// The value and presentation tree a reader takes from the first document of the YAML `bytes`,
+/// merges resolved as the input of a run resolves them; `None` when it does not read.
+fn read_back_yaml(bytes: &[u8]) -> Option<(OwnedValue, CommentTree)> {
     let mut index = build_yq_source(bytes, true).ok()?;
     index.render_merges_through_aliases_only();
     let root = index.root(bytes);
@@ -9357,9 +9784,7 @@ fn read_back_yaml(bytes: &[u8]) -> Option<OwnedValue> {
         return None;
     };
     let (cursor, _) = docs.uncons_cursor()?;
-    to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor))
-        .ok()
-        .map(|(value, _)| value)
+    to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok()
 }
 
 /// One pass of [`validate_merge_records`], adding the path of each mapping it folds to `folded`.
@@ -13546,6 +13971,19 @@ fn writes_tag(expr: &Expr) -> bool {
     })
 }
 
+/// Whether `expr` contains an `explode(...)` write anywhere (#8740).
+fn writes_explode(expr: &Expr) -> bool {
+    jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::MetaAssign {
+                slot: MetaSlot::Explode,
+                ..
+            }
+        )
+    })
+}
+
 /// Whether `expr` contains an `alias` metadata write anywhere (#5483): the one slot that puts a
 /// `*name` mark in a document that had none, so the soundness pass has to run for it.
 fn writes_alias(expr: &Expr) -> bool {
@@ -14621,9 +15059,20 @@ fn apply_meta_assign_writes(
     writes: &[ResolvedMetaWrite],
     value: &mut OwnedValue,
     tree: &mut CommentTree,
+    expand_default_merges: bool,
 ) -> Result<(), EvalError> {
     // Paths a container head was written to earlier in this pipe: that head lives on the
     // container's first entry, which a clear of the container's own slot does not reach.
+    // Snapshot declared anchor styles/tags before any `Explode` clears `&anchor` marks, so
+    // refusing a non-mapping alias under `"<<"` reports the anchor's true tag (`!!str`, `!foo`).
+    let mut declared_anchors = DeclaredAnchorMeta::new();
+    if expand_default_merges
+        && writes
+            .iter()
+            .any(|write| matches!(write.effect, MetaEffect::Explode))
+    {
+        collect_declared_anchors(tree, &mut declared_anchors);
+    }
     let mut container_heads: Vec<&[MetaPathStep]> = Vec::new();
     // The comment tree as the assignment being applied found it (#2796): its targets are judged
     // against it, so a head one target leaves on the next entry is not that entry's own.
@@ -14812,6 +15261,11 @@ fn apply_meta_assign_writes(
                 node.meta_mut().anchor = name.clone().map(AnchorMark::Declares);
             }
             MetaEffect::Explode => {
+                if expand_default_merges {
+                    if let OwnedValue::Object(map) = node_value {
+                        explode_default_merge_at_node(map, node, &declared_anchors)?;
+                    }
+                }
                 node.meta_mut().anchor = None;
                 node.meta_mut().clear_merge_record();
             }
@@ -16258,9 +16712,14 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
         }
     }
-    // Also for output with no comments on a document with aliases: the write runs on its own, so
-    // it goes through the aliases and the navigation reads what it left (#8717).
-    let split = if need_comments || cursor.index().has_aliases() {
+    // Also for output with no comments on a document with aliases or default-mode `<<` keys: the
+    // write runs on its own, so it goes through the aliases / default `explode` expansion and the
+    // navigation reads what it left (#8717, #8740).
+    let split = if need_comments
+        || cursor.index().has_aliases()
+        || (!succinctly::yaml::merge_anchor_to_spec()
+            && succinctly::yaml::may_hold_merge_keys(cursor))
+    {
         split_trailing_static_nav(expr)
     } else {
         None
@@ -16748,7 +17207,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             && !writes_tag(expr)
             && !assign_reads_tree_by_shape(expr)
     };
-    let presentation_sync_ctx = match ((need_comments || writes_tag(expr))
+    let keep_merge_tree =
+        !succinctly::yaml::merge_anchor_to_spec() && succinctly::yaml::may_hold_merge_keys(cursor);
+    let presentation_sync_ctx = match ((need_comments || writes_tag(expr) || keep_merge_tree)
         && is_alias_sensitive_assign(expr))
     .then(|| match pristine_override {
         Some(sub) => Ok(sub),
@@ -16785,19 +17246,22 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // function already do, matching real yq's own "error, no document
     // printed" contract for this case.
     let resolved_meta_writes = match presentation_sync_ctx.as_ref() {
-        Some((pristine, _)) => match resolve_meta_assign_writes(
-            expr,
-            pristine,
-            || {
-                has_aliases
-                    || cursor.index().has_explicit_tags()
-                    || succinctly::yaml::may_hold_merge_keys(cursor)
-            },
-            sink,
-        ) {
-            Some(writes) => writes,
-            None => return Ok(Vec::new()),
-        },
+        Some((pristine, _)) if need_comments || writes_tag(expr) || writes_explode(expr) => {
+            match resolve_meta_assign_writes(
+                expr,
+                pristine,
+                || {
+                    has_aliases
+                        || cursor.index().has_explicit_tags()
+                        || succinctly::yaml::may_hold_merge_keys(cursor)
+                },
+                sink,
+            ) {
+                Some(writes) => writes,
+                None => return Ok(Vec::new()),
+            }
+        }
+        Some(_) => Vec::new(),
         // A route that keeps no comments of its own (several results, a constructed value, a
         // bind) cannot place a head, foot or `comments` write, and before #2796 raised for them
         // from the evaluator: say so instead of printing without it. A route with no use for
@@ -16956,7 +17420,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // the string `"5"` under `-P -o json` exactly as it does under `-P`'s
     // YAML output, which already went through the cursor-aware path.
     let owned_with_comments = |c: &YamlCursor<'_, W>| {
-        if need_comments {
+        if need_comments || keep_merge_tree {
             // The document-root/first-document/scalar-vs-collection gating
             // for a bare result's standalone head/foot now lives in
             // `to_owned_with_comments` itself (#2795 PR B review), since
@@ -17197,7 +17661,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // The generic evaluator owns semantics, including typed/duplicate keys;
     // a mismatching trace must not supply a guessed tree.
     let mut document_tree: Option<CommentTree> = None;
-    if need_comments && reshape_presentation::navigation_construction(expr) {
+    if (need_comments || keep_merge_tree) && reshape_presentation::navigation_construction(expr) {
         // #865: a construction of plain reads is replayed from the nodes it names.
         if let Ok(results) = &mut docs {
             if results.len() == 1
@@ -17212,8 +17676,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 }
             }
         }
-    } else if need_comments
-        && reshape_presentation::needed(expr)
+    } else if ((need_comments && reshape_presentation::needed(expr))
+        || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr)))
         && (cursor.text().len() <= PICK_REPLAY_MAX_BYTES
             || !reshape_presentation::contains_pick(expr))
     {
@@ -17383,9 +17847,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     if !resolved_meta_writes.is_empty() {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
-                if let Err(refusal) =
-                    apply_meta_assign_writes(&resolved_meta_writes, value, comments)
-                {
+                if let Err(refusal) = apply_meta_assign_writes(
+                    &resolved_meta_writes,
+                    value,
+                    comments,
+                    keep_merge_tree,
+                ) {
                     // A write the comment tree cannot place exactly (#2796): no document is
                     // printed, as for any other metadata write that fails.
                     sink.report(DiagStyle::Yq, &refusal, &no_location());
@@ -17449,7 +17916,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #7230): the comment of a flow collection `-P` writes in block style, and of a scalar a write
     // replaced with a block collection. Before the style is gone, which says which collections are
     // written in flow.
-    if places_held_comments && (strip_style || reconciles) {
+    if need_comments && places_held_comments && (strip_style || reconciles) {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 defer_held_line_comments(value, comments, strip_style);
@@ -17520,17 +17987,22 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 enforce_anchor_soundness_from(value, comments, sort_keys, origin);
             }
         };
-    if has_aliases || writes_alias(expr) {
-        if let Ok(docs) = &mut docs {
-            for (value, comments) in docs.iter_mut() {
-                settle(value, comments, None);
+    // Anchor soundness is a YAML-emission rule (#763): non-YAML output (e.g. `-o=json`) emits no
+    // `&anchor`/`*alias` syntax, and default-mode JSON merge expansion (#8740, #8262) needs `*alias`
+    // marks preserved on navigated/omitted subtrees whose anchor lies outside the result.
+    if need_comments {
+        if has_aliases || writes_alias(expr) {
+            if let Ok(docs) = &mut docs {
+                for (value, comments) in docs.iter_mut() {
+                    settle(value, comments, None);
+                }
             }
-        }
-    } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
-        // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
-        // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
-        for (value, comments) in docs.iter_mut() {
-            settle(value, comments, Some(origin));
+        } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
+            // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
+            // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
+            for (value, comments) in docs.iter_mut() {
+                settle(value, comments, Some(origin));
+            }
         }
     }
 
@@ -18425,9 +18897,28 @@ fn write_result<W: Write>(
     // formatting; #2988 removed a dead `float_style` field this site used to
     // pass, which never actually reached this convention's own float
     // rendering.
+    // #8740: yq's default JSON encoder merges or drops quoted / `!!str` `"<<"` keys by key text,
+    // even though traversal and the YAML DOM treat them as ordinary string keys. Mirror
+    // `MergeView::JsonRendering` for owned results before encoding.
+    let exploded_json;
+    let json_value = if !config.json_sourced_floats
+        && !succinctly::yaml::merge_anchor_to_spec()
+        && has_non_merge_double_lt(value, comments)
+    {
+        let mut declared_anchors = DeclaredAnchorMeta::new();
+        collect_declared_anchors(comments, &mut declared_anchors);
+        let mut cloned = value.clone();
+        if let Err(e) = explode_default_merges_for_json(&mut cloned, comments, &declared_anchors) {
+            anyhow::bail!("{e}");
+        }
+        exploded_json = cloned;
+        &exploded_json
+    } else {
+        value
+    };
     let _ = output::take_non_finite_json_write();
     let json_str = output::format_json(
-        value,
+        json_value,
         &JsonFormatOpts {
             indent: if config.compact {
                 ""
@@ -18457,7 +18948,7 @@ fn write_result<W: Write>(
     // A flag the walk cannot explain (a query literal like `1e400` under `--input-format json`,
     // #1498) keeps the `null` it was written with.
     if output::take_non_finite_json_write() {
-        if let Some(message) = value.yq_non_finite_json_error(config.sort_keys) {
+        if let Some(message) = json_value.yq_non_finite_json_error(config.sort_keys) {
             anyhow::bail!(message);
         }
     }
@@ -19206,7 +19697,7 @@ fn emit_yaml_value_at_depth(
                     let key = with_key_anchor(
                         kc,
                         k,
-                        yaml_quote_key(k, kc.key_style(k), true, config.json_sourced_floats),
+                        emit_quoted_key(kc, k, true, config.json_sourced_floats),
                         true,
                     );
                     let field_comments = field_comments_of(comments, k, live, ordinal);
@@ -19303,7 +19794,7 @@ fn emit_yaml_value_at_depth(
                         Some(with_key_anchor(
                             kc,
                             k,
-                            yaml_quote_key(k, kc.key_style(k), false, config.json_sourced_floats),
+                            emit_quoted_key(kc, k, false, config.json_sourced_floats),
                             false,
                         ))
                     }
@@ -19324,7 +19815,7 @@ fn emit_yaml_value_at_depth(
                         with_key_anchor(
                             kc,
                             k,
-                            yaml_quote_key(k, kc.key_style(k), false, config.json_sourced_floats),
+                            emit_quoted_key(kc, k, false, config.json_sourced_floats),
                             false,
                         )
                     });
@@ -20259,6 +20750,17 @@ fn yaml_quote_string_with_style(s: &str, style: &str, in_flow: bool, json_source
     }
 }
 
+/// Quote a mapping key for YAML emission, keeping an explicitly tagged plain `<<` (`!!str <<`,
+/// `!!merge <<`, `!custom <<`) unquoted behind its tag while quoting any untagged string `"<<"`
+/// key (#8740).
+fn emit_quoted_key(kc: &CommentTree, k: &str, flow: bool, json_sourced: bool) -> String {
+    let style = kc.key_style(k);
+    if k == "<<" && style.is_empty() && kc.key_tag(k).is_some() {
+        return String::from("<<");
+    }
+    yaml_quote_key(k, style, flow, json_sourced)
+}
+
 /// Quote a YAML key if needed.
 ///
 /// #3588: a key is a string with no style of its own here, so it takes the encoder's
@@ -20279,6 +20781,7 @@ fn yaml_quote_key(s: &str, style: &str, flow: bool, json_sourced: bool) -> Strin
     match style {
         "single" if can_single_quote(s) => return yaml_single_quote_escaped(s),
         "double" => return yaml_double_quote_escaped(s),
+        KEY_STYLE_PLAIN_MERGE => return String::from("<<"),
         // `-P` stripped the quoting but not the fact that the key is a string, so it
         // is written the way go-yaml writes any string: plain unless that would read
         // back as another type.
@@ -20288,6 +20791,11 @@ fn yaml_quote_key(s: &str, style: &str, flow: bool, json_sourced: bool) -> Strin
             }
         }
         _ => {}
+    }
+    // #8740: any untagged `"<<"` key without `KEY_STYLE_PLAIN_MERGE` is a string key (computed or
+    // newly written) and must stay quoted so it does not read back as a YAML merge key.
+    if s == "<<" {
+        return String::from("\"<<\"");
     }
     if let Some(scalar) = go_yaml_dom_scalar(s, flow, json_sourced, true) {
         return scalar;

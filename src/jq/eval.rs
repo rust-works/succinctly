@@ -2350,6 +2350,18 @@ pub mod alias_identity {
             if self.merged.is_empty() {
                 return None;
             }
+            // #8740: a mapping with its own `<<` merge slot addresses that own `<<` key directly
+            // on `.m["<<"]` / `del(.m["<<"])`, never a merged source's quoted `"<<"` member.
+            if let Some((OwnedValue::String(last), container)) = prefix.split_last() {
+                if last.as_str() == "<<"
+                    && self
+                        .merged_mappings
+                        .iter()
+                        .any(|mm| mm.mapping == container)
+                {
+                    return None;
+                }
+            }
             let member = &self.merged[*self.merged_by_member.get(&position_key(prefix)?)?];
             same_node(doc, prefix, &member.render_home).then_some(member)
         }
@@ -3501,6 +3513,16 @@ pub mod alias_identity {
             // place it from that source (#8482).
             let mut deleted_slots: Vec<(&MergedMember, OwnedValue)> = Vec::new();
             for member in &table.merged {
+                if let Some((OwnedValue::String(last), container)) = member.member.split_last() {
+                    if last.as_str() == "<<"
+                        && table
+                            .merged_mappings
+                            .iter()
+                            .any(|mm| mm.mapping == container)
+                    {
+                        continue;
+                    }
+                }
                 let mut key = Vec::new();
                 let below_target = member.member.split_last().is_some_and(|(_, parents)| {
                     // The root counts too: `. |= (.item.x = 7)` has the empty path.

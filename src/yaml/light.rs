@@ -1861,6 +1861,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         sort_keys: bool,
     ) -> StreamResult {
         let mut walk = JsonWalk::new(self, true);
+        precheck_json_merge_sources(*self, &mut walk)?;
         self.stream_json_value(out, 0, indent.width, indent.unit, sort_keys, &mut walk)
     }
 
@@ -1886,13 +1887,15 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         // wrapper. Via the cursor, not the extracted
                         // `YamlValue`: the document's own tag lives on its
                         // cursor's `bp_pos` (#224).
+                        let mut walk = JsonWalk::new(&first_cursor, true);
+                        precheck_json_merge_sources(first_cursor, &mut walk)?;
                         return first_cursor.stream_json_value(
                             out,
                             0,
                             indent.width,
                             indent.unit,
                             sort_keys,
-                            &mut JsonWalk::new(&first_cursor, true),
+                            &mut walk,
                         );
                     }
                 }
@@ -1901,6 +1904,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
 
         // Multiple documents or not at root - output as-is
         let mut walk = JsonWalk::new(self, true);
+        precheck_json_merge_sources(*self, &mut walk)?;
         self.stream_json_value(out, 0, indent.width, indent.unit, sort_keys, &mut walk)
     }
 
@@ -3570,8 +3574,9 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                         reject_merge_alias_to_non_mapping(*self, &mut walk.merge)?;
                     }
                     // #4983: a mapping renders through yq's rendering expansion, not the iteration
-                    // one.
-                    fields.rendered_for_json()
+                    // one. Pass `walk` so a merge source already exploded earlier in the same
+                    // JSON result/run contributes its exploded members (#8669, #8740).
+                    fields.rendered_for_json_in(walk)
                 };
                 if fields.is_empty() {
                     return Ok(out.write_str("{}")?);
@@ -6812,6 +6817,13 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
         self.rendered_as(MergeView::JsonRendering)
     }
 
+    /// [`rendered_for_json`](Self::rendered_for_json) with the active [`JsonWalk`], so a merge
+    /// source already exploded earlier in the same result/run contributes its exploded members
+    /// (dropping or expanding its own `"<<"` as yq's in-place explode does, #8740).
+    fn rendered_for_json_in(&self, walk: &JsonWalk) -> Self {
+        self.rendered_as_in(MergeView::JsonRendering, Some(walk))
+    }
+
     /// This list with each aliased `<<` entry in it replaced by the members it names (#8502).
     ///
     /// Such an entry is a merged source's own `<<`, which the rendering copies in as data. A YAML
@@ -6848,6 +6860,10 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
     }
 
     fn rendered_as(&self, view: MergeView) -> Self {
+        self.rendered_as_in(view, None)
+    }
+
+    fn rendered_as_in(&self, view: MergeView, exploded: Option<&JsonWalk>) -> Self {
         match &self.inner {
             FieldsInner::Direct(_) => self.clone(),
             // The same list when no `<<` has two sources to order differently.
@@ -6855,17 +6871,19 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
                 views_differ: false,
                 ..
             } => self.clone(),
-            FieldsInner::Merged { first_key, .. } => match resolve_merge_keys(**first_key, view) {
-                Some((entries, views_differ)) => Self {
-                    inner: FieldsInner::Merged {
-                        entries: Rc::new(entries),
-                        views_differ,
-                        first_key: first_key.clone(),
-                        index: 0,
+            FieldsInner::Merged { first_key, .. } => {
+                match resolve_merge_keys_in(**first_key, view, exploded) {
+                    Some((entries, views_differ)) => Self {
+                        inner: FieldsInner::Merged {
+                            entries: Rc::new(entries),
+                            views_differ,
+                            first_key: first_key.clone(),
+                            index: 0,
+                        },
                     },
-                },
-                None => self.clone(),
-            },
+                    None => self.clone(),
+                }
+            }
         }
     }
 
@@ -6967,16 +6985,17 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
     }
 
     fn find_cursor_at_depth(&self, name: &str, depth: usize) -> Option<YamlCursor<'a, W>> {
-        // The literal `<<` entry only exists in the collapsed view, so that
-        // name reads the view.
-        if name != "<<" {
-            if let FieldsInner::Merged { first_key, .. } = &self.inner {
-                return if merge_anchor_to_spec() {
-                    Self::traverse_fields_spec(**first_key, name, depth, &mut BTreeMap::new())
-                } else {
-                    Self::traverse_fields(**first_key, name, depth, &mut BTreeMap::new())
-                };
+        if let FieldsInner::Merged { first_key, .. } = &self.inner {
+            // A lookup of `"<<"` matches the mapping's own key (plain merge key or quoted
+            // `"<<"`), never a merged source's `"<<"` entry (#8740).
+            if name == "<<" {
+                return YamlFields::raw(**first_key).walk_for(name).0;
             }
+            return if merge_anchor_to_spec() {
+                Self::traverse_fields_spec(**first_key, name, depth, &mut BTreeMap::new())
+            } else {
+                Self::traverse_fields(**first_key, name, depth, &mut BTreeMap::new())
+            };
         }
         self.walk_for(name).0
     }
@@ -7039,7 +7058,7 @@ impl<'a, W: AsRef<[u64]>> YamlFields<'a, W> {
         let mut result = None;
         for field in YamlFields::raw(first_key) {
             let key = field.key();
-            if is_merge_key_value(&key) {
+            if is_spec_merge_key(&field.key_cursor, &key) {
                 for source in merge_sources(field.value_cursor) {
                     let answer = match seen.get(&source.bp_pos) {
                         Some(answer) => *answer,
@@ -7192,33 +7211,60 @@ fn resolve_merge_keys<W: AsRef<[u64]>>(
     first_key: Option<YamlCursor<'_, W>>,
     view: MergeView,
 ) -> Option<(MergedEntries<'_, W>, bool)> {
+    resolve_merge_keys_in(first_key, view, None)
+}
+
+fn resolve_merge_keys_in<'a, W: AsRef<[u64]>>(
+    first_key: Option<YamlCursor<'a, W>>,
+    view: MergeView,
+    exploded: Option<&JsonWalk>,
+) -> Option<(MergedEntries<'a, W>, bool)> {
     // `--yaml-fix-merge-anchor-to-spec` (#7025): yq reads a `<<` by other rules, and in both views
     // the two listings differ as soon as a mapping has one.
     if merge_anchor_to_spec() {
         return resolve_merge_keys_spec(first_key, view, 0, &mut BTreeMap::new())
             .map(|entries| (entries, true));
     }
-    resolve_merge_keys_memo(first_key, view, &mut IterationSources::new())
+    let mut ctx = MergeCtx {
+        view,
+        memo: IterationSources::new(),
+        exploded,
+    };
+    resolve_merge_keys_memo(first_key, &mut ctx)
 }
 
-/// The iteration's field list of each source mapping already resolved, by position (#7201): a
-/// source that several `<<` lists name is resolved once, so a chain of merges that each name the
-/// last twice stays linear.
+/// The field list of each source mapping already resolved under one [`MergeView`], by position
+/// (#7201): a source that several `<<` lists name is resolved once, so a chain of merges that each
+/// name the last twice stays linear.
 type IterationSources<'a, W> = BTreeMap<usize, Rc<MergedEntries<'a, W>>>;
+
+struct MergeCtx<'a, 'b, W> {
+    view: MergeView,
+    memo: IterationSources<'a, W>,
+    exploded: Option<&'b JsonWalk>,
+}
 
 fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
     first_key: Option<YamlCursor<'a, W>>,
-    view: MergeView,
-    memo: &mut IterationSources<'a, W>,
+    ctx: &mut MergeCtx<'a, '_, W>,
 ) -> Option<(MergedEntries<'a, W>, bool)> {
+    let view = ctx.view;
     let mut fields = YamlFields::raw(first_key);
     let mut seen: Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>, YamlValue<'a, W>)> = Vec::new();
+    let mut has_non_merging_merge_key = false;
 
     loop {
-        let (field, rest) = fields.uncons()?;
+        let Some((field, rest)) = fields.uncons() else {
+            // A mapping holding only a quoted / `!!str` `"<<"` stays a `Merged` listing with
+            // `views_differ: true`, so `rendered_for_json()` can still merge it in default mode
+            // while `Iteration` and `Rendering` read it as an ordinary key without collapsing
+            // duplicate keys (#8740).
+            return has_non_merging_merge_key
+                .then(|| (seen.into_iter().map(|(k, v, _)| (k, v)).collect(), true));
+        };
         let key_value = field.key_cursor.value();
 
-        if is_merge_key_value(&key_value) {
+        if view.merges(&field.key_cursor, &key_value) {
             let mut entries: Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>)> =
                 Vec::with_capacity(seen.len() + 1);
             let mut positions = KeyPositions::default();
@@ -7226,7 +7272,7 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             // key stands, so the last source of the `<<` (and any earlier own key of the same name)
             // leaves it out.
             let replaced = (view != MergeView::Iteration)
-                .then(|| own_keys_after_merge(&rest))
+                .then(|| own_keys_after_merge(&rest, view))
                 .flatten();
             for (key, value, key_value) in seen {
                 if let Some(replaced) = &replaced {
@@ -7242,28 +7288,29 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
                 &mut positions,
                 &field,
                 &key_value,
-                view,
                 replaced.as_ref(),
-                memo,
-            );
+                ctx,
+            ) || has_non_merging_merge_key;
 
             fields = rest;
             while let Some((field, rest)) = fields.uncons() {
                 let key_value = field.key_cursor.value();
-                if is_merge_key_value(&key_value) {
+                if view.merges(&field.key_cursor, &key_value) {
                     let later_replaced = (view != MergeView::Iteration)
-                        .then(|| own_keys_after_merge(&rest))
+                        .then(|| own_keys_after_merge(&rest, view))
                         .flatten();
                     views_differ |= merge_key_field(
                         &mut entries,
                         &mut positions,
                         &field,
                         &key_value,
-                        view,
                         later_replaced.as_ref(),
-                        memo,
+                        ctx,
                     );
                 } else {
+                    if is_merge_key_value(&key_value) {
+                        views_differ = true;
+                    }
                     // The iteration upserts such a key onto the slot of the member it replaces (or
                     // of an own key of the same name before the `<<`), so the two views differ once
                     // an own key lands on a slot (#6851).
@@ -7286,6 +7333,9 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             return Some((entries, views_differ));
         }
 
+        if is_merge_key_value(&key_value) {
+            has_non_merging_merge_key = true;
+        }
         seen.push((field.key_cursor, field.value_cursor, key_value));
         fields = rest;
     }
@@ -7299,11 +7349,14 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
 /// earlier own key of the same name before the first `<<` is skipped too, so the later own key
 /// stands where it was written (unless an earlier-walked source of a multi-source `<<` already
 /// claimed a slot for it).
-fn own_keys_after_merge<W: AsRef<[u64]>>(rest: &YamlFields<'_, W>) -> Option<BTreeSet<String>> {
+fn own_keys_after_merge<W: AsRef<[u64]>>(
+    rest: &YamlFields<'_, W>,
+    view: MergeView,
+) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for field in rest.clone() {
         let key_value = field.key_cursor.value();
-        if is_merge_key_value(&key_value) {
+        if view.merges(&field.key_cursor, &key_value) {
             continue;
         }
         let (name, is_fallback) = key_value.key_string_kind();
@@ -7327,9 +7380,8 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
     positions: &mut KeyPositions,
     field: &YamlField<'a, W>,
     key_value: &YamlValue<'a, W>,
-    view: MergeView,
     replaced: Option<&BTreeSet<String>>,
-    memo: &mut IterationSources<'a, W>,
+    ctx: &mut MergeCtx<'a, '_, W>,
 ) -> bool {
     // #8444: a `<<` holding an alias to a node that is not a mapping is written as that node in YAML
     // (`!!merge <<: [{p: 1}, 5]`), which yq reads back as a `<<` written in place and leaves out of
@@ -7337,15 +7389,15 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
     // output back prints; yq itself refuses the alias form (#8510). The other views merge what they
     // can (`*m` of `[*m, *n]`), so the views differ.
     let names_mappings = merge_value_aliases_name_mappings(field.value_cursor);
-    if view == MergeView::JsonRendering && !names_mappings {
+    if ctx.view == MergeView::JsonRendering && !names_mappings {
         return true;
     }
     let (views_differ, contributed) =
-        merge_field_into(entries, positions, field.value_cursor, view, replaced, memo);
+        merge_field_into(entries, positions, field.value_cursor, replaced, ctx);
     if contributed {
         return views_differ || !names_mappings;
     }
-    if view == MergeView::Rendering {
+    if ctx.view == MergeView::Rendering {
         upsert_field(
             entries,
             positions,
@@ -7363,7 +7415,7 @@ fn is_resolvable_merge<W: AsRef<[u64]>>(
     key_cursor: YamlCursor<'_, W>,
     value_cursor: YamlCursor<'_, W>,
 ) -> bool {
-    is_merge_key_value(&key_cursor.value())
+    is_spec_merge_key(&key_cursor, &key_cursor.value())
         && merge_value_aliases_name_mappings(value_cursor)
         && merge_sources_tagged(value_cursor)
             .iter()
@@ -7596,6 +7648,25 @@ enum MergeView {
     Iteration,
 }
 
+impl MergeView {
+    /// Whether `key_cursor`/`key_value` merges under this view (#8740).
+    ///
+    /// yq's traversal and YAML DOM (`Iteration` and `Rendering`) follow a merge only by its YAML
+    /// tag (`is_spec_merge_key`), so quoted `"<<"` / `'<<'`, block-scalar `<<`, and `!!str <<` are
+    /// ordinary string keys. yq's default JSON encoder (`JsonRendering` without
+    /// `--yaml-fix-merge-anchor-to-spec`) still checks key text (`is_merge_key_value`).
+    fn merges<W: AsRef<[u64]>>(
+        self,
+        key_cursor: &YamlCursor<'_, W>,
+        key_value: &YamlValue<'_, W>,
+    ) -> bool {
+        match self {
+            Self::Iteration | Self::Rendering => is_spec_merge_key(key_cursor, key_value),
+            Self::JsonRendering => is_merge_key_value(key_value),
+        }
+    }
+}
+
 /// Expand one `<<` field's merge sources into `entries`/`positions`, returning whether the two views
 /// of it can differ: it has two or more sources, or the index renders only alias sources (#4987) and
 /// one is an inline mapping.
@@ -7608,10 +7679,10 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
     entries: &mut Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>)>,
     positions: &mut KeyPositions,
     value_cursor: YamlCursor<'a, W>,
-    view: MergeView,
     replaced: Option<&BTreeSet<String>>,
-    memo: &mut IterationSources<'a, W>,
+    ctx: &mut MergeCtx<'a, '_, W>,
 ) -> (bool, bool) {
+    let view = ctx.view;
     let tagged = merge_sources_tagged(value_cursor);
     // #4987: yq's rendering expands only an alias source; an index that says so drops the rest from
     // that view, which is then not the iteration's list even for a lone source.
@@ -7634,15 +7705,30 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
     for (src_idx, source) in sources.into_iter().enumerate() {
         let is_last_source = src_idx + 1 == source_count;
         // #7201: yq's iteration (`doTraverseMap`) walks a source's own `<<` too, so the source's
-        // members stand where its merge puts them and its own keys upsert over them. The
-        // rendering takes a source's fields verbatim.
-        if view == MergeView::Iteration {
-            if let Some(listed) = iteration_source_entries(source, memo) {
-                // The rendering lists the source's `<<` as an entry, so the views differ.
+        // members stand where its merge puts them and its own keys upsert over them. Under
+        // `JsonRendering`, a source already exploded earlier in the same result/run also yields
+        // its exploded members (#8669, #8740), while an unexploded source's fields are taken
+        // verbatim.
+        let expand_source = view == MergeView::Iteration
+            || (view == MergeView::JsonRendering
+                && ctx
+                    .exploded
+                    .is_some_and(|walk| walk.is_exploded(source.bp_pos)));
+        if expand_source {
+            if let Some(listed) = resolved_source_entries(source, ctx) {
+                // The rendering lists an unexploded source's `<<` as an entry, so the views differ.
                 views_differ = true;
                 for (key_cursor, value_cursor) in listed.iter().copied() {
                     contributed = true;
                     let key_value = key_cursor.value();
+                    if is_last_source {
+                        if let Some(replaced) = replaced {
+                            let (name, is_fallback) = key_value.key_string_kind();
+                            if !is_fallback && replaced.contains(name.as_ref()) {
+                                continue;
+                            }
+                        }
+                    }
                     upsert_field(entries, positions, key_cursor, value_cursor, &key_value);
                 }
                 continue;
@@ -7671,18 +7757,18 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
     (views_differ, contributed)
 }
 
-/// A source mapping's field list as yq's iteration reads it, when the source itself has a `<<`
-/// (#7201); `None` for a source without one, whose plain fields are read as before.
-fn iteration_source_entries<'a, W: AsRef<[u64]>>(
+/// A source mapping's field list under `ctx.view` when the source itself has a `<<` or quoted
+/// `"<<"` (#7201, #8740); `None` for a source without one, whose plain fields are read as before.
+fn resolved_source_entries<'a, W: AsRef<[u64]>>(
     source: YamlCursor<'a, W>,
-    memo: &mut IterationSources<'a, W>,
+    ctx: &mut MergeCtx<'a, '_, W>,
 ) -> Option<Rc<MergedEntries<'a, W>>> {
-    if let Some(listed) = memo.get(&source.bp_pos) {
+    if let Some(listed) = ctx.memo.get(&source.bp_pos) {
         return Some(listed.clone());
     }
-    let (listed, _) = resolve_merge_keys_memo(source.first_child(), MergeView::Iteration, memo)?;
+    let (listed, _) = resolve_merge_keys_memo(source.first_child(), ctx)?;
     let listed = Rc::new(listed);
-    memo.insert(source.bp_pos, listed.clone());
+    ctx.memo.insert(source.bp_pos, listed.clone());
     Some(listed)
 }
 
@@ -7702,27 +7788,42 @@ pub fn set_merge_anchor_to_spec(on: bool) {
 }
 
 /// Whether [`set_merge_anchor_to_spec`] is on.
-fn merge_anchor_to_spec() -> bool {
+pub fn merge_anchor_to_spec() -> bool {
     MERGE_ANCHOR_TO_SPEC.load(Ordering::Relaxed)
 }
 
-/// Whether a mapping key is a merge key under `--yaml-fix-merge-anchor-to-spec`: the text `<<`, not
-/// a quoted scalar, and untagged or tagged `!!merge`. yq's default reading merges a quoted `"<<"`
-/// too; under the flag it tests the key's tag, so a quoted key is a string and so is one written
-/// `!!str <<` (#8638). A tag before a quoted key hides the quote from the position test, which is
-/// why `!!merge "<<"` is a merge key here and `!!str "<<"` is not.
+/// Whether `tag` resolves to YAML's `!!merge` tag (verbatim or short form).
+#[must_use]
+pub fn is_merge_tag(tag: &str) -> bool {
+    reported_tag(tag) == "!!merge"
+}
+
+/// Whether a mapping key is a YAML merge key by its tag: either explicitly tagged `!!merge` with
+/// decoded text `<<`, or an untagged plain scalar `<<` (#8638, #8740).
+///
+/// Quoted `"<<"` / `'<<'`, block scalars (`|-` / `>-` decoding to `<<`), and keys tagged anything
+/// else (`!!str <<`, `!custom <<`) are string keys, not merge keys.
 fn is_spec_merge_key<W: AsRef<[u64]>>(
     key_cursor: &YamlCursor<'_, W>,
     key_value: &YamlValue<'_, W>,
 ) -> bool {
-    is_merge_key_value(key_value)
-        && !key_cursor
-            .text_position()
-            .and_then(|at| key_cursor.text.get(at))
-            .is_some_and(|byte| matches!(byte, b'"' | b'\''))
-        && key_cursor
-            .explicit_tag()
-            .map_or(true, |tag| reported_tag(tag) == "!!merge")
+    let YamlValue::String(s) = key_value else {
+        return false;
+    };
+    if !matches!(s.as_str(), Ok(ref v) if v == "<<") {
+        return false;
+    }
+    let explicit = if key_cursor.index.has_explicit_tags() {
+        key_cursor
+            .explicit_tag_at(None)
+            .filter(|tag| !is_non_specific_tag(tag))
+    } else {
+        None
+    };
+    match explicit {
+        Some(tag) => is_merge_tag(tag),
+        None => matches!(s, YamlString::Unquoted { .. }),
+    }
 }
 
 /// What a node is, decided without `value()` where the node is a container: `value()` of a
@@ -8001,7 +8102,7 @@ fn merges_from_outside_result<W: AsRef<[u64]>>(
             .is_some_and(alias_floor::outside)
     };
     fields.clone().any(|field| {
-        if !is_merge_key_value(&field.key()) {
+        if !is_spec_merge_key(&field.key_cursor, &field.key()) {
             return false;
         }
         let value = field.value_cursor();
@@ -8051,6 +8152,25 @@ fn reject_merge_in_complex_key<W: AsRef<[u64]>>(
     walked: &mut MergeWalk,
 ) -> Result<(), StreamFailure> {
     refuse_merge_source(refused_in_plain_node(key, merge_anchor_to_spec(), walked))
+}
+
+/// Pre-check a JSON result's subtree for refused `<<` merge sources before writing any bytes
+/// (#8740): nested bad `"<<"` / `<<` entries inside non-merging outer containers (e.g.
+/// `a: {y: {"<<": *x}}`) must exit 1 with empty stdout rather than writing a partial `{"y":`
+/// prefix, while populating `walk.merge.cleared` so the streaming pass never walks them again.
+fn precheck_json_merge_sources<W: AsRef<[u64]>>(
+    cursor: YamlCursor<'_, W>,
+    walk: &mut JsonWalk,
+) -> Result<(), StreamFailure> {
+    if cursor.index.merge_rendering_aliases_only() && cursor.index.may_have_merge_keys(cursor.text)
+    {
+        refuse_merge_source(refused_in_plain_node(
+            cursor.resolve_bare_seq_item(),
+            merge_anchor_to_spec(),
+            &mut walk.merge,
+        ))?;
+    }
+    Ok(())
 }
 
 /// The encoder's error for a refused `<<` source of tag `tag`.
@@ -8285,10 +8405,13 @@ fn merge_source_tag<W: AsRef<[u64]>>(node: YamlCursor<'_, W>) -> String {
     }
 }
 
-/// An explicit tag as yq reports it: a verbatim tag is what it spells, a core one in its `!!` form
-/// (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`, #5836), and its `%XX` escapes
-/// decoded (`!x%21` is `!x!`, #8757). Escapes go-yaml would refuse stay as written.
-pub(crate) fn reported_tag(tag: &str) -> String {
+/// Normalise an explicit YAML tag to the form yq reports.
+///
+/// A verbatim tag becomes what it spells, a core tag uses its `!!` form
+/// (`!<tag:yaml.org,2002:binary>` is `!!binary`, `!<!foo>` is `!foo`, #5836), and `%XX` escapes
+/// are decoded (`!x%21` is `!x!`, #8757). Escapes go-yaml would refuse stay as written.
+#[must_use]
+pub fn reported_tag(tag: &str) -> String {
     let decoded = |text: &str| -> String {
         let mut uri = Vec::with_capacity(text.len());
         match super::parser::decode_tag_escapes(text, &mut uri) {
@@ -8316,7 +8439,8 @@ pub(crate) fn reported_tag(tag: &str) -> String {
 /// member, so a mapping resolved through it would lose the `<<` entry without a trace.
 fn merge_aliases_name_mappings<W: AsRef<[u64]>>(fields: &YamlFields<'_, W>) -> bool {
     fields.clone().all(|field| {
-        !is_merge_key_value(&field.key()) || merge_value_aliases_name_mappings(field.value_cursor())
+        !is_spec_merge_key(&field.key_cursor, &field.key())
+            || merge_value_aliases_name_mappings(field.value_cursor())
     })
 }
 
@@ -8346,11 +8470,12 @@ fn merge_value_aliases_name_mappings<W: AsRef<[u64]>>(value: YamlCursor<'_, W>) 
     true
 }
 
-/// Is this key's already-decoded value YAML's merge key?
+/// Is this key's already-decoded value spelled `"<<"`?
 ///
-/// Empirically, mikefarah/yq treats a key whose *decoded* content is `<<` as
-/// a merge key even when quoted (`"<<"`), so this compares decoded string
-/// content rather than requiring an unquoted plain scalar.
+/// Used by `MergeView::JsonRendering` (and `views_differ` detection) because
+/// mikefarah/yq's default JSON encoder expands or drops `"<<"` by key text even
+/// when quoted (`"<<"`) or `!!str`-tagged, whereas traversal and the YAML DOM
+/// check the key's tag via [`is_spec_merge_key`] (#8740).
 fn is_merge_key_value<W: AsRef<[u64]>>(key_value: &YamlValue<'_, W>) -> bool {
     matches!(key_value, YamlValue::String(s) if matches!(s.as_str(), Ok(ref v) if v == "<<"))
 }
@@ -8595,11 +8720,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                 let mut has_merge_slot = false;
                 for raw_field in fields.listed() {
                     let key_value = raw_field.key();
-                    let is_merge = if spec_mode {
-                        is_spec_merge_key(&raw_field.key_cursor, &key_value)
-                    } else {
-                        is_merge_key_value(&key_value)
-                    };
+                    let is_merge = is_spec_merge_key(&raw_field.key_cursor, &key_value);
                     if is_merge {
                         let srcs: Vec<YamlCursor<'a, W>> = if spec_mode {
                             spec_merge_sources(raw_field.value_cursor)
@@ -8667,7 +8788,7 @@ pub fn collect_merge_info<W: AsRef<[u64]> + Clone>(
                             let sources = sources.get_or_insert_with(|| {
                                 fields
                                     .listed()
-                                    .filter(|f| is_merge_key_value(&f.key()))
+                                    .filter(|f| is_spec_merge_key(&f.key_cursor, &f.key()))
                                     .flat_map(|f| merge_sources(f.value_cursor()))
                                     .collect()
                             });
@@ -11524,6 +11645,30 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         }
     }
 
+    fn is_plain_merge_scalar(&self) -> bool {
+        if self.index.canonicalize_numbers() || self.is_alias() {
+            return false;
+        }
+        let Some(pos) = self.text_position() else {
+            return false;
+        };
+        let pos = if matches!(self.text.get(pos), Some(b'&' | b'!')) {
+            let mut p = self.skip_properties_and_whitespace(pos);
+            while matches!(self.text.get(p), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                p += 1;
+            }
+            p
+        } else {
+            pos
+        };
+        self.text.get(pos..pos + 2) == Some(b"<<".as_slice())
+    }
+
+    #[inline]
+    fn may_have_merge_keys(&self) -> bool {
+        self.index.may_have_merge_keys(self.text)
+    }
+
     fn mapping_merge_record(&self) -> Option<crate::jq::eval_generic::MappingMergeRecord> {
         use crate::jq::eval_generic::{MappingMergeRecord, MergeEntryRecord, MergeSlotRecord};
         if !self.index.may_have_merge_keys(self.text)
@@ -11583,11 +11728,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
         for raw_field in YamlFields::raw(self.first_child()) {
             let key_value = raw_field.key();
-            let is_merge = if spec_mode {
-                is_spec_merge_key(&raw_field.key_cursor, &key_value)
-            } else {
-                is_merge_key_value(&key_value)
-            };
+            let is_merge = is_spec_merge_key(&raw_field.key_cursor, &key_value);
             if is_merge {
                 // Decline quoted/non-plain merge keys (`"<<": *c`, `'<<': *c`), explicit
                 // non-`!!merge` tags (`!!str <<: *c`), and anchored `<<` keys (`&k <<: *c`) so
@@ -11597,6 +11738,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                     || raw_field
                         .key_cursor
                         .explicit_tag()
+                        .filter(|tag| !is_non_specific_tag(tag))
                         .is_some_and(|tag| reported_tag(tag) != "!!merge")
                 {
                     return None;
@@ -11670,7 +11812,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 has_foldable_merge = true;
             } else {
                 let (name, is_fallback) = key_value.key_string_kind();
-                if is_fallback || name == "<<" {
+                if is_fallback {
                     return None;
                 }
                 let owned = name.into_owned();
@@ -15855,7 +15997,7 @@ mod tests {
     }
 
     /// #3600: a JSON document has no merge key, so its mappings list `<<` as the ordinary key it
-    /// is, where the same text read as YAML merges it in.
+    /// is, where a plain `<<` read as YAML merges it in.
     #[test]
     fn test_json_sourced_mapping_has_no_merge_key_3600() {
         use crate::jq::document::DocumentValue;
@@ -15873,8 +16015,18 @@ mod tests {
             }
             (names, fields.find("y").is_some())
         };
+        let plain = b"{<<: {y: 1}, a: 2}";
+        let plain_yaml = YamlIndex::build(plain).unwrap();
+        let plain_root = plain_yaml.root(plain);
+        let plain_mapping = plain_root.first_child().expect("one document");
+        let plain_fields = plain_mapping.value().as_object().expect("a mapping");
+        assert!(plain_fields.find("y").is_some());
+        // Quoted, it is a string key to a YAML reader too (#8740).
         let yaml = YamlIndex::build(text).unwrap();
-        assert_eq!(keys(&yaml), (vec!["y".to_string(), "a".to_string()], true));
+        assert_eq!(
+            keys(&yaml),
+            (vec!["<<".to_string(), "a".to_string()], false)
+        );
         let json = YamlIndex::build_json_sourced(text).unwrap();
         assert_eq!(
             keys(&json),
