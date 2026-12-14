@@ -196,7 +196,9 @@ fn streams(expr: &Expr, yq: bool) -> bool {
         // `IndexMap`-backed `OwnedValue` at output time, re-collapsing a
         // duplicate mapping key inside a node that yq prints intact (#1344).
         // `recurse`/`recurse_down` are the same walk (#3719).
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
 
         // `recurse(.[]?; cond)` for a `cond` yielding at most one value is `..` pruned: each node
         // it keeps is its own live cursor (#3867, #4095), so it streams the same way. Without this
@@ -490,7 +492,8 @@ fn navigates_only(expr: &Expr) -> bool {
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
-        | Expr::RecursiveDescent => true,
+        | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys => true,
         Expr::Optional(inner) | Expr::Paren(inner) => navigates_only(inner),
         Expr::Pipe(stages) => stages.iter().all(navigates_only),
         // #2126: a `del()` argument keeps `.["a"]` as a bracket on its target: navigation too. So

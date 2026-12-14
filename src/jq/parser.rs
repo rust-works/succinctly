@@ -516,23 +516,6 @@ enum PathStep {
     Computed(Expr),
 }
 
-/// yq's `...` read as a value (#7069): the node, then for a mapping each key before its value (a key is a
-/// string node and has no children) and for a sequence each element, depth first. `[...] | length` is 7 over
-/// `a:` / `  b: x` / `  c: y`, where `[..] | length` is 4. Spelled with `recurse`, which yq's own syntax does not
-/// have (the text is read as jq, whose `type` answers yq's tags when the run is a yq one), so it takes a
-/// position's value as `..` does, and the key nodes are the strings of `to_entries`: what a key node carries
-/// beyond its text (a style, a comment, its path) is not there, and a value that is an alias is walked into
-/// where yq stops. Each entry's key and value are spelled `[.key, .value][]`, not as a union: the
-/// pair belongs to one entry, and a yq union after the fan-out over `to_entries` would run
-/// branch-major over every entry (#8111), all the keys before all the values.
-fn recursive_descent_with_keys_walk(at: usize) -> Result<Expr, ParseError> {
-    const WALK: &str = "recurse(if type == \"!!map\" then (to_entries[] | [.key, .value][]) \
-                        elif type == \"!!seq\" then .[] else empty end)";
-    parse_with_mode(WALK, ParserMode::Jq)
-        .map(|walk| Expr::Paren(Box::new(walk)))
-        .map_err(|error| ParseError::new(format!("`...`: {error}"), at))
-}
-
 /// Attach a parsed bracket to the postfix chain built so far.
 ///
 /// A dynamic key captures the chain as its `target`, because the key is
@@ -987,6 +970,7 @@ fn yq_may_answer_several(stage: &Expr) -> bool {
         | Expr::Builtin(Builtin::Map(_) | Builtin::MapValues(_)) => Visit::Skip,
         Expr::Iterate
         | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
         | Expr::Comma(_)
         | Expr::FuncCall { .. }
         | Expr::Foreach { .. }
@@ -4124,9 +4108,12 @@ fn yq_assignment_over_list(stage: &Expr, retarget: impl FnOnce(&Expr) -> Expr) -
 fn yq_assign_after_descent(stages: Vec<Expr>) -> Vec<Expr> {
     // `A | .. | B`: the index of the one `..`, with navigation before it and `select`s after it.
     fn descent_prefix(prefix: &[Expr]) -> Option<usize> {
-        let at = prefix
-            .iter()
-            .position(|stage| matches!(stage, Expr::RecursiveDescent))?;
+        let at = prefix.iter().position(|stage| {
+            matches!(
+                stage,
+                Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys
+            )
+        })?;
         let shaped = prefix[..at].iter().all(is_navigation_expr)
             && prefix[at + 1..].iter().all(|stage| {
                 matches!(stage, Expr::Builtin(Builtin::Select(cond)) if reads_only_the_value(cond))
@@ -8549,20 +8536,16 @@ impl<'a> Parser<'a> {
 
                 // Check for `..` (recursive descent)
                 if self.peek() == Some('.') {
-                    let start = self.pos;
                     self.next();
-                    // yq's `...` (#2796) is `..` that also visits mapping keys. A metadata assignment
-                    // can use the key nodes (`... comments = ""`), so it parses as that target. Anywhere
-                    // else it is the walk itself (#7069): the node, then each mapping key before its value
-                    // and each sequence element, so `[...] | length` counts the keys too.
+                    // yq's `...` (#2796, #7069, #8718) is `..` that also visits mapping keys.
+                    // Parsed natively as `Expr::RecursiveDescentWithKeys` everywhere so value
+                    // reads, cursor walks, metadata assignments, and write/`del` targets all stop
+                    // at alias nodes and track paths uniformly.
                     if self.mode == ParserMode::Yq && self.peek() == Some('.') {
                         self.next();
                         self.skip_ws();
                         self.last_primary_is_term = true;
-                        if self.peeks_meta_op_keyword_then_assign() {
-                            return Ok(Expr::RecursiveDescentWithKeys);
-                        }
-                        return recursive_descent_with_keys_walk(start.saturating_sub(1));
+                        return Ok(Expr::RecursiveDescentWithKeys);
                     }
                     // jq reads a suffix after `..` as a postfix on the term (`..[0]?`, `..[]?`,
                     // `.. .a`), which yq's lexer rejects (#5248), so only jq mode takes it.

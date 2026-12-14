@@ -25306,14 +25306,16 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             sink,
         ),
 
-        // spine 2416 (walk residue; #2428): `..` over a live node emits every
-        // node as its own cursor, so a stage after it reads `key`/`path`/
-        // `parent` as cursor properties instead of losing them to the
-        // `OwnedValue` round trip the wildcard below would take.
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
+        // spine 2416 (walk residue; #2428): `..` (and yq's `...`, #8718) over a live node
+        // emits every node as its own cursor, so a stage after it reads `key`/`path`/`parent`
+        // as cursor properties instead of losing them to the `OwnedValue` round trip the
+        // wildcard below would take.
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown)
             if cursor.is_some() =>
         {
-            each_recurse_cursor_generic::<S, V>(cursor.expect("guarded"), None, sink)
+            each_bare_recurse_cursor_generic::<S, V>(expr, cursor.expect("guarded"), sink)
         }
         // #3719: jq defines bare `recurse` as `recurse(.[]?)`, so the spelled-out
         // form is the same walk and takes the same cursor route. Without this it
@@ -26618,14 +26620,39 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
 /// depth error. Children are pushed in reverse so they pop in document order,
 /// and each node's members are listed only once it has been delivered, as
 /// before, so the order of outputs and errors is unchanged.
+#[inline(never)]
+fn each_bare_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    cursor: V::Cursor,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    each_recurse_cursor_generic_inner::<S, V>(
+        cursor,
+        None,
+        matches!(expr, Expr::RecursiveDescentWithKeys),
+        sink,
+    )
+}
+
+#[inline(never)]
 fn each_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: V::Cursor,
     cond: Option<&Expr>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    let mut pending: Vec<V::Cursor> = vec![cursor];
+    each_recurse_cursor_generic_inner::<S, V>(cursor, cond, false, sink)
+}
+
+#[inline(never)]
+fn each_recurse_cursor_generic_inner<S: EvalSemantics, V: DocumentValue>(
+    cursor: V::Cursor,
+    cond: Option<&Expr>,
+    with_keys: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut pending: Vec<(V::Cursor, bool)> = vec![(cursor, true)];
     let mut at_root = true;
-    while let Some(cursor) = pending.pop() {
+    while let Some((cursor, may_descend)) = pending.pop() {
         // #3867: `recurse(.[]?; cond)` asks `cond` of a node when it is popped, not
         // when its parent pushes it -- a child's whole subtree is done before the
         // next sibling's `cond` runs, and one that raises does so after the earlier
@@ -26643,6 +26670,9 @@ fn each_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
         }
         if matches!(sink.push(GenericItem::OneCursor(cursor)), Demand::Stop) {
             return Flow::Stopped { pending: None };
+        }
+        if !may_descend {
+            continue;
         }
         // #4214: yq's `..` yields an alias node and stops there -- its `Content` is empty --
         // where reading the node resolves the alias and would deliver the target's
@@ -26682,9 +26712,12 @@ fn each_recurse_cursor_generic<S: EvalSemantics, V: DocumentValue>(
             &NoTrail,
             true,
             descent_lists_own_entries::<S>(),
-            &mut |_, child, _| {
+            &mut |_, child, key| {
+                if let Some((key_cursor, _)) = key.filter(|_| with_keys) {
+                    pending.push((key_cursor, false));
+                }
                 match child {
-                    PathNode::At(c) => pending.push(c),
+                    PathNode::At(c) => pending.push((c, true)),
                     PathNode::Absent | PathNode::Owned(..) => unreachable!("live children only"), // patchcov: coverage tolerate-line reason="unreachable: a step from a live node emits only live children (#3023)"
                 }
                 Demand::Continue
@@ -44637,6 +44670,7 @@ fn path_context_is_navigational_at(expr: &Expr, unfolded: u8) -> bool {
         // (#2428). See the step's own arms for the captures.
         Expr::Slice { .. }
         | Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
         | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
         // #3773: `recurse(.[]?)` is jq's definition of bare `recurse`.
         Expr::Builtin(Builtin::RecurseF(f)) if crate::jq::eval::is_structural_descent(f, None) => {
@@ -45527,14 +45561,15 @@ fn path_context_step_generic<S: EvalSemantics, V: DocumentValue>(
             path_context_step_getpath::<S, V>(path_expr, pos, out)
         }
         Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => {
-            path_context_step_recurse::<S, V>(None, pos, out)
+            path_context_step_recurse::<S, V>(None, false, pos, out)
         }
+        Expr::RecursiveDescentWithKeys => path_context_step_recurse::<S, V>(None, true, pos, out),
         Expr::Builtin(Builtin::RecurseF(f)) if crate::jq::eval::is_structural_descent(f, None) => {
-            path_context_step_recurse::<S, V>(None, pos, out)
+            path_context_step_recurse::<S, V>(None, false, pos, out)
         }
         // #4095: `recurse(.[]?; cond)`, the same walk with `cond` asked of each child.
         Expr::Builtin(Builtin::RecurseCond(f, cond)) if recurse_cond_is_walkable(f, cond) => {
-            path_context_step_recurse::<S, V>(Some(cond), pos, out)
+            path_context_step_recurse::<S, V>(Some(cond), false, pos, out)
         }
         // spine 2416 (walk residue): the transparent wrappers, at the head
         // of a pipe or anywhere else in it. Each one's positions *are* the
@@ -46580,10 +46615,11 @@ fn path_context_step_getpath<S: EvalSemantics, V: DocumentValue>(
 /// ([`recurse_cond_is_walkable`]), so one verdict keeps a child once.
 fn path_context_step_recurse<S: EvalSemantics, V: DocumentValue>(
     cond: Option<&Expr>,
+    with_keys: bool,
     pos: &PathContextPos<V>,
     out: &mut Vec<PathContextPos<V>>,
 ) -> Result<(), Control> {
-    path_context_step_recurse_each::<S, V>(cond, pos, &mut |found| {
+    path_context_step_recurse_each::<S, V>(cond, with_keys, pos, &mut |found| {
         out.push(found);
         Demand::Continue
     })
@@ -46596,12 +46632,16 @@ fn path_context_step_recurse<S: EvalSemantics, V: DocumentValue>(
 /// the same way, with no `cond` to ask.
 fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
     cond: Option<&Expr>,
+    with_keys: bool,
     pos: &PathContextPos<V>,
     sink: &mut dyn FnMut(PathContextPos<V>) -> Demand,
 ) -> Result<Demand, Control> {
     guard_path_walk_depth(pos.trail.recursion_depth())?;
     if matches!(sink(pos.clone()), Demand::Stop) {
         return Ok(Demand::Stop);
+    }
+    if pos.at_key {
+        return Ok(Demand::Continue);
     }
     // #4214: yq's `..` yields an alias node and stops there.
     if S::TAG == EvalTag::Yq
@@ -46623,7 +46663,16 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
             &pos.trail,
             true,
             true,
-            &mut |trail, node, _| {
+            &mut |trail, node, key| {
+                if let Some((key_cursor, _)) = key.filter(|_| with_keys) {
+                    children.push(PathContextPos {
+                        node: PathNode::At(key_cursor),
+                        trail: trail.clone(),
+                        at_key: true,
+                        detached_origin: child_detached,
+                        trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
+                    });
+                }
                 children.push(PathContextPos {
                     node,
                     trail,
@@ -46639,6 +46688,32 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
                 return Err(Control::Error(e));
             }
         }
+    } else if let Some(map) = with_keys.then_some(&pos.node).and_then(|node| match node {
+        PathNode::Owned(val, _) => match val.as_ref() {
+            OwnedValue::Object(map) => Some(map),
+            _ => None,
+        },
+        _ => None,
+    }) {
+        let child_detached = step_detached_origin::<S, V>(pos);
+        for (k, v) in map {
+            let key_val = OwnedValue::String(k.clone().into());
+            let trail = pos.trail.extend_from(key_val.clone(), &pos.node);
+            children.push(PathContextPos {
+                node: PathNode::Owned(Rc::new(key_val), None),
+                trail: trail.clone(),
+                at_key: true,
+                detached_origin: child_detached,
+                trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
+            });
+            children.push(PathContextPos {
+                node: PathNode::Owned(Rc::new(v.clone()), None),
+                trail,
+                at_key: false,
+                detached_origin: child_detached,
+                trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
+            });
+        }
     } else {
         path_context_step_try::<S, V>(&Expr::Iterate, None, pos, &mut children)?;
     }
@@ -46649,7 +46724,7 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
             }
         }
         if matches!(
-            path_context_step_recurse_each::<S, V>(cond, child, sink)?,
+            path_context_step_recurse_each::<S, V>(cond, with_keys, child, sink)?,
             Demand::Stop
         ) {
             return Ok(Demand::Stop);
@@ -48243,7 +48318,7 @@ fn path_context_step_each<S: EvalSemantics, V: DocumentValue>(
     // `recurse(.[]?; cond)` asks `cond` at every node it reaches, and `cond` can have an effect or
     // raise, so it is delivered as it goes too (#4095).
     if let Some(cond) = walkable_recurse_cond(expr) {
-        return path_context_step_recurse_each::<S, V>(Some(cond), pos, sink);
+        return path_context_step_recurse_each::<S, V>(Some(cond), false, pos, sink);
     }
     // Literal navigation -- `.k`, `.[3]`, `.[]`. Every component is fixed by
     // the query, so none of these can be the computed component yq rolls a
@@ -48900,7 +48975,9 @@ impl<V: DocumentValue> Collected<V> {
 /// had there, which answers a `cond` from the tree where the cursor walk asks the node).
 fn descent_collects_cursors<S: EvalSemantics>(expr: &Expr) -> bool {
     match expr {
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
         Expr::Builtin(Builtin::RecurseF(f)) => crate::jq::eval::is_structural_descent(f, None),
         Expr::Builtin(Builtin::RecurseCond(f, cond)) => {
             S::TAG == EvalTag::Yq && crate::jq::eval::is_gated_structural_descent(f, Some(cond))
@@ -50434,7 +50511,9 @@ fn step_can_yield_absent(expr: &Expr, incoming: bool) -> bool {
         // pipe down the owned route and "answers identically"; it does not. That route is
         // element-major for a union after a position stage, and it navigates alias-dereferenced
         // values (`[recurse(.[]?) | (path, key)]` against `[.. | (path, key)]`).
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => incoming,
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => incoming,
         // A `recurse(f)` whose `f` is not a structural descent computes its outputs (`recurse(. + 1; . < 5)`,
         // `recurse(.a // empty)`), so only the walkable spellings step like `..`.
         Expr::Builtin(Builtin::RecurseF(f)) if crate::jq::eval::is_structural_descent(f, None) => {
@@ -50554,7 +50633,9 @@ fn path_context_stage_preserves_node(expr: &Expr) -> bool {
         }
         Expr::Label { body, .. } => path_context_stage_preserves_node(body),
         Expr::Shared(inner) => path_context_stage_preserves_node(inner),
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
         Expr::Break(_)
         | Expr::Error(_)
         | Expr::Builtin(
@@ -57232,7 +57313,9 @@ fn owned_identity_nav_supported(expr: &Expr) -> bool {
         // its own position (#2428).
         Expr::Builtin(Builtin::First | Builtin::Last) => true,
         Expr::Builtin(Builtin::Nth(n)) => owned_identity_component_supported(n),
-        Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
+        Expr::RecursiveDescent
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => true,
         Expr::Builtin(Builtin::RecurseF(f)) if crate::jq::eval::is_structural_descent(f, None) => {
             true
         }
@@ -57964,15 +58047,18 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             out,
         ),
         Expr::RecursiveDescent | Expr::Builtin(Builtin::Recurse | Builtin::RecurseDown) => {
-            owned_identity_recurse_step::<S, V>(None, value, id, out)
+            owned_identity_recurse_step::<S, V>(None, false, value, id, out)
+        }
+        Expr::RecursiveDescentWithKeys => {
+            owned_identity_recurse_step::<S, V>(None, true, value, id, out)
         }
         Expr::Builtin(Builtin::RecurseF(f)) if crate::jq::eval::is_structural_descent(f, None) => {
-            owned_identity_recurse_step::<S, V>(None, value, id, out)
+            owned_identity_recurse_step::<S, V>(None, false, value, id, out)
         }
         Expr::Builtin(Builtin::RecurseCond(f, cond))
             if recurse_cond_is_walkable(f, cond) && recurse_cond_is_inert(cond) =>
         {
-            owned_identity_recurse_step::<S, V>(Some(cond), value, id, out)
+            owned_identity_recurse_step::<S, V>(Some(cond), false, value, id, out)
         }
         // #2771: a literal has no position of its own. Reached only from
         // `owned_identity_operand` (its top-level `strip_parens` short-circuit
@@ -58005,6 +58091,7 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
 /// truthy at its position, as [`path_context_step_recurse`] does for a live one.
 fn owned_identity_recurse_step<S: EvalSemantics, V: DocumentValue>(
     cond: Option<&Expr>,
+    with_keys: bool,
     value: &OwnedValue,
     id: &OwnedIdentity<V>,
     out: &mut Vec<(OwnedValue, OwnedIdentity<V>)>,
@@ -58013,17 +58100,25 @@ fn owned_identity_recurse_step<S: EvalSemantics, V: DocumentValue>(
     out.push((value.clone(), id.clone()));
     let (children, _suppressed) = owned_nav_children::<S>(&Expr::Iterate, value, true);
     let parent = Rc::new(value.clone());
+    let is_obj = with_keys && matches!(value, OwnedValue::Object(_));
     for (component, child) in children {
-        let child_id = match component {
-            Some(component) => jq_step_identity::<S, V>(id, &parent, component),
-            None => id.clone(),
+        let (key_val, child_id) = match component {
+            Some(component) => {
+                let key_val = is_obj.then(|| component.clone());
+                let child_id = jq_step_identity::<S, V>(id, &parent, component);
+                (key_val, child_id)
+            }
+            None => (None, id.clone()),
         };
+        if let Some(key_val) = key_val {
+            out.push((key_val, child_id.clone().with_key_node(true)));
+        }
         if let Some(cond) = cond {
             if !owned_identity_cond_keeps::<S>(cond, &child)? {
                 continue;
             }
         }
-        owned_identity_recurse_step::<S, V>(cond, &child, &child_id, out)?;
+        owned_identity_recurse_step::<S, V>(cond, with_keys, &child, &child_id, out)?;
     }
     Ok(())
 }
