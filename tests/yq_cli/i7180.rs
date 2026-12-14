@@ -381,3 +381,74 @@ fn cross_doc_vars_filter_and_datetime_origin_7180() -> Result<()> {
     ];
     run_rows(&["a: 1\n", "a: 2\n"], "n", NESTED_AS_SOURCE_ROWS)
 }
+
+/// (`e` or `ea`, filter, yq's stdout under `-o=json -I=0`) over scalar-root files (`5` and
+/// `6\n---\n7`): root `[.] | .[0]` detaches to `0`, while pass-through, arithmetic, `$var`,
+/// union, and `select` preserve non-zero `fi`/`di`/`filename` across files and documents.
+#[rustfmt::skip]
+const SCALAR_DOC_ROWS: &[(&str, &str, &str)] = &[
+    ("e", "[.] | .[0] | fi", "0\n0\n0\n"),
+    ("e", "[.] | .[0] | di", "0\n0\n0\n"),
+    ("e", "[.] | .[0] | filename", "\"\"\n\"\"\n\"\"\n"),
+    ("e", ". | fi", "0\n1\n1\n"),
+    ("e", ". | di", "0\n0\n1\n"),
+    ("e", ". | filename", "\"@DIR@/s1.yaml\"\n\"@DIR@/s2.yaml\"\n\"@DIR@/s2.yaml\"\n"),
+    ("e", ". + 1 | fi", "0\n1\n1\n"),
+    ("e", ". + 1 | di", "0\n0\n1\n"),
+    ("e", ". as $x | 9 | $x | fi", "0\n1\n1\n"),
+    ("e", ". as $x | 9 | $x | di", "0\n0\n1\n"),
+    ("e", ". as $x | 9 | $x | filename", "\"@DIR@/s1.yaml\"\n\"@DIR@/s2.yaml\"\n\"@DIR@/s2.yaml\"\n"),
+    ("e", "(., 9) | fi", "0\n0\n1\n0\n1\n0\n"),
+    ("e", "(., 9) | di", "0\n0\n0\n0\n1\n0\n"),
+    ("e", "select(. > 5) | fi", "1\n1\n"),
+    ("e", "select(. > 5) | di", "0\n1\n"),
+    ("ea", "[.] | .[0] | fi", "0\n"),
+    ("ea", "[.] | .[0] | di", "0\n"),
+    ("ea", "[.] | .[0] | filename", "\"\"\n"),
+    ("ea", ". | fi", "0\n1\n1\n"),
+    ("ea", ". | di", "0\n0\n1\n"),
+    ("ea", ". | filename", "\"@DIR@/s1.yaml\"\n\"@DIR@/s2.yaml\"\n\"@DIR@/s2.yaml\"\n"),
+    ("ea", ". + 1 | fi", "0\n0\n0\n1\n1\n1\n1\n1\n1\n"),
+    ("ea", ". + 1 | di", "0\n0\n0\n0\n0\n0\n1\n1\n1\n"),
+    ("ea", ". as $x | 9 | $x | fi", "0\n1\n1\n"),
+    ("ea", ". as $x | 9 | $x | di", "0\n0\n1\n"),
+    ("ea", ". as $x | 9 | $x | filename", "\"@DIR@/s1.yaml\"\n\"@DIR@/s2.yaml\"\n\"@DIR@/s2.yaml\"\n"),
+    ("ea", "(., 9) | fi", "0\n1\n1\n0\n0\n0\n"),
+    ("ea", "(., 9) | di", "0\n0\n1\n0\n0\n0\n"),
+    ("ea", "select(. > 5) | fi", "1\n1\n"),
+    ("ea", "select(. > 5) | di", "0\n1\n"),
+];
+
+/// (`e` or `ea`, filter, yq's stdout under `-o=json -I=0`) over three mapping files (`a: 1\nb: 10`,
+/// `a: 2\nb: 20`, `a: 3\nb: 30`): root `[.a, .b] | .[1] | fi` detaches to `0`, while non-root
+/// collects, multi-entry objects with literal siblings, and detaching `select(fi == 1)` keep
+/// non-zero `fi`/`filename`.
+#[rustfmt::skip]
+const COLLECT_AND_SELECT_ORIGIN_ROWS: &[(&str, &str, &str)] = &[
+    ("e", "[.a, .b] | .[1] | fi", "0\n0\n0\n"),
+    ("ea", "[.a, .b] | .[1] | fi", "0\n"),
+    ("e", ".a | [.] | .[0] | fi", "0\n1\n2\n"),
+    ("ea", ".a | [.] | .[0] | fi", "0\n1\n2\n"),
+    ("e", ".a | [., .] | .[1] | fi", "0\n1\n2\n"),
+    ("ea", ".a | [., .] | .[1] | fi", "0\n1\n2\n"),
+    ("e", ".a | [.] | .[0] | filename", "\"@DIR@/k1.yaml\"\n\"@DIR@/k2.yaml\"\n\"@DIR@/k3.yaml\"\n"),
+    ("ea", ".a | [.] | .[0] | filename", "\"@DIR@/k1.yaml\"\n\"@DIR@/k2.yaml\"\n\"@DIR@/k3.yaml\"\n"),
+    ("e", "select(fi == 1) | fi", "1\n"),
+    ("ea", "select(fi == 1) | fi", "1\n"),
+    ("e", "select(fi == 1) | .a | fi", "1\n"),
+    ("ea", "select(fi == 1) | .a | fi", "1\n"),
+    ("e", "{\"k1\": 5, \"k2\": fi}", "{\"k1\":5,\"k2\":0}\n{\"k1\":5,\"k2\":1}\n{\"k1\":5,\"k2\":2}\n"),
+    ("ea", "{\"k1\": 5, \"k2\": fi}", "{\"k1\":5,\"k2\":0}\n{\"k1\":5,\"k2\":1}\n{\"k1\":5,\"k2\":2}\n"),
+    ("e", "{\"k1\": 5, \"k2\": .a} | fi", "0\n1\n2\n"),
+    ("ea", "{\"k1\": 5, \"k2\": .a} | fi", "0\n1\n2\n"),
+];
+
+#[test]
+fn scalar_documents_and_nonzero_collect_origin_7180() -> Result<()> {
+    run_rows(&["5\n", "6\n---\n7\n"], "s", SCALAR_DOC_ROWS)?;
+    run_rows(
+        &["a: 1\nb: 10\n", "a: 2\nb: 20\n", "a: 3\nb: 30\n"],
+        "k",
+        COLLECT_AND_SELECT_ORIGIN_ROWS,
+    )
+}

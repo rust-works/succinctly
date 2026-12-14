@@ -1439,7 +1439,7 @@ This differs from the `---`-keeping `-i` divergence above: keeping `---` between
 ### `filename`, `file_index`, and `document_index` for `load()` and metadata assignments (#2648)
 
 Real yq stamps `filename`, `fileIndex`, and `documentIndex` on every node as it decodes a file, while operators that build a fresh node detach that origin (`file_index` = `0`, `document_index` = `0`, `filename` = `""`).
-Since [#7154](https://github.com/rust-works/succinctly/issues/7154) and [#7180](https://github.com/rust-works/succinctly/issues/7180) (ADR-0030 P3), `succinctly yq` carries per-node origin across literals, constructors, builtins, unions, binary/boolean/alternative operators, and `$var` bindings in both plain `e` and `--eval-all` (`tests/yq_cli/i7154.rs`, `tests/yq_cli/i7180.rs`).
+Since [#7154](https://github.com/rust-works/succinctly/issues/7154) and [#7180](https://github.com/rust-works/succinctly/issues/7180) (ADR-0030 P3a), `succinctly yq` carries per-node origin across literals, constructors, builtins, unions, binary/boolean/alternative operators, and `$var` bindings in both plain `e` and `--eval-all` (`tests/yq_cli/i7154.rs`, `tests/yq_cli/i7180.rs`).
 Fresh nodes such as literals, `{}`, `keys`, `with_entries`, `filter(...)`, `env`, `now`, string interpolation, non-empty `map(...)`, root `[...]`, and root replacement builtins detach to `0` / `""`, while nodes derived from an input document or bound to `$v` keep their source document's origin (and root slices still detach unless re-attached via an alias, #8495).
 
 What still differs:

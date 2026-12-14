@@ -118,15 +118,14 @@ fn inplace_keeps_the_document_number_through_a_write_6950() -> Result<()> {
     Ok(())
 }
 
-/// Where succinctly answers differently from yq (`0`), recorded in
-/// `docs/compliance/yq/limitations.md`: a node the filter builds, and a `load()`ed one, answer
-/// the document being evaluated.
+/// Built nodes (`[.x]`, `"s"`) detach from the source document and answer `0` for `document_index`,
+/// matching pinned yq v4.53.3 (#7154, #7180, ADR-0030 P3a).
 #[test]
-fn a_built_node_answers_the_document_being_evaluated_6950() -> Result<()> {
+fn a_built_node_detaches_document_index_to_zero_6950() -> Result<()> {
     for filter in ["[.x] | document_index", "\"s\" | document_index"] {
         let (stdout, code) = run_yq_stdin(filter, STREAM, &["-o=json", "-I0"])?;
         assert_eq!(code, 0, "{filter}");
-        assert_eq!(stdout, "0\n1\n", "{filter}");
+        assert_eq!(stdout, "0\n0\n", "{filter}");
     }
     Ok(())
 }

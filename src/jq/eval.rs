@@ -12392,17 +12392,7 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             builtin @ (Builtin::AnyF(_) | Builtin::AllF(_) | Builtin::AnyC(..) | Builtin::AllC(..)),
         ) => {
             let result = eval_builtin::<W, S>(builtin, value, optional);
-            if S::TAG == EvalTag::Yq {
-                let detach = yq_owned_at_doc_root::active()
-                    || super::eval_generic::ambient_origin_detached();
-                yq_owned_at_doc_root::with(detach, || {
-                    super::eval_generic::with_detached_if(detach, || {
-                        drain_any_all_probe(result, sink)
-                    })
-                })
-            } else {
-                drain_any_all_probe(result, sink)
-            }
+            drain_any_all_probe_for::<W, S>(result, sink)
         }
         Expr::Builtin(Builtin::AnyCond(gen, cond)) => {
             each_any_all_gen_cond::<W, S>(gen, cond, value, optional, true, sink)
@@ -12480,18 +12470,10 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             let mut slots: Vec<String> = alloc::vec![String::new(); parts.len()];
             each_string_parts::<W, S>(parts, value, optional, &mut slots, sink)
         }
-        Expr::Object(entries) => {
-            if S::TAG == EvalTag::Yq {
-                let detach = entries.is_empty();
-                eval_each_object::<W, S>(entries, value, optional, &mut |item| {
-                    yq_owned_at_doc_root::with(true, || {
-                        super::eval_generic::with_detached_if(detach, || sink(item))
-                    })
-                })
-            } else {
-                eval_each_object::<W, S>(entries, value, optional, sink)
-            }
+        Expr::Object(entries) if S::TAG == EvalTag::Yq => {
+            eval_each_object_yq::<W, S>(entries, value, optional, sink)
         }
+        Expr::Object(entries) => eval_each_object::<W, S>(entries, value, optional, sink),
         // #2180 WP3. No `needs_path_context` gate, for the same reason
         // `eval_single`'s own `Expr::Foreach` arm has none: a query that
         // reads path context anywhere never reaches this evaluator at all
@@ -12560,12 +12542,38 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Expr::AlternativeAssign { path, value: rhs } if S::TAG == EvalTag::Jq => {
             each_assign::<W, S>(AssignKind::Alt, path, rhs, value, optional, sink)
         }
-        _ => eval_each_fallback::<W, S>(expr, value, optional, sink),
+        _ if S::TAG == EvalTag::Yq => eval_each_fallback_yq::<W, S>(expr, value, optional, sink),
+        _ => drain_result(eval_single::<W, S>(expr, value, optional), sink),
     }
 }
 
-/// Out-of-line `Expr::Object` arm for [`eval_each`] so object construction and yq origin scoping
-/// stay off hot recursion frames (#7154, #7180, ADR-0025).
+/// `any(f)`/`all(f)`/`any_c`/`all_c` delivery for [`eval_each`]: passes straight through in jq
+/// mode and delegates to [`drain_yq_any_all_probe`] in yq mode (ADR-0025, #7180).
+fn drain_any_all_probe_for<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    result: QueryResult<'a, W>,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    if S::TAG == EvalTag::Yq {
+        drain_yq_any_all_probe(result, sink)
+    } else {
+        drain_any_all_probe(result, sink)
+    }
+}
+
+/// Out-of-line yq origin wrapper for `any`/`all` probes in [`eval_each`] (ADR-0025, #7180).
+#[inline(never)]
+fn drain_yq_any_all_probe<'a, W: Clone + AsRef<[u64]>>(
+    result: QueryResult<'a, W>,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let detach = yq_owned_at_doc_root::active() || super::eval_generic::ambient_origin_detached();
+    yq_owned_at_doc_root::with(detach, || {
+        super::eval_generic::with_detached_if(detach, || drain_any_all_probe(result, sink))
+    })
+}
+
+/// Out-of-line `Expr::Object` arm for [`eval_each`] so object construction stays off hot
+/// recursion frames (ADR-0025).
 #[inline(never)]
 fn eval_each_object<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     entries: &[ObjectEntry],
@@ -12604,18 +12612,188 @@ fn eval_each_object<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     )
 }
 
-/// Wildcard exit of [`eval_each`], out of line so yq's dynamic origin propagation (#7154, #7180,
-/// #8495) does not widen [`eval_each`]'s hot recursion frame (ADR-0025).
+/// Yq-mode `Expr::Object` arm for [`eval_each`], out of line so jq mode pays zero frame growth
+/// (ADR-0025, #7154, #7180): restores the object's outer origin between entries and wraps emitted
+/// objects with `Fresh` (`{}`) or `KeepAsRoot` (`{"x": 1}`).
 #[inline(never)]
-fn eval_each_fallback<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+fn eval_each_object_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    entries: &[ObjectEntry],
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let outer = super::eval_generic::node_origin::OriginSnapshot::capture::<S>();
+    let detach = entries.is_empty();
+    let route = yq_object_route::<S>(entries);
+    if route == ObjectRoute::Union {
+        return drain_result(
+            eval_object_construction::<W, S>(entries, value, optional),
+            &mut |item| {
+                let _g = outer.enter_with(detach, true);
+                sink(item)
+            },
+        );
+    }
+    let mut acc = Vec::new();
+    if route == ObjectRoute::Fanout {
+        return each_object_entries_yq::<W, S>(
+            entries,
+            value,
+            optional,
+            &mut acc,
+            &outer,
+            &mut |item| {
+                let _g = outer.enter_with(detach, true);
+                sink(item)
+            },
+        );
+    }
+    let mut emitted = false;
+    let flow = each_object_entries_yq::<W, S>(
+        entries,
+        value.clone(),
+        optional,
+        &mut acc,
+        &outer,
+        &mut |item| {
+            emitted = true;
+            let _g = outer.enter_with(detach, true);
+            sink(item)
+        },
+    );
+    if emitted || !matches!(flow, Flow::Exhausted) {
+        return flow;
+    }
+    drain_result(
+        eval_object_collect::<W, S>(
+            entries,
+            &mut |expr| stream_outputs::<_, S>(eval_single::<W, S>(expr, value.clone(), optional)),
+            optional,
+        ),
+        &mut |item| {
+            let _g = outer.enter_with(detach, true);
+            sink(item)
+        },
+    )
+}
+
+/// Yq-mode twin of [`each_object_entries`]: restores `outer` before each entry's value and
+/// subsequent entries so literal keys/values never leak detached origin (#7180).
+fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    entries: &[super::expr::ObjectEntry],
+    value: StandardJson<'a, W>,
+    optional: bool,
+    acc: &mut Vec<(String, OwnedValue)>,
+    outer: &super::eval_generic::node_origin::OriginSnapshot,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let Some((entry, rest)) = entries.split_first() else {
+        let object = match object_from_pairs::<S>(acc.iter().cloned()) {
+            Ok(object) => object,
+            Err(e) => return Flow::Escaped(Control::Error(e)),
+        };
+        return match sink(Item::Owned(OwnedValue::Object(object.into()))) {
+            Demand::Continue => Flow::Exhausted,
+            Demand::Stop => Flow::Stopped { pending: None },
+        };
+    };
+
+    match &entry.key {
+        ObjectKey::Literal(name) => each_object_value_yq::<W, S>(
+            Ok(name.clone()),
+            &entry.value,
+            rest,
+            value,
+            optional,
+            acc,
+            outer,
+            sink,
+        ),
+        ObjectKey::Bare => unreachable!("a bare entry is collected, not streamed"), // patchcov: coverage tolerate-line reason="unreachable: eval_each_object_yq routes any construction holding a bare entry through ObjectRoute::Union first (#2783)"
+        ObjectKey::Expr(key_expr) => {
+            let escape = StashedEscape::new();
+            let flow = eval_each::<W, S>(key_expr, value.clone(), optional, &mut |item| {
+                escape.begin();
+                let key_owned = match item.into_owned::<S>() {
+                    Ok(v) => v,
+                    Err(e) => return escape.stop(Control::Error(e)),
+                };
+                let key_str = match &key_owned {
+                    OwnedValue::String(s) => Ok(String::clone(s)),
+                    _ => yq_construction_key::<S>(&key_owned).ok_or(key_owned),
+                };
+                let _outer = outer.enter();
+                match each_object_value_yq::<W, S>(
+                    key_str,
+                    &entry.value,
+                    rest,
+                    value.clone(),
+                    optional,
+                    acc,
+                    outer,
+                    sink,
+                ) {
+                    Flow::Exhausted => Demand::Continue,
+                    Flow::Stopped { .. } => Demand::Stop,
+                    Flow::Escaped(control) => escape.stop(control),
+                }
+            });
+            escape.resume(flow, direct_pattern_retry(key_expr))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn each_object_value_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    key: Result<String, OwnedValue>,
+    value_expr: &Expr,
+    rest: &[super::expr::ObjectEntry],
+    value: StandardJson<'a, W>,
+    optional: bool,
+    acc: &mut Vec<(String, OwnedValue)>,
+    outer: &super::eval_generic::node_origin::OriginSnapshot,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let escape = StashedEscape::new();
+    let flow = eval_each::<W, S>(value_expr, value.clone(), optional, &mut |item| {
+        escape.begin();
+        let val_owned = match item.into_owned::<S>() {
+            Ok(v) => v,
+            Err(e) => return escape.stop(Control::Error(e)),
+        };
+        let key_str = match &key {
+            Ok(name) => name.clone(),
+            Err(bad) => {
+                if optional {
+                    return Demand::Continue;
+                }
+                return escape.stop(Control::Error(EvalError::cannot_use_as_object_key(bad)));
+            }
+        };
+        acc.push((key_str, val_owned));
+        let result = {
+            let _outer = outer.enter();
+            each_object_entries_yq::<W, S>(rest, value.clone(), optional, acc, outer, sink)
+        };
+        acc.pop();
+        match result {
+            Flow::Exhausted => Demand::Continue,
+            Flow::Stopped { .. } => Demand::Stop,
+            Flow::Escaped(control) => escape.stop(control),
+        }
+    });
+    escape.resume(flow, direct_pattern_retry(value_expr))
+}
+
+/// Wildcard exit of [`eval_each`], out of line and yq-only so yq's dynamic origin propagation
+/// (#7154, #7180, #8495) never adds a frame or widens [`eval_each`] in jq mode (ADR-0025).
+#[inline(never)]
+fn eval_each_fallback_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     value: StandardJson<'a, W>,
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
-    if S::TAG != EvalTag::Yq {
-        return drain_result(eval_single::<W, S>(expr, value, optional), sink);
-    }
     match unwrap_paren(expr) {
         Expr::TrackedVar(var) => {
             let res = eval_single::<W, S>(expr, value, optional);
@@ -12692,6 +12870,7 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> Flow {
     let escape = StashedEscape::new();
     let alias_scope = alias_identity::Scope::<S>::enter();
+    let outer_origin = super::eval_generic::node_origin::OriginSnapshot::capture::<S>();
     let cond_flow = eval_each::<W, S>(cond, value.clone(), optional, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside the
         // driven operand; it supersedes whatever the retried-past call decided.
@@ -12702,12 +12881,14 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Err(e) => return escape.stop(Control::Error(e)),
         };
         let _branch_scope = alias_scope.enter_body();
+        let _branch_origin = outer_origin.enter();
         match eval_each::<W, S>(branch, value.clone(), optional, sink) {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
             Flow::Escaped(control) => escape.stop(control),
         }
     });
+    drop(outer_origin);
     drop(alias_scope);
 
     escape.resume(cond_flow, direct_pattern_retry(cond))
@@ -13891,15 +14072,20 @@ where
     // `settles_before_consumer`.
     // #7460: so is a call to a def that may recurse and answers once, the shape a recursion
     // threads its state through (`Q(n - 1) as $q1 | ...`), in jq mode.
-    let flow = if !(S::TAG == EvalTag::Yq
-        && super::eval_generic::yq_expr_may_change_detached(arg_expr))
-        && (settles_before_consumer(arg_expr)
-            || (S::TAG == EvalTag::Jq && super::tail_call::recursive_call_answers_once(arg_expr)))
+    let flow = if settles_before_consumer(arg_expr)
+        || (S::TAG == EvalTag::Jq && super::tail_call::recursive_call_answers_once(arg_expr))
     {
-        settle_then_replay(
-            |collect| eval_each::<W, S>(arg_expr, value, optional, collect),
-            &mut on_item,
-        )
+        if S::TAG == EvalTag::Yq {
+            settle_then_replay_yq(
+                |collect| eval_each::<W, S>(arg_expr, value, optional, collect),
+                &mut on_item,
+            )
+        } else {
+            settle_then_replay(
+                |collect| eval_each::<W, S>(arg_expr, value, optional, collect),
+                &mut on_item,
+            )
+        }
     } else {
         eval_each::<W, S>(arg_expr, value, optional, &mut on_item)
     };
@@ -14312,8 +14498,7 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
-    let outer_origin = super::eval_generic::node_origin::current();
-    let outer_at_root = yq_owned_at_doc_root::active();
+    let outer_snap = super::eval_generic::node_origin::OriginSnapshot::capture::<S>();
     let alias_scope = alias_identity::Scope::<S>::enter();
     let mut produced = false;
     let mut outer_stopped = false;
@@ -14329,14 +14514,13 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
         }
         let right_scope = alias_scope.enter_body();
         let mut replaced = false;
-        let right_flow = yq_owned_at_doc_root::with(outer_at_root, || {
-            super::eval_generic::node_origin::with_opt(outer_origin, || {
-                eval_each::<W, S>(right, value.clone(), optional, &mut |out| {
-                    replaced = true;
-                    sink(out)
-                })
+        let right_flow = {
+            let _outer = outer_snap.enter();
+            eval_each::<W, S>(right, value.clone(), optional, &mut |out| {
+                replaced = true;
+                sink(out)
             })
-        });
+        };
         if !replaced {
             right_scope.discard();
         }
@@ -14452,13 +14636,14 @@ fn each_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> Flow {
     let mut already_emitted = false;
     let alias_scope = alias_identity::Scope::<S>::enter();
-    // #6130: the condition reads read-only, the sink does not (it runs inside the condition's own).
-    let previous = yq_read_only_context::active();
-    let _scope = yq_as_source_scope::<S>();
+    // #6130, #7154, #7180: the condition reads read-only, the sink does not (it runs inside the
+    // condition's own) and restores read-only scope, outer origin, and rootness so a detaching
+    // condition never leaks detached origin onto the selected value.
+    let previous = super::eval_generic::node_origin::capture_as_scope::<S>();
+    let source_scope = yq_as_source_scope::<S>();
     let escape = StashedEscape::new();
     let flow = eval_each::<W, S>(cond, value.clone(), optional, &mut |item| {
-        let _sink_scope =
-            S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(|| yq_read_only_context::restore(previous));
+        let _sink_scope = super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
         escape.begin();
         let truthy = match item.truthiness() {
             Ok(truthy) => truthy,
@@ -14472,7 +14657,9 @@ fn each_select<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Demand::Continue
         }
     });
+    drop(source_scope);
     drop(alias_scope);
+    drop(previous);
     escape.resume(flow, direct_pattern_retry(cond))
 }
 
@@ -19231,6 +19418,85 @@ fn embed_peel_step<S: EvalSemantics>(
 /// [`RestPipe::run_owned`]). `None` when none of them answers and the rest
 /// of [`eval_each_owned`] has to.
 pub(crate) fn eval_each_owned_front_doors<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    if S::TAG == EvalTag::Yq {
+        return eval_each_owned_front_doors_yq::<S>(expr, input, optional, sink);
+    }
+    eval_each_owned_front_doors_inner::<S>(expr, input, optional, sink)
+}
+
+/// Yq-mode wrapper around [`eval_each_owned_front_doors_inner`] (#7154, #7180): keeps every owned
+/// front door active in yq mode while installing the stage's per-node origin and rootness on each
+/// emitted value (e.g. `TrackedVar` restoring `$x`'s origin after `{}` in
+/// `.a as $x | {} | ($x, 5) | fi`). Out of line and never called in jq mode.
+#[inline(never)]
+fn eval_each_owned_front_doors_yq<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+    optional: bool,
+    sink: &mut dyn FnMut(OwnedValue) -> Demand,
+) -> Option<Flow> {
+    match unwrap_paren(expr) {
+        Expr::Pipe(stages) if stages.len() == 1 => {
+            return eval_each_owned_front_doors_yq::<S>(&stages[0], input, optional, sink);
+        }
+        Expr::TrackedVar(var) => {
+            return eval_each_owned_front_doors_inner::<S>(expr, input, optional, &mut |v| {
+                super::eval_generic::with_tracked_var_origin(var, || sink(v))
+            });
+        }
+        Expr::Field(_) | Expr::Index { .. } | Expr::IndexExpr { .. } | Expr::Iterate => {
+            return eval_each_owned_front_doors_inner::<S>(expr, input, optional, &mut |v| {
+                yq_owned_at_doc_root::with(false, || sink(v))
+            });
+        }
+        _ => {}
+    }
+    match super::eval_generic::yq_origin_effect(expr) {
+        Some(super::eval_generic::YqOriginEffect::Fresh) => {
+            eval_each_owned_front_doors_inner::<S>(expr, input, optional, &mut |v| {
+                yq_owned_at_doc_root::with(true, || {
+                    super::eval_generic::with_origin_detached(true, || sink(v))
+                })
+            })
+        }
+        Some(super::eval_generic::YqOriginEffect::FreshIfNonEmptyContainer) => {
+            let non_empty = matches!(input, OwnedValue::Array(a) if !a.is_empty())
+                || matches!(input, OwnedValue::Object(o) if !o.is_empty());
+            let detach = non_empty
+                || yq_owned_at_doc_root::active()
+                || super::eval_generic::ambient_origin_detached();
+            eval_each_owned_front_doors_inner::<S>(expr, input, optional, &mut |v| {
+                yq_owned_at_doc_root::with(detach, || {
+                    super::eval_generic::with_detached_if(detach, || sink(v))
+                })
+            })
+        }
+        Some(super::eval_generic::YqOriginEffect::ReplaceAtParent) => {
+            let detach =
+                yq_owned_at_doc_root::active() || super::eval_generic::ambient_origin_detached();
+            eval_each_owned_front_doors_inner::<S>(expr, input, optional, &mut |v| {
+                yq_owned_at_doc_root::with(detach, || {
+                    super::eval_generic::with_detached_if(detach, || sink(v))
+                })
+            })
+        }
+        Some(super::eval_generic::YqOriginEffect::KeepAsRoot) => {
+            eval_each_owned_front_doors_inner::<S>(expr, input, optional, &mut |v| {
+                yq_owned_at_doc_root::with(true, || sink(v))
+            })
+        }
+        Some(super::eval_generic::YqOriginEffect::KeepNode) | None => {
+            eval_each_owned_front_doors_inner::<S>(expr, input, optional, sink)
+        }
+    }
+}
+
+fn eval_each_owned_front_doors_inner<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
     optional: bool,
@@ -24336,16 +24602,28 @@ fn binary_fanout_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // 2-term one, and settling operands that call no `def` loses. Kept as is;
     // the numbers and the evidence are in
     // docs/optimizations/jq-settled-operands.md.
-    if super::eval_generic::settles_both_for::<S>(left, right) {
-        binary_fanout_each_with::<W, S>(
-            settled_operand_strategy(each_operand),
-            left,
-            right,
-            optional,
-            rules,
-            combine,
-            sink,
-        )
+    if settles_both(left, right) {
+        if S::TAG == EvalTag::Yq {
+            binary_fanout_each_with::<W, S>(
+                settled_operand_strategy_yq(each_operand),
+                left,
+                right,
+                optional,
+                rules,
+                combine,
+                sink,
+            )
+        } else {
+            binary_fanout_each_with::<W, S>(
+                settled_operand_strategy(each_operand),
+                left,
+                right,
+                optional,
+                rules,
+                combine,
+                sink,
+            )
+        }
     } else {
         binary_fanout_each_with::<W, S>(each_operand, left, right, optional, rules, combine, sink)
     }
@@ -24391,12 +24669,7 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         (right, left)
     };
 
-    let outer_origin = if S::TAG == EvalTag::Yq {
-        super::eval_generic::node_origin::current()
-    } else {
-        None
-    };
-    let outer_at_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
+    let outer_snap = super::eval_generic::node_origin::OriginSnapshot::capture::<S>();
     let is_comparison = matches!(rules.empty, Some(EmptyOperandOp::Compare(_)));
 
     // The rewrite depends only on `inner_expr`, so it is computed at most
@@ -24405,20 +24678,10 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let mut on_outer = |outer_item: Item<'a, W>| {
         abort.begin();
         outer_seen.set(outer_seen.get() + 1);
-        let left_is_root = S::TAG == EvalTag::Yq && yq_owned_at_doc_root::active();
-        let left_origin = if S::TAG == EvalTag::Yq {
-            super::eval_generic::node_origin::current()
-        } else {
-            None
-        };
-        let left_detached = left_origin.is_some_and(|o| o.detached);
-        let result_detached = left_detached || (is_comparison && left_is_root);
+        let left_snap = super::eval_generic::node_origin::OriginSnapshot::capture::<S>();
+        let left_is_root = left_snap.is_at_root();
+        let result_detached = left_snap.is_detached() || (is_comparison && left_is_root);
         let result_at_root = result_detached || left_is_root;
-        let result_origin = if S::TAG == EvalTag::Yq && result_detached {
-            Some(super::eval_generic::detached_origin_from(left_origin))
-        } else {
-            left_origin
-        };
         let outer_val = match checked_fanout_operand::<_, S>(outer_item, &abort) {
             Ok(v) => v,
             Err(demand) => return demand,
@@ -24439,9 +24702,7 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
             match combine(left_val, right_val) {
                 Ok(v) => {
-                    let _left = super::eval_generic::node_origin::enter_opt_for::<S>(result_origin);
-                    let _root = (S::TAG == EvalTag::Yq)
-                        .then(|| yq_owned_at_doc_root::enter(result_at_root));
+                    let _left = left_snap.enter_with(result_detached, result_at_root);
                     sink(Item::Owned(v))
                 }
                 Err(e) => {
@@ -24478,9 +24739,7 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
         };
         let mut inner = {
-            let _outer = super::eval_generic::node_origin::enter_opt_for::<S>(outer_origin);
-            let _outer_root =
-                (S::TAG == EvalTag::Yq).then(|| yq_owned_at_doc_root::enter(outer_at_root));
+            let _outer = outer_snap.enter();
             each_operand(inner_expr, &mut on_inner)
         };
 
@@ -24503,9 +24762,7 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             && rules.reemits_empty_operand()
         {
             if let Some(reemit) = inner_reemit.get_or_init(|| yq_empty_context_reemit(inner_expr)) {
-                let _outer = super::eval_generic::node_origin::enter_opt_for::<S>(outer_origin);
-                let _outer_root =
-                    (S::TAG == EvalTag::Yq).then(|| yq_owned_at_doc_root::enter(outer_at_root));
+                let _outer = outer_snap.enter();
                 inner = each_operand(reemit, &mut on_inner);
                 abort.settle(&inner, direct_pattern_retry(reemit));
                 if abort.is_set() {
@@ -24522,9 +24779,7 @@ fn binary_fanout_each_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if inner_seen == 0 && matches!(inner, Flow::Exhausted) {
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
-                    let _left = super::eval_generic::node_origin::enter_opt_for::<S>(result_origin);
-                    let _root = (S::TAG == EvalTag::Yq)
-                        .then(|| yq_owned_at_doc_root::enter(result_at_root));
+                    let _left = left_snap.enter_with(result_detached, result_at_root);
                     if matches!(sink(Item::Owned(v)), Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
                     }
@@ -24957,18 +25212,26 @@ pub(crate) fn boolean_fanout_each(
     sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
     // #3296: decided once per operator, as in `binary_fanout_each`.
-    let yq_skips_settle = rules.empty.is_some()
-        && (super::eval_generic::yq_expr_may_change_detached(left)
-            || super::eval_generic::yq_expr_may_change_detached(right));
-    if !yq_skips_settle && settles_both(left, right) {
-        boolean_fanout_each_with(
-            settled_operand_strategy(each_operand),
-            left,
-            right,
-            short_circuit,
-            rules,
-            sink,
-        )
+    if settles_both(left, right) {
+        if rules.empty.is_some() {
+            boolean_fanout_each_with(
+                settled_operand_strategy_yq(each_operand),
+                left,
+                right,
+                short_circuit,
+                rules,
+                sink,
+            )
+        } else {
+            boolean_fanout_each_with(
+                settled_operand_strategy(each_operand),
+                left,
+                right,
+                short_circuit,
+                rules,
+                sink,
+            )
+        }
     } else {
         boolean_fanout_each_with(each_operand, left, right, short_circuit, rules, sink)
     }
@@ -24997,12 +25260,7 @@ fn boolean_fanout_each_with(
     let outer_stopped = core::cell::Cell::new(false);
     let left_seen = core::cell::Cell::new(0usize);
     let is_yq = rules.empty.is_some();
-    let outer_origin = if is_yq {
-        super::eval_generic::node_origin::current()
-    } else {
-        None
-    };
-    let outer_at_root = is_yq && yq_owned_at_doc_root::active();
+    let outer_snap = super::eval_generic::node_origin::OriginSnapshot::capture_if(is_yq);
 
     // One left-operand bit, paired against the right operand. A closure
     // rather than an inline literal because the #2588 re-emission below
@@ -25015,15 +25273,13 @@ fn boolean_fanout_each_with(
         abort.begin();
         outer_stopped.set(false);
         left_seen.set(left_seen.get() + 1);
-        let left_origin = if is_yq && !from_empty_left {
-            super::eval_generic::node_origin::current()
+        let left_snap = if from_empty_left {
+            super::eval_generic::node_origin::OriginSnapshot::detached_if(is_yq)
         } else {
-            None
+            super::eval_generic::node_origin::OriginSnapshot::capture_if(is_yq)
         };
-        let left_detached = is_yq
-            && (from_empty_left
-                || left_origin.is_some_and(|o| o.detached)
-                || yq_owned_at_doc_root::active());
+        let left_detached =
+            is_yq && (from_empty_left || left_snap.is_detached() || left_snap.is_at_root());
         let mut stopped = false;
         let demand = boolean_pair_left_bit(
             left_bit,
@@ -25036,9 +25292,8 @@ fn boolean_fanout_each_with(
             &mut stopped,
             BooleanOriginScope {
                 is_yq,
-                outer_origin,
-                outer_at_root,
-                left_origin,
+                outer: &outer_snap,
+                left: &left_snap,
                 left_detached,
                 from_empty_left,
             },
@@ -25097,11 +25352,10 @@ fn boolean_fanout_each_with(
 /// body rather than two copies of it (the borrow checker will not let one
 /// closure be both the drive's sink and callable again afterwards).
 #[derive(Clone, Copy)]
-struct BooleanOriginScope {
+struct BooleanOriginScope<'a> {
     is_yq: bool,
-    outer_origin: Option<super::eval_generic::NodeOrigin>,
-    outer_at_root: bool,
-    left_origin: Option<super::eval_generic::NodeOrigin>,
+    outer: &'a super::eval_generic::node_origin::OriginSnapshot,
+    left: &'a super::eval_generic::node_origin::OriginSnapshot,
     left_detached: bool,
     from_empty_left: bool,
 }
@@ -25116,35 +25370,16 @@ fn boolean_pair_left_bit(
     sink: &mut dyn FnMut(bool) -> Demand,
     abort: &StashedEscape,
     outer_stopped: &mut bool,
-    origin: BooleanOriginScope,
+    origin: BooleanOriginScope<'_>,
 ) -> Demand {
-    let emit_bit = |bit: bool,
-                    node_origin_opt: Option<super::eval_generic::NodeOrigin>,
-                    detached: bool,
-                    sink: &mut dyn FnMut(bool) -> Demand|
-     -> Demand {
-        let target = if detached {
-            Some(super::eval_generic::detached_origin_from(node_origin_opt))
-        } else {
-            node_origin_opt
-        };
-        let _orig = origin
-            .is_yq
-            .then(|| super::eval_generic::node_origin::enter_opt_stacked(target));
-        let _root = origin.is_yq.then(|| yq_owned_at_doc_root::enter(detached));
-        sink(bit)
-    };
     // The short circuit: `false and _` / `true or _` contributes its own
     // boolean without consulting the right operand at all. Oracle rows in
     // [`boolean_fanout_each`]'s doc comment.
     if left_bit == short_circuit {
-        return if emit_bit(
-            short_circuit,
-            origin.left_origin,
-            origin.left_detached,
-            sink,
-        ) == Demand::Stop
-        {
+        let _g = origin
+            .left
+            .enter_with(origin.left_detached, origin.left_detached);
+        return if sink(short_circuit) == Demand::Stop {
             *outer_stopped = true;
             Demand::Stop
         } else {
@@ -25154,27 +25389,21 @@ fn boolean_pair_left_bit(
 
     let mut right_seen = 0usize;
     let mut right_flow = {
-        let _orig = origin
-            .is_yq
-            .then(|| super::eval_generic::node_origin::enter_opt_stacked(origin.outer_origin));
-        let _root = origin
-            .is_yq
-            .then(|| yq_owned_at_doc_root::enter(origin.outer_at_root));
+        let _outer = origin.outer.enter();
         each_operand(right, &mut |right_bit| {
             right_seen += 1;
-            let (result_origin, result_detached) = if origin.from_empty_left {
-                let ro = if origin.is_yq {
-                    super::eval_generic::node_origin::current()
-                } else {
-                    None
-                };
-                let det = origin.is_yq
-                    && (ro.is_some_and(|o| o.detached) || yq_owned_at_doc_root::active());
-                (ro, det)
+            if origin.from_empty_left {
+                let right_snap =
+                    super::eval_generic::node_origin::OriginSnapshot::capture_if(origin.is_yq);
+                let det = origin.is_yq && (right_snap.is_detached() || right_snap.is_at_root());
+                let _g = right_snap.enter_with(det, det);
+                sink(right_bit)
             } else {
-                (origin.left_origin, origin.left_detached)
-            };
-            emit_bit(right_bit, result_origin, result_detached, sink)
+                let _g = origin
+                    .left
+                    .enter_with(origin.left_detached, origin.left_detached);
+                sink(right_bit)
+            }
         })
     };
 
@@ -25191,34 +25420,31 @@ fn boolean_pair_left_bit(
             .then(|| yq_empty_context_reemit(right))
             .flatten()
         {
-            let _orig = origin
-                .is_yq
-                .then(|| super::eval_generic::node_origin::enter_opt_stacked(origin.outer_origin));
-            let _root = origin
-                .is_yq
-                .then(|| yq_owned_at_doc_root::enter(origin.outer_at_root));
+            let _outer = origin.outer.enter();
             right_flow = each_operand(&reemit, &mut |right_bit| {
                 right_seen += 1;
-                let (result_origin, result_detached) = if origin.from_empty_left {
-                    let ro = if origin.is_yq {
-                        super::eval_generic::node_origin::current()
-                    } else {
-                        None
-                    };
-                    let det = origin.is_yq
-                        && (ro.is_some_and(|o| o.detached) || yq_owned_at_doc_root::active());
-                    (ro, det)
+                if origin.from_empty_left {
+                    let right_snap =
+                        super::eval_generic::node_origin::OriginSnapshot::capture_if(origin.is_yq);
+                    let det = origin.is_yq && (right_snap.is_detached() || right_snap.is_at_root());
+                    let _g = right_snap.enter_with(det, det);
+                    sink(right_bit)
                 } else {
-                    (origin.left_origin, origin.left_detached)
-                };
-                emit_bit(right_bit, result_origin, result_detached, sink)
+                    let _g = origin
+                        .left
+                        .enter_with(origin.left_detached, origin.left_detached);
+                    sink(right_bit)
+                }
             });
         }
         // The rewrite itself can come back empty (`1 | select(false)`): that
         // is an empty operand like any other, and the table answers it.
         if right_seen == 0 && matches!(right_flow, Flow::Exhausted) {
             if let Some(bit) = empty_boolean_operand(rules.empty) {
-                if emit_bit(bit, origin.left_origin, origin.left_detached, sink) == Demand::Stop {
+                let _g = origin
+                    .left
+                    .enter_with(origin.left_detached, origin.left_detached);
+                if sink(bit) == Demand::Stop {
                     *outer_stopped = true;
                     return Demand::Stop;
                 }
@@ -44311,9 +44537,7 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         .unwrap_or_else(|| S::PIPE_EFFECTS_RUN_DEPTH_FIRST && stages_effect_before_last(exprs));
     if effect_before_last
         || starts_with_pattern_bind(exprs)
-        || (S::TAG == EvalTag::Yq
-            && (super::eval_generic::ambient_origin_detached()
-                || super::eval_generic::stages_read_origin_metadata(exprs)))
+        || (S::TAG == EvalTag::Yq && super::eval_generic::stages_read_origin_metadata(exprs))
     {
         let mut outputs = Vec::new();
         let mut conversion_error = None;
@@ -96951,7 +97175,7 @@ fn substitute_bound_var_at(
     } else if let Some(origin) = origin {
         origin
     } else if node.is_some()
-        || yq_origin.as_ref().is_some_and(|o| !o.detached)
+        || yq_origin.as_ref().is_some_and(|o| o.src.is_some())
         || (keep_container_identity
             && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_)))
     {
@@ -132404,6 +132628,16 @@ pub(crate) fn settled_operand_strategy<I>(
     }
 }
 
+/// Yq-mode twin of [`settled_operand_strategy`]: preserves each settled item's live `NodeOrigin`
+/// and `yq_owned_at_doc_root` flag across replay (#3296, #7180). Never called in jq mode.
+pub(crate) fn settled_operand_strategy_yq<I>(
+    each_operand: impl Fn(&Expr, &mut dyn FnMut(I) -> Demand) -> Flow,
+) -> impl Fn(&Expr, &mut dyn FnMut(I) -> Demand) -> Flow {
+    move |expr: &Expr, sink: &mut dyn FnMut(I) -> Demand| {
+        settle_then_replay_yq(|collect| each_operand(expr, collect), sink)
+    }
+}
+
 /// Run `source` to completion into a buffer, then feed what it produced to
 /// `sink` (#3296). Kept out of line so the buffer lives in its own frame: the
 /// path that does not settle is every lazy-chain link of a deep recursion,
@@ -132443,6 +132677,61 @@ pub(crate) fn settle_then_replay<I>(
         };
     }
     match outputs.replay(&mut sink) {
+        Demand::Stop => Flow::Stopped { pending: None },
+        Demand::Continue => flow,
+    }
+}
+
+/// Yq-mode twin of [`settle_then_replay`] (#3296, #7180): buffers each settled item with its live
+/// `NodeOrigin` and `yq_owned_at_doc_root` flag so tree recursions (`fib(24)`) settle in O(depth)
+/// stack while keeping per-item document/file origin accurate on replay. Out of line and never
+/// called in jq mode.
+#[inline(never)]
+pub(crate) fn settle_then_replay_yq<I>(
+    source: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> Flow,
+    mut sink: impl FnMut(I) -> Demand,
+) -> Flow {
+    fn replay_one<I>(
+        (item, origin, at_root): (I, Option<super::eval_generic::NodeOrigin>, bool),
+        sink: &mut impl FnMut(I) -> Demand,
+    ) -> Demand {
+        yq_owned_at_doc_root::with(at_root, || {
+            super::eval_generic::node_origin::with_opt(origin, || sink(item))
+        })
+    }
+    let mut outputs: SettledOutputs<(I, Option<super::eval_generic::NodeOrigin>, bool)> =
+        SettledOutputs::default();
+    let mut held = 0usize;
+    let mut streaming = false;
+    let mut flushed_stop = false;
+    let flow = source(&mut |item| {
+        if streaming {
+            return sink(item);
+        }
+        let origin = super::eval_generic::node_origin::current();
+        let at_root = yq_owned_at_doc_root::active();
+        outputs.push((item, origin, at_root));
+        held += 1;
+        if held > SETTLED_OUTPUT_CAP {
+            streaming = true;
+            if matches!(
+                flush_settled(&mut outputs, &mut |entry| replay_one(entry, &mut sink)),
+                Demand::Stop
+            ) {
+                flushed_stop = true;
+                return Demand::Stop;
+            }
+        }
+        Demand::Continue
+    });
+    if streaming {
+        return if flushed_stop {
+            Flow::Stopped { pending: None }
+        } else {
+            flow
+        };
+    }
+    match outputs.replay(|entry| replay_one(entry, &mut sink)) {
         Demand::Stop => Flow::Stopped { pending: None },
         Demand::Continue => flow,
     }

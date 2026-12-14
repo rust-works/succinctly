@@ -80,8 +80,8 @@ use super::eval::{
     range_max_exceeded_error, range_num, reads_parent, recurse_walk_flow, reduce_forks,
     replay_settled, reroot_for_reentry, reroot_markers, resolve_computed_slice_bounds,
     resolve_computed_slice_bounds_for, resume_from_escape, reverse_length_is_empty, select_emits,
-    settle_then_replay, settle_within, settles_before_consumer, settles_both,
-    shared_arg_depth_refusal, slice_component_value, slice_object_as_yq_children,
+    settle_then_replay, settle_then_replay_yq, settle_within, settles_before_consumer,
+    settles_both, shared_arg_depth_refusal, slice_component_value, slice_object_as_yq_children,
     slice_owned_value_read_computed, sort_by_owned_key_jq, stop_with_downstream, stop_with_error,
     stop_with_escape, streams_escaped_generator_prefix, streams_unbounded,
     substitute_bound_var_from, substitute_deferred_var, substitute_vars, suppresses,
@@ -1431,7 +1431,7 @@ fn to_owned_cursor_unremembered<S: EvalSemantics, C: DocumentCursor>(
             return Ok(plain);
         }
     }
-    let mut result = to_owned_cursor_at_depth::<S, _, BuildOwned>(
+    let result = to_owned_cursor_at_depth::<S, _, BuildOwned>(
         cursor,
         None,
         0,
@@ -1440,16 +1440,6 @@ fn to_owned_cursor_unremembered<S: EvalSemantics, C: DocumentCursor>(
         &|_, _| None,
         &nested,
     );
-    // ADR-0030 P3 (#7154, #7180): stamp document/file origin onto yq-mode document containers
-    // when an ambient attached origin is active. Never runs in jq mode or on scalars (zero extra
-    // allocations).
-    if S::TAG == EvalTag::Yq {
-        if let Ok(ref mut built @ (OwnedValue::Array(_) | OwnedValue::Object(_))) = result {
-            if let Some(src) = ambient_node_source_rc() {
-                let _ = built.set_source(src);
-            }
-        }
-    }
     // #4036: the first build of a deferred bind's node is kept for the rest.
     if fill_lazy {
         if let Ok(built @ (OwnedValue::Array(_) | OwnedValue::Object(_))) = &result {
@@ -5080,7 +5070,7 @@ fn to_owned_with_comments_impl<V: DocumentValue, S: EvalSemantics>(
     cursor: Option<&V::Cursor>,
     silent: SilentSubtrees,
 ) -> Result<(OwnedValue, CommentTree), EvalError> {
-    let (mut v, mut comments) = to_owned_with_comments_at_depth::<_, S>(
+    let (v, mut comments) = to_owned_with_comments_at_depth::<_, S>(
         value,
         cursor,
         0,
@@ -5088,11 +5078,6 @@ fn to_owned_with_comments_impl<V: DocumentValue, S: EvalSemantics>(
         HeadFootRead::Own,
         silent,
     )?;
-    if S::TAG == EvalTag::Yq && matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)) {
-        if let Some(src) = ambient_node_source_rc() {
-            let _ = v.set_source(src);
-        }
-    }
     if let Some(c) = cursor {
         let is_collection = matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
         let is_document_root = DocumentCursor::is_document_content(c);
@@ -14387,34 +14372,114 @@ pub(super) mod node_origin {
         DetachedGuard(prev)
     }
 
-    /// 1-byte RAII guard restoring the full previous `Option<NodeOrigin>` from a thread-local
-    /// stack, keeping binary/boolean/as recursion frames tiny (ADR-0025, #7180). Zero cost and
-    /// zero allocations in jq mode.
+    /// 1-byte RAII guard restoring both `CURRENT` (from `SAVED_ORIGINS`) and `yq_owned_at_doc_root`
+    /// on drop, keeping binary/boolean/select/if/object recursion frames tiny (ADR-0025, #7180).
+    /// Zero cost and zero allocations in jq mode.
+    /// Encoding: `0` = no-op; otherwise bit 0 = active, bit 1 = previous `yq_owned_at_doc_root`.
     #[must_use]
-    pub(crate) struct SavedOriginGuard(bool);
+    pub(crate) struct OriginGuard(u8);
 
-    impl Drop for SavedOriginGuard {
+    impl Drop for OriginGuard {
         fn drop(&mut self) {
-            if self.0 {
+            if (self.0 & 1) != 0 {
+                let _ = crate::jq::eval::yq_owned_at_doc_root::replace((self.0 & 2) != 0);
                 let prev = SAVED_ORIGINS.with(|s| s.borrow_mut().pop().flatten());
                 CURRENT.with(|c| c.set(prev));
             }
         }
     }
 
-    pub(crate) fn enter_opt_stacked(origin: Option<NodeOrigin>) -> SavedOriginGuard {
-        let prev = CURRENT.with(|c| c.replace(origin));
-        SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev));
-        SavedOriginGuard(true)
+    /// 4-byte RAII snapshot of the active yq `(Option<NodeOrigin>, yq_owned_at_doc_root)` stored
+    /// in `AS_OUTER_ORIGINS` (ADR-0025, #7180). Zero cost and zero allocations in jq mode.
+    /// Encoding: `0` = no-op (jq mode); otherwise bit 0 = active, bit 1 = `detached`,
+    /// bit 2 = `at_doc_root`, bits 4..32 = slot index in `AS_OUTER_ORIGINS`.
+    #[must_use]
+    pub(crate) struct OriginSnapshot(u32);
+
+    impl OriginSnapshot {
+        pub(crate) fn capture<S: crate::jq::eval::EvalSemantics>() -> Self {
+            Self::capture_if(S::TAG == crate::jq::eval::EvalTag::Yq)
+        }
+
+        pub(crate) fn capture_if(is_yq: bool) -> Self {
+            if !is_yq {
+                return Self(0);
+            }
+            Self::capture_with_root(true, crate::jq::eval::yq_owned_at_doc_root::active())
+        }
+
+        pub(crate) fn capture_with_root(is_yq: bool, at_root: bool) -> Self {
+            if !is_yq {
+                return Self(0);
+            }
+            let origin = CURRENT.with(Cell::get);
+            let idx = AS_OUTER_ORIGINS.with(|s| {
+                let mut stack = s.borrow_mut();
+                let idx = stack.len();
+                stack.push(origin);
+                idx
+            });
+            debug_assert!(idx < (1usize << 28));
+            let det = u32::from(origin.is_some_and(|o| o.detached));
+            Self(((idx as u32) << 4) | 1 | (det << 1) | (u32::from(at_root) << 2))
+        }
+
+        pub(crate) fn detached_if(is_yq: bool) -> Self {
+            if !is_yq {
+                return Self(0);
+            }
+            let idx = AS_OUTER_ORIGINS.with(|s| {
+                let mut stack = s.borrow_mut();
+                let idx = stack.len();
+                stack.push(None);
+                idx
+            });
+            debug_assert!(idx < (1usize << 28));
+            Self(((idx as u32) << 4) | 1 | 2 | 4)
+        }
+
+        pub(crate) fn is_detached(&self) -> bool {
+            (self.0 & 2) != 0
+        }
+
+        pub(crate) fn is_at_root(&self) -> bool {
+            (self.0 & 4) != 0
+        }
+
+        pub(crate) fn enter(&self) -> OriginGuard {
+            if (self.0 & 1) == 0 {
+                return OriginGuard(0);
+            }
+            self.enter_with(self.is_detached(), self.is_at_root())
+        }
+
+        pub(crate) fn enter_with(&self, force_detach: bool, at_root: bool) -> OriginGuard {
+            if (self.0 & 1) == 0 {
+                return OriginGuard(0);
+            }
+            let idx = (self.0 >> 4) as usize;
+            let origin = AS_OUTER_ORIGINS.with(|s| s.borrow().get(idx).copied().flatten());
+            let target = if force_detach || self.is_detached() {
+                Some(super::detached_origin_from(origin))
+            } else {
+                origin
+            };
+            let prev = CURRENT.with(|c| c.replace(target));
+            SAVED_ORIGINS.with(|s| s.borrow_mut().push(prev));
+            let prev_root = crate::jq::eval::yq_owned_at_doc_root::replace(at_root);
+            OriginGuard(1 | (u8::from(prev_root) << 1))
+        }
     }
 
-    pub(crate) fn enter_opt_for<S: crate::jq::eval::EvalSemantics>(
-        origin: Option<NodeOrigin>,
-    ) -> SavedOriginGuard {
-        if S::TAG != crate::jq::eval::EvalTag::Yq {
-            return SavedOriginGuard(false);
+    impl Drop for OriginSnapshot {
+        fn drop(&mut self) {
+            if (self.0 & 1) != 0 {
+                let idx = (self.0 >> 4) as usize;
+                AS_OUTER_ORIGINS.with(|s| {
+                    s.borrow_mut().truncate(idx);
+                });
+            }
         }
-        enter_opt_stacked(origin)
     }
 
     impl Drop for DetachedGuard {
@@ -14563,16 +14628,46 @@ pub(super) mod node_origin {
         DetachedGuard
     }
 
-    pub(crate) struct SavedOriginGuard;
+    pub(crate) struct OriginGuard;
 
-    pub(crate) fn enter_opt_stacked(_origin: Option<NodeOrigin>) -> SavedOriginGuard {
-        SavedOriginGuard
+    pub(crate) struct OriginSnapshot;
+
+    impl OriginSnapshot {
+        pub(crate) fn capture<S: crate::jq::eval::EvalSemantics>() -> Self {
+            Self
+        }
+
+        pub(crate) fn capture_if(_is_yq: bool) -> Self {
+            Self
+        }
+
+        pub(crate) fn capture_with_root(_is_yq: bool, _at_root: bool) -> Self {
+            Self
+        }
+
+        pub(crate) fn detached_if(_is_yq: bool) -> Self {
+            Self
+        }
+
+        pub(crate) fn is_detached(&self) -> bool {
+            false
+        }
+
+        pub(crate) fn is_at_root(&self) -> bool {
+            false
+        }
+
+        pub(crate) fn enter(&self) -> OriginGuard {
+            OriginGuard
+        }
+
+        pub(crate) fn enter_with(&self, _force_detach: bool, _at_root: bool) -> OriginGuard {
+            OriginGuard
+        }
     }
 
-    pub(crate) fn enter_opt_for<S: crate::jq::eval::EvalSemantics>(
-        _origin: Option<NodeOrigin>,
-    ) -> SavedOriginGuard {
-        SavedOriginGuard
+    impl Drop for OriginSnapshot {
+        fn drop(&mut self) {}
     }
 
     pub(crate) struct AsOuterGuard;
@@ -14973,32 +15068,6 @@ fn expr_has_slice(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| {
         matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
     })
-}
-
-/// Whether `expr` may alter the ambient `NodeOrigin::detached` flag or rootness in yq mode (so
-/// settling into a plain `GenericItem<V>` / `Item` buffer would drop the per-item origin, #8495,
-/// #7154, #7180).
-pub(super) fn yq_expr_may_change_detached(expr: &Expr) -> bool {
-    ambient_origin_detached()
-        || any_subexpr(expr, &mut |e| {
-            matches!(
-                e,
-                Expr::Literal(_)
-                    | Expr::Array(_)
-                    | Expr::Object(_)
-                    | Expr::StringInterpolation(_)
-                    | Expr::Format(_)
-                    | Expr::Not
-                    | Expr::Builtin(_)
-                    | Expr::Slice { .. }
-                    | Expr::SliceExpr { .. }
-                    | Expr::TrackedVar(_)
-                    | Expr::Field(_)
-                    | Expr::Index { .. }
-                    | Expr::IndexExpr { .. }
-                    | Expr::Iterate
-            )
-        })
 }
 
 /// Whether `exprs` has any nested `Expr::Pipe` stage (excluding dotless-bracket markers, #8053)
@@ -25312,12 +25381,8 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             cursor,
             sink,
         ),
-        Expr::Builtin(Builtin::Filter(inner)) => {
-            if S::TAG == EvalTag::Yq {
-                each_yq_fresh_generic::<S, V>(inner, value, optional, cursor, sink)
-            } else {
-                eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
-            }
+        Expr::Builtin(Builtin::Filter(inner)) if S::TAG != EvalTag::Yq => {
+            eval_each_generic::<S, V>(inner, value, optional, cursor, sink)
         }
         Expr::Paren(inner) => eval_each_generic::<S, V>(inner, value, optional, cursor, sink),
         // #1481: mirrors `eval.rs`'s own `eval_each` `Expr::Compare` arm
@@ -25337,10 +25402,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Compare { op, left, right } => {
             if let Some(c) = cursor {
                 if let Some(verdict) = direct_cond_verdict::<S, V>(expr, &c) {
-                    if S::TAG == EvalTag::Yq {
-                        return push_yq_direct_compare_verdict::<V>(left, c, verdict, sink);
-                    }
-                    return push_one_generic(GenericItem::Owned(OwnedValue::Bool(verdict)), sink);
+                    return push_direct_compare_verdict::<S, V>(left, c, verdict, sink);
                 }
             }
             binary_fanout_each_generic::<V, S>(
@@ -25620,24 +25682,16 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // alias fan-out. The `any`/`all`/`isvalid` verdicts are one item, so
         // they answer through the collecting arm and push it; the loops
         // stream. Same live-input-queue deferral as the arms above (#1309), taken in their arm.
-        Expr::Builtin(Builtin::AnyF(cond)) if cursor.is_some() => {
-            let probe =
-                any_all_f_generic::<S, V>(cond, &value, optional, cursor.expect("guarded"), true);
-            if S::TAG == EvalTag::Yq {
-                drain_yq_any_all_probe_generic::<S, V>(probe, cursor, sink)
-            } else {
-                drain_any_all_probe_generic::<V>(probe, sink)
-            }
-        }
-        Expr::Builtin(Builtin::AllF(cond)) if cursor.is_some() => {
-            let probe =
-                any_all_f_generic::<S, V>(cond, &value, optional, cursor.expect("guarded"), false);
-            if S::TAG == EvalTag::Yq {
-                drain_yq_any_all_probe_generic::<S, V>(probe, cursor, sink)
-            } else {
-                drain_any_all_probe_generic::<V>(probe, sink)
-            }
-        }
+        Expr::Builtin(Builtin::AnyF(cond)) if cursor.is_some() => drain_any_all_probe_for::<S, V>(
+            any_all_f_generic::<S, V>(cond, &value, optional, cursor.expect("guarded"), true),
+            cursor,
+            sink,
+        ),
+        Expr::Builtin(Builtin::AllF(cond)) if cursor.is_some() => drain_any_all_probe_for::<S, V>(
+            any_all_f_generic::<S, V>(cond, &value, optional, cursor.expect("guarded"), false),
+            cursor,
+            sink,
+        ),
         Expr::Builtin(Builtin::IsValid(f)) => {
             drain_result_generic::<V>(isvalid_generic::<S, V>(f, value, cursor), sink)
         }
@@ -26022,7 +26076,10 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             bridge_update_flow::<S, V>(expr, value, cursor, optional, sink)
         }
 
-        _ => eval_each_generic_fallback::<S, V>(expr, value, optional, cursor, sink),
+        _ if S::TAG == EvalTag::Yq => {
+            eval_each_generic_fallback::<S, V>(expr, value, optional, cursor, sink)
+        }
+        _ => drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink),
     }
 }
 
@@ -26095,6 +26152,21 @@ impl<V: DocumentValue> Sink<V> for YqFreshSink<'_, V> {
     }
 }
 
+/// Direct comparison verdict delivery for [`eval_each_generic`]: passes straight through in jq
+/// mode and delegates to [`push_yq_direct_compare_verdict`] in yq mode (ADR-0025, #7180).
+fn push_direct_compare_verdict<S: EvalSemantics, V: DocumentValue>(
+    left: &Expr,
+    cursor: V::Cursor,
+    verdict: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if S::TAG == EvalTag::Yq {
+        push_yq_direct_compare_verdict::<V>(left, cursor, verdict, sink)
+    } else {
+        push_one_generic(GenericItem::Owned(OwnedValue::Bool(verdict)), sink)
+    }
+}
+
 /// Out-of-line yq origin wrapper for direct comparison verdicts in [`eval_each_generic`]
 /// (ADR-0025, #7180).
 #[inline(never)]
@@ -26112,6 +26184,20 @@ fn push_yq_direct_compare_verdict<V: DocumentValue>(
             push_one_generic(GenericItem::Owned(OwnedValue::Bool(verdict)), sink)
         })
     })
+}
+
+/// `any(f)`/`all(f)` verdict delivery for [`eval_each_generic`]: passes straight through in jq
+/// mode and delegates to [`drain_yq_any_all_probe_generic`] in yq mode (ADR-0025, #7180).
+fn drain_any_all_probe_for<S: EvalSemantics, V: DocumentValue>(
+    probe: GenericResult<V>,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if S::TAG == EvalTag::Yq {
+        drain_yq_any_all_probe_generic::<S, V>(probe, cursor, sink)
+    } else {
+        drain_any_all_probe_generic::<V>(probe, sink)
+    }
 }
 
 /// Out-of-line yq origin wrapper for `any(f)`/`all(f)` verdicts in [`eval_each_generic`]
@@ -26151,12 +26237,16 @@ fn each_iterate_generic<S: EvalSemantics, V: DocumentValue>(
             }
             Err(err) => Flow::Escaped(Control::Error(err)),
         },
-        None => eval_each_generic_fallback::<S, V>(expr, value, optional, cursor, sink),
+        None if S::TAG == EvalTag::Yq => {
+            eval_each_generic_fallback::<S, V>(expr, value, optional, cursor, sink)
+        }
+        None => drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink),
     }
 }
 
-/// Wildcard exit of [`eval_each_generic`], out of line so yq's dynamic root-slice detachment and
-/// alias re-attachment (#8495) do not widen [`eval_each_generic`]'s hot recursion frame.
+/// Wildcard exit of [`eval_each_generic`], out of line and yq-only so yq's dynamic origin
+/// propagation (#7154, #7180, #8495) never adds a stack frame or widens [`eval_each_generic`] in
+/// jq mode (ADR-0025).
 #[inline(never)]
 fn eval_each_generic_fallback<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
@@ -26165,10 +26255,10 @@ fn eval_each_generic_fallback<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    if S::TAG != EvalTag::Yq {
-        return drain_result_generic(eval_single::<S, V>(expr, value, optional, cursor), sink);
-    }
     match expr {
+        Expr::Builtin(Builtin::Filter(inner)) => {
+            each_yq_fresh_generic::<S, V>(inner, value, optional, cursor, sink)
+        }
         Expr::Slice { .. } => {
             let detach = is_yq_root_or_owned_root::<S, _>(cursor) || ambient_origin_detached();
             let res = eval_single::<S, V>(expr, value, optional, cursor);
@@ -27642,6 +27732,7 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
     let mut outer_stopped = false;
     let escape = StashedEscape::new();
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
+    let outer_origin = node_origin::OriginSnapshot::capture::<S>();
     let cond_flow = eval_each_generic::<S, V>(cond, value.clone(), optional, cursor, &mut |item| {
         // #3293: a re-invocation after a stop is a `?//` retry inside
         // `cond`; it supersedes whatever the retried-past call decided --
@@ -27654,6 +27745,7 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
             Err(control) => return escape.stop(control),
         };
         let _branch_scope = alias_scope.enter_body();
+        let _branch_origin = outer_origin.enter();
         let branch = if truthy { then_branch } else { else_branch };
         match eval_each_generic::<S, V>(branch, value.clone(), optional, cursor, sink) {
             Flow::Exhausted => Demand::Continue,
@@ -27664,6 +27756,7 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
             Flow::Escaped(control) => escape.stop(control),
         }
     });
+    drop(outer_origin);
     drop(alias_scope);
 
     if outer_stopped {
@@ -30693,13 +30786,14 @@ fn each_select_generic<S: EvalSemantics, V: DocumentValue>(
     let mut already_emitted = false;
     let mut escape: Option<Control> = None;
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
-    // #6130: yq's `select` reads its condition read-only (a pipe from an absent key is empty); the
-    // sink runs inside the condition's own sink and does not.
-    let previous = yq_read_only_context::active();
-    let _scope = super::eval::yq_as_source_scope::<S>();
+    // #6130, #7154, #7180: yq's `select` reads its condition read-only (a pipe from an absent key
+    // is empty); the sink runs inside the condition's own sink and restores read-only scope,
+    // outer origin, and rootness so a detaching condition (`select(fi == 1)`, `select(di == 0)`)
+    // never leaks detached origin onto the selected node.
+    let previous = node_origin::capture_as_scope::<S>();
+    let source_scope = super::eval::yq_as_source_scope::<S>();
     let flow = eval_each_generic::<S, V>(cond, value.clone(), false, cursor, &mut |item| {
-        let _sink_scope =
-            S::READ_ONLY_ABSENT_KEY_IS_EMPTY.then(|| yq_read_only_context::restore(previous));
+        let _sink_scope = node_origin::restore_as_scope::<S>(&previous);
         let truthy = match generic_item_truthiness::<_, S>(item) {
             Ok(b) => b,
             Err(control) => return stop_with_escape(&mut escape, control),
@@ -30713,7 +30807,9 @@ fn each_select_generic<S: EvalSemantics, V: DocumentValue>(
             None => sink.push(GenericItem::One(value.clone())),
         }
     });
+    drop(source_scope);
     drop(alias_scope);
+    drop(previous);
     resume_from_escape(escape, flow)
 }
 
@@ -35622,7 +35718,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
         // gives it that node's origin, but not the flag, and not when the left node is at root or
         // one of the list's own (#6973, #7180).
         Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
-            let settled = settles_both_for::<S>(left, right);
+            let settled = settles_both(left, right);
             (&**left, !settled)
         }
         // Closed by `yq_list_stage` (see the match below).
@@ -36340,18 +36436,30 @@ fn binary_fanout_each_generic<V: DocumentValue, S: EvalSemantics>(
 ) -> Flow {
     // #3296: decided once per operator, as in `eval::binary_fanout_each`;
     // #4132 measured it, see docs/optimizations/jq-settled-operands.md.
-    // #8495: in yq mode, skip settling when an operand can alter `NodeOrigin::detached`, so the
-    // left operand's live detached state reaches `on_outer` without widening `SettledOutputs`.
-    if settles_both_for::<S>(left, right) {
-        binary_fanout_each_generic_with::<V, S>(
-            settled_operand_strategy_generic(each_operand),
-            left,
-            right,
-            optional,
-            rules,
-            combine,
-            sink,
-        )
+    // #7180: yq mode settles with per-item origin preservation (`settled_operand_strategy_generic_yq`)
+    // so tree recursions like `fib(24)` still use O(depth) stack without dropping origin.
+    if settles_both(left, right) {
+        if S::TAG == EvalTag::Yq {
+            binary_fanout_each_generic_with::<V, S>(
+                settled_operand_strategy_generic_yq(each_operand),
+                left,
+                right,
+                optional,
+                rules,
+                combine,
+                sink,
+            )
+        } else {
+            binary_fanout_each_generic_with::<V, S>(
+                settled_operand_strategy_generic(each_operand),
+                left,
+                right,
+                optional,
+                rules,
+                combine,
+                sink,
+            )
+        }
     } else {
         binary_fanout_each_generic_with::<V, S>(
             each_operand,
@@ -36398,12 +36506,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         (right, left)
     };
 
-    let outer_origin = if S::TAG == EvalTag::Yq {
-        node_origin::current()
-    } else {
-        None
-    };
-    let outer_at_root = S::TAG == EvalTag::Yq && crate::jq::eval::yq_owned_at_doc_root::active();
+    let outer_snap = node_origin::OriginSnapshot::capture::<S>();
     let is_comparison = matches!(rules.empty, Some(EmptyOperandOp::Compare(_)));
 
     // The rewrite depends only on `inner_expr`, so it is computed at most
@@ -36419,19 +36522,10 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 }
                 _ => crate::jq::eval::yq_owned_at_doc_root::active(),
             };
-        let left_origin = if S::TAG == EvalTag::Yq {
-            node_origin::current()
-        } else {
-            None
-        };
-        let left_detached = left_origin.is_some_and(|o| o.detached);
-        let result_detached = left_detached || (is_comparison && left_is_root);
+        let left_snap =
+            node_origin::OriginSnapshot::capture_with_root(S::TAG == EvalTag::Yq, left_is_root);
+        let result_detached = left_snap.is_detached() || (is_comparison && left_is_root);
         let result_at_root = result_detached || left_is_root;
-        let result_origin = if S::TAG == EvalTag::Yq && result_detached {
-            Some(detached_origin_from(left_origin))
-        } else {
-            left_origin
-        };
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -36447,9 +36541,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             };
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
-                    let _left = node_origin::enter_opt_for::<S>(result_origin);
-                    let _root = (S::TAG == EvalTag::Yq)
-                        .then(|| crate::jq::eval::yq_owned_at_doc_root::enter(result_at_root));
+                    let _left = left_snap.enter_with(result_detached, result_at_root);
                     sink.push(GenericItem::Owned(v))
                 }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
@@ -36468,9 +36560,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             }
         };
         let mut inner = {
-            let _outer = node_origin::enter_opt_for::<S>(outer_origin);
-            let _outer_root = (S::TAG == EvalTag::Yq)
-                .then(|| crate::jq::eval::yq_owned_at_doc_root::enter(outer_at_root));
+            let _outer = outer_snap.enter();
             each_operand(inner_expr, &mut on_inner)
         };
 
@@ -36489,9 +36579,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             && rules.reemits_empty_operand()
         {
             if let Some(reemit) = inner_reemit.get_or_init(|| yq_empty_context_reemit(inner_expr)) {
-                let _outer = node_origin::enter_opt_for::<S>(outer_origin);
-                let _outer_root = (S::TAG == EvalTag::Yq)
-                    .then(|| crate::jq::eval::yq_owned_at_doc_root::enter(outer_at_root));
+                let _outer = outer_snap.enter();
                 inner = each_operand(reemit, &mut on_inner);
                 abort.settle(&inner, crate::jq::eval::direct_pattern_retry(reemit));
                 if abort.is_set() {
@@ -36508,9 +36596,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         if inner_seen == 0 && matches!(inner, Flow::Exhausted) {
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
-                    let _left = node_origin::enter_opt_for::<S>(result_origin);
-                    let _root = (S::TAG == EvalTag::Yq)
-                        .then(|| crate::jq::eval::yq_owned_at_doc_root::enter(result_at_root));
+                    let _left = left_snap.enter_with(result_detached, result_at_root);
                     if matches!(sink.push(GenericItem::Owned(v)), Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
                     }
@@ -36565,6 +36651,19 @@ fn settled_operand_strategy_generic<V: DocumentValue>(
 ) -> impl Fn(&Expr, &mut dyn Sink<V>) -> Flow {
     move |expr: &Expr, sink: &mut dyn Sink<V>| {
         settle_then_replay(
+            |collect| each_operand(expr, &mut |item| collect(item)),
+            |item| sink.push(item),
+        )
+    }
+}
+
+/// Yq-mode twin of [`settled_operand_strategy_generic`]: preserves per-item origin and rootness
+/// across settling (#3296, #7180).
+fn settled_operand_strategy_generic_yq<V: DocumentValue>(
+    each_operand: impl Fn(&Expr, &mut dyn Sink<V>) -> Flow,
+) -> impl Fn(&Expr, &mut dyn Sink<V>) -> Flow {
+    move |expr: &Expr, sink: &mut dyn Sink<V>| {
+        settle_then_replay_yq(
             |collect| each_operand(expr, &mut |item| collect(item)),
             |item| sink.push(item),
         )
@@ -36999,8 +37098,7 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    let outer_origin = node_origin::current();
-    let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
+    let outer_snap = node_origin::OriginSnapshot::capture::<S>();
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
     let mut produced = false;
     let mut outer_stopped = false;
@@ -37020,20 +37118,19 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
             }
             let right_scope = alias_scope.enter_body();
             let mut replaced = false;
-            let right_flow = crate::jq::eval::yq_owned_at_doc_root::with(outer_at_root, || {
-                with_opt_node_origin(outer_origin, || {
-                    eval_each_generic::<S, V>(
-                        right,
-                        value.clone(),
-                        optional,
-                        cursor,
-                        &mut |out: GenericItem<V>| {
-                            replaced = true;
-                            sink.push(out)
-                        },
-                    )
-                })
-            });
+            let right_flow = {
+                let _outer = outer_snap.enter();
+                eval_each_generic::<S, V>(
+                    right,
+                    value.clone(),
+                    optional,
+                    cursor,
+                    &mut |out: GenericItem<V>| {
+                        replaced = true;
+                        sink.push(out)
+                    },
+                )
+            };
             if !replaced {
                 right_scope.discard();
             }
@@ -38185,23 +38282,6 @@ fn each_probed_arg_generic<S: EvalSemantics, V: DocumentValue>(
 /// output reaches `sink` (#3296) -- so a bound source's consumer, often the
 /// rest of a recursion (`f(n - 1) as $a | f(n - 2) as $b | $a + $b`), does not
 /// run on top of the source's own frames.
-pub(super) fn settles_both_for<S: EvalSemantics>(left: &Expr, right: &Expr) -> bool {
-    if matches!(S::TAG, EvalTag::Yq)
-        && (yq_expr_may_change_detached(left) || yq_expr_may_change_detached(right))
-    {
-        return false;
-    }
-    settles_both(left, right)
-}
-
-fn settles_before_consumer_for<S: EvalSemantics>(expr: &Expr) -> bool {
-    if S::TAG == EvalTag::Yq && yq_expr_may_change_detached(expr) {
-        return false;
-    }
-    settles_before_consumer(expr)
-        || (S::TAG == EvalTag::Jq && crate::jq::tail_call::recursive_call_answers_once(expr))
-}
-
 fn settled_each_generic<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     value: V,
@@ -38210,9 +38290,20 @@ fn settled_each_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     // #7460: or a call to a def that may recurse and answers once, as `eval::fanout_arg_each_inner`
-    // settles it. #8495: in yq mode, skip settling when `expr` can change `NodeOrigin::detached`.
-    if !settles_before_consumer_for::<S>(expr) {
+    // settles it. #7180: yq mode preserves per-item origin across settling via
+    // `settle_then_replay_yq`.
+    if !(settles_before_consumer(expr)
+        || (S::TAG == EvalTag::Jq && crate::jq::tail_call::recursive_call_answers_once(expr)))
+    {
         return eval_each_generic::<S, V>(expr, value, optional, cursor, sink);
+    }
+    if S::TAG == EvalTag::Yq {
+        return settle_then_replay_yq(
+            |collect| {
+                eval_each_generic::<S, V>(expr, value, optional, cursor, &mut |item| collect(item))
+            },
+            |item| sink.push(item),
+        );
     }
     settle_then_replay(
         |collect| {
@@ -50717,10 +50808,12 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
     } else {
         sink
     };
+    let outer_origin = node_origin::OriginSnapshot::capture::<S>();
     let mut yq_origin_sink;
     let sink: &mut dyn Sink<V> = if S::TAG == EvalTag::Yq {
         yq_origin_sink = YqObjectOriginSink {
             inner: sink,
+            outer: &outer_origin,
             detach: entries.is_empty(),
         };
         &mut yq_origin_sink
@@ -50749,21 +50842,174 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
             inner: &mut *sink,
             emitted: false,
         };
-        let flow = each_object_entries_generic::<S, V>(
-            entries,
-            value.clone(),
-            optional,
-            cursor,
-            &mut acc,
-            &mut counting,
-        );
+        let flow = if S::TAG == EvalTag::Yq {
+            each_object_entries_yq_generic::<S, V>(
+                entries,
+                value.clone(),
+                optional,
+                cursor,
+                &mut acc,
+                &outer_origin,
+                &mut counting,
+            )
+        } else {
+            each_object_entries_generic::<S, V>(
+                entries,
+                value.clone(),
+                optional,
+                cursor,
+                &mut acc,
+                &mut counting,
+            )
+        };
         if counting.emitted || !matches!(flow, Flow::Exhausted) {
             return flow;
         }
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
         return drain_result_generic::<V>(collected, sink);
     }
-    each_object_entries_generic::<S, V>(entries, value, optional, cursor, &mut acc, sink)
+    if S::TAG == EvalTag::Yq {
+        each_object_entries_yq_generic::<S, V>(
+            entries,
+            value,
+            optional,
+            cursor,
+            &mut acc,
+            &outer_origin,
+            sink,
+        )
+    } else {
+        each_object_entries_generic::<S, V>(entries, value, optional, cursor, &mut acc, sink)
+    }
+}
+
+/// Yq-mode twin of [`each_object_entries_generic`]: restores the object's outer origin before
+/// evaluating each entry's value and subsequent entries so literal keys/values (e.g. `"x": 1`,
+/// `{"k1": 5, "k2": fi}`) never leak detached origin into sibling entries or the built object
+/// (#7180, #6969), while leaving jq mode's [`each_object_entries_generic`] frame untouched.
+#[inline(never)]
+fn each_object_entries_yq_generic<S: EvalSemantics, V: DocumentValue>(
+    entries: &[ObjectEntry],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    acc: &mut Vec<(String, OwnedValue)>,
+    outer: &node_origin::OriginSnapshot,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let Some((entry, rest)) = entries.split_first() else {
+        let object = match super::eval::object_from_pairs::<S>(acc.iter().cloned()) {
+            Ok(object) => object,
+            Err(e) => return Flow::Escaped(Control::Error(e)),
+        };
+        return match sink.push(GenericItem::Owned(OwnedValue::Object(object.into()))) {
+            Demand::Continue => Flow::Exhausted,
+            Demand::Stop => Flow::Stopped { pending: None },
+        };
+    };
+
+    match &entry.key {
+        ObjectKey::Bare => unreachable!("a bare entry is collected, not streamed"), // patchcov: coverage tolerate-line reason="unreachable: object_construction_sink_generic routes any construction with a bare entry through collect_object_generic first (#2783)"
+        ObjectKey::Literal(name) => each_object_value_yq_generic::<S, V>(
+            ObjectKeySlot::Literal(name.as_str()),
+            &entry.value,
+            rest,
+            value,
+            optional,
+            cursor,
+            acc,
+            outer,
+            sink,
+        ),
+        ObjectKey::Expr(key_expr) => {
+            let escape = StashedEscape::new();
+            let flow =
+                eval_each_generic::<S, V>(key_expr, value.clone(), optional, cursor, &mut |item| {
+                    escape.begin();
+                    let key_owned = match generic_item_into_owned::<_, S>(item) {
+                        Ok(v) => v,
+                        Err(control) => return escape.stop(control),
+                    };
+                    let _outer = outer.enter();
+                    match each_object_value_yq_generic::<S, V>(
+                        ObjectKeySlot::Computed(key_owned),
+                        &entry.value,
+                        rest,
+                        value.clone(),
+                        optional,
+                        cursor,
+                        acc,
+                        outer,
+                        sink,
+                    ) {
+                        Flow::Exhausted => Demand::Continue,
+                        Flow::Stopped { .. } => Demand::Stop,
+                        Flow::Escaped(control) => escape.stop(control),
+                    }
+                });
+            escape.resume(flow, crate::jq::eval::direct_pattern_retry(key_expr))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn each_object_value_yq_generic<S: EvalSemantics, V: DocumentValue>(
+    key: ObjectKeySlot<'_>,
+    value_expr: &Expr,
+    rest: &[ObjectEntry],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    acc: &mut Vec<(String, OwnedValue)>,
+    outer: &node_origin::OriginSnapshot,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let escape = StashedEscape::new();
+    let flow =
+        eval_each_generic::<S, V>(value_expr, value.clone(), optional, cursor, &mut |item| {
+            escape.begin();
+            let val_owned = match generic_item_into_owned::<_, S>(item) {
+                Ok(v) => v,
+                Err(control) => return escape.stop(control),
+            };
+            let key_str = match &key {
+                ObjectKeySlot::Literal(s) => (*s).to_owned(),
+                ObjectKeySlot::Computed(key_owned) => match key_owned {
+                    OwnedValue::String(s) => String::clone(s),
+                    _ => match yq_construction_key::<S>(key_owned) {
+                        Some(s) => s,
+                        None => {
+                            if optional {
+                                return Demand::Continue;
+                            }
+                            return escape.stop(Control::Error(
+                                EvalError::cannot_use_as_object_key(key_owned),
+                            ));
+                        }
+                    },
+                },
+            };
+            acc.push((key_str, val_owned));
+            let result = {
+                let _outer = outer.enter();
+                each_object_entries_yq_generic::<S, V>(
+                    rest,
+                    value.clone(),
+                    optional,
+                    cursor,
+                    acc,
+                    outer,
+                    sink,
+                )
+            };
+            acc.pop();
+            match result {
+                Flow::Exhausted => Demand::Continue,
+                Flow::Stopped { .. } => Demand::Stop,
+                Flow::Escaped(control) => escape.stop(control),
+            }
+        });
+    escape.resume(flow, crate::jq::eval::direct_pattern_retry(value_expr))
 }
 
 /// A [`Sink`] that notes whether anything reached it, for a route that falls back when nothing
@@ -50785,17 +51031,17 @@ impl<V: DocumentValue> Sink<V> for EmittedSink<'_, V> {
 }
 
 /// A [`Sink`] for yq object construction (#7154, #7180): empty `{}` detaches origin (`Fresh`),
-/// while non-empty `{"x": 1}` keeps the ambient origin as a new root (`KeepAsRoot`).
-struct YqObjectOriginSink<'a, V: DocumentValue> {
+/// while non-empty `{"x": 1}` keeps the object's outer origin as a new root (`KeepAsRoot`).
+struct YqObjectOriginSink<'a, 'b, V: DocumentValue> {
     inner: &'a mut dyn Sink<V>,
+    outer: &'b node_origin::OriginSnapshot,
     detach: bool,
 }
 
-impl<V: DocumentValue> Sink<V> for YqObjectOriginSink<'_, V> {
+impl<V: DocumentValue> Sink<V> for YqObjectOriginSink<'_, '_, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
-        crate::jq::eval::yq_owned_at_doc_root::with(true, || {
-            with_detached_if(self.detach, || self.inner.push(item))
-        })
+        let _guard = self.outer.enter_with(self.detach, true);
+        self.inner.push(item)
     }
 
     fn budget(&self) -> Budget {
@@ -58433,7 +58679,7 @@ impl<V: DocumentValue> OwnedIdentity<V> {
         if self.origin_detached {
             self.origin_src = None;
         } else if var.src.is_some() {
-            self.origin_src = var.src.clone();
+            self.origin_src.clone_from(&var.src);
         }
     }
 
@@ -58537,7 +58783,7 @@ fn apply_yq_origin_transition_with_live<S: EvalSemantics, V: DocumentValue>(
             if live_detached {
                 oid.origin_src = None;
             } else if oid.origin_src.is_none() {
-                oid.origin_src = input_id.origin_src.clone();
+                oid.origin_src.clone_from(&input_id.origin_src);
             }
             return;
         }
@@ -58565,20 +58811,20 @@ fn apply_yq_origin_transition_with_live<S: EvalSemantics, V: DocumentValue>(
             } else {
                 oid.origin_detached = input_id.origin_detached;
                 oid.origin_at_root = input_id.origin_at_root;
-                oid.origin_src = input_id.origin_src.clone();
+                oid.origin_src.clone_from(&input_id.origin_src);
                 oid.apply_yq_replace_at_parent();
             }
         }
         Some(YqOriginEffect::ReplaceAtParent) => {
             oid.origin_detached = input_id.origin_detached;
             oid.origin_at_root = input_id.origin_at_root;
-            oid.origin_src = input_id.origin_src.clone();
+            oid.origin_src.clone_from(&input_id.origin_src);
             oid.apply_yq_replace_at_parent();
         }
         Some(YqOriginEffect::KeepAsRoot) => {
             oid.origin_detached = input_id.origin_detached;
             oid.origin_at_root = true;
-            oid.origin_src = input_id.origin_src.clone();
+            oid.origin_src.clone_from(&input_id.origin_src);
         }
         Some(YqOriginEffect::KeepNode) | None => {}
     }
@@ -59821,7 +60067,7 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
                 if S::TAG == EvalTag::Yq {
                     vid.origin_detached = id.origin_detached;
                     vid.origin_at_root = id.origin_at_root;
-                    vid.origin_src = id.origin_src.clone();
+                    vid.origin_src.clone_from(&id.origin_src);
                     vid.apply_yq_replace_at_parent();
                 }
                 (v, vid)
@@ -60358,7 +60604,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                             if S::TAG == EvalTag::Yq {
                                 vid.origin_detached = target_id.origin_detached;
                                 vid.origin_at_root = target_id.origin_at_root;
-                                vid.origin_src = target_id.origin_src.clone();
+                                vid.origin_src.clone_from(&target_id.origin_src);
                                 vid.apply_yq_replace_at_parent();
                             }
                             out.push((v, vid));
@@ -63447,7 +63693,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 let mut kid = OwnedIdentity::kept(kc).with_key_node(true);
                 if S::TAG == EvalTag::Yq {
                     kid.origin_detached = id.origin_detached;
-                    kid.origin_src = id.origin_src.clone();
+                    kid.origin_src.clone_from(&id.origin_src);
                 }
                 return eval_owned_identity_stages::<S, V>(
                     rest,
@@ -65643,20 +65889,20 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
             } else {
                 oid.origin_detached = id.origin_detached;
                 oid.origin_at_root = id.origin_at_root;
-                oid.origin_src = id.origin_src.clone();
+                oid.origin_src.clone_from(&id.origin_src);
                 oid.apply_yq_replace_at_parent();
             }
         }
         Some(YqOriginEffect::ReplaceAtParent) => {
             oid.origin_detached = id.origin_detached;
             oid.origin_at_root = id.origin_at_root;
-            oid.origin_src = id.origin_src.clone();
+            oid.origin_src.clone_from(&id.origin_src);
             oid.apply_yq_replace_at_parent();
         }
         Some(YqOriginEffect::KeepAsRoot) => {
             oid.origin_detached = id.origin_detached;
             oid.origin_at_root = true;
-            oid.origin_src = id.origin_src.clone();
+            oid.origin_src.clone_from(&id.origin_src);
         }
         Some(YqOriginEffect::KeepNode) | None => {}
     }
@@ -92471,39 +92717,6 @@ mod direct_select_and_object_fastpath_tests {
         // Eager `build_object_entries_generic` literal-key fast path inside array construction
         let arr = run_jq(doc, "[.users[] | {id: .id, doubled: (.score * 2)}]").unwrap();
         assert_eq!(arr.len(), 1);
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn to_owned_cursor_stamps_node_source_in_yq_mode_only_7154() {
-        let json = br#"{"a":[1,2]}"#;
-        let index = JsonIndex::build(json);
-        let root = index.root(json);
-        let origin = NodeOrigin {
-            file: 2,
-            document: Some(3),
-            document_fallback: Some(3),
-            json_sourced: false,
-            detached: false,
-            synthetic: false,
-        };
-        let yq_owned = with_node_origin(origin, || to_owned_cursor::<YqSemantics, _>(&root))
-            .expect("yq to_owned_cursor");
-        assert_eq!(yq_owned.source(), Some(&NodeSource::origin(3, 2)));
-
-        let detached_origin = NodeOrigin {
-            detached: true,
-            ..origin
-        };
-        let yq_detached =
-            with_node_origin(detached_origin, || to_owned_cursor::<YqSemantics, _>(&root))
-                .expect("yq detached to_owned_cursor");
-        assert_eq!(yq_detached.source(), None);
-
-        // jq mode must never attach `NodeSource` (Carrier 2a zero-cost invariant).
-        let jq_owned = with_node_origin(origin, || to_owned_cursor::<JqSemantics, _>(&root))
-            .expect("jq to_owned_cursor");
-        assert_eq!(jq_owned.source(), None);
     }
 
     #[cfg(feature = "std")]
