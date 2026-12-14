@@ -946,6 +946,26 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         map_mut(&mut self.map).get_index_mut(index)
     }
 
+    /// [`get_index_mut`](Self::get_index_mut) for an object that carries
+    /// neither shadows nor a source handle (`extra` is `None`), which skips
+    /// [`clear_source`](Self::clear_source)'s check (#8913).
+    ///
+    /// For a caller that built the object itself in `jq` mode, where I4
+    /// guarantees there is nothing to clear: the JSON reader's per-field
+    /// sibling lookup, which ran the check once per field (#8911). The
+    /// precondition is asserted in debug builds; in a release build a
+    /// violation would leave a stale source handle on the object, so a new
+    /// caller must establish it the same way.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub(crate) fn get_index_mut_unsourced(&mut self, index: usize) -> Option<(&String, &mut V)> {
+        debug_assert!(
+            self.extra.is_none(),
+            "get_index_mut_unsourced on an object with shadows or a source handle"
+        );
+        map_mut(&mut self.map).get_index_mut(index)
+    }
+
     /// Mutable iteration over the collapsed view's values.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
@@ -2517,5 +2537,42 @@ mod tests {
             1,
             "every by-value conversion must release Rc<NodeSource>"
         );
+    }
+
+    /// #8913: on an object with no `extra`, `get_index_mut_unsourced` reaches
+    /// the same slot `get_index_mut` does, and leaves `extra` `None`.
+    #[test]
+    fn get_index_mut_unsourced_matches_get_index_mut_8913() {
+        let mut map = Map::new();
+        map.insert("a".into(), 1);
+        map.insert("b".into(), 2);
+        *map.get_index_mut_unsourced(1).expect("in bounds").1 = 20;
+        assert_eq!(map.get_index_mut_unsourced(2), None);
+        let (key, value) = map.get_index_mut(1).expect("in bounds");
+        assert_eq!((key.as_str(), *value), ("b", 20));
+        assert!(map.extra.is_none());
+        map.assert_invariants();
+    }
+
+    /// #8913: the precondition is checked in debug builds, for a source handle
+    /// and for shadows alike: a caller that cannot rule both out must use
+    /// `get_index_mut`.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn get_index_mut_unsourced_rejects_extra_in_debug_8913() {
+        let call = |mut map: Map| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                map.get_index_mut_unsourced(0).map(|(_, v)| *v)
+            }))
+        };
+        let mut sourced = Map::new();
+        sourced.insert("a".into(), 1);
+        sourced.set_source(Rc::new(NodeSource::origin(1, 0)));
+        assert!(call(sourced).is_err(), "a source handle");
+        let mut shadowed = Map::new();
+        shadowed.push_occurrence("a".into(), 1);
+        shadowed.push_occurrence("a".into(), 2);
+        assert!(shadowed.has_shadows());
+        assert!(call(shadowed).is_err(), "shadows");
     }
 }
