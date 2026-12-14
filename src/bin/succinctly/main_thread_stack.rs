@@ -34,6 +34,15 @@ const MAIN_STACK_GOAL: usize = 64 * 1024 * 1024;
     any(test, not(debug_assertions))
 ))]
 pub fn available_fast() -> Option<usize> {
+    // `RLIMIT_STACK` governs only the process's main thread (tid == pid); a
+    // spawned worker thread (such as a `cargo test` thread) has a smaller fixed
+    // stack and must query its own stack bounds via `available()`.
+    // SAFETY: `getpid` and `SYS_gettid` take no pointers and cannot fail.
+    let is_main_thread =
+        unsafe { libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) };
+    if !is_main_thread {
+        return available();
+    }
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

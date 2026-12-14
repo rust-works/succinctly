@@ -5787,11 +5787,6 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
     PROGRAM_PULLS_INPUTS.with(|pulls| pulls.set(jq::walk::pulls_inputs(&expr)));
     PROGRAM_HALTS.with(|halts| halts.set(jq::walk::can_halt(&expr)));
     let uses_cursor_metadata = jq::walk::uses_cursor_metadata_builtins(&expr);
-    let owned_input_route = if uses_cursor_metadata {
-        OwnedRoute::Off
-    } else {
-        OwnedRoute::Always
-    };
     // #7859: whether a construction's argument may have an effect is a property of the program
     // text, asked here once for the whole run instead of per record of every construction.
     let _program_effects = jq::enter_program_effects_scope(&expr);
@@ -6001,6 +5996,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
 
                 // Stream rows using the cursor - no materialization of all rows
                 let mut rows = DsvRows::new(&raw, &index).enumerate().peekable();
+                let mut dsv_door = DoorMemory::default();
                 // #6669: a record still open at the end of the last file that opened (the join
                 // has moved any other forward) asks for the next file, so reading it reaches
                 // every failure behind it, as `-R`'s line with no newline does.
@@ -6049,15 +6045,21 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                     // side effect lands ahead of output that preceded it.
                     // The row is already an OwnedValue array with no JSON
                     // source text, so evaluate it directly on the owned route
-                    // instead of serializing to JSON and building a JsonIndex.
-                    evaluate_input_streaming_via(
+                    // whenever the owned evaluator answers the program without
+                    // re-indexing, backing off via `dsv_door` otherwise.
+                    let dsv_route = if !uses_cursor_metadata && dsv_door.is_open() {
+                        OwnedRoute::WhereAnswered
+                    } else {
+                        OwnedRoute::Off
+                    };
+                    let outcome = evaluate_input_streaming_via(
                         &row_value,
                         &expr,
                         &context,
                         &at,
                         &mut sink,
                         &output_config,
-                        owned_input_route,
+                        dsv_route,
                         &mut |sink, result| {
                             had_output = true;
                             let stop = route_write_error(
@@ -6074,6 +6076,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                             Ok(!stop)
                         },
                     )?;
+                    dsv_door.note(outcome);
                     // halt/halt_error (#791) outranks everything else,
                     // including remaining rows/files still to process.
                     if let Some(code) = sink.halted() {
@@ -7189,9 +7192,10 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
         }
     }
     if !lazy_path_taken && args.null_input && !uses_input_builtins && !seq_tail_handed_on {
-        // Plain `-n` without `input`/`inputs`: evaluate directly on `OwnedValue::Null`
-        // via the owned route, avoiding `get_inputs`, `Box<dyn Iterator>`, `"null"` JSON
-        // serialization, and `JsonIndex::build`.
+        // Plain `-n` without `input`/`inputs`: bypass `get_inputs`, boxed
+        // iterators, and `Vec<OwnedValue>` collection, while keeping
+        // `OwnedRoute::Off` so cursor/path-context semantics and the startup
+        // link-order block remain unchanged.
         jq::cli_context::set_input_names(vec![None]);
         jq::cli_context::set_current_source(None);
         if finished.next_input(args.on_error, &mut sink, &mut had_output, &mut last_output) {
@@ -7203,7 +7207,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                 &at,
                 &mut sink,
                 &output_config,
-                owned_input_route,
+                OwnedRoute::Off,
                 &mut |sink, result| {
                     had_output = true;
                     let stop = route_write_error(
@@ -7393,7 +7397,7 @@ fn run_jq_on_stack_floor(mut args: JqCommand) -> Result<i32> {
                     &ErrorAt::Live(&locations),
                     &mut sink,
                     &output_config,
-                    owned_input_route,
+                    OwnedRoute::Off,
                     &mut |sink, result| {
                         had_output = true;
                         let stop = route_write_error(
