@@ -4118,14 +4118,17 @@ fn write_object_key<Out: Write, W: Clone + AsRef<[u64]>>(
     let StandardJson::String(key) = frame.cursor(field.key_bp).value() else {
         return Err(MalformedJsonError::new(EvalError::malformed_json_text(frame.text)).into());
     };
-    write_json_string_zero_copy(
-        out,
-        field.raw(frame.text),
-        field.escaped,
-        field.has_del,
-        key,
-        config,
-    )?;
+    let raw = field.raw(frame.text);
+    if config.sort_keys
+        && (field.escaped || std::str::from_utf8(raw).is_err())
+        && key.as_str().is_err()
+    {
+        let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or(raw);
+        let fallback = String::from_utf8_lossy(inner);
+        write_json_string_escaped(out, &fallback, config.ascii_output)?;
+    } else {
+        write_json_string_zero_copy(out, raw, field.escaped, field.has_del, key, config)?;
+    }
     out.write_all(if space_after_colon.is_empty() {
         b":"
     } else {
@@ -25163,24 +25166,22 @@ fn sort_cursor_object_fields<Wrd: Clone + AsRef<[u64]>>(
             ka.cmp(kb)
         });
     } else {
-        let mut keyed: Vec<(Cow<'_, str>, PreparedField)> = Vec::with_capacity(fields_slice.len());
+        let mut keyed: Vec<(Cow<'_, str>, bool, PreparedField)> =
+            Vec::with_capacity(fields_slice.len());
+        let mut any_fallback = false;
         for &field in fields_slice.iter() {
-            let key = if !field.escaped {
-                let raw = field.raw(text);
-                let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or(raw);
+            let raw = field.raw(text);
+            let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or(raw);
+            let (key, is_fallback) = if !field.escaped {
                 match std::str::from_utf8(inner) {
-                    Ok(s) => Cow::Borrowed(s),
-                    Err(_) => {
-                        return Err(decode_failure_malformed(
-                            succinctly::json::light::JsonError::InvalidUtf8.message(),
-                        ));
-                    }
+                    Ok(s) => (Cow::Borrowed(s), false),
+                    Err(_) => (String::from_utf8_lossy(inner), true),
                 }
             } else {
                 match frame.cursor(field.key_bp).value() {
                     StandardJson::String(k) => match k.as_str() {
-                        Ok(s) => s,
-                        Err(e) => return Err(decode_failure_malformed(e.message())),
+                        Ok(s) => (s, false),
+                        Err(_) => (String::from_utf8_lossy(inner), true),
                     },
                     _ => {
                         return Err(MalformedJsonError::new(EvalError::malformed_json_text(
@@ -25190,10 +25191,18 @@ fn sort_cursor_object_fields<Wrd: Clone + AsRef<[u64]>>(
                     }
                 }
             };
-            keyed.push((key, field));
+            any_fallback |= is_fallback;
+            keyed.push((key, is_fallback, field));
         }
         succinctly::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
-        for (dst, (_, field)) in fields_slice.iter_mut().zip(keyed) {
+        if any_fallback {
+            for pair in keyed.windows(2) {
+                if pair[0].0 == pair[1].0 && (pair[0].1 || pair[1].1) {
+                    return Err(decode_failure_malformed("object key is ambiguous"));
+                }
+            }
+        }
+        for (dst, (_, _, field)) in fields_slice.iter_mut().zip(keyed) {
             *dst = field;
         }
     }
