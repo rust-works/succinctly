@@ -13499,8 +13499,7 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             } else if S::TAG == EvalTag::Jq && lexical_env_body_eligible(body) {
                 let _body_scope =
                     super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
-                let _env_guard = fold_env::enter_single(var, &bound_val);
-                eval_each::<W, S>(body, value.clone(), optional, sink)
+                eval_as_body_in_env::<W, S>(var, &bound_val, body, value.clone(), optional, sink)
             } else {
                 let yq_bind_slot =
                     if S::TAG == EvalTag::Yq && super::eval_generic::may_delete_var(body) {
@@ -13538,6 +13537,19 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return each_as_empty_source::<W, S>(expr, var, body, value, optional, sink);
     }
     flow
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn eval_as_body_in_env<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    var: &str,
+    bound_val: &OwnedValue,
+    body: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let _env_guard = fold_env::enter_single(var, bound_val);
+    eval_each::<W, S>(body, value, optional, sink)
 }
 
 /// What [`each_as`] does when yq's `as` source bound nothing: the source still
@@ -100056,6 +100068,36 @@ impl Nonretryable for LoopAbort {
 /// substitution matrix earlier versions hoisted (#695, #1365) has no
 /// single row left to hoist. Since #2899 the source is re-driven per INIT
 /// fork anyway, so nothing is bound more than once per element per fork.
+#[cfg_attr(debug_assertions, inline(never))]
+fn try_reduce_step_single_var<S: EvalSemantics>(
+    var_name: &str,
+    update: FoldOperand<'_>,
+    input_val: &OwnedValue,
+    acc_input: OwnedValue,
+    optional: bool,
+    budget: &mut FoldBudget<'_>,
+) -> (OwnedValue, Option<Control>) {
+    let (update_expr, reentry) = update.against::<S>(&acc_input);
+    if let Some(control) = budget.charge_step("reduce") {
+        return (acc_input, Some(control));
+    }
+    let _env_guard = (!update.inert).then(|| fold_env::enter_single(var_name, input_val));
+    let mut last_val: Option<OwnedValue> = None;
+    let flow = fold_step_each::<S>(update_expr, acc_input, optional, reentry, true, &mut |v| {
+        last_val = Some(v);
+        Demand::Continue
+    });
+    let next_state = last_val.unwrap_or(OwnedValue::Null);
+    match flow {
+        Flow::Exhausted => (next_state, None),
+        // patchcov: coverage tolerate reason="unreachable: on_update above always answers Demand::Continue"
+        Flow::Stopped { .. } => {
+            unreachable!("on_update above always answers Demand::Continue")
+        } // patchcov: coverage end
+        Flow::Escaped(control) => (next_state, Some(control)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // STYLE-0004: the fold's own ambients, as `reduce_forks`
 fn try_reduce_step_alternatives<S: EvalSemantics>(
     patterns: &[Pattern],
@@ -100137,38 +100179,20 @@ fn try_reduce_step_alternatives<S: EvalSemantics>(
     // skip `each_pattern_binding_set`'s per-step `Vec` + `String` + `OwnedValue`
     // allocations and bind directly via `fold_env::enter_single`.
     if let [Pattern::Var(var_name)] = patterns {
-        if S::TAG == EvalTag::Jq {
-            let env_eligible =
-                mark_loop_vars != LoopVarSplice::Path && !super::eval_generic::embed_table_active();
-            if update.inert || (update.uses_env && env_eligible) {
-                let (update_expr, reentry) = update.against::<S>(&acc_input);
-                if let Some(control) = budget.charge_step("reduce") {
-                    return (acc_input, Some(control));
-                }
-                let _env_guard =
-                    (!update.inert).then(|| fold_env::enter_single(var_name.as_str(), &input_val));
-                let mut last_val: Option<OwnedValue> = None;
-                let flow = fold_step_each::<S>(
-                    update_expr,
-                    acc_input,
-                    optional,
-                    reentry,
-                    true,
-                    &mut |v| {
-                        last_val = Some(v);
-                        Demand::Continue
-                    },
-                );
-                let next_state = last_val.unwrap_or(OwnedValue::Null);
-                return match flow {
-                    Flow::Exhausted => (next_state, None),
-                    // patchcov: coverage tolerate reason="unreachable: on_update above always answers Demand::Continue"
-                    Flow::Stopped { .. } => {
-                        unreachable!("on_update above always answers Demand::Continue")
-                    } // patchcov: coverage end
-                    Flow::Escaped(control) => (next_state, Some(control)),
-                };
-            }
+        if S::TAG == EvalTag::Jq
+            && (update.inert
+                || (update.uses_env
+                    && mark_loop_vars != LoopVarSplice::Path
+                    && !super::eval_generic::embed_table_active()))
+        {
+            return try_reduce_step_single_var::<S>(
+                var_name.as_str(),
+                update,
+                &input_val,
+                acc_input,
+                optional,
+                budget,
+            );
         }
     }
     let input_val = &input_val;

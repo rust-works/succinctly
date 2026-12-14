@@ -25794,29 +25794,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // `Flow` (`eval_compare_generic`'s `finish_fork_generic` call, or a
         // wrapping consumer's own demand sink).
         Expr::Compare { op, left, right } => {
-            if let Some(c) = cursor {
-                if let Some(verdict) = direct_cond_verdict::<S, V>(expr, &c) {
-                    return push_direct_compare_verdict::<S, V>(left, c, verdict, sink);
-                }
-            }
-            binary_fanout_each_generic::<V, S>(
-                |operand, operand_sink| {
-                    eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
-                },
-                left,
-                right,
-                optional,
-                binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
-                |outer_val, inner_val, outer_is_left| {
-                    let (left_val, right_val) = if outer_is_left {
-                        (outer_val, &inner_val)
-                    } else {
-                        (&inner_val, outer_val)
-                    };
-                    try_compare_op::<S>(*op, left_val, right_val).map(OwnedValue::Bool)
-                },
-                sink,
-            )
+            eval_compare_each_generic::<S, V>(expr, *op, left, right, value, optional, cursor, sink)
         }
         // #1481: the `Expr::Compare` arm's twin, identical but for the
         // `combine` it supplies -- they share `binary_fanout_each_generic`
@@ -25832,42 +25810,7 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         // caller.
         Expr::Arithmetic {
             op, left, right, ..
-        } => {
-            if S::TAG == EvalTag::Jq {
-                if let Some(c) = cursor {
-                    if let Some(res) = direct_arith_eval_jq::<S, V>(*op, left, right, &c) {
-                        return match res {
-                            Ok(v) => push_one_generic(GenericItem::Owned(v), sink),
-                            Err(e) => {
-                                if optional {
-                                    Flow::Exhausted
-                                } else {
-                                    Flow::Escaped(Control::Error(e))
-                                }
-                            }
-                        };
-                    }
-                }
-            }
-            binary_fanout_each_generic::<V, S>(
-                |operand, operand_sink| {
-                    eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
-                },
-                left,
-                right,
-                optional,
-                binary_fanout_rules::<S>(EmptyOperandOp::Arith(*op)),
-                |outer_val, inner_val, outer_is_left| {
-                    let (left_val, right_val) = if outer_is_left {
-                        (outer_val.clone(), inner_val)
-                    } else {
-                        (inner_val, outer_val.clone())
-                    };
-                    arith_combine::<S>(*op, left_val, right_val)
-                },
-                sink,
-            )
-        }
+        } => eval_arithmetic_each_generic::<S, V>(*op, left, right, value, optional, cursor, sink),
 
         // #1596: `cond` stays eager (branch *selection* was already lazy --
         // only the taken branch's own body wasn't), mirroring `eval.rs`'s
@@ -27478,6 +27421,103 @@ fn resolve_direct_arith_operand_jq<S: EvalSemantics, V: DocumentValue>(
         }
         _ => None,
     }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    op: CompareOp,
+    left: &Expr,
+    right: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if let Some(c) = cursor {
+        if let Some(verdict) = direct_cond_verdict::<S, V>(expr, &c) {
+            return push_direct_compare_verdict::<S, V>(left, c, verdict, sink);
+        }
+    }
+    binary_fanout_each_generic::<V, S>(
+        |operand, operand_sink| {
+            eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
+        },
+        left,
+        right,
+        optional,
+        binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
+        |outer_val, inner_val, outer_is_left| {
+            let (left_val, right_val) = if outer_is_left {
+                (outer_val, &inner_val)
+            } else {
+                (&inner_val, outer_val)
+            };
+            try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
+        },
+        sink,
+    )
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
+    op: ArithOp,
+    left: &Expr,
+    right: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if S::TAG == EvalTag::Jq {
+        if let Some(flow) =
+            try_direct_arith_sink_jq::<S, V>(op, left, right, cursor, optional, sink)
+        {
+            return flow;
+        }
+    }
+    binary_fanout_each_generic::<V, S>(
+        |operand, operand_sink| {
+            eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
+        },
+        left,
+        right,
+        optional,
+        binary_fanout_rules::<S>(EmptyOperandOp::Arith(op)),
+        |outer_val, inner_val, outer_is_left| {
+            let (left_val, right_val) = if outer_is_left {
+                (outer_val.clone(), inner_val)
+            } else {
+                (inner_val, outer_val.clone())
+            };
+            arith_combine::<S>(op, left_val, right_val)
+        },
+        sink,
+    )
+}
+
+#[inline]
+fn try_direct_arith_sink_jq<S: EvalSemantics, V: DocumentValue>(
+    op: ArithOp,
+    left: &Expr,
+    right: &Expr,
+    cursor: Option<V::Cursor>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    let c = cursor?;
+    let res = direct_arith_eval_jq::<S, V>(op, left, right, &c)?;
+    Some(match res {
+        Ok(v) => push_one_generic(GenericItem::Owned(v), sink),
+        Err(e) => {
+            if optional {
+                Flow::Exhausted
+            } else {
+                Flow::Escaped(Control::Error(e))
+            }
+        }
+    })
 }
 
 /// Zero-closure direct jq-mode arithmetic evaluator for cursor inputs.
@@ -29208,6 +29248,20 @@ fn bound_var_identity<S: EvalSemantics, V: DocumentValue>(
 /// `eval_owned_identity_as`), reached *before* this function is ever called,
 /// so it is untouched by this change (verified live:
 /// `test_as_binding_keeps_the_input_identity_2563` still passes).
+#[cfg_attr(debug_assertions, inline(never))]
+fn eval_as_body_in_env_generic<S: EvalSemantics, V: DocumentValue>(
+    var: &str,
+    bound_val: &OwnedValue,
+    body: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let _env_guard = super::eval::fold_env_enter_single(var, bound_val);
+    eval_each_generic::<S, V>(body, value, optional, cursor, sink)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     whole: &Expr,
@@ -29324,8 +29378,15 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         && super::eval::lexical_env_body_eligible(body)
                     {
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
-                        let _env_guard = super::eval::fold_env_enter_single(var, &bound_val);
-                        eval_each_generic::<S, V>(body, value.clone(), optional, cursor, sink)
+                        eval_as_body_in_env_generic::<S, V>(
+                            var,
+                            &bound_val,
+                            body,
+                            value.clone(),
+                            optional,
+                            cursor,
+                            sink,
+                        )
                     } else {
                         let yq_bind_slot = if S::TAG == EvalTag::Yq && may_delete_var(body) {
                             yq_bind_slot_from_origin(expr, origin.as_ref(), cursor.as_ref())
@@ -32034,6 +32095,61 @@ enum FirstLeave<C> {
     Identity(C),
 }
 
+/// Leaf helper for [`eval_each_pipe_generic_stages`]: peel leading `.` and `.field`
+/// stages in place without growing the recursive pipe frame in unoptimised builds.
+/// Returns `None` if zero stages were peeled; `Some((tail, None))` if navigation hit
+/// an absent field or `null`; `Some((tail, Some(cursor)))` if it advanced to `cursor`.
+fn peel_leading_nav_jq<V: DocumentValue>(
+    mut tail: RestTail<'_>,
+    mut cur_cursor: V::Cursor,
+) -> Option<(RestTail<'_>, Option<V::Cursor>)> {
+    let mut stepped = false;
+    while tail.stages().len() > 1 {
+        match strip_parens(&tail.stages()[0]) {
+            Expr::Identity => {
+                tail = tail.rest();
+                stepped = true;
+            }
+            Expr::Field(name) => {
+                let v = cur_cursor.value();
+                if let Some(fields) = v.as_object() {
+                    if empty_fields_tail_gap_ok(&fields, Some(&cur_cursor)).is_err() {
+                        break;
+                    }
+                    match crate::jq::key_index::find_cursor_memoized(&fields, name) {
+                        Ok(Some(found)) => {
+                            cur_cursor = found;
+                            tail = tail.rest();
+                            stepped = true;
+                        }
+                        Ok(None) => {
+                            return Some((tail.rest(), None));
+                        }
+                        Err(_) => break,
+                    }
+                } else if cursor_is_null(&v, Some(&cur_cursor)) {
+                    return Some((tail.rest(), None));
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    stepped.then_some((tail, Some(cur_cursor)))
+}
+
+#[cold]
+#[inline(never)]
+fn continue_owned_pipe_null_generic<S: EvalSemantics, V: DocumentValue>(
+    tail: RestTail<'_>,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut rest_pipe = RestPipe::of_tail(tail);
+    continue_owned_pipe_generic::<S, V>(&mut rest_pipe, OwnedValue::Null, optional, sink)
+}
+
 fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     tail: RestTail<'_>,
     needs_path: Option<bool>,
@@ -32155,77 +32271,36 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
     let mut value = value;
     let mut cursor = cursor;
     if S::TAG == EvalTag::Jq && !needs_path && !jq_ext && !optional && tail.stages().len() > 1 {
-        if let Some(mut cur_cursor) = cursor {
-            let mut stepped = false;
-            let mut hit_null = false;
-            while tail.stages().len() > 1 {
-                match strip_parens(&tail.stages()[0]) {
-                    Expr::Identity => {
-                        tail = tail.rest();
-                        stepped = true;
+        if let Some(cur_cursor) = cursor {
+            if let Some((next_tail, next_cursor)) = peel_leading_nav_jq::<V>(tail, cur_cursor) {
+                tail = next_tail;
+                match next_cursor {
+                    None => {
+                        return continue_owned_pipe_null_generic::<S, V>(tail, optional, sink);
                     }
-                    Expr::Field(name) => {
-                        let v = cur_cursor.value();
-                        if let Some(fields) = v.as_object() {
-                            if empty_fields_tail_gap_ok(&fields, Some(&cur_cursor)).is_err() {
-                                break;
+                    Some(cur_cursor) => {
+                        value = cur_cursor.value();
+                        cursor = Some(cur_cursor);
+                        if tail.stages().first().is_some_and(is_slice_head) {
+                            if let Some(flow) = fused_slice_iterate_sink::<S, V>(
+                                tail.stages(),
+                                value.clone(),
+                                cursor,
+                                optional,
+                                sink,
+                            ) {
+                                return flow;
                             }
-                            match crate::jq::key_index::find_cursor_memoized(&fields, name) {
-                                Ok(Some(found)) => {
-                                    cur_cursor = found;
-                                    tail = tail.rest();
-                                    stepped = true;
-                                }
-                                Ok(None) => {
-                                    tail = tail.rest();
-                                    stepped = true;
-                                    hit_null = true;
-                                    break;
-                                }
-                                Err(_) => break,
+                            if let Some(flow) = try_fused_slice_pipe_sink::<S, V>(
+                                tail.stages(),
+                                value.clone(),
+                                cursor,
+                                optional,
+                                sink,
+                            ) {
+                                return flow;
                             }
-                        } else if cursor_is_null(&v, Some(&cur_cursor)) {
-                            tail = tail.rest();
-                            stepped = true;
-                            hit_null = true;
-                            break;
-                        } else {
-                            break;
                         }
-                    }
-                    _ => break,
-                }
-            }
-            if stepped {
-                if hit_null {
-                    let mut rest_pipe = RestPipe::of_tail(tail);
-                    return continue_owned_pipe_generic::<S, V>(
-                        &mut rest_pipe,
-                        OwnedValue::Null,
-                        optional,
-                        sink,
-                    );
-                }
-                value = cur_cursor.value();
-                cursor = Some(cur_cursor);
-                if tail.stages().first().is_some_and(is_slice_head) {
-                    if let Some(flow) = fused_slice_iterate_sink::<S, V>(
-                        tail.stages(),
-                        value.clone(),
-                        cursor,
-                        optional,
-                        sink,
-                    ) {
-                        return flow;
-                    }
-                    if let Some(flow) = try_fused_slice_pipe_sink::<S, V>(
-                        tail.stages(),
-                        value.clone(),
-                        cursor,
-                        optional,
-                        sink,
-                    ) {
-                        return flow;
                     }
                 }
             }
@@ -52159,6 +52234,8 @@ fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
             let found = found_cursors[next_batch].take();
             next_batch += 1;
             match found {
+                // STYLE-0012: materializing a value cursor raises only unsuppressible
+                // decode errors regardless of `optional`, matching `push_generic_owned_values`.
                 Some(c) => match to_owned_cursor::<S, _>(&c) {
                     Ok(o) => o,
                     Err(e) => return Some(Flow::Escaped(Control::Error(e))),
