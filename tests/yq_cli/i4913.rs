@@ -891,6 +891,12 @@ const KEYS_FLOW_ROWS: &[Row] = &[
         "[1, true, ~, 'x\u{2028}    y']\n",
     ),
     (
+        "0x1f: a\n~: c\n? 'x\u{2028}y'\n: d\n",
+        &[],
+        "keys | . style=\"flow\"",
+        "[0x1f, ~, 'x\u{2028}    y']\n",
+    ),
+    (
         "a: &x\n  k: 1\n<<: *x\n? 'x\u{2028}y'\n: 2\n",
         &[],
         "keys | . style=\"flow\"",

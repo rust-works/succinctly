@@ -16732,13 +16732,17 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             target.and_then(|node| reshape_presentation::node_keys_pair(&node))
         {
             let mut value = auth_value;
-            // Keep source key spellings (e.g. `0x1f`) on untouched elements while preserving any
-            // out-of-bounds `null` padding added by `eval_meta_assign` (`keys | .[2] style="double"`).
+            // Keep each key's typed/spelled YAML node (`~` as `Null`, `0x1f` as `NumberLiteral`,
+            // etc.) where `eval_meta_assign` left it untouched, while preserving any out-of-bounds
+            // `null` padding added to the array (`keys | .[2] style="double"`) or inside a complex
+            // key.
             if let (OwnedValue::Array(auth_items), OwnedValue::Array(key_items)) =
                 (&mut value, &keys_value)
             {
                 for (auth_item, key_item) in auth_items.iter_mut().zip(key_items.iter()) {
-                    if *auth_item == *key_item {
+                    if !matches!(key_item, OwnedValue::Array(_) | OwnedValue::Object(_))
+                        || *auth_item == *key_item
+                    {
                         *auth_item = key_item.clone();
                     }
                 }
