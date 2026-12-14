@@ -370,21 +370,33 @@ impl YamlIndex<Vec<u64>> {
             } else {
                 let prop = prop_start.unwrap_or(0);
                 if next_doc.is_none() {
-                    comments.foot.retain(|&(start, _)| (start as usize) >= prop);
-                    let first_real = comments
+                    // Only discard comments above the property when at least one comment follows
+                    // it (`a: 1\n---\n# h\n!foo\n# c` keeps `# c`; `a: 1\n---\n# c\n!!null` keeps
+                    // `# c`, matching yq v4.53.3, #8788).
+                    let has_below = comments
                         .foot
                         .iter()
-                        .position(|&(start, end)| start < end)
-                        .unwrap_or(comments.foot.len());
-                    if first_real > 0 {
-                        comments.foot.drain(..first_real);
+                        .chain(comments.head.iter())
+                        .any(|&(start, end)| start < end && (start as usize) >= prop);
+                    if has_below {
+                        comments.foot.retain(|&(start, _)| (start as usize) >= prop);
+                        let first_real = comments
+                            .foot
+                            .iter()
+                            .position(|&(start, end)| start < end)
+                            .unwrap_or(comments.foot.len());
+                        if first_real > 0 {
+                            comments.foot.drain(..first_real);
+                        }
+                        let at_prop = comments
+                            .head
+                            .partition_point(|&(start, _)| (start as usize) < prop);
+                        let moved = comments.head.split_off(at_prop);
+                        comments.head.clear();
+                        moved
+                    } else {
+                        core::mem::take(&mut comments.head)
                     }
-                    let at_prop = comments
-                        .head
-                        .partition_point(|&(start, _)| (start as usize) < prop);
-                    let moved = comments.head.split_off(at_prop);
-                    comments.head.clear();
-                    moved
                 } else {
                     core::mem::take(&mut comments.head)
                 }

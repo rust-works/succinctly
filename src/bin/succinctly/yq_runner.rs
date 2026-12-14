@@ -6705,9 +6705,8 @@ fn owned_value_align_hash(value: &OwnedValue) -> u64 {
 /// pristine tree of a later scalar root carries none ([`to_owned_with_comments`]). The first
 /// document's are its header, which that tree keeps.
 ///
-/// The head, and the foot (#8760) as far as the document's own `---` markers bound it; only for a
-/// root that writes a scalar. The index can hold a neighbouring document's lines as the foot, and as
-/// the head of an empty document, which is left out.
+/// The head, and the foot (#8760, #8788); only for a root that writes a scalar. The index can hold
+/// a neighbouring document's lines as the head of an empty document, which is left out.
 fn with_later_scalar_root_comments<W: AsRef<[u64]> + Clone>(
     cursor: &YamlCursor<'_, W>,
     pristine: &OwnedValue,
@@ -14012,7 +14011,7 @@ fn comment_tree_at_path_or_create_mut<'t>(
 ) -> Option<&'t mut CommentTree> {
     let mut node = tree;
     for step in steps {
-        if let CommentTree::Leaf(_) = node {
+        if matches!(node, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
             let meta = node.take_meta();
             *node = match step {
                 TreeStep::Key(_) => CommentTree::object(meta, IndexMap::new(), IndexMap::new()),
@@ -14115,6 +14114,16 @@ fn apply_meta_assign_writes(
                 OwnedValue::Object(o) => o.keys().next().cloned(),
                 _ => None,
             };
+            // Grow the parent container from `value` so an entry write on a newly built mapping
+            // or sequence (e.g. `null` / `# f` written `.z = 1 | .z foot_comment = "q"`, #8788)
+            // finds the container and every sibling in order instead of a `Leaf`.
+            if let (Some((_, parent_steps)), Some((_, parent_path))) =
+                (steps.split_last(), write.path.split_last())
+            {
+                if let Some(parent_value) = owned_value_at(value, parent_path) {
+                    grow_parent_container_for_entry(tree, parent_steps, parent_value);
+                }
+            }
             if container == Some(false) {
                 let mut grown = steps.clone();
                 match &first_key {
@@ -14489,6 +14498,58 @@ struct EntryText<'a> {
     line: Option<&'a String>,
 }
 
+/// Ensure the parent container at `parent_steps` in `tree` is a [`CommentTree::Object`] or
+/// [`CommentTree::Array`] populated with every member of `parent_value` in order (#8788).
+///
+/// When a write turns a scalar root (such as `null` or `5`) or an absent key into a collection
+/// (`.z = 1`, `. = {"z": 1}`, `.a.b = 1`), [`reconcile_presentation`] leaves a [`CommentTree::Leaf`]
+/// carrying the container's own head and foot comments at `parent_steps`, so [`apply_set_entry`]
+/// would otherwise see a leaf and drop the entry's comment.
+fn grow_parent_container_for_entry(
+    tree: &mut CommentTree,
+    parent_steps: &[TreeStep<'_>],
+    parent_value: &OwnedValue,
+) {
+    let Some(parent) = comment_tree_at_path_or_create_mut(tree, parent_steps) else {
+        return;
+    };
+    match parent_value {
+        OwnedValue::Object(val_fields) => {
+            if matches!(parent, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
+                let meta = parent.take_meta();
+                let mut fields = IndexMap::with_capacity(val_fields.len());
+                for key in val_fields.keys() {
+                    fields.insert(key.clone(), CommentTree::empty());
+                }
+                *parent = CommentTree::object(meta, fields, IndexMap::new());
+            } else if let CommentTree::Object(_, fields, _) = parent {
+                if val_fields.keys().any(|k| !fields.contains_key(k.as_str())) {
+                    let mut rebuilt = IndexMap::with_capacity(val_fields.len());
+                    for key in val_fields.keys() {
+                        let child = fields
+                            .swap_remove(key.as_str())
+                            .unwrap_or_else(CommentTree::empty);
+                        rebuilt.insert(key.clone(), child);
+                    }
+                    **fields = rebuilt;
+                }
+            }
+        }
+        OwnedValue::Array(val_items) => {
+            if matches!(parent, CommentTree::Leaf(_) | CommentTree::Silent(_)) {
+                let meta = parent.take_meta();
+                let items = (0..val_items.len()).map(|_| CommentTree::empty()).collect();
+                *parent = CommentTree::array(meta, items);
+            } else if let CommentTree::Array(_, items) = parent {
+                if items.len() < val_items.len() {
+                    items.resize_with(val_items.len(), CommentTree::empty);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Apply a text write to a scalar mapping value or sequence item (`.a.b head_comment = "x"`,
 /// #2796), or refuse it.
 ///
@@ -14550,6 +14611,13 @@ fn apply_set_entry(
         }
         out
     };
+    let object_keys: Option<(String, Option<String>)> = match (&*parent, last) {
+        (CommentTree::Object(_, fields, _), TreeStep::Key(k)) => fields.get_index_of(*k).map(|i| {
+            let next = fields.get_index(i + 1).map(|(nk, _)| nk.clone());
+            ((*k).to_string(), next)
+        }),
+        _ => None,
+    };
     // Either kind of collection reduces to "the members, in order" and which one is the target.
     let (members, index): (Vec<&mut CommentTree>, usize) = match (parent, last) {
         (CommentTree::Object(_, fields, _), TreeStep::Key(k)) => {
@@ -14609,9 +14677,19 @@ fn apply_set_entry(
     // What each member of the parent held when this assignment began: lines a target of the same
     // assignment deposited are not what yq's emitter would find there.
     let held_before = |at: usize| {
-        match comment_tree_at_path(before, parent_steps) {
-            Some(CommentTree::Object(_, fields, _)) => fields.get_index(at).map(|(_, node)| node),
-            Some(CommentTree::Array(_, items)) => items.get(at),
+        match (comment_tree_at_path(before, parent_steps), &object_keys) {
+            (Some(CommentTree::Object(_, fields, _)), Some((cur_k, next_k))) => {
+                let key = if at == index {
+                    Some(cur_k.as_str())
+                } else {
+                    next_k.as_deref()
+                };
+                key.and_then(|k| fields.get(k))
+            }
+            (Some(CommentTree::Object(_, fields, _)), None) => {
+                fields.get_index(at).map(|(_, node)| node)
+            }
+            (Some(CommentTree::Array(_, items)), _) => items.get(at),
             _ => None,
         }
         .is_some_and(owns_lines)

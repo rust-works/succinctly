@@ -63,8 +63,9 @@ fn a_write_keeps_the_comments_of_a_later_scalar_root_8753() -> Result<()> {
     Ok(())
 }
 
-/// A later document takes no comment from a neighbour. The first two outputs are yq v4.53.3's; in
-/// the third yq writes `# m` and `# b` in the last document, where they are still lost here.
+/// A later document takes no comment from a neighbour; all three outputs match yq v4.53.3
+/// (the third was updated in #8788 when `--- # m` on an empty later document began keeping
+/// `# m` and `# b` on that document).
 #[test]
 fn an_empty_later_document_takes_no_neighbours_comment_8753() -> Result<()> {
     for (doc, want) in [
@@ -75,7 +76,7 @@ fn an_empty_later_document_takes_no_neighbours_comment_8753() -> Result<()> {
         ),
         (
             "a: 1\n---\nnull\n--- # m\n# b\n",
-            "a: 1\nz: 1\n---\nz: 1\n---\nz: 1\n",
+            "a: 1\nz: 1\n---\nz: 1\n---\nz: 1\n# m\n# b\n",
         ),
     ] {
         let got = run_yq_stdin(".z = 1", doc, &[])?;
