@@ -708,6 +708,60 @@ No evaluated candidate both clears the portability bar and closes the gap, so `-
 **Future alternative (literal-table reader).**
 If round-tripping `-o=lua` output is ever wanted, a pure-Rust literal-table reader (~500 lines, no external crate, cannot hang) can handle `return { ... }`, top-level `ident = value` assignments, unary `-`, and `(1/0)` / `(-1/0)` / `(0/0)` while continuing to refuse Lua scripts under this same entry.
 
+### `-p hcl` input format stays refused — rule 4(d) ([#7247](https://github.com/rust-works/succinctly/issues/7247))
+
+`succinctly yq` continues to refuse `-p hcl` (and `--input-format hcl`) at the CLI flag (`InputFormat` in [`src/bin/succinctly/main.rs`](../../../src/bin/succinctly/main.rs) omits `hcl`, and `detect_format_from_path` in [`src/bin/succinctly/yq_runner.rs`](../../../src/bin/succinctly/yq_runner.rs) does not dispatch `.hcl` or `.tf` files to an HCL decoder).
+This refusal is deliberate under [ADR-0018](../../adrs/adr-0018.md) rule 4(d) and will be revisited when `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) unblocks.
+
+`yq` v4.53.3's HCL decoder (`pkg/yqlib/decoder_hcl.go`) walks `hclsyntax`'s AST, evaluates any constant expression with no variables and no functions using `cty`'s 512-bit big float, keeps the expression's source text where evaluation fails, and rebuilds templates as text.
+Captured live against `yq` v4.53.3:
+
+```bash
+$ printf 'a = 1 + 2\nb = "x-${y}"\nc = var.x\nd = [for v in [1,2] : v * 2]\ne = true ? 1 : 2\nf = upper("a")\n' | yq -p hcl '.'
+a: 3
+b: "x-${y}"
+c: var.x
+d:
+  - 2
+  - 4
+e: 1
+f: upper("a")
+
+$ printf 'a = 0.1 + 0.2\nb = 10 / 3\nc = 9007199254740992 + 1\n' | yq -p hcl '.'
+a: 0.3
+b: 3.3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333332
+c: 9007199254740993
+```
+
+A partial subset does not close the gap faithfully.
+A faithful subset still needs constant-expression arithmetic matching `cty`'s 512-bit big float (`0.1 + 0.2` produces `0.3`, `10 / 3` produces 154 fractional digits, and `9007199254740992 + 1` produces exact `9007199254740993` past `2^53`).
+An `f64` evaluator that refuses wherever `cty` would differ refuses ordinary arithmetic.
+A literal-only subset refuses constant expressions that `yq` evaluates (`1 + 2`, `[for v in [1,2] : v * 2]`, `true ? 1 : 2`).
+Keeping source text where `yq` evaluates would silently produce different values, which is worse than refusing `-p hcl` outright.
+
+A full port (`hclsyntax` grammar plus 512-bit big-float evaluation) is not justified now: it would be the first external parser crate in `cli`, against the 1% binary-size budget, and `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) does not exist yet to round-trip against.
+
+Candidates evaluated under ADR-0018 rule 4(d):
+
+| Candidate                        | Closes the gap? | Disposition and reason                                                                                                                                                                                                       |
+|----------------------------------|-----------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `hcl-edit` + `f64`               | No              | Rejected — precision failure against `cty`'s 512-bit big float (`0.1 + 0.2`, `10 / 3`, `9007199254740992 + 1`); refusing divergent cases rejects ordinary arithmetic, while emitting `f64` or source text diverges silently. |
+| `hcl-edit` + a big-float crate   | Yes             | Rejected — first external parser crate in `cli`, cost and 1% binary-size budget, and no `-o hcl` ([#7245](https://github.com/rust-works/succinctly/issues/7245)) yet to round-trip against.                                  |
+| Hand port of `hclsyntax` + `cty` | Yes             | Rejected — implementation and maintenance cost for a full expression parser and 512-bit decimal/float evaluator exceeds the value before [#7245](https://github.com/rust-works/succinctly/issues/7245) unblocks.             |
+
+**Note for a future port (rule 4(c)).**
+`yq` v4.53.3 panics on a non-string object key such as `a = {1 = 2}` (`panic: not a string` at `pkg/yqlib/decoder_hcl.go:341`, exit 2; upstream `mikefarah/yq#2795`):
+
+```bash
+$ printf 'a = {1 = 2}\n' | yq -p hcl '.'
+panic: not a string
+...
+github.com/mikefarah/yq/v4/pkg/yqlib.convertHclExprToNode(...)
+	/home/runner/work/yq/yq/pkg/yqlib/decoder_hcl.go:341 +0x15e0
+```
+
+Any future `-p hcl` port must refuse non-string object keys cleanly under ADR-0018 rule 4(c) rather than crashing the process.
+
 ## Input-spec divergences (below ADR-0018's scope)
 
 ADR-0018 adjudicates *evaluator and CLI behaviour*. A divergence originating in which inputs
@@ -8724,7 +8778,7 @@ The `@props` / `to_props` and `@csv` / `to_csv` operators read the same flags, a
 `-o=toml` is read as well (#6924); where it differs from yq is in its own section below.
 `-o=kyaml` is read as well (#6924); where it differs from yq is in its own section below.
 `-o=xml` is read as well (#6924), with `--xml-attribute-prefix`, `--xml-content-name`, `--xml-proc-inst-prefix` and `--xml-directive-name`; where it differs from yq is in its own section below.
-The other formats yq lists (`hcl`) and every input format but YAML, JSON, `kyaml`, `props`, `csv`, `tsv`, `ini`, `xml`, `toml`, `base64` and `uri` (see the `-p kyaml`, `-p base64|uri`, `-p props`, `-p csv|tsv`, `-p ini`, `-p xml` and `-p toml` sections) are still refused at the flag.
+The other formats yq lists (`hcl`; `-p hcl` is a recorded refusal under ADR-0018 rule 4(d) above, [#7247](https://github.com/rust-works/succinctly/issues/7247), to be revisited with `-o hcl` in [#7245](https://github.com/rust-works/succinctly/issues/7245)) and every input format but YAML, JSON, `kyaml`, `props`, `csv`, `tsv`, `ini`, `xml`, `toml`, `base64` and `uri` (see the `-p kyaml`, `-p base64|uri`, `-p props`, `-p csv|tsv`, `-p ini`, `-p xml` and `-p toml` sections) are still refused at the flag.
 Six rows differ from yq v4.53.3, each pinned out of `tests/yq_cli/i6850.rs`:
 
 - A comment of a value the filter builds is not written by `@props` or `to_props` (`{"z": .a} | @props`), where yq keeps the node's comment: that encoder reads comments from the document, as `to_yaml` does (#6933).
