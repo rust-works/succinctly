@@ -294,6 +294,9 @@ its comma (`{a: 1 b: 2}`) is rejected the way `yq` rejects it rather than absorb
 `a`'s value. That moved two corpus cases (`DK4H`, `T833`) out of the manifest. The same
 omission in a block mapping (`a: 1 b: 2`) and in a sequence (`[1 b:]`) is still lenient.
 
+In `succinctly yq` (`yq_mode`), a flow plain scalar also ends before `?` followed by a blank, a line break (ASCII or U+0085/U+2028/U+2029), or end-of-input ([#7174](https://github.com/rust-works/succinctly/issues/7174)), so `[where? what?]`, `{a: b? c}`, and `{a? b: 1}` are refused as `yq` v4.53.3 refuses them.
+The library loader (`YamlIndex::build`) keeps YAML 1.2's reading where `?` inside a flow plain scalar is ordinary text (YAML Test Suite `JR7V`).
+
 ## Tags — resolved (#224)
 
 `!!str`, `!custom`, and verbatim `!<tag:...>` resolve now, matching real `yq`. The 5
