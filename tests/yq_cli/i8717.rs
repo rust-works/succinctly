@@ -689,7 +689,10 @@ fn def_wrapped_alias_writes_reach_later_stages_8717() -> Result<()> {
         ("9 as $v | def f: .y[0] = $v | .x; f", "[9,2,3]"),
         ("(.y[0] = 9 | .x), halt, .y", "[9,2,3]"),
         ("(9, 8) as $v | ((.y[0] = $v | .x), halt)", "[9,2,3]"),
-        ("(.y[0] = 9, .x) | ., halt", "{\"x\":[9,2,3],\"y\":[9,2,3]}"),
+        (
+            "(.y[0] = 9, .x) | (., halt)",
+            "{\"x\":[9,2,3],\"y\":[9,2,3]}",
+        ),
     ] {
         let (out, code) = run_yq_stdin(filter, SEQ, &["--jq-extensions", "-o=json", "-I=0"])?;
         assert_eq!((out.trim_end(), code), (expected, 0), "{filter}");
