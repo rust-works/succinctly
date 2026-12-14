@@ -279,16 +279,15 @@ fn recorded_a_map_over_an_error_key_in_a_write_8124() -> Result<()> {
     Ok(())
 }
 
-/// Recorded: under `--eval-all` a binding runs its body per document (#2427), so the first
-/// document whose stage matched nothing raises, as a value position does since #8096.
-/// yq v4.53.3 evaluates the stage over the whole list and raises `d` for both.
+/// Under `--eval-all`, `as` now evaluates its body over the whole document list (#8497), so both
+/// error key and error value forms raise `d` as yq v4.53.3 does (previously `aborted`).
 #[test]
-fn recorded_an_error_key_behind_a_binding_under_eval_all_8124() -> Result<()> {
+fn an_error_key_behind_a_binding_under_eval_all_8124() -> Result<()> {
     for filter in [
         "\"z\" as $v | .a.x | {(error(.a // \"d\")): 1}",
         "\"z\" as $v | .a.x | {\"k\": error(.a // \"d\")}",
     ] {
-        raises(filter, DOCS, true, "aborted")?;
+        raises(filter, DOCS, true, "d")?;
     }
     Ok(())
 }

@@ -1634,10 +1634,8 @@ It follows yq now, in yq mode only: jq reads `$v` once per input, as `.x[] | $v`
 The rewrite is made by the parser, where the stage is still a variable: the stages before it run to the end for their errors and answer `null` once, and the variable follows (`reduce PREFIX as $_ (null; null) | $v`).
 52 rows captured from yq v4.53.3 match, including `map` over a sequence, a mapping, a scalar, `null` and an empty collection, and `path`, `key`, `parent` and `tag` after the variable, which used to answer once per element.
 A `$name` that is not a stage is read per node in yq too and is unchanged: `[$v]`, `{"k": $v}`, `. + $v`, `$v + .`, and the body of an `as` (`.x[] | . as $w | $v`).
-Rows over a computed source (`.x | map(. + 1) | map($v)`), the right side of a write (`.x |= map($v)`, `.x = [.x[] | $v]`) and `--eval-all` (`.x as $v | .x | $v` over two files) match yq too.
-Four things differ.
-- **A variable as a branch of a union.**
-  `.x[] | (5, $v)` is `5 5 5 7` in yq and `5 5 5 7 7 7` here: the walk that evaluates a union over the list reads a variable branch per node.
+Rows over a computed source (`.x | map(. + 1) | map($v)`), the right side of a write (`.x |= map($v)`, `.x = [.x[] | $v]`), a union branch (`.x[] | (5, $v)` -> `5 5 5 7`, since [#8497](https://github.com/rust-works/succinctly/issues/8497)), and `--eval-all` (`.x as $v | .x | $v` over two files) match yq too.
+Three things differ.
 - **A prefix that answers one node.**
   `.x | $v` and `. | $v` are left alone, since one node reaches the variable either way, which keeps the bound node's `line` and the path context of `del(. | $y)`.
   So is a write (`.a as $y | $y.b = 5 | $y`), which answers its input once and rebinds `$y` for the stages after it ([#2643](https://github.com/rust-works/succinctly/issues/2643)).
@@ -4386,7 +4384,7 @@ A pipe in a union key declines without an `error` too: `.a.x | {(("k", (1 | "j")
 An `error` that is an object value is not held back that way: `.a.x | (1 | select(false)) + {"k": error("m")} | 3` is `3` in yq and raises `m` here, since #8096.
 yq reads a whole union of keys before any value, and succinctly reads each key's value before the next key, over a node as after an empty stage: `{(("k", error("m"))): error("v")}` raises `m` in yq and `v` here, and `{"z": (1, error("v")), (error("m")): 1}` raises `v` in yq and `m` here.
 A later stage likewise takes a union's first object before the `error` branch raises, over a node too: `.a.x | {(("k", error("m"))): 1} | . + 1` raises `m` in yq and a type error here.
-Under `--eval-all` a binding runs its body per document here (#2427), so the first document whose stage matched nothing raises, where yq evaluates the stage over the whole list: `"z" as $v | .a.x | {(error(.a // "d")): 1}` over `a: 1` / `b: 2` / `---` / `c: 3` raises `d` in yq and `aborted` here, as `"z" as $v | .a.x | {"k": error(.a // "d")}` has since #8096 (the key form raised `d` here before #8124, from the second document).
+Under `--eval-all` a binding now evaluates its body over the whole document list ([#8497](https://github.com/rust-works/succinctly/issues/8497)), so `"z" as $v | .a.x | {(error(.a // "d")): 1}` and `"z" as $v | .a.x | {"k": error(.a // "d")}` over `a: 1` / `b: 2` / `---` / `c: 3` both raise `d` as in yq.
 A stage before the re-emitting one that raises over the empty context is passed over here, as before a literal: `select(false) | {"t": (with_dtf(.fmt; "x") | 1)}` raises `could not get date time format` in yq and is `{"t": 1}` here (an `error` stage there raises `aborted` in both since #8096).
 A `map` answered through the list walk (a union, a literal or `env(NAME)` stage, a once-built stage after a filter) keeps the flow style of the node it maps, as a plain `map` does ([#8100](https://github.com/rust-works/succinctly/issues/8100)), but builds its result from new nodes.
 So a member its body passes through loses its quoting and the comments inside the flow node: `.x | map(., 1)` over `x: ["a", 'b', c]` is `["a", 'b', c, 1, 1, 1]` in yq and `[a, b, c, 1, 1, 1]` here, and `.x | map(., 0)` over `x: [1, # one` / `2, 3]` drops the `# one` that yq keeps.

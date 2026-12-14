@@ -90102,6 +90102,16 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     // used to be stated twice here and there. The per-pair reservation
     // that used to sit alongside it is gone; nothing accumulates in
     // either resolver any more.
+    // In yq mode, `traverseArrayOperator` evaluates LHS (`target`) before RHS (`key`): a failing
+    // field lookup (e.g. `.a` on an array in `.[].a[.i] = 9`) raises the target error before the
+    // key is evaluated (#8497).
+    if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Field(_)) {
+        let (branches, this_escape) =
+            resolve_target_for_pair::<S>(target, value, trackable, snapshot, frame, keep);
+        if let Some(escape) = this_escape.filter(|_| branches.is_empty()) {
+            return ResolveFlow::Escaped(escape);
+        }
+    }
     let key_flow = drive_index_key::<S>(target, key, value, trackable, &mut |k| {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
         // it supersedes whatever the retried-past call decided.
