@@ -18881,6 +18881,18 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // correct value before this snapshot's own comparison runs) -- fixed
     // anyway since it costs nothing and closes the same gap defensively.
     let alias_sensitive = is_alias_sensitive_assign(expr);
+    // #5469: resolve `keys` writes (`.c |= keys`, `. |= keys`, `.c = (.c | keys)`,
+    // `.d = (.c | keys)`, ...) directly from the live YAML cursor so `<<` merge keys and
+    // non-string keys survive and each key keeps its node presentation on write-back.
+    let (rewritten_keys_expr, keys_write_overlays) = if alias_sensitive {
+        match reshape_presentation::resolve_keys_writes(expr, &cursor, has_aliases) {
+            Some((rewritten, overlays)) => (Some(rewritten), overlays),
+            None => (None, Vec::new()),
+        }
+    } else {
+        (None, Vec::new())
+    };
+    let expr = rewritten_keys_expr.as_ref().unwrap_or(expr);
     let before_reads = (has_aliases && !alias_sensitive)
         .then(|| writes_before_reads(expr))
         .flatten();
@@ -19613,6 +19625,19 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
+    // #5469: overlay key-node presentation onto targets written by resolved `keys` writes
+    // (`.c |= keys`, `. |= keys`, `.d = (.c | keys)`, ...), keeping each target's reconciled
+    // container metadata (`&anchor`, `!tag`, head/foot/key comments) before metadata writes,
+    // held-comment placement, `-P` style stripping, and anchor soundness run.
+    if need_comments && !keys_write_overlays.is_empty() {
+        if let Ok(docs) = &mut docs {
+            let pristine_value = presentation_sync_ctx.as_ref().map(|(pv, _)| pv);
+            for (value, comments) in docs.iter_mut() {
+                apply_keys_write_overlays(&keys_write_overlays, value, pristine_value, comments);
+            }
+        }
+    }
+
     // Apply every `PATH <slot> = value` write resolved above (#798) into
     // each result document's own reconciled tree -- same "mutate the
     // already-reconciled tree in place" timing as `propagate_assign_alias_marks`
@@ -19781,6 +19806,52 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     }
 
     docs
+}
+
+/// Overlay key-node presentation trees produced by [`reshape_presentation::resolve_keys_writes`]
+/// onto each matching target of `tree` (#5469), preserving the target's reconciled container
+/// metadata (`&anchor`, `!tag`, head/foot/key comments) and dropping empty-flow style when a
+/// non-empty block `keys` result grows an empty flow collection.
+fn apply_keys_write_overlays(
+    overlays: &[reshape_presentation::KeysWriteOverlay],
+    value: &OwnedValue,
+    pristine_value: Option<&OwnedValue>,
+    tree: &mut CommentTree,
+) {
+    for overlay in overlays {
+        if owned_value_at(value, &overlay.target) != Some(&overlay.value) {
+            continue;
+        }
+        let steps: Vec<TreeStep<'_>> = overlay
+            .target
+            .iter()
+            .map(|step| match step {
+                MetaPathStep::Key(k) => TreeStep::Key(k.as_str()),
+                MetaPathStep::Index(i) => TreeStep::Index(*i),
+            })
+            .collect();
+        let Some(target) = comment_tree_at_path_or_create_mut(tree, &steps) else {
+            continue;
+        };
+        let mut meta = target.meta().clone();
+        if overlay.explicit_flow {
+            meta.style = "flow";
+        } else if meta.style == "flow"
+            && ((matches!(
+                pristine_value.and_then(|pv| owned_value_at(pv, &overlay.target)),
+                Some(OwnedValue::Array(items)) if items.is_empty()
+            ) && matches!(&overlay.value, OwnedValue::Array(items) if !items.is_empty()))
+                || (matches!(
+                    pristine_value.and_then(|pv| owned_value_at(pv, &overlay.target)),
+                    Some(OwnedValue::Object(fields)) if fields.is_empty()
+                ) && matches!(&overlay.value, OwnedValue::Object(fields) if !fields.is_empty())))
+        {
+            meta.style = "";
+        }
+        let mut overlaid = overlay.tree.clone();
+        *overlaid.meta_mut() = meta;
+        *target = overlaid;
+    }
 }
 
 /// Where yq writes the trailing comment of a collection written in block style, which has no line
