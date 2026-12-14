@@ -69,6 +69,7 @@ const ROWS: &[(&str, &str)] = &[
     (".n as $v | .x[] | $v | parent | length", "8\n"),
     (".n as $_ | .x[] | $_", "7\n"),
     (".n as $v | .x[.x[]] | $v", "7\n"),
+    (".n as $v | .x[] | (5, $v)", "5\n5\n5\n7\n"),
 ];
 
 #[test]
@@ -111,17 +112,6 @@ fn jq_mode_still_reads_the_variable_per_node_6821() -> Result<()> {
     let (stdout, code) = crate::run_jq_stdin(". as $v | [1, 2, 3] | .[] | $v", "7", &["-c"])?;
     assert_eq!(code, 0);
     assert_eq!(stdout, "7\n7\n7\n");
-    Ok(())
-}
-
-/// Still per node, and so a known difference from yq (`5 5 5 7`): a variable that is a branch of a
-/// union is read by the walk that evaluates the union over the list, not by the pipe's rewrite. When
-/// the walk owns it, this row moves to [`ROWS`].
-#[test]
-fn a_variable_as_a_union_branch_is_still_read_per_node_6821() -> Result<()> {
-    let (stdout, code) = run_yq_stdin(".n as $v | .x[] | (5, $v)", DOC, &["-o", "json", "-I0"])?;
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5\n5\n5\n7\n7\n7\n");
     Ok(())
 }
 

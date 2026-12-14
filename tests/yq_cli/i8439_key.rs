@@ -428,9 +428,8 @@ fn check_files(texts: &[&str], args: &[&str], rows: &[(&str, &str, &str, i32)]) 
     Ok(())
 }
 
-/// Under `--eval-all` over one document the key splats as it does in yq. Over several documents
-/// every key reads as main's did (#8497), so a lookup that finds nothing is `null` even where no
-/// document finds anything (yq splats `.a[.zz] = 9` over these two into `[9,9,9]` and `[9,9]`).
+/// Under `--eval-all` over one or several documents a computed key that finds nothing across the
+/// context list splats the target, matching yq v4.53.3 (#8439, #8497).
 #[test]
 fn an_index_key_under_eval_all_splats_over_one_document_8439() -> Result<()> {
     let args = ["--eval-all", "-o=json", "-I=0"];
@@ -462,25 +461,10 @@ fn an_index_key_under_eval_all_splats_over_one_document_8439() -> Result<()> {
         &["a: [1, 2, 3]\n", "a: [4, 5]\n"],
         &args,
         &[
-            (".a[.zz]", "", "Error: Cannot index array with null\n", 1),
-            (
-                ".a[.zz] = 9",
-                "",
-                "Error: Cannot index array with null\n",
-                1,
-            ),
-            (
-                "del(.a[.zz])",
-                "",
-                "Error: Cannot index array with null\n",
-                1,
-            ),
-            (
-                ".a[(.k, .zz)]",
-                "",
-                "Error: Cannot index array with null\n",
-                1,
-            ),
+            (".a[.zz]", "1\n2\n3\n4\n5\n", "", 0),
+            (".a[.zz] = 9", "{\"a\":[9,9,9]}\n{\"a\":[9,9]}\n", "", 0),
+            ("del(.a[.zz])", "{\"a\":[]}\n{\"a\":[]}\n", "", 0),
+            (".a[(.k, .zz)]", "1\n2\n3\n4\n5\n", "", 0),
             ("[.a[.zz]]", "[1,2,3,4,5]\n", "", 0),
             (
                 ".zz[.zz] = 1",
@@ -492,28 +476,47 @@ fn an_index_key_under_eval_all_splats_over_one_document_8439() -> Result<()> {
     )
 }
 
-/// Under `--eval-all` over several documents yq reads the key once over the whole document list
-/// (`.a[.zz] = 9` over these two files is `[9,2,3]` and `[9,5]`), where the per-document splat would
-/// write every element of the first. There every key keeps main's reading (#8497), `null` for a
-/// lookup that finds nothing, and indexing an array with it raises rather than writing the wrong
-/// elements (`docs/compliance/yq/limitations.md`). Without `--eval-all`
+/// Under `--eval-all` over several documents yq reads top-level computed index keys once over the
+/// whole document list (`.a[.zz] = 9` over these two files writes `[9,2,3]` and `[9,5]` from the
+/// second document's `zz: 0`), while `[...]` runs per document (#8439, #8497). Without `--eval-all`
 /// each document reads its own key, as in yq.
 #[test]
 fn an_index_key_under_eval_all_refuses_rather_than_splatting_8439() -> Result<()> {
     let texts = ["a: [1, 2, 3]\nk: 1\n", "a: [4, 5]\nzz: 0\n"];
-    let refused = "Error: Cannot index array with null\n";
     let rows = [
-        (".a[.zz] = 9", "", refused, 1),
-        (".a[.k] = 9", "", refused, 1),
-        (".a[.zz]", "", refused, 1),
-        (".a[.k] |= . + 1", "", refused, 1),
-        ("del(.a[.zz])", "", refused, 1),
-        // A collect reads every document's key, as yq's does; a path read is main's (yq
-        // `[["a",0],["a",1],["a",2],["a",0]]`).
+        (
+            ".a[.zz] = 9",
+            "{\"a\":[9,2,3],\"k\":1}\n{\"a\":[9,5],\"zz\":0}\n",
+            "",
+            0,
+        ),
+        (
+            ".a[.k] = 9",
+            "{\"a\":[1,9,3],\"k\":1}\n{\"a\":[4,9],\"zz\":0}\n",
+            "",
+            0,
+        ),
+        (".a[.zz]", "1\n4\n", "", 0),
+        (
+            ".a[.k] |= . + 1",
+            "{\"a\":[1,3,3],\"k\":1}\n{\"a\":[4,6],\"zz\":0}\n",
+            "",
+            0,
+        ),
+        (
+            "del(.a[.zz])",
+            "{\"a\":[2,3],\"k\":1}\n{\"a\":[5],\"zz\":0}\n",
+            "",
+            0,
+        ),
         ("[.a[.zz]]", "[1,2,3,4]\n", "", 0),
-        ("[.a[.zz] | path]", "[[\"a\",0]]\n", "", 0),
-        // Recorded: the `?` drops the first document's refusal (yq `1` and `4`).
-        (".a[.zz]?", "4\n", "", 0),
+        (
+            "[.a[.zz] | path]",
+            "[[\"a\",0],[\"a\",1],[\"a\",2],[\"a\",0]]\n",
+            "",
+            0,
+        ),
+        (".a[.zz]?", "1\n4\n", "", 0),
     ];
     check_files(&texts, &["--eval-all", "-o=json", "-I=0"], &rows)?;
     check_files(
@@ -552,13 +555,11 @@ fn an_index_key_under_eval_all_refuses_rather_than_splatting_8439() -> Result<()
     )
 }
 
-/// Under `--eval-all` over several documents yq reads every index key over the first node of the
-/// whole document list (over `E1` and `E2`, `.l[].a[.i] = 9` writes `E2`'s `[5,9]` and `[7,9]` by
-/// `E1`'s `i: 1`, and `ea '.l[].a[.i]'` is `2 4 6 8`), where a key read per document, as #8439
-/// reads it in a plain run, would index one document by its own key and write the wrong elements.
-/// So such a run reads every key as main did (#8497), whatever the files' order and whether the
-/// documents share a file: these rows are main's answers. Over one document `ea` is a plain run,
-/// and without `--eval-all` each document is its own run, as in yq.
+/// Under `--eval-all` over several documents yq reads fan-out and nested-path index keys over the
+/// first node of the whole document list (over `E1` and `E2`, `.l[].a[.i] = 9` writes `E2`'s
+/// `[5,9]` and `[7,9]` by `E1`'s `i: 1`, and `ea '.l[].a[.i]'` is `2 4 6 8`), while `[...]`,
+/// `{...}`, `select`, `with`, and `|=` bodies read per document (#8439, #8497). Over one document
+/// `ea` is a plain run, and without `--eval-all` each document is its own run, as in yq.
 #[test]
 fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Result<()> {
     const E1: &str = "l: [{a: [1, 2], i: 1}, {a: [3, 4], i: 0}]\n";
@@ -571,25 +572,78 @@ fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Resul
         &[E1, E2],
         &ea,
         &[
-            (".l[].a[.i] = 9", "", "Error: Cannot index array with null\n", 1),
-            (".l[].a[.i] |= 9", "", "Error: Cannot index array with null\n", 1),
-            ("del(.l[].a[.i])", "", "Error: Cannot index array with null\n", 1),
-            (".l[].a[.i]", "", "Error: Cannot index array with null\n", 1),
-            ("with(.l[].a[.i]; . = 9)", "", "Error: Cannot index array with null\n", 1),
-            ("[.l[].a[.i]]", "[1,2,3,4,5,6,7,8]\n", "", 0),
-            ("[.l[].a[.i] = 9]", "[{\"l\":[{\"a\":[9,9],\"i\":1},{\"a\":[9,9],\"i\":0}]},{\"l\":[{\"a\":[9,9],\"i\":0},{\"a\":[9,9]}]}]\n", "", 0),
-            (".l[0].a[.i] = 9", "", "Error: Cannot index array with null\n", 1),
-            (".l[0].a[.i]", "", "Error: Cannot index array with null\n", 1),
-            ("eval(\".l[].a[.i] = 9\")", "", "Error: Cannot index array with null\n", 1),
-            ("eval(\".l[].a[.i]\")", "", "Error: Cannot index array with null\n", 1),
-            ("[.l[].a[.i]] as $v | $v", "[1,2,3,4]\n[5,6,7,8]\n", "", 0),
-            ("select(.l[].a[.i] == 2)", "{\"l\":[{\"a\":[1,2],\"i\":1},{\"a\":[3,4],\"i\":0}]}\n", "", 0),
-            ("{\"y\": .l[].a[.i]}", "", "Error: Cannot index array with null\n", 1),
-            ("with(.l; .[].a[.i] = 9)", "", "Error: Cannot index array with string \"i\"\n", 1),
-            (". as $d | $d.l[].a[.i]", "", "Error: Cannot index array with null\n", 1),
-            (".l as $l | $l[].a[.i]", "", "Error: Cannot index array with null\n", 1),
-            (".l[].a[.l[0].i] = 9", "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n", "", 0),
-            (".l[].a[0] = 9", "{\"l\":[{\"a\":[9,2],\"i\":1},{\"a\":[9,4],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n", "", 0),
+            (
+                ".l[].a[.i] = 9",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[5,9],\"i\":0},{\"a\":[7,9]}]}\n",
+                "",
+                0,
+            ),
+            (
+                ".l[].a[.i] |= 9",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[5,9],\"i\":0},{\"a\":[7,9]}]}\n",
+                "",
+                0,
+            ),
+            (
+                "del(.l[].a[.i])",
+                "{\"l\":[{\"a\":[1],\"i\":1},{\"a\":[3],\"i\":0}]}\n{\"l\":[{\"a\":[5],\"i\":0},{\"a\":[7]}]}\n",
+                "",
+                0,
+            ),
+            (".l[].a[.i]", "2\n4\n6\n8\n", "", 0),
+            (
+                "with(.l[].a[.i]; . = 9)",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[5,9],\"i\":0},{\"a\":[7,9]}]}\n",
+                "",
+                0,
+            ),
+            ("[.l[].a[.i]]", "[2,4,5,7]\n", "", 0),
+            (
+                "[.l[].a[.i] = 9]",
+                "[{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]},{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}]\n",
+                "",
+                0,
+            ),
+            (
+                ".l[0].a[.i] = 9",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,4],\"i\":0}]}\n{\"l\":[{\"a\":[5,9],\"i\":0},{\"a\":[7,8]}]}\n",
+                "",
+                0,
+            ),
+            (".l[0].a[.i]", "2\n6\n", "", 0),
+            ("[.l[].a[.i]] as $v | $v", "[2,4,5,7]\n", "", 0),
+            (
+                "select(.l[].a[.i] == 2)",
+                "{\"l\":[{\"a\":[1,2],\"i\":1},{\"a\":[3,4],\"i\":0}]}\n",
+                "",
+                0,
+            ),
+            (
+                "{\"y\": .l[].a[.i]}",
+                "{\"y\":2}\n{\"y\":4}\n{\"y\":5}\n{\"y\":7}\n",
+                "",
+                0,
+            ),
+            (
+                "with(.l; .[].a[.i] = 9)",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n",
+                "",
+                0,
+            ),
+            (". as $d | $d.l[].a[.i]", "2\n4\n5\n7\n", "", 0),
+            (".l as $l | $l[].a[.i]", "2\n4\n5\n7\n", "", 0),
+            (
+                ".l[].a[.l[0].i] = 9",
+                "{\"l\":[{\"a\":[9,9],\"i\":1},{\"a\":[9,9],\"i\":0}]}\n{\"l\":[{\"a\":[9,9],\"i\":0},{\"a\":[9,9]}]}\n",
+                "",
+                0,
+            ),
+            (
+                ".l[].a[0] = 9",
+                "{\"l\":[{\"a\":[9,2],\"i\":1},{\"a\":[9,4],\"i\":0}]}\n{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n",
+                "",
+                0,
+            ),
         ],
     )?;
     check_files(
@@ -598,17 +652,17 @@ fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Resul
         &[
             (
                 ".l[].a[.i] = 9",
+                "{\"l\":[{\"a\":[9,6],\"i\":0},{\"a\":[9,8]}]}\n{\"l\":[{\"a\":[9,2],\"i\":1},{\"a\":[9,4],\"i\":0}]}\n",
                 "",
-                "Error: Cannot index array with null\n",
-                1,
+                0,
             ),
             (
                 "del(.l[].a[.i])",
+                "{\"l\":[{\"a\":[6],\"i\":0},{\"a\":[8]}]}\n{\"l\":[{\"a\":[2],\"i\":1},{\"a\":[4],\"i\":0}]}\n",
                 "",
-                "Error: Cannot index array with null\n",
-                1,
+                0,
             ),
-            ("[.l[].a[.i]]", "[5,6,7,8,1,2,3,4]\n", "", 0),
+            ("[.l[].a[.i]]", "[5,7,2,4]\n", "", 0),
         ],
     )?;
     check_files(
@@ -617,15 +671,15 @@ fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Resul
         &[
             (
                 ".l[].a[.i] = 9",
+                "{\"l\":[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]}\n{\"l\":[{\"a\":[5,9]},{\"a\":[7,9]}]}\n",
                 "",
-                "Error: Cannot index array with null\n",
-                1,
+                0,
             ),
             (
                 "del(.l[].a[.i])",
+                "{\"l\":[{\"a\":[1],\"i\":1},{\"a\":[3],\"i\":0}]}\n{\"l\":[{\"a\":[5]},{\"a\":[7]}]}\n",
                 "",
-                "Error: Cannot index array with null\n",
-                1,
+                0,
             ),
         ],
     )?;
@@ -634,9 +688,9 @@ fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Resul
         &ea,
         &[(
             "del(.l[].a[.i])",
+            "{\"l\":[{\"a\":[]},{\"a\":[]}]}\n{\"l\":[{\"a\":[],\"i\":1},{\"a\":[],\"i\":0}]}\n",
             "",
-            "Error: Cannot index array with null\n",
-            1,
+            0,
         )],
     )?;
     // Two documents of one file are the same list.
@@ -652,30 +706,30 @@ fn a_key_under_eval_all_over_several_documents_reads_as_main_did_8439() -> Resul
             ),
             (
                 ".[].a[.i] = 9",
+                "[{\"a\":[1,9],\"i\":1},{\"a\":[3,9],\"i\":0}]\n[{\"a\":[5,9],\"i\":0},{\"a\":[7,9]}]\n",
                 "",
-                "Error: Cannot index array with string \"i\"\n",
-                1,
+                0,
             ),
         ],
     )?;
-    // One node per document: the key reads the chain's input, as main's did.
+    // One node per document after `.x`: the key reads the first document's `.x` (#8497).
     check_files(
         &[H1, H4],
         &ea,
         &[
             (
                 ".x.a[.i] = 9",
+                "{\"x\":{\"a\":[5,9],\"i\":1},\"i\":0}\n{\"x\":{\"a\":[7,9],\"i\":0}}\n",
                 "",
-                "Error: Cannot index array with null\n",
-                1,
+                0,
             ),
             (
                 "del(.x.a[.i])",
+                "{\"x\":{\"a\":[5],\"i\":1},\"i\":0}\n{\"x\":{\"a\":[7],\"i\":0}}\n",
                 "",
-                "Error: Cannot index array with null\n",
-                1,
+                0,
             ),
-            (".x.a[.i]", "", "Error: Cannot index array with null\n", 1),
+            (".x.a[.i]", "6\n8\n", "", 0),
         ],
     )?;
     // One document under `--eval-all` is a plain run.

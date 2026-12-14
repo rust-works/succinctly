@@ -32680,15 +32680,11 @@ pub(crate) fn by_key_scope<S: EvalSemantics>() -> Option<yq_read_only_context::G
 /// read-only ([`yq_absent_key_read_is_empty`]). The target is evaluated as written: `.zz[.k]`
 /// still reads `.zz` as `null`, unless the key may read the field it creates
 /// ([`super::eval_generic::yq_key_read`]). jq mode runs `each` with `sink` as it is.
-///
-/// Under `--eval-all` over several documents yq reads the key once over the whole document list,
-/// so every key keeps main's reading there, where a lookup that finds nothing is `null`
-/// ([`super::eval_generic::yq_together_index_keys_kept`]).
 pub(crate) fn each_yq_index_key<S: EvalSemantics, I, R>(
     sink: &mut dyn FnMut(I) -> Demand,
     each: impl FnOnce(&mut dyn FnMut(I) -> Demand) -> R,
 ) -> R {
-    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY || super::eval_generic::yq_together_index_keys_kept() {
+    if !S::READ_ONLY_ABSENT_KEY_IS_EMPTY {
         return each(sink);
     }
     let previous = yq_read_only_context::active();
@@ -90310,6 +90306,16 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
     // used to be stated twice here and there. The per-pair reservation
     // that used to sit alongside it is gone; nothing accumulates in
     // either resolver any more.
+    // In yq mode, `traverseArrayOperator` evaluates LHS (`target`) before RHS (`key`): a failing
+    // field lookup (e.g. `.a` on an array in `.[].a[.i] = 9`) raises the target error before the
+    // key is evaluated (#8497).
+    if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Field(_)) {
+        let (branches, this_escape) =
+            resolve_target_for_pair::<S>(target, value, trackable, snapshot, frame, keep);
+        if let Some(escape) = this_escape.filter(|_| branches.is_empty()) {
+            return ResolveFlow::Escaped(escape);
+        }
+    }
     let key_flow = drive_index_key::<S>(target, key, value, trackable, &mut |k| {
         // #3293: a re-invocation after a stop is a `?//` retry inside `key`;
         // it supersedes whatever the retried-past call decided.
@@ -117429,13 +117435,8 @@ fn yq_del_walk_expr_inner(
                 let target_nodes =
                     yq_del_walk_expr_inner(target, vec![input_node.clone()], doc, false, mode)?;
                 // #8439 / #8824: walk the key in place so array indexing pads `doc` and `parent`
-                // resolves, keeping absent keys as `null` under multi-doc `--eval-all` (#8497).
-                let keys = yq_del_eval_subexpr_with(
-                    key,
-                    &input_node,
-                    doc,
-                    super::eval_generic::yq_together_index_keys_kept(),
-                )?;
+                // resolves, with absent keys yielding empty in yq's read-only key context (#8497).
+                let keys = yq_del_eval_subexpr(key, &input_node, doc)?;
                 if target_nodes.is_empty() {
                     continue;
                 }

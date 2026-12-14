@@ -116,8 +116,8 @@ use super::expr::TomlCommentSource;
 use super::expr::YqOutputEncoder;
 use super::expr::{
     ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BoundBody, Builtin, CompareOp, Expr,
-    FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Pattern,
-    PipeStages, PureArgRoute, SharedArg, StringPart,
+    FormatType, FuncDefData, Literal, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Origin, Pattern,
+    PipeStages, PureArgRoute, SharedArg, StringPart, Tracked,
 };
 use super::path_mode::{DocNodes, DocVal, NodeKind, Route};
 use super::slice::{
@@ -31219,6 +31219,34 @@ struct YqContextTag {
     detached: bool,
 }
 
+/// Shared cursor state threaded through [`eval_yq_context_pipe`]: the current item's
+/// [`YqContextTag`] plus the document cursors kept alive at the walk's entry so a
+/// [`YqListStage::BoundVar`] can still resolve a `BindOrigin::Node` even when intermediate stages
+/// replaced the context list with owned values (#8497).
+struct YqContextCursor<'a, C: DocumentCursor> {
+    tag: core::cell::Cell<YqContextTag>,
+    anchors: &'a [(C, Option<NodeOrigin>)],
+}
+
+impl<'a, C: DocumentCursor> YqContextCursor<'a, C> {
+    fn new(tag: YqContextTag, anchors: &'a [(C, Option<NodeOrigin>)]) -> Self {
+        Self {
+            tag: core::cell::Cell::new(tag),
+            anchors,
+        }
+    }
+}
+
+impl<C: DocumentCursor> YqContextCursor<'_, C> {
+    fn get(&self) -> YqContextTag {
+        self.tag.get()
+    }
+
+    fn set(&self, tag: YqContextTag) {
+        self.tag.set(tag);
+    }
+}
+
 #[derive(Clone)]
 struct YqContextItem<V: DocumentValue> {
     node: YqContextNode<V>,
@@ -31228,6 +31256,18 @@ struct YqContextItem<V: DocumentValue> {
 impl<V: DocumentValue> YqContextItem<V> {
     fn new(node: YqContextNode<V>, tag: YqContextTag) -> Self {
         Self { node, tag }
+    }
+
+    /// Live document cursor for this context entry, if it stands at a document node.
+    fn cursor(&self) -> Option<V::Cursor> {
+        match &self.node {
+            YqContextNode::Cursor(c) => Some(*c),
+            YqContextNode::Positioned(pos) => match pos.node {
+                PathNode::At(c) => Some(c),
+                _ => None,
+            },
+            YqContextNode::Value(_) | YqContextNode::Owned(_) => None,
+        }
     }
 
     /// Hand this context entry back to the ordinary item-driven evaluator.
@@ -31436,17 +31476,17 @@ fn yq_layout_reads_no_node(layout: &Expr) -> bool {
 /// per-node route it had. A call [`yq_stage_built_once`] answers is that stage, not a scope, and the
 /// layout must read no node ([`yq_once_wrapper_body`]'s rule): the scope reads it once, over a
 /// stand-in.
-fn yq_scope_stage(stage: &Expr, together: bool) -> Option<(&Expr, &Expr)> {
+fn yq_scope_stage(stage: &Expr, together: bool, several: bool) -> Option<(&Expr, &Expr)> {
     let Expr::Builtin(Builtin::WithDtf(layout, body)) = unwrap_paren(stage) else {
         return None;
     };
     if !cfg!(feature = "std") || !yq_layout_reads_no_node(layout) {
         return None;
     }
-    let owned = if together {
+    let owned = if together || several {
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(&**body), &mut flat);
-        yq_list_stage(&flat, true).is_some()
+        yq_list_stage_over(&flat, together, if several { 2 } else { 1 }, false, false).is_some()
     } else {
         yq_pipe_has_list_stage(core::slice::from_ref(&**body), true)
     };
@@ -31476,7 +31516,7 @@ fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
         match unwrap_paren(stage) {
             Expr::Comma(_) => return true,
             other if seen && yq_stage_built_once(other) => return true,
-            other if seen && yq_scope_stage(other, false).is_some() => return true,
+            other if seen && yq_scope_stage(other, false, false).is_some() => return true,
             other if seen && yq_error_reads_the_list(other) => return true,
             Expr::Pipe(inner) if yq_pipe_has_list_stage(inner, seen) => return true,
             _ => {}
@@ -31909,7 +31949,7 @@ fn collect_yq_context<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     inputs: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
     collect_yq_context_with_positions::<S, V>(stages, inputs, optional, cur, false)
 }
@@ -31922,7 +31962,7 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     inputs: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
     keep_positions: bool,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
     if keep_positions && S::TAG == EvalTag::Yq {
@@ -32107,6 +32147,22 @@ enum YqListStage<'a> {
     /// `assignUpdateOperator` resolves `L` over the whole list, then runs `R` at each target from
     /// the last to the first and raises the first error it meets, the last target's.
     Update,
+    /// A bare bound variable ([`Expr::TrackedVar`]) over a context list of several entries
+    /// (#8497): real yq's `getVariableOperator` ignores the incoming list and emits the bound node
+    /// once, so `[.l[].a[.i]] as $v | $v` and `. as $d | $d.l[].a[.i]` evaluate once per bound
+    /// value rather than once per context entry.
+    BoundVar,
+    /// An `as` binding ([`Expr::As`]) over a context list of several entries (#8497): synthetic
+    /// `%key context` bindings read the fan-out's first node across the whole list, and user `as`
+    /// bindings under `EvaluateTogether` evaluate their source once over the whole list and run
+    /// their body once per bound value against the whole list.
+    AsTogether,
+    /// A read, write (`=`, `|=`, `+=`, `-=`, `*=`), `del`, or metadata write over a context list
+    /// of several entries whose target contains a computed index key (or synthetic `%key context`
+    /// bind) that reads its input (#8497): real yq's `traverseArrayOperator` evaluates the key
+    /// once read-only against the whole list (every entry when `EvaluateTogether`, or the first
+    /// entry otherwise) and applies those keys to every target entry.
+    IndexKeys,
 }
 
 /// Whether `stage` is a metadata write's `=` ([`YqListStage::MetaEmpty`]; not a key rename, not
@@ -32333,10 +32389,32 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::BuiltOnce));
             break;
         }
+        // #8497: a bare bound variable emits its bound value once over a multi-entry context list.
+        if several && matches!(unwrap_paren(stage), Expr::TrackedVar(_)) {
+            found = Some((i, YqListStage::BoundVar));
+            break;
+        }
+        // #8497: synthetic `%key context` binds read the first node across the whole list; user
+        // `as` binds under `EvaluateTogether` evaluate their source over the whole list.
+        if several
+            && matches!(
+                unwrap_paren(stage),
+                Expr::As { var, .. } if together || crate::jq::parser::is_yq_key_context_var(var)
+            )
+        {
+            found = Some((i, YqListStage::AsTogether));
+            break;
+        }
+        // #8497: resolve computed index keys over the whole context list (all entries when
+        // `together`, or the first entry otherwise) before `Assign`/`Update`/`Delete` run.
+        if several && yq_stage_needs_list_key_resolution(stage, together) {
+            found = Some((i, YqListStage::IndexKeys));
+            break;
+        }
         // A `with_dtf` scope (#8076) at any index, for the same reason, unless a stage after it
         // reads where a node stands, in this pipe or after the walk stage that holds it
         // ([`ScopesDeclined`]): the scope hands on the values its body made, with no position.
-        if let Some((layout, body)) = yq_scope_stage(stage, together) {
+        if let Some((layout, body)) = yq_scope_stage(stage, together, several) {
             if !scopes_declined() && !yq_reads_node_position(&stages[i + 1..]) {
                 found = Some((i, YqListStage::Scope(layout, body)));
                 break;
@@ -32447,6 +32525,10 @@ fn yq_list_stage_over(
     });
     if needs_absent_path
         && head_can_yield_absent(&stages[..at])
+        && !matches!(
+            kind,
+            YqListStage::BoundVar | YqListStage::AsTogether | YqListStage::IndexKeys
+        )
         && !(matches!(kind, YqListStage::Union | YqListStage::Scope(..))
             && (has_positioned || stages[..at].iter().any(stage_builds_a_slice))
             && stages[..at].iter().all(yq_stage_steps_position))
@@ -32507,7 +32589,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     inputs: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     // `collectOperator`'s own `evaluateAllTogether` fold
@@ -32771,10 +32853,708 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::MetaEmpty => {
             return eval_yq_context_pipe::<S, V>(&stages[at..], &context, optional, cur, sink);
         }
+        YqListStage::BoundVar => {
+            let Expr::TrackedVar(tv) = unwrap_paren(&stages[at]) else {
+                unreachable!("yq_list_stage_over selects only Expr::TrackedVar as BoundVar")
+            };
+            let (node, origin) = context
+                .iter()
+                .filter_map(|item| item.cursor().map(|c| (c, item.tag.origin)))
+                .chain(cur.anchors.iter().copied())
+                .find_map(|(c, origin)| {
+                    bind_origin_cursor(&tv.node, &c)
+                        .map(|live| (YqContextNode::Cursor(live), origin))
+                })
+                .unwrap_or_else(|| (YqContextNode::Owned(tv.value.clone()), None));
+            vec![YqContextItem::new(
+                node,
+                YqContextTag {
+                    together: false,
+                    origin,
+                    detached: tv.detached_origin.unwrap_or(false),
+                },
+            )]
+        }
+        YqListStage::AsTogether => {
+            let Expr::As {
+                expr: bind_expr,
+                var,
+                body,
+            } = unwrap_paren(&stages[at])
+            else {
+                unreachable!("yq_list_stage_over selects only Expr::As as AsTogether")
+            };
+            if crate::jq::parser::is_yq_key_context_var(var) {
+                drop(declined);
+                return eval_yq_key_context_bind::<S, V>(
+                    &stages[at..],
+                    &context,
+                    optional,
+                    cur,
+                    sink,
+                );
+            }
+            match as_together::<S, V>(bind_expr, var, body, &context, optional, cur) {
+                Ok(items) => items,
+                Err(flow) => return flow,
+            }
+        }
+        YqListStage::IndexKeys => {
+            drop(declined);
+            return eval_yq_index_keys_stage::<S, V>(&stages[at..], &context, optional, cur, sink);
+        }
     };
     drop(declined);
 
     eval_yq_context_pipe::<S, V>(rest, &produced, optional, cur, sink)
+}
+
+/// Evaluate a synthetic `%key context` bind (`first(P) as $%key context | B`) once over the whole
+/// context list, then continue the pipe with `B` spliced before the remaining stages (#8497).
+#[inline(never)]
+fn eval_yq_key_context_bind<S: EvalSemantics, V: DocumentValue>(
+    stages_from_at: &[Expr],
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let Expr::As {
+        expr: bind_expr,
+        var,
+        body,
+    } = unwrap_paren(&stages_from_at[0])
+    else {
+        unreachable!("eval_yq_key_context_bind receives only Expr::As")
+    };
+    let rest = &stages_from_at[1..];
+    let substituted = match eval_yq_first_key_context::<S, V>(bind_expr, context, cur) {
+        Ok(Some(first_val)) => Cow::Owned(substitute_bound_var_from::<S>(
+            bind_expr,
+            body,
+            var,
+            &first_val,
+            Some(unplaced_bind_origin()),
+        )),
+        Ok(None) => Cow::Borrowed(&**body),
+        Err(flow) => return flow,
+    };
+    let mut new_stages: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(&*substituted), &mut new_stages);
+    new_stages.extend_from_slice(rest);
+    eval_yq_context_pipe::<S, V>(&new_stages, context, optional, cur, sink)
+}
+
+/// Resolve computed index keys in `stages_from_at[0]` over `context` and continue the pipe (#8497).
+#[inline(never)]
+fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
+    stages_from_at: &[Expr],
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let stage = &stages_from_at[0];
+    let rest = &stages_from_at[1..];
+    let ctx_together = !context.is_empty() && context.iter().all(|item| item.tag.together);
+    if context.len() <= 1 {
+        return eval_yq_context_pipe::<S, V>(stages_from_at, context, optional, cur, sink);
+    }
+    let resolved_stage =
+        match resolve_yq_list_stage_keys::<S, V>(stage, context, ctx_together, optional, cur) {
+            Ok(resolved) => resolved,
+            Err(flow) => return flow,
+        };
+    // `del(...)` may keep a `(key | empty)` padding branch, so execute it per item here rather
+    // than re-entering `IndexKeys`.
+    if matches!(
+        unwrap_paren(&resolved_stage),
+        Expr::Builtin(Builtin::Del(_))
+    ) || yq_stage_needs_list_key_resolution(&resolved_stage, ctx_together)
+    {
+        let mut out = vec_with_capacity(context.len());
+        for item in context {
+            let alone = YqContextItem::new(
+                item.node.clone(),
+                YqContextTag {
+                    together: false,
+                    origin: item.tag.origin,
+                    detached: item.tag.detached,
+                },
+            );
+            match collect_yq_context::<S, V>(
+                core::slice::from_ref(&resolved_stage),
+                core::slice::from_ref(&alone),
+                optional,
+                cur,
+            ) {
+                Ok(results) => {
+                    out.extend(
+                        results
+                            .into_iter()
+                            .map(|r| YqContextItem::new(r.node, item.tag)),
+                    );
+                }
+                Err(control) => return Flow::Escaped(control),
+            }
+        }
+        return eval_yq_context_pipe::<S, V>(rest, &out, optional, cur, sink);
+    }
+    let run_ctx = if yq_index_stage_has_tracked_var_target(&resolved_stage) {
+        &context[..1]
+    } else {
+        context
+    };
+    let mut new_stages = vec_with_capacity(1 + rest.len());
+    new_stages.push(resolved_stage);
+    new_stages.extend_from_slice(rest);
+    eval_yq_context_pipe::<S, V>(&new_stages, run_ctx, optional, cur, sink)
+}
+
+/// Resolution flags for [`resolve_yq_list_keys`] (#8497).
+#[derive(Clone, Copy)]
+struct YqKeyResolveMode {
+    together: bool,
+    create_missing_field: bool,
+    in_del: bool,
+    optional: bool,
+}
+
+/// Whether `key` reads cursor/slice position or presentation metadata (`key`, `path`, `parent`,
+/// `parent(n)`, `line`, `column`, `anchor`, `alias`, `style`, comments) that a pre-evaluated list
+/// key cannot preserve over non-cursor or slice nodes (#8489, #8497). Excludes `file_index`,
+/// `document_index`, `filename`, `tag`, and `kind`, which [`YqContextItem`] carries directly.
+fn yq_key_reads_cursor_metadata(key: &Expr) -> bool {
+    any_subexpr(key, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::PathNoArg
+                    | Builtin::IsKey
+                    | Builtin::Key
+                    | Builtin::Parent
+                    | Builtin::ParentN(_)
+                    | Builtin::Line
+                    | Builtin::Column
+                    | Builtin::Anchor
+                    | Builtin::Alias
+                    | Builtin::Style
+                    | Builtin::LineComment
+                    | Builtin::HeadComment
+                    | Builtin::FootComment
+            )
+        )
+    })
+}
+
+/// Whether `expr` contains a computed index key reading its input (or an unresolved synthetic
+/// `%key context` bind) in a position that receives the whole context list in yq (#8497).
+fn yq_expr_has_unresolved_list_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::IndexExpr { target, key } => {
+            (!key.is_yq_wildcard_key()
+                && !yq_key_reads_cursor_metadata(key)
+                && !yq_key_reads_no_input(key))
+                || yq_expr_has_unresolved_list_key(target)
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_expr_has_unresolved_list_key(inner),
+        Expr::Comma(branches) => branches.iter().any(yq_expr_has_unresolved_list_key),
+        Expr::Pipe(stages) => stages.iter().any(yq_expr_has_unresolved_list_key),
+        Expr::Builtin(Builtin::WithDtf(_, body)) => yq_expr_has_unresolved_list_key(body),
+        Expr::As { var, .. } if crate::jq::parser::is_yq_key_context_var(var) => true,
+        _ => false,
+    }
+}
+
+/// Whether `stage` needs computed index keys resolved once over the context list before it runs
+/// (#8497): reads, `=` (only under `EvaluateTogether`), `|=`, compound writes (`+=`, `-=`, `*=`),
+/// `del`, and metadata writes (key rename `=` only under `EvaluateTogether`).
+fn yq_stage_needs_list_key_resolution(stage: &Expr, together: bool) -> bool {
+    match unwrap_paren(stage) {
+        Expr::IndexExpr { .. } | Expr::Optional(_) => yq_expr_has_unresolved_list_key(stage),
+        Expr::Assign { path, .. } => together && yq_expr_has_unresolved_list_key(path),
+        Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::Builtin(Builtin::Del(path)) => yq_expr_has_unresolved_list_key(path),
+        Expr::MetaAssign {
+            target,
+            slot,
+            is_update,
+            ..
+        } if together || *slot != MetaSlot::KeyName || *is_update => {
+            yq_expr_has_unresolved_list_key(target)
+        }
+        _ => false,
+    }
+}
+
+/// Whether evaluating `key` inside `del(...)` can pad an array in place in yq (`#8824`:
+/// `del(.b[(.a[3] // 0)] | select(false))`).
+fn yq_del_key_may_pad_array(key: &Expr) -> bool {
+    any_subexpr(key, &mut |e| matches!(e, Expr::Index { .. }))
+}
+
+/// Whether `stage` indexes a bound variable (`$a[K]` after `$a` was substituted as a
+/// [`Expr::TrackedVar`]): in yq `getVariableOperator` yields that single bound node once, not once
+/// per context entry (#8497).
+fn yq_index_stage_has_tracked_var_target(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::IndexExpr { target, .. } => matches!(unwrap_paren(target), Expr::TrackedVar(_)),
+        Expr::Optional(inner) => yq_index_stage_has_tracked_var_target(inner),
+        _ => false,
+    }
+}
+
+/// Convert a pre-evaluated index key value into a closed `Expr` whose [`yq_key_reads_no_input`] is
+/// `true` (#8497).
+fn resolved_key_expr(value: OwnedValue) -> Expr {
+    match value {
+        OwnedValue::Null => Expr::Literal(Literal::Null),
+        OwnedValue::Bool(b) => Expr::Literal(Literal::Bool(b)),
+        OwnedValue::Int(n) => Expr::Literal(Literal::Int(n)),
+        OwnedValue::Float(f) => Expr::Literal(Literal::Float(f)),
+        OwnedValue::NumberLiteral(repr, text) => {
+            Expr::Literal(Literal::NumberLiteral(repr, String::from(&*text)))
+        }
+        OwnedValue::String(s) => Expr::Literal(Literal::String(s)),
+        other => Expr::TrackedVar(Rc::new(Tracked {
+            value: other,
+            origin: Origin::Untracked,
+            node: Some(unplaced_bind_origin()),
+            fold_share: false,
+            detached_origin: None,
+        })),
+    }
+}
+
+/// Clone `item` with a missing field `name` created as `null` when `item` is `null` or a mapping
+/// lacking `name`, matching yq's target-before-key field creation (#8439, #8497).
+fn yq_item_with_created_field<S: EvalSemantics, V: DocumentValue>(
+    item: &YqContextItem<V>,
+    name: &str,
+) -> YqContextItem<V> {
+    let owned_if_missing = |val: &V| -> Option<OwnedValue> {
+        if val.is_null() {
+            return Some(OwnedValue::object_from([]));
+        }
+        let fields = val.as_object()?;
+        matches!(
+            crate::jq::key_index::find_cursor_memoized(&fields, name),
+            Ok(None)
+        )
+        .then(|| to_owned::<S, V>(val).ok())
+        .flatten()
+    };
+    let owned = match &item.node {
+        YqContextNode::Owned(v) => match v {
+            OwnedValue::Object(map) if map.get(name).is_none() => Some(v.clone()),
+            OwnedValue::Null => Some(OwnedValue::object_from([])),
+            _ => None,
+        },
+        YqContextNode::Cursor(c) => owned_if_missing(&c.value()),
+        YqContextNode::Value(v) => owned_if_missing(v),
+        YqContextNode::Positioned(_) => None,
+    };
+    let Some(owned) = owned else {
+        return item.clone();
+    };
+    match yq_key_read_created(owned, name) {
+        YqKeyRead::Created(created) => YqContextItem::new(YqContextNode::Owned(created), item.tag),
+        _ => item.clone(),
+    }
+}
+
+/// Evaluate an index key `key` once read-only against `context` (all entries when `together`, or
+/// only `context[0]` otherwise), with `EvaluateTogether` cleared on the read-only key context as
+/// in yq v4.53.3's `traverseArrayOperator` (#8497).
+fn eval_yq_list_index_keys<S: EvalSemantics, V: DocumentValue>(
+    target: &Expr,
+    key: &Expr,
+    context: &[YqContextItem<V>],
+    mode: YqKeyResolveMode,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<OwnedValue>, Flow> {
+    let slice = if mode.together {
+        context
+    } else {
+        &context[..1]
+    };
+    let created_field = if mode.create_missing_field {
+        yq_created_field_name::<S>(target, key)
+    } else {
+        None
+    };
+    let key_ctx: Vec<YqContextItem<V>> = slice
+        .iter()
+        .map(|item| {
+            let mut entry = match created_field {
+                Some(name) => yq_item_with_created_field::<S, V>(item, name),
+                None => item.clone(),
+            };
+            // Inside `traverseArrayOperator`'s key evaluation, yq clears `EvaluateTogether` so
+            // binary ops and collects in the key (`.a[.k + 1]`, `.a[[.k] | length]`) evaluate per
+            // node rather than cross-multiplying across documents, while unions remain branch-major.
+            entry.tag.together = false;
+            entry
+        })
+        .collect();
+    let mut key_flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(key), &mut key_flat);
+    let _read_only = yq_read_only_context::enter();
+    // Never forward `mode.optional` into `collect_yq_context`: `eval_single` enforces that
+    // `optional = true` only reaches parser-exempt forms (#2368). Suppress catchable key errors
+    // by re-evaluating under `Expr::Try` when an error occurs under `?`.
+    let items = match collect_yq_context::<S, V>(&key_flat, &key_ctx, false, cur) {
+        Ok(items) => items,
+        Err(Control::Error(_)) if mode.optional => {
+            let try_key = Expr::Try {
+                expr: Box::new(key.clone()),
+                catch: None,
+            };
+            collect_yq_context::<S, V>(core::slice::from_ref(&try_key), &key_ctx, false, cur)
+                .map_err(Flow::Escaped)?
+        }
+        Err(control) => return Err(Flow::Escaped(control)),
+    };
+    items
+        .into_iter()
+        .map(|item| generic_item_into_owned::<_, S>(item.to_generic_item()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Flow::Escaped)
+}
+
+/// Evaluate a synthetic `%key context` initializer (`first(P)` or `first(P) | created`) once over
+/// the whole context list, stopping at the first node produced across all entries (#8497).
+fn eval_yq_first_key_context<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    context: &[YqContextItem<V>],
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Option<OwnedValue>, Flow> {
+    let first_of =
+        |inner: &Expr, ctx: &[YqContextItem<V>]| -> Result<Option<YqContextItem<V>>, Flow> {
+            let mut flat: Vec<Expr> = Vec::new();
+            yq_flatten_pipe_stages(core::slice::from_ref(inner), &mut flat);
+            let mut first: Option<YqContextItem<V>> = None;
+            let mut stray: Option<Control> = None;
+            let flow = eval_yq_context_pipe::<S, V>(&flat, ctx, false, cur, &mut |item| {
+                match yq_context_item::<_, S>(item, cur.get()) {
+                    Ok(entry) => {
+                        first = Some(entry);
+                        Demand::Stop
+                    }
+                    Err(control) => stop_with_escape(&mut stray, control),
+                }
+            });
+            if let Some(control) = stray {
+                return Err(Flow::Escaped(control));
+            }
+            match flow {
+                Flow::Exhausted | Flow::Stopped { pending: None } => Ok(first),
+                Flow::Stopped {
+                    pending: Some(control),
+                }
+                | Flow::Escaped(control) => Err(Flow::Escaped(control)),
+            }
+        };
+    let item = match unwrap_paren(expr) {
+        Expr::FirstExpr(inner) => first_of(inner, context)?,
+        Expr::Pipe(stages) if stages.len() >= 2 => {
+            let Some(head) = (match unwrap_paren(&stages[0]) {
+                Expr::FirstExpr(inner) => first_of(inner, context)?,
+                other => first_of(other, context)?,
+            }) else {
+                return Ok(None);
+            };
+            let tail = Expr::pipe(stages[1..].to_vec());
+            first_of(&tail, core::slice::from_ref(&head))?
+        }
+        other => first_of(other, context)?,
+    };
+    match item {
+        Some(entry) => {
+            let owned =
+                generic_item_into_owned::<_, S>(entry.to_generic_item()).map_err(Flow::Escaped)?;
+            Ok(Some(owned))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Resolve all list-receiving computed index keys and synthetic `%key context` binds inside `expr`
+/// against `context` (#8497).
+fn resolve_yq_list_keys<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    context: &[YqContextItem<V>],
+    mode: YqKeyResolveMode,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Expr, Flow> {
+    if context.is_empty() {
+        return Ok(expr.clone());
+    }
+    match expr {
+        Expr::IndexExpr { target, key } => {
+            let resolved_target = resolve_yq_list_keys::<S, V>(target, context, mode, cur)?;
+            if key.is_yq_wildcard_key()
+                || yq_key_reads_cursor_metadata(key)
+                || yq_key_reads_no_input(key)
+            {
+                return Ok(Expr::index_by(resolved_target, (**key).clone()));
+            }
+            let keys = eval_yq_list_index_keys::<S, V>(&resolved_target, key, context, mode, cur)?;
+            let resolved_key = match keys.len() {
+                0 => Expr::Builtin(Builtin::Empty),
+                1 => resolved_key_expr(keys.into_iter().next().expect("len checked")),
+                _ => Expr::Comma(keys.into_iter().map(resolved_key_expr).collect()),
+            };
+            let resolved_key = if mode.in_del && mode.together && yq_del_key_may_pad_array(key) {
+                let pad = Expr::pipe(vec![(**key).clone(), Expr::Builtin(Builtin::Empty)]);
+                if matches!(resolved_key, Expr::Builtin(Builtin::Empty)) {
+                    pad
+                } else {
+                    Expr::Comma(vec![pad, resolved_key])
+                }
+            } else {
+                resolved_key
+            };
+            Ok(Expr::index_by(resolved_target, resolved_key))
+        }
+        Expr::As {
+            expr: bind_expr,
+            var,
+            body,
+        } if crate::jq::parser::is_yq_key_context_var(var) => {
+            let substituted = match eval_yq_first_key_context::<S, V>(bind_expr, context, cur)? {
+                Some(first_val) => Cow::Owned(substitute_bound_var_from::<S>(
+                    bind_expr,
+                    body,
+                    var,
+                    &first_val,
+                    Some(unplaced_bind_origin()),
+                )),
+                None => Cow::Borrowed(&**body),
+            };
+            resolve_yq_list_keys::<S, V>(&substituted, context, mode, cur)
+        }
+        Expr::Paren(inner) => Ok(Expr::Paren(Box::new(resolve_yq_list_keys::<S, V>(
+            inner, context, mode, cur,
+        )?))),
+        Expr::Optional(inner) => Ok(Expr::Optional(Box::new(resolve_yq_list_keys::<S, V>(
+            inner,
+            context,
+            YqKeyResolveMode {
+                optional: true,
+                ..mode
+            },
+            cur,
+        )?))),
+        Expr::Comma(branches) => {
+            let mut out = vec_with_capacity(branches.len());
+            for branch in branches {
+                out.push(resolve_yq_list_keys::<S, V>(branch, context, mode, cur)?);
+            }
+            Ok(Expr::Comma(out))
+        }
+        Expr::Pipe(stages) => {
+            let mut cur_ctx = Cow::Borrowed(context);
+            let mut cur_mode = mode;
+            let mut out = vec_with_capacity(stages.len());
+            for (idx, stage) in stages.iter().enumerate() {
+                let resolved = if yq_expr_has_unresolved_list_key(stage) {
+                    resolve_yq_list_keys::<S, V>(stage, &cur_ctx, cur_mode, cur)?
+                } else {
+                    stage.clone()
+                };
+                let more_keys_ahead = stages[idx + 1..]
+                    .iter()
+                    .any(yq_expr_has_unresolved_list_key);
+                if more_keys_ahead {
+                    let mut flat: Vec<Expr> = Vec::new();
+                    yq_flatten_pipe_stages(core::slice::from_ref(&resolved), &mut flat);
+                    let next_ctx = collect_yq_context::<S, V>(&flat, &cur_ctx, false, cur)
+                        .map_err(Flow::Escaped)?;
+                    cur_mode.together =
+                        !next_ctx.is_empty() && next_ctx.iter().all(|item| item.tag.together);
+                    cur_ctx = Cow::Owned(next_ctx);
+                }
+                out.push(resolved);
+            }
+            // Preserve 1-stage `Expr::Pipe` sentinels such as `yq_dotless_bracket_of` (#8053).
+            Ok(Expr::Pipe(out.into()))
+        }
+        Expr::Builtin(Builtin::WithDtf(layout, body)) => {
+            #[cfg(feature = "std")]
+            if yq_layout_reads_no_node(layout) {
+                let fmt = scope_layout::<S, V>(layout, false)?;
+                let resolved_body = super::yq_datetime::with_layout(fmt, || {
+                    resolve_yq_list_keys::<S, V>(body, context, mode, cur)
+                })?;
+                return Ok(Expr::Builtin(Builtin::WithDtf(
+                    layout.clone(),
+                    Box::new(resolved_body),
+                )));
+            }
+            let resolved_body = resolve_yq_list_keys::<S, V>(body, context, mode, cur)?;
+            Ok(Expr::Builtin(Builtin::WithDtf(
+                layout.clone(),
+                Box::new(resolved_body),
+            )))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Resolve computed index keys in the target of a read, write, `del`, or metadata-write stage
+/// against `context` (#8497).
+fn resolve_yq_list_stage_keys<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    context: &[YqContextItem<V>],
+    together: bool,
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Expr, Flow> {
+    let mode = YqKeyResolveMode {
+        together,
+        create_missing_field: true,
+        in_del: false,
+        optional,
+    };
+    match stage {
+        Expr::Paren(inner) => Ok(Expr::Paren(Box::new(resolve_yq_list_stage_keys::<S, V>(
+            inner, context, together, optional, cur,
+        )?))),
+        Expr::Assign { path, value } if together => {
+            let path = resolve_yq_list_keys::<S, V>(path, context, mode, cur)?;
+            Ok(Expr::Assign {
+                path: Box::new(path),
+                value: value.clone(),
+            })
+        }
+        Expr::Update { path, filter } => {
+            let path = resolve_yq_list_keys::<S, V>(path, context, mode, cur)?;
+            Ok(Expr::Update {
+                path: Box::new(path),
+                filter: filter.clone(),
+            })
+        }
+        Expr::CompoundAssign { op, path, value } => {
+            let path = resolve_yq_list_keys::<S, V>(path, context, mode, cur)?;
+            Ok(Expr::CompoundAssign {
+                op: *op,
+                path: Box::new(path),
+                value: value.clone(),
+            })
+        }
+        Expr::Builtin(Builtin::Del(path)) => {
+            let del_mode = YqKeyResolveMode {
+                create_missing_field: false,
+                in_del: true,
+                ..mode
+            };
+            let path = resolve_yq_list_keys::<S, V>(path, context, del_mode, cur)?;
+            Ok(Expr::Builtin(Builtin::Del(Box::new(path))))
+        }
+        Expr::MetaAssign {
+            target,
+            slot,
+            value,
+            is_update,
+        } if together || *slot != MetaSlot::KeyName || *is_update => {
+            let target = resolve_yq_list_keys::<S, V>(target, context, mode, cur)?;
+            Ok(Expr::MetaAssign {
+                target: Box::new(target),
+                slot: *slot,
+                value: value.clone(),
+                is_update: *is_update,
+            })
+        }
+        other => resolve_yq_list_keys::<S, V>(other, context, mode, cur),
+    }
+}
+
+/// Evaluate a user `E as $var | B` stage over a multi-entry context list whose entries carry
+/// `EvaluateTogether` (#8497): `E` runs once read-only over the whole list, and `B` runs once per
+/// bound value against the whole list (or directly over the single bound node when `B` starts with
+/// `$var`, preserving cursor and document origin).
+#[inline(never)]
+fn as_together<S: EvalSemantics, V: DocumentValue>(
+    bind_expr: &Expr,
+    var: &str,
+    body: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Flow> {
+    let bound_items = {
+        let _source = super::eval::yq_as_source_scope::<S>();
+        let mut expr_flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(bind_expr), &mut expr_flat);
+        collect_yq_context::<S, V>(&expr_flat, context, optional, cur).map_err(Flow::Escaped)?
+    };
+    let mut body_flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(core::slice::from_ref(body), &mut body_flat);
+    if bound_items.is_empty() {
+        return collect_yq_context::<S, V>(&body_flat, context, optional, cur)
+            .map_err(Flow::Escaped);
+    }
+    let head_is_var =
+        matches!(body_flat.first().map(unwrap_paren), Some(Expr::Var(name)) if name == var);
+    let mut out: Vec<YqContextItem<V>> = Vec::new();
+    for bound_item in bound_items {
+        let bound_origin = || {
+            Some(
+                bound_item
+                    .cursor()
+                    .map_or_else(unplaced_bind_origin, |c| bind_origin_of_cursor(&c)),
+            )
+        };
+        if head_is_var {
+            let alone = YqContextItem::new(
+                bound_item.node.clone(),
+                YqContextTag {
+                    together: false,
+                    origin: bound_item.tag.origin,
+                    detached: bound_item.tag.detached,
+                },
+            );
+            if body_flat.len() == 1 {
+                out.push(alone);
+                continue;
+            }
+            let tail = &body_flat[1..];
+            let tail_reads_var = tail.iter().any(|stage| mentions_var(stage, var));
+            let items = if tail_reads_var {
+                let bound_val = generic_item_into_owned::<_, S>(bound_item.to_generic_item())
+                    .map_err(Flow::Escaped)?;
+                let tail_expr = Expr::pipe(tail.to_vec());
+                let substituted = substitute_bound_var_from::<S>(
+                    bind_expr,
+                    &tail_expr,
+                    var,
+                    &bound_val,
+                    bound_origin(),
+                );
+                let mut sub_flat: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
+                collect_yq_context::<S, V>(&sub_flat, core::slice::from_ref(&alone), optional, cur)
+                    .map_err(Flow::Escaped)?
+            } else {
+                collect_yq_context::<S, V>(tail, core::slice::from_ref(&alone), optional, cur)
+                    .map_err(Flow::Escaped)?
+            };
+            out.extend(items);
+            continue;
+        }
+        let bound_val =
+            generic_item_into_owned::<_, S>(bound_item.to_generic_item()).map_err(Flow::Escaped)?;
+        let substituted =
+            substitute_bound_var_from::<S>(bind_expr, body, var, &bound_val, bound_origin());
+        let mut sub_flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(&substituted), &mut sub_flat);
+        let items =
+            collect_yq_context::<S, V>(&sub_flat, context, optional, cur).map_err(Flow::Escaped)?;
+        out.extend(items);
+    }
+    Ok(out)
 }
 
 /// A [`YqListStage::Error`] stage over its context list (#8097), which is not empty: the message is
@@ -32787,7 +33567,7 @@ fn error_over_list<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let Expr::Error(Some(message)) = unwrap_paren(stage) else {
@@ -32989,7 +33769,7 @@ fn scope_over_list<S: EvalSemantics, V: DocumentValue>(
     body: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let layout = scope_layout::<S, V>(layout, optional)?;
     let mut flat: Vec<Expr> = Vec::new();
@@ -33032,7 +33812,7 @@ fn scope_layout<S: EvalSemantics, V: DocumentValue>(
         core::slice::from_ref(layout),
         &stand_in,
         optional,
-        &core::cell::Cell::new(YqContextTag::default()),
+        &YqContextCursor::new(YqContextTag::default(), &[]),
     ) {
         Ok(layouts) => layouts,
         Err(Control::Error(e)) => return Err(date_time_format(e)),
@@ -33058,7 +33838,7 @@ fn read_operand_over_list<S: EvalSemantics, V: DocumentValue>(
     operand: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
@@ -33081,7 +33861,7 @@ fn boolean_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let (is_and, left, right) = match unwrap_paren(stage) {
         Expr::And(left, right) => (true, left, right),
@@ -33167,7 +33947,7 @@ fn alternative_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let Expr::Alternative(left, right) = unwrap_paren(stage) else {
         // `yq_list_stage` matched exactly this to pick `at`.
@@ -33228,7 +34008,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let (path, value, write): (Cow<'_, Expr>, &Expr, ListWrite) = match stage {
         Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
@@ -33551,7 +34331,7 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     // Through the per-value pipe, as the entries ran before: the split would find this very stage
     // at its head again (`built_once`).
@@ -33739,7 +34519,7 @@ enum ListWrite {
 fn left_side_paths<S: EvalSemantics, V: DocumentValue>(
     path: &Expr,
     item: &YqContextItem<V>,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Option<bool> {
     let paths = Expr::Builtin(Builtin::Path(Box::new(path.clone())));
     collect_yq_context::<S, V>(
@@ -33782,7 +34562,7 @@ fn delete_together<S: EvalSemantics, V: DocumentValue>(
     inputs: &[YqContextItem<V>],
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let Some(removes_last) = (match unwrap_paren(stage) {
         Expr::Builtin(Builtin::Del(target)) => super::eval::yq_del_walk_removes_last(target),
@@ -33914,7 +34694,7 @@ fn reemit_over_empty_context_list<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     inputs: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     for at in 0..stages.len() {
@@ -33968,7 +34748,7 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<YqContextItem<V>, Flow> {
     let single = core::slice::from_ref(stage);
     let mut merged: Vec<OwnedValue> = Vec::new();
@@ -34043,7 +34823,7 @@ fn fold_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let Expr::Reduce {
         input,
@@ -34194,7 +34974,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
     optional: bool,
-    cur: &core::cell::Cell<YqContextTag>,
+    cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     // The left operand, whose origin an arithmetic result keeps (#6969): only when it is a node
     // that has one, and only when its outputs reach the pairing as they are produced (an operand
@@ -34385,7 +35165,12 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         },
         root_tag,
     );
-    let cur = core::cell::Cell::new(root_tag);
+    let anchor = cursor.map(|c| (c, root_tag.origin));
+    let anchors = match &anchor {
+        Some(a) => core::slice::from_ref(a),
+        None => &[],
+    };
+    let cur = YqContextCursor::new(root_tag, anchors);
     Some(eval_yq_context_pipe::<S, V>(
         &flat,
         core::slice::from_ref(&root),
@@ -34441,14 +35226,13 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
         .collect();
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(core::slice::from_ref(expr), &mut flat);
-    let cur = core::cell::Cell::new(YqContextTag::default());
+    let anchors: Vec<(C, Option<NodeOrigin>)> = documents
+        .iter()
+        .filter_map(|doc| doc.cursor.map(|c| (c, Some(doc.origin))))
+        .collect();
+    let cur = YqContextCursor::new(YqContextTag::default(), &anchors);
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
     let _list = document_list::enter(inputs.as_ptr().cast());
-    // #8439, #8497: over several documents every index key keeps main's reading, and so does the
-    // text `eval` parses.
-    let several = S::TAG == EvalTag::Yq && documents.len() > 1;
-    let _kept = together_index_keys::enter(several);
-    let _reading = crate::jq::parser::yq_main_key_reading::enter(several);
     let flow = eval_yq_context_pipe::<S, C::Value>(&flat, &inputs, false, &cur, &mut |item| {
         items.push(item);
         Demand::Continue
@@ -34497,7 +35281,7 @@ pub(crate) fn eval_yq_over_owned_list<S: EvalSemantics>(
         .collect();
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(core::slice::from_ref(expr), &mut flat);
-    let cur = core::cell::Cell::new(YqContextTag::default());
+    let cur = YqContextCursor::new(YqContextTag::default(), &[]);
     collect_yq_context::<S, Value>(&flat, &inputs, optional, &cur)?
         .into_iter()
         // STYLE-0012: an unreadable accumulator is a decode failure, which an ambient `?` never
@@ -34581,7 +35365,7 @@ pub(crate) fn eval_yq_walked_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
     let mut flat: Vec<Expr> = Vec::new();
     yq_flatten_pipe_stages(stages, &mut flat);
     let root = YqContextItem::new(YqContextNode::Value(value), YqContextTag::default());
-    let cur = core::cell::Cell::new(YqContextTag::default());
+    let cur = YqContextCursor::new(YqContextTag::default(), &[]);
     let mut stray: Option<Control> = None;
     let flow = eval_yq_context_pipe::<S, crate::json::light::StandardJson<'a, W>>(
         &flat,
@@ -47366,13 +48150,8 @@ fn path_context_step_computed_index<S: EvalSemantics, V: DocumentValue>(
     }
     // #4139, #8439: a key with no output is no index in yq, so the step reaches every child of the
     // target (`E[]?`), as the value route's `yq_empty_index_children` does: `.a[.zz] | key` over
-    // `a: [1, 2, 3]` is `0`, `1`, `2`. Not under `--eval-all` over several documents, which keeps
-    // main's reading ([`together_index_keys`]).
-    if !keys_seen
-        && S::TAG == EvalTag::Yq
-        && !together_index_keys::keeps()
-        && matches!(components_flow, Flow::Exhausted)
-    {
+    // `a: [1, 2, 3]` is `0`, `1`, `2`.
+    if !keys_seen && S::TAG == EvalTag::Yq && matches!(components_flow, Flow::Exhausted) {
         let mut stepped_targets = Vec::new();
         let stepped = path_context_step_target::<S, V>(target, pos, &mut stepped_targets);
         let children = Expr::Optional(Box::new(Expr::Iterate));
@@ -47633,8 +48412,7 @@ pub(crate) fn yq_owned_key_read<S: EvalSemantics>(
 }
 
 /// The field a yq index target is a bare step of, whose read creates it ([`yq_key_read`]), when
-/// `key` may see it ([`yq_key_may_see`]). Under `--eval-all` over several documents a key keeps
-/// main's reading ([`together_index_keys`]), without the field.
+/// `key` may see it ([`yq_key_may_see`]).
 fn yq_created_field_name<'t, S: EvalSemantics>(target: &'t Expr, key: &Expr) -> Option<&'t str> {
     if S::TAG != EvalTag::Yq {
         return None;
@@ -47647,7 +48425,7 @@ fn yq_created_field_name<'t, S: EvalSemantics>(target: &'t Expr, key: &Expr) -> 
         },
         _ => return None,
     };
-    (yq_key_may_see(key, name) && !together_index_keys::keeps()).then_some(name.as_str())
+    yq_key_may_see(key, name).then_some(name.as_str())
 }
 
 /// Whether a yq index key may see the field `name` its target's read creates in the context
@@ -47690,8 +48468,10 @@ pub(crate) fn yq_key_may_see(key: &Expr, name: &str) -> bool {
 pub(crate) fn yq_key_reads_no_input(key: &Expr) -> bool {
     match key {
         Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_)) => true,
+        Expr::TrackedVar(_) => true,
         Expr::Pipe(stages) => stages.first().is_some_and(yq_key_reads_no_input),
         Expr::Paren(inner) => yq_key_reads_no_input(inner),
+        Expr::Comma(branches) => branches.iter().all(yq_key_reads_no_input),
         _ => super::eval::reads_no_input(key),
     }
 }
@@ -47862,63 +48642,6 @@ fn yq_created_keys_read<'r>(
         )),
         _ => None,
     }
-}
-
-/// Whether the `--eval-all` run under way is over several documents, where a yq index key keeps
-/// main's reading (#8439, #8497).
-///
-/// yq reads an index key once over the whole context list, which there holds every document's
-/// nodes, and indexes every node with the first node's keys: over `{a: [1, 2, 3], k: 1}` and
-/// `{a: [4, 5], zz: 0}`, yq's `ea '.a[.zz] = 9'` writes `9` at index `0` of both. Read per
-/// document under the rules #8439 brings to a plain run (a lookup that finds nothing is no key, and
-/// no key splats the target; a key may see the field its target creates), the first document's
-/// key would find nothing and the splat would write every element of it. So such a run reads every
-/// key as main did, where a lookup that finds nothing is `null`; the parser keeps main's reading
-/// there too ([`crate::jq::parser::yq_main_key_reading`]). [`eval_yq_documents_together`] holds it
-/// for the run.
-#[cfg(any(feature = "std", test))]
-mod together_index_keys {
-    use std::cell::Cell;
-
-    thread_local! {
-        static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(crate) fn keeps() -> bool {
-        ACTIVE.with(Cell::get)
-    }
-
-    /// Restores the previous setting when dropped.
-    pub struct Guard(bool);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            ACTIVE.with(|active| active.set(self.0));
-        }
-    }
-
-    pub(crate) fn enter(on: bool) -> Guard {
-        Guard(ACTIVE.with(|active| active.replace(on)))
-    }
-}
-
-#[cfg(not(any(feature = "std", test)))]
-mod together_index_keys {
-    pub(crate) fn keeps() -> bool {
-        false
-    }
-
-    pub struct Guard;
-
-    pub(crate) fn enter(_on: bool) -> Guard {
-        Guard
-    }
-}
-
-/// Whether yq index keys keep main's reading, under `--eval-all` over several documents
-/// ([`together_index_keys`]).
-pub(crate) fn yq_together_index_keys_kept() -> bool {
-    together_index_keys::keeps()
 }
 
 /// Every value a computed component takes at `pos` (#2471), pulled lazily
@@ -58522,11 +59245,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                 return Err(control);
             }
             // #4139, #8439: an empty key splats the target in yq mode.
-            if !keys_seen
-                && S::TAG == EvalTag::Yq
-                && !together_index_keys::keeps()
-                && matches!(keys_flow, Flow::Exhausted)
-            {
+            if !keys_seen && S::TAG == EvalTag::Yq && matches!(keys_flow, Flow::Exhausted) {
                 let operand = resolved.get_or_insert_with(|| {
                     Ok(
                         owned_identity_operand::<S, V>(target, value, id, optional)?.map(
