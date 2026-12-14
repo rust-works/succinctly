@@ -161,6 +161,11 @@ fn test_inplace_and_stdout_preserve_all_merges_on_m1_8503() -> Result<()> {
     assert_eq!((out.as_str(), code), ("", 0));
     assert_eq!(std::fs::read_to_string(file.path())?, M1_Z9_YAML);
 
+    // Idempotence: a second `-i` write on the already-rewritten file leaves it byte-for-byte identical.
+    let (out2, code2) = run_yq_file(".a[0].z = 9", path, &["-i"])?;
+    assert_eq!((out2.as_str(), code2), ("", 0));
+    assert_eq!(std::fs::read_to_string(file.path())?, M1_Z9_YAML);
+
     // Read-back matches live `yq --yaml-fix-merge-anchor-to-spec -o=json -I=0 '.a[0].z = 9'`.
     let (back_spec_json, back_spec_code) = run_yq_file(".", path, SPEC_JSON)?;
     assert_eq!(
@@ -297,6 +302,15 @@ a: {!!merge <<: *x2, z: 1}
         "expected rewritten <<: {{n: 1}} on a[0], got:\n{out}"
     );
 
+    // A metadata write on the copied `"<<"` must also decline folding `<<: *mid` so the comment
+    // is never silently discarded (ADR-0018 Rule 4(b)).
+    let (out, code) = run_yq_stdin(r#".a[0]."<<" line_comment = "hi""#, M1, &[])?;
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("  - <<: *base # hi\n    r: 3\n    z: 3\n"),
+        "expected line_comment on copied <<: *base on a[0], got:\n{out}"
+    );
+
     // Under `--sort-keys`, deleting `&base` while `y` overrides `"1" < "<<"` from `&base` through
     // `&mid` must decline folding `y` so `"1": 999` is not clobbered by `!!merge <<: *mid`.
     const NESTED_SORT_OVERRIDE: &str = "\
@@ -320,5 +334,158 @@ y:
     );
     let (back, back_code) = run_yq_stdin(".y.\"1\"", &out, JSON)?;
     assert_eq!((back.as_str(), back_code), ("999\n", 0));
+
+    // 3-level `--sort-keys` override (Reproducer A): `x2`'s own `OwnedValue` holds `"<<": *x0`
+    // rather than `"1"`, so the shadow check must walk transitively through folded anchors and
+    // splice `y`'s copied `"<<"` so `"1": 999` is never clobbered back to `1` on read-back.
+    const DEEP_SORT_OVERRIDE: &str = "\
+x0: &x0
+  \"1\": 1
+x1: &x1
+  <<: *x0
+  k1: 1
+x2: &x2
+  <<: *x1
+  k2: 2
+y:
+  <<: *x2
+  \"1\": 999
+  z: 3
+";
+    const WANT_DEEP_SORT_OVERRIDE: &str = "\
+x0: &x0
+  \"1\": 1
+x1: &x1
+  !!merge <<: *x0
+  k1: 1
+x2: &x2
+  !!merge <<: *x1
+  k2: 2
+y:
+  \"1\": 999
+  k1: 1
+  k2: 2
+  z: 4
+";
+    let (out, code) = run_yq_stdin(".y.z = 4", DEEP_SORT_OVERRIDE, &["--sort-keys"])?;
+    assert_eq!((out.as_str(), code), (WANT_DEEP_SORT_OVERRIDE, 0));
+    let (back_y, back_y_code) = run_yq_stdin(".y", &out, JSON)?;
+    assert_eq!(
+        (back_y.as_str(), back_y_code),
+        ("{\"1\":999,\"k1\":1,\"k2\":2,\"z\":4}\n", 0)
+    );
+    let (back_one, back_one_code) = run_yq_stdin(".y.\"1\"", &out, JSON)?;
+    assert_eq!((back_one.as_str(), back_one_code), ("999\n", 0));
+
+    // 3-level default-order pre-merge local key (Reproducer B): `p` appears before `<<: *x2` and
+    // is transitively supplied by `&x0` through folded `&x1`/`&x2`, so `y` declines folding and
+    // splices its copied `"<<"` rather than letting `<<: *x2` clobber `p: 500` back to `1`.
+    const DEEP_PRE_SHADOW: &str = "\
+x0: &x0 {p: 1}
+x1: &x1
+  <<: *x0
+  k1: 1
+x2: &x2
+  <<: *x1
+  k2: 2
+y:
+  p: 999
+  <<: *x2
+  z: 3
+";
+    const WANT_DEEP_PRE_SHADOW: &str = "\
+x0: &x0 {p: 1}
+x1: &x1
+  !!merge <<: *x0
+  k1: 1
+x2: &x2
+  !!merge <<: *x1
+  k2: 2
+y:
+  p: 500
+  k1: 1
+  k2: 2
+  z: 3
+";
+    let (out, code) = run_yq_stdin(".y.p = 500", DEEP_PRE_SHADOW, &[])?;
+    assert_eq!((out.as_str(), code), (WANT_DEEP_PRE_SHADOW, 0));
+    let (back_p, back_p_code) = run_yq_stdin(".y.p", &out, JSON)?;
+    assert_eq!((back_p.as_str(), back_p_code), ("500\n", 0));
+    let (back_y, back_y_code) = run_yq_stdin(".y", &out, JSON)?;
+    assert_eq!(
+        (back_y.as_str(), back_y_code),
+        ("{\"p\":500,\"k1\":1,\"k2\":2,\"z\":3}\n", 0)
+    );
+    Ok(())
+}
+
+/// Multi-source merge where BOTH sources themselves fold (`<<: [*mid1, *mid2]`): writes preserve
+/// `!!merge <<: [*mid1, *mid2]` matching live `yq` v4.53.3, and deleting either root anchor
+/// (`del(.b1)`, `del(.b2)`) stays sound with no dangling aliases or bare `<<: {...}`.
+#[test]
+fn test_multi_source_both_folded_anchors_8503() -> Result<()> {
+    const BOTH: &str = "\
+b1: &b1 {p: 1}
+b2: &b2 {q: 2}
+mid1: &mid1
+  <<: *b1
+  x: 10
+mid2: &mid2
+  <<: *b2
+  y: 20
+a:
+  <<: [*mid1, *mid2]
+  z: 3
+";
+    const WANT_Z9: &str = "\
+b1: &b1 {p: 1}
+b2: &b2 {q: 2}
+mid1: &mid1
+  !!merge <<: *b1
+  x: 10
+mid2: &mid2
+  !!merge <<: *b2
+  y: 20
+a:
+  !!merge <<: [*mid1, *mid2]
+  z: 9
+";
+    let (out, code) = run_yq_stdin(".a.z = 9", BOTH, &[])?;
+    assert_eq!((out.as_str(), code), (WANT_Z9, 0));
+    let (probe, probe_code) = run_yq_stdin("[.a.p, .a.q, .a.x, .a.y, .a.z]", &out, JSON)?;
+    assert_eq!((probe.as_str(), probe_code), ("[1,2,10,20,9]\n", 0));
+
+    // Default-mode `del(.b1)` and `del(.b2)`: never emit dangling `*b1`/`*b2` or bare `<<: {...}`,
+    // and every emitted document parses cleanly back.
+    for (filter, gone) in [("del(.b1)", "*b1"), ("del(.b2)", "*b2")] {
+        let (out, code) = run_yq_stdin(filter, BOTH, &[])?;
+        assert_eq!(code, 0, "{filter}");
+        assert!(!out.contains(gone), "dangling {gone} in:\n{out}");
+        assert!(!out.contains("<<: {"), "bare <<: {{...}} in:\n{out}");
+        let (_, back_code) = run_yq_stdin(".", &out, JSON)?;
+        assert_eq!(back_code, 0, "round-trip failed for {filter}:\n{out}");
+    }
+
+    // Under `--yaml-fix-merge-anchor-to-spec`, deleting either root anchor keeps `a` folded as
+    // `!!merge <<: [*mid1, *mid2]` and reads back to the exact live `yq` JSON.
+    for (filter, want_json) in [
+        (
+            "del(.b1)",
+            "{\"b2\":{\"q\":2},\"mid1\":{\"p\":1,\"x\":10},\"mid2\":{\"q\":2,\"y\":20},\"a\":{\"p\":1,\"x\":10,\"q\":2,\"y\":20,\"z\":3}}\n",
+        ),
+        (
+            "del(.b2)",
+            "{\"b1\":{\"p\":1},\"mid1\":{\"p\":1,\"x\":10},\"mid2\":{\"q\":2,\"y\":20},\"a\":{\"p\":1,\"x\":10,\"q\":2,\"y\":20,\"z\":3}}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, BOTH, &["--yaml-fix-merge-anchor-to-spec"])?;
+        assert_eq!(code, 0, "{filter}");
+        assert!(
+            out.contains("  !!merge <<: [*mid1, *mid2]\n  z: 3\n"),
+            "expected surviving merge folded for {filter}, got:\n{out}"
+        );
+        let (back, back_code) = run_yq_stdin(".", &out, SPEC_JSON)?;
+        assert_eq!((back.as_str(), back_code), (want_json, 0), "{filter}");
+    }
     Ok(())
 }
