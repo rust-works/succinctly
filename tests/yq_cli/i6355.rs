@@ -9,6 +9,11 @@
 //!
 //! Every verdict and output was captured live from pinned `yq` v4.53.3 (except `yq-locate`, a
 //! succinctly-only subcommand that inherits the `yq_mode` refusal via `build_yq_lossy_escapes`).
+//! Note two deliberate diagnostic/stream differences already documented in
+//! `docs/compliance/yq/limitations.md`: `{a: - x}` is refused with `block sequence entries are
+//! not allowed in this context` here (#6413) where go-yaml reports `did not find expected node
+//! content`, and on a multi-document stream whose later document fails (`a: 1\n---\nb: - x\n`)
+//! `succinctly yq` parses upfront and prints nothing on stdout before failing.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -57,6 +62,8 @@ fn inline_block_sequence_on_key_line_is_refused_6355() -> Result<()> {
         "a: \t- x\n",
         "- a:\t- x\n",
         "a: -\r\n",
+        "a: -\u{2028}x\n",
+        "a: -\u{0085}x\n",
         "a: -\n  x\n",
         "a: -\n  - y\n",
         "a: -\nb: 1\n",
@@ -101,6 +108,8 @@ fn valid_dash_shapes_remain_accepted_6355() -> Result<()> {
         ("- a: -x\n", "[{\"a\":\"-x\"}]"),
         ("a:\n  - x\n", "{\"a\":[\"x\"]}"),
         ("a:\n- x\n", "{\"a\":[\"x\"]}"),
+        ("a:\u{2028}- x\n", "{\"a\":[\"x\"]}"),
+        ("a:\u{0085}- x\n", "{\"a\":[\"x\"]}"),
         ("- a:\n  - x\n", "[{\"a\":[\"x\"]}]"),
         ("- a:\n    - x\n", "[{\"a\":[\"x\"]}]"),
         ("a: &x\n  - y\n", "{\"a\":[\"y\"]}"),
