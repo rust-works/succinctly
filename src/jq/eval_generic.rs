@@ -3601,11 +3601,15 @@ pub(crate) fn plain_merge_tag<C: DocumentCursor, V: DocumentValue>(
     value: &V,
 ) -> Option<&'static str> {
     // Source text after any leading `&anchor`/`!` properties that starts with `<<` and decodes to
-    // `"<<"` with no explicit tag is an untagged plain `<<` merge scalar (#8740): quoted `"<<"` /
-    // `'<<'` starts with its quote, block scalars start with `|`/`>`, `!!str <<` carries an explicit
-    // tag, a mapping whose first key is `<<` is not a string, and an alias resolves to its target.
+    // `"<<"` with no specific explicit tag is a plain `<<` merge scalar (#8740): quoted `"<<"` /
+    // `'<<'` starts with its quote, block scalars start with `|`/`>`, `!!str <<` carries a
+    // specific tag, a mapping whose first key is `<<` is not a string, and an alias resolves to
+    // its target.
     (cursor.is_plain_merge_scalar()
-        && cursor.explicit_tag_of_non_alias().is_none()
+        && cursor
+            .explicit_tag_of_non_alias()
+            .filter(|tag| !crate::yaml::is_non_specific_tag(tag))
+            .is_none()
         && value.as_str().as_deref() == Some("<<"))
     .then_some("!!merge")
 }
@@ -4516,7 +4520,6 @@ impl KeyMeta {
     ) -> Option<Self> {
         let style = match style {
             "single" | "double" | KEY_STYLE_STRING | KEY_STYLE_PLAIN_MERGE => style,
-            "literal" | "folded" => KEY_STYLE_STRING,
             _ => "",
         };
         if comment.is_none()
@@ -5558,18 +5561,24 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             };
             // #5813: an alias key has no quoting of its own; the anchor's node holds it, and
             // `*a : 1` printed as its text (`"true": 1`) must still read back as a string.
-            // #8740: an untagged plain `<<` merge key (or a copied `!!merge <<` under an alias)
-            // carries `KEY_STYLE_PLAIN_MERGE`, so plain/computed `"<<"` keys without that marker
-            // can always be written quoted (`"<<":`).
+            // #8740: an untagged (or non-specific `!`) plain `<<` merge key (or a copied
+            // `!!merge <<` under an alias) carries `KEY_STYLE_PLAIN_MERGE`, while a block-scalar
+            // `<<` key carries `KEY_STYLE_STRING`, so plain/computed `"<<"` keys without that
+            // marker can always be written quoted (`"<<":`).
             let key_style = if key_alias.is_some() {
                 key_cursor.alias_target_style()
             } else {
                 let style = kept_style(&key_cursor, KEY_STYLE_STRING);
-                if style.is_empty()
-                    && key_tag.is_none()
+                let has_specific_tag = key_tag
+                    .as_deref()
+                    .is_some_and(|tag| !crate::yaml::is_non_specific_tag(tag));
+                if matches!(style, "literal" | "folded") && key == "<<" {
+                    KEY_STYLE_STRING
+                } else if style.is_empty()
+                    && !has_specific_tag
                     && (plain_merge_tag(&key_cursor, &key_value).is_some()
                         || (field_under_alias
-                            && key_value.as_str().as_deref() == Some("<<")
+                            && key == "<<"
                             && DocumentCursor::explicit_tag_of_non_alias(&key_cursor)
                                 .is_some_and(crate::yaml::is_merge_tag)))
                 {
@@ -7454,6 +7463,43 @@ fn owned_for_format<V: DocumentValue, S: EvalSemantics>(
         }
     }
     to_owned_with_cursor::<_, S>(value, cursor)
+}
+
+/// Encode a YAML document cursor as JSON in yq's default mode when `<<` merge expansion applies
+/// (#8740): `tojson`, `to_json(N)`, and `@json` go through the cursor's JSON stream so quoted and
+/// `!!str` `"<<"` keys expand or drop (and bad alias sources refuse) identically to `-o=json`.
+fn yq_cursor_to_json_result<S: EvalSemantics, V: DocumentValue>(
+    cursor: Option<&V::Cursor>,
+    indent: usize,
+    trailing_newline: bool,
+    optional: bool,
+) -> Option<GenericResult<V>> {
+    if S::TAG != EvalTag::Yq || crate::yaml::merge_anchor_to_spec() {
+        return None;
+    }
+    let c = cursor.filter(|c| c.may_have_merge_keys())?;
+    let mut text = String::new();
+    match c.stream_json(
+        &mut text,
+        IndentSpec::spaces(indent),
+        false,
+        JsonConvention::Preserve,
+    ) {
+        Ok(()) => {
+            if trailing_newline {
+                text.push('\n');
+            }
+            Some(GenericResult::Owned(OwnedValue::String(text.into())))
+        }
+        Err(crate::jq::stream::StreamFailure::Decode(e)) => {
+            if optional && !e.is_decode_failure() {
+                Some(GenericResult::None)
+            } else {
+                Some(GenericResult::Error(e))
+            }
+        }
+        Err(crate::jq::stream::StreamFailure::Fmt) => None,
+    }
 }
 
 /// Whether a streamed cursor result counts toward yq's `-e` (#8181): yq's rule in yq mode, and in
@@ -23705,6 +23751,35 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
             match format_yq_commented(encoder, &owned, &comments, &leading) {
                 Ok(text) => GenericResult::Owned(OwnedValue::String(text.into())),
                 Err(e) => GenericResult::Error(e),
+            }
+        }
+        Expr::Format(format_type @ (FormatType::Json | FormatType::YqJson(_)))
+            if S::TAG == EvalTag::Yq
+                && !crate::yaml::merge_anchor_to_spec()
+                && cursor
+                    .as_ref()
+                    .is_some_and(DocumentCursor::may_have_merge_keys) =>
+        {
+            let (indent, trailing_newline) = match format_type {
+                FormatType::Json => (0, false),
+                FormatType::YqJson(n) => (*n, *n > 0),
+                _ => (0, false),
+            };
+            match yq_cursor_to_json_result::<S, V>(
+                cursor.as_ref(),
+                indent,
+                trailing_newline,
+                optional,
+            ) {
+                Some(res) => res,
+                None => format_result::<S, _>(
+                    format_type,
+                    &owned_or_suppress!(
+                        owned_for_format::<_, S>(format_type, &value, cursor),
+                        optional
+                    ),
+                    optional,
+                ),
             }
         }
         Expr::Format(format_type) => format_result::<S, _>(
@@ -57105,6 +57180,16 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     optional,
                     cursor.as_ref(),
                 ) {
+                    return answer;
+                }
+            }
+            // #8740: in yq's default mode, `tojson` on a YAML document node encodes through the
+            // cursor's JSON stream so quoted / `!!str` `"<<"` keys expand or drop (and bad alias
+            // sources refuse) identically to `-o=json`.
+            if matches!(builtin, Builtin::ToJson) {
+                if let Some(answer) =
+                    yq_cursor_to_json_result::<S, V>(cursor.as_ref(), 2, true, optional)
+                {
                     return answer;
                 }
             }

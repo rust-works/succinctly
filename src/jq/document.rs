@@ -1105,6 +1105,11 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         false
     }
 
+    /// Whether this cursor's document is a YAML document that may hold `<<` merge keys (#8740).
+    fn may_have_merge_keys(&self) -> bool {
+        false
+    }
+
     /// For a YAML mapping holding at least one foldable alias-based `<<: *anchor` (or
     /// `<<: [*a, *b]`) merge key, returns the raw merge layout needed to fold it back on YAML
     /// output (#8721). Returns `None` for non-YAML cursors, non-mappings, and mappings with no

@@ -9160,7 +9160,15 @@ fn compute_validated_folded_keys<'v, 'c>(
     declared: &IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
     sort_keys: bool,
 ) -> MergeVerdict {
-    if obj.has_shadows() || (record.spec_mode && obj.contains_key("<<")) {
+    let has_local_double_lt = record
+        .slots
+        .iter()
+        .any(|slot| matches!(slot, MergeSlotRecord::Local(k) if k == "<<"));
+    if obj.has_shadows()
+        || (record.spec_mode
+            && obj.contains_key("<<")
+            && !(has_local_double_lt && !is_tree_merge_key(comments)))
+    {
         return MergeVerdict::Decline;
     }
 
@@ -9334,6 +9342,9 @@ fn compute_validated_folded_keys<'v, 'c>(
     //   and emitted as a local override after `<<`.
     let mut folded_keys: Vec<String> = Vec::new();
     if let Some(anchor_merge_entry) = expected_merge_entry {
+        if slot_local_set.contains("<<") {
+            return MergeVerdict::Decline;
+        }
         let Some(actual_merge_val) = obj.get("<<") else {
             return MergeVerdict::Decline;
         };
@@ -9346,7 +9357,10 @@ fn compute_validated_folded_keys<'v, 'c>(
             return MergeVerdict::Decline;
         }
         folded_keys.push("<<".to_string());
-    } else if obj.contains_key("<<") && !expected_merged.contains_key("<<") {
+    } else if obj.contains_key("<<")
+        && !expected_merged.contains_key("<<")
+        && !(slot_local_set.contains("<<") && !is_tree_merge_key(comments))
+    {
         return MergeVerdict::Decline;
     }
     for (&ak, &(expected_val, anchor_tree)) in &expected_merged {
@@ -17571,7 +17585,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // The generic evaluator owns semantics, including typed/duplicate keys;
     // a mismatching trace must not supply a guessed tree.
     let mut document_tree: Option<CommentTree> = None;
-    if need_comments && reshape_presentation::navigation_construction(expr) {
+    if (need_comments || keep_merge_tree) && reshape_presentation::navigation_construction(expr) {
         // #865: a construction of plain reads is replayed from the nodes it names.
         if let Ok(results) = &mut docs {
             if results.len() == 1
@@ -17586,8 +17600,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 }
             }
         }
-    } else if need_comments
-        && reshape_presentation::needed(expr)
+    } else if ((need_comments && reshape_presentation::needed(expr))
+        || (!need_comments && keep_merge_tree && reshape_presentation::needed_for_merge_tree(expr)))
         && (cursor.text().len() <= PICK_REPLAY_MAX_BYTES
             || !reshape_presentation::contains_pick(expr))
     {
@@ -17826,7 +17840,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // #7230): the comment of a flow collection `-P` writes in block style, and of a scalar a write
     // replaced with a block collection. Before the style is gone, which says which collections are
     // written in flow.
-    if places_held_comments && (strip_style || reconciles) {
+    if need_comments && places_held_comments && (strip_style || reconciles) {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 defer_held_line_comments(value, comments, strip_style);
@@ -17897,17 +17911,22 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 enforce_anchor_soundness_from(value, comments, sort_keys, origin);
             }
         };
-    if has_aliases || writes_alias(expr) {
-        if let Ok(docs) = &mut docs {
-            for (value, comments) in docs.iter_mut() {
-                settle(value, comments, None);
+    // Anchor soundness is a YAML-emission rule (#763): non-YAML output (e.g. `-o=json`) emits no
+    // `&anchor`/`*alias` syntax, and default-mode JSON merge expansion (#8740, #8262) needs `*alias`
+    // marks preserved on navigated/omitted subtrees whose anchor lies outside the result.
+    if need_comments {
+        if has_aliases || writes_alias(expr) {
+            if let Ok(docs) = &mut docs {
+                for (value, comments) in docs.iter_mut() {
+                    settle(value, comments, None);
+                }
             }
-        }
-    } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
-        // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
-        // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
-        for (value, comments) in docs.iter_mut() {
-            settle(value, comments, Some(origin));
+        } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
+            // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
+            // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
+            for (value, comments) in docs.iter_mut() {
+                settle(value, comments, Some(origin));
+            }
         }
     }
 

@@ -59,6 +59,9 @@ fn scalar_under_quoted_or_str_merge_key_reads_and_writes_as_string_8740() -> Res
         let (out, code) = run_yq_stdin(filter, block, args)?;
         assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
     }
+    let tagged_block = "? !foo |-\n  <<\n: shl\nb: 2\n";
+    let (out, code) = run_yq_stdin(".b = 3", tagged_block, &[])?;
+    assert_eq!((out.as_str(), code), ("!foo \"<<\": shl\nb: 3\n", 0));
     Ok(())
 }
 
@@ -270,6 +273,9 @@ fn merge_source_holding_quoted_merge_key_trap2_8740() -> Result<()> {
             "p: &p {\"<<\": [2], c: 9}\nm: {!!merge <<: *p}\n",
         ),
         (".", JSON, "{\"p\":{\"c\":9},\"m\":{\"c\":9}}\n"),
+        (".m", JSON, "{\"<<\":[1],\"c\":9}\n"),
+        (".p, .m", JSON, "{\"c\":9}\n{\"c\":9}\n"),
+        (".m, .p", JSON, "{\"<<\":[1],\"c\":9}\n{\"c\":9}\n"),
         ("explode(.)", &[][..], "p: {c: 9}\nm: {c: 9}\n"),
         ("explode(.)", JSON, "{\"p\":{\"c\":9},\"m\":{\"c\":9}}\n"),
         (
@@ -282,12 +288,27 @@ fn merge_source_holding_quoted_merge_key_trap2_8740() -> Result<()> {
         assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
     }
 
-    // Quoted `"<<"` inside a merge source does not merge transitively into `.m.a`.
+    // Quoted `"<<"` inside a merge source does not merge transitively into `.m.a`, while `-o=json`
+    // sees `p` exploded when `.` prints `p` first and keeps `p` raw when `.m` is queried alone.
     let nested = "x: &x {a: 1}\np: &p {\"<<\": *x, c: 9}\nm: {<<: *p}\n";
-    let (out, code) = run_yq_stdin(".m.a", nested, JSON)?;
-    assert_eq!((out.as_str(), code), ("null\n", 0));
-    let (out, code) = run_yq_stdin(".m[]", nested, JSON)?;
-    assert_eq!((out.as_str(), code), ("{\"a\":1}\n9\n", 0));
+    for (filter, args, want) in [
+        (".m.a", JSON, "null\n"),
+        (".m[]", JSON, "{\"a\":1}\n9\n"),
+        (
+            ".",
+            JSON,
+            "{\"x\":{\"a\":1},\"p\":{\"a\":1,\"c\":9},\"m\":{\"a\":1,\"c\":9}}\n",
+        ),
+        (".m", JSON, "{\"<<\":{\"a\":1},\"c\":9}\n"),
+        (
+            ".",
+            SPEC_JSON,
+            "{\"x\":{\"a\":1},\"p\":{\"<<\":{\"a\":1},\"c\":9},\"m\":{\"c\":9}}\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, nested, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
     Ok(())
 }
 
@@ -373,34 +394,197 @@ fn plain_merge_keys_and_json_scalar_alias_refusal_8740() -> Result<()> {
     Ok(())
 }
 
-/// Anchored (`&k <<: 1`) and non-specific-tagged (`! <<: 1`) plain merge keys stay plain merge
-/// keys across sibling writes, while anchored/non-specific-tagged quoted `"<<"` keys stay quoted
-/// string keys.
+/// Anchored (`&k <<: 1`) and non-specific-tagged (`! <<: 1`) plain merge keys stay merge keys
+/// across sibling writes (written plain per #6318 where pinned yq v4.53.3 writes `&k !!merge <<` /
+/// `!!merge <<`, reading back as the same `!!merge <<`), while anchored/non-specific-tagged quoted
+/// `"<<"` keys stay quoted string keys.
 #[test]
 fn anchored_and_non_specific_tag_merge_keys_preserve_kind_8740() -> Result<()> {
-    for (doc, want_write, want_keys) in [
-        ("&k <<: 1\nb: 2\n", "&k <<: 1\nb: 3\n", "[\"b\"]\n"),
-        ("! <<: 1\nb: 2\n", "<<: 1\nb: 3\n", "[\"b\"]\n"),
+    for (doc, want_write, want_keys_yaml, want_values) in [
+        (
+            "&k <<: 1\nb: 2\n",
+            "&k <<: 1\nb: 3\n",
+            "- &k !!merge <<\n- b\n",
+            "3\n",
+        ),
+        (
+            "! <<: 1\nb: 2\n",
+            "<<: 1\nb: 3\n",
+            "- !!merge <<\n- b\n",
+            "3\n",
+        ),
         (
             "&k \"<<\": 1\nb: 2\n",
             "&k \"<<\": 1\nb: 3\n",
-            "[\"<<\",\"b\"]\n",
+            "- &k \"<<\"\n- b\n",
+            "1\n3\n",
         ),
         (
             "! \"<<\": 1\nb: 2\n",
             "\"<<\": 1\nb: 3\n",
-            "[\"<<\",\"b\"]\n",
+            "- \"<<\"\n- b\n",
+            "1\n3\n",
         ),
     ] {
         let (out, code) = run_yq_stdin(".b = 3", doc, &[])?;
         assert_eq!((out.as_str(), code), (want_write, 0), "write over {doc:?}");
-        let (keys_out, keys_code) = run_yq_stdin("keys", &out, JSON)?;
+        let (keys_json, keys_code) = run_yq_stdin("keys", &out, JSON)?;
         assert_eq!(
-            (keys_out.as_str(), keys_code),
-            (want_keys, 0),
-            "round-trip keys over {out:?}"
+            (keys_json.as_str(), keys_code),
+            ("[\"<<\",\"b\"]\n", 0),
+            "round-trip keys (json) over {out:?}"
+        );
+        let (keys_yaml, keys_yaml_code) = run_yq_stdin("keys", &out, &[])?;
+        assert_eq!(
+            (keys_yaml.as_str(), keys_yaml_code),
+            (want_keys_yaml, 0),
+            "round-trip keys (yaml) over {out:?}"
+        );
+        let (vals, vals_code) = run_yq_stdin(".[]", &out, JSON)?;
+        assert_eq!(
+            (vals.as_str(), vals_code),
+            (want_values, 0),
+            "round-trip values over {out:?}"
         );
     }
+
+    // Non-specific `! <<: *x` merges like plain `<<` under both default and spec modes, while
+    // `! "<<": *x` stays a string key.
+    let bang_plain = "x: &x {a: 1}\nm:\n  ! <<: *x\n  b: 2\n";
+    let (out, code) = run_yq_stdin(".m.a", bang_plain, JSON)?;
+    assert_eq!((out.as_str(), code), ("1\n", 0));
+    let (out, code) = run_yq_stdin(".m.a", bang_plain, SPEC_JSON)?;
+    assert_eq!((out.as_str(), code), ("1\n", 0));
+    let (out, code) = run_yq_stdin(".m.b = 3", bang_plain, &[])?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("x: &x {a: 1}\nm:\n  !!merge <<: *x\n  b: 3\n", 0)
+    );
+
+    let bang_quoted = "x: &x {a: 1}\nm:\n  ! \"<<\": *x\n  b: 2\n";
+    let (out, code) = run_yq_stdin(".m.a", bang_quoted, JSON)?;
+    assert_eq!((out.as_str(), code), ("null\n", 0));
+    let (out, code) = run_yq_stdin(".m.a", bang_quoted, SPEC_JSON)?;
+    assert_eq!((out.as_str(), code), ("null\n", 0));
+    let (out, code) = run_yq_stdin(".m.b = 3", bang_quoted, &[])?;
+    assert_eq!(
+        (out.as_str(), code),
+        ("x: &x {a: 1}\nm:\n  \"<<\": *x\n  b: 3\n", 0)
+    );
+    Ok(())
+}
+
+/// A mapping holding both a real `<<: *b` merge key and a string `"<<": ...` key keeps its merge
+/// folded on sibling and elsewhere writes, matching pinned yq v4.53.3 (#8740).
+#[test]
+fn mixed_plain_and_quoted_merge_keys_stay_folded_on_writes_8740() -> Result<()> {
+    let doc_j = "base: &b {a: 1}\nm:\n  \"<<\": *b\n  <<: *b\n  d: 4\nn:\n  <<: *b\n";
+    for (filter, args, want) in [
+        (
+            ".n.z = 1",
+            &[][..],
+            "base: &b {a: 1}\nm:\n  \"<<\": *b\n  !!merge <<: *b\n  d: 4\nn:\n  !!merge <<: *b\n  z: 1\n",
+        ),
+        (
+            ".n.z = 1",
+            SPEC,
+            "base: &b {a: 1}\nm:\n  \"<<\": *b\n  !!merge <<: *b\n  d: 4\nn:\n  !!merge <<: *b\n  z: 1\n",
+        ),
+        (
+            ".m.d = 5",
+            &[][..],
+            "base: &b {a: 1}\nm:\n  \"<<\": *b\n  !!merge <<: *b\n  d: 5\nn:\n  !!merge <<: *b\n",
+        ),
+        (
+            ".base.a = 7",
+            &[][..],
+            "base: &b {a: 7}\nm:\n  \"<<\": *b\n  !!merge <<: *b\n  d: 4\nn:\n  !!merge <<: *b\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc_j, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
+
+    let doc_i = "base: &b {a: 1, c: 2}\nm:\n  <<: *b\n  \"<<\": lit\n  d: 4\n";
+    for (filter, args, want) in [
+        (
+            ".m.d = 5",
+            &[][..],
+            "base: &b {a: 1, c: 2}\nm:\n  !!merge <<: *b\n  \"<<\": lit\n  d: 5\n",
+        ),
+        (
+            ".m.d = 5",
+            SPEC,
+            "base: &b {a: 1, c: 2}\nm:\n  !!merge <<: *b\n  \"<<\": lit\n  d: 5\n",
+        ),
+        (
+            ".m.a = 9",
+            &[][..],
+            "base: &b {a: 9, c: 2}\nm:\n  !!merge <<: *b\n  \"<<\": lit\n  d: 4\n",
+        ),
+        (
+            ".base.a = 7",
+            &[][..],
+            "base: &b {a: 7, c: 2}\nm:\n  !!merge <<: *b\n  \"<<\": lit\n  d: 4\n",
+        ),
+        (
+            "del(.m.d)",
+            &[][..],
+            "base: &b {a: 1, c: 2}\nm:\n  !!merge <<: *b\n  \"<<\": lit\n",
+        ),
+        (
+            r#".m["<<"] = "z""#,
+            &[][..],
+            "base: &b {a: 1, c: 2}\nm:\n  !!merge <<: *b\n  \"<<\": z\n  d: 4\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc_i, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
+    Ok(())
+}
+
+/// Default-mode `tojson`, `to_json(N)`, and `@json` on document nodes match pinned yq v4.53.3
+/// (expanding or dropping quoted `"<<"` keys and refusing bad alias sources), while
+/// `--yaml-fix-merge-anchor-to-spec` keeps `"<<"` as a string key (#8740).
+#[test]
+fn tojson_and_at_json_handle_quoted_merge_keys_8740() -> Result<()> {
+    let inline = "\"<<\": {a: 1}\nb: 2\n";
+    let (out, code) = run_yq_stdin("tojson", inline, JSON)?;
+    assert_eq!((out.as_str(), code), ("\"{\\n  \\\"b\\\": 2\\n}\\n\"\n", 0));
+    let (out, code) = run_yq_stdin("tojson", inline, SPEC_JSON)?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "\"{\\n  \\\"<<\\\": {\\n    \\\"a\\\": 1\\n  },\\n  \\\"b\\\": 2\\n}\\n\"\n",
+            0
+        )
+    );
+
+    let aliased = "x: &x {a: 1}\nm: {\"<<\": *x, b: 2}\n";
+    for (filter, args, want) in [
+        (
+            "tojson",
+            &[][..],
+            "{\n  \"x\": {\n    \"a\": 1\n  },\n  \"m\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n\n",
+        ),
+        (".m | tojson", &[][..], "{\n  \"a\": 1,\n  \"b\": 2\n}\n\n"),
+        ("to_json(0)", &[][..], "{\"x\":{\"a\":1},\"m\":{\"a\":1,\"b\":2}}\n"),
+        ("@json", &[][..], "{\"x\":{\"a\":1},\"m\":{\"a\":1,\"b\":2}}\n"),
+        (
+            "tojson",
+            SPEC,
+            "{\n  \"x\": {\n    \"a\": 1\n  },\n  \"m\": {\n    \"<<\": {\n      \"a\": 1\n    },\n    \"b\": 2\n  }\n}\n\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, aliased, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
+
+    let bad = "x: &x 1\nm: {\"<<\": *x, b: 2}\n";
+    let (out, err, code) = run_yq_stdin_with_stderr("tojson", bad, &[])?;
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains("!!int"), "{err}");
     Ok(())
 }
 

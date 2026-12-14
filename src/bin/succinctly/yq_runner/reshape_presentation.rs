@@ -799,12 +799,7 @@ fn omit_is_rooted(expr: &Expr) -> bool {
     }
 }
 
-/// Skip ordinary navigation and writes, whose existing paths already carry
-/// metadata. A supported full expression must contain an actual reshape.
-pub(super) fn needed(expr: &Expr) -> bool {
-    if !supported(expr) || !omit_is_rooted(expr) || !env_replayable(expr) {
-        return false;
-    }
+fn has_reshape(expr: &Expr) -> bool {
     match expr {
         Expr::Builtin(_)
         | Expr::Arithmetic { .. }
@@ -812,14 +807,27 @@ pub(super) fn needed(expr: &Expr) -> bool {
             slot: MetaSlot::KeyName,
             ..
         } => true,
-        Expr::Pipe(parts) => parts.iter().any(needed),
-        Expr::Paren(inner) => needed(inner),
+        Expr::Pipe(parts) => parts.iter().any(has_reshape),
+        Expr::Paren(inner) => has_reshape(inner),
         // #5439: `. *= load("f")` writes the merge back, and `.a = load("f")` the loaded node.
         Expr::CompoundAssign { value, .. } | Expr::Assign { value, .. } => is_load(value),
         // #8009: `.a |= env(X)` writes the decoded node, whatever `.a` was.
         Expr::Update { filter, .. } => is_env(filter),
         _ => false,
     }
+}
+
+/// Skip ordinary navigation and writes, whose existing paths already carry
+/// metadata. A supported full expression must contain an actual reshape.
+pub(super) fn needed(expr: &Expr) -> bool {
+    supported(expr) && omit_is_rooted(expr) && env_replayable(expr) && has_reshape(expr)
+}
+
+/// Like [`needed`] for JSON output when a document may hold `<<` keys (#8740): `-o=json`
+/// prints no YAML comments, so unrooted `omit` (`.n | omit(["c"])`, #8262) can replay safely
+/// to keep alias marks on quoted `"<<"` entries.
+pub(super) fn needed_for_merge_tree(expr: &Expr) -> bool {
+    supported(expr) && env_replayable(expr) && has_reshape(expr)
 }
 
 /// Whether `expr` is a `load(..)` or an `env(NAME)` (in parentheses or not): a node decoded from text,
