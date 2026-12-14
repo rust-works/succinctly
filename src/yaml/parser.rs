@@ -8235,6 +8235,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             match self.input[i] {
                 b',' | b']' | b'}' | b'\n' | b'\r' => return false,
                 0xC2 | 0xE2 if HAS_CR && self.unicode_break_len_at(i) > 0 => return false,
+                b'?' if self.is_yq_flow_plain_question_stop_after(i) => return false,
                 b':' => {
                     // In flow context, colon must be followed by a blank, a line break,
                     // end-of-input or a flow indicator to be the pair's colon. The break
@@ -9237,6 +9238,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             match b {
                 b',' | b'}' | b']' => break,
                 b':' if self.is_ws_break_or_eoi_at(self.pos + 1) => break,
+                b'?' if self.is_yq_flow_plain_question_stop_after(self.pos) => break,
                 // #4558: a `:` straight before a flow indicator is part of the key, as in
                 // yq (`{a:}` is the key `a:` with no value), like any other `:` that is not
                 // followed by a blank.
@@ -9273,6 +9275,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // Delimiter, comment, or EOF - stop key here
                         break;
                     }
+                    if self.input[lookahead] == b'?'
+                        && self.is_yq_flow_plain_question_stop_after(lookahead)
+                    {
+                        break;
+                    }
                     // Continue parsing on next line
                     self.skip_line_break();
                     // Skip leading whitespace
@@ -9293,6 +9300,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                             // follows it; before a flow indicator it is key content (`{a :}` is `a :`).
                             b':' if !self.is_ws_break_or_eoi_at(lookahead + 1) => {
                                 self.pos = lookahead;
+                                break;
+                            }
+                            b'?' if self.is_yq_flow_plain_question_stop_after(lookahead) => {
                                 break;
                             }
                             b':' | b',' | b'}' | b']' => {
@@ -9317,6 +9327,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     if lookahead == self.input.len()
                         || (self.input[lookahead] == b':'
                             && self.is_ws_break_or_eoi_at(lookahead + 1))
+                        || (self.input[lookahead] == b'?'
+                            && self.is_yq_flow_plain_question_stop_after(lookahead))
                         || matches!(self.input[lookahead], b',' | b'}' | b']')
                     {
                         break;
@@ -9375,6 +9387,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             match b {
                 b',' | b'}' | b']' => break,
                 b':' if self.is_ws_break_or_eoi_at(self.pos + 1) => break,
+                b'?' if self.is_yq_flow_plain_question_stop_after(self.pos) => break,
                 b'#' => {
                     // # is a comment if preceded by whitespace, or by a line break: the scan steps over a
                     // blank line's two breaks at once, so a `#` that opens the line after one has the
@@ -9407,6 +9420,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     if self.input[lookahead] == b':' && self.is_ws_break_or_eoi_at(lookahead + 1) {
                         break;
                     }
+                    if self.input[lookahead] == b'?'
+                        && self.is_yq_flow_plain_question_stop_after(lookahead)
+                    {
+                        break;
+                    }
                     // Continue parsing on next line
                     self.skip_line_break();
                     // Skip leading whitespace
@@ -9430,6 +9448,16 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         self.pos > start
             && (matches!(self.input[self.pos - 1], b' ' | b'\t')
                 || self.prev_break_len_at(self.pos) > 0)
+    }
+
+    /// #7174: in `yq_mode`, go-yaml's `yaml_parser_scan_plain_scalar` ends a flow plain scalar
+    /// (`flow_level > 0`) before a `?` followed by a blank, a line break (ASCII or Unicode), or
+    /// end-of-input (go-yaml's `is_blankz`), leaving `?` for the enclosing flow container parser
+    /// to reject. The library loader (`!yq_mode`) keeps YAML 1.2's reading where `?` inside a
+    /// flow plain scalar is ordinary text (YAML Test Suite `JR7V`).
+    #[inline]
+    fn is_yq_flow_plain_question_stop_after(&self, question_pos: usize) -> bool {
+        self.yq_mode && self.is_ws_break_or_eoi_at(question_pos + 1)
     }
 
     /// Where a flow plain scalar that began at `start` and was scanned up to the cursor ends: the
@@ -9624,6 +9652,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         while let Some(b) = self.peek() {
             match b {
                 b',' | b'}' | b']' => break,
+                b'?' if self.is_yq_flow_plain_question_stop_after(self.pos) => break,
                 b'#' => {
                     // Same rule as `parse_flow_unquoted_key` (#437, #6941): a `#`
                     // preceded by a blank or a line break starts a comment, which
@@ -9667,6 +9696,11 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                         // Explicit value indicator - stop key here
                         break;
                     }
+                    if self.input[lookahead] == b'?'
+                        && self.is_yq_flow_plain_question_stop_after(lookahead)
+                    {
+                        break;
+                    }
                     // A `:` before a flow indicator on the next line is *not* a value
                     // indicator — the key continues onto that line and keeps the colon,
                     // so `[? k\n  :, x]` keys on `k :` (#402).
@@ -9698,6 +9732,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                                 // cursor goes to the end of the blank run in one step; one blank
                                 // at a time re-scanned the run from each of them (#6949).
                                 self.pos = lookahead;
+                            }
+                            b'?' if self.is_yq_flow_plain_question_stop_after(lookahead) => {
+                                break;
                             }
                             b',' | b'}' | b']' => {
                                 // Whitespace before delimiter - stop here
@@ -16307,6 +16344,214 @@ mod tests {
             );
             assert!(
                 crate::yaml::YamlIndex::build_yq(doc).is_ok(),
+                "build_yq should accept {doc:?}"
+            );
+        }
+    }
+
+    /// #7174: in `yq_mode`, a `?` followed by a blank, line break (ASCII or Unicode), or EOI
+    /// ends a flow plain scalar (matching go-yaml's `yaml_parser_scan_plain_scalar` for
+    /// `flow_level > 0`), so the enclosing flow container rejects the unexpected `?`. The library
+    /// loader (`YamlIndex::build`) keeps YAML 1.2's reading (`JR7V`).
+    #[test]
+    fn yq_mode_ends_flow_plain_scalar_at_question_blank_7174() {
+        const SEQ_CTX: &str = "expected ',' or ']' in flow sequence";
+        const MAP_VAL_CTX: &str = "expected ',' or '}' in flow mapping";
+        const MAP_KEY_CTX: &str = "expected ':', ',' or '}' after key in flow mapping";
+
+        for (doc, expected_ctx) in [
+            // Flow sequence values and implicit/explicit entries
+            ("[where? what?]\n", SEQ_CTX),
+            ("[a ? b]\n", SEQ_CTX),
+            ("[a? , c]\n", SEQ_CTX),
+            ("[a? b]\n", SEQ_CTX),
+            ("[a?\tb]\n", SEQ_CTX),
+            ("[a?\n  b]\n", SEQ_CTX),
+            ("[a?\r\n  b]\n", SEQ_CTX),
+            ("[a?\r  b]\n", SEQ_CTX),
+            ("[a?\u{0085}b]\n", SEQ_CTX),
+            ("[a?\u{2028}b]\n", SEQ_CTX),
+            ("[a?\u{2029}b]\n", SEQ_CTX),
+            ("[a?\n]\n", SEQ_CTX),
+            ("[a? # comment\n]\n", SEQ_CTX),
+            ("[a? ]\n", SEQ_CTX),
+            ("[a?\t]\n", SEQ_CTX),
+            ("[a: b? c]\n", SEQ_CTX),
+            ("[a? b: 1]\n", SEQ_CTX),
+            ("[a? : 1]\n", SEQ_CTX),
+            ("[? a? b]\n", SEQ_CTX),
+            ("[? a ? b]\n", SEQ_CTX),
+            ("[? a : b? c]\n", SEQ_CTX),
+            ("[&a ? b]\n", SEQ_CTX),
+            ("[!!str ? b]\n", SEQ_CTX),
+            ("[a\n ? b]\n", SEQ_CTX),
+            ("[a\n\n? b]\n", SEQ_CTX),
+            ("[[a? b]]\n", SEQ_CTX),
+            ("{k: [a? b]}\n", SEQ_CTX),
+            ("[a? b]: 1\n", SEQ_CTX),
+            // Flow mapping values
+            ("{a: b? c}\n", MAP_VAL_CTX),
+            ("{a: b? }\n", MAP_VAL_CTX),
+            ("{a: b? , c: d}\n", MAP_VAL_CTX),
+            ("{a: &x ? b}\n", MAP_VAL_CTX),
+            ("[{a: b? c}]\n", MAP_VAL_CTX),
+            // Flow mapping keys (implicit and explicit)
+            ("{a? b: 1}\n", MAP_KEY_CTX),
+            ("{a ? b: 1}\n", MAP_KEY_CTX),
+            ("{a? , b: 1}\n", MAP_KEY_CTX),
+            ("{a? : 1}\n", MAP_KEY_CTX),
+            ("{a? }\n", MAP_KEY_CTX),
+            ("{a ? }\n", MAP_KEY_CTX),
+            ("{&a ? b: 1}\n", MAP_KEY_CTX),
+            ("{!!str ? b: 1}\n", MAP_KEY_CTX),
+            ("{a\n ? b}\n", MAP_KEY_CTX),
+            ("{? a? b: 1}\n", MAP_KEY_CTX),
+            ("{? a? : 1}\n", MAP_KEY_CTX),
+            ("{? a? }\n", MAP_KEY_CTX),
+            ("{? a ? b: 1}\n", MAP_KEY_CTX),
+            ("{? a\n ? b}\n", MAP_KEY_CTX),
+            ("{a? b: 1}: 2\n", MAP_KEY_CTX),
+        ] {
+            let bytes = doc.as_bytes();
+            // Library loader (`!yq_mode`) preserves YAML 1.2 acceptance.
+            assert!(
+                crate::yaml::YamlIndex::build(bytes).is_ok(),
+                "library build should accept {doc:?}"
+            );
+
+            // Every `yq_mode` entry point (including `build_yq_lossy_escapes` for `yq-locate`)
+            // refuses the flow plain `?` + blank/break.
+            for (name, res) in [
+                ("build_yq", crate::yaml::YamlIndex::build_yq(bytes)),
+                (
+                    "build_yq_after_bom",
+                    crate::yaml::YamlIndex::build_yq_after_bom(bytes),
+                ),
+                (
+                    "build_yq_lossy_escapes",
+                    crate::yaml::YamlIndex::build_yq_lossy_escapes(bytes),
+                ),
+                (
+                    "build_yq_controls_no_head",
+                    crate::yaml::YamlIndex::build_yq_controls_no_head(bytes),
+                ),
+                (
+                    "build_yq_allow_controls",
+                    crate::yaml::YamlIndex::build_yq_allow_controls(bytes, false),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        res,
+                        Err(YamlError::UnexpectedCharacter {
+                            character: '?',
+                            context,
+                            ..
+                        }) if context == expected_ctx
+                    ),
+                    "{name}({doc:?}) => {res:?}, expected ctx {expected_ctx:?}"
+                );
+            }
+        }
+
+        // Full JR7V corpus document stays accepted by the library loader and refused by `build_yq`.
+        let jr7v = b"- a?string\n- another ? string\n- key: value?\n- [a?string]\n- [another ? string]\n- {key: value? }\n- {key: value?}\n- {key?: value }\n";
+        assert!(crate::yaml::YamlIndex::build(jr7v).is_ok());
+        assert!(matches!(
+            crate::yaml::YamlIndex::build_yq(jr7v),
+            Err(YamlError::UnexpectedCharacter {
+                character: '?',
+                context: SEQ_CTX,
+                ..
+            })
+        ));
+
+        // Unclosed flow containers ending in `?` at EOI (and nested `? ? `) also stop at `?` in
+        // `yq_mode`.
+        for (doc, expected_ctx) in [
+            ("[a?", SEQ_CTX),
+            ("{a: b?", MAP_VAL_CTX),
+            ("{a?", MAP_KEY_CTX),
+            ("{? a?", MAP_KEY_CTX),
+            ("{? ? a}", MAP_KEY_CTX),
+            ("{? ? }", MAP_KEY_CTX),
+            ("[? ? a]", SEQ_CTX),
+        ] {
+            let res = crate::yaml::YamlIndex::build_yq(doc.as_bytes());
+            assert!(
+                matches!(
+                    res,
+                    Err(YamlError::UnexpectedCharacter {
+                        character: '?',
+                        context,
+                        ..
+                    }) if context == expected_ctx
+                ),
+                "build_yq({doc:?}) => {res:?}, expected ctx {expected_ctx:?}"
+            );
+        }
+
+        // JSON-strict accepts quoted `?` strings and refuses unquoted flow plain scalars.
+        assert!(crate::yaml::YamlIndex::build_json_sourced(b"[\"where? what?\"]\n").is_ok());
+        assert!(crate::yaml::YamlIndex::build_json_sourced(b"[where? what?]\n").is_err());
+
+        // Accepted in both library and `yq_mode` builds: `?` not followed by blank/break/EOI,
+        // explicit `? ` keys, quoted scalars in flow collections, and block plain scalars.
+        for doc in [
+            "[a?]\n",
+            "[a?, c]\n",
+            "[x ?y]\n",
+            "[? a]\n",
+            "[?]\n",
+            "[? a: b]\n",
+            "[a, ? b]\n",
+            "[a: b?]\n",
+            "[a: b?, c]\n",
+            "[a?: b]\n",
+            "[a?:]\n",
+            "[a ?]\n",
+            "[a ?, b]\n",
+            "[a ?: b]\n",
+            "[a?#comment]\n",
+            "[a ?#comment]\n",
+            "[a?\u{00a0}b]\n",
+            "[a\n ?]\n",
+            "[a\n ?b]\n",
+            "[[a?]]\n",
+            "{a?: 1}\n",
+            "{a?: 1, b: 2}\n",
+            "{a?:1}\n",
+            "{a?:}\n",
+            "{a:?}\n",
+            "{? a: b}\n",
+            "{? a?}\n",
+            "{? a?: 1}\n",
+            "{? }\n",
+            "{? : b}\n",
+            "{a: b?}\n",
+            "{a: b?, c: d}\n",
+            "{a?}\n",
+            "{a?, b: 1}\n",
+            "{a ?}\n",
+            "{a ?: b}\n",
+            "[\"where? what?\"]\n",
+            "['a ? b']\n",
+            "a: where? what?\n",
+            "- a ? b\n",
+            "a? b: 1\n",
+            "a ? b: 1\n",
+            "a? : 1\n",
+            "where? what?\n",
+            "where?\nwhat?\n",
+            "a: hello\n  ? world\n",
+        ] {
+            let bytes = doc.as_bytes();
+            assert!(
+                crate::yaml::YamlIndex::build(bytes).is_ok(),
+                "library build should accept {doc:?}"
+            );
+            assert!(
+                crate::yaml::YamlIndex::build_yq(bytes).is_ok(),
                 "build_yq should accept {doc:?}"
             );
         }

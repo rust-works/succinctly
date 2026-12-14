@@ -11576,23 +11576,32 @@ fn test_yaml_flow_question_mark_without_a_space_is_content() -> Result<()> {
     // moved from "node begins with an explicit-key indicator" to "node contains
     // a `?`".
     //
-    // The first two are yq v4.53.3 output. The third is not: yq rejects a `?`
-    // inside a flow plain scalar, while the YAML Test Suite says it is content
-    // (JR7V, "Question marks in scalars"), and that corpus case passes. It is
-    // pinned here against the suite, not against yq.
+    // A `?` followed by whitespace inside a flow plain scalar (`a: [b ? c]`)
+    // used to be pinned here against YAML Test Suite `JR7V`; since #7174,
+    // `succinctly yq` (`yq_mode`) ends the flow plain scalar at `?` + blank
+    // just as `yq` v4.53.3 does (`tests/yq_cli/i7174.rs`), while the library
+    // loader (`YamlIndex::build`) keeps accepting `JR7V` (`src/yaml/parser.rs`).
     for (name, input, expected) in [
         ("unspaced key", "a: {?k : v}\n", r#"{"a":{"?k":"v"}}"#),
         ("bare question mark", "a: {?}\n", r#"{"a":{"?":null}}"#),
-        (
-            "inside a plain scalar",
-            "a: [b ? c]\n",
-            r#"{"a":["b ? c"]}"#,
-        ),
+        ("trailing question mark", "a: [b?]\n", r#"{"a":["b?"]}"#),
     ] {
         let (stdout, exit_code) = run_yq_stdin(".", input, &["-o", "json", "-I", "0"])?;
         assert_eq!(exit_code, 0, "{name}: should parse cleanly");
         assert_eq!(stdout.trim(), expected, "{name}");
     }
+
+    let (stdout, stderr, exit_code) =
+        run_yq_stdin_with_stderr(".", "a: [b ? c]\n", &["-o", "json", "-I", "0"])?;
+    assert_ne!(
+        exit_code, 0,
+        "inside a plain scalar: refused in yq mode (#7174)"
+    );
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("expected ',' or ']' in flow sequence"),
+        "{stderr}"
+    );
     Ok(())
 }
 
