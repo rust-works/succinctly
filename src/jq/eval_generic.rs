@@ -27467,6 +27467,13 @@ fn resolve_direct_arith_operand_jq<S: EvalSemantics, V: DocumentValue>(
         } => {
             let r = resolve_direct_arith_operand_jq::<S, V>(right, cursor)?;
             let l = resolve_direct_arith_operand_jq::<S, V>(left, cursor)?;
+            // `x + null` / `null + x` returns `x` untouched, preserving any `NumberLiteral`
+            // spelling (e.g. `1e2 + null == 1e2`); defer to the general route.
+            if matches!(op, ArithOp::Add)
+                && (matches!(l, OwnedValue::Null) || matches!(r, OwnedValue::Null))
+            {
+                return None;
+            }
             arith_combine::<S>(*op, l, r).ok()
         }
         _ => None,
@@ -27486,6 +27493,11 @@ fn direct_arith_eval_jq<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<Result<OwnedValue, EvalError>> {
     let r = resolve_direct_arith_operand_jq::<S, V>(right, cursor)?;
     let l = resolve_direct_arith_operand_jq::<S, V>(left, cursor)?;
+    if matches!(op, ArithOp::Add)
+        && (matches!(l, OwnedValue::Null) || matches!(r, OwnedValue::Null))
+    {
+        return None;
+    }
     Some(arith_combine::<S>(op, l, r))
 }
 
