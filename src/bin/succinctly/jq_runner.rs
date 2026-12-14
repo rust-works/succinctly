@@ -25230,7 +25230,7 @@ where
     Wrd: Clone + AsRef<[u64]>,
 {
     let compact = config.compact;
-    let mut sorted: Vec<(&String, &JqValue<'a, Wrd>)> = obj.iter().collect();
+    let mut sorted: Vec<(&str, &JqValue<'a, Wrd>)> = obj.iter().collect();
     succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
     write_json_container(
         out,
@@ -25275,7 +25275,7 @@ where
     Out: Write,
 {
     let compact = config.compact;
-    let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+    let mut sorted: Vec<(&str, &OwnedValue)> = obj.occurrences().collect();
     succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
     let count = sorted.len();
     write_json_container(
