@@ -29251,13 +29251,16 @@ fn bound_var_identity<S: EvalSemantics, V: DocumentValue>(
 #[cfg_attr(debug_assertions, inline(never))]
 fn eval_as_body_in_env_generic<S: EvalSemantics, V: DocumentValue>(
     var: &str,
-    bound_val: &OwnedValue,
+    bound_val: &mut OwnedValue,
     body: &Expr,
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    // #6832: promote strings >= 4096 bytes behind an `Rc` once at bind time so repeated lexical
+    // lookups in loops do an O(1) refcount bump instead of cloning the buffer.
+    super::eval::share_large_bound_string(bound_val);
     let _env_guard = super::eval::fold_env_enter_single(var, bound_val);
     eval_each_generic::<S, V>(body, value, optional, cursor, sink)
 }
@@ -29372,15 +29375,16 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
                         let _suspend_reemit = yq_empty_reemit::suspend();
                         eval_each_generic::<S, V>(body, value.clone(), optional, cursor, sink)
-                    } else if S::TAG == EvalTag::Jq
-                        && (origin.is_none()
-                            || !matches!(bound_val, OwnedValue::Array(_) | OwnedValue::Object(_)))
-                        && super::eval::lexical_env_body_eligible(body)
-                    {
+                    } else if super::eval::as_bind_can_use_lexical_env::<S>(
+                        true,
+                        origin.as_ref(),
+                        &bound_val,
+                        body,
+                    ) {
                         let _body_scope = node_origin::restore_as_scope::<S>(&previous);
                         eval_as_body_in_env_generic::<S, V>(
                             var,
-                            &bound_val,
+                            &mut bound_val,
                             body,
                             value.clone(),
                             optional,

@@ -13496,10 +13496,17 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
                 let _suspend = yq_empty_reemit::suspend();
                 eval_each::<W, S>(body, value.clone(), optional, sink)
-            } else if S::TAG == EvalTag::Jq && lexical_env_body_eligible(body) {
+            } else if as_bind_can_use_lexical_env::<S>(true, origin.as_ref(), &bound_val, body) {
                 let _body_scope =
                     super::eval_generic::node_origin::restore_as_scope::<S>(&previous);
-                eval_as_body_in_env::<W, S>(var, &bound_val, body, value.clone(), optional, sink)
+                eval_as_body_in_env::<W, S>(
+                    var,
+                    &mut bound_val,
+                    body,
+                    value.clone(),
+                    optional,
+                    sink,
+                )
             } else {
                 let yq_bind_slot =
                     if S::TAG == EvalTag::Yq && super::eval_generic::may_delete_var(body) {
@@ -13539,15 +13546,35 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     flow
 }
 
+/// Whether an `as` binding may bind `bound_val` in the TLS lexical environment (`fold_env`)
+/// instead of rewriting `body` with `TrackedVar` markers: jq mode only, body reads the variable,
+/// body is lexical-env-eligible, and a cursor-origin container stays on the marker path so
+/// `TrackedVar` node/embed identity (`#2889`) is preserved.
+#[inline]
+pub(crate) fn as_bind_can_use_lexical_env<S: EvalSemantics>(
+    reads_var: bool,
+    origin: Option<&BindOrigin>,
+    bound_val: &OwnedValue,
+    body: &Expr,
+) -> bool {
+    S::TAG == EvalTag::Jq
+        && reads_var
+        && (origin.is_none() || !matches!(bound_val, OwnedValue::Array(_) | OwnedValue::Object(_)))
+        && lexical_env_body_eligible(body)
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 fn eval_as_body_in_env<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     var: &str,
-    bound_val: &OwnedValue,
+    bound_val: &mut OwnedValue,
     body: &Expr,
     value: StandardJson<'a, W>,
     optional: bool,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
+    // #6832: promote strings >= 4096 bytes behind an `Rc` once at bind time so repeated lexical
+    // lookups in loops do an O(1) refcount bump instead of cloning the buffer.
+    share_large_bound_string(bound_val);
     let _env_guard = fold_env::enter_single(var, bound_val);
     eval_each::<W, S>(body, value, optional, sink)
 }
@@ -98673,7 +98700,7 @@ impl<'a> LazyMarker<'a> {
 const SHARED_BOUND_STRING_BYTES: usize = 4096;
 
 /// [`SHARED_BOUND_STRING_BYTES`]: `value`'s string behind a refcount when it is that long.
-fn share_large_bound_string(value: &mut OwnedValue) {
+pub(crate) fn share_large_bound_string(value: &mut OwnedValue) {
     if let OwnedValue::String(text) = value {
         if text.len() >= SHARED_BOUND_STRING_BYTES {
             text.promote();
@@ -197660,6 +197687,84 @@ mod tests {
             }
             other => panic!("expected the marker back, got {other:?}"), // patchcov: coverage tolerate-line reason="unreachable by construction: rewrite_markers rebuilds the node kind it was given (#6832)"
         }
+    }
+
+    #[test]
+    fn lexical_env_as_bind_shares_large_string_and_guards_cursor_containers() {
+        use crate::jq::eval_generic::eval_using;
+        use crate::jq::parser::parse;
+        use crate::json::light::JsonIndex;
+
+        // #6832: both `each_as` and `each_as_generic` promote bound strings >= SHARED_BOUND_STRING_BYTES
+        // before entering `fold_env`, so repeated lookups share Rc storage rather than copying.
+        let long_json = format!("\"{}\"", "x".repeat(SHARED_BOUND_STRING_BYTES));
+        let short_json = format!("\"{}\"", "x".repeat(SHARED_BOUND_STRING_BYTES - 1));
+        let expr = parse(". as $t | [$t, $t]").unwrap();
+
+        let check_sharing = |json: &str, expect_shared: bool| {
+            let idx = JsonIndex::build(json.as_bytes());
+            let root = idx.root(json.as_bytes());
+            // Generic evaluator (`each_as_generic`):
+            let gen_out = eval_using::<JqSemantics, _>(&expr, root.value());
+            let crate::jq::eval_generic::GenericResult::Owned(OwnedValue::Array(items)) = gen_out
+            else {
+                panic!("expected owned array");
+            };
+            let (OwnedValue::String(a), OwnedValue::String(b)) = (&items[0], &items[1]) else {
+                panic!("expected string pair");
+            };
+            assert_eq!(a.is_shared(), expect_shared, "generic is_shared");
+            assert_eq!(a.ptr_eq(b), expect_shared, "generic ptr_eq");
+
+            // JSON evaluator (`each_as`):
+            let mut json_items = Vec::new();
+            let _ = eval_each::<Vec<u64>, JqSemantics>(&expr, root.value(), false, &mut |item| {
+                json_items.push(item.into_owned::<JqSemantics>().unwrap());
+                Demand::Continue
+            });
+            let OwnedValue::Array(items) = &json_items[0] else {
+                panic!("expected array");
+            };
+            let (OwnedValue::String(a), OwnedValue::String(b)) = (&items[0], &items[1]) else {
+                panic!("expected string pair");
+            };
+            assert_eq!(a.is_shared(), expect_shared, "json is_shared");
+            assert_eq!(a.ptr_eq(b), expect_shared, "json ptr_eq");
+        };
+        check_sharing(&long_json, true);
+        check_sharing(&short_json, false);
+
+        // #2889: shared `as_bind_can_use_lexical_env` guard rejects cursor-origin containers while
+        // admitting computed containers and cursor-origin scalars.
+        let body = parse("$x").unwrap();
+        let node = BindOrigin::Node {
+            node: 1,
+            document: 1,
+        };
+        assert!(!as_bind_can_use_lexical_env::<JqSemantics>(
+            true,
+            Some(&node),
+            &OwnedValue::array(),
+            &body,
+        ));
+        assert!(!as_bind_can_use_lexical_env::<JqSemantics>(
+            true,
+            Some(&node),
+            &OwnedValue::object(),
+            &body,
+        ));
+        assert!(as_bind_can_use_lexical_env::<JqSemantics>(
+            true,
+            None,
+            &OwnedValue::array(),
+            &body,
+        ));
+        assert!(as_bind_can_use_lexical_env::<JqSemantics>(
+            true,
+            Some(&node),
+            &OwnedValue::Int(42),
+            &body,
+        ));
     }
 
     /// `rewrite_markers`' own precheck (#3122 coverage review): its
