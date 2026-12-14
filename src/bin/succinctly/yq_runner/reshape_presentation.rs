@@ -356,6 +356,49 @@ fn static_path(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is `. style = "flow"`.
+fn is_root_flow_style_assign(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::Style,
+            value,
+            is_update: false,
+        } if matches!(&**target, Expr::Identity)
+            && matches!(&**value, Expr::Literal(Literal::String(s)) if s == "flow")
+    )
+}
+
+/// Split a `keys` (or `<static_path> | keys`) pipe, optionally followed by `. style = "flow"`,
+/// into `(static_path_stages, flow)` (#4913).
+fn keys_pipe_parts(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) => flatten(inner, out),
+            Expr::Pipe(parts) => parts.iter().for_each(|part| flatten(part, out)),
+            other => out.push(other),
+        }
+    }
+    let mut stages = Vec::new();
+    flatten(expr, &mut stages);
+    let flow = stages
+        .last()
+        .copied()
+        .is_some_and(is_root_flow_style_assign);
+    if flow {
+        stages.pop();
+    }
+    if !matches!(stages.pop(), Some(Expr::Builtin(Builtin::KeysUnsorted))) {
+        return None;
+    }
+    stages
+        .iter()
+        .copied()
+        .all(static_path)
+        .then_some((stages, flow))
+}
+
 /// Whether `expr` is a construction whose every entry is a static read of the document, a literal,
 /// the length of a static read, arithmetic on such entries or a construction of those (#865). Such
 /// a construction is replayed from the nodes it names ([`trace_navigation_construction`]), not
@@ -365,12 +408,15 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
         match expr {
             Expr::Paren(inner) => entry(inner),
             Expr::Arithmetic { left, right, .. } => entry(left) && entry(right),
-            Expr::Pipe(parts) => match parts.split_last() {
-                Some((Expr::Builtin(Builtin::Length | Builtin::KeysUnsorted), path)) => {
+            Expr::Pipe(parts) => {
+                if keys_pipe_parts(expr).is_some() {
+                    true
+                } else if let Some((Expr::Builtin(Builtin::Length), path)) = parts.split_last() {
                     path.iter().all(static_path)
+                } else {
+                    static_path(expr)
                 }
-                _ => static_path(expr),
-            },
+            }
             // `[keys]`: the keys of the node the construction reads (#5469).
             Expr::Builtin(Builtin::KeysUnsorted) => true,
             _ => is_closed_literal(expr) || static_path(expr) || navigation_construction(expr),
@@ -537,7 +583,7 @@ fn keys_pair<F: DocumentFields>(fields: &F, collapse: bool) -> Option<ResultWith
 
 /// `keys` of a document node: a mapping's key nodes ([`keys_pair`]), or a sequence's indices,
 /// which carry no presentation.
-fn node_keys_pair<C: DocumentCursor>(node: &C) -> Option<ResultWithComments> {
+pub(super) fn node_keys_pair<C: DocumentCursor>(node: &C) -> Option<ResultWithComments> {
     let value = node.value();
     if let Some(fields) = value.as_object_listed() {
         return keys_pair(&fields, COLLAPSE);
@@ -686,11 +732,22 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
             };
             Some((OwnedValue::Int(length), CommentTree::empty()))
         }
-        // `[.c | keys]`, `{x: (.c | keys)}`: each key is its node, as a bare `.c | keys` prints
-        // it (#5469). An absent node and a scalar are the plain route's.
-        Expr::Pipe(parts) if matches!(parts.last(), Some(Expr::Builtin(Builtin::KeysUnsorted))) => {
-            let path = Expr::Pipe(parts[..parts.len() - 1].to_vec().into());
-            node_keys_pair(&land(&path, start())?.node?)
+        // `[.c | keys]`, `{x: (.c | keys)}`, `[keys | . style="flow"]`: each key is its node, as
+        // a bare `.c | keys` prints it (#5469, #4913). An absent node and a scalar are the plain
+        // route's.
+        Expr::Pipe(_) if keys_pipe_parts(e).is_some() => {
+            let (path, flow) = keys_pipe_parts(e)?;
+            let node = if path.is_empty() {
+                *root
+            } else {
+                let path = Expr::Pipe(path.into_iter().cloned().collect());
+                land(&path, start())?.node?
+            };
+            let (value, mut tree) = node_keys_pair(&node)?;
+            if flow {
+                tree.meta_mut().style = "flow";
+            }
+            Some((value, tree))
         }
         Expr::Builtin(Builtin::KeysUnsorted) => node_keys_pair(root),
         _ if is_closed_literal(e) => Some((evaluated(e, &OwnedValue::Null)?, CommentTree::empty())),
