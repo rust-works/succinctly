@@ -18440,12 +18440,20 @@ fn eval_owned_door_arm<S: EvalSemantics>(
             }
             _ => return None,
         },
-        // #8468: an array's `keys_unsorted` are its `keys`. The path-mode interpreter's
-        // `to_entries` reads them, and bridged the array for them. An object's order and duplicate
-        // keys stay the evaluator's.
+        // #8468: an array's `keys_unsorted` are its `keys`. An object with unique keys
+        // preserves insertion order directly in `FieldMap::keys()`; duplicate keys (#8325)
+        // stay the evaluator's.
         Builtin::KeysUnsorted if S::TAG == EvalTag::Jq => match input {
             OwnedValue::Array(items) => {
                 OwnedValue::array_from((0..items.len() as i64).map(OwnedValue::Int).collect())
+            }
+            OwnedValue::Object(fields) if fields.len() == fields.occurrences().count() => {
+                OwnedValue::array_from(
+                    fields
+                        .keys()
+                        .map(|k| OwnedValue::String(k.clone().into()))
+                        .collect(),
+                )
             }
             _ => return None,
         },
@@ -21498,7 +21506,41 @@ fn projection_peel<S: EvalSemantics>(
         // #6527: or `add`, `min` or `max` of an array of computed numbers.
         .or_else(|| eval_owned_number_fold::<S>(first, input))
         // #6539: or `map(body)` of one, which steps to the array of the answers.
-        .or_else(|| super::eval_generic::eval_owned_number_map::<S>(first, input));
+        .or_else(|| super::eval_generic::eval_owned_number_map::<S>(first, input))
+        // Leading single-value read doors (`sort`, `unique`, `reverse`, `sort_by`, `group_by`,
+        // `unique_by`, `min`/`max`/`min_by`/`max_by`, `flatten`, `to_entries`, `split`, `map`,
+        // `map_values`, `tojson`, `@fmt`, string interpolation, etc.) step cleanly to their owned
+        // output without hitting `owned_bridge`.
+        .or_else(|| eval_owned_read_door_stage::<S>(first, input));
+    // Leading `.[]` / `.[]?` on an owned array or object: stream each child straight into `rest`
+    // without serializing and re-indexing the container (e.g. `to_entries | .[] | ...`,
+    // `group_by(.k) | .[] | ...`, `split(",") | .[] | ...`).
+    if counted.is_none() && S::TAG == EvalTag::Jq && !rest.iter().any(needs_path_context) {
+        if let Some(items) = owned_stream_items(first, input) {
+            if items.all_leave() {
+                let mut tail = RestPipe::new(rest);
+                let mut flow = Flow::Exhausted;
+                let mut run_item = |item: &OwnedValue| -> bool {
+                    match tail.run_owned::<S>(item, optional, Reentry::REBUILT, sink) {
+                        Flow::Exhausted => true,
+                        other => {
+                            flow = other;
+                            false
+                        }
+                    }
+                };
+                match items {
+                    OwnedStream::Array(slice) => {
+                        slice.iter().all(&mut run_item);
+                    }
+                    OwnedStream::Object(map) => {
+                        map.values().all(&mut run_item);
+                    }
+                }
+                return Some(flow);
+            }
+        }
+    }
     if counted.is_none() && !is_peelable_head::<S>(first) {
         return None;
     }
@@ -21552,15 +21594,24 @@ fn projection_peel<S: EvalSemantics>(
     let mut child = child;
     let mut rest = rest;
     while let [next, tail @ ..] = skip_identity_stages(rest) {
-        let read = !tail.is_empty() && matches!(next, Expr::Field(_) | Expr::Index { .. });
-        let Some(Ok(Some(stepped))) = read
-            .then(|| eval_owned_navigation::<S>(next, &child, optional))
-            .flatten()
-        else {
+        if tail.is_empty() {
             break;
-        };
-        child = stepped;
-        rest = tail;
+        }
+        let next_unwrapped = unwrap_paren(next);
+        if matches!(next_unwrapped, Expr::Field(_) | Expr::Index { .. }) {
+            let Some(Ok(Some(stepped))) =
+                eval_owned_navigation::<S>(next_unwrapped, &child, optional)
+            else {
+                break;
+            };
+            child = stepped;
+            rest = tail;
+        } else if let Some(stepped) = eval_owned_read_door_stage::<S>(next_unwrapped, &child) {
+            child = stepped;
+            rest = tail;
+        } else {
+            break;
+        }
     }
     Some(RestPipe::new(rest).run_owned::<S>(&child, optional, Reentry::REBUILT, sink))
 }
@@ -22161,13 +22212,21 @@ pub(crate) fn owned_container_key_builtin<S: EvalSemantics>(
 /// (#8325), and so does any input under an embed table, whose entries may hold a node a binding
 /// tracks (#7132).
 fn eval_owned_array_entries_door<S: EvalSemantics>(input: &OwnedValue) -> Option<OwnedValue> {
-    if S::TAG != EvalTag::Jq
-        || !matches!(input, OwnedValue::Array(_))
-        || super::eval_generic::embed_table_active()
-    {
+    if S::TAG != EvalTag::Jq || super::eval_generic::embed_table_active() {
         return None;
     }
-    owned_to_entries(input)
+    match input {
+        OwnedValue::Array(items) if items.iter().all(owned_door_answer_leaves) => {
+            owned_to_entries(input)
+        }
+        OwnedValue::Object(fields)
+            if fields.len() == fields.occurrences().count()
+                && fields.values().all(owned_door_answer_leaves) =>
+        {
+            owned_to_entries(input)
+        }
+        _ => None,
+    }
 }
 
 /// `to_entries` over an owned object or array, each value cloned into its
@@ -32935,7 +32994,9 @@ fn flatten_owned<S: EvalSemantics>(
     items: Vec<OwnedValue>,
     depth: OwnedValue,
 ) -> Result<Vec<OwnedValue>, EvalError> {
-    flatten_owned_at_depth::<S>(items, depth, 0)
+    let mut out = vec_with_capacity(items.len());
+    flatten_owned_into::<S>(&items, &depth, 0, &mut out)?;
+    Ok(out)
 }
 
 /// `depth` (the *remaining flatten levels* the caller asked for, e.g. from
@@ -32946,38 +33007,65 @@ fn flatten_owned<S: EvalSemantics>(
 /// its own on how deep the *array's own structure* (not the flatten
 /// count) can be walked before that termination kicks in. Panics past
 /// [`MAX_VALUE_TREE_DEPTH`](super::value::MAX_VALUE_TREE_DEPTH) levels of
-/// `tree_depth` (#1017) -- currently only reachable at a `tree_depth`
-/// this deep via a value already capped there by an upstream guard
-/// (#1005's `to_owned_lossy`/reindex-bridge), so this is defense-in-depth
-/// against that invariant changing, not a currently-live independent
-/// crash path.
-fn flatten_owned_at_depth<S: EvalSemantics>(
-    items: Vec<OwnedValue>,
-    depth: OwnedValue,
+/// `tree_depth` (#1017).
+///
+/// Appends directly into a single output `Vec` (`out`) rather than allocating
+/// an intermediate `Vec` per nested array.
+fn flatten_owned_into<S: EvalSemantics>(
+    items: &[OwnedValue],
+    depth: &OwnedValue,
     tree_depth: usize,
-) -> Result<Vec<OwnedValue>, EvalError> {
+    out: &mut Vec<OwnedValue>,
+) -> Result<(), EvalError> {
     assert_value_tree_depth(tree_depth);
 
-    let mut result = Vec::new();
+    match depth {
+        OwnedValue::Int(d) if *d < 0 => {
+            // Unbounded flatten (0-arg `flatten`): `$x - 1` never reaches `0`.
+            for item in items {
+                match item {
+                    OwnedValue::Array(inner) => {
+                        flatten_owned_into::<S>(inner, depth, tree_depth + 1, out)?;
+                    }
+                    other => out.push(other.clone()),
+                }
+            }
+            return Ok(());
+        }
+        OwnedValue::Int(0) => {
+            out.extend_from_slice(items);
+            return Ok(());
+        }
+        OwnedValue::Int(d) => {
+            let next = OwnedValue::Int(*d - 1);
+            for item in items {
+                match item {
+                    OwnedValue::Array(inner) => {
+                        flatten_owned_into::<S>(inner, &next, tree_depth + 1, out)?;
+                    }
+                    other => out.push(other.clone()),
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let zero = definition_zero_for::<S>(depth);
     for item in items {
         match item {
             // #6993: jq's `0` is a literal, so a depth of `1e-1000` is not it; its `$x - 1` is a
             // computed `-1`, which is never `0` either, so that depth flattens every level.
             OwnedValue::Array(inner)
-                if compare_values::<S>(&depth, &definition_zero_for::<S>(&depth))
-                    != core::cmp::Ordering::Equal =>
+                if compare_values::<S>(depth, &zero) != core::cmp::Ordering::Equal =>
             {
                 let next_depth = arith_sub::<S>(depth.clone(), OwnedValue::Int(1))?;
-                result.extend(flatten_owned_at_depth::<S>(
-                    inner.into_vec(),
-                    next_depth,
-                    tree_depth + 1,
-                )?);
+                flatten_owned_into::<S>(inner, &next_depth, tree_depth + 1, out)?;
             }
-            other => result.push(other),
+            other => out.push(other.clone()),
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 /// Builtin: flatten(depth) - flatten to specific depth
@@ -101191,8 +101279,37 @@ fn eval_owned_read_door_stage<S: EvalSemantics>(
                 _ => None,
             }
         }
-        // #8468: `to_entries` of an owned array.
+        // #8468: `to_entries` of an owned array or unique-key object.
         Expr::Builtin(Builtin::ToEntries) => eval_owned_array_entries_door::<S>(input),
+        // General jq-mode owned doors (out-of-line so the common miss pays one match arm).
+        Expr::Builtin(
+            Builtin::Sort
+            | Builtin::Unique
+            | Builtin::Reverse
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::SortBy(_)
+            | Builtin::UniqueBy(_)
+            | Builtin::GroupBy(_)
+            | Builtin::MinBy(_)
+            | Builtin::MaxBy(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_)
+            | Builtin::ToJson
+            | Builtin::Abs
+            | Builtin::ToNumber
+            | Builtin::Explode
+            | Builtin::Split(_)
+            | Builtin::BSearch(_)
+            | Builtin::Map(_)
+            | Builtin::MapValues(_),
+        )
+        | Expr::StringInterpolation(_)
+        | Expr::Format(_)
+            if S::TAG == EvalTag::Jq =>
+        {
+            eval_owned_jq_builtin_door::<S>(shape, input)
+        }
         _ => None,
     };
     read
@@ -101205,6 +101322,555 @@ fn eval_owned_read_door_stage<S: EvalSemantics>(
                 _ => None,
             },
         )
+}
+
+/// Out-of-line jq-mode owned doors for high-frequency container, transformation, and formatting
+/// stages (`sort`, `unique`, `reverse`, `min`/`max`, `*_by`, `flatten`, `tojson`, `abs`,
+/// `tonumber`, `explode`, `split`, `bsearch`, `map`, `map_values`, `@fmt`, and string
+/// interpolation). Any error, fan-out, unsupported type, embed-table hit, or `|Int| > 2^53`
+/// leaf declines cleanly (`None`) so the reindex bridge keeps jq's exact diagnostics and rules.
+#[inline(never)]
+fn eval_owned_jq_builtin_door<S: EvalSemantics>(
+    shape: &Expr,
+    input: &OwnedValue,
+) -> Option<OwnedValue> {
+    if S::TAG != EvalTag::Jq {
+        return None;
+    }
+    match shape {
+        Expr::Builtin(Builtin::ToJson) => {
+            if !owned_tree_ints_safe(input) {
+                return None;
+            }
+            Some(OwnedValue::String(owned_value_to_json::<S>(input).into()))
+        }
+        Expr::Format(
+            fmt @ (FormatType::Text
+            | FormatType::Json
+            | FormatType::Uri
+            | FormatType::Csv
+            | FormatType::Tsv
+            | FormatType::Base64
+            | FormatType::Base64d
+            | FormatType::Html
+            | FormatType::Sh
+            | FormatType::Urid),
+        ) => {
+            if !owned_tree_ints_safe(input) {
+                return None;
+            }
+            format_owned::<S>(fmt, input, false)
+                .ok()
+                .map(|s| OwnedValue::String(s.into()))
+        }
+        Expr::StringInterpolation(parts) => eval_owned_string_interpolation_door::<S>(parts, input),
+        Expr::Builtin(Builtin::Abs) => match input {
+            OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
+                if !owned_door_answer_leaves(input) {
+                    return None;
+                }
+                let sorts_below_zero =
+                    apply_compare_op::<S>(CompareOp::Lt, input, &definition_zero_for::<S>(input));
+                let result = if sorts_below_zero {
+                    arith_negate::<S>(input.clone()).ok()?
+                } else {
+                    input.clone()
+                };
+                owned_door_answer_may_leave(result)
+            }
+            _ => None,
+        },
+        Expr::Builtin(Builtin::ToNumber) => match input {
+            OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
+                owned_door_answer_may_leave(input.clone())
+            }
+            OwnedValue::String(s) => {
+                let parsed = tonumber_from_str(s, false).ok()?;
+                owned_door_answer_may_leave(parsed)
+            }
+            _ => None,
+        },
+        Expr::Builtin(Builtin::Explode) => match input {
+            OwnedValue::String(s) => {
+                let mut out = vec_with_capacity(s.len());
+                for c in s.chars() {
+                    out.push(OwnedValue::Int(c as i64));
+                }
+                Some(OwnedValue::array_from(out))
+            }
+            _ => None,
+        },
+        Expr::Builtin(Builtin::Split(sep_expr)) => match input {
+            OwnedValue::String(text) => {
+                let sep_val = eval_owned_single_arg::<S>(sep_expr, input)?;
+                let OwnedValue::String(sep) = sep_val else {
+                    return None;
+                };
+                Some(OwnedValue::array_from(split_string(text, &sep)))
+            }
+            _ => None,
+        },
+        Expr::Builtin(Builtin::BSearch(target_expr)) => {
+            let OwnedValue::Array(elements) = input else {
+                return None;
+            };
+            let target = eval_owned_single_arg::<S>(target_expr, input)?;
+            if !owned_door_answer_leaves(&target) || !elements.iter().all(owned_door_answer_leaves)
+            {
+                return None;
+            }
+            Some(OwnedValue::Int(bsearch_owned_slice::<S>(elements, &target)))
+        }
+        Expr::Builtin(Builtin::Sort) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let OwnedValue::Array(items) = input else {
+                return None;
+            };
+            if !items.iter().all(owned_door_answer_leaves) {
+                return None;
+            }
+            let mut out = items.to_vec();
+            sort_owned_values_jq::<S>(&mut out);
+            Some(OwnedValue::array_from(out))
+        }
+        Expr::Builtin(Builtin::Unique) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let OwnedValue::Array(items) = input else {
+                return None;
+            };
+            if !items.iter().all(owned_door_answer_leaves) {
+                return None;
+            }
+            let mut out = items.to_vec();
+            sort_owned_values_jq::<S>(&mut out);
+            out.dedup_by(|a, b| owned_value_eq::<S>(a, b));
+            Some(OwnedValue::array_from(out))
+        }
+        Expr::Builtin(Builtin::Reverse) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let OwnedValue::Array(items) = input else {
+                return None;
+            };
+            if !items.iter().all(owned_door_answer_leaves) {
+                return None;
+            }
+            let out: Vec<OwnedValue> = items.iter().rev().cloned().collect();
+            Some(OwnedValue::array_from(out))
+        }
+        Expr::Builtin(b @ (Builtin::Min | Builtin::Max)) => {
+            if super::eval_generic::embed_table_active() {
+                return None;
+            }
+            let OwnedValue::Array(items) = input else {
+                return None;
+            };
+            if items.is_empty() {
+                return Some(OwnedValue::Null);
+            }
+            if !items.iter().all(owned_door_answer_leaves) {
+                return None;
+            }
+            let winner = if matches!(b, Builtin::Min) {
+                jq_min_by(items.iter(), |a, b| compare_values::<S>(a, b))
+            } else {
+                jq_max_by(items.iter(), |a, b| compare_values::<S>(a, b))
+            };
+            Some(winner.cloned().unwrap_or(OwnedValue::Null))
+        }
+        Expr::Builtin(Builtin::SortBy(f)) => {
+            eval_owned_by_key_door::<S>(OwnedByKeyOp::Sort, f, input)
+        }
+        Expr::Builtin(Builtin::UniqueBy(f)) => {
+            eval_owned_by_key_door::<S>(OwnedByKeyOp::Unique, f, input)
+        }
+        Expr::Builtin(Builtin::GroupBy(f)) => {
+            eval_owned_by_key_door::<S>(OwnedByKeyOp::Group, f, input)
+        }
+        Expr::Builtin(Builtin::MinBy(f)) => {
+            eval_owned_by_key_door::<S>(OwnedByKeyOp::Min, f, input)
+        }
+        Expr::Builtin(Builtin::MaxBy(f)) => {
+            eval_owned_by_key_door::<S>(OwnedByKeyOp::Max, f, input)
+        }
+        Expr::Builtin(Builtin::Flatten) => eval_owned_flatten_door::<S>(None, input),
+        Expr::Builtin(Builtin::FlattenDepth(depth_expr)) => {
+            eval_owned_flatten_door::<S>(Some(depth_expr), input)
+        }
+        Expr::Builtin(Builtin::Map(body)) => eval_owned_map_door::<S>(body, input),
+        Expr::Builtin(Builtin::MapValues(body)) => eval_owned_map_values_door::<S>(body, input),
+        _ => None,
+    }
+}
+
+/// Checks that no `OwnedValue::Int` leaf exceeds `2^53` (matching `owned_door_answer_leaves`
+/// for text-rendering doors like `tojson` and `@fmt` where the reindex bridge widens integers
+/// above `2^53` via JSON re-parse). Bounded by a small node budget so huge trees bail fast.
+fn owned_tree_ints_safe(value: &OwnedValue) -> bool {
+    fn walk(value: &OwnedValue, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match value {
+            OwnedValue::Int(n) => n.unsigned_abs() <= 1 << 53,
+            OwnedValue::Array(items) => items.iter().all(|v| walk(v, budget)),
+            OwnedValue::Object(fields) => fields.values().all(|v| walk(v, budget)),
+            _ => true,
+        }
+    }
+    let mut budget = 65_536;
+    walk(value, &mut budget)
+}
+
+/// Evaluate a single-output argument expression over `input` using only owned doors (no bridge).
+fn eval_owned_single_arg<S: EvalSemantics>(arg: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+    if let Expr::Literal(lit) = unwrap_paren(arg) {
+        return Some(literal_to_owned(lit));
+    }
+    if let Some(v) = eval_owned_value_doors::<S>(arg, input) {
+        return Some(v);
+    }
+    if let Some(v) = eval_owned_closed::<S>(arg) {
+        return Some(v);
+    }
+    let mut single: Option<OwnedValue> = None;
+    let mut count = 0usize;
+    let flow = eval_each_owned_answered::<S>(arg, input, false, Reentry::REBUILT, &mut |v| {
+        count += 1;
+        if count == 1 {
+            single = Some(v);
+            Demand::Continue
+        } else {
+            Demand::Stop
+        }
+    })?;
+    if matches!(flow, Flow::Exhausted) && count == 1 {
+        single
+    } else {
+        None
+    }
+}
+
+/// Exact jq `bsearch` over an already-owned slice (matching `bsearch_one_target` including
+/// the 1-element NaN comparator order #3414 and `floor((lo + hi) / 2)` probe sequence).
+fn bsearch_owned_slice<S: EvalSemantics>(elements: &[OwnedValue], x: &OwnedValue) -> i64 {
+    if elements.len() == 1 {
+        if jq_identical::<S>(&elements[0], x) {
+            return 0;
+        }
+        return match compare_values::<S>(x, &elements[0]) {
+            core::cmp::Ordering::Equal => 0,
+            core::cmp::Ordering::Less => -1,
+            core::cmp::Ordering::Greater => -2,
+        };
+    }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = elements.len() as i64 - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if jq_identical::<S>(&elements[mid as usize], x) {
+            return mid;
+        }
+        match compare_values::<S>(&elements[mid as usize], x) {
+            core::cmp::Ordering::Equal => return mid,
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid - 1,
+        }
+    }
+    -2 - hi
+}
+
+fn eval_owned_string_interpolation_door<S: EvalSemantics>(
+    parts: &[StringPart],
+    input: &OwnedValue,
+) -> Option<OwnedValue> {
+    if parts
+        .iter()
+        .any(|part| matches!(part, StringPart::Expr(slot) if generator_runs_depth_first::<S>(slot)))
+    {
+        return None;
+    }
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            StringPart::Literal(s) => out.push_str(s),
+            StringPart::Expr(expr) => {
+                let val = eval_owned_single_arg::<S>(expr, input)?;
+                if !owned_tree_ints_safe(&val) {
+                    return None;
+                }
+                match &val {
+                    OwnedValue::String(s) => out.push_str(s),
+                    _ => out.push_str(&owned_to_string::<S>(&val)),
+                }
+            }
+        }
+    }
+    Some(OwnedValue::String(out.into()))
+}
+
+enum OwnedByKeyOp {
+    Sort,
+    Unique,
+    Group,
+    Min,
+    Max,
+}
+
+fn eval_owned_by_key_door<S: EvalSemantics>(
+    op: OwnedByKeyOp,
+    f: &Expr,
+    input: &OwnedValue,
+) -> Option<OwnedValue> {
+    if super::eval_generic::embed_table_active() {
+        return None;
+    }
+    let OwnedValue::Array(items) = input else {
+        return None;
+    };
+    if items.is_empty() {
+        return Some(match op {
+            OwnedByKeyOp::Min | OwnedByKeyOp::Max => OwnedValue::Null,
+            OwnedByKeyOp::Sort | OwnedByKeyOp::Unique | OwnedByKeyOp::Group => {
+                OwnedValue::array_from(Vec::new())
+            }
+        });
+    }
+    if !items.iter().all(owned_door_answer_leaves) {
+        return None;
+    }
+    let _scope = by_key_scope::<S>();
+
+    // MinBy / MaxBy: single-pass O(1) extra memory (clone only the winning element).
+    if matches!(op, OwnedByKeyOp::Min | OwnedByKeyOp::Max) {
+        let is_min = matches!(op, OwnedByKeyOp::Min);
+        let mut best_key: Option<Vec<OwnedValue>> = None;
+        let mut best_item: Option<&OwnedValue> = None;
+        for item in items {
+            let mut key = vec_with_capacity(1);
+            let flow = eval_each_owned_answered::<S>(f, item, false, Reentry::REBUILT, &mut |v| {
+                key.push(v);
+                Demand::Continue
+            })?;
+            if !matches!(flow, Flow::Exhausted) {
+                return None;
+            }
+            match &best_key {
+                None => {
+                    best_key = Some(key);
+                    best_item = Some(item);
+                }
+                Some(held_key) => {
+                    let ord = compare_key_arrays::<S>(&key, held_key);
+                    let replace = if is_min {
+                        ord == core::cmp::Ordering::Less
+                    } else {
+                        ord != core::cmp::Ordering::Less
+                    };
+                    if replace {
+                        best_key = Some(key);
+                        best_item = Some(item);
+                    }
+                }
+            }
+        }
+        return Some(best_item.cloned().unwrap_or(OwnedValue::Null));
+    }
+
+    let mut keyed: Vec<(Vec<OwnedValue>, OwnedValue)> = vec_with_capacity(items.len());
+    for item in items {
+        let mut key = vec_with_capacity(1);
+        let flow = eval_each_owned_answered::<S>(f, item, false, Reentry::REBUILT, &mut |v| {
+            key.push(v);
+            Demand::Continue
+        })?;
+        if !matches!(flow, Flow::Exhausted) {
+            return None;
+        }
+        keyed.push((key, item.clone()));
+    }
+
+    sort_by_owned_key_jq::<S, _>(
+        &mut keyed,
+        |(key, _)| key.as_slice(),
+        |(a, _), (b, _)| compare_key_arrays::<S>(a, b),
+    );
+
+    match op {
+        OwnedByKeyOp::Sort => Some(OwnedValue::array_from(
+            keyed.into_iter().map(|(_, v)| v).collect(),
+        )),
+        OwnedByKeyOp::Unique => {
+            keyed.dedup_by(|(ka, _), (kb, _)| {
+                ka.len() == kb.len()
+                    && ka
+                        .iter()
+                        .zip(kb.iter())
+                        .all(|(x, y)| owned_value_eq::<S>(x, y))
+            });
+            Some(OwnedValue::array_from(
+                keyed.into_iter().map(|(_, v)| v).collect(),
+            ))
+        }
+        OwnedByKeyOp::Group => {
+            let mut groups: Vec<OwnedValue> = Vec::new();
+            let mut current_group: Vec<OwnedValue> = Vec::new();
+            let mut current_key: Option<Vec<OwnedValue>> = None;
+            for (key, item) in keyed {
+                let same = current_key.as_ref().is_some_and(|prev| {
+                    prev.len() == key.len()
+                        && prev
+                            .iter()
+                            .zip(key.iter())
+                            .all(|(x, y)| owned_value_eq::<S>(x, y))
+                });
+                if same {
+                    current_group.push(item);
+                } else {
+                    if !current_group.is_empty() {
+                        groups.push(OwnedValue::array_from(core::mem::take(&mut current_group)));
+                    }
+                    current_key = Some(key);
+                    current_group.push(item);
+                }
+            }
+            if !current_group.is_empty() {
+                groups.push(OwnedValue::array_from(current_group));
+            }
+            Some(OwnedValue::array_from(groups))
+        }
+        OwnedByKeyOp::Min | OwnedByKeyOp::Max => unreachable!(),
+    }
+}
+
+fn eval_owned_flatten_door<S: EvalSemantics>(
+    depth_expr: Option<&Expr>,
+    input: &OwnedValue,
+) -> Option<OwnedValue> {
+    if super::eval_generic::embed_table_active() {
+        return None;
+    }
+    let OwnedValue::Array(items) = input else {
+        return None;
+    };
+    let depth = match depth_expr {
+        None => OwnedValue::Int(-1),
+        Some(expr) => {
+            let d = eval_owned_single_arg::<S>(expr, input)?;
+            if compare_values::<S>(&d, &definition_zero_for::<S>(&d)) == core::cmp::Ordering::Less {
+                return None;
+            }
+            d
+        }
+    };
+    let mut out = vec_with_capacity(items.len());
+    flatten_owned_into::<S>(items, &depth, 0, &mut out).ok()?;
+    if !out.iter().all(owned_door_answer_leaves) {
+        return None;
+    }
+    Some(OwnedValue::array_from(out))
+}
+
+fn eval_owned_map_door<S: EvalSemantics>(body: &Expr, input: &OwnedValue) -> Option<OwnedValue> {
+    if super::eval_generic::embed_table_active() {
+        return None;
+    }
+    let mut out = match input {
+        OwnedValue::Array(items) => vec_with_capacity(items.len()),
+        OwnedValue::Object(fields) if fields.len() == fields.occurrences().count() => {
+            vec_with_capacity(fields.len())
+        }
+        _ => return None,
+    };
+    let mut safe = true;
+    let mut run_elem = |item: &OwnedValue| -> bool {
+        let Some(flow) =
+            eval_each_owned_answered::<S>(body, item, false, Reentry::REBUILT, &mut |v| {
+                if !owned_door_answer_leaves(&v) {
+                    safe = false;
+                    return Demand::Stop;
+                }
+                out.push(v);
+                Demand::Continue
+            })
+        else {
+            return false;
+        };
+        safe && matches!(flow, Flow::Exhausted)
+    };
+    let ok = match input {
+        OwnedValue::Array(items) => items.iter().all(&mut run_elem),
+        OwnedValue::Object(fields) => fields.values().all(&mut run_elem),
+        _ => unreachable!(),
+    };
+    ok.then(|| OwnedValue::array_from(out))
+}
+
+fn eval_owned_map_values_door<S: EvalSemantics>(
+    body: &Expr,
+    input: &OwnedValue,
+) -> Option<OwnedValue> {
+    if super::eval_generic::embed_table_active()
+        || has_pattern_alternatives(body)
+        || generator_runs_depth_first::<S>(body)
+    {
+        return None;
+    }
+    match input {
+        OwnedValue::Array(items) => {
+            let mut out = vec_with_capacity(items.len());
+            for item in items {
+                let mut first: Option<OwnedValue> = None;
+                let flow =
+                    eval_each_owned_answered::<S>(body, item, false, Reentry::REBUILT, &mut |v| {
+                        if first.is_none() {
+                            first = Some(v);
+                        }
+                        Demand::Continue
+                    })?;
+                if !matches!(flow, Flow::Exhausted) {
+                    return None;
+                }
+                if let Some(v) = first {
+                    if !owned_door_answer_leaves(&v) {
+                        return None;
+                    }
+                    out.push(v);
+                }
+            }
+            Some(OwnedValue::array_from(out))
+        }
+        OwnedValue::Object(fields) if fields.len() == fields.occurrences().count() => {
+            let mut out = FieldMap::with_capacity(fields.len());
+            for (k, item) in fields {
+                let mut first: Option<OwnedValue> = None;
+                let flow =
+                    eval_each_owned_answered::<S>(body, item, false, Reentry::REBUILT, &mut |v| {
+                        if first.is_none() {
+                            first = Some(v);
+                        }
+                        Demand::Continue
+                    })?;
+                if !matches!(flow, Flow::Exhausted) {
+                    return None;
+                }
+                if let Some(v) = first {
+                    if !owned_door_answer_leaves(&v) {
+                        return None;
+                    }
+                    out.insert(k.clone(), v);
+                }
+            }
+            Some(OwnedValue::Object(out.into()))
+        }
+        _ => None,
+    }
 }
 
 /// [`eval_owned_value_doors`]'s compositions of its lone stages: a pipe, an `as`-bound count, an `if`.
@@ -101558,6 +102224,9 @@ fn owned_many_door_shape(expr: &Expr) -> Option<&Expr> {
     matches!(
         shape,
         Expr::Comma(_)
+            | Expr::Iterate
+            | Expr::Optional(_)
+            | Expr::Try { catch: None, .. }
             | Expr::FirstExpr(_)
             | Expr::LastExpr(_)
             | Expr::NthExpr { .. }
@@ -101570,6 +102239,14 @@ fn owned_many_door_shape(expr: &Expr) -> Option<&Expr> {
             )
     )
     .then_some(shape)
+    .filter(|s| {
+        !matches!(s, Expr::Optional(_) | Expr::Try { catch: None, .. })
+            || matches!(
+                s,
+                Expr::Optional(inner) | Expr::Try { expr: inner, catch: None }
+                    if matches!(unwrap_paren(inner), Expr::Iterate)
+            )
+    })
 }
 
 /// [`eval_owned_many_doors`]' body, for a shape it has already tested.
@@ -101580,6 +102257,18 @@ fn eval_owned_many_doors_answer<S: EvalSemantics>(
 ) -> Option<Vec<OwnedValue>> {
     let leave = |value: &OwnedValue| owned_door_answer_may_leave(value.clone());
     match shape {
+        Expr::Iterate | Expr::Optional(_) | Expr::Try { catch: None, .. } => {
+            let items = owned_stream_items(shape, input)?;
+            if !items.all_leave() {
+                return None;
+            }
+            let mut out = vec_with_capacity(items.len());
+            items.emit(|v| {
+                out.push(v);
+                Demand::Continue
+            });
+            Some(out)
+        }
         Expr::Comma(branches) => {
             let mut out = Vec::new();
             for branch in branches {
@@ -101680,6 +102369,15 @@ fn eval_owned_many_doors_flow_answer<S: EvalSemantics>(
     input: &OwnedValue,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Option<Flow> {
+    if let Some(items) = owned_stream_items(shape, input) {
+        if !items.all_leave() {
+            return None;
+        }
+        return Some(match items.emit(&mut *sink) {
+            Demand::Continue => Flow::Exhausted,
+            Demand::Stop => Flow::Stopped { pending: None },
+        });
+    }
     let Expr::Comma(branches) = shape else {
         return Some(owned_values_flow(
             eval_owned_many_doors_answer::<S>(shape, input)?,
@@ -101711,6 +102409,12 @@ fn owned_comma_part<'v, S: EvalSemantics>(
     branch: &Expr,
     input: &'v OwnedValue,
 ) -> Option<OwnedCommaPart<'v>> {
+    // #7935: `.[]` and `.[]?` as a branch (`.[], .`) yield the container's own children lazily
+    // without collecting into a `Vec` first. Checked ahead of `eval_owned_many_doors` so a comma
+    // branch streams directly through `OwnedCommaPart::Items`.
+    if let Some(items) = owned_stream_items(branch, input) {
+        return items.all_leave().then_some(OwnedCommaPart::Items(items));
+    }
     if let Some(values) = eval_owned_many_doors::<S>(branch, input) {
         return Some(OwnedCommaPart::Values(values));
     }
@@ -101718,15 +102422,7 @@ fn owned_comma_part<'v, S: EvalSemantics>(
     if owned_many_door_shape(branch).is_some() {
         return None;
     }
-    // #7935: `.[]` and `.[]?` as a branch (`.[], .`) yield the container's own children, each still
-    // sharing its storage. Without this the whole comma was written out and indexed, and a
-    // recursion that collects `.[], .` at every level wrote out a value whose text doubles per
-    // level. Every child is checked here, so the comma declines before it emits any.
-    match owned_stream_items(branch, input) {
-        Some(items) if items.all_leave() => Some(OwnedCommaPart::Items(items)),
-        Some(_) => None,
-        None => eval_owned_comma_branch::<S>(branch, input).map(OwnedCommaPart::One),
-    }
+    eval_owned_comma_branch::<S>(branch, input).map(OwnedCommaPart::One)
 }
 
 /// A branch [`owned_comma_part`] answered: one value, a stream door's values, or the children of
@@ -174718,21 +175414,24 @@ mod tests {
             }
         }
         assert!(taken > 50, "the matrix must reach the door: {taken}");
-        // #8468: `keys_unsorted` of an array is its `keys`, answered as the bridge answers it; of
-        // anything else (an object's order and duplicate keys among it) it is the bridge's.
+        // #8468 + R2-4A: `keys_unsorted` of an array or unique-key object is answered directly in
+        // jq mode, matching the bridge; duplicate-key objects (#8325) and non-containers stay the
+        // bridge's.
         let expr = parse("keys_unsorted").unwrap();
-        let mut arrays = 0;
+        let mut containers = 0;
         for value in &values {
             let door = eval_owned_container_key_door::<JqSemantics>(&expr, value);
+            let eligible = match value {
+                OwnedValue::Array(_) => true,
+                OwnedValue::Object(f) => f.len() == f.occurrences().count(),
+                _ => false,
+            };
             let Some(door) = door else {
-                assert!(
-                    !matches!(value, OwnedValue::Array(_)),
-                    "keys_unsorted on {value:?} declined"
-                );
+                assert!(!eligible, "keys_unsorted on {value:?} declined");
                 continue;
             };
-            assert!(matches!(value, OwnedValue::Array(_)), "{value:?}");
-            arrays += 1;
+            assert!(eligible, "{value:?}");
+            containers += 1;
             let bridge = normalize(eval_owned_input_bridge::<Vec<u64>, JqSemantics>(
                 &expr, value, false,
             ));
@@ -174746,7 +175445,97 @@ mod tests {
                 "yq mode must keep its own `keys_unsorted`"
             );
         }
-        assert!(arrays > 1, "no array reached the door");
+        assert!(containers > 2, "no containers reached the door");
+    }
+
+    #[test]
+    fn eval_owned_jq_builtin_doors_agree_with_bridge() {
+        const SOURCES: &[&str] = &[
+            "sort",
+            "unique",
+            "reverse",
+            "min",
+            "max",
+            "sort_by(.)",
+            "unique_by(.)",
+            "group_by(.)",
+            "min_by(.)",
+            "max_by(.)",
+            "flatten",
+            "flatten(0)",
+            "flatten(1)",
+            "flatten(2)",
+            "to_entries",
+            "keys_unsorted",
+            "tojson",
+            "abs",
+            "tonumber",
+            "explode",
+            "split(\",\")",
+            "split(\"\")",
+            "bsearch(2)",
+            "bsearch(99)",
+            "map(. + 1)",
+            "map(select(. != null))",
+            "map_values(select(. != null))",
+            "@json",
+            "@text",
+            "@uri",
+            "@base64",
+            "@csv",
+            "\"v=\\(.)\"",
+            "sort | reverse | .[:2]",
+            "to_entries | map(.key)",
+            "group_by(.) | map(length)",
+            "flatten(1) | sort | unique",
+        ];
+        let mut values = value_door_matrix_7132();
+        values.push(OwnedValue::array_from(vec![
+            OwnedValue::array_from(vec![OwnedValue::Int(3), OwnedValue::Int(1)]),
+            OwnedValue::array_from(vec![OwnedValue::Int(2)]),
+        ]));
+        values.push(OwnedValue::String("a,b,c".into()));
+        values.push(OwnedValue::String("42".into()));
+        values.push(OwnedValue::Int(-7));
+        let mut answered = 0;
+        for value in &values {
+            for src in SOURCES {
+                let expr = parse(src).unwrap();
+                if let Some(fast) = eval_owned_value_doors::<JqSemantics>(&expr, value) {
+                    answered += 1;
+                    let bridge = debug_normalize(eval_owned_input_bridge::<Vec<u64>, JqSemantics>(
+                        &expr, value, false,
+                    ));
+                    let fast = debug_normalize(QueryResult::<Vec<u64>>::Owned(fast));
+                    assert_eq!(fast, bridge, "jq mode: {src:?} on {value:?}");
+                }
+            }
+        }
+        assert!(answered > 80, "matrix must reach new jq doors: {answered}");
+        // Multi-stage pipe peeling over `.[]` and new doors.
+        let obj = OwnedValue::object_from([
+            ("b".to_string(), OwnedValue::Int(2)),
+            ("a".to_string(), OwnedValue::Int(1)),
+        ]);
+        for src in [
+            "to_entries | .[] | \"\\(.key)=\\(.value)\"",
+            "to_entries | sort_by(.key) | .[] | .value",
+            "keys_unsorted | .[]",
+        ] {
+            let expr = parse(src).unwrap();
+            let mut fast_out = Vec::new();
+            let flow =
+                eval_each_owned::<JqSemantics>(&expr, &obj, false, Reentry::REBUILT, &mut |v| {
+                    fast_out.push(v);
+                    Demand::Continue
+                });
+            assert!(matches!(flow, Flow::Exhausted), "{src}");
+            let bridge = debug_normalize(eval_owned_input_bridge::<Vec<u64>, JqSemantics>(
+                &expr, &obj, false,
+            ));
+            let fast = debug_normalize(owned_vec_to_result::<Vec<u64>>(fast_out));
+            assert_eq!(fast, bridge, "{src}");
+        }
     }
 
     /// #6620: a repeated key reads as jq reads it (the last value wins, one key) through the comma
@@ -189182,8 +189971,8 @@ mod tests {
         };
         let constant = r#"try .[] catch "c""#;
         // #5675: `("c" | .)` never reads its input, so it is answered as a closed expression and
-        // pays no re-index either. The contrast is the same value behind stages no door answers.
-        let evaluated = r#"try .[] catch ("c" | explode | implode)"#;
+        // pays no re-index either. The contrast is the same value behind a stage no door answers.
+        let evaluated = r#"try .[] catch ("c" | indices("z") | "c")"#;
         assert_eq!(
             reindexes(&|| drop(pulled::<JqSemantics>(b"5", constant))),
             0
@@ -189196,7 +189985,7 @@ mod tests {
         assert!(reindexes(&|| drop(pushed::<JqSemantics>(b"5", evaluated, usize::MAX))) > 0);
         // #4280: the same for a `path(.[])` body.
         let constant = r#"try path(.[]) catch "c""#;
-        let evaluated = r#"try path(.[]) catch ("c" | explode | implode)"#;
+        let evaluated = r#"try path(.[]) catch ("c" | indices("z") | "c")"#;
         assert_eq!(
             reindexes(&|| drop(pulled::<JqSemantics>(b"5", constant))),
             0

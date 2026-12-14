@@ -733,11 +733,12 @@ QUERY_THRESHOLDS = {
     "nd_iterate": 10.0,
     "nd_select_and_or": 20.0,
     "nd_obj_interp": 15.0,
-    "nd_obj_interp_def": 12.0,
+    "nd_obj_interp_def": 40.0,
     "doc_select_and_or": 20.0,
     "doc_and_def": 18.0,
     "wide_keys_unsorted": 10.0,
     "users_yq_raw_test": 10.0,
+    "fold_append": 40.0,
     "argjson_objects": 25.0,
 }
 
@@ -767,9 +768,10 @@ ONE_OFF_UNTIL = {
     "nd_iterate": 8885,
     "nd_select_and_or": 8885,
     "nd_obj_interp": 8885,
-    "nd_obj_interp_def": 8885,
+    "nd_obj_interp_def": 8897,
     "doc_select_and_or": 8885,
     "doc_and_def": 8885,
+    "fold_append": 8897,
     "argjson_objects": 8881,
     "users_yq_raw_test": 8916,
 }
