@@ -8443,15 +8443,26 @@ fn is_tree_merge_key(tree: &CommentTree) -> bool {
             .is_some_and(succinctly::yaml::is_merge_tag)
 }
 
-/// Declared anchor `(style, explicit_tag)` collected from the root `CommentTree` before any
-/// `explode` clears anchor declarations, so `owned_merge_source_tag` reports the target's actual
-/// YAML tag (`!!str`, `!foo`, etc.) when refusing a non-mapping alias under `"<<"` (#8740).
-type DeclaredAnchorMeta = IndexMap<String, (&'static str, Option<String>)>;
+/// Declared anchor metadata collected from the root `CommentTree` before any `explode` clears
+/// anchor declarations (#8740): `style` and `tag` let `owned_merge_source_tag` report the target's
+/// actual YAML tag (`!!str`, `!foo`, etc.) when refusing a non-mapping alias under `"<<"`, and
+/// `has_merge` tracks whether the anchor itself holds a `<<` merge (#8503).
+struct DeclaredAnchorInfo {
+    style: &'static str,
+    tag: Option<String>,
+    has_merge: bool,
+}
+
+type DeclaredAnchorMeta = IndexMap<String, DeclaredAnchorInfo>;
 
 fn collect_declared_anchors(tree: &CommentTree, out: &mut DeclaredAnchorMeta) {
     if let Some(name) = tree.declared_anchor() {
         out.entry(name.to_string())
-            .or_insert_with(|| (tree.style(), tree.meta().tag().map(str::to_string)));
+            .or_insert_with(|| DeclaredAnchorInfo {
+                style: tree.style(),
+                tag: tree.meta().tag().map(str::to_string),
+                has_merge: tree.meta().merge_record().is_some() || is_tree_merge_key(tree),
+            });
     }
     match tree {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
@@ -8477,14 +8488,14 @@ fn owned_merge_source_tag(
     if let Some(tag) = tree
         .meta()
         .tag()
-        .or_else(|| target.and_then(|(_, tag)| tag.as_deref()))
+        .or_else(|| target.and_then(|info| info.tag.as_deref()))
     {
         return succinctly::yaml::reported_tag(tag);
     }
     let style = if !tree.style().is_empty() {
         tree.style()
     } else {
-        target.map_or("", |(s, _)| *s)
+        target.map_or("", |info| info.style)
     };
     match value.canonical().as_ref() {
         OwnedValue::Null | OwnedValue::SpelledScalar(_, _) => "!!null".to_string(),
@@ -8654,14 +8665,14 @@ fn explode_default_merge_at_node(
     Ok(())
 }
 
-/// Whether any mapping in `(value, tree)` holds a non-`!!merge` `"<<"` key that yq's default JSON
-/// encoder expands or drops (#8740). Fast-path gate so documents without such keys avoid cloning.
+/// Whether any mapping in `(value, tree)` holds a `"<<"` key that yq's default JSON encoder may
+/// expand or drop (#8740, #8503). Fast-path gate so documents without such keys avoid cloning.
 fn has_non_merge_double_lt(value: &OwnedValue, tree: &CommentTree) -> bool {
     match value {
         OwnedValue::Object(map) => {
             if matches!(tree, CommentTree::Object(..))
                 && map.contains_key("<<")
-                && !is_tree_merge_key(tree)
+                && (!is_tree_merge_key(tree) || tree.meta().merge_record().is_some())
             {
                 return true;
             }
@@ -8676,8 +8687,32 @@ fn has_non_merge_double_lt(value: &OwnedValue, tree: &CommentTree) -> bool {
     }
 }
 
-/// Apply yq's default-mode JSON merge expansion to every mapping in `value` holding a non-`!!merge`
-/// `"<<"` key (#8740), mirroring `MergeView::JsonRendering` for owned results (writes, etc.).
+/// Whether `tree`'s `"<<"` entry should be expanded or dropped in owned default-mode `-o=json`:
+/// - Any non-`!!merge` `"<<"` key (`"<<": ...`, `'<<': ...`, `!!str <<: ...`) expands or drops by
+///   key text (#8740).
+/// - A `!!merge <<` entry copied from a merged source anchor that is itself declared in the same
+///   output document (e.g. `mid: &mid {<<: *base, r: 3}` then `a[0]: {<<: *mid, z: 9}`, #8503)
+///   also expands, matching yq's in-place explosion of `&mid` before `a[0]` merges it.
+fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchorMeta) -> bool {
+    if !matches!(tree, CommentTree::Object(..)) {
+        return false;
+    }
+    if !is_tree_merge_key(tree) {
+        return true;
+    }
+    tree.meta().merge_record().is_some_and(|record| {
+        record.slots.iter().any(|slot| match slot {
+            MergeSlotRecord::Merge(entry) => entry
+                .anchors
+                .iter()
+                .any(|a| anchors.get(a).is_some_and(|info| info.has_merge)),
+            MergeSlotRecord::Local(_) => false,
+        })
+    })
+}
+
+/// Apply yq's default-mode JSON merge expansion to every mapping in `value` holding an expandable
+/// `"<<"` key (#8740, #8503), mirroring `MergeView::JsonRendering` for owned results.
 fn explode_default_merges_for_json(
     value: &mut OwnedValue,
     tree: &CommentTree,
@@ -8685,7 +8720,7 @@ fn explode_default_merges_for_json(
 ) -> Result<(), EvalError> {
     match value {
         OwnedValue::Object(map) => {
-            if matches!(tree, CommentTree::Object(..)) && !is_tree_merge_key(tree) {
+            if should_expand_double_lt_for_json(tree, anchors) {
                 if let Some(merge_val) = map.get("<<") {
                     let merge_tree = tree.field("<<");
                     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
@@ -9167,7 +9202,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     if obj.has_shadows()
         || (record.spec_mode
             && obj.contains_key("<<")
-            && !(has_local_double_lt && !is_tree_merge_key(comments)))
+            && (!has_local_double_lt || is_tree_merge_key(comments)))
     {
         return MergeVerdict::Decline;
     }
@@ -9359,7 +9394,7 @@ fn compute_validated_folded_keys<'v, 'c>(
         folded_keys.push("<<".to_string());
     } else if obj.contains_key("<<")
         && !expected_merged.contains_key("<<")
-        && !(slot_local_set.contains("<<") && !is_tree_merge_key(comments))
+        && (!slot_local_set.contains("<<") || is_tree_merge_key(comments))
     {
         return MergeVerdict::Decline;
     }

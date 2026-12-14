@@ -7478,6 +7478,15 @@ fn yq_cursor_to_json_result<S: EvalSemantics, V: DocumentValue>(
         return None;
     }
     let c = cursor.filter(|c| c.may_have_merge_keys())?;
+    // Materialize once first so complex-key display collisions (#2519, #3467), depth limits, and
+    // scalar decode errors still raise identically to `to_owned_with_cursor` before streaming.
+    if let Err(e) = to_owned_cursor::<S, _>(c) {
+        return Some(if optional && !e.is_decode_failure() {
+            GenericResult::None
+        } else {
+            GenericResult::Error(e)
+        });
+    }
     let mut text = String::new();
     match c.stream_json(
         &mut text,
