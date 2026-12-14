@@ -2633,6 +2633,12 @@ pub type ObjectMap = ObjectMapOf<OwnedValue>;
 /// (every `jq`-mode value and every freshly synthesized container) pay zero
 /// heap allocation while keeping [`ArrayVec`] at 24 bytes, [`ObjectMap`] at
 /// 16 bytes, and [`OwnedValue`] at 32 bytes.
+///
+/// **Internal and unstable.** `pub` only so the `succinctly` binary crate can
+/// attach and read it; hidden from the docs, outside any semver promise, and
+/// expected to change shape (P2 may widen it to a per-element `ArraySource`
+/// behind the same 8-byte slot, ADR-0030).
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSource {
     /// Zero-based document index within the input stream (`di`).
@@ -2752,6 +2758,17 @@ fn clone_source_opt(src: &Option<alloc::rc::Rc<NodeSource>>) -> Option<alloc::rc
 /// `&mut [V]`); one that grows, shrinks or reorders the `Vec` itself goes
 /// through [`make_vec`](Self::make_vec). Only *construction* from a bare
 /// `Vec` needs `.into()` (or [`OwnedValue::array_from`]).
+///
+/// # Panics
+///
+/// The window's length is a `u32` (ADR-0030's carrier 2a, #7243), so an
+/// array of more than `u32::MAX` (4,294,967,295) elements cannot be
+/// represented: building one ([`From<Vec<V>>`](From), [`FromIterator`],
+/// [`from_slice`](Self::from_slice), ...) or growing one past it
+/// ([`push`](Self::push), [`Extend`], a [`make_vec`](Self::make_vec) loan
+/// that ends longer) panics with `array length exceeds u32::MAX`. That is
+/// 128 GiB of 32-byte values, the same ceiling [`FieldMap`] already asserts
+/// for field positions.
 pub struct ArrayOf<V: Teardown> {
     inner: ArrayInnerOf<V>,
     /// Index in `inner` of the window's first element.
@@ -2890,24 +2907,28 @@ impl<V: Teardown> ArrayOf<V> {
 
     /// Returns the source-document origin and optional presentation node handle
     /// attached to this array, if any (ADR-0030, #7243).
+    #[doc(hidden)]
     #[inline]
     pub fn source(&self) -> Option<&NodeSource> {
         self.src.as_deref()
     }
 
     /// Returns the shared `Rc` to this array's source handle, if any.
+    #[doc(hidden)]
     #[inline]
     pub fn source_rc(&self) -> Option<&alloc::rc::Rc<NodeSource>> {
         self.src.as_ref()
     }
 
     /// Attaches `src` to this array, replacing any previous source handle.
+    #[doc(hidden)]
     #[inline]
     pub fn set_source(&mut self, src: alloc::rc::Rc<NodeSource>) {
         *self.src = Some(src);
     }
 
     /// Attaches `src` to this array and returns it.
+    #[doc(hidden)]
     #[inline]
     pub fn with_source(mut self, src: alloc::rc::Rc<NodeSource>) -> Self {
         *self.src = Some(src);
@@ -2915,6 +2936,7 @@ impl<V: Teardown> ArrayOf<V> {
     }
 
     /// Drops any source handle attached to this array.
+    #[doc(hidden)]
     #[inline]
     pub fn clear_source(&mut self) {
         clear_source_opt(&mut self.src);
@@ -3035,17 +3057,25 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     ///
     /// The elements are shared either way; only the copy's spine is new.
     /// A whole-window slice keeps any attached [`NodeSource`]; a proper
-    /// sub-range or empty slice drops it because the slice is no longer the
-    /// same node (ADR-0030 Q5).
+    /// sub-range drops it because the slice is no longer the same node
+    /// (ADR-0030 Q5). The whole window wins over the empty-range rule: an
+    /// empty slice of an *empty* array is still a fresh `[]` (jq's
+    /// `jv_array()`), but it is the whole of the source node's value, so it
+    /// keeps the handle; an empty slice of a non-empty array drops it.
     #[must_use]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn slice(&self, range: core::ops::Range<usize>) -> Self {
         // A hard check: the window this builds is read unchecked.
         assert_window_range(&range, self.len as usize);
+        let whole_window = range.start == 0 && range.end == self.len as usize;
         if range.start == range.end {
-            return Self::new();
+            let empty = Self::new();
+            return match &*self.src {
+                Some(src) if whole_window => empty.with_source(clone_source_cold(src)),
+                _ => empty,
+            };
         }
-        if range.start == 0 && range.end == self.len as usize {
+        if whole_window {
             return self.clone();
         }
         let start = self.start as usize + range.start;
@@ -3112,6 +3142,14 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     /// fewer than 65,536 cut-off elements alive. A shared handle takes
     /// [`slice`](Self::slice) instead.
     ///
+    /// A whole-window cut keeps any attached [`NodeSource`] and every other
+    /// cut drops it, by [`slice`](Self::slice)'s rules (an empty cut of an
+    /// empty array is the whole window). The handle is detached while
+    /// elements outside the window are dropped and put back only once the
+    /// window is set again, so a destructor that panics part-way leaves the
+    /// array without a source rather than an emptied window still claiming
+    /// to be the source node.
+    ///
     /// # Panics
     ///
     /// If `range` is not within the window (`start <= end <= len`).
@@ -3119,23 +3157,35 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     pub fn cut(&mut self, range: core::ops::Range<usize>) {
         let cur_len = self.len as usize;
         assert_window_range(&range, cur_len);
+        let whole_window = range.start == 0 && range.end == cur_len;
         if range.start == range.end {
+            // Taken out before the old storage drops: a panicking element
+            // destructor must not find the handle still attached.
+            let kept = if whole_window { self.src.take() } else { None };
             *self = Self::new();
+            if let Some(src) = kept {
+                *self.src = Some(src);
+            }
             return;
         }
-        let whole_window = range.start == 0 && range.end == cur_len;
         let Some((mut vec, start, len, src)) = self.unique_parts() else {
             *self = self.slice(range);
             return;
         };
         let new_start = *start as usize + range.start;
         let new_len = range.end - range.start;
-        // Zeroed while elements are dropped (see `len`'s invariant).
+        // Zeroed while elements are dropped (see `len`'s invariant), and the
+        // source detached likewise: if a destructor panics in `truncate` or
+        // `drain`, `kept` is dropped by the unwind and the emptied window is
+        // left with no handle.
         *start = 0;
         *len = 0;
-        if !whole_window {
+        let kept = if whole_window {
+            src.take()
+        } else {
             clear_source_opt(src);
-        }
+            None
+        };
         vec.truncate(new_start + new_len);
         if new_start >= JQ_SLICE_OFFSET_LIMIT {
             vec.drain(0..new_start);
@@ -3146,6 +3196,7 @@ impl<V: Teardown + Clone> ArrayOf<V> {
             *start = new_start as u32;
         }
         *len = new_len as u32;
+        *src = kept;
     }
 
     /// Append `value` to the window, in place when this handle owns its
@@ -5591,6 +5642,7 @@ impl OwnedValue {
     /// Returns the source-document origin and optional presentation node handle
     /// carried beside a container value (`Array` or `Object`), or `None` for
     /// scalars and containers with no source handle (ADR-0030, #7243).
+    #[doc(hidden)]
     #[inline]
     pub fn source(&self) -> Option<&NodeSource> {
         match self {
@@ -5602,6 +5654,7 @@ impl OwnedValue {
 
     /// Returns the shared `Rc` to the source handle carried beside a container
     /// value, if any.
+    #[doc(hidden)]
     #[inline]
     pub fn source_rc(&self) -> Option<&alloc::rc::Rc<NodeSource>> {
         match self {
@@ -5614,6 +5667,7 @@ impl OwnedValue {
     /// Attaches `src` to this value if it is a container (`Array` or `Object`),
     /// returning `true`; scalars carry no inline source handle (ADR-0030) and
     /// return `false`.
+    #[doc(hidden)]
     #[inline]
     pub fn set_source(&mut self, src: alloc::rc::Rc<NodeSource>) -> bool {
         match self {
@@ -5631,6 +5685,7 @@ impl OwnedValue {
 
     /// Attaches `src` to a container value and returns `self` (no-op on
     /// scalars).
+    #[doc(hidden)]
     #[inline]
     pub fn with_source(mut self, src: alloc::rc::Rc<NodeSource>) -> Self {
         let _ = self.set_source(src);
@@ -5639,6 +5694,7 @@ impl OwnedValue {
 
     /// Clears any source handle carried beside this container value (no-op on
     /// scalars).
+    #[doc(hidden)]
     #[inline]
     pub fn clear_source(&mut self) {
         match self {
@@ -15602,6 +15658,74 @@ mod array_window_tests_6659 {
         for bomb in lent.make_vec().iter_mut() {
             bomb.0 = false;
         }
+    }
+
+    /// A whole-window `cut` keeps the source handle, but it still drops whatever lies past the
+    /// window in its storage. If one of those destructors panics, the window is left empty, so
+    /// the handle must not be left attached to it (#7243 follow-up): an empty array would
+    /// otherwise claim to be the unmodified source node.
+    #[test]
+    fn a_destructor_that_panics_mid_whole_window_cut_leaves_no_source() {
+        let src = Rc::new(NodeSource::origin(4, 2));
+        let storage: ArrayOf<Bomb> = (0..10).map(|i| Bomb(i == 8)).collect();
+        let mut view = storage.slice(2..4);
+        drop(storage);
+        // `view` now owns its storage alone, with elements 4..10 (the bomb among them) past its
+        // window.
+        view.set_source(Rc::clone(&src));
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| view.cut(0..2)));
+        assert!(caught.is_err(), "the bomb past the window went off");
+        assert!(view.start as usize + view.len() <= view.inner.len());
+        assert!(
+            view.source().is_none(),
+            "an emptied window must not keep the source of the node it no longer holds"
+        );
+        assert_eq!(
+            Rc::strong_count(&src),
+            1,
+            "the detached handle was released"
+        );
+        drop(view);
+
+        // Without a panic the same cut keeps the handle.
+        let storage: ArrayOf<Bomb> = (0..10).map(|_| Bomb(false)).collect();
+        let mut view = storage.slice(2..4);
+        drop(storage);
+        view.set_source(Rc::clone(&src));
+        view.cut(0..2);
+        assert_eq!(view.len(), 2);
+        assert_eq!(view.source(), Some(&*src));
+    }
+
+    /// The whole window wins over the empty-range rule: `slice(0..0)`/`cut(0..0)` of an empty
+    /// sourced array is still a fresh `[]` (jq's `jv_array()`), but it keeps the handle, while an
+    /// empty slice or cut of a non-empty array drops it.
+    #[test]
+    fn an_empty_whole_window_keeps_the_source() {
+        let src = Rc::new(NodeSource::origin(1, 1));
+        let empty = ArrayVec::new().with_source(Rc::clone(&src));
+        let sliced = empty.slice(0..0);
+        assert!(sliced.is_empty());
+        assert_eq!(sliced.source(), Some(&*src));
+        assert!(
+            !sliced.ptr_eq(&empty),
+            "still a fresh `[]`, as `jv_array()` is"
+        );
+
+        let mut shared_cut = empty.clone();
+        shared_cut.cut(0..0);
+        assert_eq!(shared_cut.source(), Some(&*src), "shared handle");
+        let mut unique_cut = ArrayVec::new().with_source(Rc::clone(&src));
+        unique_cut.cut(0..0);
+        assert_eq!(unique_cut.source(), Some(&*src), "unique handle");
+
+        let full = ArrayVec::from(vec![OwnedValue::Int(1)]).with_source(Rc::clone(&src));
+        assert!(full.slice(1..1).source().is_none());
+        let mut cut = full.clone();
+        cut.cut(0..0);
+        assert!(cut.source().is_none());
+        drop((empty, sliced, shared_cut, unique_cut, cut, full));
+        assert_eq!(Rc::strong_count(&src), 1);
     }
 
     /// The window is the width of `OwnedValue::String`'s payload, so `OwnedValue` stays 32 (pinned

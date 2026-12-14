@@ -333,18 +333,21 @@ impl<V: Teardown> ObjectMapOf<V> {
 
     /// Returns the source-document origin and optional presentation node handle
     /// attached to this object, if any (ADR-0030, #7243).
+    #[doc(hidden)]
     #[inline]
     pub fn source(&self) -> Option<&NodeSource> {
         self.extra.as_deref().and_then(|e| e.src.as_deref())
     }
 
     /// Returns the shared `Rc` to this object's source handle, if any.
+    #[doc(hidden)]
     #[inline]
     pub fn source_rc(&self) -> Option<&Rc<NodeSource>> {
         self.extra.as_deref().and_then(|e| e.src.as_ref())
     }
 
     /// Attaches `src` to this object, replacing any previous source handle.
+    #[doc(hidden)]
     #[inline]
     pub fn set_source(&mut self, src: Rc<NodeSource>) {
         match self.extra.as_mut() {
@@ -361,6 +364,7 @@ impl<V: Teardown> ObjectMapOf<V> {
     }
 
     /// Attaches `src` to this object and returns it.
+    #[doc(hidden)]
     #[inline]
     pub fn with_source(mut self, src: Rc<NodeSource>) -> Self {
         self.set_source(src);
@@ -369,6 +373,7 @@ impl<V: Teardown> ObjectMapOf<V> {
 
     /// Drops any source handle attached to this object while keeping
     /// repeated-key shadows intact.
+    #[doc(hidden)]
     #[inline]
     pub fn clear_source(&mut self) {
         if self.extra.is_some() {
