@@ -4324,11 +4324,73 @@ fn var_write_tail(path: &Expr, var: &str) -> Option<Expr> {
             }
             match head {
                 Expr::Var(name) if name == var => Some(Expr::pipe(stages[1..].to_vec())),
+                Expr::Pipe(_) => {
+                    let head_tail = var_write_tail(head, var)?;
+                    let mut combined = Vec::new();
+                    if !matches!(head_tail, Expr::Identity) {
+                        combined.push(head_tail);
+                    }
+                    combined.extend(stages[1..].iter().cloned());
+                    Some(Expr::pipe(combined))
+                }
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// Whether a `del($v<tail>)` tail steps directly into `$v`'s own children without climbing back
+/// out via `parent`, so yq mutates `$v`'s copy and leaves the document alone (#2643, #8454).
+/// A bare `$v`, a slice (`$v[1:]`, `$v[$i:]`), a `CreateReplacement` stage (`$v | length`), or
+/// a chain climbing back via `parent` keeps `$v`'s live slot in the document (or creates a
+/// temporary copy off it) and is left to runtime `del()` resolution instead of rebinding `$v`.
+fn del_tail_targets_var_copy(tail: &Expr) -> bool {
+    fn steps_into_child(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) | Expr::Optional(inner) => steps_into_child(inner),
+            Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::IndexExpr { target, .. } => {
+                let mut head = target.as_ref();
+                while let Expr::Paren(inner) = head {
+                    head = inner;
+                }
+                matches!(head, Expr::Identity) || steps_into_child(head)
+            }
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    let mut s = stage;
+                    while let Expr::Paren(inner) = s {
+                        s = inner;
+                    }
+                    if matches!(s, Expr::Identity | Expr::Builtin(Builtin::Select(_))) {
+                        continue;
+                    }
+                    return steps_into_child(s);
+                }
+                false
+            }
+            Expr::Comma(items) => !items.is_empty() && items.iter().all(steps_into_child),
+            _ => false,
+        }
+    }
+    fn climbs_out_via_parent(expr: &Expr) -> bool {
+        match expr {
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
+            Expr::Paren(inner) | Expr::Optional(inner) => climbs_out_via_parent(inner),
+            Expr::Pipe(stages) => stages.iter().any(climbs_out_via_parent),
+            Expr::Comma(items) => items.iter().any(climbs_out_via_parent),
+            Expr::Alternative(left, right) => {
+                climbs_out_via_parent(left) || climbs_out_via_parent(right)
+            }
+            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+                climbs_out_via_parent(target)
+            }
+            Expr::As { body, .. } | Expr::AsPattern { body, .. } => climbs_out_via_parent(body),
+            _ => false,
+        }
+    }
+    steps_into_child(tail) && !climbs_out_via_parent(tail)
 }
 
 /// A write through a variable, apart from its path (#2643).
@@ -4342,8 +4404,9 @@ enum VarWrite {
 
 impl VarWrite {
     /// The write stage that is a var-rooted write, and its path after the variable. A bare
-    /// `del($y)` is not one: yq deletes the node `$y` was bound to from its live parent, which is
-    /// not a write to the copy and keeps its own rule.
+    /// `del($y)` or `del($y | length)` / `del($y[1:])` is not one: yq deletes the node `$y` was
+    /// bound to from its live parent (or a detached slice child without mutating `$y`), which is
+    /// not a write to the copy and keeps its own rule (#8454).
     fn of(stage: &Expr, var: &str) -> Option<(Expr, Self)> {
         let mut stage = stage;
         while let Expr::Paren(inner) = stage {
@@ -4365,8 +4428,8 @@ impl VarWrite {
                 Some((var_write_tail(path, var)?, Self::Update((**filter).clone())))
             }
             Expr::Builtin(Builtin::Del(path)) => match var_write_tail(path, var)? {
-                Expr::Identity => None,
-                tail => Some((tail, Self::Delete)),
+                tail if del_tail_targets_var_copy(&tail) => Some((tail, Self::Delete)),
+                _ => None,
             },
             _ => None,
         }

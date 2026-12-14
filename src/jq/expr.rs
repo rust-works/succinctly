@@ -74,6 +74,25 @@ impl Param {
     }
 }
 
+/// One concrete step of a bound variable's document slot for yq `del($v)` (#8454).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum YqBindStep {
+    Field(String),
+    Index(usize),
+}
+
+/// A bound variable's slot in the document for yq `del($v)` (#8454).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum YqBindSlot {
+    /// Bound to a live node at this concrete path from the current root (empty = document root,
+    /// which has no parent in yq and acts as parentless in `del`).
+    Live(Vec<YqBindStep>),
+    /// Bound to a live node outside the current subtree (e.g. `.a.b as $v | .c | del($v)`):
+    /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
+    /// deletions in a comma.
+    Detached,
+}
+
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and
 /// where it was bound (#2042, #2072).
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +137,9 @@ pub struct Tracked {
     /// real yq's `CandidateNode`, e.g. `. as $x` vs `.a as $x`), so `CreateReplacement` operators
     /// (`$x | length | fi`) know whether `$x` has a parent (ADR-0030 P3, #7154/#7180).
     pub at_doc_root: Option<bool>,
+    /// In yq mode, the bound node's concrete slot for `del($v)` (#8454). `None` when parentless
+    /// or in jq mode.
+    pub(crate) yq_bind_slot: Option<YqBindSlot>,
 }
 
 /// How an [`Expr::TrackedVar`] snapshot may be recognised in path position
@@ -275,6 +297,7 @@ impl Tracked {
             detached_origin: None,
             src: None,
             at_doc_root: None,
+            yq_bind_slot: None,
         })
     }
 }

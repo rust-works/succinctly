@@ -32418,14 +32418,20 @@ fn test_yq_untracked_comma_branch_del_stops_the_loop_1764() -> Result<()> {
         &["-o=json", "-I=0"],
     )?;
     assert_eq!((out.as_str(), code), ("{}\n", 0));
-    for filter in ["del(.a, (.b as $y | $y))", "del(.a, .b + 1)"] {
-        let (_out, err, code) = run_yq_stdin_with_stderr(filter, "a: 1\nb: 2\n", &["-o", "json"])?;
-        assert_ne!(code, 0, "{filter}");
-        assert!(
-            err.contains("Invalid path expression"),
-            "{filter}: err={err}"
-        );
-    }
+    // #8454: `(.b as $y | $y)` keeps `.b`'s live slot in yq and deletes `.b`, so both keys go.
+    let (out, code) = run_yq_stdin(
+        "del(.a, (.b as $y | $y))",
+        "a: 1\nb: 2\n",
+        &["-o=json", "-I=0"],
+    )?;
+    assert_eq!((out.as_str(), code), ("{}\n", 0));
+    let (_out, err, code) =
+        run_yq_stdin_with_stderr("del(.a, .b + 1)", "a: 1\nb: 2\n", &["-o", "json"])?;
+    assert_ne!(code, 0, "del(.a, .b + 1)");
+    assert!(
+        err.contains("Invalid path expression"),
+        "del(.a, .b + 1): err={err}"
+    );
     Ok(())
 }
 
@@ -32591,24 +32597,21 @@ fn test_yq_del_identical_null_bool_literal_is_noop_3207() -> Result<()> {
     Ok(())
 }
 
-/// #3207: a `del()` target that is neither plain navigation nor a parentless value still refuses.
-/// succinctly's "untracked" is wider than yq's "pathless": yq's `$var` keeps node identity, so it
-/// *deletes `.a`* in yq; a no-op here would silently drop the delete. (`del(.a | tojson)` deletes
-/// `.a` as well and does since #4476.) (A literal -- identical to the input or not, #1865 -- deletes nothing,
-/// as in yq: `test_yq_del_stops_at_the_first_parentless_target_from_the_back_1865`.)
+/// #3207: a `del()` target that is neither plain navigation nor a parentless value still refuses
+/// (`del(. == false)`), while `del(.a as $y | $y)` deletes `.a` as in yq since #8454 (`del(.a |
+/// tojson)` deletes `.a` since #4476; a literal deletes nothing since #1865).
 #[test]
 fn test_yq_del_other_untracked_targets_still_refuse_3207() -> Result<()> {
-    for (filter, doc) in [
-        ("del(.a as $y | $y)", "a: {b: 1}\nc: 2\n"),
-        ("del(. == false)", "true\n"),
-    ] {
-        let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
-        assert_eq!((out.as_str(), code), ("", 1), "{filter} on {doc:?}");
-        assert!(
-            err.contains("Invalid path expression"),
-            "{filter} on {doc:?}: err={err}"
-        );
-    }
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("del(.a as $y | $y)", "a: {b: 1}\nc: 2\n", &[])?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "c: 2\n", ""));
+
+    let (out, err, code) = run_yq_stdin_with_stderr("del(. == false)", "true\n", &[])?;
+    assert_eq!((out.as_str(), code), ("", 1), "del(. == false)");
+    assert!(
+        err.contains("Invalid path expression"),
+        "del(. == false): err={err}"
+    );
     Ok(())
 }
 
@@ -64036,15 +64039,14 @@ fn test_reduce_growth_past_value_tree_depth_reports_cleanly_yq_3261() -> Result<
 
 /// #3283/#3284: `array_contents_are_checked`'s widening is jq-mode only --
 /// `array_resolves_live` gates its whole call path on `S::TAG ==
-/// EvalTag::Jq`, so `succinctly yq` must be byte-for-byte unchanged.
-/// `del(. as $x | [.a] | $x)` is pre-existing #2643 territory (yq's own
-/// node-identity `$var` model), not something this fix touches -- pinned
-/// here so a future change to either mechanism notices if it accidentally
-/// starts interacting with the other.
+/// EvalTag::Jq`, so `succinctly yq` must never delete `.` here. In yq v4.53.3
+/// `del(. as $x | [.a] | $x)` is a no-op returning the unchanged document
+/// (`a: 1`, exit 0, #8454) rather than jq's whole-document deletion.
 #[test]
 fn test_array_register_widening_is_jq_mode_only_3283() -> Result<()> {
     let (stdout, code) = run_yq_stdin("del(. as $x | [.a] | $x)", "a: 1\n", &[])?;
-    assert_ne!(code, 0, "stdout: {stdout:?}");
+    assert_eq!(code, 0, "stdout: {stdout:?}");
+    assert_eq!(stdout, "a: 1\n");
     Ok(())
 }
 
@@ -64648,20 +64650,31 @@ fn test_yq_all_absent_slice_is_still_accepted_4407() -> Result<()> {
 }
 
 /// #3724: a `map`/`any`/`all` whose `f` navigates only the register's own node keeps
-/// jq's path register inside an `[E]` collect in jq mode only (ADR-0018). yq has no
-/// oracle for how its `map` leaves the register, so `succinctly yq` keeps refusing the
-/// write through a `$x` frozen before the collect, as it did before the promotion.
+/// jq's path register inside an `[E]` collect in jq mode only (ADR-0018). In yq mode
+/// stepping into `$x`'s copy (`$x[0]`) never mutates the document: real yq v4.53.3
+/// returns the unchanged document (exit 0) for `del(. as $x | [map(.a)] | $x[0])`,
+/// `del(. as $x | [map(select(.a))] | $x[0])`, and `del(. as $x | [any_c(.a)] | $x[0])`
+/// (#8454), rather than jq's deletion of `.[0]`. `any(.a)` requires `--jq-extensions`
+/// in yq mode (#2005) and likewise leaves the document unchanged there.
 #[test]
 fn test_yq_collect_map_navigating_f_keeps_no_path_register_3724() -> Result<()> {
     let doc = r#"[{"a":1},{"a":2}]"#;
-    for filter in [
-        "del(. as $x | [map(.a)] | $x[0])",
-        "del(. as $x | [map(select(.a))] | $x[0])",
-        "del(. as $x | [any(.a)] | $x[0])",
+    let unchanged = "[\n  {\n    \"a\": 1\n  },\n  {\n    \"a\": 2\n  }\n]\n";
+    for (filter, flags) in [
+        ("del(. as $x | [map(.a)] | $x[0])", &["-o", "json"][..]),
+        (
+            "del(. as $x | [map(select(.a))] | $x[0])",
+            &["-o", "json"][..],
+        ),
+        ("del(. as $x | [any_c(.a)] | $x[0])", &["-o", "json"][..]),
+        (
+            "del(. as $x | [any(.a)] | $x[0])",
+            &["--jq-extensions", "-o", "json"][..],
+        ),
     ] {
-        let (stdout, code) = run_yq_stdin(filter, doc, &["-o", "json"])?;
-        assert_ne!(code, 0, "`{filter}`: stdout {stdout:?}");
-        assert!(stdout.is_empty(), "`{filter}`: stdout {stdout:?}");
+        let (stdout, code) = run_yq_stdin(filter, doc, flags)?;
+        assert_eq!(code, 0, "`{filter}`: stdout {stdout:?}");
+        assert_eq!(stdout, unchanged, "`{filter}`");
     }
     Ok(())
 }
