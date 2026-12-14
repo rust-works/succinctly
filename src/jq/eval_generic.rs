@@ -32613,30 +32613,33 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     }
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
-    let flow = eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, &mut |item| {
-        let mut tag = cur.get();
-        tag.detached = ambient_origin_detached();
-        tag.at_doc_root = match &item {
-            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                c.document_parent().is_none()
+    let flow =
+        eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, &mut |item: GenericItem<
+            V,
+        >| {
+            let mut tag = cur.get();
+            tag.detached = ambient_origin_detached();
+            tag.at_doc_root = match &item {
+                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                    V::Cursor::document_parent(c).is_none()
+                }
+                _ => crate::jq::eval::yq_owned_at_doc_root::active(),
+            };
+            if tag.detached {
+                if let Some(ref mut origin) = tag.origin {
+                    origin.detached = true;
+                }
+            } else if let Some(live) = node_origin::current() {
+                tag.origin = Some(live);
             }
-            _ => crate::jq::eval::yq_owned_at_doc_root::active(),
-        };
-        if tag.detached {
-            if let Some(ref mut origin) = tag.origin {
-                origin.detached = true;
+            match yq_context_item::<_, S>(item, tag) {
+                Ok(entry) => {
+                    out.push(entry);
+                    Demand::Continue
+                }
+                Err(control) => stop_with_escape(&mut stray, control),
             }
-        } else if let Some(live) = node_origin::current() {
-            tag.origin = Some(live);
-        }
-        match yq_context_item::<_, S>(item, tag) {
-            Ok(entry) => {
-                out.push(entry);
-                Demand::Continue
-            }
-            Err(control) => stop_with_escape(&mut stray, control),
-        }
-    });
+        });
     match (stray, flow) {
         (Some(control), _) | (None, Flow::Escaped(control)) => Err(control),
         // This sink only ever says `Stop` on the `stray` path handled above,
@@ -33462,7 +33465,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 })
             };
             let at_doc_root = tv.at_doc_root.unwrap_or_else(|| match &node {
-                YqContextNode::Cursor(c) => c.document_parent().is_none(),
+                YqContextNode::Cursor(c) => V::Cursor::document_parent(c).is_none(),
                 _ => detached,
             });
             vec![YqContextItem::new(
@@ -37091,25 +37094,31 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
     bit_sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
     let mut escape: Option<Control> = None;
-    let flow = eval_each_generic::<S, V>(operand, value, optional, cursor, &mut |item| {
-        let cursor_root = if S::TAG == EvalTag::Yq {
-            match &item {
-                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
-                    Some(c.document_parent().is_none())
+    let flow = eval_each_generic::<S, V>(
+        operand,
+        value,
+        optional,
+        cursor,
+        &mut |item: GenericItem<V>| {
+            let cursor_root = if S::TAG == EvalTag::Yq {
+                match &item {
+                    GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                        Some(V::Cursor::document_parent(c).is_none())
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
+            };
+            match generic_item_truthiness::<_, S>(item) {
+                Ok(bit) => {
+                    let _root = cursor_root.map(crate::jq::eval::yq_owned_at_doc_root::enter);
+                    bit_sink(bit)
+                }
+                Err(control) => stop_with_escape(&mut escape, control),
             }
-        } else {
-            None
-        };
-        match generic_item_truthiness::<_, S>(item) {
-            Ok(bit) => {
-                let _root = cursor_root.map(crate::jq::eval::yq_owned_at_doc_root::enter);
-                bit_sink(bit)
-            }
-            Err(control) => stop_with_escape(&mut escape, control),
-        }
-    });
+        },
+    );
     resume_from_escape(escape, flow)
 }
 
@@ -38343,66 +38352,73 @@ where
     // frame guard did (`test_dollar_param_as_wrappers_are_charged_so_deep_recursion_refuses_3149`).
     let mut consumer_stopped_at: Option<u64> = None;
 
-    let flow = settled_each_generic::<S, V>(arg_expr, value, optional, cursor, &mut |item| {
-        // #2952: reset before anything below can set a fresh `escape` for
-        // *this* call -- see `fanout_arg_each_generic`'s identical
-        // top-of-closure reset and `eval::fanout_arg_each_inner`'s doc
-        // comment for why a later, clean call can follow one that escaped
-        // (a `?//` inside `arg_expr` retrying past it).
-        escape.begin();
-        // #3293: a stale consumer stop would hide the error the retry's own
-        // call raises, the reverse of #2952.
-        consumer_stopped_at = None;
-        let item_is_root = if S::TAG == EvalTag::Yq {
-            match &item {
-                GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) => {
-                    Some(node.document_parent().is_none())
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let bound = match item {
-            // #3856: a subtree the body may read without decoding is handed
-            // over as the node it is.
-            GenericItem::OneCursor(node)
-                if V::Cursor::is_container(&node) && defer(&node, false) =>
-            {
-                Bound::Deferred(node)
-            }
-            // And a node that failed to decode is, when nothing reads it.
-            GenericItem::OneCursor(node) => {
-                match generic_item_into_owned_with_origin::<V, S>(GenericItem::OneCursor(node)) {
-                    Ok((owned, origin)) => Bound::Value(owned, origin),
-                    Err(control)
-                        if matches!(&control, Control::Error(e) if e.is_decode_failure())
-                            && defer(&node, true) =>
-                    {
-                        Bound::Deferred(node)
+    let flow = settled_each_generic::<S, V>(
+        arg_expr,
+        value,
+        optional,
+        cursor,
+        &mut |item: GenericItem<V>| {
+            // #2952: reset before anything below can set a fresh `escape` for
+            // *this* call -- see `fanout_arg_each_generic`'s identical
+            // top-of-closure reset and `eval::fanout_arg_each_inner`'s doc
+            // comment for why a later, clean call can follow one that escaped
+            // (a `?//` inside `arg_expr` retrying past it).
+            escape.begin();
+            // #3293: a stale consumer stop would hide the error the retry's own
+            // call raises, the reverse of #2952.
+            consumer_stopped_at = None;
+            let item_is_root = if S::TAG == EvalTag::Yq {
+                match &item {
+                    GenericItem::OneCursor(node) | GenericItem::OneCursorValue(node, _) => {
+                        Some(V::Cursor::document_parent(node).is_none())
                     }
-                    Err(control) => return escape.stop(control),
+                    _ => None,
                 }
+            } else {
+                None
+            };
+            let bound = match item {
+                // #3856: a subtree the body may read without decoding is handed
+                // over as the node it is.
+                GenericItem::OneCursor(node)
+                    if V::Cursor::is_container(&node) && defer(&node, false) =>
+                {
+                    Bound::Deferred(node)
+                }
+                // And a node that failed to decode is, when nothing reads it.
+                GenericItem::OneCursor(node) => {
+                    match generic_item_into_owned_with_origin::<V, S>(GenericItem::OneCursor(node))
+                    {
+                        Ok((owned, origin)) => Bound::Value(owned, origin),
+                        Err(control)
+                            if matches!(&control, Control::Error(e) if e.is_decode_failure())
+                                && defer(&node, true) =>
+                        {
+                            Bound::Deferred(node)
+                        }
+                        Err(control) => return escape.stop(control),
+                    }
+                }
+                item => match generic_item_into_owned_with_origin::<_, S>(item) {
+                    Ok((owned, origin)) => Bound::Value(owned, origin),
+                    Err(control) => return escape.stop(control),
+                },
+            };
+            let _root = item_is_root.map(crate::jq::eval::yq_owned_at_doc_root::enter);
+            match body(bound) {
+                // This bound value's own walk finished; go on to the next one.
+                Flow::Exhausted => Demand::Continue,
+                // The downstream consumer said stop. Its verdict outranks the
+                // argument generator's, exactly as it does in
+                // `fanout_arg_each_generic` above.
+                Flow::Stopped { .. } => {
+                    consumer_stopped_at = Some(crate::jq::eval::pipe_retry_generation());
+                    Demand::Stop
+                }
+                Flow::Escaped(control) => escape.stop(control),
             }
-            item => match generic_item_into_owned_with_origin::<_, S>(item) {
-                Ok((owned, origin)) => Bound::Value(owned, origin),
-                Err(control) => return escape.stop(control),
-            },
-        };
-        let _root = item_is_root.map(crate::jq::eval::yq_owned_at_doc_root::enter);
-        match body(bound) {
-            // This bound value's own walk finished; go on to the next one.
-            Flow::Exhausted => Demand::Continue,
-            // The downstream consumer said stop. Its verdict outranks the
-            // argument generator's, exactly as it does in
-            // `fanout_arg_each_generic` above.
-            Flow::Stopped { .. } => {
-                consumer_stopped_at = Some(crate::jq::eval::pipe_retry_generation());
-                Demand::Stop
-            }
-            Flow::Escaped(control) => escape.stop(control),
-        }
-    });
+        },
+    );
 
     let direct_retry = crate::jq::eval::direct_pattern_retry(arg_expr);
     match escape.take(&flow, direct_retry) {
