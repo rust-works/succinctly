@@ -29,9 +29,10 @@ use succinctly::jq::stream::StreamFailure;
 use succinctly::jq::{
     self, alias_identity, assert_value_tree_depth, is_alias_sensitive_assign,
     nesting_depth_exceeded_message, nonfinite_display_string, nonfinite_literal_display,
-    sync_aliased_paths, sync_merged_members, ArithOp, AssignOp, Builtin, DefScope, EvalError, Expr,
-    FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr, ObjectKey, ObjectMap,
-    OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder, YqSemantics,
+    sync_aliased_paths, sync_merged_mappings, sync_merged_members, ArithOp, AssignOp, Builtin,
+    DefScope, EvalError, Expr, FormatType, Literal, LuaOptions, MergeFlags, MetaSlot, NumberRepr,
+    ObjectKey, ObjectMap, OwnedValue, QueryResult, TomlCommentSource, XmlOptions, YqOutputEncoder,
+    YqSemantics,
 };
 use succinctly::json::light::JsonCursor;
 use succinctly::json::validate;
@@ -15928,10 +15929,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // fallback here would read stale positions and risk overwriting an item that shifted into an
     // anchor's old index.
     if !alias_rebased {
-        if let Some((pristine, groups, merged, _)) = alias_sync_ctx {
+        if let Some((pristine, groups, merged, merged_mappings)) = alias_sync_ctx {
             if let Ok(docs) = &mut docs {
                 for (value, _comments) in docs.iter_mut() {
                     sync_merged_members(value, pristine, merged);
+                    sync_merged_mappings(value, pristine, merged_mappings);
                     sync_aliased_paths(value, pristine, groups);
                 }
             }
