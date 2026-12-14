@@ -295,6 +295,18 @@ unsafe fn build_semi_index_standard_neon(json: &[u8]) -> SemiIndex {
     unsafe { super::step::build_semi_index_standard_64::<Neon64>(json) }
 }
 
+/// Fused Stage-1 + `ib_rank` + `total_opens` NEON Standard Cursor builder.
+pub(crate) fn build_semi_index_standard_with_rank(json: &[u8]) -> super::step::SemiIndexWithRank {
+    // SAFETY: NEON is mandatory on aarch64.
+    unsafe { build_semi_index_standard_with_rank_neon(json) }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn build_semi_index_standard_with_rank_neon(json: &[u8]) -> super::step::SemiIndexWithRank {
+    // SAFETY: NEON is enabled by `#[target_feature(enable = "neon")]`.
+    unsafe { super::step::build_semi_index_standard_64_with_rank::<Neon64>(json) }
+}
+
 /// Extract a bitmask from the high bit of each byte in a NEON vector.
 /// Returns a u16 where bit i is set if byte i has its high bit set.
 ///

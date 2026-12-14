@@ -9,7 +9,7 @@ use core::arch::x86_64::*;
 
 #[cfg(test)]
 use super::step::BlockMasks;
-use super::step::{Block64Masks, CLASSIFY_HI, CLASSIFY_LO};
+use super::step::{Block64Masks, SemiIndexWithRank, CLASSIFY_HI, CLASSIFY_LO, EVEN_BITS, ODD_BITS};
 use crate::json::simple::{SemiIndex as SimpleSemiIndex, State as SimpleState};
 use crate::json::standard::SemiIndex;
 use crate::json::BitWriter;
@@ -268,22 +268,157 @@ impl Block64Masks for Avx2Pclmul64 {
 }
 
 #[cfg(target_arch = "x86_64")]
+struct Avx2PclmulPopcnt64;
+
+#[cfg(target_arch = "x86_64")]
+impl Block64Masks for Avx2PclmulPopcnt64 {
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,popcnt")]
+    unsafe fn no_specials_64(block: &[u8; 64]) -> bool {
+        unsafe { no_specials_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,popcnt")]
+    unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5] {
+        unsafe { classify_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,popcnt")]
+    unsafe fn prefix_xor(x: u64) -> u64 {
+        let v = _mm_clmulepi64_si128(_mm_cvtsi64_si128(x as i64), _mm_set1_epi8(-1), 0);
+        _mm_cvtsi128_si64(v) as u64
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct Avx2PclmulBmi2Popcnt64;
+
+#[cfg(target_arch = "x86_64")]
+impl Block64Masks for Avx2PclmulBmi2Popcnt64 {
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,bmi2,popcnt")]
+    unsafe fn no_specials_64(block: &[u8; 64]) -> bool {
+        unsafe { no_specials_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,bmi2,popcnt")]
+    unsafe fn classify_64(block: &[u8; 64]) -> [u64; 5] {
+        unsafe { classify_64_avx2(block) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,bmi2,popcnt")]
+    unsafe fn prefix_xor(x: u64) -> u64 {
+        let v = _mm_clmulepi64_si128(_mm_cvtsi64_si128(x as i64), _mm_set1_epi8(-1), 0);
+        _mm_cvtsi128_si64(v) as u64
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq,bmi2,popcnt")]
+    unsafe fn compact_bp_32(opens: u32, closes: u32) -> (u64, u32) {
+        // 5-op BMI2 BP compaction: interleave opens at even bit positions and closes
+        // at odd bit positions (so an open+close on the same byte emits `1` then `0`),
+        // extract the open bits at every present position via PEXT, and popcount present.
+        let present =
+            _pdep_u64(u64::from(opens), EVEN_BITS) | _pdep_u64(u64::from(closes), ODD_BITS);
+        let bp_bits = _pext_u64(EVEN_BITS, present);
+        let bp_len = present.count_ones();
+        (bp_bits, bp_len)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn pclmulqdq_available() -> bool {
-    #[cfg(any(test, feature = "std"))]
-    {
-        is_x86_feature_detected!("pclmulqdq")
+fn avx2_kernel_tier() -> u8 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // 0 = unknown, 1 = avx2 only, 2 = avx2+pclmul, 3 = avx2+pclmul+popcnt, 4 = avx2+pclmul+bmi2+popcnt
+    static TIER: AtomicU8 = AtomicU8::new(0);
+    let cached = TIER.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
     }
-    #[cfg(not(any(test, feature = "std")))]
-    {
-        cfg!(target_feature = "pclmulqdq")
-    }
+    let pclmul = {
+        #[cfg(any(test, feature = "std"))]
+        {
+            is_x86_feature_detected!("pclmulqdq")
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            cfg!(target_feature = "pclmulqdq")
+        }
+    };
+    let popcnt = {
+        #[cfg(any(test, feature = "std"))]
+        {
+            is_x86_feature_detected!("popcnt")
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            cfg!(target_feature = "popcnt")
+        }
+    };
+    let fast_bmi2 = {
+        #[cfg(any(test, feature = "std"))]
+        {
+            crate::util::simd::x86::has_fast_bmi2()
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            cfg!(target_feature = "bmi2")
+        }
+    };
+    let tier = if pclmul && popcnt && fast_bmi2 {
+        4
+    } else if pclmul && popcnt {
+        3
+    } else if pclmul {
+        2
+    } else {
+        1
+    };
+    TIER.store(tier, Ordering::Relaxed);
+    tier
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,pclmulqdq")]
 unsafe fn build_semi_index_standard_avx2_pclmul(json: &[u8]) -> SemiIndex {
     unsafe { super::step::build_semi_index_standard_64::<Avx2Pclmul64>(json) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq,popcnt")]
+unsafe fn build_semi_index_standard_avx2_pclmul_popcnt(json: &[u8]) -> SemiIndex {
+    unsafe { super::step::build_semi_index_standard_64::<Avx2PclmulPopcnt64>(json) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq,bmi2,popcnt")]
+unsafe fn build_semi_index_standard_avx2_pclmul_bmi2_popcnt(json: &[u8]) -> SemiIndex {
+    unsafe { super::step::build_semi_index_standard_64::<Avx2PclmulBmi2Popcnt64>(json) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq")]
+unsafe fn build_semi_index_standard_with_rank_avx2_pclmul(json: &[u8]) -> SemiIndexWithRank {
+    unsafe { super::step::build_semi_index_standard_64_with_rank::<Avx2Pclmul64>(json) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq,popcnt")]
+unsafe fn build_semi_index_standard_with_rank_avx2_pclmul_popcnt(json: &[u8]) -> SemiIndexWithRank {
+    unsafe { super::step::build_semi_index_standard_64_with_rank::<Avx2PclmulPopcnt64>(json) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq,bmi2,popcnt")]
+unsafe fn build_semi_index_standard_with_rank_avx2_pclmul_bmi2_popcnt(
+    json: &[u8],
+) -> SemiIndexWithRank {
+    unsafe { super::step::build_semi_index_standard_64_with_rank::<Avx2PclmulBmi2Popcnt64>(json) }
 }
 
 /// [`build_semi_index_standard`] without the AVX2 check, for the dispatcher in
@@ -295,12 +430,28 @@ unsafe fn build_semi_index_standard_avx2_pclmul(json: &[u8]) -> SemiIndex {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn build_semi_index_standard_avx2(json: &[u8]) -> SemiIndex {
-    if pclmulqdq_available() {
-        // SAFETY: caller guarantees AVX2 and `pclmulqdq_available()` checked PCLMULQDQ.
-        return unsafe { build_semi_index_standard_avx2_pclmul(json) };
+    match avx2_kernel_tier() {
+        4 => unsafe { build_semi_index_standard_avx2_pclmul_bmi2_popcnt(json) },
+        3 => unsafe { build_semi_index_standard_avx2_pclmul_popcnt(json) },
+        2 => unsafe { build_semi_index_standard_avx2_pclmul(json) },
+        _ => unsafe { super::step::build_semi_index_standard_64::<Avx2_64>(json) },
     }
-    // SAFETY: this function's own `avx2` feature is `Avx2_64`'s.
-    unsafe { super::step::build_semi_index_standard_64::<Avx2_64>(json) }
+}
+
+/// Fused Stage-1 + `ib_rank` + `total_opens` AVX2 builder.
+///
+/// # Safety
+///
+/// The CPU must implement AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn build_semi_index_standard_with_rank_avx2(json: &[u8]) -> SemiIndexWithRank {
+    match avx2_kernel_tier() {
+        4 => unsafe { build_semi_index_standard_with_rank_avx2_pclmul_bmi2_popcnt(json) },
+        3 => unsafe { build_semi_index_standard_with_rank_avx2_pclmul_popcnt(json) },
+        2 => unsafe { build_semi_index_standard_with_rank_avx2_pclmul(json) },
+        _ => unsafe { super::step::build_semi_index_standard_64_with_rank::<Avx2_64>(json) },
+    }
 }
 
 // ============================================================================

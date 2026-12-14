@@ -68,19 +68,43 @@ const fn build_bp_nibble() -> [u16; 256] {
 /// A block's BP bits and their count from its open and close masks, byte by byte
 /// in input order, an open before a close on the same byte. At most two bits per
 /// byte, so 32 bytes fill at most one word.
+///
+/// Reduces the 8 nibble lookups in a 3-level binary tree (4 independent pairs ->
+/// 2 byte pairs -> 1 word) so out-of-order pipelines overlap shifts and additions.
 #[inline(always)]
-fn compact_bp(opens: u32, closes: u32) -> (u64, u32) {
-    let mut bp_bits: u64 = 0;
-    let mut bp_len: u32 = 0;
-    let mut k = 0;
-    while k < 32 {
-        let nibble = ((opens >> k) & 0xF) | ((closes >> k) & 0xF) << 4;
-        let entry = BP_NIBBLE[nibble as usize];
-        bp_bits |= u64::from(entry & 0xFF) << bp_len;
-        bp_len += u32::from(entry >> 8);
-        k += 4;
-    }
-    (bp_bits, bp_len)
+pub(super) fn compact_bp(opens: u32, closes: u32) -> (u64, u32) {
+    let e0 = BP_NIBBLE[((opens & 0xF) | ((closes & 0xF) << 4)) as usize];
+    let e1 = BP_NIBBLE[(((opens >> 4) & 0xF) | (((closes >> 4) & 0xF) << 4)) as usize];
+    let e2 = BP_NIBBLE[(((opens >> 8) & 0xF) | (((closes >> 8) & 0xF) << 4)) as usize];
+    let e3 = BP_NIBBLE[(((opens >> 12) & 0xF) | (((closes >> 12) & 0xF) << 4)) as usize];
+    let e4 = BP_NIBBLE[(((opens >> 16) & 0xF) | (((closes >> 16) & 0xF) << 4)) as usize];
+    let e5 = BP_NIBBLE[(((opens >> 20) & 0xF) | (((closes >> 20) & 0xF) << 4)) as usize];
+    let e6 = BP_NIBBLE[(((opens >> 24) & 0xF) | (((closes >> 24) & 0xF) << 4)) as usize];
+    let e7 = BP_NIBBLE[(((opens >> 28) & 0xF) | (((closes >> 28) & 0xF) << 4)) as usize];
+
+    let l0 = u32::from(e0 >> 8);
+    let b01 = u64::from(e0 & 0xFF) | (u64::from(e1 & 0xFF) << l0);
+    let l01 = l0 + u32::from(e1 >> 8);
+
+    let l2 = u32::from(e2 >> 8);
+    let b23 = u64::from(e2 & 0xFF) | (u64::from(e3 & 0xFF) << l2);
+    let l23 = l2 + u32::from(e3 >> 8);
+
+    let l4 = u32::from(e4 >> 8);
+    let b45 = u64::from(e4 & 0xFF) | (u64::from(e5 & 0xFF) << l4);
+    let l45 = l4 + u32::from(e5 >> 8);
+
+    let l6 = u32::from(e6 >> 8);
+    let b67 = u64::from(e6 & 0xFF) | (u64::from(e7 & 0xFF) << l6);
+    let l67 = l6 + u32::from(e7 >> 8);
+
+    let b03 = b01 | (b23 << l01);
+    let l03 = l01 + l23;
+
+    let b47 = b45 | (b67 << l45);
+    let l47 = l45 + l67;
+
+    (b03 | (b47 << l03), l03 + l47)
 }
 
 /// Low five bits of a [`STEP_TABLE`] field when the state is `InString`.
@@ -250,6 +274,45 @@ pub(super) trait Block64Masks {
         x ^= x << 32;
         x
     }
+
+    /// Compact 32 bytes of `(opens, closes)` into `(bp_bits, bp_len)` with all
+    /// bits `>= bp_len` guaranteed zero. Defaults to the 3-level tree table
+    /// lookup; x86_64 fast-BMI2 overrides with 5-instruction `PDEP`+`PEXT`.
+    ///
+    /// # Safety
+    ///
+    /// The implementation's target features must be available.
+    #[inline(always)]
+    unsafe fn compact_bp_32(opens: u32, closes: u32) -> (u64, u32) {
+        compact_bp(opens, closes)
+    }
+}
+
+/// Output of the fused Stage-1 Standard Cursor builder: the semi-index plus the
+/// cumulative IB popcount directory and exact total open count (`== ib_ones`),
+/// avoiding two separate post-build popcount passes over `ib` and `bp`.
+pub(crate) struct SemiIndexWithRank {
+    pub semi: SemiIndex,
+    pub ib_rank: Vec<u32>,
+    pub total_opens: u64,
+}
+
+impl SemiIndexWithRank {
+    /// Fallback constructor when Stage-1 ran a non-fused scanner (e.g. SSE2 / SVE2).
+    pub(crate) fn from_semi(semi: SemiIndex) -> Self {
+        let mut ib_rank = Vec::with_capacity(semi.ib.len() + 1);
+        let mut total_opens: u64 = 0;
+        ib_rank.push(0);
+        for &w in &semi.ib {
+            total_opens += u64::from(w.count_ones());
+            ib_rank.push(total_opens as u32);
+        }
+        Self {
+            semi,
+            ib_rank,
+            total_opens,
+        }
+    }
 }
 
 /// The `b`-th 64-byte block of `json`.
@@ -265,19 +328,23 @@ unsafe fn block_at_64(json: &[u8], b: usize) -> &[u8; 64] {
 }
 
 /// Compact 64 bytes of `(opens, closes)` into `bp`, skipping empty 32-byte halves.
+///
+/// # Safety
+///
+/// `M`'s target features must be available.
 #[inline(always)]
-fn write_bp_64(bp: &mut BitWriter, opens: u64, closes: u64) {
+unsafe fn write_bp_64<M: Block64Masks>(bp: &mut BitWriter, opens: u64, closes: u64) {
     let lo_o = opens as u32;
     let lo_c = closes as u32;
     if (lo_o | lo_c) != 0 {
-        let (bits, len) = compact_bp(lo_o, lo_c);
-        bp.write_bits(bits, len as usize);
+        let (bits, len) = unsafe { M::compact_bp_32(lo_o, lo_c) };
+        bp.write_bits_unmasked(bits, len as usize);
     }
     let hi_o = (opens >> 32) as u32;
     let hi_c = (closes >> 32) as u32;
     if (hi_o | hi_c) != 0 {
-        let (bits, len) = compact_bp(hi_o, hi_c);
-        bp.write_bits(bits, len as usize);
+        let (bits, len) = unsafe { M::compact_bp_32(hi_o, hi_c) };
+        bp.write_bits_unmasked(bits, len as usize);
     }
 }
 
@@ -293,7 +360,7 @@ fn step_fallback_64(
     prev_in_value: u64,
     ib_words: &mut Vec<u64>,
     bp: &mut BitWriter,
-) -> (u64, u64, u64) {
+) -> (u64, u64, u64, u64) {
     let mut field: u32 = if prev_in_escape != 0 {
         8 * State::InEscape as u32
     } else if prev_in_string != 0 {
@@ -320,17 +387,29 @@ fn step_fallback_64(
         }
     }
     ib_words.push(ib_word);
-    write_bp_64(bp, opens, closes);
-    match STATES[((field >> 3) & 3) as usize] {
+    let lo_o = opens as u32;
+    let lo_c = closes as u32;
+    if (lo_o | lo_c) != 0 {
+        let (bits, len) = compact_bp(lo_o, lo_c);
+        bp.write_bits_unmasked(bits, len as usize);
+    }
+    let hi_o = (opens >> 32) as u32;
+    let hi_c = (closes >> 32) as u32;
+    if (hi_o | hi_c) != 0 {
+        let (bits, len) = compact_bp(hi_o, hi_c);
+        bp.write_bits_unmasked(bits, len as usize);
+    }
+    let next = match STATES[((field >> 3) & 3) as usize] {
         State::InJson => (0, 0, 0),
         State::InString => (!0u64, 0, 0),
         State::InEscape => (!0u64, 1, 0),
         State::InValue => (0, 0, 1),
-    }
+    };
+    (next.0, next.1, next.2, ib_word)
 }
 
-const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
-const ODD_BITS: u64 = !EVEN_BITS;
+pub(super) const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+pub(super) const ODD_BITS: u64 = !EVEN_BITS;
 
 /// Build a Standard Cursor semi-index 64 bytes at a time using bit-parallel
 /// string/escape/value classification (`Block64Masks`) instead of stepping
@@ -345,8 +424,36 @@ const ODD_BITS: u64 = !EVEN_BITS;
 /// `M`'s target features must be available.
 #[inline(always)]
 pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) -> SemiIndex {
+    unsafe { build_semi_index_standard_64_inner::<M, false>(json).semi }
+}
+
+/// Fused variant of [`build_semi_index_standard_64`] that builds `ib_rank` and
+/// tracks `total_opens` (`== bp_ones == ib_ones`) in the same pass.
+///
+/// # Safety
+///
+/// `M`'s target features must be available.
+#[inline(always)]
+pub(super) unsafe fn build_semi_index_standard_64_with_rank<M: Block64Masks>(
+    json: &[u8],
+) -> SemiIndexWithRank {
+    unsafe { build_semi_index_standard_64_inner::<M, true>(json) }
+}
+
+#[inline(always)]
+unsafe fn build_semi_index_standard_64_inner<M: Block64Masks, const WITH_RANK: bool>(
+    json: &[u8],
+) -> SemiIndexWithRank {
     let word_capacity = json.len().div_ceil(64);
     let mut ib_words: Vec<u64> = Vec::with_capacity(word_capacity);
+    let mut ib_rank: Vec<u32> = if WITH_RANK {
+        let mut r = Vec::with_capacity(word_capacity + 1);
+        r.push(0);
+        r
+    } else {
+        Vec::new()
+    };
+    let mut total_opens: u64 = 0;
     let mut bp = BitWriter::with_capacity(word_capacity);
 
     let mut prev_in_string: u64 = 0; // 0 or !0u64 (covers InString and InEscape)
@@ -369,6 +476,9 @@ pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) 
                 b += 1;
             }
             ib_words.resize(b, 0);
+            if WITH_RANK {
+                ib_rank.resize(b + 1, total_opens as u32);
+            }
             continue;
         }
 
@@ -400,7 +510,8 @@ pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) 
 
         // Invalid-JSON guard: backslash outside a string, or quote directly after a value char.
         if ((backslash & !inside_before) | (string_starts & prev_was_val)) != 0 {
-            (prev_in_string, prev_in_escape, prev_in_value) = step_fallback_64(
+            let ib_word;
+            (prev_in_string, prev_in_escape, prev_in_value, ib_word) = step_fallback_64(
                 block,
                 prev_in_string,
                 prev_in_escape,
@@ -408,6 +519,10 @@ pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) 
                 &mut ib_words,
                 &mut bp,
             );
+            if WITH_RANK {
+                total_opens += u64::from(ib_word.count_ones());
+                ib_rank.push(total_opens as u32);
+            }
             continue;
         }
 
@@ -417,7 +532,11 @@ pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) 
 
         // In Standard Cursor, IB is identically equal to BP-open for every byte.
         ib_words.push(opens);
-        write_bp_64(&mut bp, opens, closes);
+        if WITH_RANK {
+            total_opens += u64::from(opens.count_ones());
+            ib_rank.push(total_opens as u32);
+        }
+        unsafe { write_bp_64::<M>(&mut bp, opens, closes) };
 
         prev_in_string = ((in_string_after as i64) >> 63) as u64;
         prev_in_escape = next_in_escape;
@@ -450,12 +569,20 @@ pub(super) unsafe fn build_semi_index_standard_64<M: Block64Masks>(json: &[u8]) 
             }
         }
         ib_words.push(ib_tail);
+        if WITH_RANK {
+            total_opens += u64::from(ib_tail.count_ones());
+            ib_rank.push(total_opens as u32);
+        }
     }
 
-    SemiIndex {
-        state: STATES[((field >> 3) & 3) as usize],
-        ib: ib_words,
-        bp: bp.finish(),
+    SemiIndexWithRank {
+        semi: SemiIndex {
+            state: STATES[((field >> 3) & 3) as usize],
+            ib: ib_words,
+            bp: bp.finish(),
+        },
+        ib_rank,
+        total_opens,
     }
 }
 

@@ -49,6 +49,9 @@ pub mod avx2;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod step;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use step::SemiIndexWithRank;
+
 // ============================================================================
 // ARM exports with optional runtime dispatch to SVE2 (requires std)
 // ============================================================================
@@ -89,6 +92,15 @@ pub fn build_semi_index_standard(json: &[u8]) -> crate::json::standard::SemiInde
 }
 
 #[cfg(all(target_arch = "aarch64", any(test, feature = "std")))]
+pub(crate) fn build_semi_index_standard_with_rank(json: &[u8]) -> SemiIndexWithRank {
+    #[cfg(feature = "std")]
+    if use_sve2() {
+        return SemiIndexWithRank::from_semi(unsafe { sve2::build_semi_index_standard(json) });
+    }
+    neon::build_semi_index_standard_with_rank(json)
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "std")))]
 pub fn build_semi_index_simple(json: &[u8]) -> crate::json::simple::SemiIndex {
     #[cfg(feature = "std")]
     if use_sve2() {
@@ -103,6 +115,9 @@ pub use neon::build_semi_index_simple;
 
 #[cfg(all(target_arch = "aarch64", not(any(test, feature = "std"))))]
 pub use neon::build_semi_index_standard;
+
+#[cfg(all(target_arch = "aarch64", not(any(test, feature = "std"))))]
+pub(crate) use neon::build_semi_index_standard_with_rank;
 
 // ============================================================================
 // x86_64 exports with optional runtime dispatch (requires std)
@@ -141,6 +156,16 @@ pub fn build_semi_index_standard(json: &[u8]) -> crate::json::standard::SemiInde
 }
 
 #[cfg(all(target_arch = "x86_64", any(test, feature = "std")))]
+pub(crate) fn build_semi_index_standard_with_rank(json: &[u8]) -> SemiIndexWithRank {
+    if avx2_enabled() {
+        // SAFETY: `avx2_enabled` implies AVX2 was detected.
+        unsafe { avx2::build_semi_index_standard_with_rank_avx2(json) }
+    } else {
+        SemiIndexWithRank::from_semi(x86::build_semi_index_standard(json))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, feature = "std")))]
 pub fn build_semi_index_simple(json: &[u8]) -> crate::json::simple::SemiIndex {
     if avx2_enabled() {
         // SAFETY: `avx2_enabled` implies AVX2 was detected (see `build_semi_index_standard`).
@@ -158,6 +183,11 @@ pub use x86::build_semi_index_simple;
 
 #[cfg(all(target_arch = "x86_64", not(any(test, feature = "std"))))]
 pub use x86::build_semi_index_standard;
+
+#[cfg(all(target_arch = "x86_64", not(any(test, feature = "std"))))]
+pub(crate) fn build_semi_index_standard_with_rank(json: &[u8]) -> SemiIndexWithRank {
+    SemiIndexWithRank::from_semi(x86::build_semi_index_standard(json))
+}
 
 // ============================================================================
 // Fallback for other platforms
