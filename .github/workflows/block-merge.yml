@@ -3,17 +3,18 @@ name: Block Merge
 on:
   pull_request:
     # labeled/unlabeled are NOT default pull_request activity types; include them
-    # so this check re-runs the moment the do_not_merge label is toggled.
+    # so this check re-runs the moment the do_not_merge or owner-reviewed label is toggled.
     types: [opened, reopened, synchronize, labeled, unlabeled]
   # Merge-queue leg (#310). "Do Not Merge" is a required context, so it must also
   # report on the `gh-readonly-queue/main/*` builds or queued PRs would hang on it
   # until the queue times out and drops them. No logic change is needed — see the
-  # step comment below.
+  # step comments below.
   merge_group:
     types: [checks_requested]
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   do-not-merge:
@@ -35,3 +36,40 @@ jobs:
         run: |
           echo "::error::PR is labeled 'do_not_merge' — merging is blocked until the label is removed."
           exit 1
+
+      # Owner-review gate. Every agent opens and merges PRs under the owner's own
+      # account, so GitHub's "require an approving review" cannot be used (an author
+      # cannot approve their own PR). Instead a high-risk PR needs the owner to add
+      # the `owner-reviewed` label: one touching the core value types
+      # (`src/jq/value.rs`, `src/jq/value/`), an ADR, or more than
+      # OWNER_REVIEW_MAX_LINES changed lines. Like the step above it is skipped on
+      # `merge_group`, so it gates queue entry only.
+      - name: Require owner-reviewed on a high-risk PR
+        if: >-
+          github.event_name == 'pull_request' &&
+          !contains(github.event.pull_request.labels.*.name, 'owner-reviewed')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ADDITIONS: ${{ github.event.pull_request.additions }}
+          DELETIONS: ${{ github.event.pull_request.deletions }}
+          OWNER_REVIEW_MAX_LINES: 500
+        run: |
+          set -euo pipefail
+          reasons=()
+          CHANGED=$((ADDITIONS + DELETIONS))
+          if [ "$CHANGED" -gt "$OWNER_REVIEW_MAX_LINES" ]; then
+            reasons+=("$CHANGED changed lines (more than $OWNER_REVIEW_MAX_LINES)")
+          fi
+          risky=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' \
+            | grep -E '^(src/jq/value\.rs|src/jq/value/|docs/adrs/)' || true)
+          if [ -n "$risky" ]; then
+            reasons+=("it touches $(echo "$risky" | tr '\n' ' ')")
+          fi
+          if [ ${#reasons[@]} -gt 0 ]; then
+            for r in "${reasons[@]}"; do echo "::error::High-risk PR: $r."; done
+            echo "::error::Merging is blocked until the owner reviews it and adds the 'owner-reviewed' label."
+            exit 1
+          fi
+          echo "Not high-risk: no owner review label needed."
