@@ -740,6 +740,8 @@ QUERY_THRESHOLDS = {
     "users_yq_raw_test": 10.0,
     "fold_append": 40.0,
     "argjson_objects": 25.0,
+    "esc_reduce_inputs": 8.0,
+    "fold_bound_getpath": 18.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -774,6 +776,8 @@ ONE_OFF_UNTIL = {
     "fold_append": 8897,
     "argjson_objects": 8881,
     "users_yq_raw_test": 8916,
+    "esc_reduce_inputs": 8891,
+    "fold_bound_getpath": 8891,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
