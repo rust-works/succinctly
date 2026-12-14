@@ -1235,15 +1235,22 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
     /// The first document's marker counts only with [`Self::yq_no_head`] (a head-slurping stream's
     /// leading marker is its header's) and content in its document (yq keeps the comment of an
     /// empty one as its foot), and then keeps the lines around it on the node's head (see
-    /// [`Self::take_block_under_first_marker_as_foot`]). A later document's counts only when comment
-    /// lines and then content follow, with no blank line: across a blank line, or in a document with
-    /// no content, yq keeps the comment on the document where one under the marker goes to the
-    /// document before. A marker line that ends in `\r` keeps its comment out, as before: go-yaml
-    /// reads a blank line after a comment there. So does one whose content is a sequence item with a
-    /// comment after its `-` (`- # d`), whose comment is printed above the ones over the sequence.
+    /// [`Self::take_block_under_first_marker_as_foot`]). A later document's counts when comment
+    /// lines and then content follow with no blank line, or when the document has no content
+    /// (recording `# m` and any lines below it on that empty document's foot, #8788). Any later
+    /// `--- # ...` line disarms `document_boundary_fallback_bp` even when this method declines to
+    /// record the marker's own comment (a blank line before content, a `\r`-terminated comment
+    /// line, or a `- # d` sequence item), so lines below it never reach back onto the previous
+    /// document's foot.
     fn record_marker_comment(&mut self) {
         if self.peek() != Some(b'#') {
             return;
+        }
+        if self.documents_started > 1 && self.yq_mode {
+            // A later `---` carrying its own `#` comment begins a new comment block for this
+            // document; lines on or below it never reach back onto the previous document's foot,
+            // even on the early returns below (#8788).
+            self.document_boundary_fallback_bp = None;
         }
         let mut p = self.pos;
         while p < self.input.len() && !self.is_break_at(p) {
@@ -1263,12 +1270,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         };
         if !counts || item_with_a_comment {
             return;
-        }
-        if self.documents_started > 1 && matches!(lead, Some((_, None))) {
-            // An empty later document whose opening `---` carries a comment owns that comment and
-            // any lines below it as its own foot; they do not reach back onto the previous
-            // document (#8788).
-            self.document_boundary_fallback_bp = None;
         }
         self.first_marker_comment |= self.documents_started == 1;
         let start = self.pos;
@@ -2088,6 +2089,23 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let foot = &mut self.comments.entry(bp).or_default().foot;
         foot.clear();
         foot.append(pending);
+    }
+
+    /// Settle a pending comment block that directly followed `...` when a blank line separates it
+    /// from the next `---` or `...` marker (`a: 1\n...\n# g\n\n---\nb: 2`,
+    /// `a: 1\n...\n# g\n\n...\n---\nb: 2`), and disarm the boundary fallback either way (#8788).
+    fn settle_pending_after_doc_end_before_marker(&mut self) {
+        if let Some(old_root) = (!self.pending_block.blank_before
+            && self
+                .pending_head_lines
+                .last()
+                .is_some_and(|&(_, end)| self.blank_line_between(end as usize, self.pos)))
+        .then(|| self.document_boundary_fallback_bp.take())
+        .flatten()
+        {
+            self.replace_pending_into_foot(old_root);
+        }
+        self.document_boundary_fallback_bp = None;
     }
 
     /// Whether the block sequence [`SeqFrame::serial`] names is still on the
@@ -10993,7 +11011,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.block_passed_absent_item = false;
                     self.document_boundary_fallback_bp = Some(old_root);
                 } else {
-                    self.document_boundary_fallback_bp = None;
+                    self.settle_pending_after_doc_end_before_marker();
                 }
                 self.end_document();
                 self.skip_document_marker();
@@ -11024,20 +11042,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
                 // If there's a document start marker, skip it and check for inline content
                 if self.is_document_start() {
-                    // A comment block directly after `...` that a blank line separates from the
-                    // next `---` reaches back onto the closed document's foot
-                    // (`a: 1\n...\n# g\n\n---\nb: 2`); one flush against `---` (or preceded by a
-                    // blank line) stays for the new document (#8788).
-                    if let Some(old_root) = (!self.pending_block.blank_before
-                        && self.pending_head_lines.last().is_some_and(|&(_, end)| {
-                            self.blank_line_between(end as usize, self.pos)
-                        }))
-                    .then(|| self.document_boundary_fallback_bp.take())
-                    .flatten()
-                    {
-                        self.replace_pending_into_foot(old_root);
-                    }
-                    self.document_boundary_fallback_bp = None;
+                    self.settle_pending_after_doc_end_before_marker();
                     self.skip_document_marker();
                     // Unconditional, as above: `---` always starts a document (#225).
                     self.start_document_with_fallback(false);

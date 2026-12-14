@@ -95,6 +95,23 @@ fn comments_across_later_markers_replace_foot_and_empty_marker_comments_stay_878
             ".",
             "a: 1\n# g\n---\nb: 2\n",
         ),
+        // Consecutive `...` markers: blank-separated `# g` reaches back onto doc 0; adjacent stays
+        // for the document after `---`.
+        (
+            "a: 1\n...\n# g\n\n...\n---\nb: 2\n",
+            ".",
+            "a: 1\n# g\n---\nb: 2\n",
+        ),
+        (
+            "a: 1\n...\n# g\n\n...\n---\nb: 2\n",
+            ".z = 1",
+            "a: 1\nz: 1\n# g\n---\nb: 2\nz: 1\n",
+        ),
+        (
+            "a: 1\n...\n# g\n...\n---\nb: 2\n",
+            ".",
+            "a: 1\n---\n# g\nb: 2\n",
+        ),
         (
             "a: 1\n---\nnull\n# f\n---\n# g\n\nb: 2\n",
             ".z = 1",
@@ -353,4 +370,34 @@ fn tagged_or_inline_marker_document_owns_its_foot_comment_8788() -> Result<()> {
             "z: 1\n---\nz: 1\n# f\n",
         ),
     ])
+}
+
+/// Regression guard: a later `--- # m` line that takes an early return in `record_marker_comment`
+/// (blank line before content or `\r`-terminated comment line, where `#8201` still drops `# m`)
+/// must still disarm `document_boundary_fallback_bp` so `# b` never reaches back to clobber `# f`
+/// on the previous document (#8788).
+///
+/// Live yq v4.53.3 keeps `# f` on doc 1 in the first two cases and leaves doc 1 empty in the third
+/// (also printing `# m` on doc 2, which stays a known `#8201` gap).
+#[test]
+fn marker_comment_early_return_does_not_clobber_previous_doc_foot_8788() -> Result<()> {
+    for (doc, want) in [
+        (
+            "a: 1\n---\nnull\n# f\n--- # m\n# b\n\nc: 2\n",
+            "a: 1\nz: 1\n---\nz: 1\n# f\n---\n# b\n\nc: 2\nz: 1\n",
+        ),
+        (
+            "a: 1\n---\nnull\n# f\n--- # m\r\n# b\r\n",
+            "a: 1\nz: 1\n---\nz: 1\n# f\n---\nz: 1\n# b\n",
+        ),
+        (
+            "a: 1\n---\nnull\n--- # m\n# b\r\n",
+            "a: 1\nz: 1\n---\nz: 1\n---\nz: 1\n# b\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(".z = 1", doc, &[])?;
+        assert_eq!(code, 0, "{doc:?}");
+        assert_eq!(out, want, "{doc:?}");
+    }
+    Ok(())
 }
