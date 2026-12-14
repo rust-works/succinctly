@@ -36612,7 +36612,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
             detached,
             at_doc_root,
         };
-        let entry = match base_id {
+        let entry = match base_id.or_else(|| cur.track_pos.then(OwnedIdentity::unplaced)) {
             Some(id) => generic_item_into_owned::<_, S>(item).map(|v| {
                 let id = yq_cross_result_identity(id, is_comparison, tag);
                 YqContextItem::new(YqContextNode::OwnedWithId(Box::new((v, id))), tag)
@@ -63185,7 +63185,7 @@ fn place_computed_at_nodes<V: DocumentValue>(
             YqContextNode::Cursor(node) => item.node = YqContextNode::Cursor(*node),
             YqContextNode::Positioned(pos) => item.node = YqContextNode::Positioned(pos.clone()),
             YqContextNode::OwnedWithId(pair) => {
-                item.node = YqContextNode::OwnedWithId(pair.clone())
+                item.node = YqContextNode::OwnedWithId(pair.clone());
             }
             _ => {}
         }

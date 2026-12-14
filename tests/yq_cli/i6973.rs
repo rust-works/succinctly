@@ -391,14 +391,18 @@ fn eval_all_review_fixes_6973() -> Result<()> {
         ("(. + {\"z\": 1}) | all(line == 1)", "false\nfalse\nfalse\nfalse\n"),
         (
             "(. + {\"z\": 1}) | [any(.[]; line == 0), all(.[]; line == 1)]",
-            "[true,false]\n[true,false]\n[true,false]\n[true,false]\n",
+            "[true,false,true,false,true,false,true,false]\n",
         ),
         (
             "(. + {\"z\": 1}) | [any(line == 0), all(line == 1)]",
-            "[true,false]\n[true,false]\n[true,false]\n[true,false]\n",
+            "[true,false,true,false,true,false,true,false]\n",
         ),
         (
             "(. + {\"z\": 1}) | [any(.[]; (. style = \"\") | line == 1), all(.[]; (. style = \"\") | line == 1)]",
+            "[false,false,false,false,false,false,false,false]\n",
+        ),
+        (
+            "(.x = 99, {\"x\": 2}) | [any(.[]; (. style = \"\") | line == 1), all(.[]; (. style = \"\") | line == 1)]",
             "[false,false]\n[false,false]\n[false,false]\n[false,false]\n",
         ),
     ] {
