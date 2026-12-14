@@ -15297,13 +15297,6 @@ impl AliasEvalFlags {
         strip_style: false,
         sort_keys: false,
     };
-
-    /// Value-only evaluation (inside a construction or variable binding).
-    const VALUE_ONLY: Self = Self {
-        need_comments: false,
-        strip_style: false,
-        sort_keys: false,
-    };
 }
 
 /// Static path steps from a literal array expression (`["y", 0]`) for `setpath`/`delpaths`.
@@ -15320,8 +15313,9 @@ fn literal_owned_path_steps(expr: &Expr) -> Option<Vec<OwnedValue>> {
     for item in items {
         match strip_parens(item) {
             Expr::Literal(Literal::String(s)) => path.push(OwnedValue::String(s.clone())),
-            Expr::Literal(Literal::Int(i)) if *i >= 0 => path.push(OwnedValue::Int(*i)),
-            Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(i), _)) if *i >= 0 => {
+            Expr::Literal(Literal::Int(i) | Literal::NumberLiteral(NumberRepr::Int(i), _))
+                if *i >= 0 =>
+            {
                 path.push(OwnedValue::Int(*i));
             }
             _ => return None,
@@ -15482,10 +15476,9 @@ fn prefix_write_and_del_targets(expr: &Expr) -> Option<SafeAliasWriteTargets> {
                 scope.with_def(def, |scope| walk(then, scope, targets, dels))
             }
             Expr::FuncCall { name, args, .. } => {
-                let Some(def) = scope.resolve(name, args.len()) else {
-                    return false;
-                };
-                scope.in_def_body(def, false, |scope| walk(def.body, scope, targets, dels))
+                scope.resolve(name, args.len()).is_some_and(|def| {
+                    scope.in_def_body(def, false, |scope| walk(def.body, scope, targets, dels))
+                })
             }
             _ => false,
         }
@@ -15574,14 +15567,32 @@ fn safe_alias_write_targets(
     writes_leave_aliases_in_place(&targets.writes, groups).then_some(targets)
 }
 
+/// One enclosing `FuncDef` peeled by [`peel_func_defs`].
+struct PeeledDef<'e> {
+    name: &'e str,
+    params: &'e [jq::Param],
+    body: &'e Expr,
+}
+
 /// Peel enclosing `Paren` and `FuncDef` wrappers from `expr`, returning the outer `FuncDef`s in
 /// outermost-first order beside the inner expression.
-fn peel_func_defs(mut expr: &Expr) -> (Vec<&Expr>, &Expr) {
+fn peel_func_defs(mut expr: &Expr) -> (Vec<PeeledDef<'_>>, &Expr) {
     let mut defs = Vec::new();
     loop {
         expr = strip_parens(expr);
-        if let Expr::FuncDef { then, .. } = expr {
-            defs.push(expr);
+        if let Expr::FuncDef {
+            name,
+            params,
+            body,
+            then,
+            ..
+        } = expr
+        {
+            defs.push(PeeledDef {
+                name: name.as_str(),
+                params: params.as_slice(),
+                body: body.as_ref(),
+            });
             expr = then;
         } else {
             return (defs, expr);
@@ -15591,47 +15602,43 @@ fn peel_func_defs(mut expr: &Expr) -> (Vec<&Expr>, &Expr) {
 
 /// Re-wrap `inner` with `defs` (outermost-first), resetting each `FuncDef`'s cached `bound` field
 /// because `then` changed.
-fn wrap_func_defs(defs: &[&Expr], mut inner: Expr) -> Expr {
+fn wrap_func_defs(defs: &[PeeledDef<'_>], mut inner: Expr) -> Expr {
     for def in defs.iter().rev() {
-        if let Expr::FuncDef {
-            name, params, body, ..
-        } = def
-        {
-            inner = Expr::FuncDef {
-                name: name.clone(),
-                params: params.clone(),
-                body: body.clone(),
-                then: Box::new(inner),
-                bound: jq::FuncDefBound::default(),
-            };
-        }
+        inner = Expr::FuncDef {
+            name: def.name.to_string(),
+            params: def.params.to_vec(),
+            body: Box::new(def.body.clone()),
+            then: Box::new(inner),
+            bound: jq::FuncDefBound::default(),
+        };
     }
     inner
 }
 
 /// If `inner` is a zero-arity call to the innermost definition in `defs` and that definition is
 /// not self-recursive, return a clone of its body so a pipe/comma inside the `def` can be split.
-fn expand_tail_zero_arity_call(defs: &[&Expr], inner: &Expr) -> Option<Expr> {
+fn expand_tail_zero_arity_call(defs: &[PeeledDef<'_>], inner: &Expr) -> Option<Expr> {
     let Expr::FuncCall { name, args, .. } = strip_parens(inner) else {
         return None;
     };
-    if !args.is_empty() {
-        return None;
-    }
-    let Some(Expr::FuncDef {
-        name: def_name,
-        params,
-        body,
-        ..
-    }) = defs.last().copied()
-    else {
-        return None;
-    };
+    let def = defs.last()?;
     let recursive = jq::walk::any_subexpr(
-        body,
-        &mut |e| matches!(e, Expr::FuncCall { name: n, .. } if n == def_name),
+        def.body,
+        &mut |e| matches!(e, Expr::FuncCall { name: n, .. } if n == def.name),
     );
-    (def_name == name && params.is_empty() && !recursive).then(|| (**body).clone())
+    (args.is_empty() && def.name == name && def.params.is_empty() && !recursive)
+        .then(|| def.body.clone())
+}
+
+/// Peel enclosing `FuncDef` wrappers from `expr` and inline a non-recursive tail zero-arity call
+/// to the innermost definition.
+fn peel_and_expand(expr: &Expr) -> (Vec<PeeledDef<'_>>, std::borrow::Cow<'_, Expr>) {
+    let (defs, inner) = peel_func_defs(expr);
+    let inner = match expand_tail_zero_arity_call(&defs, inner) {
+        Some(body) => std::borrow::Cow::Owned(body),
+        None => std::borrow::Cow::Borrowed(inner),
+    };
+    (defs, inner)
 }
 
 /// Split a pipe (possibly wrapped in `FuncDef`/`Paren`) into its longest leading safe alias-write
@@ -15640,17 +15647,9 @@ fn split_safe_alias_write_prefix(
     expr: &Expr,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
 ) -> Option<(Expr, Expr, SafeAliasWriteTargets)> {
-    let (defs, inner) = peel_func_defs(expr);
-    let expanded;
-    let inner = match expand_tail_zero_arity_call(&defs, inner) {
-        Some(body) => {
-            expanded = body;
-            &expanded
-        }
-        None => inner,
-    };
+    let (defs, inner) = peel_and_expand(expr);
     let mut stages = Vec::new();
-    flatten_plain_pipe(inner, &mut stages);
+    flatten_plain_pipe(&inner, &mut stages);
     if stages.len() < 2 {
         return None;
     }
@@ -15668,7 +15667,7 @@ fn split_safe_alias_write_prefix(
 /// one.
 fn any_safe_comma_write(
     raw_branches: &[&Expr],
-    defs: &[&Expr],
+    defs: &[PeeledDef<'_>],
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
 ) -> bool {
     raw_branches.iter().any(|b| {
@@ -15691,27 +15690,19 @@ fn has_alias_write_remainder_shape(
     if split_trailing_static_nav(expr).is_some() {
         return true;
     }
-    let (defs, inner) = peel_func_defs(expr);
-    let expanded;
-    let inner = match expand_tail_zero_arity_call(&defs, inner) {
-        Some(body) => {
-            expanded = body;
-            &expanded
-        }
-        None => inner,
-    };
-    if let Expr::As { body, .. } = inner {
+    let (defs, inner) = peel_and_expand(expr);
+    if let Expr::As { body, .. } = &*inner {
         return has_alias_write_remainder_shape(&wrap_func_defs(&defs, (**body).clone()), groups);
     }
-    if let Some(raw_branches) = top_level_comma_branches(inner) {
+    if let Some(raw_branches) = top_level_comma_branches(&inner) {
         return any_safe_comma_write(&raw_branches, &defs, groups);
     }
-    if let Expr::Array(body) = inner {
+    if let Expr::Array(body) = &*inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         return safe_alias_write_targets(&wrapped, groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, groups);
     }
-    if let Expr::Object(entries) = inner {
+    if let Expr::Object(entries) = &*inner {
         return entries
             .iter()
             .all(|e| matches!(e.key, ObjectKey::Literal(_)))
@@ -15722,7 +15713,7 @@ fn has_alias_write_remainder_shape(
             });
     }
     let mut stages = Vec::new();
-    flatten_plain_pipe(inner, &mut stages);
+    flatten_plain_pipe(&inner, &mut stages);
     stages.len() >= 2
         && (top_level_comma_branches(stages[0])
             .is_some_and(|branches| any_safe_comma_write(&branches, &defs, groups))
@@ -15754,7 +15745,7 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         json_sourced_floats: false,
     };
     let root_indent = if matches!(value, OwnedValue::String(_)) {
-        config.indent_str.as_str()
+        "  "
     } else {
         ""
     };
@@ -15777,22 +15768,13 @@ fn serialize_for_reindex(value: &OwnedValue, comments: &CommentTree) -> String {
         format!("{head}{body}")
     };
     let mut leading = comments.meta().preamble().unwrap_or_default().to_string();
-    if !leading.is_empty() && !leading.ends_with('\n') {
-        leading.push('\n');
-    }
     if head_is_leading {
         leading.push_str(&head);
     }
-    let body = if is_collection {
-        if is_flow_safe(&value, &comments) {
-            with_trailing_comment(body, &trailing_comment_suffix(&comments, ""))
-        } else {
-            append_own_comment_line(body, comments.own(), "")
-        }
-    } else if !body.is_empty() {
-        with_trailing_comment(body, &trailing_comment_suffix(&comments, ""))
+    let body = if is_collection && !is_flow_safe(&value, &comments) {
+        append_own_comment_line(body, comments.own(), "")
     } else {
-        body
+        with_trailing_comment(body, &trailing_comment_suffix(&comments, ""))
     };
     let trailing = append_foot_comment_lines(String::new(), comments.meta().foot_comment(), "").0;
     let mut out = String::with_capacity(leading.len() + body.len() + trailing.len() + 2);
@@ -16078,9 +16060,6 @@ fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
         let Some(steps) = static_nav_steps(read_expr) else {
             return false;
         };
-        if steps.is_empty() {
-            return false;
-        }
         let read_owned = steps_to_owned_path(&steps);
         let read_render = redirect_path_through_aliases(&read_owned, groups, &merged, true, true);
         let read_write = redirect_path_through_aliases(&read_owned, groups, &merged, true, false);
@@ -16120,27 +16099,20 @@ fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
                 if sink.report_count() != reports_start {
                     return Ok(Some(Vec::new()));
                 }
-                if docs.len() == 1 {
-                    let (val, tree) = docs.remove(0);
-                    if can_defer_read(idx, tail) {
-                        state = Some((val, tree));
-                        slots.push(CommaSlot::FinalRead(tail.clone()));
-                    } else {
-                        let res =
-                            eval_tail_on_written_doc(val.clone(), tree.clone(), tail, sink, flags)?;
-                        if sink.report_count() != reports_start {
-                            return Ok(Some(Vec::new()));
-                        }
-                        state = Some((val, tree));
-                        slots.push(CommaSlot::Ready(res));
-                    }
+                let slot = if docs.len() == 1 && can_defer_read(idx, tail) {
+                    state = Some(docs.remove(0));
+                    CommaSlot::FinalRead(tail.clone())
                 } else {
+                    if docs.len() == 1 {
+                        state = Some(docs[0].clone());
+                    }
                     let res = eval_tail_over_docs(docs, tail, sink, flags, reports_start)?;
                     if sink.report_count() != reports_start {
                         return Ok(Some(Vec::new()));
                     }
-                    slots.push(CommaSlot::Ready(res));
-                }
+                    CommaSlot::Ready(res)
+                };
+                slots.push(slot);
             }
             BranchKind::Other => {
                 if can_defer_read(idx, branch) {
@@ -16175,73 +16147,146 @@ fn eval_alias_comma<W: AsRef<[u64]> + Clone>(
                     return Ok(Some(Vec::new()));
                 }
                 out.extend(res);
-                if sink.halted().is_some() {
-                    break;
-                }
             }
         }
     }
     Ok(Some(out))
 }
 
+/// Merge or overwrite `incoming` into `existing` at a repeated key of a constructed object,
+/// matching yq's `COLLECT_OBJECT` (`*`): mappings merge recursively, arrays preserve a replaced
+/// flow style while taking the incoming elements/anchor, and any other pair overwrites in place.
+fn merge_constructed_object_entry(
+    existing: &mut OwnedValue,
+    existing_tree: &mut CommentTree,
+    incoming: OwnedValue,
+    incoming_tree: CommentTree,
+    need_comments: bool,
+) {
+    match (existing, incoming) {
+        (OwnedValue::Object(dst), OwnedValue::Object(src)) => {
+            let mut merged_fields = need_comments.then(|| {
+                match std::mem::replace(existing_tree, CommentTree::empty()) {
+                    CommentTree::Object(meta, fields, _) => (
+                        if incoming_tree.declared_anchor().is_some() {
+                            incoming_tree.meta().clone()
+                        } else {
+                            meta.without_declared_anchor()
+                        },
+                        *fields,
+                    ),
+                    _ => (incoming_tree.meta().clone(), IndexMap::new()),
+                }
+            });
+            for (k, v) in src {
+                let v_tree = incoming_tree.field(&k).clone();
+                if let Some(slot) = dst.get_mut(k.as_str()) {
+                    let mut sub_tree = merged_fields
+                        .as_ref()
+                        .and_then(|(_, fields)| fields.get(&k))
+                        .cloned()
+                        .unwrap_or_else(CommentTree::empty);
+                    merge_constructed_object_entry(slot, &mut sub_tree, v, v_tree, need_comments);
+                    if let Some((_, fields)) = &mut merged_fields {
+                        fields.insert(k, sub_tree);
+                    }
+                } else {
+                    if let Some((_, fields)) = &mut merged_fields {
+                        fields.insert(k.clone(), v_tree);
+                    }
+                    dst.insert(k, v);
+                }
+            }
+            if let Some((meta, fields)) = merged_fields {
+                *existing_tree = CommentTree::object(meta, fields, IndexMap::new());
+            }
+        }
+        (OwnedValue::Array(dst), OwnedValue::Array(src)) => {
+            if need_comments {
+                let meta = if incoming_tree.meta().style.is_empty()
+                    && !existing_tree.meta().style.is_empty()
+                {
+                    let mut meta = existing_tree.meta().without_declared_anchor();
+                    if let Some(anchor) = incoming_tree.declared_anchor() {
+                        meta.anchor = Some(AnchorMark::Declares(anchor.to_string()));
+                    }
+                    meta
+                } else {
+                    incoming_tree.meta().clone()
+                };
+                let children = (0..src.len())
+                    .map(|i| incoming_tree.at_index(i).clone())
+                    .collect();
+                *existing_tree = CommentTree::array(meta, children);
+            }
+            *dst = src;
+        }
+        (slot, val) => {
+            *slot = val;
+            if need_comments {
+                *existing_tree = incoming_tree;
+            }
+        }
+    }
+}
+
 /// Evaluate a literal-key object construction whose entries contain an alias write
 /// (`{"v": (.y[0] = 9 | .x)}`, #8717), threading document mutations left to right.
 fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
     cursor: YamlCursor<'_, W>,
-    defs: &[&Expr],
+    defs: &[PeeledDef<'_>],
     entries: &[jq::ObjectEntry],
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
 ) -> Result<Option<Vec<ResultWithComments>>> {
-    if !entries
+    let Some(literal_entries): Option<Vec<(&str, &Expr)>> = entries
         .iter()
-        .all(|e| matches!(e.key, ObjectKey::Literal(_)))
-        || !entries.iter().any(|e| {
-            let wrapped = wrap_func_defs(defs, e.value.clone());
-            safe_alias_write_targets(&wrapped, groups).is_some()
-                || has_alias_write_remainder_shape(&wrapped, groups)
+        .map(|e| match &e.key {
+            ObjectKey::Literal(k) => Some((k.as_str(), &e.value)),
+            _ => None,
         })
-    {
+        .collect()
+    else {
+        return Ok(None);
+    };
+    if !literal_entries.iter().any(|&(_, value)| {
+        let wrapped = wrap_func_defs(defs, value.clone());
+        safe_alias_write_targets(&wrapped, groups).is_some()
+            || has_alias_write_remainder_shape(&wrapped, groups)
+    }) {
         return Ok(None);
     }
-    let mut pairs: Vec<(&str, Vec<OwnedValue>)> = Vec::with_capacity(entries.len());
+    let entry_flags = AliasEvalFlags {
+        need_comments: flags.need_comments,
+        strip_style: false,
+        sort_keys: false,
+    };
+    let mut pairs: Vec<(&str, Vec<ResultWithComments>)> = Vec::with_capacity(literal_entries.len());
     let mut state: Option<(OwnedValue, CommentTree)> = None;
     let reports_start = sink.report_count();
-    for entry in entries {
-        let ObjectKey::Literal(key) = &entry.key else {
-            return Ok(None);
-        };
-        let wrapped = wrap_func_defs(defs, entry.value.clone());
+    for (key, value) in literal_entries {
+        let wrapped = wrap_func_defs(defs, value.clone());
         let res = if safe_alias_write_targets(&wrapped, groups).is_some() {
             let mut docs = eval_write_on_state(&state, cursor, &wrapped, sink)?;
             if docs.len() == 1 && sink.report_count() == reports_start {
                 let (val, tree) = docs.remove(0);
-                state = Some((val.clone(), tree));
-                vec![(val, CommentTree::empty())]
+                state = Some((val.clone(), tree.clone()));
+                vec![(val, tree)]
             } else {
                 docs
             }
         } else if let Some((prefix, tail, _)) = split_safe_alias_write_prefix(&wrapped, groups) {
-            let mut docs = eval_write_on_state(&state, cursor, &prefix, sink)?;
+            let docs = eval_write_on_state(&state, cursor, &prefix, sink)?;
             if sink.report_count() != reports_start {
                 return Ok(Some(Vec::new()));
             }
             if docs.len() == 1 {
-                let (val, tree) = docs.remove(0);
-                let out = eval_tail_on_written_doc(
-                    val.clone(),
-                    tree.clone(),
-                    &tail,
-                    sink,
-                    AliasEvalFlags::VALUE_ONLY,
-                )?;
-                state = Some((val, tree));
-                out
-            } else {
-                eval_tail_over_docs(docs, &tail, sink, AliasEvalFlags::VALUE_ONLY, reports_start)?
+                state = Some(docs[0].clone());
             }
+            eval_tail_over_docs(docs, &tail, sink, entry_flags, reports_start)?
         } else {
-            eval_expr_on_state(&state, cursor, &wrapped, sink, AliasEvalFlags::VALUE_ONLY)?
+            eval_expr_on_state(&state, cursor, &wrapped, sink, entry_flags)?
         };
         if sink.report_count() != reports_start || sink.halted().is_some() {
             return Ok(Some(Vec::new()));
@@ -16250,12 +16295,12 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
             pairs.clear();
             continue;
         }
-        pairs.push((key.as_str(), res.into_iter().map(|(v, _)| v).collect()));
+        pairs.push((key, res));
     }
     if pairs.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let mut rows: Vec<Vec<(&str, OwnedValue)>> = vec![Vec::with_capacity(pairs.len())];
+    let mut rows: Vec<Vec<(&str, ResultWithComments)>> = vec![Vec::with_capacity(pairs.len())];
     for (key, vals) in pairs {
         let mut next = Vec::new();
         for row in &rows {
@@ -16270,11 +16315,37 @@ fn eval_alias_object_construction<W: AsRef<[u64]> + Clone>(
     let out = rows
         .into_iter()
         .map(|row| {
-            let mut builder = ObjectBuilder::new();
-            for (key, val) in row {
-                builder.push::<YqSemantics>(key.to_string(), val);
+            let mut fields: IndexMap<String, OwnedValue> = IndexMap::with_capacity(row.len());
+            let mut trees: IndexMap<String, CommentTree> = IndexMap::new();
+            for (key, (val, tree)) in row {
+                if let Some(existing) = fields.get_mut(key) {
+                    let mut existing_tree =
+                        trees.get(key).cloned().unwrap_or_else(CommentTree::empty);
+                    merge_constructed_object_entry(
+                        existing,
+                        &mut existing_tree,
+                        val,
+                        tree,
+                        flags.need_comments,
+                    );
+                    if flags.need_comments {
+                        trees.insert(key.to_string(), existing_tree);
+                    }
+                } else {
+                    fields.insert(key.to_string(), val);
+                    if flags.need_comments {
+                        trees.insert(key.to_string(), tree);
+                    }
+                }
             }
-            (OwnedValue::Object(builder.finish()), CommentTree::empty())
+            let mut value = OwnedValue::Object(fields.into());
+            let mut tree = if flags.need_comments {
+                CommentTree::object(NodeMeta::empty(), trees, IndexMap::new())
+            } else {
+                CommentTree::empty()
+            };
+            finalize_written_doc(&mut value, &mut tree, flags);
+            (value, tree)
         })
         .collect();
     Ok(Some(out))
@@ -16303,18 +16374,10 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     {
         return Ok(None);
     }
-    let (defs, inner) = peel_func_defs(expr);
+    let (defs, inner) = peel_and_expand(expr);
     if defs.is_empty() && writes_before_reads(expr).is_some() {
         return Ok(None);
     }
-    let expanded;
-    let inner = match expand_tail_zero_arity_call(&defs, inner) {
-        Some(body) => {
-            expanded = body;
-            &expanded
-        }
-        None => inner,
-    };
     let groups = collect_alias_groups(cursor);
 
     // 1. `EXPR as $var | BODY`: evaluate `EXPR` against the pre-write document, substitute `$var`
@@ -16324,7 +16387,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         expr: source,
         var,
         body,
-    } = inner
+    } = &*inner
     {
         let wrapped_body = wrap_func_defs(&defs, (**body).clone());
         if !has_alias_write_remainder_shape(&wrapped_body, &groups) {
@@ -16366,7 +16429,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
 
     // 2. Top-level comma (`.y[0] = 9, .x`, `.x, .y[0] = 9`, `del(.y[0]), .x`, ...).
-    if let Some(raw_branches) = top_level_comma_branches(inner) {
+    if let Some(raw_branches) = top_level_comma_branches(&inner) {
         let branches: Vec<Expr> = raw_branches
             .into_iter()
             .map(|b| wrap_func_defs(&defs, b.clone()))
@@ -16375,7 +16438,7 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
 
     // 3. Array construction (`[.y[0] = 9, .x]`, `[.y[0] = 9 | .x]`, `[.a.p = 2 | .b]`).
-    if let Expr::Array(body) = inner {
+    if let Expr::Array(body) = &*inner {
         let wrapped = wrap_func_defs(&defs, (**body).clone());
         if safe_alias_write_targets(&wrapped, &groups).is_some()
             || has_alias_write_remainder_shape(&wrapped, &groups)
@@ -16393,15 +16456,15 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     }
 
     // 4. Literal-key object construction (`{"v": (.y[0] = 9 | .x)}`).
-    if let Expr::Object(entries) = inner {
-        return eval_alias_object_construction(cursor, &defs, entries, &groups, sink);
+    if let Expr::Object(entries) = &*inner {
+        return eval_alias_object_construction(cursor, &defs, entries, &groups, sink, flags);
     }
 
     // 5. Pipe with a comma head (`(.y[0] = 9, .x) | length`) or a safe write prefix followed by
     //    any tail (`.y[0] = 9 | .x | .[1] = 7`, `.y[0] = 9 | ..`, `.y[0] = 9 | [.. | path]`,
     //    `def f: .y[0] = 9; f | .x`, `del(.y[0]) | [.x]`, `.a.p = 2 | sort_keys(.) | [.b]`).
     let mut stages = Vec::new();
-    flatten_plain_pipe(inner, &mut stages);
+    flatten_plain_pipe(&inner, &mut stages);
     if stages.len() < 2 {
         return Ok(None);
     }
