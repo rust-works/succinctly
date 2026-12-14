@@ -4118,16 +4118,22 @@ fn write_object_key<Out: Write, W: Clone + AsRef<[u64]>>(
     let StandardJson::String(key) = frame.cursor(field.key_bp).value() else {
         return Err(MalformedJsonError::new(EvalError::malformed_json_text(frame.text)).into());
     };
-    write_json_string_zero_copy(
-        out,
-        field.raw(frame.text),
-        field.escaped,
-        field.has_del,
-        key,
-        config,
-    )?;
-    out.write_all(b":")?;
-    out.write_all(space_after_colon.as_bytes())?;
+    let raw = field.raw(frame.text);
+    if config.sort_keys
+        && (field.escaped || std::str::from_utf8(raw).is_err())
+        && key.as_str().is_err()
+    {
+        let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or(raw);
+        let fallback = String::from_utf8_lossy(inner);
+        write_json_string_escaped(out, &fallback, config.ascii_output)?;
+    } else {
+        write_json_string_zero_copy(out, raw, field.escaped, field.has_del, key, config)?;
+    }
+    out.write_all(if space_after_colon.is_empty() {
+        b":"
+    } else {
+        b": "
+    })?;
     Ok(())
 }
 
@@ -4179,6 +4185,24 @@ impl<Out: Write> core::fmt::Write for IoFmtWriter<'_, Out> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn validate_raw_utf8_strict(raw: &[u8]) -> Result<()> {
+    if std::str::from_utf8(raw).is_err() {
+        return Err(MalformedJsonError::new(EvalError::decode_failure(
+            succinctly::json::light::JsonError::InvalidUtf8.message(),
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn decode_failure_malformed(msg: &'static str) -> anyhow::Error {
+    MalformedJsonError::new(EvalError::decode_failure(msg)).into()
+}
+
 /// Stream a JSON-escaped string (with surrounding `"..."`) directly into `out`
 /// with zero intermediate heap allocations.
 #[inline]
@@ -4210,11 +4234,18 @@ fn write_json_string_zero_copy<Out: Write>(
     config: &OutputConfig,
 ) -> Result<()> {
     if !(config.ascii_output || escaped || has_del && config.convention.uses_jq_escape_table()) {
+        if config.sort_keys | config.color_output {
+            validate_raw_utf8_strict(raw)?;
+        }
         out.write_all(raw)?;
-    } else if let Ok(decoded) = s.as_str() {
-        write_json_string_escaped(out, &decoded, config.ascii_output)?;
     } else {
-        out.write_all(raw)?;
+        match s.as_str() {
+            Ok(decoded) => write_json_string_escaped(out, &decoded, config.ascii_output)?,
+            Err(e) if config.sort_keys || config.color_output || config.ascii_output => {
+                return Err(decode_failure_malformed(e.message()));
+            }
+            Err(_) => out.write_all(raw)?,
+        }
     }
     Ok(())
 }
@@ -23267,33 +23298,21 @@ fn write_output_jq_value_with_scratch<Out: Write, Wrd: Clone + AsRef<[u64]>>(
 
 /// Whether a record is written by the streaming writers (`print_json`,
 /// `print_owned_json`) rather than materialized and handed to `format_json`:
-/// `-S`, `-C` and `-a` each need the whole value (#2662). The one fork
-/// [`render_json_body`], [`write_output_owned_value`] and [`echoable_span`]
-/// all take, so a flag added to it reaches all three (#3909).
+/// `-S` and `-a` stream directly through `print_json` / `print_owned_json`
+/// without whole-document materialization; only `-C` wraps the writer in
+/// `JsonColorWriter`.
 fn writes_lazily(config: &OutputConfig) -> bool {
-    !config.sort_keys && !config.color_output && !config.ascii_output
+    !config.color_output
 }
 
-/// Whether a `-C` record is still written by the streaming writers, with its
-/// text colored on the way out, rather than materialized for `format_json`
-/// (#5415). `-S` and `-a` still need the whole value, so they keep the
-/// materializing route, and color its text in blocks afterwards.
+/// Every `-C` record is streamed through `JsonColorWriter` (including `-S` and `-a`).
 fn streams_colored(config: &OutputConfig) -> bool {
-    config.color_output && !config.sort_keys && !config.ascii_output
+    config.color_output
 }
 
 /// The source text of a cursor-backed `value` when the compact jq-compat
 /// render would write exactly those bytes (#3909), or `None` when it would
 /// not, the config rules a verbatim span out, or `value` is not a cursor.
-///
-/// The decision `JsonCursor::stream_json` makes for the M2 fast path, made
-/// for the general path's printer. The config half mirrors
-/// [`render_json_body`]'s own fork ([`writes_lazily`]), narrowed to what a
-/// verbatim span can stand in for: a source-preserving convention is not this
-/// writer, and a non-compact layout needs whitespace the source does not
-/// have. `depth` is the level the value is
-/// printed at, so the scan refuses the same over-deep documents `print_json`
-/// does.
 fn echoable_span<'a, Wrd: Clone + AsRef<[u64]>>(
     value: &JqValue<'a, Wrd>,
     config: &OutputConfig,
@@ -23302,7 +23321,12 @@ fn echoable_span<'a, Wrd: Clone + AsRef<[u64]>>(
     let JqValue::Cursor(cursor) = value else {
         return None;
     };
-    if !writes_lazily(config) || config.convention.preserves_source_values() || !config.compact {
+    if config.sort_keys
+        || config.color_output
+        || config.ascii_output
+        || config.convention.preserves_source_values()
+        || !config.compact
+    {
         return None;
     }
     cursor.canonical_compact_span(depth)
@@ -24730,6 +24754,14 @@ where
                         } else {
                             scratch.len() - base
                         };
+                        if config.sort_keys && count > 1 {
+                            if let Err(e) =
+                                sort_cursor_object_fields(&mut scratch[base..base + count], &frame)
+                            {
+                                scratch.truncate(base);
+                                return Err(e);
+                            }
+                        }
 
                         out.write_all(b"{")?;
                         for i in 0..count {
@@ -24818,32 +24850,44 @@ where
             )?;
         }
         JqValue::Object(obj) => {
-            write_json_container(
-                out,
-                obj.iter(),
-                obj.len(),
-                (b'{', b'}'),
-                &container_layout,
-                |out, (k, v)| {
-                    write_json_string_escaped(out, k, config.ascii_output)?;
-                    out.write_all(b":")?;
-                    out.write_all(space_after_colon.as_bytes())?;
-                    // #3909: as the array arm above.
-                    if let Some(span) = echoable_span(v, config, level + 1) {
-                        return Ok(out.write_all(span.as_bytes())?);
-                    }
-                    print_json(
-                        out,
-                        v,
-                        formatter,
-                        config,
-                        level + 1,
-                        scratch,
-                        array_scratch,
-                        None,
-                    )
-                },
-            )?;
+            if config.sort_keys && obj.len() > 1 {
+                print_jq_object_sorted(
+                    out,
+                    obj,
+                    formatter,
+                    config,
+                    level,
+                    &container_layout,
+                    scratch,
+                    array_scratch,
+                )?;
+            } else {
+                write_json_container(
+                    out,
+                    obj.iter(),
+                    obj.len(),
+                    (b'{', b'}'),
+                    &container_layout,
+                    |out, (k, v)| {
+                        write_json_string_escaped(out, k, config.ascii_output)?;
+                        out.write_all(if compact { b":" } else { b": " })?;
+                        // #3909: as the array arm above.
+                        if let Some(span) = echoable_span(v, config, level + 1) {
+                            return Ok(out.write_all(span.as_bytes())?);
+                        }
+                        print_json(
+                            out,
+                            v,
+                            formatter,
+                            config,
+                            level + 1,
+                            scratch,
+                            array_scratch,
+                            None,
+                        )
+                    },
+                )?;
+            }
         }
         // Genuinely lazy: stream each key's raw bytes straight from its
         // cursor, same zero-copy convention as `JqValue::Cursor`'s
@@ -25042,7 +25086,6 @@ where
     // #3155 had pinned on every route. `format_json` (`output.rs`) reads the same flag.
     let compact = config.compact;
     let indent = config.indent_string.as_str();
-    let space_after_colon = if compact { "" } else { " " };
     let container_layout = JsonContainerLayout {
         compact,
         indent,
@@ -25084,22 +25127,169 @@ where
             )?;
         }
         OwnedValue::Object(obj) => {
-            write_json_container(
-                out,
-                obj.iter(),
-                obj.len(),
-                (b'{', b'}'),
-                &container_layout,
-                |out, (k, v)| {
-                    write_json_string_escaped(out, k, config.ascii_output)?;
-                    out.write_all(b":")?;
-                    out.write_all(space_after_colon.as_bytes())?;
-                    print_owned_json(out, v, formatter, config, level + 1)
-                },
-            )?;
+            if config.sort_keys && obj.len() > 1 {
+                print_owned_object_sorted(out, obj, formatter, config, level, &container_layout)?;
+            } else {
+                write_json_container(
+                    out,
+                    obj.iter(),
+                    obj.len(),
+                    (b'{', b'}'),
+                    &container_layout,
+                    |out, (k, v)| {
+                        write_json_string_escaped(out, k, config.ascii_output)?;
+                        out.write_all(if compact { b":" } else { b": " })?;
+                        print_owned_json(out, v, formatter, config, level + 1)
+                    },
+                )?;
+            }
         }
     }
     Ok(())
+}
+
+/// Out-of-line `-S` key sorter for cursor-backed JSON objects so the recursive
+/// `print_json` frame stays small when `-S` is off.
+#[cold]
+#[inline(never)]
+fn sort_cursor_object_fields<Wrd: Clone + AsRef<[u64]>>(
+    fields_slice: &mut [PreparedField],
+    frame: &Frame<'_, Wrd>,
+) -> Result<()> {
+    let text = frame.text;
+    if fields_slice.iter().all(|f| !f.escaped) {
+        succinctly::util::sort::sort_slice_by(fields_slice, |a, b| {
+            let ra = a.raw(text);
+            let rb = b.raw(text);
+            let ka = ra.get(1..ra.len().saturating_sub(1)).unwrap_or(ra);
+            let kb = rb.get(1..rb.len().saturating_sub(1)).unwrap_or(rb);
+            ka.cmp(kb)
+        });
+    } else {
+        let mut keyed: Vec<(Cow<'_, str>, bool, PreparedField)> =
+            Vec::with_capacity(fields_slice.len());
+        let mut any_fallback = false;
+        for &field in fields_slice.iter() {
+            let raw = field.raw(text);
+            let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or(raw);
+            let (key, is_fallback) = if !field.escaped {
+                match std::str::from_utf8(inner) {
+                    Ok(s) => (Cow::Borrowed(s), false),
+                    Err(_) => (String::from_utf8_lossy(inner), true),
+                }
+            } else {
+                match frame.cursor(field.key_bp).value() {
+                    StandardJson::String(k) => match k.as_str() {
+                        Ok(s) => (s, false),
+                        Err(_) => (String::from_utf8_lossy(inner), true),
+                    },
+                    _ => {
+                        return Err(MalformedJsonError::new(EvalError::malformed_json_text(
+                            frame.text,
+                        ))
+                        .into());
+                    }
+                }
+            };
+            any_fallback |= is_fallback;
+            keyed.push((key, is_fallback, field));
+        }
+        succinctly::util::sort::sort_slice_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+        if any_fallback {
+            for pair in keyed.windows(2) {
+                if pair[0].0 == pair[1].0 && (pair[0].1 || pair[1].1) {
+                    return Err(decode_failure_malformed("object key is ambiguous"));
+                }
+            }
+        }
+        for (dst, (_, _, field)) in fields_slice.iter_mut().zip(keyed) {
+            *dst = field;
+        }
+    }
+    Ok(())
+}
+
+/// Out-of-line `-S` object writer for `JqValue::Object` so the recursive
+/// `print_json` frame stays small when `-S` is off.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn print_jq_object_sorted<'a, F, Out, Wrd>(
+    out: &mut Out,
+    obj: &succinctly::jq::ObjectMapOf<JqValue<'a, Wrd>>,
+    formatter: &F,
+    config: &OutputConfig,
+    level: usize,
+    container_layout: &JsonContainerLayout<'_>,
+    scratch: &mut Vec<PreparedField>,
+    array_scratch: &mut Vec<(usize, usize)>,
+) -> Result<()>
+where
+    F: LiteralFormatter,
+    Out: Write,
+    Wrd: Clone + AsRef<[u64]>,
+{
+    let compact = config.compact;
+    let mut sorted: Vec<(&String, &JqValue<'a, Wrd>)> = obj.iter().collect();
+    succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
+    write_json_container(
+        out,
+        sorted,
+        obj.len(),
+        (b'{', b'}'),
+        container_layout,
+        |out, (k, v)| {
+            write_json_string_escaped(out, k, config.ascii_output)?;
+            out.write_all(if compact { b":" } else { b": " })?;
+            if let Some(span) = echoable_span(v, config, level + 1) {
+                return Ok(out.write_all(span.as_bytes())?);
+            }
+            print_json(
+                out,
+                v,
+                formatter,
+                config,
+                level + 1,
+                scratch,
+                array_scratch,
+                None,
+            )
+        },
+    )
+}
+
+/// Out-of-line `-S` object writer for `OwnedValue::Object` so the recursive
+/// `print_owned_json` frame stays small when `-S` is off.
+#[cold]
+#[inline(never)]
+fn print_owned_object_sorted<F, Out>(
+    out: &mut Out,
+    obj: &succinctly::jq::ObjectMapOf<OwnedValue>,
+    formatter: &F,
+    config: &OutputConfig,
+    level: usize,
+    container_layout: &JsonContainerLayout<'_>,
+) -> Result<()>
+where
+    F: LiteralFormatter,
+    Out: Write,
+{
+    let compact = config.compact;
+    let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+    succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
+    let count = sorted.len();
+    write_json_container(
+        out,
+        sorted,
+        count,
+        (b'{', b'}'),
+        container_layout,
+        |out, (k, v)| {
+            write_json_string_escaped(out, k, config.ascii_output)?;
+            out.write_all(if compact { b":" } else { b": " })?;
+            print_owned_json(out, v, formatter, config, level + 1)
+        },
+    )
 }
 
 /// Format a value as JSON.

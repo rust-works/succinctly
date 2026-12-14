@@ -112405,10 +112405,16 @@ fn test_duplicate_key_axis_follows_the_same_convention_2874() -> Result<()> {
         );
     }
 
-    // `--preserve-input` keeps both occurrences on the cursor-streaming
-    // routes ...
-    // (`--slurp` among them since #2847) ...
-    for extra in [vec!["-c"], vec!["-c", "-S"], vec![], vec!["-c", "--slurp"]] {
+    // `--preserve-input` keeps both occurrences on every cursor-streaming
+    // route (`--slurp` among them since #2847, `-a` among them since streaming
+    // ASCII output closed #2986).
+    for extra in [
+        vec!["-c"],
+        vec!["-c", "-S"],
+        vec!["-c", "-a"],
+        vec![],
+        vec!["-c", "--slurp"],
+    ] {
         let mut args = extra.clone();
         args.push("--preserve-input");
         let (out, code) = run_jq_stdin(".", input, &args)?;
@@ -112418,15 +112424,6 @@ fn test_duplicate_key_axis_follows_the_same_convention_2874() -> Result<()> {
             "args={args:?}: expected both occurrences, got {out:?}"
         );
     }
-
-    // ... and loses them on the materializing ones (#2986, pre-existing).
-    let args = ["-c", "-a", "--preserve-input"];
-    let (out, code) = run_jq_stdin(".", input, &args)?;
-    assert_eq!(code, 0, "args={args:?}");
-    assert!(
-        !out.contains(r#""a":1"#),
-        "args={args:?}: #2986 is fixed -- update this test's expectation, got {out:?}"
-    );
 
     Ok(())
 }

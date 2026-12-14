@@ -1462,21 +1462,9 @@ impl<const N: usize> StackFmt<N> {
     }
 
     #[inline]
-    fn push_byte(&mut self, b: u8) {
-        self.buf[self.len] = b;
-        self.len += 1;
-    }
-
-    #[inline]
     fn push_bytes(&mut self, bytes: &[u8]) {
         self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
         self.len += bytes.len();
-    }
-
-    #[inline]
-    fn push_zeros(&mut self, count: usize) {
-        self.buf[self.len..self.len + count].fill(b'0');
-        self.len += count;
     }
 
     #[inline]
@@ -1507,22 +1495,64 @@ fn format_sci_on_stack(f: f64, buf: &mut StackFmt<40>) -> (usize, i64) {
         "format_sci_on_stack requires a finite value; NaN/Infinity must be special-cased by the caller"
     );
     let _ = write!(buf, "{f:e}");
-    let sci = buf.as_str();
-    let e_pos = sci
-        .find('e')
-        .expect("Rust's exponential formatter always includes a lowercase 'e'");
-    let exp: i64 = sci[e_pos + 1..]
-        .parse()
-        .expect("exponent from Rust's exponential formatter is always a valid i64");
+    let bytes = &buf.buf[..buf.len];
+    let mut e_pos = bytes.len();
+    while e_pos > 0 {
+        e_pos -= 1;
+        if bytes[e_pos] == b'e' {
+            break;
+        }
+    }
+    let exp_bytes = &bytes[e_pos + 1..];
+    let (neg, digits) = if exp_bytes.first() == Some(&b'-') {
+        (true, &exp_bytes[1..])
+    } else {
+        (false, exp_bytes)
+    };
+    let mut exp = 0i64;
+    for &b in digits {
+        exp = exp * 10 + i64::from(b - b'0');
+    }
+    if neg {
+        exp = -exp;
+    }
     (e_pos, exp)
 }
 
 /// Format a finite `f64` into `buf` (at most 48 bytes) using jq's bare-float convention,
 /// running `flt2dec` only once and with zero heap allocations.
 pub fn format_jq_bare_float_bytes(f: f64, out_buf: &mut [u8; 48]) -> &[u8] {
+    // Exact integer fast path: every exact integer in `[-2^53, 2^53]` has at
+    // most 16 digits (`decpt <= 16 <= ndigits + 15`), so jq never prints it in
+    // scientific notation and it can never sit on a decimal midpoint tie.
+    if f.abs() <= 9_007_199_254_740_992.0 {
+        let i = f as i64;
+        if i as f64 == f {
+            if i == 0 && f.is_sign_negative() {
+                out_buf[0] = b'-';
+                out_buf[1] = b'0';
+                return &out_buf[..2];
+            }
+            let mut int_buf = [0u8; 20];
+            let s = format_i64_bytes(i, &mut int_buf);
+            let n = s.len();
+            out_buf[..n].copy_from_slice(s);
+            return &out_buf[..n];
+        }
+    }
+
     let mut sci_buf = StackFmt::<40>::new();
     let (mantissa_len, exp) = format_sci_on_stack(f, &mut sci_buf);
-    let is_sci = jq_float_is_scientific_from_digits(&sci_buf.as_str()[..mantissa_len], exp);
+    let mantissa = &sci_buf.buf[..mantissa_len];
+    let (neg, mag) = if mantissa.first() == Some(&b'-') {
+        (true, &mantissa[1..])
+    } else {
+        (false, mantissa)
+    };
+    // `mag` is either `"d"` (1 digit) or `"d.ddd..."` (`mag.len() - 1` digits).
+    let ndigits = if mag.len() > 2 { mag.len() - 1 } else { 1 };
+    let decpt = exp + 1;
+    let is_sci = decpt <= -4 || decpt > ndigits as i64 + 15;
 
     if is_sci {
         if shortest_decimal_is_wrong_tie(f, &sci_buf.as_str()[..mantissa_len], exp) {
@@ -1548,46 +1578,54 @@ pub fn format_jq_bare_float_bytes(f: f64, out_buf: &mut [u8; 48]) -> &[u8] {
         return &out_buf[..len];
     }
 
-    // Non-scientific fixed-point rendering derived directly from the single `{f:e}` digits.
-    let mantissa = &sci_buf.buf[..mantissa_len];
-    let mut fixed = StackFmt::<48>::new();
-    let (neg, mag) = if mantissa.first() == Some(&b'-') {
-        (true, &mantissa[1..])
-    } else {
-        (false, mantissa)
-    };
+    // Non-scientific fixed-point rendering written directly into `out_buf`.
+    let mut len = 0usize;
     if neg {
-        fixed.push_byte(b'-');
+        out_buf[len] = b'-';
+        len += 1;
     }
-    // `mag` is either `"d"` (1 digit) or `"d.ddd..."` (`mag.len() - 1` digits).
     let first_digit = mag[0];
     let rest_digits = if mag.len() > 2 { &mag[2..] } else { &[] };
-    let ndigits = 1 + rest_digits.len();
-    let decpt = exp + 1;
     if decpt <= 0 {
-        fixed.push_bytes(b"0.");
-        fixed.push_zeros((-decpt) as usize);
-        fixed.push_byte(first_digit);
-        fixed.push_bytes(rest_digits);
+        out_buf[len] = b'0';
+        out_buf[len + 1] = b'.';
+        len += 2;
+        let zeros = (-decpt) as usize;
+        out_buf[len..len + zeros].fill(b'0');
+        len += zeros;
+        out_buf[len] = first_digit;
+        len += 1;
+        out_buf[len..len + rest_digits.len()].copy_from_slice(rest_digits);
+        len += rest_digits.len();
     } else {
         let decpt_u = decpt as usize;
         if decpt_u >= ndigits {
-            fixed.push_byte(first_digit);
-            fixed.push_bytes(rest_digits);
-            fixed.push_zeros(decpt_u - ndigits);
+            out_buf[len] = first_digit;
+            len += 1;
+            out_buf[len..len + rest_digits.len()].copy_from_slice(rest_digits);
+            len += rest_digits.len();
+            let zeros = decpt_u - ndigits;
+            out_buf[len..len + zeros].fill(b'0');
+            len += zeros;
         } else {
-            fixed.push_byte(first_digit);
+            out_buf[len] = first_digit;
+            len += 1;
             let before_dot = decpt_u - 1;
-            fixed.push_bytes(&rest_digits[..before_dot]);
-            fixed.push_byte(b'.');
-            fixed.push_bytes(&rest_digits[before_dot..]);
+            out_buf[len..len + before_dot].copy_from_slice(&rest_digits[..before_dot]);
+            len += before_dot;
+            out_buf[len] = b'.';
+            len += 1;
+            let after_dot = &rest_digits[before_dot..];
+            out_buf[len..len + after_dot.len()].copy_from_slice(after_dot);
+            len += after_dot.len();
         }
     }
-    if shortest_decimal_is_wrong_tie(f, fixed.as_str(), 0) {
-        fixed.buf[fixed.len - 1] -= 1;
+    // SAFETY: `out_buf[..len]` contains only ASCII `-`, `.`, and `0`..=`9`.
+    let fixed_str = core::str::from_utf8(&out_buf[..len]).expect("float digits are ASCII");
+    if shortest_decimal_is_wrong_tie(f, fixed_str, 0) {
+        out_buf[len - 1] -= 1;
     }
-    out_buf[..fixed.len].copy_from_slice(&fixed.buf[..fixed.len]);
-    &out_buf[..fixed.len]
+    &out_buf[..len]
 }
 
 /// Write a finite `f64` using jq's bare-float convention directly into `out` with zero heap
@@ -1710,6 +1748,14 @@ pub(crate) fn shortest_decimal_is_wrong_tie(f: f64, s: &str, extra_exp10: i64) -
     // The sign never affects the tie check below (magnitude-only).
     let (_, magnitude) = strip_leading_sign(s);
     let (int_part, frac_part) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    let q = extra_exp10 - frac_part.len() as i64;
+    // Necessary mod-5 filter before parsing digits into `u128`: for `q < 0`,
+    // `5^(-q)` must divide `2n - 1`, so `5 | (2n - 1)`, which holds iff
+    // `n ≡ 3 (mod 5)`. Combined with `last_byte` being odd above, only `'3'`
+    // can ever satisfy this, rejecting 90% of all fractional floats in 1 compare.
+    if q < 0 && last_byte != b'3' {
+        return false;
+    }
     let Some(n) = int_part
         .bytes()
         .chain(frac_part.bytes())
@@ -1719,7 +1765,6 @@ pub(crate) fn shortest_decimal_is_wrong_tie(f: f64, s: &str, extra_exp10: i64) -
     else {
         return false;
     };
-    let q = extra_exp10 - frac_part.len() as i64;
 
     // Cheap necessary condition for a tie (#4915). The midpoint is `(2n - 1) / 2 * 10^q`; for a
     // negative `q` that is `(2n - 1) / (2^(1-q) * 5^-q)`, and a double is a dyadic rational, so
