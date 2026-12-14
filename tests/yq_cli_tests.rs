@@ -15100,52 +15100,72 @@ fn test_flow_dash_space_scalar_is_refused_6413() -> Result<()> {
 }
 
 // ============================================================================
-// Inline block sequence as a mapping value (#325)
+// Inline block sequence as a mapping value (#325, refused in yq since #6355)
 // ============================================================================
-// `a: - x` is invalid YAML (test-suite case 5U3A) and `yq` rejects it. The
-// loader does minimal validation by design, so rather than silently dropping
-// the item -- which is what it used to do, yielding `{"a":null}` -- it parses
-// the obvious extension. Strict rejection stays available via `yaml validate`.
+// `a: - x` is invalid YAML (test-suite case 5U3A) and `yq` rejects it with
+// `block sequence entries are not allowed in this context`. The library loader
+// (`YamlIndex::build`) keeps #325's lenient reading (`src/yaml/light.rs`),
+// while `succinctly yq` (`yq_mode`) refuses it since #6355 (`tests/yq_cli/i6355.rs`
+// pins the wider matrix).
 
 #[test]
-fn test_inline_sequence_as_mapping_value_is_not_dropped() -> Result<()> {
-    let (output, exit_code) = run_yq_stdin(".", "a: - x\n", &["-o", "json", "-I0"])?;
-    assert_eq!(exit_code, 0);
-    assert_eq!(output.trim(), r#"{"a":["x"]}"#);
+fn test_inline_sequence_as_mapping_value_is_refused_6355() -> Result<()> {
+    let (output, err, exit_code) =
+        run_yq_stdin_with_stderr(".", "a: - x\n", &["-o", "json", "-I0"])?;
+    assert_ne!(exit_code, 0);
+    assert_eq!(output, "");
+    assert!(
+        err.contains("block sequence entries are not allowed in this context"),
+        "{err}"
+    );
     Ok(())
 }
 
 #[test]
-fn test_inline_sequence_continuation_line_joins_same_sequence() -> Result<()> {
-    // 5U3A itself: both items belong to one sequence, keyed off the column of
-    // the `-` rather than a fixed indent.
-    let (output, exit_code) = run_yq_stdin(".", "key: - a\n     - b\n", &["-o", "json", "-I0"])?;
-    assert_eq!(exit_code, 0);
-    assert_eq!(output.trim(), r#"{"key":["a","b"]}"#);
+fn test_inline_sequence_continuation_line_is_refused_6355() -> Result<()> {
+    // 5U3A itself: refused in yq mode since #6355 (library loader keeps #325).
+    let (output, err, exit_code) =
+        run_yq_stdin_with_stderr(".", "key: - a\n     - b\n", &["-o", "json", "-I0"])?;
+    assert_ne!(exit_code, 0);
+    assert_eq!(output, "");
+    assert!(
+        err.contains("block sequence entries are not allowed in this context"),
+        "{err}"
+    );
     Ok(())
 }
 
 #[test]
-fn test_bare_dash_as_mapping_value_is_an_empty_item() -> Result<()> {
+fn test_bare_dash_as_mapping_value_is_refused_6355() -> Result<()> {
     // Per YAML 1.2 `ns-plain-first`, `-` before whitespace or end-of-input is
-    // always the sequence-entry indicator, so this is `[null]`, not `"-"`.
+    // a block sequence indicator, which yq refuses on a mapping key's line.
     for input in ["a: -\n", "a: -"] {
-        let (output, exit_code) = run_yq_stdin(".", input, &["-o", "json", "-I0"])?;
-        assert_eq!(exit_code, 0);
-        assert_eq!(output.trim(), r#"{"a":[null]}"#, "input: {input:?}");
+        let (output, err, exit_code) =
+            run_yq_stdin_with_stderr(".", input, &["-o", "json", "-I0"])?;
+        assert_ne!(exit_code, 0, "input: {input:?}");
+        assert_eq!(output, "", "input: {input:?}");
+        assert!(
+            err.contains("block sequence entries are not allowed in this context"),
+            "input: {input:?}: {err}"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn test_inline_sequence_as_compact_mapping_value_is_not_dropped() -> Result<()> {
+fn test_inline_sequence_as_compact_mapping_value_is_refused_6355() -> Result<()> {
     // `- a: - x` is the same shape #325 fixed for `a: - x`, one level deeper: a
-    // compact mapping entry (inside a sequence item) whose own value is an
-    // inline dash sequence. `parse_compact_mapping_entry` didn't get the dash
-    // dispatch when #325 landed, so this fell through to the scalar `"- x"`.
-    let (output, exit_code) = run_yq_stdin(".", "- a: - x\n", &["-o", "json", "-I0"])?;
-    assert_eq!(exit_code, 0);
-    assert_eq!(output.trim(), r#"[{"a":["x"]}]"#);
+    // compact mapping entry (inside a sequence item) whose own value opens an
+    // inline block sequence. Refused in yq mode since #6355 (library loader
+    // keeps #325).
+    let (output, err, exit_code) =
+        run_yq_stdin_with_stderr(".", "- a: - x\n", &["-o", "json", "-I0"])?;
+    assert_ne!(exit_code, 0);
+    assert_eq!(output, "");
+    assert!(
+        err.contains("block sequence entries are not allowed in this context"),
+        "{err}"
+    );
     Ok(())
 }
 

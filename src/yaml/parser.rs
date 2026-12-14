@@ -6419,13 +6419,17 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 }
                 Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Block sequence indicator inline with a compact mapping's own
-                    // value (`- a: - x`): the same invalid-but-common shape #325
-                    // fixed for a top-level mapping value, one level deeper. This
-                    // arm was missing when #325 landed, so `- a: - x` still fell
-                    // through to `parse_inline_value` below and read back as the
-                    // scalar `"- x"` instead of the sequence `["x"]` — inconsistent
-                    // with the sibling fix in `parse_mapping_entry`.
-                    //
+                    // value (`- a: - x`). Invalid YAML (5U3A) and refused by yq
+                    // (`block sequence entries are not allowed in this context`), so
+                    // yq mode rejects it (#6355). The library loader (`!yq_mode`) keeps
+                    // the #325 extension (reading `["x"]` rather than falling through
+                    // to `"- x"`), matching `parse_mapping_entry`.
+                    if self.yq_mode {
+                        return Err(self.err_unexpected_char(
+                            self.pos,
+                            "block sequence entries are not allowed in this context",
+                        ));
+                    }
                     // `self.current_column()` (not `indent + 2`), matching every
                     // other site that opens this arm, so a continuation line whose
                     // `-` sits at the same column joins this sequence.
@@ -6830,12 +6834,19 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             match self.peek() {
                 Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Block sequence indicator inline with the mapping key (`a: - x`).
-                    // This is invalid YAML (test-suite case 5U3A: a block sequence may
-                    // not begin on the same line as its parent mapping key), and the
-                    // opt-in strict validator rejects it. But the loader does minimal
-                    // validation by design, so it parses the obvious extension rather
-                    // than silently dropping the item's content. See #325.
-                    //
+                    // Invalid YAML (test-suite case 5U3A: a block sequence may not
+                    // begin on the same line as its parent mapping key) and refused by
+                    // yq (`block sequence entries are not allowed in this context`), so
+                    // yq mode rejects it (#6355). The opt-in strict validator rejects
+                    // it too. The library loader (`!yq_mode`) does minimal validation
+                    // by design and keeps the #325 extension rather than silently
+                    // dropping the item's content.
+                    if self.yq_mode {
+                        return Err(self.err_unexpected_char(
+                            self.pos,
+                            "block sequence entries are not allowed in this context",
+                        ));
+                    }
                     // `parse_sequence_item` handles everything: the nesting guard, the
                     // sequence container, the item wrapper, and the three item shapes
                     // (`a: - - x`, `a: - k: v`, `a: - x`). No BP node has been opened
@@ -16067,6 +16078,117 @@ mod tests {
             assert!(
                 crate::yaml::YamlIndex::build_yq(bad.as_bytes()).is_err(),
                 "expected build_yq err for {bad:?}"
+            );
+        }
+    }
+
+    /// #6355: a block sequence opening on its parent mapping key's line (`a: - x`, `- a: - x`,
+    /// `a: -`, etc.) is refused in every `yq_mode` build (`block sequence entries are not allowed
+    /// in this context`) while the library loader (`YamlIndex::build`) keeps #325's reading.
+    #[test]
+    fn yq_mode_refuses_inline_block_sequence_on_key_line_6355() {
+        const CTX: &str = "block sequence entries are not allowed in this context";
+
+        for doc in [
+            &b"a: - x\n"[..],
+            b"key: - a\n     - b\n",
+            b"- a: - x\n",
+            b"- a: - x\n     - y\n",
+            b"a: &x - y\n",
+            b"a: !!seq - y\n",
+            b"a: - - x\n",
+            b"a: - k: v\n",
+            b"&k a: - x\n",
+            b"a: &k b\n*k: - x\n",
+            b"? a: - x\n: v\n",
+            b"? k\n: a: - x\n",
+            b"? - a: - x\n: v\n",
+            b"? k\n: - a: - x\n",
+            b"a: -\n",
+            b"a: -",
+            b"- a: -\n",
+            b"\"a\": - x\n",
+            b"'a': - x\n",
+            b"[a]: - x\n",
+            b"{a: 1}: - x\n",
+        ] {
+            // Library loader preserves #325's lenient reading.
+            assert!(
+                crate::yaml::YamlIndex::build(doc).is_ok(),
+                "library build should accept {doc:?}"
+            );
+
+            // Every `yq_mode` entry point (including `build_yq_lossy_escapes` for `yq-locate`)
+            // refuses inline block sequences with the exact go-yaml context.
+            for (name, res) in [
+                ("build_yq", crate::yaml::YamlIndex::build_yq(doc)),
+                (
+                    "build_yq_after_bom",
+                    crate::yaml::YamlIndex::build_yq_after_bom(doc),
+                ),
+                (
+                    "build_yq_lossy_escapes",
+                    crate::yaml::YamlIndex::build_yq_lossy_escapes(doc),
+                ),
+                (
+                    "build_yq_controls_no_head",
+                    crate::yaml::YamlIndex::build_yq_controls_no_head(doc),
+                ),
+                (
+                    "build_yq_allow_controls",
+                    crate::yaml::YamlIndex::build_yq_allow_controls(doc, false),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        res,
+                        Err(YamlError::UnexpectedCharacter { context: CTX, .. })
+                    ),
+                    "{name}({doc:?}) => {res:?}"
+                );
+            }
+        }
+
+        // Misaligned / marker-line forms also fail in `build_yq` with the same context.
+        for doc in [&b"a: - x\n  - y\n"[..], b"a: -\n  x\n", b"--- a: - x\n"] {
+            let res = crate::yaml::YamlIndex::build_yq(doc);
+            assert!(
+                matches!(
+                    res,
+                    Err(YamlError::UnexpectedCharacter { context: CTX, .. })
+                ),
+                "build_yq({doc:?}) => {res:?}"
+            );
+        }
+
+        // Accepted in both library and `yq_mode` builds: nested sequence `- - x`, explicit value
+        // `: - x`, explicit sequence key `? - x`, plain scalars starting with `-` (`a: -x`), and
+        // next-line block sequences.
+        for doc in [
+            &b"- - x\n"[..],
+            b"- - - x\n",
+            b"? k\n: - x\n",
+            b"? k\n: - x\n  - y\n",
+            b"? - x\n",
+            b"? - x\n: v\n",
+            b"- ? - x\n",
+            b"? - - x\n: v\n",
+            b"a: -x\n",
+            b"a: -1\n",
+            b"a: \"-\"\n",
+            b"a:\n  - x\n",
+            b"a:\n- x\n",
+            b"a: &x\n  - y\n",
+            b"a: !!seq\n  - y\n",
+            b"- a:\n  - x\n",
+        ] {
+            assert!(
+                crate::yaml::YamlIndex::build(doc).is_ok(),
+                "library build should accept {doc:?}"
+            );
+            assert!(
+                crate::yaml::YamlIndex::build_yq(doc).is_ok(),
+                "build_yq should accept {doc:?}"
             );
         }
     }
