@@ -16390,7 +16390,17 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     } = &*inner
     {
         let wrapped_body = wrap_func_defs(&defs, (**body).clone());
-        if !has_alias_write_remainder_shape(&wrapped_body, &groups) {
+        let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
+        let var_in_path_arg = uses_var
+            && !holds_write(source)
+            && jq::walk::any_subexpr(body, &mut |e| {
+                matches!(
+                    e,
+                    Expr::Builtin(Builtin::SetPath(p, _) | Builtin::DelPaths(p))
+                        if jq::walk::any_subexpr(p, &mut |pe| matches!(pe, Expr::Var(v) if v == var))
+                )
+            });
+        if !has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg {
             return Ok(None);
         }
         let wrapped_source = wrap_func_defs(&defs, (**source).clone());
@@ -16400,7 +16410,6 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
         if sink.report_count() != reports_start || sink.halted().is_some() {
             return Ok(Some(Vec::new()));
         }
-        let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
         let mut out = Vec::new();
         for (val, _) in bound_vals {
             let sub_body = if uses_var {
