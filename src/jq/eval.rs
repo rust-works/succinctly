@@ -57367,7 +57367,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                             }
                         }
                         if let Some(removed) = removed {
-                            let vec = arr.make_vec();
+                            let mut vec = arr.make_vec();
                             for &index in removed.iter().rev() {
                                 vec.remove(index);
                             }
@@ -58139,7 +58139,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                 }
                             }
                             if let Some(removed) = removed {
-                                let vec = arr.make_vec();
+                                let mut vec = arr.make_vec();
                                 for &index in removed.iter().rev() {
                                     vec.remove(index);
                                 }
