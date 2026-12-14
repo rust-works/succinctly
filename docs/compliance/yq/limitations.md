@@ -1403,6 +1403,7 @@ That covers literals, `[...]`, `length`, `has`, `contains`, `tostring`, `to_json
 `format_datetime`, `tz`, `to_unix` and `from_unix` build a replacement of the timestamp they read, so over `now`, a literal or a document's root they print no separator, and over a child (`.t | format_datetime("2006")`) they keep its document (#8077, `tests/yq_cli/i8077.rs`).
 `.a | head_comment` keeps `.a`'s document, as in yq.
 `.a | length` keeps `.a`'s document, as in yq.
+Over several files without `--eval-all`, a filter every one of whose results is a node of its own document (navigation, `select`, a `$name` bound to one, `{...}`, an assignment, `del`, the sorts, `map_values`, `first`, ...: `results_are_input_documents` in the same file) follows yq's file rule too (#2427): once a file has printed, every result of a later file is separated, not only each document's first, so `.name, .name` below agrees.
 The run's `---` lines go and a document's own leading `---` stays, as in yq.
 `-i` keeps the separators, a divergence (ADR-0018: matching would corrupt the file): without them yq rewrites a file of several documents as one, so `yq -i length` over three documents writes `3`, `3`, `3`, which reads back as the one string `3 3 3`, and `with_entries(.)` joins their keys into one mapping.
 Live-verified against v4.53.3 on `f1.yaml` (`a: 1`, `name: first`) and `f2.yaml` (`b: 2`, `name: second`):
@@ -1410,8 +1411,7 @@ Live-verified against v4.53.3 on `f1.yaml` (`a: 1`, `name: first`) and `f2.yaml`
 ```bash
 $ yq '.'      f1.yaml f2.yaml    # a: 1 / name: first / --- / b: 2 / name: second   (agrees)
 $ yq 'length' f1.yaml f2.yaml    # 2 / 2                                             (agrees)
-$ yq '.name, .name' f1.yaml f2.yaml   # first / first / --- / second / --- / second
-$ succinctly yq '.name, .name' f1.yaml f2.yaml     # first / first / --- / second / second
+$ yq '.name, .name' f1.yaml f2.yaml   # first / first / --- / second / --- / second   (agrees since #2427)
 ```
 
 Every other filter keeps the separator before each document's first result.
@@ -1426,12 +1426,15 @@ Where yq's index differs between the results of one filter, or depends on the va
   `del(.a) | head_comment` prints no `---` in yq and one here.
   `.. | alias` over `a: 1` / `---` / `a: 2` is an empty line, `1`, an empty line, `---`, `2` in yq, and puts the separator before the second document's empty line here.
 - Any stage outside the list above (`del`, `sort_keys`, `select` after a construction it cannot see through, `$x`, `reduce`, ...) keeps the separator, whatever yq builds there.
-- yq never updates the file index it compares against (point 1), so every result from a file other than the first printed result's is separated, both of `.name, .name`'s second-file results above included; here only a document's first result is.
+- yq never updates the file index it compares against (point 1), so every result from a file other than the first printed result's is separated.
+  Here that holds only for the filters of #2427's file rule above; for any other filter only a document's first result is separated: `.a, "x"` over `x: 1` and the three-document `a: 1` / `a: 5` / `a: 7` is `null`, `x`, `---`, `1`, `---`, `x`, `---`, `5`, `---`, `x`, ... in yq and `null`, `x`, `---`, `1`, `x`, `---`, `5`, `x`, ... here.
 - Under `--eval-all` the results are one list and an owned result does not say which document it came from.
   A run that read one document prints no `---` between its results, as yq does (#8506: `.a | .[] | . + 1` over `a: [1, 2]` is `2` / `3`).
   A run over several documents separates every pair of results, where yq separates only where the document changes (`.a | .[] | . + 1` over `a: [1, 2]` / `---` / `a: [5, 6]` is `2` / `3` / `---` / `6` / `7` in yq, and `2` / `---` / `3` / `---` / `6` / `---` / `7` here).
 
-Closing those needs per-node document provenance threaded from the evaluator to the printer, tracked on [#2427](https://github.com/rust-works/succinctly/issues/2427).
+Closing those needs per-node document provenance threaded from the evaluator to the printer, tracked on [#2427](https://github.com/rust-works/succinctly/issues/2427) as ADR-0030 P3b.
+P3a's origin already gives each of them the document and file index yq prints by: `(F) | [document_index, file_index]` matches yq for every row above, so what P3b adds is a way to hand that pair to the printer for each result.
+The rows that wait on it: a filter whose results may be built nodes (`.a, "x"`, `.a, head_comment`, `.z // "x"`, `.zz // 9`, `.z + 1`, `del(.a) | head_comment`, `.l | map(.)`, `.. | alias`, `.. | select(...)`), over one file or several, and every multi-document `--eval-all` run (`.a + 1`, `.x, .x`, `.a | .[] | . + 1`).
 
 ### Unreadable top-level string results under `-i` are quoted (or refused) — ADR-0018 rule 4(a) (#8520)
 
