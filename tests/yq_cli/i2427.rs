@@ -293,3 +293,50 @@ fn a_filter_of_mixed_results_keeps_one_separator_per_document_2427() -> Result<(
     assert_eq!(stdout, "null\nx\n---\n1\nx\n---\n5\nx\n---\n7\nx\n");
     Ok(())
 }
+
+/// With colors, each result's `---` comes after the text the colorizer still holds for the
+/// earlier results of the same render (review of #2427): `-C '.[]'` printed two separators in a
+/// row ahead of the first two values. Compared with yq v4.53.3's text with the color codes taken
+/// out, since the codes themselves are not yq's.
+#[test]
+fn a_colored_render_separates_each_result_in_order_2427() -> Result<()> {
+    let fixtures = separator_fixtures()?;
+    let path = |name: &str| {
+        fixtures
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, file)| file.path())
+            .expect("fixture")
+    };
+    let strip = |text: &str| {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    for (flags, expected) in [
+        (
+            &["-C"][..],
+            "1\n---\n1\n---\nx\n---\n5\n---\ny\n---\n7\n---\nz\n",
+        ),
+        (
+            &["-C", "-0"][..],
+            "1\0---\n1\0---\nx\0---\n5\0---\ny\0---\n7\0---\nz\0",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_yq_files(".[]", &[path("x1"), path("m3")], flags)?;
+        assert_eq!(code, 0, "{flags:?}: {stderr}");
+        assert_eq!(strip(&stdout), expected, "{flags:?}");
+    }
+    Ok(())
+}

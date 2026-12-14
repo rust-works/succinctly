@@ -343,7 +343,7 @@ impl<W: Write> core::fmt::Write for ColorSink<'_, W> {
         match self {
             ColorSink::Colored(writer, colorizer, pending) => {
                 if pending.is_some() && !s.is_empty() {
-                    settle_pending(*writer, pending)?;
+                    settle_pending_colored(*writer, colorizer, pending)?;
                 }
                 colorizer.write(*writer, s)
             }
@@ -446,6 +446,9 @@ fn settle_pending<W: Write>(
     pending: &mut Option<PendingSeparator<'_>>,
 ) -> core::fmt::Result {
     if let Some(sep) = pending.as_mut().filter(|sep| sep.every_result) {
+        if sep.spent {
+            return Ok(());
+        }
         return settle_every_result(writer, sep);
     }
     if let Some(sep) = pending.take() {
@@ -468,6 +471,24 @@ fn settle_every_result<W: Write>(
             .map_err(|_| core::fmt::Error)?;
     }
     Ok(())
+}
+
+/// [`settle_pending`] for a sink whose colorizer may still hold the earlier results' text (#2427):
+/// a separator written before every result goes after that text, so the colorizer is drained
+/// first. A separator settled once per document is written before anything is buffered.
+#[inline]
+fn settle_pending_colored<W: Write>(
+    writer: &mut W,
+    colorizer: &mut Colorizer,
+    pending: &mut Option<PendingSeparator<'_>>,
+) -> core::fmt::Result {
+    if pending
+        .as_ref()
+        .is_some_and(|sep| sep.every_result && !sep.spent)
+    {
+        colorizer.drain(writer)?;
+    }
+    settle_pending(writer, pending)
 }
 
 /// Readies a separator written before every result for the next one, once a result's terminator
@@ -608,7 +629,10 @@ impl<W: Write> NulCheckedSink<'_, W> {
     /// Writes this document's pending `---`, once: before its first result
     /// that survives the NUL check.
     fn settle_separator(&mut self) -> core::fmt::Result {
-        settle_pending(self.writer, &mut self.separator)
+        match &mut self.colorizer {
+            Some(colorizer) => settle_pending_colored(self.writer, colorizer, &mut self.separator),
+            None => settle_pending(self.writer, &mut self.separator),
+        }
     }
 
     /// The end of a `--colors -0` render: drains any colored text buffered
@@ -670,7 +694,7 @@ impl<W: Write> ColorSink<'_, W> {
     fn write_result_terminator(&mut self, terminator: Terminator) -> core::fmt::Result {
         match self {
             ColorSink::Colored(writer, colorizer, pending) => {
-                settle_pending(*writer, pending)?;
+                settle_pending_colored(*writer, colorizer, pending)?;
                 colorizer.end_result(*writer, terminator)?;
                 rearm_pending(pending);
                 Ok(())
@@ -691,7 +715,9 @@ impl<W: Write> ColorSink<'_, W> {
     /// (#1709, #8522).
     fn settle_separator(&mut self) -> core::fmt::Result {
         match self {
-            ColorSink::Colored(writer, _, pending) => settle_pending(*writer, pending),
+            ColorSink::Colored(writer, colorizer, pending) => {
+                settle_pending_colored(*writer, colorizer, pending)
+            }
             ColorSink::Direct(w, pending) => settle_pending(w.0, pending),
             ColorSink::NulChecked(sink) => sink.flush_body(),
         }
