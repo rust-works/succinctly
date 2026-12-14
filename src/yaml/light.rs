@@ -11056,6 +11056,13 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
                 } else {
                     Some(Vec::new())
                 }
+            } else if in_header && self.is_first_document_content() {
+                header_head_lines(
+                    &self.text[..header_end],
+                    self.index.synthesized_empty(),
+                    false,
+                )
+                .map(|lines| lines.into_iter().map(strip).collect())
             } else {
                 None
             }

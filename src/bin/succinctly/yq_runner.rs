@@ -18870,7 +18870,7 @@ fn emit_yaml_value_at_depth(
                             .enumerate()
                             .map(|(entry_idx, item)| match item {
                                 MappedEmitItem::Merge(entry) => {
-                                    render_block_merge_entry(*entry, config, indent)
+                                    render_block_merge_entry(entry, config, indent)
                                 }
                                 MappedEmitItem::Local(k, v) => {
                                     let next_has_head = emit_items.get(entry_idx + 1).is_some_and(
@@ -18879,14 +18879,14 @@ fn emit_yaml_value_at_depth(
                                                 !entry.head_comment.is_empty()
                                             }
                                             MappedEmitItem::Local(nk, _) => {
-                                                !field_comments_of(comments, *nk, true, 0)
+                                                !field_comments_of(comments, nk, true, 0)
                                                     .meta()
                                                     .head_comment()
                                                     .is_empty()
                                             }
                                         },
                                     );
-                                    render_block_field(*k, *v, true, 0, next_has_head)
+                                    render_block_field(k, v, true, 0, next_has_head)
                                 }
                             })
                             .collect()

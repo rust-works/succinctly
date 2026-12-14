@@ -281,6 +281,15 @@ fn blank_lines_in_deferred_and_dash_head_comments_8783() -> Result<()> {
         (".a | head_comment", "a:\n  # h\n\n  [1]\n", "\"h\\n\"\n"),
         (".a | head_comment", "a:\n  # h\n\n  {b: 1}\n", "\"h\\n\"\n"),
         (".a | head_comment", "a:\n  # h\n\n  &x [1]\n", "\"h\\n\"\n"),
+        (".a | head_comment", "a:\n  # h\n\n  !t [1]\n", "\"h\\n\"\n"),
+        ("head_comment", "# c\r\n!!map\nk: 1\n", "\"c\\r\"\n"),
+        (
+            "head_comment",
+            "# c\r\n\r\n!!map\nk: 1\n",
+            "\"c\\r\\n\\r\"\n",
+        ),
+        ("head_comment", "# c\r\n[1]\n", "\"c\\r\"\n"),
+        ("head_comment", "# c\n\r\n&x [1]\n", "\"c\\n\\r\"\n"),
         (
             ".b | head_comment",
             "a: &x 1\nb:\n  # h\n\n  *x\n",
