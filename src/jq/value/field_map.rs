@@ -583,6 +583,26 @@ impl<V> FieldMap<V> {
         self.insert_full(key, value).1
     }
 
+    /// Inserts `key` and `value` assuming `key` is not already present.
+    ///
+    /// In `Small` mode below [`SMALL_FIELDS`], appends directly without scanning
+    /// existing entries; falls back to [`insert_shared`](Self::insert_shared)
+    /// once the map needs to promote or is already indexed.
+    #[inline]
+    pub fn push_shared_unique(&mut self, key: SharableString, value: V) {
+        if let Repr::Small(entries) = &mut self.0 {
+            if entries.len() < SMALL_FIELDS {
+                debug_assert!(
+                    !entries.iter().any(|(k, _)| k.as_str() == key.as_str()),
+                    "push_shared_unique given a repeated key"
+                );
+                entries.push((key, value));
+                return;
+            }
+        }
+        self.insert_shared(key, value);
+    }
+
     /// [`insert`](Self::insert) with a key that may share its storage with
     /// the same key of other objects (#7260). An existing key keeps the
     /// handle it has.
@@ -922,14 +942,59 @@ impl<V> FieldMap<V> {
         self.entries_mut().clear();
     }
 
-    /// Makes room for `additional` more fields.
+    /// Makes room for `additional` more fields, promoting `Small` -> `Large`
+    /// up front when the target size exceeds [`SMALL_FIELDS`] so bulk merges
+    /// avoid repeated linear scans before promotion.
     pub fn reserve(&mut self, additional: usize) {
         match &mut self.0 {
-            Repr::Small(entries) => entries.reserve(additional),
+            Repr::Small(entries) => {
+                let target = entries.len().saturating_add(additional);
+                entries.reserve(additional);
+                if target > SMALL_FIELDS && !entries.is_empty() {
+                    self.grow_index();
+                    if let Repr::Large(large) = &mut self.0 {
+                        large.index.table.reserve(additional, rehash);
+                    }
+                }
+            }
             Repr::Large(large) => {
                 large.entries.reserve(additional);
                 large.index.table.reserve(additional, rehash);
             }
+        }
+    }
+
+    /// Merges all entries from an owned `other`, moving its [`SharableString`]
+    /// keys and values without copying promoted key strings.
+    #[inline]
+    pub fn extend_from_field_map(&mut self, other: Self) {
+        let entries = match other.0 {
+            Repr::Small(entries) => entries,
+            Repr::Large(large) => large.entries,
+        };
+        if entries.is_empty() {
+            return;
+        }
+        self.reserve(entries.len());
+        for (key, value) in entries {
+            self.insert_shared(key, value);
+        }
+    }
+
+    /// Merges all entries from a borrowed `other`, cloning [`SharableString`]
+    /// handles (sharing promoted keys by refcount) and values.
+    #[inline]
+    pub fn extend_from_field_map_ref(&mut self, other: &Self)
+    where
+        V: Clone,
+    {
+        let entries = other.entries();
+        if entries.is_empty() {
+            return;
+        }
+        self.reserve(entries.len());
+        for (key, value) in entries {
+            self.insert_shared(key.clone(), value.clone());
         }
     }
 

@@ -1371,6 +1371,40 @@ impl<'a, T: Tokens> JvParser<'a, T> {
                         .position(|&b| !is_literal(b, seq))
                         .unwrap_or(rest.len());
                     let at = self.buf_base + self.pos;
+                    // Zero-copy literal fast path inside a container when the delimiter is
+                    // already present in `rest` (not split across buffers, not RS/NUL): validate
+                    // and deliver `&rest[..run]` directly without copying into `self.token`.
+                    if self.token.is_empty()
+                        && !self.t.is_empty()
+                        && run < rest.len()
+                        && matches!(rest[run], b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        let tok = &rest[..run];
+                        let kind = match tok[0] {
+                            b't' => (tok == b"true").then_some(Kind::Literal),
+                            b'f' => (tok == b"false").then_some(Kind::Literal),
+                            b'n' if tok.len() > 1 && tok[1] == b'u' => {
+                                (tok == b"null").then_some(Kind::Literal)
+                            }
+                            _ => is_number_token(tok).then_some(Kind::Number),
+                        };
+                        if let Some(kind) = kind {
+                            let span = Span {
+                                start: at,
+                                end: at + run,
+                            };
+                            if self.t.value(kind, span, tok).is_ok() {
+                                self.scalar_start = at;
+                                self.column += run;
+                                self.pos += run;
+                                self.token_end = at + run;
+                                if seq {
+                                    self.last_ch_was_ws = false;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     self.begin_value(at);
                     self.token.extend_from_slice(&rest[..run]);
                     self.column += run;

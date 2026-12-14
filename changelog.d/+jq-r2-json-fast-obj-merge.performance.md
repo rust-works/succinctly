@@ -1,0 +1,1 @@
+- Optimize `json_fast` (single-pass integer parser, ASCII-tracked SWAR string scanner, SWAR escaped runs, hex LUT, and uniform-schema unique-prefix key insertion), `JvParser::next` (zero-copy literal fast path inside containers), and `ObjectMapOf::extend_from_map` / `FieldMap::reserve` (pre-promotion and shared-key preservation on object merge)

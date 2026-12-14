@@ -1955,6 +1955,15 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
     }
 
     #[inline]
+    pub fn push_shared_unique(&mut self, key: SharableString, value: V) {
+        if let Some(shadowed) = &mut self.shadowed {
+            shadowed.push_occurrence(key.into_string(), value);
+        } else {
+            self.plain.push_shared_unique(key, value);
+        }
+    }
+
+    #[inline]
     pub fn finish(self) -> ObjectMapOf<V> {
         match self.shadowed {
             Some(shadowed) => shadowed,
