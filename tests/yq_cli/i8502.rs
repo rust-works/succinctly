@@ -101,10 +101,13 @@ fn a_key_listed_beside_the_merge_keeps_its_value_8502() -> Result<()> {
 
 #[test]
 fn a_merge_with_one_source_still_an_alias_is_left_to_it_8502() -> Result<()> {
-    // `*b1` still merges, and by yq's rules replaces the `x: 0` written before it.
+    // `*b1` would still merge, and by yq's rules replace the `x: 0` written before it, so the
+    // text would read back `x: 1` where the pipeline holds `x: 0` (`[.b1, .a] | .[1].x`): since
+    // #8900 the copied `<<` is spliced into keys and the result reads back as it was produced.
+    // yq's own `x` here is 1; that the pipeline holds 0 is the in-pipeline half of #8902.
     let input = "b1: &b1 {x: 1}\nb2: &b2 {s: 4}\nm: &m {x: 0, <<: [*b1, *b2]}\na: {<<: *m}\n";
     let out = yq(input, "[.b1, .a]", &[])?;
-    assert_eq!(out, "- &b1 {x: 1}\n- {x: 0, <<: [*b1, {s: 4}]}\n");
+    assert_eq!(out, "- &b1 {x: 1}\n- {x: 0, s: 4}\n");
     Ok(())
 }
 
