@@ -111,6 +111,11 @@ const ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         MERGE,
+        r"del(.base.k), .m",
+        "{\"base\":{},\"m\":{\"z\":3}}\n{\"z\":3}",
+    ),
+    (
+        MERGE,
         r".base, del(.m.k)",
         "{}\n{\"base\":{},\"m\":{\"z\":3}}",
     ),
@@ -448,15 +453,21 @@ fn def_wrapped_alias_writes_reach_later_stages_8717() -> Result<()> {
     }
     let (out, code) = run_yq_stdin("def f: .y[0] = 9; f | .x", SEQ, &["--jq-extensions"])?;
     assert_eq!((out.as_str(), code), ("&a [9, 2, 3]\n", 0));
-    // An outer `def` must not capture a `$var` bound by an inner `as` expression.
-    for filter in [
-        "def f: $v; 1 as $v | .y[0] = 9 | [.x, f]",
-        "def f: $v; 1 as $v | .y[0] = 9 | [.x, f, $v]",
+    // An outer `def` must not capture a `$var` bound by an inner `as` expression (in yq mode an
+    // unbound `$v` yields nothing, while an outer `$v` stays lexically bound).
+    for (filter, expected) in [
+        ("def f: $v; 1 as $v | .y[0] = 9 | [.x, f]", "[[9,2,3]]"),
+        (
+            "def f: $v; 1 as $v | .y[0] = 9 | [.x, f, $v]",
+            "[[9,2,3],1]",
+        ),
+        (
+            "2 as $v | def f: $v; 1 as $v | .y[0] = 9 | [.x, f, $v]",
+            "[[9,2,3],2,1]",
+        ),
     ] {
-        let (out, _err, code) =
-            run_yq_stdin_with_stderr(filter, SEQ, &["--jq-extensions", "-o=json", "-I=0"])?;
-        assert_ne!(code, 0, "{filter} should fail with undefined variable");
-        assert_eq!(out, "", "{filter} should print nothing on error");
+        let (out, code) = run_yq_stdin(filter, SEQ, &["--jq-extensions", "-o=json", "-I=0"])?;
+        assert_eq!((out.trim_end(), code), (expected, 0), "{filter}");
     }
     Ok(())
 }

@@ -15366,12 +15366,44 @@ fn path_strip_prefix<'a>(
     path_starts_with(path, prefix).then(|| &path[prefix.len()..])
 }
 
-/// Static `(all_targets, del_targets)` inside a shape-preserving write prefix (including `del`,
+/// Static write and `del` targets inside a safe alias-write expression (#8717).
+struct SafeAliasWriteTargets {
+    writes: Vec<Vec<OwnedValue>>,
+    dels: Vec<Vec<OwnedValue>>,
+}
+
+impl SafeAliasWriteTargets {
+    fn empty() -> Self {
+        Self {
+            writes: Vec::new(),
+            dels: Vec::new(),
+        }
+    }
+
+    fn redirect(
+        &self,
+        groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+        merged: &[jq::MergedMember],
+    ) -> Self {
+        Self {
+            writes: self
+                .writes
+                .iter()
+                .map(|w| redirect_path_through_aliases(w, groups, merged, false, false))
+                .collect(),
+            dels: self
+                .dels
+                .iter()
+                .map(|d| redirect_path_through_aliases(d, groups, merged, false, false))
+                .collect(),
+        }
+    }
+}
+
+/// Static write and `del` targets inside a shape-preserving write prefix (including `del`,
 /// `setpath`, `delpaths`, `sort_keys`, `as`, and zero-arity `def` calls); `None` if any write
 /// target is dynamic or unrecognised, or if `expr` contains a metadata write (#8717).
-fn prefix_write_and_del_targets(
-    expr: &Expr,
-) -> Option<(Vec<Vec<OwnedValue>>, Vec<Vec<OwnedValue>>)> {
+fn prefix_write_and_del_targets(expr: &Expr) -> Option<SafeAliasWriteTargets> {
     fn walk<'e>(
         expr: &'e Expr,
         scope: &mut DefScope<'e>,
@@ -15461,9 +15493,10 @@ fn prefix_write_and_del_targets(
         }
     }
 
-    let mut targets = Vec::new();
+    let mut writes = Vec::new();
     let mut dels = Vec::new();
-    walk(expr, &mut DefScope::default(), &mut targets, &mut dels).then_some((targets, dels))
+    walk(expr, &mut DefScope::default(), &mut writes, &mut dels)
+        .then_some(SafeAliasWriteTargets { writes, dels })
 }
 
 /// Follow alias prefixes in `groups` and merge-member homes in `merged` to map `target` onto the
@@ -15530,40 +15563,6 @@ fn path_invalidated_by_del(read: &[OwnedValue], del: &[OwnedValue]) -> bool {
     false
 }
 
-/// Static write and `del` targets inside a safe alias-write expression (#8717).
-struct SafeAliasWriteTargets {
-    writes: Vec<Vec<OwnedValue>>,
-    dels: Vec<Vec<OwnedValue>>,
-}
-
-impl SafeAliasWriteTargets {
-    fn empty() -> Self {
-        Self {
-            writes: Vec::new(),
-            dels: Vec::new(),
-        }
-    }
-
-    fn redirect(
-        &self,
-        groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
-        merged: &[jq::MergedMember],
-    ) -> Self {
-        Self {
-            writes: self
-                .writes
-                .iter()
-                .map(|w| redirect_path_through_aliases(w, groups, merged, false, false))
-                .collect(),
-            dels: self
-                .dels
-                .iter()
-                .map(|d| redirect_path_through_aliases(d, groups, merged, false, false))
-                .collect(),
-        }
-    }
-}
-
 /// If `expr` is a shape-preserving write whose targets leave tracked anchors/aliases in place,
 /// return its static write and `del` targets; `None` otherwise (#8717).
 fn safe_alias_write_targets(
@@ -15573,8 +15572,8 @@ fn safe_alias_write_targets(
     if !is_alias_sensitive_assign(expr) {
         return None;
     }
-    let (writes, dels) = prefix_write_and_del_targets(expr)?;
-    writes_leave_aliases_in_place(&writes, groups).then_some(SafeAliasWriteTargets { writes, dels })
+    let targets = prefix_write_and_del_targets(expr)?;
+    writes_leave_aliases_in_place(&targets.writes, groups).then_some(targets)
 }
 
 /// Peel enclosing `Paren` and `FuncDef` wrappers from `expr`, returning the outer `FuncDef`s in
@@ -15605,7 +15604,7 @@ fn wrap_func_defs(defs: &[&Expr], mut inner: Expr) -> Expr {
                 params: params.clone(),
                 body: body.clone(),
                 then: Box::new(inner),
-                bound: Default::default(),
+                bound: jq::FuncDefBound::default(),
             };
         }
     }
@@ -15887,7 +15886,41 @@ fn eval_write_on_state<W: AsRef<[u64]> + Clone>(
     }
 }
 
-/// Evaluate `expr` against either `state` (re-indexed) or `cursor`.
+/// Navigate a written `(value, tree)` by a static navigation expression (`static_nav_steps_in`),
+/// finalizing the result for `flags` without a serialize-and-reindex round-trip (#8717).
+fn eval_static_nav_on_written_doc(
+    value: &OwnedValue,
+    tree: &CommentTree,
+    nav: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    let Some(steps) = static_nav_steps_in(nav, Some(value)) else {
+        return Ok(None);
+    };
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let navigated = match descend_value_and_tree(value, tree, &steps) {
+        Some((mut nv, mut sub)) => {
+            if !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+                sub = CommentTree::leaf(NodeMeta::from_comment_and_style(
+                    sub.own().map(str::to_string),
+                    "",
+                ));
+            }
+            finalize_written_doc(&mut nv, &mut sub, flags);
+            vec![(nv, sub)]
+        }
+        None => evaluate_input(value, nav, sink)?
+            .into_iter()
+            .map(|nv| (nv, CommentTree::empty()))
+            .collect(),
+    };
+    Ok(Some(navigated))
+}
+
+/// Evaluate `expr` against either `state` (static nav or re-indexed) or `cursor`.
 fn eval_expr_on_state<W: AsRef<[u64]> + Clone>(
     state: &Option<(OwnedValue, CommentTree)>,
     cursor: YamlCursor<'_, W>,
@@ -15896,6 +15929,9 @@ fn eval_expr_on_state<W: AsRef<[u64]> + Clone>(
     flags: AliasEvalFlags,
 ) -> Result<Vec<ResultWithComments>> {
     if let Some((val, tree)) = state {
+        if let Some(res) = eval_static_nav_on_written_doc(val, tree, expr, sink, flags)? {
+            return Ok(res);
+        }
         eval_with_reindexed_doc(val, tree, expr, sink, ReindexEval::Document(flags))
     } else {
         evaluate_yaml_cursor_in_document(
@@ -15909,10 +15945,11 @@ fn eval_expr_on_state<W: AsRef<[u64]> + Clone>(
     }
 }
 
-/// Evaluate `tail` over a written `(value, tree)` document. When `tail` begins with a static
-/// navigation followed by a context-free write (`.x | .[1] = 7`, `.x | del(.[1])`), slice the
-/// navigated subtree first so its own presentation and any nested aliases inside it survive while
-/// outer aliases do not leak onto the write (#8717).
+/// Evaluate `tail` over a written `(value, tree)` document. Pure static navigations descend
+/// directly into `(value, tree)`; when `tail` begins with a static navigation followed by a
+/// context-free write (`.x | .[1] = 7`, `.x | del(.[1])`), slice the navigated subtree first so
+/// its own presentation and any nested aliases inside it survive while outer aliases do not leak
+/// onto the write (#8717).
 fn eval_tail_on_written_doc(
     value: OwnedValue,
     tree: CommentTree,
@@ -15920,6 +15957,9 @@ fn eval_tail_on_written_doc(
     sink: &mut ErrorSink,
     flags: AliasEvalFlags,
 ) -> Result<Vec<ResultWithComments>> {
+    if let Some(res) = eval_static_nav_on_written_doc(&value, &tree, tail, sink, flags)? {
+        return Ok(res);
+    }
     let mut tail_stages = Vec::new();
     flatten_plain_pipe(tail, &mut tail_stages);
     let lead = tail_stages
