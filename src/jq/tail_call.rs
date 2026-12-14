@@ -129,7 +129,7 @@ struct Ctx<'a> {
     own: Option<&'a FuncDefData>,
     /// Whether this is [`answers_once`]'s question (#7713), which also reads the shapes that
     /// answer at most once without being a stage a tail loop runs ahead of its call: `try`, `?`, a
-    /// `label`, a `reduce`, an object, `first`/`last`, a call to another def with arguments, and
+    /// `label`, a `reduce`, `first`/`last`, a call to another def with arguments, and
     /// a def declared in the body. The tail loop's own question (`wide: false`) is unchanged.
     wide: bool,
     /// The defs declared in the body being walked, innermost last, with whether each one's body
