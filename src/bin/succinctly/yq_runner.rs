@@ -17900,6 +17900,47 @@ fn split_leading_static_nav_map_key(expr: &Expr) -> Option<(Expr, Expr)> {
     is_key_stage(body).then(|| (pipe_of(&nav), last.clone()))
 }
 
+/// `expr` as an optional static navigation, `keys`, and one or more metadata write stages
+/// (`keys | . style="flow"`, `.a | keys | .[] style="double" | . style="flow"`), split into
+/// `(nav, tail)` (#4913); `None` for any other shape.
+fn split_keys_then_meta_writes(expr: &Expr) -> Option<(Option<Expr>, Expr)> {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(expr, &mut stages);
+    let keys_idx = stages
+        .iter()
+        .position(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::KeysUnsorted)))?;
+    let (nav, rest) = stages.split_at(keys_idx);
+    let tail = &rest[1..];
+    if tail.is_empty() {
+        return None;
+    }
+    let mut nav_steps = Vec::new();
+    for &stage in nav {
+        match strip_parens(stage) {
+            Expr::Identity => {}
+            _ if static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()) => {
+                nav_steps.push(stage);
+            }
+            _ => return None,
+        }
+    }
+    let mut has_meta = false;
+    for stage in tail {
+        match strip_parens(stage) {
+            Expr::Identity => {}
+            Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName => {
+                has_meta = true;
+            }
+            _ => return None,
+        }
+    }
+    if !has_meta {
+        return None;
+    }
+    let nav = (!nav_steps.is_empty()).then(|| pipe_of(&nav_steps));
+    Some((nav, pipe_of(tail)))
+}
+
 /// `NAV | [.[] | key]` as `[NAV | .[] | key]` for a static navigation `NAV` (#5450): the same
 /// listing, with the navigation inside the array, where the cursor reaches the key nodes and they
 /// keep the quoting, `~` spelling and anchor they were written with (`[.a[] | key]` already does).
@@ -18219,6 +18260,104 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 );
             }
         }
+    }
+    // #4913: `keys` (optionally behind a static navigation) followed by metadata writes such as
+    // `keys | . style="flow"`: evaluate `expr` authoritatively first so `keys` validation (e.g.
+    // malformed `{,}` / `[,]`), target errors (`keys | .b style="flow"`,
+    // `keys | (error("boom")) style="flow"`), and out-of-bounds target padding
+    // (`keys | .[2] style="double"`) run identically to the evaluator, then overlay the key-node
+    // presentation from the target cursor and apply the resolved metadata writes.
+    if let Some((nav, tail)) = split_keys_then_meta_writes(expr)
+        .filter(|(_, tail)| need_comments || writes_tag(tail) || writes_explode(tail))
+    {
+        let auth_value = match eval_with_cursor_using::<YqSemantics, _>(expr, cursor) {
+            GenericResult::Owned(value) => value,
+            GenericResult::Error(e) | GenericResult::Partial(_, jq::Control::Error(e)) => {
+                sink.report(DiagStyle::Yq, &e, &no_location());
+                return Ok(Vec::new());
+            }
+            GenericResult::None => return Ok(Vec::new()),
+            _ => {
+                return evaluate_yaml_cursor_core(
+                    cursor,
+                    expr,
+                    sink,
+                    need_comments,
+                    strip_style,
+                    sort_keys,
+                    CoreRoute::printed(None),
+                );
+            }
+        };
+        if reads_node_context(&tail) {
+            sink.report(
+                DiagStyle::Yq,
+                &EvalError::new(
+                    "metadata assignment after `keys` is not supported when it reads node context \
+                     (`style`, `tag`, `anchor`, `key`, `path`, `line`, or a comment) (#4913)",
+                ),
+                &no_location(),
+            );
+            return Ok(Vec::new());
+        }
+        let target = match &nav {
+            None => Some(cursor),
+            Some(nav) => match eval_with_cursor_using::<YqSemantics, _>(nav, cursor) {
+                GenericResult::OneCursor(navigated) => Some(navigated),
+                _ => None,
+            },
+        };
+        if let Some((keys_value, mut tree)) =
+            target.and_then(|node| reshape_presentation::node_keys_pair(&node))
+        {
+            let mut value = auth_value;
+            // Keep each key's typed/spelled YAML node (`~` as `Null`, `0x1f` as `NumberLiteral`,
+            // etc.) where `eval_meta_assign` left it untouched, while preserving any out-of-bounds
+            // `null` padding added to the array (`keys | .[2] style="double"`) or inside a complex
+            // key.
+            if let (OwnedValue::Array(auth_items), OwnedValue::Array(key_items)) =
+                (&mut value, &keys_value)
+            {
+                for (auth_item, key_item) in auth_items.iter_mut().zip(key_items.iter()) {
+                    if !matches!(key_item, OwnedValue::Array(_) | OwnedValue::Object(_))
+                        || *auth_item == *key_item
+                    {
+                        *auth_item = key_item.clone();
+                    }
+                }
+            }
+            let Some(writes) = resolve_meta_assign_writes(
+                &tail,
+                &keys_value,
+                || {
+                    cursor.index().has_aliases()
+                        || cursor.index().has_explicit_tags()
+                        || succinctly::yaml::may_hold_merge_keys(cursor)
+                },
+                sink,
+            ) else {
+                return Ok(Vec::new());
+            };
+            let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
+                && succinctly::yaml::may_hold_merge_keys(cursor);
+            if let Err(refusal) =
+                apply_meta_assign_writes(&writes, &mut value, &mut tree, keep_merge_tree)
+            {
+                sink.report(DiagStyle::Yq, &refusal, &no_location());
+                return Ok(Vec::new());
+            }
+            if need_comments {
+                defer_held_line_comments(&value, &mut tree, strip_style);
+            }
+            if strip_style {
+                tree = strip_presentation_style(&value, &tree);
+            }
+            if need_comments && (cursor.index().has_aliases() || writes_alias(&tail)) {
+                enforce_anchor_soundness_printed(&mut value, &mut tree, sort_keys, None);
+            }
+            return Ok(vec![(value, tree)]);
+        }
+        return Ok(vec![(auth_value, CommentTree::empty())]);
     }
     // A write behind a static navigation (#2679 for a metadata write, #5286 for any other) is the
     // write on the navigated node, run as the document it is: only when the node is there to be
@@ -21394,19 +21533,16 @@ fn emit_yaml_value_at_depth(
                     let val_indent = base_indent.clone();
                     // #3587: a key go-yaml cannot write as a simple key (a line break, over
                     // 128 bytes) is `? key` and the `:` on a line of its own at the
-                    // mapping's column. A key with no style, anchor or tag of its own (JSON
-                    // or computed, or cleared by `-P`) takes go-yaml's choice of scalar; a
-                    // YAML key keeps the spelling it was written in (#4950).
-                    // #6230: a quoted key `-P` stripped is a string with no style left, so a
-                    // break in it takes go-yaml's choice too (`? |-` and a literal block).
-                    let plain_key = (kc.key_style(k).is_empty()
-                        || kc.key_style(k) == KEY_STYLE_STRING)
-                        && kc.key_anchor(k).is_none()
-                        && kc.key_tag(k).is_none();
+                    // mapping's column. A key with no style of its own (JSON or computed,
+                    // or cleared by `-P`, #6230) takes go-yaml's choice of scalar when it
+                    // holds a break (or comes from JSON), keeping any `&anchor` and tag in
+                    // front (#4913); a YAML key keeps the spelling it was written in (#4950).
+                    let unstyled_key =
+                        kc.key_style(k).is_empty() || kc.key_style(k) == KEY_STYLE_STRING;
                     // An alias key is `*name` however long its target is (#5469).
                     let explicit_key = if go_yaml_key_is_simple(k) || kc.key_alias(k).is_some() {
                         None
-                    } else if plain_key
+                    } else if unstyled_key
                         && (config.json_sourced_floats
                             || k.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']))
                     {
@@ -21418,12 +21554,22 @@ fn emit_yaml_value_at_depth(
                             &val_indent,
                             block_digit(config, &val_indent, indent),
                         )
+                        .map(|scalar| with_key_anchor(kc, k, scalar, false))
                     } else if let Some(scalar) = (kc.key_style(k) == "single")
-                        .then(|| go_yaml_single_quoted_line_feed(k, &val_indent))
+                        .then(|| {
+                            go_yaml_single_quoted_line_feed(k, &val_indent).or_else(|| {
+                                go_yaml_unicode_separator_scalar(
+                                    k,
+                                    &val_indent,
+                                    config.indent_str.len(),
+                                )
+                            })
+                        })
                         .flatten()
                     {
-                        // #6075: a source single-quoted key with an empty line keeps its
-                        // quotes across the break, the continuation one step in.
+                        // #6075, #4913: a source single-quoted key with an empty line or a
+                        // Unicode line separator keeps its quotes across the break, the
+                        // continuation one step in.
                         Some(with_key_anchor(kc, k, scalar, false))
                     } else {
                         Some(with_key_anchor(
@@ -22233,7 +22379,9 @@ fn block_digit(config: &OutputConfig, indent: &str, owner_indent: &str) -> usize
 /// a tag alone would run into the delimiter.
 fn tagged_string_text(s: &str, indent: &str, digit: usize, in_flow: bool) -> Option<String> {
     let text = if s.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
-        if in_flow {
+        if let Some(scalar) = go_yaml_unicode_separator_scalar(s, indent, digit) {
+            scalar
+        } else if in_flow {
             go_yaml_double_quoted_scalar(s)
         } else {
             go_yaml_block_scalar(s, false, indent, digit)
