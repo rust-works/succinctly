@@ -54079,12 +54079,12 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = match super::eval::object_from_pairs::<YqSemantics>(acc.iter().cloned()) {
+        let object = match super::eval::object_from_pairs::<YqSemantics, _>(acc.iter().cloned()) {
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
@@ -54151,7 +54151,7 @@ fn each_object_value_yq_generic<V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
@@ -54168,11 +54168,11 @@ fn each_object_value_yq_generic<V: DocumentValue>(
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
-                ObjectKeySlot::Literal(s) => (*s).to_owned(),
+                ObjectKeySlot::Literal(s) => SharableString::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => String::clone(s),
+                    OwnedValue::String(s) => s.clone(),
                     _ => match yq_construction_key::<YqSemantics>(key_owned) {
-                        Some(s) => s,
+                        Some(s) => SharableString::from(s),
                         None => {
                             if optional {
                                 return Demand::Continue;

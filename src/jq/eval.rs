@@ -14760,12 +14760,12 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = match object_from_pairs::<YqSemantics>(acc.iter().cloned()) {
+        let object = match object_from_pairs::<YqSemantics, _>(acc.iter().cloned()) {
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
@@ -14777,7 +14777,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value_yq::<W>(
-            Ok(name.clone()),
+            Ok(SharableString::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -14796,9 +14796,11 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
                         Ok(v) => v,
                         Err(e) => return escape.stop(Control::Error(e)),
                     };
-                    let key_str = match &key_owned {
-                        OwnedValue::String(s) => Ok(String::clone(s)),
-                        _ => yq_construction_key::<YqSemantics>(&key_owned).ok_or(key_owned),
+                    let key_str = match key_owned {
+                        OwnedValue::String(s) => Ok(s),
+                        other => yq_construction_key::<YqSemantics>(&other)
+                            .map(SharableString::from)
+                            .ok_or(other),
                     };
                     let _outer = outer.enter();
                     match each_object_value_yq::<W>(
@@ -14823,12 +14825,12 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
 #[allow(clippy::too_many_arguments)]
 fn each_object_value_yq<'a, W: Clone + AsRef<[u64]>>(
-    key: Result<String, OwnedValue>,
+    key: Result<SharableString, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
