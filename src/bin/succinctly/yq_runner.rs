@@ -15307,7 +15307,7 @@ impl AliasEvalFlags {
 }
 
 /// Static path steps from a literal array expression (`["y", 0]`) for `setpath`/`delpaths`.
-fn literal_path_steps(expr: &Expr) -> Option<Vec<OwnedValue>> {
+fn literal_owned_path_steps(expr: &Expr) -> Option<Vec<OwnedValue>> {
     let Expr::Array(inner) = strip_parens(expr) else {
         return None;
     };
@@ -15407,7 +15407,7 @@ fn prefix_write_and_del_targets(
                 true
             }
             Expr::Builtin(Builtin::SetPath(path_expr, _)) => {
-                let Some(path) = literal_path_steps(path_expr) else {
+                let Some(path) = literal_owned_path_steps(path_expr) else {
                     return false;
                 };
                 targets.push(path);
@@ -15423,7 +15423,7 @@ fn prefix_write_and_del_targets(
                     single => vec![single],
                 };
                 for item in items {
-                    let Some(path) = literal_path_steps(item) else {
+                    let Some(path) = literal_owned_path_steps(item) else {
                         return false;
                     };
                     dels.push(path.clone());
