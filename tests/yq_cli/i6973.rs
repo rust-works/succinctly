@@ -427,3 +427,79 @@ fn eval_all_review_fixes_6973() -> Result<()> {
 
     Ok(())
 }
+
+/// Pinned live yq v4.53.3 regression rows for the 4 advisory review findings on `OwnedWithId`
+/// propagation (#6973):
+/// 1. `yq_context_item_to_pos` preserves `OwnedIdentity` across downstream positional/slice walks.
+/// 2. `update_together`, `as_together`, `YqListStage::BoundVar`, and `collect_together` preserve
+///    `OwnedWithId` (including cross-document `$v | line`).
+/// 3. Union branches over `OwnedWithId` (`(. + 10, . + 20)`, `(.x, .missing)`, `(. + 10, 99)`)
+///    preserve `OwnedIdentity` and never fall back to synthetic `(1, 1)`.
+/// 4. Slicing on `OwnedWithId` or in a binary left operand clears `META_POS` (`line = 0, column = 0`)
+///    while preserving `key`, `path`, and `parent`.
+#[rustfmt::skip]
+const ADVISORY_ROWS: &[(&str, &str, &str, &str)] = &[
+    // Bug 1: `yq_context_item_to_pos` preserves `OwnedIdentity` (trail/key/path/parent/file_index)
+    ("ea", "f1+f2", "(.a.l + [9]) | (.[0:1], .[1:2]) | [key, path, parent, file_index]", "[\"l\",[\"a\",\"l\"],{\"b\":5,\"l\":[10,20,30]},0]\n[\"l\",[\"a\",\"l\"],{\"b\":6,\"l\":[40,50,60]},1]\n[\"l\",[\"a\",\"l\"],{\"b\":5,\"l\":[10,20,30]},0]\n[\"l\",[\"a\",\"l\"],{\"b\":6,\"l\":[40,50,60]},1]\n"),
+    ("ea", "f1+f2", "(.a.l + [9]) | (.[0:1], .[1:2]) | . as $v | [$v | path, $v | file_index]", "[[\"a\",\"l\"],0]\n[[\"a\",\"l\"],1]\n[[\"a\",\"l\"],0]\n[[\"a\",\"l\"],1]\n"),
+    ("ea", "f1+f2", "(.a.l + [9]) | (.[0:1], .[1:2]) | [line, column, key, path, file_index]", "[0,0,\"l\",[\"a\",\"l\"],0]\n[0,0,\"l\",[\"a\",\"l\"],1]\n[0,0,\"l\",[\"a\",\"l\"],0]\n[0,0,\"l\",[\"a\",\"l\"],1]\n"),
+    ("ea", "r1+r2", "(. + [9]) | (.[0:1], .[1:2]) | [document_index, file_index, path]", "[0,0,[]]\n[0,0,[]]\n[0,0,[]]\n[0,0,[]]\n"),
+    // Bug 2: `update_together`, `as_together`, `BoundVar`, and `collect_together` preserve `OwnedWithId`
+    ("ea", "md", "(. * {\"z\": 1}) | .x |= . + 5 | line", "1\n1\n4\n4\n"),
+    ("ea", "md", "(. * {\"z\": 1}) | .x |= . + 5 | [line, column, key, path]", "[1,1,[],1,1,[],4,1,[],4,1,[]]\n"),
+    ("ea", "md", "(. * {\"z\": 1}) | . |= . | [line, column, key, path]", "[1,1,[],1,1,[],4,1,[],4,1,[]]\n"),
+    ("ea", "md", ". * {\"z\": 1} | . as $v | [$v | line, $v | document_index, $v | file_index]", "[1,0,0,1,0,0,1,0,0,1,0,0]\n[1,0,0,1,0,0,1,0,0,1,0,0]\n[4,1,0,4,1,0,4,1,0,4,1,0]\n[4,1,0,4,1,0,4,1,0,4,1,0]\n"),
+    ("ea", "f1+f2", ". * {\"z\": 1} | . as $v | [$v | line, $v | document_index, $v | file_index]", "[1,0,0,1,0,0,1,0,0,1,0,0]\n[1,0,0,1,0,0,1,0,0,1,0,0]\n[1,0,1,1,0,1,1,0,1,1,0,1]\n[1,0,1,1,0,1,1,0,1,1,0,1]\n"),
+    ("ea", "md", "(.x + 1) | . as $v | [$v | line, $v | column, $v | key, $v | path, $v | document_index]", "[1,4,\"x\",[\"x\"],0]\n[1,4,\"x\",[\"x\"],0]\n[4,4,\"x\",[\"x\"],1]\n[4,4,\"x\",[\"x\"],1]\n"),
+    // Bug 3: union branches over `OwnedWithId` preserve `OwnedIdentity`
+    ("ea", "md", "(.x + 1) | (. + 10, . + 20) | [line, column, key, path, document_index]", "[1,4,\"x\",[\"x\"],0]\n[1,4,\"x\",[\"x\"],0]\n[4,4,\"x\",[\"x\"],1]\n[4,4,\"x\",[\"x\"],1]\n[1,4,\"x\",[\"x\"],0]\n[1,4,\"x\",[\"x\"],0]\n[4,4,\"x\",[\"x\"],1]\n[4,4,\"x\",[\"x\"],1]\n"),
+    ("ea", "md", "(. * {\"z\": 1}) | (.x, .missing) | [line, column, key, path]", "[1,4,\"x\",[\"x\"]]\n[1,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n"),
+    ("ea", "md", "(. * {\"z\": 1}) | (.x, .y) | [line, column, key, path]", "[1,4,\"x\",[\"x\"]]\n[1,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n[2,4,\"y\",[\"y\"]]\n[2,4,\"y\",[\"y\"]]\n[5,4,\"y\",[\"y\"]]\n[5,4,\"y\",[\"y\"]]\n"),
+    ("ea", "md", "(.x + 1) | (. + 10, 99) | [line, column, key, path, document_index]", "[1,4,\"x\",[\"x\"],0]\n[1,4,\"x\",[\"x\"],0]\n[4,4,\"x\",[\"x\"],1]\n[4,4,\"x\",[\"x\"],1]\n[0,0,[],0]\n[0,0,[],0]\n[0,0,[],0]\n[0,0,[],0]\n"),
+    ("ea", "md", "(. = {\"x\": 99}, {\"x\": 2}) | (.x, .missing) | [line, column, key, path]", "[0,0,\"x\",[\"x\"]]\n[0,0,\"x\",[\"x\"]]\n[0,0,\"x\",[\"x\"]]\n[0,0,\"x\",[\"x\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n"),
+    ("ea", "md", "(.x + 1) | (select(false) | 9, . + 10) | [line, column, key, path]", "[0,0,[]]\n[1,4,\"x\",[\"x\"]]\n[1,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n"),
+    // Bug 4: slicing on `OwnedWithId` or in a binary left operand clears `line`/`column`
+    ("ea", "ar", "(.a + [9]) | .[0:2] | line", "0\n0\n"),
+    ("ea", "ar", "(.a + [9]) | .[0:2] | column", "0\n0\n"),
+    ("ea", "ar", "(.a + [9]) | .[0:2] | [line, column, key, path]", "[0,0,\"a\",[\"a\"]]\n[0,0,\"a\",[\"a\"]]\n"),
+    ("ea", "ar", "(.a[0:2] + [9]) | line", "0\n0\n"),
+    ("ea", "ar", "(.a[0:2] + [9]) | [line, column, key, path]", "[0,0,\"a\",[\"a\"]]\n[0,0,\"a\",[\"a\"]]\n"),
+    ("ea", "ar", "(.a + [9]) | . as $v | $v[0:1] | [line, column, key, path, parent]", "[0,0,\"a\",[\"a\"],{\"a\":[1,2]}]\n[0,0,\"a\",[\"a\"],{\"a\":[3,4]}]\n"),
+    ("e", "ar", "(.a + [9]) | .[0:2] | [line, column, key, path]", "[0,0,\"a\",[\"a\"]]\n[0,0,\"a\",[\"a\"]]\n"),
+    ("e", "ar", "(.a + [9]) | . as $v | $v[0:1] | [line, column, key, path, parent]", "[0,0,\"a\",[\"a\"],{\"a\":[1,2]}]\n[0,0,\"a\",[\"a\"],{\"a\":[3,4]}]\n"),
+];
+
+#[test]
+fn eval_all_advisory_owned_with_id_fixes_6973() -> Result<()> {
+    let dir = TempDir::new()?;
+    let md = dir.path().join("md.yaml");
+    std::fs::write(&md, "x: 1\ny: 2\n---\nx: 3\ny: 4\n")?;
+    let ar = dir.path().join("ar.yaml");
+    std::fs::write(&ar, "a: [1, 2]\n---\na: [3, 4]\n")?;
+    let f1 = dir.path().join("f1.yaml");
+    std::fs::write(&f1, "a:\n  b: 5\n  l: [10, 20, 30]\n")?;
+    let f2 = dir.path().join("f2.yaml");
+    std::fs::write(&f2, "a:\n  b: 6\n  l: [40, 50, 60]\n")?;
+    let r1 = dir.path().join("r1.yaml");
+    std::fs::write(&r1, "- 1\n- 2\n")?;
+    let r2 = dir.path().join("r2.yaml");
+    std::fs::write(&r2, "- 3\n- 4\n")?;
+
+    for &(mode, which, filter, expected) in ADVISORY_ROWS {
+        let paths: Vec<&std::path::Path> = match which {
+            "md" => vec![md.as_path()],
+            "ar" => vec![ar.as_path()],
+            "f1+f2" => vec![f1.as_path(), f2.as_path()],
+            "r1+r2" => vec![r1.as_path(), r2.as_path()],
+            other => unreachable!("no fixture {other}"),
+        };
+        let (stdout, stderr, status) = run_yq_files(filter, &paths, &[mode, "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), status),
+            (expected, "", 0),
+            "{mode} {filter} over {which}"
+        );
+    }
+
+    Ok(())
+}

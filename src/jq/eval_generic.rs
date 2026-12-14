@@ -32419,6 +32419,9 @@ impl<V: DocumentValue> YqContextItem<V> {
                     }
                 }
                 let mut id = path_context_absent_identity::<V, S>(pos, base_cache)?;
+                if !matches!(pos.node, PathNode::At(_)) {
+                    id = id.without_meta();
+                }
                 id.origin_detached = pos.detached_origin;
                 Ok(Some(id))
             }
@@ -32829,13 +32832,28 @@ fn yq_context_item_to_pos<S: EvalSemantics, V: DocumentValue>(
             detached_origin: item.tag.detached,
             trail_overrides_cursor_path: false,
         }),
-        YqContextNode::OwnedWithId(pair) => Ok(PathContextPos {
-            node: PathNode::Owned(Rc::new(pair.0.clone()), None),
-            trail: PathContextTrail::root(),
-            at_key: false,
-            detached_origin: item.tag.detached,
-            trail_overrides_cursor_path: false,
-        }),
+        YqContextNode::OwnedWithId(pair) => {
+            let id = &pair.1;
+            let mut trail = match id.base {
+                Some(c) => path_context_root_for::<S, V>(c)?.trail,
+                None => PathContextTrail::root(),
+            };
+            for (parent_val, component) in &id.ancestors {
+                let member = matches!(parent_val.as_ref(), OwnedValue::Object(_));
+                trail = trail.seeded_link(
+                    component.clone(),
+                    &PathNode::Owned(Rc::clone(parent_val), None),
+                    member,
+                );
+            }
+            Ok(PathContextPos {
+                node: PathNode::Owned(Rc::new(pair.0.clone()), None),
+                trail,
+                at_key: id.key_node,
+                detached_origin: item.tag.detached || id.origin_detached,
+                trail_overrides_cursor_path: false,
+            })
+        }
         YqContextNode::Value(v) => {
             let owned = to_owned::<S, _>(v).map_err(Control::Error)?;
             Ok(PathContextPos {
@@ -33226,6 +33244,23 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             _ => {}
         }
     }
+    if cur.track_pos
+        && S::TAG == EvalTag::Yq
+        && !stages.is_empty()
+        && inputs
+            .iter()
+            .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)))
+        && owned_identity_pipe_supported(stages)
+    {
+        let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
+        let documents = inputs.iter().any(|item| item.tag.origin.is_some());
+        let has_positioned = inputs
+            .iter()
+            .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
+        if yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned).is_none() {
+            return collect_yq_context_owned_with_id::<S, V>(stages, inputs, optional, cur);
+        }
+    }
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
     let flow =
@@ -33279,6 +33314,115 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
         // acted on -- nothing left to report.
         (None, Flow::Exhausted | Flow::Stopped { .. }) => Ok(out),
     }
+}
+
+/// Evaluate non-list `stages` over `inputs` carrying [`YqContextNode::OwnedWithId`] through
+/// [`eval_owned_identity_stages`] so union branches (e.g. `(. + 10, . + 20)`, `(.x, .missing)`,
+/// `(. + 10, 99)`) keep each output's [`OwnedIdentity`] instead of dropping to plain `Owned`
+/// (#6973).
+#[inline(never)]
+fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    inputs: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Vec<YqContextItem<V>>, Control> {
+    let preserves = stages.iter().all(yq_stage_preserves_node);
+    let mut out: Vec<YqContextItem<V>> = Vec::new();
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+    for item in inputs {
+        let (val, id) = match &item.node {
+            YqContextNode::OwnedWithId(pair) => (Cow::Borrowed(&pair.0), pair.1.clone()),
+            _ => {
+                let v = generic_item_into_owned::<_, S>(item.to_generic_item())?;
+                let mut id = item
+                    .owned_identity::<S>(true, &mut base_cache)
+                    .map_err(Control::Error)?
+                    .unwrap_or_else(OwnedIdentity::unplaced);
+                id.origin_detached = item.tag.detached;
+                id.origin_at_root = item.tag.at_doc_root;
+                (Cow::Owned(v), id)
+            }
+        };
+        cur.set(YqContextTag {
+            together: item.tag.together && preserves,
+            origin: item.tag.origin,
+            detached: item.tag.detached,
+            at_doc_root: item.tag.at_doc_root,
+        });
+        let run = || {
+            eval_owned_identity_stages::<S, V>(
+                stages,
+                val,
+                id,
+                optional,
+                OwnedIdentityTail::Pairs(&mut |v, vid| {
+                    let detached = vid.origin_detached;
+                    let origin = if detached { None } else { item.tag.origin };
+                    let tag = YqContextTag {
+                        together: item.tag.together && preserves && !detached,
+                        origin,
+                        detached,
+                        at_doc_root: vid.origin_at_root,
+                    };
+                    out.push(YqContextItem::new(
+                        YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
+                        tag,
+                    ));
+                    Flow::Exhausted
+                }),
+            )
+        };
+        let flow = crate::jq::eval::yq_owned_at_doc_root::with(item.tag.at_doc_root, || match item
+            .tag
+            .origin
+        {
+            Some(origin) => with_node_origin(
+                NodeOrigin {
+                    detached: item.tag.detached,
+                    ..origin
+                },
+                run,
+            ),
+            None => with_origin_detached(item.tag.detached, run),
+        });
+        if let Flow::Escaped(control) = flow {
+            return Err(control);
+        }
+    }
+    if out.is_empty() {
+        let mut stray: Option<Control> = None;
+        let flow = reemit_over_empty_context_list::<S, V>(
+            stages,
+            inputs,
+            optional,
+            cur,
+            &mut |item: GenericItem<V>| {
+                let mut tag = cur.get();
+                tag.detached = true;
+                tag.origin = None;
+                tag.at_doc_root = true;
+                match generic_item_into_owned::<_, S>(item) {
+                    Ok(v) => {
+                        let mut id = OwnedIdentity::unplaced();
+                        id.origin_detached = true;
+                        id.origin_at_root = true;
+                        out.push(YqContextItem::new(
+                            YqContextNode::OwnedWithId(Box::new((v, id))),
+                            tag,
+                        ));
+                        Demand::Continue
+                    }
+                    Err(control) => stop_with_escape(&mut stray, control),
+                }
+            },
+        );
+        match (stray, flow) {
+            (Some(control), _) | (None, Flow::Escaped(control)) => return Err(control),
+            (None, Flow::Exhausted | Flow::Stopped { .. }) => {}
+        }
+    }
+    Ok(out)
 }
 
 /// Which stage of a flat pipe the context-list walk owns, and under which of
@@ -33600,8 +33744,22 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::BuiltOnce));
             break;
         }
-        // #8497: a bare bound variable emits its bound value once over a multi-entry context list.
-        if several && matches!(unwrap_paren(stage), Expr::TrackedVar(_)) {
+        // #8497, #6973: a bare bound variable emits its bound value once over a multi-entry
+        // context list, and on a single entry resolves cross-document `BindOrigin` against
+        // `cur.anchors` so `$v | line` answers from `$v`'s own document inside `collect_together`.
+        if matches!(
+            unwrap_paren(stage),
+            Expr::TrackedVar(tv)
+                if several
+                    || (entries == 1
+                        && matches!(
+                            tv.node,
+                            Some(
+                                BindOrigin::Node { .. }
+                                    | BindOrigin::Owned { base: Some(_), .. }
+                            )
+                        ))
+        ) {
             found = Some((i, YqListStage::BoundVar));
             break;
         }
@@ -34172,6 +34330,18 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 .find_map(|(c, origin)| {
                     bind_origin_cursor(&tv.node, &c)
                         .map(|live| (YqContextNode::Cursor(live), origin))
+                        .or_else(|| {
+                            let bo = tv.node.as_ref()?;
+                            if !matches!(bo, BindOrigin::Owned { base: Some(_), .. }) {
+                                return None;
+                            }
+                            let mut id = identity_from_origin::<V>(bo, Some(&c), false)?;
+                            id.apply_tracked_origin(tv);
+                            Some((
+                                YqContextNode::OwnedWithId(Box::new((tv.value.clone(), id))),
+                                origin,
+                            ))
+                        })
                 })
                 .unwrap_or_else(|| (YqContextNode::Owned(tv.value.clone()), None));
             let origin = if detached {
@@ -34856,11 +35026,27 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     for bound_item in bound_items {
         let bound_origin = || {
-            Some(
-                bound_item
-                    .cursor()
-                    .map_or_else(unplaced_bind_origin, |c| bind_origin_of_cursor(&c)),
-            )
+            let mut base_cache = None;
+            Some(match &bound_item.node {
+                YqContextNode::Cursor(c) => bind_origin_of_cursor(c),
+                YqContextNode::OwnedWithId(pair) => bind_origin_of_identity(&pair.1, false),
+                YqContextNode::Positioned(pos) => match pos.node {
+                    PathNode::At(c)
+                        if !path_context_at_slice_member::<S, V>(pos)
+                            && !pos.trail_overrides_cursor_path =>
+                    {
+                        bind_origin_of_cursor(&c)
+                    }
+                    _ => bound_item
+                        .owned_identity::<S>(false, &mut base_cache)
+                        .ok()
+                        .flatten()
+                        .map_or_else(unplaced_bind_origin, |id| {
+                            bind_origin_of_identity(&id, false)
+                        }),
+                },
+                _ => unplaced_bind_origin(),
+            })
         };
         let slot_origin = || bound_item.cursor().map(|c| bind_origin_of_cursor(&c));
         let bound_at_doc_root = match &bound_item.node {
@@ -35774,11 +35960,41 @@ fn update_together<S: EvalSemantics, V: DocumentValue>(
     // at its head again (`built_once`).
     let run = |stage: &Expr, item: &YqContextItem<V>| -> Result<Vec<YqContextItem<V>>, Control> {
         cur.set(item.tag);
+        let preserved_id = if cur.track_pos {
+            let mut base_cache = None;
+            let mut id = item
+                .owned_identity::<S>(true, &mut base_cache)
+                .map_err(Control::Error)?;
+            if let Some(inner) = id.as_mut() {
+                inner.exact = false;
+                inner.root = fresh_owned_root();
+                inner.meta &= stage_keeps_node_metadata(stage) | META_UNPLACED;
+            }
+            id
+        } else {
+            None
+        };
         let mut rest = RestPipe::of_tail(RestTail::unowned(core::slice::from_ref(stage)));
         let mut out: Vec<YqContextItem<V>> = Vec::new();
         let mut stray: Option<Control> = None;
         let flow = run_yq_stages_over_item::<S, V>(&mut rest, item, optional, &mut |result| {
-            match yq_context_item::<_, S>(result, item.tag) {
+            let entry = match &preserved_id {
+                Some(id)
+                    if !matches!(
+                        result,
+                        GenericItem::OneCursor(_) | GenericItem::OneCursorValue(..)
+                    ) =>
+                {
+                    generic_item_into_owned::<_, S>(result).map(|v| {
+                        YqContextItem::new(
+                            YqContextNode::OwnedWithId(Box::new((v, id.clone()))),
+                            item.tag,
+                        )
+                    })
+                }
+                _ => yq_context_item::<_, S>(result, item.tag),
+            };
+            match entry {
                 Ok(entry) => {
                     out.push(entry);
                     Demand::Continue
@@ -36194,6 +36410,22 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<YqContextItem<V>, Flow> {
     let single = core::slice::from_ref(stage);
+    let tracked_var_inner: Option<Vec<Expr>> = if cur.track_pos {
+        match unwrap_paren(stage) {
+            Expr::Array(inner)
+                if crate::jq::walk::any_subexpr(inner, &mut |e| {
+                    matches!(e, Expr::TrackedVar(_))
+                }) =>
+            {
+                let mut flat: Vec<Expr> = Vec::new();
+                yq_flatten_pipe_stages(core::slice::from_ref(&**inner), &mut flat);
+                Some(flat)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut merged: Vec<OwnedValue> = Vec::new();
     for item in context {
         cur.set(item.tag);
@@ -36202,27 +36434,43 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
         // `SingleReadonlyChildContext`, so under `ea` an absent map key yields
         // nothing rather than `null`: `[.a]` over a document without `a` is `[]`.
         let _read_only = yq_read_only_context::enter();
-        let flow = run_yq_stages_over_item::<S, V>(
-            &mut RestPipe::new(single),
-            item,
-            optional,
-            &mut |produced| {
-                match generic_item_into_owned::<_, S>(produced) {
-                    // The per-node collect always yields exactly one array; the
-                    // non-array arm is unreachable defensive splicing rather than
-                    // a second rule.
-                    Ok(OwnedValue::Array(elements)) => {
-                        merged.extend(elements);
-                        Demand::Continue
-                    }
-                    Ok(other) => {
-                        merged.push(other);
+        let flow = if let Some(inner_flat) = &tracked_var_inner {
+            eval_yq_context_pipe::<S, V>(
+                inner_flat,
+                core::slice::from_ref(item),
+                optional,
+                cur,
+                &mut |produced| match generic_item_into_owned::<_, S>(produced) {
+                    Ok(val) => {
+                        merged.push(val);
                         Demand::Continue
                     }
                     Err(control) => stop_with_escape(&mut stray, control),
-                }
-            },
-        );
+                },
+            )
+        } else {
+            run_yq_stages_over_item::<S, V>(
+                &mut RestPipe::new(single),
+                item,
+                optional,
+                &mut |produced| {
+                    match generic_item_into_owned::<_, S>(produced) {
+                        // The per-node collect always yields exactly one array; the
+                        // non-array arm is unreachable defensive splicing rather than
+                        // a second rule.
+                        Ok(OwnedValue::Array(elements)) => {
+                            merged.extend(elements);
+                            Demand::Continue
+                        }
+                        Ok(other) => {
+                            merged.push(other);
+                            Demand::Continue
+                        }
+                        Err(control) => stop_with_escape(&mut stray, control),
+                    }
+                },
+            )
+        };
         if let Some(control) = stray {
             return Err(Flow::Escaped(control));
         }
@@ -36430,26 +36678,33 @@ fn yq_operand_needs_positioned_walk(stages: &[Expr], allow_absent: bool) -> bool
 }
 
 /// Derive the [`OwnedIdentity`] carried by a [`cross_together`] output from its noted operand's
-/// identity: arithmetic copies the left node (keeping `line`/`column` via `META_POS` and
-/// `META_UNPLACED`, clearing `META_CHILD`), while comparisons create a fresh boolean at the same
-/// path/parent (keeping only `META_UNPLACED`) (#6973).
+/// identity: arithmetic copies the left node (keeping metadata per [`stage_keeps_node_metadata`]
+/// and `META_UNPLACED`, dropping `META_ANCHOR` on mapping merges), while comparisons create a fresh
+/// boolean at the same path/parent (keeping only `META_UNPLACED`) (#6973).
 #[inline(never)]
 fn yq_cross_result_identity<V: DocumentValue>(
     mut id: OwnedIdentity<V>,
-    is_comparison: bool,
+    stage: &Expr,
+    output: &OwnedValue,
     tag: YqContextTag,
 ) -> OwnedIdentity<V> {
     id.exact = false;
     id.key_node = false;
     id.root = fresh_owned_root();
-    id.meta = if is_comparison {
+    id.meta = if matches!(stage, Expr::Compare { .. }) {
         id.meta & META_UNPLACED
     } else {
-        id.meta & ((META_ALL & !META_CHILD) | META_UNPLACED)
+        let mut keeps = stage_keeps_node_metadata(stage);
+        if stage_merges_mappings(stage) && matches!(output, OwnedValue::Object(_)) {
+            keeps &= !META_ANCHOR;
+        }
+        id.meta & (keeps | META_UNPLACED)
     };
     id.origin_detached = tag.detached;
     id.origin_at_root = tag.at_doc_root;
-    id.origin_src = None;
+    if tag.detached {
+        id.origin_src = None;
+    }
     id
 }
 
@@ -36614,7 +36869,7 @@ fn cross_together<S: EvalSemantics, V: DocumentValue>(
         };
         let entry = match base_id.or_else(|| cur.track_pos.then(OwnedIdentity::unplaced)) {
             Some(id) => generic_item_into_owned::<_, S>(item).map(|v| {
-                let id = yq_cross_result_identity(id, is_comparison, tag);
+                let id = yq_cross_result_identity(id, stage, &v, tag);
                 YqContextItem::new(YqContextNode::OwnedWithId(Box::new((v, id))), tag)
             }),
             None => yq_context_item::<_, S>(item, tag),
@@ -47550,7 +47805,11 @@ impl<V: DocumentValue> Clone for PathContextPos<V> {
 fn pos_is_root_for_slice<V: DocumentValue>(pos: &PathContextPos<V>) -> bool {
     pos.detached_origin
         || (pos.trail.depth() == 0
-            && matches!(pos.node, PathNode::At(c) if c.document_parent().is_none()))
+            && match pos.node {
+                PathNode::At(c) => c.document_parent().is_none(),
+                PathNode::Owned(..) => true,
+                PathNode::Absent => false,
+            })
 }
 
 /// Detached-origin state after taking a child navigation step from `pos`: stepping through an
@@ -55983,36 +56242,37 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
                 PathNode::Owned(v, _) => (**v).clone(),
                 _ => OwnedValue::Null,
             };
-            match route {
-                AbsentRestRoute::Constants => {
-                    match path_context_resolve_absent_stages::<S, V>(rest, pos) {
-                        // #3036: `eval_each_owned` demotes every
-                        // `Snapshot` marker in `resolved` -- an absent
-                        // position holds no node, and a `PathNode::Owned`
-                        // is by definition a value that is not one
-                        // (the array a slice built, a handler's output),
-                        // so nothing here can be a marker's own node.
-                        Ok(resolved) => eval_each_owned::<S>(
-                            &resolved,
-                            &owned,
-                            optional,
-                            Reentry::REBUILT,
-                            &mut |v| sink.push(GenericItem::Owned(v)),
-                        ),
-                        Err(e) => Flow::Escaped(Control::Error(e)),
-                    }
+            let use_identity = matches!(route, AbsentRestRoute::OwnedIdentity)
+                || (S::TAG == EvalTag::Yq
+                    && rest.iter().any(crate::jq::walk::uses_position_builtins)
+                    && owned_identity_pipe_supported(rest));
+            if use_identity {
+                match path_context_absent_identity::<V, S>(pos, base_cache) {
+                    Ok(id) => eval_owned_identity_pipe::<S, V>(
+                        rest,
+                        Cow::Owned(owned),
+                        id.without_meta(),
+                        optional,
+                        sink,
+                    ),
+                    Err(e) => Flow::Escaped(Control::Error(e)),
                 }
-                AbsentRestRoute::OwnedIdentity => {
-                    match path_context_absent_identity::<V, S>(pos, base_cache) {
-                        Ok(id) => eval_owned_identity_pipe::<S, V>(
-                            rest,
-                            Cow::Owned(owned),
-                            id,
-                            optional,
-                            sink,
-                        ),
-                        Err(e) => Flow::Escaped(Control::Error(e)),
-                    }
+            } else {
+                match path_context_resolve_absent_stages::<S, V>(rest, pos) {
+                    // #3036: `eval_each_owned` demotes every
+                    // `Snapshot` marker in `resolved` -- an absent
+                    // position holds no node, and a `PathNode::Owned`
+                    // is by definition a value that is not one
+                    // (the array a slice built, a handler's output),
+                    // so nothing here can be a marker's own node.
+                    Ok(resolved) => eval_each_owned::<S>(
+                        &resolved,
+                        &owned,
+                        optional,
+                        Reentry::REBUILT,
+                        &mut |v| sink.push(GenericItem::Owned(v)),
+                    ),
+                    Err(e) => Flow::Escaped(Control::Error(e)),
                 }
             }
         }
@@ -61490,6 +61750,7 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
                     vid.origin_at_root = id.origin_at_root;
                     vid.origin_src.clone_from(&id.origin_src);
                     vid.apply_yq_replace_at_parent();
+                    vid = vid.rebuilt().without_meta();
                 }
                 (v, vid)
             }));
@@ -62039,6 +62300,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                                 vid.origin_at_root = target_id.origin_at_root;
                                 vid.origin_src.clone_from(&target_id.origin_src);
                                 vid.apply_yq_replace_at_parent();
+                                vid = vid.rebuilt().without_meta();
                             }
                             out.push((v, vid));
                         }
@@ -62047,6 +62309,7 @@ fn owned_identity_computed_step<S: EvalSemantics, V: DocumentValue>(
                             let mut vid = target_id.clone();
                             if S::TAG == EvalTag::Yq {
                                 vid.apply_yq_replace_at_parent();
+                                vid = vid.rebuilt().without_meta();
                             }
                             (v, vid)
                         }));
@@ -62506,8 +62769,13 @@ fn stage_keeps_node_metadata(stage: &Expr) -> u8 {
             }
         }
         // #3641: `. + {"b": 9}` puts the right operand's node under `b`, which has no position
-        // (yq: `0`), so the fields of a sum are not the document's.
-        Expr::Arithmetic { .. } => META_ALL & !META_CHILD,
+        // (yq: `0`), so the fields of a sum are not the document's; a merge (`*`) updates existing
+        // fields in place so existing fields keep their node metadata while newly added keys have
+        // no cursor in `base` and answer `0` (#6973).
+        Expr::Arithmetic { op, .. } => match op {
+            ArithOp::Mul(_) => META_ALL,
+            _ => META_ALL & !META_CHILD,
+        },
         Expr::Builtin(
             Builtin::Del(_)
             | Builtin::Sort
