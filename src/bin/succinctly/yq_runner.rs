@@ -13971,7 +13971,7 @@ fn grow_parent_container_for_entry(
                             .unwrap_or_else(CommentTree::empty);
                         rebuilt.insert(key.clone(), child);
                     }
-                    *fields = rebuilt;
+                    **fields = rebuilt;
                 }
             }
         }
