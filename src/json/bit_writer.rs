@@ -110,6 +110,27 @@ impl BitWriter {
         }
     }
 
+    /// Write `count` pre-masked bits (`1 <= count <= 64`, all bits `>= count`
+    /// already 0) into the stream with a single word-boundary check.
+    #[inline(always)]
+    pub fn write_bits_unmasked(&mut self, bits: u64, count: usize) {
+        debug_assert!((1..=64).contains(&count), "count must be in 1..=64");
+        debug_assert!(
+            count == 64 || (bits >> count) == 0,
+            "caller must ensure high bits >= count are zero"
+        );
+        let pos = self.bit_position as usize;
+        self.current_word |= bits << pos;
+        let new_pos = pos + count;
+        if new_pos < 64 {
+            self.bit_position = new_pos as u32;
+        } else {
+            self.words.push(self.current_word);
+            self.current_word = if new_pos == 64 { 0 } else { bits >> (64 - pos) };
+            self.bit_position = (new_pos - 64) as u32;
+        }
+    }
+
     /// Write multiple zero bits efficiently.
     ///
     /// This is faster than calling `write_0()` in a loop because it can

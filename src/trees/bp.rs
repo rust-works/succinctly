@@ -2981,13 +2981,22 @@ impl<W: AsRef<[u64]>, S: SelectSupport> BalancedParens<W, S> {
             let word_idx = p / 64;
             let words = self.words.as_ref();
             if word_idx < words.len() {
-                let triple = (words[word_idx] >> bit_idx) & 0b111;
+                let word = words[word_idx];
+                let triple = (word >> bit_idx) & 0b111;
                 if (triple & 1) == 0 {
                     return None;
                 }
                 if (triple & 0b10) == 0 {
                     return if triple == 0b101 { Some(p + 2) } else { None };
                 }
+                // Container (`11`): `p + 1` is in the same word (`bit_idx <= 61`), so enter
+                // `find_close_in_start_word` directly without re-checking bounds or reloading `word`.
+                let close = self.find_close_in_start_word(p + 1, word)?;
+                return if close + 1 < self.len && self.is_open(close + 1) {
+                    Some(close + 1)
+                } else {
+                    None
+                };
             }
         } else if !self.is_open(p) {
             return None;

@@ -429,22 +429,53 @@ impl JsonIndex<Vec<u64>> {
     /// record-by-record NDJSON).
     #[inline(never)]
     fn build_counted(json: &[u8], over: Option<&mut bool>) -> Self {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        let semi = crate::json::simd::build_semi_index_standard(json);
-
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let semi = crate::json::standard::build_semi_index(json);
-
         let ib_len = json.len();
 
-        // Two bits per open; a malformed document short of closes gets them
-        // as zero words (#7482).
-        let mut bp_words = semi.bp;
-        let bp_bit_count = bp_len_supplying_missing_closes(&mut bp_words);
-        // Never for a text `can_index` holds, so only a longer one pays for the count.
-        if !Self::can_index(ib_len)
-            && (bp_bit_count > Self::MAX_COUNT || ones_exceed_max_count(&semi.ib))
-        {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let (ib_words, bp_words, ib_rank, bp_bit_count, exceeds_ceiling) = {
+            let built = crate::json::simd::build_semi_index_standard_with_rank(json);
+            let total_opens = built.total_opens;
+            // In Standard Cursor, IB is identically BP-open on every byte (`ib_ones == bp_ones`),
+            // so `bp_bit_count == 2 * total_opens` with no extra popcount pass over `bp` or `ib`.
+            let exceeds = !Self::can_index(ib_len)
+                && (total_opens > (Self::MAX_COUNT / 2) as u64
+                    || total_opens > Self::MAX_COUNT as u64);
+            let bp_bit_count = (total_opens.saturating_mul(2)) as usize;
+            let mut bp_words = built.semi.bp;
+            if !exceeds {
+                let needed_words = bp_bit_count.div_ceil(64);
+                if bp_words.len() < needed_words {
+                    bp_words.resize(needed_words, 0);
+                }
+            }
+            (
+                built.semi.ib,
+                bp_words,
+                built.ib_rank,
+                bp_bit_count,
+                exceeds,
+            )
+        };
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let (ib_words, bp_words, ib_rank, bp_bit_count, exceeds_ceiling) = {
+            let semi = crate::json::standard::build_semi_index(json);
+            // Two bits per open; a malformed document short of closes gets them
+            // as zero words (#7482).
+            let mut bp_words = semi.bp;
+            let bp_bit_count = bp_len_supplying_missing_closes(&mut bp_words);
+            // Never for a text `can_index` holds, so only a longer one pays for the count.
+            let exceeds = !Self::can_index(ib_len)
+                && (bp_bit_count > Self::MAX_COUNT || ones_exceed_max_count(&semi.ib));
+            let ib_rank = if exceeds {
+                Vec::new()
+            } else {
+                build_ib_rank(&semi.ib)
+            };
+            (semi.ib, bp_words, ib_rank, bp_bit_count, exceeds)
+        };
+
+        if exceeds_ceiling {
             let Some(over) = over else {
                 count_ceiling_panic(json.len())
             };
@@ -463,12 +494,10 @@ impl JsonIndex<Vec<u64>> {
             };
         }
 
-        // Build cumulative popcount index for IB
-        let ib_rank = build_ib_rank(&semi.ib);
-        let words_per_one_fp = compute_words_per_one_fp(semi.ib.len(), &ib_rank);
+        let words_per_one_fp = compute_words_per_one_fp(ib_words.len(), &ib_rank);
 
         Self {
-            ib: semi.ib,
+            ib: ib_words,
             ib_len,
             ib_rank,
             bp: BalancedParens::new(bp_words, bp_bit_count),
@@ -882,6 +911,74 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             let last_word = (last.pos / 64) as usize;
             if let Ok(k32) = u32::try_from(k) {
                 if last_word < ib.len() {
+                    // Direct bit-mask fast path for consecutive tokens (`delta == 1` or `2`):
+                    // avoids `ib_rank` memory loads and `select_in_word` entirely.
+                    let delta = k.wrapping_sub(last.rank as usize);
+                    if delta == 1 {
+                        let bit = (last.pos & 63) as u32;
+                        if bit < 63 {
+                            let after = ib[last_word] & (!0u64 << (bit + 1));
+                            if after != 0 {
+                                #[cfg(any(feature = "select-stats", test))]
+                                crate::util::select_stats::record(
+                                    crate::util::select_stats::Site::JsonIbSelectFrom,
+                                    1,
+                                );
+                                let pos = last_word * 64 + after.trailing_zeros() as usize;
+                                if pos < self.ib_len {
+                                    self.seq_hint.set(SeqHint {
+                                        rank: k32,
+                                        pos: pos as u64,
+                                    });
+                                    return Some(pos);
+                                }
+                                return None;
+                            }
+                        }
+                        let next_word = last_word + 1;
+                        if next_word < ib.len() {
+                            let nw = ib[next_word];
+                            if nw != 0 {
+                                #[cfg(any(feature = "select-stats", test))]
+                                crate::util::select_stats::record(
+                                    crate::util::select_stats::Site::JsonIbSelectFrom,
+                                    2,
+                                );
+                                let pos = next_word * 64 + nw.trailing_zeros() as usize;
+                                if pos < self.ib_len {
+                                    self.seq_hint.set(SeqHint {
+                                        rank: k32,
+                                        pos: pos as u64,
+                                    });
+                                    return Some(pos);
+                                }
+                                return None;
+                            }
+                        }
+                    } else if delta == 2 {
+                        let bit = (last.pos & 63) as u32;
+                        if bit < 63 {
+                            let after = ib[last_word] & (!0u64 << (bit + 1));
+                            let after2 = after & after.wrapping_sub(1);
+                            if after2 != 0 {
+                                #[cfg(any(feature = "select-stats", test))]
+                                crate::util::select_stats::record(
+                                    crate::util::select_stats::Site::JsonIbSelectFrom,
+                                    1,
+                                );
+                                let pos = last_word * 64 + after2.trailing_zeros() as usize;
+                                if pos < self.ib_len {
+                                    self.seq_hint.set(SeqHint {
+                                        rank: k32,
+                                        pos: pos as u64,
+                                    });
+                                    return Some(pos);
+                                }
+                                return None;
+                            }
+                        }
+                    }
+
                     let lo_rank = self.ib_rank[last_word];
                     let hi_rank = self.ib_rank[last_word + 1];
                     if k32 >= lo_rank && k32 < hi_rank {
@@ -1051,6 +1148,7 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
 /// #3140). A balanced document already holds all its bits and is not touched.
 /// (A surplus of closes is the other malformed shape: those past `len` are
 /// simply not part of the sequence.)
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn bp_len_supplying_missing_closes(bp_words: &mut Vec<u64>) -> usize {
     let total_ones: usize = bp_words.iter().map(|w| w.count_ones() as usize).sum();
     let len = total_ones * 2;
@@ -2155,38 +2253,50 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         // `eval_generic`'s `Expr::Field` arm, which does hold that cursor;
         // this walk is unchanged and still cannot make the check itself.
         let mut fields = *self;
-        // (key's own text start, winning field, is this field the object's
-        // first) -- same bookkeeping `find_cursor` keeps, needed so the
-        // deferred `,`/`:` check below validates only the actual winner.
-        let mut winner: Option<(usize, JsonField<'a, W>, bool)> = None;
+        let name_has_special = name.as_bytes().iter().any(|&b| b == b'"' || b == b'\\');
+        // (key's own text start, winning field, winner value's BP rank, is this field the object's
+        // first) -- same bookkeeping `find_cursor` keeps, needed so the deferred `,`/`:` check
+        // below validates only the actual winner.
+        let mut winner: Option<(usize, JsonField<'a, W>, usize, bool)> = None;
         // #2261/#2288: the textually last field's own value cursor, in raw
         // document order -- independent of `winner`, which a later
         // non-matching field must not disturb. Same bookkeeping
         // `find_cursor` keeps.
         let mut last_value_cursor: Option<JsonCursor<'a, W>> = None;
         let mut index = 0usize;
+        // Compute BP `rank1` once on the first key; every `next_sibling` spans a balanced
+        // subtree `[p, next_p)` containing exactly `(next_p - p) / 2` opens, so subsequent
+        // key and value ranks advance by simple addition and shift.
+        let mut key_rank: usize = match fields.current() {
+            Some(first_key) => first_key.index.bp().rank1(first_key.bp_pos),
+            None => 0,
+        };
         while let Some((field, rest)) = fields.uncons() {
-            let key = field.key();
-            if json_key_is_malformed(&key) {
+            let key_cursor = field.key_cursor();
+            let Some(key_pos) = key_cursor.index.ib_select1_sequential(key_rank) else {
+                return Err(fields.malformed_member_error());
+            };
+            if key_cursor.text.get(key_pos) != Some(&b'"') {
                 return Err(fields.malformed_member_error());
             }
-            // An undecodable key (invalid UTF-8, an invalid escape, an
-            // invalid `\u` codepoint) is *skipped*, not treated as the
-            // end of the search. This `?` used to return from `find`
-            // itself, so a single such key hid every field after it from
-            // lookup -- `.b` answered `null` on `{"\ud800":1,"b":2}` --
-            // while `keys`/`length`, which don't decode, still reported
-            // them (#1247). Surfacing the decode failure as a real
-            // `EvalError` is tracked separately (see `key_is_malformed`'s
-            // own doc comment for why this case, unlike #1995's, is
-            // deliberately *not* what it answers `true` for); this only
-            // stops one bad key destroying valid results.
-            if let StandardJson::String(key_str) = key {
-                if key_str.decodes_to(name) {
-                    winner = Some((key_str.start(), field, index == 0));
-                }
+            let key_str = JsonString {
+                text: key_cursor.text,
+                start: key_pos,
+            };
+            let matched = if name_has_special {
+                key_str.as_str().is_ok_and(|k| k == name)
+            } else {
+                key_str.decodes_to_plain(name)
+            };
+            let val_cursor = field.value_cursor();
+            if matched {
+                let val_rank = key_rank + ((val_cursor.bp_pos - key_cursor.bp_pos) >> 1);
+                winner = Some((key_pos, field, val_rank, index == 0));
             }
-            last_value_cursor = Some(field.value_cursor());
+            if let Some(next_key) = rest.current() {
+                key_rank += (next_key.bp_pos - key_cursor.bp_pos) >> 1;
+            }
+            last_value_cursor = Some(val_cursor);
             fields = rest;
             index += 1;
         }
@@ -2206,13 +2316,13 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         // last-write-wins gets validated, never a superseded earlier
         // candidate. Neither primitive has a "check this position against
         // this cursor" shape that fits a deferred check.
-        if let Some((key_start, field, is_first)) = winner {
+        if let Some((key_start, field, val_rank, is_first)) = winner {
             let value_cursor = field.value_cursor();
             let comma_expected = if is_first { None } else { Some(b',') };
             if !preceding_gap_ok(value_cursor.text(), key_start, comma_expected) {
                 return Err(EvalError::malformed_json_text(value_cursor.text()));
             }
-            if let Some(value_start) = value_cursor.text_position() {
+            if let Some(value_start) = value_cursor.index.ib_select1_sequential(val_rank) {
                 if !preceding_gap_ok(value_cursor.text(), value_start, Some(b':')) {
                     return Err(EvalError::malformed_json_text(value_cursor.text()));
                 }
@@ -2226,7 +2336,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
                 return Err(EvalError::malformed_json_text(last.text()));
             }
         }
-        Ok(winner.map(|(_, field, _)| field.value()))
+        Ok(winner.map(|(_, field, _, _)| field.value()))
     }
 
     /// Find a field by name and return a cursor to its value.
@@ -2288,26 +2398,45 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         // receives. Closed at the `Expr::Field` dispatch arm instead (#2594);
         // see `find`'s own marker just above.
         let mut fields = *self;
-        // (key's own text start, value cursor, is this field the object's
+        let name_has_special = name.as_bytes().iter().any(|&b| b == b'"' || b == b'\\');
+        // (key's own text start, value cursor, value's BP rank, is this field the object's
         // first) for the winning candidate seen so far.
-        let mut winner: Option<(usize, JsonCursor<'a, W>, bool)> = None;
+        let mut winner: Option<(usize, JsonCursor<'a, W>, usize, bool)> = None;
         // #2261: the textually last field's own value cursor, in raw
         // document order -- independent of `winner`, which a later
         // non-matching field must not disturb.
         let mut last_value_cursor: Option<JsonCursor<'a, W>> = None;
         let mut index = 0usize;
+        let mut key_rank: usize = match fields.current() {
+            Some(first_key) => first_key.index.bp().rank1(first_key.bp_pos),
+            None => 0,
+        };
         while let Some((field, rest)) = fields.uncons() {
-            let key = field.key();
-            if json_key_is_malformed(&key) {
+            let key_cursor = field.key_cursor();
+            let Some(key_pos) = key_cursor.index.ib_select1_sequential(key_rank) else {
+                return (Err(fields.malformed_member_error()), 0);
+            };
+            if key_cursor.text.get(key_pos) != Some(&b'"') {
                 return (Err(fields.malformed_member_error()), 0);
             }
-            // Same undecodable-key skip as `find` above (#1247).
-            if let StandardJson::String(key) = key {
-                if key.decodes_to(name) {
-                    winner = Some((key.start(), field.value_cursor(), index == 0));
-                }
+            let key_str = JsonString {
+                text: key_cursor.text,
+                start: key_pos,
+            };
+            let matched = if name_has_special {
+                key_str.as_str().is_ok_and(|k| k == name)
+            } else {
+                key_str.decodes_to_plain(name)
+            };
+            let val_cursor = field.value_cursor();
+            if matched {
+                let val_rank = key_rank + ((val_cursor.bp_pos - key_cursor.bp_pos) >> 1);
+                winner = Some((key_pos, val_cursor, val_rank, index == 0));
             }
-            last_value_cursor = Some(field.value_cursor());
+            if let Some(next_key) = rest.current() {
+                key_rank += (next_key.bp_pos - key_cursor.bp_pos) >> 1;
+            }
+            last_value_cursor = Some(val_cursor);
             fields = rest;
             index += 1;
         }
@@ -2318,12 +2447,12 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         // STYLE-0013: same reason as `find`'s own exemption -- only
         // `key_start` (captured when a candidate becomes `winner`) is kept,
         // and the check is deferred to the last-write-wins field alone.
-        if let Some((key_start, value_cursor, is_first)) = winner {
+        if let Some((key_start, value_cursor, val_rank, is_first)) = winner {
             let comma_expected = if is_first { None } else { Some(b',') };
             if !preceding_gap_ok(value_cursor.text(), key_start, comma_expected) {
                 return (Err(EvalError::malformed_json_text(value_cursor.text())), 0);
             }
-            if let Some(value_start) = value_cursor.text_position() {
+            if let Some(value_start) = value_cursor.index.ib_select1_sequential(val_rank) {
                 if !preceding_gap_ok(value_cursor.text(), value_start, Some(b':')) {
                     return (Err(EvalError::malformed_json_text(value_cursor.text())), 0);
                 }
@@ -2337,7 +2466,10 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
                 return (Err(EvalError::malformed_json_text(last.text())), 0);
             }
         }
-        (Ok(winner.map(|(_, value_cursor, _)| value_cursor)), index)
+        (
+            Ok(winner.map(|(_, value_cursor, _, _)| value_cursor)),
+            index,
+        )
     }
 
     /// [`find_cursor_counted`](Self::find_cursor_counted) for several names in one walk of the
@@ -2364,29 +2496,52 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         // STYLE-0013-TAIL: `find_cursor_counted`'s walk for several names, exempt for its reason: the
         // zero-member `{,}` needs the container cursor this walk never receives, and is closed where
         // the array of reads is answered (`comma_field_reads`, as at the `Expr::Field` arm, #2594).
-        // (key's own text start, is this field the object's first) of each name's winner so far;
-        // its value cursor goes in `found`.
-        let mut winners = [(0usize, false); MAX_NAMES_PER_WALK];
+        // (key's own text start, value's BP rank, is this field the object's first) of each
+        // name's winner so far; its value cursor goes in `found`.
+        let mut winners = [(0usize, 0usize, false); MAX_NAMES_PER_WALK];
+        let mut name_has_special = [false; MAX_NAMES_PER_WALK];
+        for (slot, &name) in name_has_special.iter_mut().zip(names.iter()) {
+            *slot = name.as_bytes().iter().any(|&b| b == b'"' || b == b'\\');
+        }
         for slot in found.iter_mut() {
             *slot = None;
         }
         let mut fields = *self;
         let mut last_value_cursor: Option<JsonCursor<'a, W>> = None;
         let mut index = 0usize;
+        let mut key_rank: usize = match fields.current() {
+            Some(first_key) => first_key.index.bp().rank1(first_key.bp_pos),
+            None => 0,
+        };
         while let Some((field, rest)) = fields.uncons() {
-            let key = field.key();
-            if json_key_is_malformed(&key) {
+            let key_cursor = field.key_cursor();
+            let Some(key_pos) = key_cursor.index.ib_select1_sequential(key_rank) else {
+                return (Err(fields.malformed_member_error()), 0);
+            };
+            if key_cursor.text.get(key_pos) != Some(&b'"') {
                 return (Err(fields.malformed_member_error()), 0);
             }
-            if let StandardJson::String(key) = key {
-                for (i, name) in names.iter().enumerate() {
-                    if key.decodes_to(name) {
-                        winners[i] = (key.start(), index == 0);
-                        found[i] = Some(field.value_cursor());
-                    }
+            let key_str = JsonString {
+                text: key_cursor.text,
+                start: key_pos,
+            };
+            let val_cursor = field.value_cursor();
+            for (i, &name) in names.iter().enumerate() {
+                let matched = if name_has_special[i] {
+                    key_str.as_str().is_ok_and(|k| k == name)
+                } else {
+                    key_str.decodes_to_plain(name)
+                };
+                if matched {
+                    let val_rank = key_rank + ((val_cursor.bp_pos - key_cursor.bp_pos) >> 1);
+                    winners[i] = (key_pos, val_rank, index == 0);
+                    found[i] = Some(val_cursor);
                 }
             }
-            last_value_cursor = Some(field.value_cursor());
+            if let Some(next_key) = rest.current() {
+                key_rank += (next_key.bp_pos - key_cursor.bp_pos) >> 1;
+            }
+            last_value_cursor = Some(val_cursor);
             fields = rest;
             index += 1;
         }
@@ -2396,13 +2551,13 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         }
         // STYLE-0013: as `find_cursor_counted`'s own exemption -- only each winner's `key_start` is
         // kept, and the check is deferred to the last-write-wins field of each name alone.
-        for (slot, &(key_start, is_first)) in found.iter().zip(winners.iter()) {
+        for (slot, &(key_start, val_rank, is_first)) in found.iter().zip(winners.iter()) {
             let Some(value_cursor) = slot else { continue };
             let comma_expected = if is_first { None } else { Some(b',') };
             if !preceding_gap_ok(value_cursor.text(), key_start, comma_expected) {
                 return (Err(EvalError::malformed_json_text(value_cursor.text())), 0);
             }
-            if let Some(value_start) = value_cursor.text_position() {
+            if let Some(value_start) = value_cursor.index.ib_select1_sequential(val_rank) {
                 if !preceding_gap_ok(value_cursor.text(), value_start, Some(b':')) {
                     return (Err(EvalError::malformed_json_text(value_cursor.text())), 0);
                 }
@@ -2425,6 +2580,7 @@ const MAX_NAMES_PER_WALK: usize = 8;
 /// `Ok(None)`, the grammar fault, exactly for a key that is not a string, and a string's decode
 /// (`Ok` or the #1247 `Err`) is not that. A field lookup asked it of every key it walked, which
 /// decoded each one a second time.
+#[cfg(test)]
 #[inline]
 fn json_key_is_malformed<W>(key: &StandardJson<'_, W>) -> bool {
     !matches!(key, StandardJson::String(_))
@@ -2853,7 +3009,28 @@ impl<'a> JsonString<'a> {
         if want.iter().any(|&b| b == b'"' || b == b'\\') {
             return self.as_str().is_ok_and(|k| k == name);
         }
+        self.decodes_to_plain(name)
+    }
+
+    /// [`decodes_to`](Self::decodes_to) when the caller has already verified
+    /// `name` contains neither `"` nor `\`.
+    #[inline]
+    fn decodes_to_plain(&self, name: &str) -> bool {
+        let want = name.as_bytes();
         let body = self.text.get(self.start + 1..).unwrap_or_default();
+        // Fast hit: exact raw slice match immediately followed by closing `"`.
+        // Since `want` holds no `"` or `\`, the matched bytes contain no escapes.
+        if body.len() > want.len() && body[want.len()] == b'"' && &body[..want.len()] == want {
+            return true;
+        }
+        // Fast byte-0 reject for the ~90% of non-matching keys in a field walk.
+        if let Some(&w0) = want.first() {
+            if let Some(&b0) = body.first() {
+                if b0 != w0 && b0 != b'\\' {
+                    return false;
+                }
+            }
+        }
         let common = body.iter().zip(want).take_while(|(a, b)| a == b).count();
         match body.get(common) {
             // An escape where the text leaves `name` may still decode to it.

@@ -34,6 +34,10 @@ pub const H8: u64 = 0x8080_8080_8080_8080;
 /// Hardware select is 5-17x faster for k > 0.
 #[inline]
 pub fn select_in_word(x: u64, k: u32) -> u32 {
+    if k == 0 {
+        return x.trailing_zeros();
+    }
+
     // x86_64 with fast BMI2 (Intel Haswell+, AMD Zen 3+)
     #[cfg(all(target_arch = "x86_64", any(feature = "std", test)))]
     {
@@ -84,9 +88,6 @@ pub fn select_in_word(x: u64, k: u32) -> u32 {
         }
     }
 
-    if k == 0 {
-        return x.trailing_zeros();
-    }
     if k < 4 {
         return select_in_word_ctz(x, k);
     }
