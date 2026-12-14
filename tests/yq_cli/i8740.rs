@@ -628,3 +628,247 @@ fn shadow_bearing_mappings_explode_and_json_quoted_merge_key_8740() -> Result<()
     }
     Ok(())
 }
+
+/// The #8900/#8901 read-back guard (`merges_resolved`, `copied_merge_shape`, and
+/// `validate_merge_records`) leaves quoted literal `"<<"` keys untouched rather than expanding
+/// them or stripping their aliases (#8740).
+#[test]
+fn readback_guard_preserves_quoted_merge_keys_8740() -> Result<()> {
+    // #8900 shape (`del(.a0.u)` triggers `merges_not_reading_back` on `w`) with a nested quoted
+    // `"<<": *c` inside `w`.
+    let doc_r4 = "\
+c: &c
+  k: 1
+a0: &a0
+  u: 1
+  i: 2
+a2: &a2
+  <<: *a0
+  u: 1
+w:
+  <<: [*a2, *a0]
+  e: 0
+  i: 5
+  sub:
+    \"<<\": *c
+";
+    let (out, code) = run_yq_stdin("del(.a0.u)", doc_r4, &[])?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "\
+c: &c
+  k: 1
+a0: &a0
+  i: 2
+a2: &a2
+  !!merge <<: *a0
+  u: 1
+w:
+  u: 1
+  i: 5
+  e: 0
+  sub:
+    \"<<\": *c
+",
+            0
+        )
+    );
+    let (read_back, code) = run_yq_stdin("[.w.u, .w.i, .w.e, .w.sub.\"<<\"]", &out, JSON)?;
+    assert_eq!((read_back.as_str(), code), ("[1,5,0,{\"k\":1}]\n", 0));
+
+    // #8901 shape (`y` has pre-merge shadow `p: 0` before `<<: *m`) with both a nested quoted
+    // `"<<": *b` inside `y` and a sibling mapping `q` holding `"<<": *b`.
+    let doc_b3 = "\
+b: &b
+  p: 1
+m: &m
+  <<: *b
+  p: 2
+y:
+  p: 0
+  <<: *m
+  sub:
+    \"<<\": *b
+q:
+  \"<<\": *b
+  p: 9
+";
+    let want_b3_expanded = "\
+b: &b
+  p: 1
+m: &m
+  !!merge <<: *b
+  p: 2
+y:
+  p: 2
+  sub:
+    \"<<\": *b
+q:
+  \"<<\": *b
+  p: 9
+k: 1
+";
+    for args in [&[][..], &["-P"][..]] {
+        let (out, code) = run_yq_stdin(".k = 1", doc_b3, args)?;
+        assert_eq!((out.as_str(), code), (want_b3_expanded, 0), "{args:?}");
+        let (read_back, code) = run_yq_stdin("[.y.p, .y.sub.\"<<\", .q.\"<<\", .q.p]", &out, JSON)?;
+        assert_eq!(
+            (read_back.as_str(), code),
+            ("[2,{\"p\":1},{\"p\":1},9]\n", 0),
+            "read-back {args:?}"
+        );
+    }
+    let (out, code) = run_yq_stdin(".k = 1", doc_b3, SPEC)?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "\
+b: &b
+  p: 1
+m: &m
+  !!merge <<: *b
+  p: 2
+y:
+  p: 0
+  !!merge <<: *m
+  sub:
+    \"<<\": *b
+q:
+  \"<<\": *b
+  p: 9
+k: 1
+",
+            0
+        )
+    );
+
+    // Pre-merge shadow AND quoted `"<<": *a` in the same mapping: declining `<<: *b` must not
+    // misidentify `"<<": *a` as a copied merge key or drop its `*a` alias.
+    let doc_pre_shadow = "\
+a: &a
+  p: 1
+b: &b
+  p: 2
+y:
+  p: 0
+  \"<<\": *a
+  <<: *b
+";
+    let (out, code) = run_yq_stdin(".k = 1", doc_pre_shadow, &[])?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "\
+a: &a
+  p: 1
+b: &b
+  p: 2
+y:
+  p: 2
+  \"<<\": *a
+k: 1
+",
+            0
+        )
+    );
+    let (read_back, code) = run_yq_stdin("[.y.p, .y.\"<<\"]", &out, JSON)?;
+    assert_eq!((read_back.as_str(), code), ("[2,{\"p\":1}]\n", 0));
+
+    let (out, code) = run_yq_stdin(".k = 1", doc_pre_shadow, SPEC)?;
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "\
+a: &a
+  p: 1
+b: &b
+  p: 2
+y:
+  p: 0
+  \"<<\": *a
+  !!merge <<: *b
+k: 1
+",
+            0
+        )
+    );
+
+    // Folded merge alongside a quoted `"<<": *a` and a nested quoted `"<<": {k: 1}` across write,
+    // `-P`, `sort_keys(.)`, and `--yaml-fix-merge-anchor-to-spec` (captured from pinned yq v4.53.3).
+    let doc_folded_nested = "\
+a: &a
+  p: 1
+b: &b
+  q: 2
+m:
+  \"<<\": *a
+  <<: *b
+  r: 3
+  sub:
+    \"<<\":
+      k: 1
+    z: 9
+";
+    let want_folded_nested = "\
+a: &a
+  p: 1
+b: &b
+  q: 2
+m:
+  \"<<\": *a
+  !!merge <<: *b
+  r: 3
+  sub:
+    \"<<\":
+      k: 1
+    z: 9
+";
+    let want_folded_nested_z = format!("{want_folded_nested}z: 1\n");
+    for (filter, args, want) in [
+        (".z = 1", &[][..], want_folded_nested_z.as_str()),
+        (".z = 1", SPEC, want_folded_nested_z.as_str()),
+        (".", &["-P"][..], want_folded_nested),
+        ("sort_keys(.)", &[][..], want_folded_nested),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc_folded_nested, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+        let (read_back, code) = run_yq_stdin("[.m.q, .m.r, .m.sub.\"<<\", .m.sub.z]", &out, JSON)?;
+        assert_eq!(
+            (read_back.as_str(), code),
+            ("[2,3,{\"k\":1},9]\n", 0),
+            "read-back {filter} {args:?}"
+        );
+    }
+
+    // Source anchor holding a quoted `"<<": {k: 1}` stays folded on write, `-P`, and `sort_keys(.)`
+    // (captured from pinned yq v4.53.3).
+    let doc_anchor_quoted = "\
+a: &a
+  \"<<\":
+    k: 1
+  x: 2
+m:
+  <<: *a
+  y: 3
+";
+    let want_anchor_quoted = "\
+a: &a
+  \"<<\":
+    k: 1
+  x: 2
+m:
+  !!merge <<: *a
+  y: 3
+";
+    let want_anchor_quoted_z = format!("{want_anchor_quoted}z: 1\n");
+    for (filter, args, want) in [
+        (".z = 1", &[][..], want_anchor_quoted_z.as_str()),
+        (".", &["-P"][..], want_anchor_quoted),
+        ("sort_keys(.)", &[][..], want_anchor_quoted),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc_anchor_quoted, args)?;
+        assert_eq!((out.as_str(), code), (want, 0), "{filter} {args:?}");
+    }
+    Ok(())
+}

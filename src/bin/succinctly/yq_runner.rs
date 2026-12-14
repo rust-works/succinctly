@@ -8375,11 +8375,18 @@ fn splice_shadowed_copied_merges(
     }
 }
 
-/// Whether `map` holds a copied `"<<"` entry that is written as an alias and that
-/// [`splice_merge`] can write out as keys once its alias marks are dropped: one aliased mapping, or
-/// a sequence of mappings at least one of which is aliased (`<<: [*a, {k: 1}]` too, #8900). The one definition [`splice_shadowed_copied_merges`] and
-/// [`copied_merge_paths`] share, so a mapping the read-back check flags is one the splice handles.
+/// Whether `map` holds a copied `"<<"` merge entry that is written as an alias and that
+/// [`splice_merge`] can write out as keys once its alias marks are dropped: one aliased mapping,
+/// or a sequence of mappings at least one of which is aliased (`<<: [*a, {k: 1}]` too, #8900).
+///
+/// An ordinary quoted (`"<<"`, `'<<'`), block-scalar, `!!str <<`, or computed `"<<"` key is not
+/// a merge key and returns `None` (#8740). The one definition [`splice_shadowed_copied_merges`]
+/// and [`copied_merge_paths`] share, so a mapping the read-back check flags is one the splice
+/// handles.
 fn copied_merge_shape(map: &ObjectMap, tree: &CommentTree) -> Option<CopiedMerge> {
+    if !is_tree_merge_key(tree) {
+        return None;
+    }
     let merge = tree.field("<<");
     match map.get("<<") {
         Some(OwnedValue::Object(_)) if merge.alias_name().is_some() => Some(CopiedMerge::Single),
@@ -9572,12 +9579,15 @@ fn validate_merge_records(
         }
         for path in &mismatched {
             let steps = tree_steps_of(path);
+            let mut has_merge_key = false;
             if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
                 node.meta_mut().clear_merge_record();
+                has_merge_key = is_tree_merge_key(node);
             }
             // An expanded mapping that still holds a copied aliased `"<<"` would merge it again on
             // read-back; the printed route splices it out as it does a pre-merge shadow (#8503).
-            if matches!(owned_value_at(value, path), Some(OwnedValue::Object(map)) if map.contains_key("<<"))
+            if has_merge_key
+                && matches!(owned_value_at(value, path), Some(OwnedValue::Object(map)) if map.contains_key("<<"))
                 && !shadowed_merges.contains(path)
             {
                 shadowed_merges.push(path.clone());
@@ -9606,15 +9616,29 @@ fn tree_steps_of(path: &[MetaPathStep]) -> Vec<TreeStep<'_>> {
         .collect()
 }
 
+/// The subtree of `tree` at `path`, falling back to [`CommentTree::shared_empty`] for any
+/// unannotated step.
+fn comment_tree_at_meta_path<'t>(tree: &'t CommentTree, path: &[MetaPathStep]) -> &'t CommentTree {
+    let mut node = tree;
+    for step in path {
+        node = match step {
+            MetaPathStep::Key(key) => node.field(key),
+            MetaPathStep::Index(i) => node.at_index(*i),
+        };
+    }
+    node
+}
+
 /// The paths among `paths` whose mapping, as `value` and `comments` write it, a reader would
 /// resolve to a value other than the one in the pipeline (#8900, ADR-0018 rule 4(b)).
 ///
 /// The document is written as YAML and read back by the same reader every input takes, under the
 /// same merge order (yq's own by default, the spec's under `--yaml-fix-merge-anchor-to-spec`), so
 /// each `<<` is resolved against the anchors as they are written, folds of their own included.
-/// Both sides are compared with every `<<` entry they still hold resolved
-/// ([`merges_resolved`]). Text that does not read back at all fails every path. Called only with
-/// a path to check, so a document with no `<<` written never pays for it.
+/// Both sides are compared with every `<<` merge entry they still hold resolved
+/// ([`merges_resolved`]), leaving quoted or `!!str` `"<<"` keys intact (#8740). Text that does not
+/// read back at all fails every path. Called only with a path to check, so a document with no `<<`
+/// written never pays for it.
 #[inline(never)]
 fn merges_not_reading_back(
     value: &OwnedValue,
@@ -9624,7 +9648,7 @@ fn merges_not_reading_back(
 ) -> Vec<Vec<MetaPathStep>> {
     let config = OutputConfig::read_back_probe(sort_keys);
     let text = emit_yaml_value(value, comments, &config, "", false);
-    let Some(read) = read_back_yaml(text.as_bytes()) else {
+    let Some((read, read_comments)) = read_back_yaml(text.as_bytes()) else {
         return paths.to_vec();
     };
     paths
@@ -9632,7 +9656,9 @@ fn merges_not_reading_back(
         .filter(
             |path| match (owned_value_at(value, path), owned_value_at(&read, path)) {
                 (Some(ours), Some(theirs)) => {
-                    merges_resolved(ours, 0) != merges_resolved(theirs, 0)
+                    let ours_tree = comment_tree_at_meta_path(comments, path);
+                    let theirs_tree = comment_tree_at_meta_path(&read_comments, path);
+                    merges_resolved(ours, ours_tree, 0) != merges_resolved(theirs, theirs_tree, 0)
                 }
                 _ => true,
             },
@@ -9641,40 +9667,58 @@ fn merges_not_reading_back(
         .collect()
 }
 
-/// `value` with each mapping's `<<` entry replaced by the members it names, under the keys the
-/// mapping does not already hold, the earlier-listed source winning: what a lookup into the
-/// mapping answers, and the rule [`splice_merge`] writes such an entry out by (#8900). A mapping
-/// with repeated keys, and a `<<` that is not a mapping or a sequence of them, are kept as they
-/// are.
-fn merges_resolved(value: &OwnedValue, depth: usize) -> OwnedValue {
+/// `value` with each mapping's merge `<<` entry replaced by the members it names, under the keys
+/// the mapping does not already hold, the earlier-listed source winning (#8900).
+///
+/// Matches what a lookup into the mapping answers and the rule [`splice_merge`] writes such an
+/// entry out by. A mapping with repeated keys, a `<<` that is not a mapping or a sequence of them,
+/// and a quoted, block-scalar, `!!str`, or computed `"<<"` key (`!is_tree_merge_key`, #8740) are
+/// kept as they are.
+fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> OwnedValue {
     assert_value_tree_depth(depth);
     match value {
         OwnedValue::Array(items) => OwnedValue::Array(
             items
                 .iter()
-                .map(|item| merges_resolved(item, depth + 1))
+                .enumerate()
+                .map(|(i, item)| merges_resolved(item, tree.at_index(i), depth + 1))
                 .collect::<Vec<_>>()
                 .into(),
         ),
         OwnedValue::Object(map) if !map.has_shadows() => {
-            let sources: Option<Vec<&OwnedValue>> = match map.get("<<") {
-                None => Some(Vec::new()),
-                Some(source @ OwnedValue::Object(_)) => Some(vec![source]),
-                Some(OwnedValue::Array(items))
-                    if items.iter().all(|i| matches!(i, OwnedValue::Object(_))) =>
-                {
-                    Some(items.iter().collect())
+            let sources: Option<Vec<(&OwnedValue, &CommentTree)>> = if is_tree_merge_key(tree) {
+                let merge_tree = tree.field("<<");
+                match map.get("<<") {
+                    None => Some(Vec::new()),
+                    Some(source @ OwnedValue::Object(_)) => Some(vec![(source, merge_tree)]),
+                    Some(OwnedValue::Array(items))
+                        if items.iter().all(|i| matches!(i, OwnedValue::Object(_))) =>
+                    {
+                        Some(
+                            items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, item)| (item, merge_tree.at_index(i)))
+                                .collect(),
+                        )
+                    }
+                    Some(_) => None,
                 }
-                Some(_) => None,
+            } else {
+                None
             };
             let mut out = ObjectMap::with_capacity(map.len());
             for (key, member) in map {
                 if key != "<<" || sources.is_none() {
-                    out.insert(key.clone(), merges_resolved(member, depth + 1));
+                    out.insert(
+                        key.clone(),
+                        merges_resolved(member, tree.field(key), depth + 1),
+                    );
                 }
             }
-            for source in sources.unwrap_or_default() {
-                if let OwnedValue::Object(members) = merges_resolved(source, depth + 1) {
+            for (source, source_tree) in sources.unwrap_or_default() {
+                if let OwnedValue::Object(members) = merges_resolved(source, source_tree, depth + 1)
+                {
                     for (key, member) in &members {
                         if !out.contains_key(key) {
                             out.insert(key.clone(), member.clone());
@@ -9731,9 +9775,9 @@ fn copied_merge_paths(value: &OwnedValue, comments: &CommentTree) -> Vec<Vec<Met
     out
 }
 
-/// The value a reader takes from the first document of the YAML `bytes`, merges resolved as the
-/// input of a run resolves them; `None` when it does not read.
-fn read_back_yaml(bytes: &[u8]) -> Option<OwnedValue> {
+/// The value and presentation tree a reader takes from the first document of the YAML `bytes`,
+/// merges resolved as the input of a run resolves them; `None` when it does not read.
+fn read_back_yaml(bytes: &[u8]) -> Option<(OwnedValue, CommentTree)> {
     let mut index = build_yq_source(bytes, true).ok()?;
     index.render_merges_through_aliases_only();
     let root = index.root(bytes);
@@ -9741,9 +9785,7 @@ fn read_back_yaml(bytes: &[u8]) -> Option<OwnedValue> {
         return None;
     };
     let (cursor, _) = docs.uncons_cursor()?;
-    to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor))
-        .ok()
-        .map(|(value, _)| value)
+    to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok()
 }
 
 /// One pass of [`validate_merge_records`], adding the path of each mapping it folds to `folded`.
