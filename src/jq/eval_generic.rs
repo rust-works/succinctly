@@ -33167,7 +33167,16 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
         let has_positioned = inputs
             .iter()
             .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
-        match yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned) {
+        let has_owned_with_id = inputs
+            .iter()
+            .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)));
+        match yq_list_stage_over(
+            stages,
+            together,
+            inputs.len(),
+            documents,
+            has_positioned || has_owned_with_id,
+        ) {
             None => {
                 // Find the longest trailing run of position-steppable stages; a built-value
                 // prefix before a slice (e.g. `[1, 2, 3] | .[1:][] | (., parent)`) runs
@@ -33181,7 +33190,11 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     && (tail.iter().any(stage_builds_a_slice)
                         || (tail_start == 0 && has_positioned)
                         || (keep_positions == KeepPositions::SlicesAndAbsent
-                            && head_can_yield_absent(tail)))
+                            && head_can_yield_absent(tail)
+                            && !(has_owned_with_id
+                                && tail_start == 0
+                                && cur.track_pos
+                                && owned_identity_pipe_supported(tail))))
                 {
                     if tail_start == 0 {
                         return collect_yq_context_positioned::<S, V>(tail, inputs, optional);
@@ -33254,10 +33267,7 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     {
         let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
         let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-        let has_positioned = inputs
-            .iter()
-            .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
-        if yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned).is_none() {
+        if yq_list_stage_over(stages, together, inputs.len(), documents, true).is_none() {
             return collect_yq_context_owned_with_id::<S, V>(
                 stages,
                 inputs,
@@ -34013,9 +34023,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-    let has_positioned = inputs
+    let has_owned_with_id = inputs
         .iter()
-        .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
+        .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)));
+    let has_positioned = has_owned_with_id
+        || inputs
+            .iter()
+            .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
     let Some((at, kind)) =
         yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned)
     else {
@@ -34157,7 +34171,11 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         let keep_prefix_positions = if stages[at..].iter().any(needs_path_context)
             || matches!(kind, YqListStage::Scope(_, body) if needs_path_context(body))
         {
-            KeepPositions::Slices
+            if has_owned_with_id && head_can_yield_absent(&stages[..at]) {
+                KeepPositions::SlicesAndAbsent
+            } else {
+                KeepPositions::Slices
+            }
         } else {
             KeepPositions::None
         };
@@ -55163,6 +55181,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
     // An absent position always has at least one component -- it took a
     // `.a`/`[i]` step to become absent -- so its key is the trail's last
     // component. The full path is flattened only if the rewrite reads it.
+    let zero_pos = |_: &Builtin| Ok(OwnedValue::Int(0));
     path_context_resolve_constants::<S>(
         expr,
         &PathContextAt {
@@ -55173,7 +55192,11 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
             prefetch: None,
             prefetch_escaped: None,
             prefetch_catch_break: None,
-            jq_meta: None,
+            jq_meta: if S::TAG == EvalTag::Yq && !matches!(pos.node, PathNode::At(_)) {
+                Some(&zero_pos)
+            } else {
+                None
+            },
             resolving: None,
         },
     )
@@ -56285,37 +56308,36 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
                 PathNode::Owned(v, _) => (**v).clone(),
                 _ => OwnedValue::Null,
             };
-            let use_identity = matches!(route, AbsentRestRoute::OwnedIdentity)
-                || (S::TAG == EvalTag::Yq
-                    && rest.iter().any(crate::jq::walk::uses_position_builtins)
-                    && owned_identity_pipe_supported(rest));
-            if use_identity {
-                match path_context_absent_identity::<V, S>(pos, base_cache) {
-                    Ok(id) => eval_owned_identity_pipe::<S, V>(
-                        rest,
-                        Cow::Owned(owned),
-                        id.without_meta(),
-                        optional,
-                        sink,
-                    ),
-                    Err(e) => Flow::Escaped(Control::Error(e)),
+            match route {
+                AbsentRestRoute::Constants => {
+                    match path_context_resolve_absent_stages::<S, V>(rest, pos) {
+                        // #3036: `eval_each_owned` demotes every
+                        // `Snapshot` marker in `resolved` -- an absent
+                        // position holds no node, and a `PathNode::Owned`
+                        // is by definition a value that is not one
+                        // (the array a slice built, a handler's output),
+                        // so nothing here can be a marker's own node.
+                        Ok(resolved) => eval_each_owned::<S>(
+                            &resolved,
+                            &owned,
+                            optional,
+                            Reentry::REBUILT,
+                            &mut |v| sink.push(GenericItem::Owned(v)),
+                        ),
+                        Err(e) => Flow::Escaped(Control::Error(e)),
+                    }
                 }
-            } else {
-                match path_context_resolve_absent_stages::<S, V>(rest, pos) {
-                    // #3036: `eval_each_owned` demotes every
-                    // `Snapshot` marker in `resolved` -- an absent
-                    // position holds no node, and a `PathNode::Owned`
-                    // is by definition a value that is not one
-                    // (the array a slice built, a handler's output),
-                    // so nothing here can be a marker's own node.
-                    Ok(resolved) => eval_each_owned::<S>(
-                        &resolved,
-                        &owned,
-                        optional,
-                        Reentry::REBUILT,
-                        &mut |v| sink.push(GenericItem::Owned(v)),
-                    ),
-                    Err(e) => Flow::Escaped(Control::Error(e)),
+                AbsentRestRoute::OwnedIdentity => {
+                    match path_context_absent_identity::<V, S>(pos, base_cache) {
+                        Ok(id) => eval_owned_identity_pipe::<S, V>(
+                            rest,
+                            Cow::Owned(owned),
+                            id.without_meta(),
+                            optional,
+                            sink,
+                        ),
+                        Err(e) => Flow::Escaped(Control::Error(e)),
+                    }
                 }
             }
         }
