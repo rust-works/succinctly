@@ -33258,7 +33258,13 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             .iter()
             .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
         if yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned).is_none() {
-            return collect_yq_context_owned_with_id::<S, V>(stages, inputs, optional, cur);
+            return collect_yq_context_owned_with_id::<S, V>(
+                stages,
+                inputs,
+                optional,
+                cur,
+                keep_positions,
+            );
         }
     }
     let mut out: Vec<YqContextItem<V>> = Vec::new();
@@ -33326,19 +33332,41 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
     inputs: &[YqContextItem<V>],
     optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
+    keep_positions: KeepPositions,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
     let preserves = stages.iter().all(yq_stage_preserves_node);
     let mut out: Vec<YqContextItem<V>> = Vec::new();
-    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
-    for item in inputs {
+    let mut i = 0;
+    while i < inputs.len() {
+        if matches!(
+            inputs[i].node,
+            YqContextNode::Cursor(_) | YqContextNode::Positioned(_)
+        ) {
+            let start = i;
+            while i < inputs.len()
+                && matches!(
+                    inputs[i].node,
+                    YqContextNode::Cursor(_) | YqContextNode::Positioned(_)
+                )
+            {
+                i += 1;
+            }
+            out.extend(collect_yq_context_with_positions::<S, V>(
+                stages,
+                &inputs[start..i],
+                optional,
+                cur,
+                keep_positions,
+            )?);
+            continue;
+        }
+        let item = &inputs[i];
+        i += 1;
         let (val, id) = match &item.node {
             YqContextNode::OwnedWithId(pair) => (Cow::Borrowed(&pair.0), pair.1.clone()),
             _ => {
                 let v = generic_item_into_owned::<_, S>(item.to_generic_item())?;
-                let mut id = item
-                    .owned_identity::<S>(true, &mut base_cache)
-                    .map_err(Control::Error)?
-                    .unwrap_or_else(OwnedIdentity::unplaced);
+                let mut id = OwnedIdentity::unplaced();
                 id.origin_detached = item.tag.detached;
                 id.origin_at_root = item.tag.at_doc_root;
                 (Cow::Owned(v), id)
@@ -33358,7 +33386,21 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
                 optional,
                 OwnedIdentityTail::Pairs(&mut |v, vid| {
                     let detached = vid.origin_detached;
-                    let origin = if detached { None } else { item.tag.origin };
+                    let origin = if detached {
+                        None
+                    } else if let Some(src) = vid.origin_src.as_deref() {
+                        let base = node_origin::current();
+                        Some(NodeOrigin {
+                            file: src.file_index as usize,
+                            document: Some(src.doc_index as usize),
+                            document_fallback: Some(src.doc_index as usize),
+                            json_sourced: base.is_some_and(|o| o.json_sourced),
+                            detached: false,
+                            synthetic: false,
+                        })
+                    } else {
+                        item.tag.origin
+                    };
                     let tag = YqContextTag {
                         together: item.tag.together && preserves && !detached,
                         origin,
@@ -33386,7 +33428,11 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
             ),
             None => with_origin_detached(item.tag.detached, run),
         });
-        if let Flow::Escaped(control) = flow {
+        if let Flow::Escaped(control)
+        | Flow::Stopped {
+            pending: Some(control),
+        } = flow
+        {
             return Err(control);
         }
     }
@@ -35024,30 +35070,27 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
     let single_bound = bound_items.len() == 1;
     let doc_id = |o: NodeOrigin| (o.file, o.document.or(o.document_fallback));
     let mut out: Vec<YqContextItem<V>> = Vec::new();
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
     for bound_item in bound_items {
-        let bound_origin = || {
-            let mut base_cache = None;
-            Some(match &bound_item.node {
-                YqContextNode::Cursor(c) => bind_origin_of_cursor(c),
-                YqContextNode::OwnedWithId(pair) => bind_origin_of_identity(&pair.1, false),
-                YqContextNode::Positioned(pos) => match pos.node {
-                    PathNode::At(c)
-                        if !path_context_at_slice_member::<S, V>(pos)
-                            && !pos.trail_overrides_cursor_path =>
-                    {
-                        bind_origin_of_cursor(&c)
-                    }
-                    _ => bound_item
-                        .owned_identity::<S>(false, &mut base_cache)
-                        .ok()
-                        .flatten()
-                        .map_or_else(unplaced_bind_origin, |id| {
-                            bind_origin_of_identity(&id, false)
-                        }),
-                },
-                _ => unplaced_bind_origin(),
-            })
-        };
+        let bound_origin = Some(match &bound_item.node {
+            YqContextNode::Cursor(c) => bind_origin_of_cursor(c),
+            YqContextNode::OwnedWithId(pair) => bind_origin_of_identity(&pair.1, false),
+            YqContextNode::Positioned(pos) => match pos.node {
+                PathNode::At(c)
+                    if !path_context_at_slice_member::<S, V>(pos)
+                        && !pos.trail_overrides_cursor_path =>
+                {
+                    bind_origin_of_cursor(&c)
+                }
+                _ => bound_item
+                    .owned_identity::<S>(false, &mut base_cache)
+                    .map_err(|e| Flow::Escaped(Control::Error(e)))?
+                    .map_or_else(unplaced_bind_origin, |id| {
+                        bind_origin_of_identity(&id, false)
+                    }),
+            },
+            _ => unplaced_bind_origin(),
+        });
         let slot_origin = || bound_item.cursor().map(|c| bind_origin_of_cursor(&c));
         let bound_at_doc_root = match &bound_item.node {
             YqContextNode::Cursor(c) => c.document_parent().is_none(),
@@ -35070,7 +35113,7 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                                 target_body,
                                 var,
                                 bound_val,
-                                bound_origin(),
+                                bound_origin.clone(),
                                 yq_bind_slot,
                             )
                         },
@@ -35081,7 +35124,7 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                             target_body,
                             var,
                             bound_val,
-                            bound_origin(),
+                            bound_origin.clone(),
                             yq_bind_slot,
                         )
                     }),

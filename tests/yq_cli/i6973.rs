@@ -458,6 +458,10 @@ const ADVISORY_ROWS: &[(&str, &str, &str, &str)] = &[
     ("ea", "md", "(.x + 1) | (. + 10, 99) | [line, column, key, path, document_index]", "[1,4,\"x\",[\"x\"],0]\n[1,4,\"x\",[\"x\"],0]\n[4,4,\"x\",[\"x\"],1]\n[4,4,\"x\",[\"x\"],1]\n[0,0,[],0]\n[0,0,[],0]\n[0,0,[],0]\n[0,0,[],0]\n"),
     ("ea", "md", "(. = {\"x\": 99}, {\"x\": 2}) | (.x, .missing) | [line, column, key, path]", "[0,0,\"x\",[\"x\"]]\n[0,0,\"x\",[\"x\"]]\n[0,0,\"x\",[\"x\"]]\n[0,0,\"x\",[\"x\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n[0,0,\"missing\",[\"missing\"]]\n"),
     ("ea", "md", "(.x + 1) | (select(false) | 9, . + 10) | [line, column, key, path]", "[0,0,[]]\n[1,4,\"x\",[\"x\"]]\n[1,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n[4,4,\"x\",[\"x\"]]\n"),
+    // Mixed `OwnedWithId` + live `Cursor`: live cursors stay cursors and keep multi-level `line`/`column`
+    ("ea", "ab", "(. + {\"a\": {\"b\": 99}}, .) | .a.b | (line, path)", "0\n0\n0\n0\n2\n5\n[\"a\",\"b\"]\n[\"a\",\"b\"]\n[\"a\",\"b\"]\n[\"a\",\"b\"]\n[\"a\",\"b\"]\n[\"a\",\"b\"]\n"),
+    ("ea", "ab", "(. + {\"a\": {\"b\": 99}}, .) | .a.b | [line, column, key, path]", "[0,0,\"b\",[\"a\",\"b\"]]\n[0,0,\"b\",[\"a\",\"b\"]]\n[0,0,\"b\",[\"a\",\"b\"]]\n[0,0,\"b\",[\"a\",\"b\"]]\n[2,6,\"b\",[\"a\",\"b\"]]\n[5,6,\"b\",[\"a\",\"b\"]]\n"),
+    ("ea", "ab", "(. * {\"z\": 1}, .) | .a | (line, path)", "2\n2\n5\n5\n2\n5\n[\"a\"]\n[\"a\"]\n[\"a\"]\n[\"a\"]\n[\"a\"]\n[\"a\"]\n"),
     // Bug 4: slicing on `OwnedWithId` or in a binary left operand clears `line`/`column`
     ("ea", "ar", "(.a + [9]) | .[0:2] | line", "0\n0\n"),
     ("ea", "ar", "(.a + [9]) | .[0:2] | column", "0\n0\n"),
@@ -484,6 +488,8 @@ fn eval_all_advisory_owned_with_id_fixes_6973() -> Result<()> {
     std::fs::write(&r1, "- 1\n- 2\n")?;
     let r2 = dir.path().join("r2.yaml");
     std::fs::write(&r2, "- 3\n- 4\n")?;
+    let ab = dir.path().join("ab.yaml");
+    std::fs::write(&ab, "a:\n  b: 10\n---\na:\n  b: 20\n")?;
 
     for &(mode, which, filter, expected) in ADVISORY_ROWS {
         let paths: Vec<&std::path::Path> = match which {
@@ -491,6 +497,7 @@ fn eval_all_advisory_owned_with_id_fixes_6973() -> Result<()> {
             "ar" => vec![ar.as_path()],
             "f1+f2" => vec![f1.as_path(), f2.as_path()],
             "r1+r2" => vec![r1.as_path(), r2.as_path()],
+            "ab" => vec![ab.as_path()],
             other => unreachable!("no fixture {other}"),
         };
         let (stdout, stderr, status) = run_yq_files(filter, &paths, &[mode, "-o=json", "-I=0"])?;
