@@ -1,0 +1,1 @@
+- Use 8-byte SWAR scanning with a fast inline 24-byte short-string prefix, single-pass UTF-8 `EscapeSink`, and a 256-byte `HEX_LUT` for `JsonString` scanning, length/equality checks, and unescaping in `src/json/light.rs` (1.12x–1.26x faster on long and escaped JSON strings across Apple M6 and Ryzen 9 7950X).
