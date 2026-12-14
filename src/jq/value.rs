@@ -2709,10 +2709,7 @@ fn clone_source_cold(src: &alloc::rc::Rc<NodeSource>) -> alloc::rc::Rc<NodeSourc
 
 #[inline]
 fn clone_source_opt(src: &Option<alloc::rc::Rc<NodeSource>>) -> Option<alloc::rc::Rc<NodeSource>> {
-    match src {
-        None => None,
-        Some(rc) => Some(clone_source_cold(rc)),
-    }
+    src.as_ref().map(clone_source_cold)
 }
 
 /// The backing store for an array-valued enum arm: a window over a `Vec<V>`
@@ -3160,7 +3157,9 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn push(&mut self, value: V) {
         if let Some((mut vec, start, len, src)) = self.unique_parts() {
-            let next_len = len.checked_add(1).unwrap_or_else(array_len_overflow);
+            let Some(next_len) = len.checked_add(1) else {
+                array_len_overflow();
+            };
             let end = *start as usize + *len as usize;
             if end < vec.len() {
                 vec.truncate(end);
@@ -3664,10 +3663,9 @@ impl<V: Teardown> ArrayOf<V> {
     #[cold]
     #[inline(never)]
     fn tear_down_cold(&mut self) {
-        if let Some((mut vec, start, len, src)) = self.unique_parts() {
+        if let Some((mut vec, start, len, _)) = self.unique_parts() {
             *start = 0;
             *len = 0;
-            clear_source_opt(src);
             while let Some(child) = vec.pop() {
                 if child.is_unique_container() {
                     tear_down_value(child);
@@ -15914,6 +15912,37 @@ mod carrier_2a_tests_7243 {
             deep_obj_src_only = OwnedValue::Object(map);
         }
         drop(deep_obj_src_only);
+        assert_eq!(Rc::strong_count(&src), 1);
+
+        // Branching combs past `drop_depth::LIMIT` (256) so iterative teardown
+        // exercises `TeardownStep::Descend` and `teardown_pop_parent` clearing
+        // `self.extra = None` as well as `TeardownStep::Tail`.
+        let mut branching_obj = OwnedValue::Null;
+        for _ in 0..350 {
+            let mut map = ObjectMap::new();
+            map.insert(
+                "a".into(),
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]).with_source(Rc::clone(&src)),
+            );
+            map.push_occurrence("a".into(), branching_obj);
+            map.push_occurrence(
+                "a".into(),
+                OwnedValue::array_from(vec![OwnedValue::Int(2)]).with_source(Rc::clone(&src)),
+            );
+            map.set_source(Rc::clone(&src));
+            branching_obj = OwnedValue::Object(map);
+        }
+        drop(branching_obj);
+        assert_eq!(Rc::strong_count(&src), 1);
+
+        let mut branching_arr = OwnedValue::Null;
+        for _ in 0..350 {
+            let leaf =
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]).with_source(Rc::clone(&src));
+            branching_arr =
+                OwnedValue::array_from(vec![leaf, branching_arr]).with_source(Rc::clone(&src));
+        }
+        drop(branching_arr);
         assert_eq!(Rc::strong_count(&src), 1);
     }
 }
