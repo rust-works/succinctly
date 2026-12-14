@@ -1373,6 +1373,19 @@ Where yq's index differs between the results of one filter, or depends on the va
 
 Closing those needs per-node document provenance threaded from the evaluator to the printer, tracked on [#2427](https://github.com/rust-works/succinctly/issues/2427).
 
+### Unreadable top-level string results under `-i` are quoted (or refused) — ADR-0018 rule 4(a) (#8520)
+
+Under `-i` (and `ea -i`) with default `--unwrapScalar` (not given explicitly on the CLI), YAML or JSON input, and plain YAML output, `yq` unwraps top-level string results to raw text even when the resulting file cannot be parsed back as YAML.
+For example, `yq -i '.a[1] | to_yaml'` over `a: [&e0 1, *e0]` writes `*e0` (which fails on read-back with `unknown anchor 'e0' referenced`), and `yq -i '"*e0"'`, `yq -i '"..."'`, `yq -i '"\tx"'`, `yq -i '"@x"'`, `yq -i '"[a"'`, and `yq -i '"%FOO"'` each leave the target file unreadable.
+Under ADR-0018 rule 4(a) (never emit output the reference cannot read back), when a `-i` / `ea -i` run emits at least one top-level string result and the rendered YAML (the front-matter YAML only under `--front-matter=process`) fails `YamlIndex::build_yq`, `succinctly yq` re-renders that file as `--unwrapScalar=false` would (`|\n  *e0`, `'*e0'`, `'...'`, `"\tx"`, `'@x'`, `'[a'`, `'%FOO'`, verified against v4.53.3).
+If that re-rendered buffer still fails `YamlIndex::build_yq` — for instance `-i '.a[]'` over `["a: 1", "- x"]`, where two unseparated scalars on adjacent lines fail both unwrapped (`a: 1` / `- x`) and wrapped (`"a: 1"` / `"- x"`) — `succinctly yq` refuses to write, exits non-zero, and leaves the target file untouched.
+
+A top-level string that reads back as a *different* valid YAML value still matches `yq` unquoted under ADR-0018 rule 3: `"a: b"` (mapping), `"- x"` (sequence), `"&x y"` (anchored scalar), `"123"` (integer), `"# c"` (comment/null), `"x #c"` (scalar plus comment), `"---"` (document marker/null), and `"?"` (empty explicit-key mapping), as well as intentional YAML-emitting idioms such as `.spec | to_yaml` and block scalars holding YAML text (`.raw` holding `k: 1`).
+Passing `--unwrapScalar=true` (or `-r`) explicitly disables the fallback and matches `yq` verbatim, and non-YAML-in/YAML-out combinations (`-p base64 -i`, `-p props -i`, `-o json -i`, `-0 -i`, multi-document `-N -i`) are untouched.
+
+Stdout stays unwrapped and matches `yq` on every string (including `*e0`): stdout feeds shells, pipelines, and command substitutions that expect raw scalar text, whereas `-i` overwrites a YAML file on disk that subsequent `yq` runs must be able to read back.
+This differs from the `---`-keeping `-i` divergence above: keeping `---` between documents prevents silently collapsing several valid documents into one different value (write corruption), whereas here strings that read back as a different valid YAML value stay unwrapped to preserve YAML-generating workflows and only syntactically unreadable writes are quoted or refused under rule 4(a).
+
 ### `filename` and `file_index` are read from the evaluation context, not from the node (#2648)
 
 Real yq stamps `filename` and `fileIndex` on every node as it decodes a file, and which operators

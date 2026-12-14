@@ -2024,6 +2024,23 @@ static CSV_SEPARATOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// `--unwrapScalar=false` over YAML output (#7093): a scalar result is printed as the node it is, with its
 /// own style and comments, where yq's default unwraps it to its bare text. Set once from the flags.
 static WRAP_SCALARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Temporarily enables [`WRAP_SCALARS`] (matching `--unwrapScalar=false`) for a single in-place
+/// re-render and restores the previous flag on drop (#8520).
+struct WrapScalarsGuard(bool);
+
+impl WrapScalarsGuard {
+    fn enable() -> Self {
+        let prev = WRAP_SCALARS.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+impl Drop for WrapScalarsGuard {
+    fn drop(&mut self) {
+        WRAP_SCALARS.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 /// `-N` / `--no-doc` (#8790): suppresses leading `---` markers in `to_yaml` / `@yaml` as well as
 /// direct document streaming. Set once from the flags.
 static NO_DOC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -19540,6 +19557,18 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && args.output_format == OutputFormat::Yaml,
         std::sync::atomic::Ordering::SeqCst,
     );
+    // #8520: ADR-0018 rule 4(a) — under `-i` / `ea -i` with the default `--unwrapScalar` (not
+    // given explicitly on the CLI), YAML or JSON input, and plain YAML output (not `-0`), a file
+    // that emitted at least one top-level string result is checked with `YamlIndex::build_yq`
+    // before writing; if it does not read back, it is re-rendered as `--unwrapScalar=false` would
+    // (and refused if that still fails).
+    let check_inplace_yaml_readback = args.inplace
+        && args.unwrap_scalar.is_none()
+        && string_format.is_none()
+        && !args.raw_input
+        && !args.nul_output
+        && output_encoder.is_none()
+        && args.output_format == OutputFormat::Yaml;
     NO_DOC.store(args.no_doc, std::sync::atomic::Ordering::SeqCst);
     // #7028: `--split-exp` names its files by the format the user asked for, which the rewrite to a
     // YAML-output run below hides for every encoder format.
@@ -20015,6 +20044,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `-D warnings` turns into a CI failure. `Cell::set` is a method call, so
     // the lint does not apply, and the flag stays one shared value.
     let stream_truncated = core::cell::Cell::new(false);
+    // #8520: tracks whether the current `--inplace` M2-fast-path file emitted at least one
+    // top-level string result so non-string edits skip `YamlIndex::build_yq` completely. Uses
+    // `Cell` for the same reason as `stream_truncated` above.
+    let stream_emitted_string = core::cell::Cell::new(false);
 
     // Check if expression contains split_doc - if so, each result is a separate document
     let has_split_doc = contains_split_doc(&program.expr);
@@ -20587,6 +20620,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             // yq's `-e` rule (#8181); a document is never an alias.
                             any_truthy |= !$cursor.is_yq_no_match(true);
                         }
+                        if check_inplace_yaml_readback
+                            && !stream_emitted_string.get()
+                            && document_value_is_string(&$cursor.value())
+                        {
+                            stream_emitted_string.set(true);
+                        }
                     }
                 } else {
                     // M2 YAML path: evaluate and stream YAML results
@@ -20704,6 +20743,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         };
                         if stats.count > 0 || stats.truncated {
                             doc_has_output = true;
+                        }
+                        if check_inplace_yaml_readback
+                            && !stream_emitted_string.get()
+                            && stats.count > 0
+                            && generic_result_has_top_level_string(&result)
+                        {
+                            stream_emitted_string.set(true);
                         }
                         any_truthy |= stats.any_truthy;
                         absorb_stream_stats(&mut sink, &stats);
@@ -21425,7 +21471,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             )
         })
         .flatten();
-        let mut split_doc_state = SplitDocState::new(has_split_doc);
         // #8506: yq prints `---` between two results when the document they come from changes, not
         // between any two results. An owned result does not say which document it came from, so a
         // run over at most one document, where no result can change it, prints none (`.a | .[] | . + 1`
@@ -21435,54 +21480,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             && !has_split_doc
             // Both routes to here count the documents they read; none counted keeps the separator.
             && eval_all_document_count.map_or(true, |count| count > 1);
-        for (i, result) in results.iter().enumerate() {
-            let wants_doc_separator = !has_split_doc
-                && output_config.output_format == OutputFormat::Yaml
-                && !output_config.no_doc
-                && several_documents;
-            let mut doc_streamed = i > 0;
-            let separator = if has_split_doc {
-                // The filter explicitly marks its outputs as separate
-                // documents (`split_doc`); route through the same state
-                // machine every other output path uses for that, or no
-                // separator is ever written here at all. Deferred into
-                // `output_value` under `-0`, same as every other arm here.
-                split_doc_state.write_separator(&mut writer, &output_config)?
-            } else if wants_doc_separator && i > 0 && !output_config.nul_output {
-                // `---` BETWEEN results (not before the first) -- deliberately
-                // different from --slurp's no-separator convention, since
-                // eval-all is explicitly a multi-document-stream feature (#715).
-                //
-                // Skipped under `-0` (#1709 code review): a NUL-checked
-                // result can still fail `output_value`'s own check, and
-                // writing this eagerly would leave a stray `---` for a
-                // document whose own content never made it out -- same bug
-                // class the M2 streaming path's `PendingSeparator` exists
-                // to close. `output_value` writes it lazily instead, below,
-                // once its own check has passed.
-                writeln!(writer, "---")?;
-                None
-            } else {
-                (wants_doc_separator && output_config.nul_output).then_some(DocSeparatorArgs {
-                    doc_streamed: &mut doc_streamed,
-                    no_doc: output_config.no_doc,
-                })
-            };
-            any_truthy |= !jq::yq_owned_no_match(result);
-            let renamed = rename_trees
-                .as_ref()
-                .and_then(|trees| trees.get(i)?.as_ref());
-            output_value(
-                &mut writer,
-                result,
-                merged_tree
-                    .as_ref()
-                    .or(renamed)
-                    .unwrap_or(&CommentTree::empty()),
-                &output_config,
-                separator,
-            )?;
-        }
+        let eval_all_render = EvalAllRender {
+            merged_tree: merged_tree.as_ref(),
+            rename_trees: rename_trees.as_deref(),
+            output_config: &output_config,
+            has_split_doc,
+            several_documents,
+        };
+        let eval_all_outcome = render_eval_all_results(&mut writer, &results, &eval_all_render)?;
+        any_truthy |= eval_all_outcome.any_truthy;
         // #7042: `-i` with `--eval-all` writes the results of the one evaluation to the first file and
         // leaves the others as they are, as yq does. A halt or a reported error keeps the file as it
         // was (#1615), as does an `-e` run that found no match (#8171), and so does a YAML file with a
@@ -21491,7 +21497,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             let Some(first) = input_files.first() else {
                 anyhow::bail!("--inplace requires at least one file argument");
             };
-            let output = writer.take_buffered()?;
+            let mut output = writer.take_buffered()?;
             if sink.halted().is_none()
                 && sink.report_count() == reports_before_eval_all
                 && !found_no_match(args.exit_status, any_truthy)
@@ -21521,6 +21527,22 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         _ => false,
                     };
                 if first_holds_selected_doc {
+                    if check_inplace_yaml_readback
+                        && eval_all_outcome.emitted_string
+                        && !(args.no_doc && several_documents)
+                        && !output.is_empty()
+                        && YamlIndex::build_yq(&output).is_err()
+                    {
+                        let _wrap_guard = WrapScalarsGuard::enable();
+                        let mut rewritten = Vec::new();
+                        render_eval_all_results(&mut rewritten, &results, &eval_all_render)?;
+                        if let Err(err) = YamlIndex::build_yq(&rewritten) {
+                            anyhow::bail!(
+                                "cannot write in-place output to {first}: rendered YAML does not read back even with --unwrapScalar=false ({err})"
+                            );
+                        }
+                        output = rewritten;
+                    }
                     std::fs::write(first, &output)
                         .with_context(|| format!("failed to write to file: {first}"))?;
                 }
@@ -22105,7 +22127,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 refuse_yaml_complex_keys_for_inplace(&input_bytes, file_path, had_bom)?;
             }
 
-            let mut output_buffer = Vec::new();
             // #1615: a decode failure must leave the file byte-identical, the
             // way the *materializing* `--inplace` path already does (`-i '.a =
             // 5'` on an undecodable scalar raises and does not touch the file)
@@ -22127,6 +22148,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // via `break 'm2_files`, and the stdin branch has no file loop at
             // all.)
             stream_truncated.set(false);
+            stream_emitted_string.set(false);
 
             // `--inplace` never writes ANSI to disk (#809): shadow
             // `output_config` for the rest of this file's write so the DOM
@@ -22157,7 +22179,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // considered" apart from "the buffer merely has some bytes in
             // it" — see the guard's own comment for why that distinction
             // matters.
-            let any_real_output = if can_inplace_fast_path {
+            let (
+                mut output_buffer,
+                any_real_output,
+                emitted_string,
+                file_is_multi_doc,
+                dom_doc_results,
+            ) = if can_inplace_fast_path {
+                let mut output_buffer = Vec::new();
+                let mut docs_with_output: usize = 0;
                 // M2 streaming fast path (#478): stream cursor results
                 // directly into this file's buffer, skipping the OwnedValue
                 // DOM (and its IndexMap, which cannot represent duplicate
@@ -22193,6 +22223,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 // file's for the `--doc` check at the write-back (#8172).
                                 global_doc_index += 1;
                                 if should_process {
+                                    let bytes_before =
+                                        buf_writer.get_ref().len() + buf_writer.buffer().len();
                                     stream_cursor!(
                                         cursor,
                                         &mut buf_writer,
@@ -22201,6 +22233,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                         false,
                                         output_config
                                     );
+                                    if buf_writer.get_ref().len() + buf_writer.buffer().len()
+                                        > bytes_before
+                                    {
+                                        docs_with_output += 1;
+                                    }
                                     // halt/halt_error (#791): matches the DOM
                                     // `--inplace` branch below — stop
                                     // streaming further documents into this
@@ -22299,7 +22336,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // own `---` separators are only emitted after a document has
                 // actually streamed real content), so the buffer's emptiness
                 // already reflects whether any real output happened.
-                !output_buffer.is_empty()
+                let any_real_output = !output_buffer.is_empty();
+                (
+                    output_buffer,
+                    any_real_output,
+                    stream_emitted_string.get(),
+                    docs_with_output > 1,
+                    None,
+                )
             } else {
                 // Two routes to the same `Vec<Vec<ResultWithComments>>`,
                 // picked by the file's *resolved* format (#1349).
@@ -22410,96 +22454,116 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     (collected, is_multi_doc)
                 };
 
-                let mut buf_writer = BufWriter::new(&mut output_buffer);
-
                 // `--front-matter=process`: the opening `---` is part of the text read, and the
-                // closing line + body are appended after `buf_writer` is dropped, below (#6910).
-
-                // halt/halt_error (#791): tracks real per-document output
-                // only, separately from the speculative `---`/fence bytes
-                // that may already be sitting in `buf_writer` above.
-                let mut any_real_output = false;
-                let mut split_doc_state = SplitDocState::new(has_split_doc);
-                // Tracks "has any *earlier* document in this file already
-                // had real output" (#1497 review) -- `doc_had_output`
-                // below resets per document, deciding only where within
-                // *that* document's own results the separator goes, not
-                // whether this is the file's first document overall. Every
-                // invocation that would reach this multi-doc separator
-                // logic with `output_format == Yaml` used to take the M2
-                // fast path instead (which already gets this right via its
-                // own `yaml_doc_streamed` flag); `-o=auto` could never
-                // satisfy that fast path's exact-format gate pre-#1493, so
-                // this dormant "leading separator on the first document
-                // too" bug in the DOM branch went unreachable until this
-                // fix made `Auto` resolve to `Yaml` for real.
-                let mut any_doc_output_this_file = false;
-                // `--doc` filtering and halt-checking both happened while
-                // `doc_results` was built (#1349), in whichever arm produced
-                // it -- this loop only writes.
-                for results in &doc_results {
-                    // `output_config` was already shadowed to `use_color:
-                    // false` above — reused here rather than building a
-                    // second, parallel no-color config.
-                    let mut doc_had_output = false;
-                    for (result, comments) in results {
-                        // For regular multi-doc (without split_doc), add ---
-                        // before each doc's first real output — not
-                        // unconditionally before the doc is even evaluated.
-                        // A doc whose query yields no values gets no
-                        // separator either side (#175), matching the M2 fast
-                        // path's already-correct behavior above; writing it
-                        // eagerly left a dangling `---` whenever a doc
-                        // produced zero output, whether from an ordinary
-                        // empty filter or from a halt partway through (#791).
-                        let wants_doc_separator = !doc_had_output
-                            && !has_split_doc
-                            && output_config.output_format == OutputFormat::Yaml
-                            && !output_config.no_doc
-                            && is_multi_doc
-                            && front_matter_body.is_none()
-                            && any_doc_output_this_file;
-                        // #1709 code review: deferred to `output_value`
-                        // itself under `-0`, same reason as the `--eval-all`
-                        // arm above -- an eager write here can't yet know
-                        // whether this document's own first result will
-                        // survive `output_value`'s NUL check.
-                        let defer_to_nul_check = wants_doc_separator && output_config.nul_output;
-                        if wants_doc_separator && !output_config.nul_output {
-                            writeln!(buf_writer, "---")?;
-                        }
-                        if !defer_to_nul_check {
-                            doc_had_output = true;
-                            any_doc_output_this_file = true;
-                        }
-                        // `split_doc` (#1709 code review) takes priority
-                        // over the inter-document separator above when both
-                        // apply -- matches every other call site's own
-                        // has_split_doc-first precedence (e.g. the
-                        // --eval-all arm above).
-                        let split_separator =
-                            split_doc_state.write_separator(&mut buf_writer, &output_config)?;
-                        any_truthy |= !jq::yq_result_no_match(
-                            result,
-                            comments.meta(),
-                            args.output_format == OutputFormat::Yaml,
-                        );
-                        let separator = split_separator.or_else(|| {
-                            defer_to_nul_check.then_some(DocSeparatorArgs {
-                                doc_streamed: &mut any_doc_output_this_file,
-                                no_doc: output_config.no_doc,
-                            })
-                        });
-                        output_value(&mut buf_writer, result, comments, &output_config, separator)?;
-                        if defer_to_nul_check {
-                            doc_had_output = true;
-                        }
-                        any_real_output = true;
-                    }
-                }
-                buf_writer.flush()?;
-                any_real_output
+                // closing line + body are appended after the readback check below (#6910, #8520).
+                let outcome = render_inplace_doc_results(
+                    &doc_results,
+                    &InplaceDocRender {
+                        is_multi_doc,
+                        has_split_doc,
+                        has_front_matter_body: front_matter_body.is_some(),
+                        output_config: &output_config,
+                        args_output_format_is_yaml: args.output_format == OutputFormat::Yaml,
+                    },
+                )?;
+                any_truthy |= outcome.any_truthy;
+                (
+                    outcome.buffer,
+                    outcome.any_real_output,
+                    outcome.emitted_string,
+                    is_multi_doc,
+                    Some((doc_results, is_multi_doc)),
+                )
             };
+
+            // #8172: a file holding no document `--doc` selects keeps its bytes.
+            let holds_selected_doc = args.document.map_or(true, |target| {
+                (first_doc_of_file..global_doc_index).contains(&target)
+            });
+            let will_hold_back = (any_real_output || sink.halted().is_none())
+                && sink.report_count() == reports_before_file
+                && holds_selected_doc;
+            // #8520: ADR-0018 rule 4(a) — check the rendered YAML (front matter only under
+            // `--front-matter=process`, before the closing fence and body are appended below) when
+            // at least one top-level string was emitted under default `--unwrapScalar`. If it does
+            // not read back, re-render as `--unwrapScalar=false` would and refuse to write if that
+            // still fails.
+            if check_inplace_yaml_readback
+                && emitted_string
+                && will_hold_back
+                && !(args.no_doc && file_is_multi_doc)
+                && !output_buffer.is_empty()
+                && YamlIndex::build_yq(&output_buffer).is_err()
+            {
+                let _wrap_guard = WrapScalarsGuard::enable();
+                let rewritten = match dom_doc_results {
+                    Some((doc_results, is_multi_doc))
+                        if format == InputFormat::Json
+                            || !is_m2_streamable
+                            || args.pretty_print =>
+                    {
+                        render_inplace_doc_results(
+                            &doc_results,
+                            &InplaceDocRender {
+                                is_multi_doc,
+                                has_split_doc,
+                                has_front_matter_body: front_matter_body.is_some(),
+                                output_config: &output_config,
+                                args_output_format_is_yaml: true,
+                            },
+                        )?
+                        .buffer
+                    }
+                    _ => {
+                        // Pure YAML navigation (either the M2 fast path, or `--front-matter` /
+                        // `-c` with a navigation filter): re-evaluate with `WRAP_SCALARS` enabled
+                        // so navigated scalars keep their original YAML style (`"*e0"`, `|-`, ...),
+                        // matching `--unwrapScalar=false`.
+                        let mut re_sink = ErrorSink::default();
+                        let (collected, _) = evaluate_yaml_direct_filtered(
+                            &input_bytes,
+                            &program.expr,
+                            args.document.map(|target| (target, first_doc_of_file)),
+                            &mut re_sink,
+                            DirectEvalOptions {
+                                need_comments: true,
+                                strip_style: args.pretty_print,
+                                sort_keys: output_config.sort_keys,
+                                mark_json_sourced: false,
+                                stop_at_error: false,
+                                after_bom: had_bom,
+                                controls_no_head: !glue_leading_marker_for(
+                                    args.eval_all,
+                                    file_index,
+                                ),
+                            },
+                        )?;
+                        if re_sink.hit() {
+                            anyhow::bail!(
+                                "cannot write in-place output to {file_path}: failed to re-render with --unwrapScalar=false"
+                            );
+                        }
+                        let is_multi_doc = collected.len() > 1;
+                        render_inplace_doc_results(
+                            &collected,
+                            &InplaceDocRender {
+                                is_multi_doc,
+                                has_split_doc,
+                                has_front_matter_body: front_matter_body.is_some(),
+                                output_config: &output_config,
+                                args_output_format_is_yaml: true,
+                            },
+                        )?
+                        .buffer
+                    }
+                };
+                if let Err(err) = YamlIndex::build_yq(&rewritten) {
+                    anyhow::bail!(
+                        "cannot write in-place output to {file_path}: rendered YAML does not read back even with --unwrapScalar=false ({err})"
+                    );
+                }
+                output_buffer = rewritten;
+            }
 
             // An empty body is a front matter that nothing closes: the closing line is never empty.
             if let Some(body) = front_matter_body.as_ref().filter(|body| !body.is_empty()) {
@@ -22545,13 +22609,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // a halt is involved.
             // #1615 adds the `report_count` term; see `reports_before_file`.
             // #8172: a file holding no document `--doc` selects keeps its bytes.
-            let holds_selected_doc = args.document.map_or(true, |target| {
-                (first_doc_of_file..global_doc_index).contains(&target)
-            });
-            if (any_real_output || sink.halted().is_none())
-                && sink.report_count() == reports_before_file
-                && holds_selected_doc
-            {
+            if will_hold_back {
                 // A file named again keeps the spelling it was first named by, which a failed
                 // write reports; only its bytes move on.
                 match held_back.entry(same_file_key(path)) {
@@ -22878,6 +22936,205 @@ fn same_file_key(path: &Path) -> SameFileKey {
         return SameFileKey::Inode(metadata.dev(), metadata.ino());
     }
     SameFileKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Whether a streamed document value is a YAML string scalar (not a container, null, bool, or
+/// number). Used on `-i` fast-path runs to skip `YamlIndex::build_yq` on non-string edits (#8520).
+fn document_value_is_string<V: DocumentValue>(v: &V) -> bool {
+    !v.is_object()
+        && !v.is_array()
+        && !v.is_null()
+        && !v.is_bool()
+        && !v.is_number()
+        && v.is_string()
+}
+
+/// Whether a streamed [`GenericResult`] emits at least one top-level string result (#8520).
+fn generic_result_has_top_level_string<V: DocumentValue>(result: &GenericResult<V>) -> bool {
+    match result {
+        GenericResult::One(v) => document_value_is_string(v),
+        GenericResult::OneCursor(c) => document_value_is_string(&c.value()),
+        GenericResult::Many(vs) => vs.iter().any(document_value_is_string),
+        GenericResult::ManyCursor(cs) => cs.iter().any(|c| document_value_is_string(&c.value())),
+        GenericResult::Owned(o) => matches!(o, OwnedValue::String(_)),
+        GenericResult::ManyOwned(os) | GenericResult::Partial(os, _) => {
+            os.iter().any(|o| matches!(o, OwnedValue::String(_)))
+        }
+        GenericResult::LazyKeys { .. }
+        | GenericResult::LazyIndexRange(_)
+        | GenericResult::LazySeq(_)
+        | GenericResult::LazyObject(_)
+        | GenericResult::None
+        | GenericResult::Error(_)
+        | GenericResult::Break(_)
+        | GenericResult::Halt(_) => false,
+    }
+}
+
+/// Parameters for [`render_eval_all_results`], shared by the initial render and the `-i`
+/// `--unwrapScalar=false` fallback (#8520).
+struct EvalAllRender<'a> {
+    merged_tree: Option<&'a CommentTree>,
+    rename_trees: Option<&'a [Option<CommentTree>]>,
+    output_config: &'a OutputConfig,
+    has_split_doc: bool,
+    several_documents: bool,
+}
+
+/// Outcome of [`render_eval_all_results`].
+struct EvalAllRenderOutcome {
+    any_truthy: bool,
+    emitted_string: bool,
+}
+
+/// Render `--eval-all` results into `writer`, returning whether any result was truthy and whether
+/// any top-level result was a string (#8520).
+fn render_eval_all_results<W: Write>(
+    writer: &mut W,
+    results: &[OwnedValue],
+    render: &EvalAllRender<'_>,
+) -> Result<EvalAllRenderOutcome> {
+    let mut split_doc_state = SplitDocState::new(render.has_split_doc);
+    let mut any_truthy = false;
+    let mut emitted_string = false;
+    for (i, result) in results.iter().enumerate() {
+        let wants_doc_separator = !render.has_split_doc
+            && render.output_config.output_format == OutputFormat::Yaml
+            && !render.output_config.no_doc
+            && render.several_documents;
+        let mut doc_streamed = i > 0;
+        let separator = if render.has_split_doc {
+            // The filter explicitly marks its outputs as separate
+            // documents (`split_doc`); route through the same state
+            // machine every other output path uses for that, or no
+            // separator is ever written here at all. Deferred into
+            // `output_value` under `-0`, same as every other arm here.
+            split_doc_state.write_separator(writer, render.output_config)?
+        } else if wants_doc_separator && i > 0 && !render.output_config.nul_output {
+            // `---` BETWEEN results (not before the first) -- deliberately
+            // different from --slurp's no-separator convention, since
+            // eval-all is explicitly a multi-document-stream feature (#715).
+            //
+            // Skipped under `-0` (#1709 code review): a NUL-checked
+            // result can still fail `output_value`'s own check, and
+            // writing this eagerly would leave a stray `---` for a
+            // document whose own content never made it out -- same bug
+            // class the M2 streaming path's `PendingSeparator` exists
+            // to close. `output_value` writes it lazily instead, below,
+            // once its own check has passed.
+            writeln!(writer, "---")?;
+            None
+        } else {
+            (wants_doc_separator && render.output_config.nul_output).then_some(DocSeparatorArgs {
+                doc_streamed: &mut doc_streamed,
+                no_doc: render.output_config.no_doc,
+            })
+        };
+        any_truthy |= !jq::yq_owned_no_match(result);
+        emitted_string |= matches!(result, OwnedValue::String(_));
+        let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
+        output_value(
+            writer,
+            result,
+            render
+                .merged_tree
+                .or(renamed)
+                .unwrap_or(&CommentTree::empty()),
+            render.output_config,
+            separator,
+        )?;
+    }
+    Ok(EvalAllRenderOutcome {
+        any_truthy,
+        emitted_string,
+    })
+}
+
+/// Parameters for [`render_inplace_doc_results`], shared by the initial DOM render and the `-i`
+/// `--unwrapScalar=false` fallback (#8520).
+struct InplaceDocRender<'a> {
+    is_multi_doc: bool,
+    has_split_doc: bool,
+    has_front_matter_body: bool,
+    output_config: &'a OutputConfig,
+    args_output_format_is_yaml: bool,
+}
+
+/// Outcome of [`render_inplace_doc_results`].
+struct InplaceRenderOutcome {
+    buffer: Vec<u8>,
+    any_real_output: bool,
+    any_truthy: bool,
+    emitted_string: bool,
+}
+
+/// Render evaluated `--inplace` documents into a byte buffer (#1349, #8520).
+fn render_inplace_doc_results(
+    doc_results: &[Vec<ResultWithComments>],
+    render: &InplaceDocRender<'_>,
+) -> Result<InplaceRenderOutcome> {
+    let mut buffer = Vec::new();
+    let mut any_real_output = false;
+    let mut any_truthy = false;
+    let mut emitted_string = false;
+    {
+        let mut buf_writer = BufWriter::new(&mut buffer);
+        let mut split_doc_state = SplitDocState::new(render.has_split_doc);
+        // Tracks "has any *earlier* document in this file already had real output" (#1497).
+        let mut any_doc_output_this_file = false;
+        for results in doc_results {
+            let mut doc_had_output = false;
+            for (result, comments) in results {
+                let wants_doc_separator = !doc_had_output
+                    && !render.has_split_doc
+                    && render.output_config.output_format == OutputFormat::Yaml
+                    && !render.output_config.no_doc
+                    && render.is_multi_doc
+                    && !render.has_front_matter_body
+                    && any_doc_output_this_file;
+                let defer_to_nul_check = wants_doc_separator && render.output_config.nul_output;
+                if wants_doc_separator && !render.output_config.nul_output {
+                    writeln!(buf_writer, "---")?;
+                }
+                if !defer_to_nul_check {
+                    doc_had_output = true;
+                    any_doc_output_this_file = true;
+                }
+                let split_separator =
+                    split_doc_state.write_separator(&mut buf_writer, render.output_config)?;
+                any_truthy |= !jq::yq_result_no_match(
+                    result,
+                    comments.meta(),
+                    render.args_output_format_is_yaml,
+                );
+                emitted_string |= matches!(result, OwnedValue::String(_));
+                let separator = split_separator.or_else(|| {
+                    defer_to_nul_check.then_some(DocSeparatorArgs {
+                        doc_streamed: &mut any_doc_output_this_file,
+                        no_doc: render.output_config.no_doc,
+                    })
+                });
+                output_value(
+                    &mut buf_writer,
+                    result,
+                    comments,
+                    render.output_config,
+                    separator,
+                )?;
+                if defer_to_nul_check {
+                    doc_had_output = true;
+                }
+                any_real_output = true;
+            }
+        }
+        buf_writer.flush()?;
+    }
+    Ok(InplaceRenderOutcome {
+        buffer,
+        any_real_output,
+        any_truthy,
+        emitted_string,
+    })
 }
 
 /// Replace the contents of an `-i` file.
@@ -27358,5 +27615,59 @@ mod tests {
             );
             assert_eq!(sink.report_count(), 1, "{filter} on {yaml:?}");
         }
+    }
+
+    /// #8520: fast-path top-level string detection identifies YAML strings without flagging
+    /// containers, numbers, booleans, or nulls.
+    #[test]
+    fn test_inplace_top_level_string_detection_8520() {
+        let yaml = b"a: 1\n---\n- 1\n---\n42\n---\ntrue\n---\nnull\n---\nhello\n---\n'*e0'\n";
+        let index = YamlIndex::build_yq(yaml).unwrap();
+        let root = index.root(yaml);
+        let YamlValue::Sequence(mut docs) = root.value() else {
+            panic!("expected virtual document sequence");
+        };
+        let mut cursors = Vec::new();
+        while let Some((cursor, rest)) = docs.uncons_cursor() {
+            cursors.push(cursor);
+            docs = rest;
+        }
+        type R<'a> = GenericResult<YamlValue<'a, Vec<u64>>>;
+        let expected = [false, false, false, false, false, true, true];
+        assert_eq!(cursors.len(), expected.len());
+        for (cursor, want) in cursors.iter().zip(expected) {
+            assert_eq!(document_value_is_string(&cursor.value()), want);
+            assert_eq!(
+                generic_result_has_top_level_string(&R::One(cursor.value())),
+                want
+            );
+            assert_eq!(
+                generic_result_has_top_level_string(&R::OneCursor(*cursor)),
+                want
+            );
+            assert_eq!(
+                generic_result_has_top_level_string(&R::Many(vec![cursor.value()])),
+                want
+            );
+            assert_eq!(
+                generic_result_has_top_level_string(&R::ManyCursor(vec![*cursor])),
+                want
+            );
+        }
+        assert!(generic_result_has_top_level_string(&R::Owned(
+            OwnedValue::String("x".into())
+        )));
+        assert!(!generic_result_has_top_level_string(&R::Owned(
+            OwnedValue::Int(1)
+        )));
+        assert!(generic_result_has_top_level_string(&R::ManyOwned(vec![
+            OwnedValue::Int(1),
+            OwnedValue::String("x".into()),
+        ])));
+        assert!(!generic_result_has_top_level_string(&R::ManyOwned(vec![
+            OwnedValue::Int(1),
+        ])));
+        assert!(!generic_result_has_top_level_string(&R::LazyIndexRange(3)));
+        assert!(!generic_result_has_top_level_string(&R::None));
     }
 }
