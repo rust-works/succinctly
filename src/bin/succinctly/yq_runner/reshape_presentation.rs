@@ -365,8 +365,11 @@ fn is_root_flow_style_assign(expr: &Expr) -> bool {
             slot: MetaSlot::Style,
             value,
             is_update: false,
-        } if matches!(&**target, Expr::Identity)
-            && matches!(&**value, Expr::Literal(Literal::String(s)) if s == "flow")
+        } if matches!(super::strip_parens(target), Expr::Identity)
+            && matches!(
+                super::strip_parens(value),
+                Expr::Literal(Literal::String(s)) if s == "flow"
+            )
     )
 }
 
@@ -723,31 +726,35 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
             };
             Some((result, tree))
         }
-        Expr::Pipe(parts) if matches!(parts.last(), Some(Expr::Builtin(Builtin::Length))) => {
-            let path = Expr::Pipe(parts[..parts.len() - 1].to_vec().into());
-            let at = land(&path, start())?;
-            let length = match &at.node {
-                None => 0,
-                Some(node) => node_length(node)?,
-            };
-            Some((OwnedValue::Int(length), CommentTree::empty()))
-        }
-        // `[.c | keys]`, `{x: (.c | keys)}`, `[keys | . style="flow"]`: each key is its node, as
-        // a bare `.c | keys` prints it (#5469, #4913). An absent node and a scalar are the plain
-        // route's.
-        Expr::Pipe(_) if keys_pipe_parts(e).is_some() => {
-            let (path, flow) = keys_pipe_parts(e)?;
-            let node = if path.is_empty() {
-                *root
+        Expr::Pipe(parts) => {
+            if matches!(parts.last(), Some(Expr::Builtin(Builtin::Length))) {
+                let path = Expr::Pipe(parts[..parts.len() - 1].to_vec().into());
+                let at = land(&path, start())?;
+                let length = match &at.node {
+                    None => 0,
+                    Some(node) => node_length(node)?,
+                };
+                Some((OwnedValue::Int(length), CommentTree::empty()))
+            } else if let Some((path, flow)) = keys_pipe_parts(e) {
+                // `[.c | keys]`, `{x: (.c | keys)}`, `[keys | . style="flow"]`: each key is its
+                // node, as a bare `.c | keys` prints it (#5469, #4913). An absent node and a
+                // scalar are the plain route's.
+                let node = if path.is_empty() {
+                    *root
+                } else {
+                    let path = Expr::Pipe(path.into_iter().cloned().collect());
+                    land(&path, start())?.node?
+                };
+                let (value, mut tree) = node_keys_pair(&node)?;
+                if flow {
+                    tree.meta_mut().style = "flow";
+                }
+                Some((value, tree))
+            } else if static_path(e) {
+                landed_pair(&land(e, start())?)
             } else {
-                let path = Expr::Pipe(path.into_iter().cloned().collect());
-                land(&path, start())?.node?
-            };
-            let (value, mut tree) = node_keys_pair(&node)?;
-            if flow {
-                tree.meta_mut().style = "flow";
+                None
             }
-            Some((value, tree))
         }
         Expr::Builtin(Builtin::KeysUnsorted) => node_keys_pair(root),
         _ if is_closed_literal(e) => Some((evaluated(e, &OwnedValue::Null)?, CommentTree::empty())),

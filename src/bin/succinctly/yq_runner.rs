@@ -16332,8 +16332,18 @@ fn split_keys_then_meta_writes(expr: &Expr) -> Option<(Option<Expr>, Expr)> {
         .position(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::KeysUnsorted)))?;
     let (nav, rest) = stages.split_at(keys_idx);
     let tail = &rest[1..];
-    if tail.is_empty() || !all_static_nav(nav) {
+    if tail.is_empty() {
         return None;
+    }
+    let mut nav_steps = Vec::new();
+    for &stage in nav {
+        match strip_parens(stage) {
+            Expr::Identity => {}
+            _ if static_nav_steps(stage).is_some_and(|steps| !steps.is_empty()) => {
+                nav_steps.push(stage);
+            }
+            _ => return None,
+        }
     }
     let mut has_meta = false;
     for stage in tail {
@@ -16348,7 +16358,7 @@ fn split_keys_then_meta_writes(expr: &Expr) -> Option<(Option<Expr>, Expr)> {
     if !has_meta {
         return None;
     }
-    let nav = (!nav.is_empty()).then(|| pipe_of(nav));
+    let nav = (!nav_steps.is_empty()).then(|| pipe_of(&nav_steps));
     Some((nav, pipe_of(tail)))
 }
 
@@ -16673,11 +16683,44 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
     }
     // #4913: `keys` (optionally behind a static navigation) followed by metadata writes such as
-    // `keys | . style="flow"`: build the key-node sequence from the target cursor so each key
-    // keeps its own quoting, anchor and tag, then resolve and apply the metadata writes to it.
+    // `keys | . style="flow"`: evaluate `expr` authoritatively first so `keys` validation (e.g.
+    // malformed `{,}` / `[,]`), target errors (`keys | .b style="flow"`,
+    // `keys | (error("boom")) style="flow"`), and out-of-bounds target padding
+    // (`keys | .[2] style="double"`) run identically to the evaluator, then overlay the key-node
+    // presentation from the target cursor and apply the resolved metadata writes.
     if let Some((nav, tail)) = split_keys_then_meta_writes(expr)
         .filter(|(_, tail)| need_comments || writes_tag(tail) || writes_explode(tail))
     {
+        let auth_value = match eval_with_cursor_using::<YqSemantics, _>(expr, cursor) {
+            GenericResult::Owned(value) => value,
+            GenericResult::Error(e) | GenericResult::Partial(_, jq::Control::Error(e)) => {
+                sink.report(DiagStyle::Yq, &e, &no_location());
+                return Ok(Vec::new());
+            }
+            GenericResult::None => return Ok(Vec::new()),
+            _ => {
+                return evaluate_yaml_cursor_core(
+                    cursor,
+                    expr,
+                    sink,
+                    need_comments,
+                    strip_style,
+                    sort_keys,
+                    CoreRoute::printed(None),
+                );
+            }
+        };
+        if reads_node_context(&tail) {
+            sink.report(
+                DiagStyle::Yq,
+                &EvalError::new(
+                    "metadata assignment after `keys` is not supported when it reads node context \
+                     (`style`, `tag`, `anchor`, `key`, `path`, `line`, or a comment) (#4913)",
+                ),
+                &no_location(),
+            );
+            return Ok(Vec::new());
+        }
         let target = match &nav {
             None => Some(cursor),
             Some(nav) => match eval_with_cursor_using::<YqSemantics, _>(nav, cursor) {
@@ -16685,12 +16728,24 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 _ => None,
             },
         };
-        if let Some((mut value, mut tree)) =
+        if let Some((keys_value, mut tree)) =
             target.and_then(|node| reshape_presentation::node_keys_pair(&node))
         {
+            let mut value = auth_value;
+            // Keep source key spellings (e.g. `0x1f`) on untouched elements while preserving any
+            // out-of-bounds `null` padding added by `eval_meta_assign` (`keys | .[2] style="double"`).
+            if let (OwnedValue::Array(auth_items), OwnedValue::Array(key_items)) =
+                (&mut value, &keys_value)
+            {
+                for (auth_item, key_item) in auth_items.iter_mut().zip(key_items.iter()) {
+                    if *auth_item == *key_item {
+                        *auth_item = key_item.clone();
+                    }
+                }
+            }
             let Some(writes) = resolve_meta_assign_writes(
                 &tail,
-                &value,
+                &keys_value,
                 || {
                     cursor.index().has_aliases()
                         || cursor.index().has_explicit_tags()
@@ -16708,7 +16763,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                 sink.report(DiagStyle::Yq, &refusal, &no_location());
                 return Ok(Vec::new());
             }
-            if need_comments && strip_style {
+            if need_comments {
                 defer_held_line_comments(&value, &mut tree, strip_style);
             }
             if strip_style {
@@ -16719,6 +16774,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             }
             return Ok(vec![(value, tree)]);
         }
+        return Ok(vec![(auth_value, CommentTree::empty())]);
     }
     // A write behind a static navigation (#2679 for a metadata write, #5286 for any other) is the
     // write on the navigated node, run as the document it is: only when the node is there to be

@@ -809,6 +809,80 @@ const KEYS_FLOW_ROWS: &[Row] = &[
         "keys | . style=\"flow\" | . line_comment=\"hi\"",
         "[a, b] # hi\n",
     ),
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        "keys | . style=\"flow\" | . line_comment=\"hi\"",
+        "['x\u{2028}    y'] # hi\n",
+    ),
+    (
+        "a: 1\nb: 2\n",
+        &[],
+        "keys | . line_comment=\"hi\"",
+        "- a\n- b\n",
+    ),
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        "keys | . line_comment=\"hi\"",
+        "- 'x\u{2028}  y'\n",
+    ),
+    (
+        "a: 1\nb: 2\n",
+        &["-P"],
+        "keys | . style=\"flow\" | . line_comment=\"hi\"",
+        "- a\n- b\n",
+    ),
+    // Out-of-bounds target padding after `keys`.
+    (
+        "a: 1\n",
+        &[],
+        "keys | .[2] style=\"double\"",
+        "- a\n- null\n- \"null\"\n",
+    ),
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        "keys | .[2] style=\"double\"",
+        "- 'x\u{2028}  y'\n- null\n- \"null\"\n",
+    ),
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        "keys | .[2] style=\"double\" | . style=\"flow\"",
+        "['x\u{2028}    y', null, \"null\"]\n",
+    ),
+    (
+        "a: 1\n",
+        &[],
+        "keys | .[2] style=\"single\" | . style=\"flow\"",
+        "[a, null, 'null']\n",
+    ),
+    (
+        "a: 1\n",
+        &[],
+        "keys | .[2] line_comment=\"hi\"",
+        "- a\n- null\n- null # hi\n",
+    ),
+    (
+        "a: 1\n",
+        &[],
+        "keys | .[2] line_comment=\"hi\" | . style=\"flow\"",
+        "[a, null, null, # hi\n]\n",
+    ),
+    // Leading `.` before `keys`.
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        ". | keys | . style=\"flow\"",
+        "['x\u{2028}    y']\n",
+    ),
+    (
+        "z:\n  ? 'x\u{2028}y'\n  : 1\n",
+        &[],
+        ". | .z | keys | . style=\"flow\"",
+        "['x\u{2028}    y']\n",
+    ),
     // Typed, merge, duplicate, empty, and sequence keys.
     (
         "1: a\ntrue: b\n~: c\n? 'x\u{2028}y'\n: d\n",
@@ -841,6 +915,18 @@ const KEYS_FLOW_ROWS: &[Row] = &[
         "? 'x\u{2028}y'\n: 1\n",
         &[],
         "[keys | . style=\"flow\"]",
+        "- ['x\u{2028}    y']\n",
+    ),
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        "[keys | (.) style=\"flow\"]",
+        "- ['x\u{2028}    y']\n",
+    ),
+    (
+        "? 'x\u{2028}y'\n: 1\n",
+        &[],
+        "[keys | . style=(\"flow\")]",
         "- ['x\u{2028}    y']\n",
     ),
     (
@@ -946,6 +1032,67 @@ const KEYS_FLOW_ROWS: &[Row] = &[
         ".[0] style=\"tagged\"",
         "- !!str 'x\u{2028}  y'\n",
     ),
+    // Tagged sequence items holding U+2028 under `-I4` (block and flow).
+    (
+        "- !t 'x\u{2028}y'\n",
+        &["-I4"],
+        ".",
+        "- !t 'x\u{2028}  y'\n",
+    ),
+    (
+        "- !t 'x\u{2028}y'\n",
+        &["-I4", "-P"],
+        ".",
+        "- !t 'x\u{2028}  y'\n",
+    ),
+    (
+        "a:\n  - !t 'x\u{2028}y'\n",
+        &["-I4"],
+        ".",
+        "a:\n    - !t 'x\u{2028}      y'\n",
+    ),
+    (
+        "a:\n  - !t 'x\u{2028}y'\n",
+        &["-I4", "-P"],
+        ".",
+        "a:\n    - !t 'x\u{2028}      y'\n",
+    ),
+    (
+        "- !t 'x\u{2028}y'\n",
+        &["-I4"],
+        ".[] style=\"\"",
+        "- !t 'x\u{2028}  y'\n",
+    ),
+    (
+        "- !t 'x\u{2028}y'\n",
+        &["-I4"],
+        ".[] style=\"\" | . style=\"flow\"",
+        "[!t 'x\u{2028}        y']\n",
+    ),
+    (
+        "- 'x\u{2028}y'\n",
+        &["-I4"],
+        ".[0] style=\"tagged\"",
+        "- !!str 'x\u{2028}  y'\n",
+    ),
+    (
+        "- 'x\u{2028}y'\n",
+        &["-I4"],
+        ".[0] style=\"tagged\" | . style=\"flow\"",
+        "[!!str 'x\u{2028}        y']\n",
+    ),
+    (
+        "a:\n  - 'x\u{2028}y'\n",
+        &["-I4"],
+        ".a[0] style=\"tagged\"",
+        "a:\n    - !!str 'x\u{2028}      y'\n",
+    ),
+    (
+        "a:\n  - 'x\u{2028}y'\n",
+        &["-I4"],
+        ".a[0] style=\"tagged\" | .a style=\"flow\"",
+        "a: [!!str 'x\u{2028}        y']\n",
+    ),
 ];
 
 #[test]
@@ -965,8 +1112,32 @@ fn keys_flow_reports_invalid_style_and_scalar_input_errors_4913() -> Result<()> 
     assert_eq!((out.as_str(), code), ("", 1), "stderr: {err}");
     assert!(err.contains("unknown style bogus"), "stderr: {err}");
 
-    let (out, err, code) = run_yq_stdin_with_stderr("keys | . style=\"flow\"", "42\n", &[])?;
-    assert_eq!((out.as_str(), code), ("", 1), "stderr: {err}");
-    assert!(!err.is_empty(), "expected error for scalar `keys`");
+    for (input, filter, needle) in [
+        ("42\n", "keys | . style=\"flow\"", ""),
+        ("a: 1\n", "keys | .b style=\"flow\"", ""),
+        ("a: 1\n", "keys | (error(\"boom\")) style=\"flow\"", "boom"),
+        ("{,}\n", "keys | . style=\"flow\"", ""),
+        ("[,]\n", "keys | . style=\"flow\"", ""),
+        (
+            "? 'x\u{2028}y'\n: 1\n",
+            "keys | (.[] | select(style == \"single\")) style=\"double\"",
+            "#4913",
+        ),
+        (
+            "? 'x\u{2028}y'\n: 1\n",
+            "keys | .[0] line_comment |= style",
+            "#4913",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_eq!((out.as_str(), code), ("", 1), "{input:?} {filter}: {err}");
+        assert!(!err.is_empty(), "{input:?} {filter}: expected stderr");
+        if !needle.is_empty() {
+            assert!(
+                err.contains(needle),
+                "{input:?} {filter}: expected {needle:?} in {err:?}"
+            );
+        }
+    }
     Ok(())
 }
