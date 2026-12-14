@@ -4797,17 +4797,27 @@ impl Expr {
         while let Self::Paren(inner) = target {
             target = inner;
         }
-        let Self::Pipe(stages) = target else {
-            return None;
-        };
-        let (last, prefix) = stages.split_last()?;
-        if !matches!(last, Self::Builtin(Builtin::Key)) || prefix.is_empty() {
-            return None;
+        match target {
+            Self::As { expr, var, body } if var.starts_with("%key context ") => {
+                let prefix = body.key_node_prefix()?;
+                Some(Self::As {
+                    expr: expr.clone(),
+                    var: var.clone(),
+                    body: Box::new(prefix),
+                })
+            }
+            Self::Pipe(stages) => {
+                let (last, prefix) = stages.split_last()?;
+                if !matches!(last, Self::Builtin(Builtin::Key)) || prefix.is_empty() {
+                    return None;
+                }
+                Some(match prefix {
+                    [only] => only.clone(),
+                    _ => Self::pipe(prefix.to_vec()),
+                })
+            }
+            _ => None,
         }
-        Some(match prefix {
-            [only] => only.clone(),
-            _ => Self::pipe(prefix.to_vec()),
-        })
     }
 }
 
@@ -4996,6 +5006,13 @@ impl Expr {
                 },
             ])),
         }
+    }
+
+    /// Whether this expression is the synthetic key built by [`Self::yq_wildcard_keys`] for a yq
+    /// wildcard field step (`.x*`, `.*`).
+    #[must_use]
+    pub fn is_yq_wildcard_key(&self) -> bool {
+        matches!(self, Self::As { var, .. } if var == "yq wildcard map")
     }
 
     /// Create a computed-key index expression: `target[key]`.

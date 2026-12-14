@@ -11511,6 +11511,7 @@ fn is_navigation_stage(stage: &Expr) -> bool {
 /// Does `expr` have a top-level metadata write that comes after a navigation stage, or after a
 /// stage that calls a `def` (#2679)?
 fn meta_write_behind_navigation(expr: &Expr) -> bool {
+    let (_, expr) = peel_yq_key_context_binds(expr);
     let mut stages = Vec::new();
     flatten_pipe_stages(expr, &mut stages);
     let Some(first_write) = stages
@@ -14386,21 +14387,106 @@ fn split_leading_static_nav(expr: &Expr) -> Option<(Expr, Expr, Vec<TreeStep<'_>
     Some((pipe_of(&nav), rest, steps))
 }
 
+/// Outer synthetic `%key context N` `as` bindings wrapped around a fan-out pipe by `#8491`,
+/// returned in outermost-first order beside the inner pipe they bind for.
+fn peel_yq_key_context_binds(mut expr: &Expr) -> (Vec<(&str, &Expr)>, &Expr) {
+    let mut binds = Vec::new();
+    loop {
+        match strip_parens(expr) {
+            Expr::As {
+                expr: source,
+                var,
+                body,
+            } if jq::is_yq_key_context_var(var) => {
+                binds.push((var.as_str(), source.as_ref()));
+                expr = body;
+            }
+            _ => return (binds, expr),
+        }
+    }
+}
+
+/// Evaluate outer synthetic `%key context N` bindings against the document `cursor` and substitute
+/// them into `rest` so each navigated node runs the same write with the first node's key context
+/// (#8491). Returns `None` if any binding fails or does not yield one value.
+fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
+    binds: &[(&str, &Expr)],
+    cursor: YamlCursor<'_, W>,
+    rest: &Expr,
+) -> Option<Expr> {
+    if binds.is_empty() {
+        return Some(rest.clone());
+    }
+    let mut values: Vec<(&str, OwnedValue)> = Vec::with_capacity(binds.len());
+    for &(var, source) in binds {
+        let source = if values.is_empty() {
+            std::borrow::Cow::Borrowed(source)
+        } else {
+            std::borrow::Cow::Owned(jq::substitute_vars(
+                source,
+                values.iter().map(|(k, v)| (*k, v)),
+            ))
+        };
+        let mut bound: Option<OwnedValue> = None;
+        let mut ok = true;
+        let control = eval_each_with_cursor_using::<YqSemantics, _>(&source, cursor, &mut |res| {
+            if bound.is_some() {
+                ok = false;
+                return false;
+            }
+            let val = match res {
+                GenericResult::OneCursor(c) => generic_to_owned_cursor::<YqSemantics, _>(&c).ok(),
+                GenericResult::One(v) => generic_to_owned::<YqSemantics, _>(&v).ok(),
+                GenericResult::Owned(v) => Some(v),
+                _ => None,
+            };
+            match val {
+                Some(v) => {
+                    bound = Some(v);
+                    true
+                }
+                None => {
+                    ok = false;
+                    false
+                }
+            }
+        });
+        if control.is_some() || !ok {
+            return None;
+        }
+        values.push((var, bound?));
+    }
+    Some(jq::substitute_vars(
+        rest,
+        values.iter().map(|(k, v)| (*k, v)),
+    ))
+}
+
+/// Leading filtering navigation split off from a write pipeline (#8244, #8491), together with any
+/// outer synthetic `%key context N` bindings that `#8491` wrapped around the pipe.
+struct FilteringNavSplit<'a> {
+    binds: Vec<(&'a str, &'a Expr)>,
+    nav: Expr,
+    rest: Expr,
+}
+
 /// `expr` as a navigation that may answer several nodes (`.[]`, `..`, `select(c)`, through pipes
-/// and commas) followed by a pipeline that holds a write, split into the navigation and the rest
-/// (#8244); `None` for any other shape, and for one [`split_leading_static_nav`] takes.
+/// and commas) followed by a pipeline that holds a write, split into any outer `%key context`
+/// bindings, the navigation and the rest (#8244, #8491); `None` for any other shape, and for one
+/// [`split_leading_static_nav`] takes.
 ///
 /// Each node the navigation answers is the document the rest runs on, as for a static navigation,
 /// so the written node keeps the presentation it has in the source (a flow sequence stays flow).
 /// The rest is held to the same rules as there.
-fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
-    if split_leading_static_nav(expr).is_some() {
+fn split_leading_filtering_nav(expr: &Expr) -> Option<FilteringNavSplit<'_>> {
+    let (binds, inner) = peel_yq_key_context_binds(expr);
+    if split_leading_static_nav(inner).is_some() {
         return None;
     }
     // A `tag` read is the node's own, which its cursor answers wherever the rest runs; the parser
     // copies the navigation's `select(tag == ..)` into the rest after a `..` (#6860).
     let (nav, rest) = split_leading_nav_then_write(
-        expr,
+        inner,
         &|stage| {
             !matches!(strip_parens(stage), Expr::Identity) && navigates_and_filters_only(stage)
         },
@@ -14414,7 +14500,8 @@ fn split_leading_filtering_nav(expr: &Expr) -> Option<(Expr, Expr)> {
     // its own to repeat.
     let nav = pipe_of(&nav);
     let repeats = |part: &Expr| condition_has_effect(part) || calls_a_def(part);
-    (!repeats(&nav) && !repeats(&rest)).then_some((nav, rest))
+    (!repeats(&nav) && !repeats(&rest) && !binds.iter().any(|(_, source)| repeats(source)))
+        .then_some(FilteringNavSplit { binds, nav, rest })
 }
 
 /// `expr`'s plain-pipe stages split after its leading run of stages `is_nav` accepts, when that
@@ -15048,11 +15135,12 @@ fn filtering_nav_route<'a, W: AsRef<[u64]> + Clone>(
     if cursor.index().has_aliases() {
         return None;
     }
-    let (nav, rest) = split_leading_filtering_nav(expr)?;
+    let FilteringNavSplit { binds, nav, rest } = split_leading_filtering_nav(expr)?;
     if !writes_only_closed_values(&rest) {
         return None;
     }
     let nodes = navigated_nodes(&nav, cursor)?;
+    let rest = eval_yq_key_context_binds(&binds, cursor, &rest)?;
     Some((rest, nodes))
 }
 

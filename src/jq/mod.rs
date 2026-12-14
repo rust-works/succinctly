@@ -283,8 +283,8 @@ pub use parse_message::{
 pub(crate) use parse_message::document_depth_fault;
 pub use parser::{
     collect_break_sites, collect_call_sites, collect_def_sites, collect_var_sites,
-    enter_yq_main_key_reading_scope, is_yq_map_over_the_list, parse, parse_program,
-    parse_program_spelling_yq_tilde_keys, parse_program_with_extra_shadowable_defs,
+    enter_yq_main_key_reading_scope, is_yq_key_context_var, is_yq_map_over_the_list, parse,
+    parse_program, parse_program_spelling_yq_tilde_keys, parse_program_with_extra_shadowable_defs,
     parse_program_with_extra_shadowable_defs_all, parse_program_with_mode,
     parse_program_with_mode_and_extensions, parse_with_mode, parse_with_mode_and_extensions,
     set_yq_string_interpolation, BreakSite, CallSite, DefSite, ParseError, ParserMode, VarSite,

@@ -52426,6 +52426,16 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
+        // #8491: when a synthetic `%key context` binding's body contains a moving pipe or other
+        // construct that requires `prefetch` (e.g. `.l | map(.a[.i] | key)`), prefetch the whole
+        // binding so `eval_owned_identity_as` binds `var` before evaluating `body`.
+        Expr::As { var, body, .. }
+            if at.prefetch.is_some()
+                && crate::jq::parser::is_yq_key_context_var(var)
+                && !path_context_resolvable(body, ResolveAdmits::UPDATE_TARGET) =>
+        {
+            prefetched_literal(at.prefetch.expect("checked")(expr)?)
+        }
         Expr::As { expr, var, body } => Expr::As {
             expr: boxed(expr)?,
             var: var.clone(),
