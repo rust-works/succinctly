@@ -725,6 +725,7 @@ QUERY_THRESHOLDS = {
     "doc_select_and_or": 2.0,
     "doc_and_def": 2.0,
     "wide_keys_unsorted": 10.0,
+    "argjson_objects": 25.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -738,6 +739,7 @@ ONE_OFF_UNTIL = {
     "nd_pipe30": 8879,
     "nd_two_defs": 8879,
     "nd_select_and_or": 8879,
+    "argjson_objects": 8881,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
