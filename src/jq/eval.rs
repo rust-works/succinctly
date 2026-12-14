@@ -56546,7 +56546,7 @@ fn contains_del(stage: &Expr) -> bool {
 }
 
 /// Outcome of applying an update filter at a target slot (#8462).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateStep {
     /// Filter produced no output (left the slot unchanged in yq, or triggered delete in jq).
     Unchanged,
@@ -56727,14 +56727,14 @@ mod deferred_update_delete_path_tests {
             let mut steps = Vec::new();
             push_path_components(&mut steps, &parse(path).unwrap());
             let mut deletes = DeferredUpdateDeletes::default();
-            update_path_steps::<JqSemantics>(
+            update_path_steps_impl::<JqSemantics>(
                 &mut root,
                 &steps,
                 &parse("empty").unwrap(),
                 false,
                 ScalarNoop::Off,
                 None,
-                Some(&mut deletes),
+                Some(UpdateDeletes::Jq(&mut deletes)),
             )
             .unwrap();
             let result = finish_deferred_update_deletes::<JqSemantics>(root, deletes).unwrap();
@@ -56745,14 +56745,14 @@ mod deferred_update_delete_path_tests {
         let mut steps = Vec::new();
         push_path_components(&mut steps, &parse(".a[0:2].b").unwrap());
         let mut deletes = DeferredUpdateDeletes::default();
-        let error = update_path_steps::<JqSemantics>(
+        let error = update_path_steps_impl::<JqSemantics>(
             &mut root,
             &steps,
             &parse("empty").unwrap(),
             false,
             ScalarNoop::Off,
             None,
-            Some(&mut deletes),
+            Some(UpdateDeletes::Jq(&mut deletes)),
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("Cannot index array with string"));
