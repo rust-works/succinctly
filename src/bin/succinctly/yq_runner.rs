@@ -10948,14 +10948,23 @@ fn restore_rebased_alias_marks(
             })
     }
 
-    fn collect_direct_literal_assigns(expr: &Expr, out: &mut Vec<Vec<PathStep>>) {
+    fn collect_direct_literal_assigns(
+        expr: &Expr,
+        after_update: &mut bool,
+        out: &mut Vec<Vec<PathStep>>,
+    ) {
         match strip_parens(expr) {
             Expr::Pipe(stages) => {
                 for stage in stages {
-                    collect_direct_literal_assigns(stage, out);
+                    collect_direct_literal_assigns(stage, after_update, out);
                 }
             }
-            Expr::Assign { path, value } if is_closed_literal(value) || builds_bool(value) => {
+            Expr::Update { .. } => {
+                *after_update = true;
+            }
+            Expr::Assign { path, value }
+                if *after_update && (is_closed_literal(value) || builds_bool(value)) =>
+            {
                 let mut steps = Vec::new();
                 if static_path_steps(path, &mut steps) {
                     out.push(steps);
@@ -10966,7 +10975,8 @@ fn restore_rebased_alias_marks(
     }
 
     let mut direct_assigns = Vec::new();
-    collect_direct_literal_assigns(expr, &mut direct_assigns);
+    let mut after_update = false;
+    collect_direct_literal_assigns(expr, &mut after_update, &mut direct_assigns);
 
     // First pass: clear stale anchor declarations left at old indices when an anchor shifted, so
     // they do not collide with another surviving node moving into that slot.
@@ -17726,7 +17736,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .as_ref()
                 .map(|(value, tree)| (value, tree));
             for (value, comments) in docs.iter_mut() {
-                if !rebased_groups.is_empty() && !staged.get() {
+                if !self_del_batches.borrow().is_empty()
+                    && !rebased_groups.is_empty()
+                    && !staged.get()
+                {
                     if let Some((_, pristine_tree)) = pristine_ctx {
                         restore_rebased_alias_marks(
                             pass_expr,

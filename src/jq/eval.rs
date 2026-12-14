@@ -1601,10 +1601,11 @@ pub(crate) fn yq_update_target_is_alias_active() -> bool {
     yq_update_target_is_alias::active()
 }
 
-/// Records runtime self-delete [`RemovalOp`] batches performed by top-level yq `with` / `|=`
-/// updates (`with(.l[]; select(length == 3) | del(.[1:]))`) so CLI presentation reconciliation can
-/// replay exact deletions onto `(pristine_value, CommentTree)` before positional reconciliation
-/// when static stage replay cannot run (#8462).
+/// Records runtime self-delete [`RemovalOp`] batches for top-level yq updates (#8462).
+///
+/// Used for `with` / `|=` updates (e.g. `with(.l[]; select(length == 3) | del(.[1:]))`) so CLI
+/// presentation reconciliation can replay exact deletions onto `(pristine_value, CommentTree)`
+/// before positional reconciliation when static stage replay cannot run.
 #[cfg(feature = "std")]
 pub mod yq_self_delete_log {
     use super::RemovalOp;
@@ -1619,28 +1620,28 @@ pub mod yq_self_delete_log {
 
     #[must_use]
     pub struct Guard {
-        prev_active: bool,
-        prev_suspended: u32,
-        prev_batches: Vec<Vec<RemovalOp>>,
+        active: bool,
+        suspended: u32,
+        batches: Vec<Vec<RemovalOp>>,
     }
 
     /// Install a fresh recording scope for one evaluation.
     pub fn enter() -> Guard {
-        let prev_active = ACTIVE.with(|a| a.replace(true));
-        let prev_suspended = SUSPENDED.with(|s| s.replace(0));
-        let prev_batches = BATCHES.with(|b| core::mem::take(&mut *b.borrow_mut()));
+        let active = ACTIVE.with(|a| a.replace(true));
+        let suspended = SUSPENDED.with(|s| s.replace(0));
+        let batches = BATCHES.with(|b| core::mem::take(&mut *b.borrow_mut()));
         Guard {
-            prev_active,
-            prev_suspended,
-            prev_batches,
+            active,
+            suspended,
+            batches,
         }
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            ACTIVE.with(|a| a.set(self.prev_active));
-            SUSPENDED.with(|s| s.set(self.prev_suspended));
-            BATCHES.with(|b| *b.borrow_mut() = core::mem::take(&mut self.prev_batches));
+            ACTIVE.with(|a| a.set(self.active));
+            SUSPENDED.with(|s| s.set(self.suspended));
+            BATCHES.with(|b| *b.borrow_mut() = core::mem::take(&mut self.batches));
         }
     }
 
@@ -2185,10 +2186,11 @@ pub struct MergedMapping {
     pub spec_mode: bool,
 }
 
-/// One atomic deletion recorded while applying `del()` or `delpaths()` so [`alias_identity`]
-/// can rebase tracked anchor, alias and merged-member positions past removed items (#8762).
-/// Every container path and index is in pre-delete coordinates of the deletion step that produced
-/// it, so all ops in one batch commute independently.
+/// One atomic deletion recorded while applying `del()` or `delpaths()` (#8762).
+///
+/// Lets [`alias_identity`] rebase tracked anchor, alias and merged-member positions past removed
+/// items. Every container path and index is in pre-delete coordinates of the deletion step that
+/// produced it, so all ops in one batch commute independently.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub enum RemovalOp {
