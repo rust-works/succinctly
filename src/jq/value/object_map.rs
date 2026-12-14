@@ -283,9 +283,7 @@ fn shadows_mut<V: Clone>(shadows: &mut ShadowsInnerOf<V>) -> &mut Shadows<V> {
 #[inline]
 fn live_shadows_mut<V: Clone>(extra: &mut Option<ExtraInnerOf<V>>) -> Option<&mut Shadows<V>> {
     let extra = extra.as_mut()?;
-    if extra.shadows.is_none() {
-        return None;
-    }
+    extra.shadows.as_ref()?;
     let shadows = Rc::make_mut(extra).shadows.as_mut()?;
     Some(shadows_mut(shadows))
 }
