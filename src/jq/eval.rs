@@ -60829,11 +60829,22 @@ fn static_target_is_alias(expr: &Expr, at: &[Expr], doc: &OwnedValue) -> bool {
     alias_identity::is_alias_at(doc, &path)
 }
 
+/// Maps every emitted input value to `Literal::Bool(result)` without triggering yq's
+/// empty-context re-emit rule (`yq_empty_context_reemit_in` declines `Expr::If`), so a
+/// preceding `empty` or `select(false)` still produces zero outputs (#8718).
+fn const_bool_per_item(result: bool) -> Expr {
+    Expr::If {
+        cond: Box::new(Expr::Identity),
+        then_branch: Box::new(Expr::Literal(Literal::Bool(result))),
+        else_branch: Box::new(Expr::Literal(Literal::Bool(result))),
+    }
+}
+
 fn fold_to_bool_preserving(operand: Expr, result: bool) -> Expr {
     if matches!(unwrap_paren(&operand), Expr::Literal(_)) {
         Expr::Literal(Literal::Bool(result))
     } else {
-        Expr::pipe(vec![operand, Expr::Literal(Literal::Bool(result))])
+        Expr::pipe(vec![operand, const_bool_per_item(result)])
     }
 }
 
@@ -60872,7 +60883,7 @@ fn rewrite_select_for_alias(
             let sel = Expr::Builtin(Builtin::Select(Box::new(new_cond)));
             if bool_ctx && at_alias {
                 *changed = true;
-                Expr::pipe(vec![sel, Expr::Literal(Literal::Bool(true))])
+                Expr::pipe(vec![sel, const_bool_per_item(true)])
             } else {
                 sel
             }
@@ -60997,7 +61008,7 @@ fn rewrite_select_for_alias(
                     let sel = Expr::Builtin(Builtin::Select(Box::new(new_cond)));
                     if stage_bool && pos_alias {
                         *changed = true;
-                        out.push(Expr::pipe(vec![sel, Expr::Literal(Literal::Bool(true))]));
+                        out.push(Expr::pipe(vec![sel, const_bool_per_item(true)]));
                         cur_at = None;
                     } else {
                         out.push(sel);
