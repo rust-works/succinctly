@@ -5199,6 +5199,18 @@ fn collect_write_targets_with_aliases(
     doc: Option<&OwnedValue>,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
 ) -> Option<Vec<WriteTarget>> {
+    collect_write_targets_with_aliases_and_int_keys(expr, doc, groups, &[])
+}
+
+/// [`collect_write_targets_with_aliases`] with the document's int-keyed mapping paths (#8726):
+/// drops no-op `WriteKind::Del` targets that land on an int-keyed mapping entry (which yq leaves
+/// untouched) so presentation reconciliation keeps their anchors, aliases, comments, and styles.
+fn collect_write_targets_with_aliases_and_int_keys(
+    expr: &Expr,
+    doc: Option<&OwnedValue>,
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    int_keys: &[Vec<OwnedValue>],
+) -> Option<Vec<WriteTarget>> {
     /// The stage of the next write: one past the last target pushed (a comma `del` pushes
     /// several targets under one stage).
     fn next_stage(out: &[WriteTarget]) -> usize {
@@ -5454,8 +5466,8 @@ fn collect_write_targets_with_aliases(
     if out.iter().any(renumbers_array) && (out.len() > 1 || !groups.is_empty()) {
         resolve_negative_steps(&mut out, doc, groups);
     }
-    if !groups.is_empty() {
-        out = redirect_targets_through_aliases(out, groups);
+    if !groups.is_empty() || !int_keys.is_empty() {
+        out = redirect_targets_through_aliases(out, groups, int_keys);
     }
     resolve_stage_order(out)
 }
@@ -5475,10 +5487,10 @@ fn resolve_spelled_steps(targets: &mut [WriteTarget], doc: Option<&OwnedValue>) 
         for p in 0..targets[i].path.len() {
             let (is_spelled, idx, text) = match &targets[i].path[p] {
                 PathStep::Spelled(idx, text) => (true, *idx, text.clone()),
-                // #4404, #8762: yq reads a decimal-integer string step (`"0"`) as an array index
-                // when deleting from a sequence (`del(.s["0"])`, `delpaths([["s", "0"], ...])`).
-                PathStep::Key(text) if targets[i].kind == WriteKind::Del => {
-                    let Ok(idx) = text.parse::<i64>() else {
+                // #4404, #8726, #8762: yq reads a string spelling an integer (`"0"`, `"-1"`,
+                // `"0x0"`) as an array index whenever it lands on a sequence.
+                PathStep::Key(text) => {
+                    let Some(idx) = jq::yq_parse_int64(text) else {
                         continue;
                     };
                     (false, idx, text.clone())
@@ -6362,21 +6374,123 @@ fn expand_repeated_dels(out: Vec<WriteTarget>) -> Vec<WriteTarget> {
     resolved
 }
 
+/// Whether a target path matches an entry in `live_int_keys` (#8726), allowing a numeric
+/// `OwnedValue::Int(n)` step (from an unresolved post-shift `PathStep::Index(n)` on a mapping)
+/// to match the mapping's `OwnedValue::String(n.to_string())` key.
+fn path_matches_live_int_key(values: &[OwnedValue], entry: &[OwnedValue]) -> bool {
+    if values.len() != entry.len() {
+        return false;
+    }
+    values.iter().zip(entry).all(|(step, key)| {
+        step == key
+            || matches!(
+                (step, key),
+                (OwnedValue::Int(n), OwnedValue::String(k)) if n.to_string() == k.as_str()
+            )
+    })
+}
+
+/// Advance `live_int_keys` past one stage's replacements and deletions (#8726).
+fn advance_live_int_keys(
+    stage_ops: &[(&[PathStep], WriteKind, bool)],
+    live_int_keys: &mut Vec<Vec<OwnedValue>>,
+) {
+    if live_int_keys.is_empty() {
+        return;
+    }
+    let mut removed_keys: Vec<(Vec<OwnedValue>, String)> = Vec::new();
+    let mut array_mentions: Vec<(Vec<OwnedValue>, Vec<usize>)> = Vec::new();
+    for &(path, kind, replaces_subtree) in stage_ops {
+        let Some(values) = path_steps_as_values(path) else {
+            continue;
+        };
+        match kind {
+            WriteKind::Set if replaces_subtree => {
+                live_int_keys
+                    .retain(|entry| entry.len() <= values.len() || !entry.starts_with(&values));
+            }
+            WriteKind::Set => {}
+            WriteKind::Del => {
+                let Some((last, parent)) = values.split_last() else {
+                    live_int_keys.clear();
+                    return;
+                };
+                match last {
+                    OwnedValue::String(key) => {
+                        removed_keys.push((parent.to_vec(), key.to_string()));
+                    }
+                    OwnedValue::Int(slot) if *slot >= 0 => {
+                        let slot = *slot as usize;
+                        match array_mentions.iter_mut().find(|(a, _)| a[..] == parent[..]) {
+                            Some((_, slots)) => slots.push(slot),
+                            None => array_mentions.push((parent.to_vec(), vec![slot])),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if removed_keys.is_empty() && array_mentions.is_empty() {
+        return;
+    }
+    let array_removals: Vec<(Vec<OwnedValue>, Vec<usize>)> = array_mentions
+        .into_iter()
+        .map(|(array, slots)| (array, effective_removals(&slots)))
+        .collect();
+    *live_int_keys = std::mem::take(live_int_keys)
+        .into_iter()
+        .filter_map(|path| {
+            let mut out = path.clone();
+            for (container, key) in &removed_keys {
+                if path.len() > container.len() && path[..container.len()] == container[..] {
+                    if let OwnedValue::String(k) = &path[container.len()] {
+                        if k.as_str() == key {
+                            return None;
+                        }
+                    }
+                }
+            }
+            for (container, removed) in &array_removals {
+                if path.len() > container.len() && path[..container.len()] == container[..] {
+                    if let OwnedValue::Int(slot) = &path[container.len()] {
+                        let Ok(slot_u) = usize::try_from(*slot) else {
+                            continue;
+                        };
+                        if removed.binary_search(&slot_u).is_ok() {
+                            return None;
+                        }
+                        let shift = removed.partition_point(|&r| r < slot_u);
+                        if shift > 0 {
+                            out[container.len()] = OwnedValue::Int((slot_u - shift) as i64);
+                        }
+                    }
+                }
+            }
+            Some(out)
+        })
+        .collect();
+}
+
 /// `targets` with every path that goes *through* an alias position (`.other.p[0]` where `other` is
 /// `*b`) moved onto the anchor's node (`.base.p[0]`), as the evaluator writes it (#1351, #8548).
 /// A path that ends at the alias stays: it rebinds the position and leaves the anchor alone.
 ///
-/// Walks stages in execution order, rebasing the live alias groups past each stage's `del`s and
-/// dropping aliases rebound by a `Set` (#8762), so a write after `del(.s[0])` or `delpaths(...)`
-/// still lands on the anchor's moved position before [`resolve_stage_order`] aligns coordinates.
+/// Walks stages in execution order, rebasing the live alias groups and int-keyed mapping entries
+/// past each stage's `del`s and dropping aliases rebound by a `Set` (#8726, #8762), so a write
+/// after `del(.s[0])` or `delpaths(...)` still lands on the anchor's moved position before
+/// [`resolve_stage_order`] aligns coordinates, and no-op `del`s of int-keyed mapping entries are
+/// discarded before reconciliation.
 fn redirect_targets_through_aliases(
-    mut targets: Vec<WriteTarget>,
+    targets: Vec<WriteTarget>,
     groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    int_keys: &[Vec<OwnedValue>],
 ) -> Vec<WriteTarget> {
-    if groups.is_empty() || targets.is_empty() {
+    if (groups.is_empty() && int_keys.is_empty()) || targets.is_empty() {
         return targets;
     }
     let mut live_groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = groups.to_vec();
+    let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
     let mut invalidated_arrays: Vec<Vec<OwnedValue>> = Vec::new();
     let hops: usize = groups
         .iter()
@@ -6384,36 +6498,59 @@ fn redirect_targets_through_aliases(
         .sum::<usize>()
         + 1;
 
-    let mut start = 0;
-    while start < targets.len() {
-        let stage = targets[start].stage;
-        let mut end = start + 1;
-        while end < targets.len() && targets[end].stage == stage {
-            end += 1;
+    let mut kept = Vec::with_capacity(targets.len());
+    let mut iter = targets.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let stage = first.stage;
+        let mut stage_targets = vec![first];
+        while iter.peek().is_some_and(|t| t.stage == stage) {
+            stage_targets.push(iter.next().expect("peeked"));
         }
 
         // 1. Redirect every target in this stage through the currently live alias groups.
-        for target in &mut targets[start..end] {
-            target.path = redirect_path_with_live_groups(
-                &target.path,
-                &live_groups,
-                &invalidated_arrays,
-                hops,
-                false,
-            );
+        if !live_groups.is_empty() {
+            for target in &mut stage_targets {
+                target.path = redirect_path_with_live_groups(
+                    &target.path,
+                    &live_groups,
+                    &invalidated_arrays,
+                    hops,
+                    false,
+                );
+            }
         }
 
-        // 2. Advance `live_groups` past this stage's rebinds and deletions for later stages.
-        let stage_ops: Vec<(&[PathStep], WriteKind, bool)> = targets[start..end]
+        // 2. Drop no-op `del` targets that land on a live int-keyed mapping entry (#8726).
+        if !live_int_keys.is_empty() {
+            stage_targets.retain(|target| {
+                if target.kind != WriteKind::Del {
+                    return true;
+                }
+                let Some(values) = path_steps_as_values(&target.path) else {
+                    return true;
+                };
+                !live_int_keys
+                    .iter()
+                    .any(|entry| path_matches_live_int_key(&values, entry))
+            });
+        }
+
+        // 3. Advance `live_groups` and `live_int_keys` past surviving ops for later stages.
+        let stage_ops: Vec<(&[PathStep], WriteKind, bool)> = stage_targets
             .iter()
             .map(|t| (t.path.as_slice(), t.kind, t.fresh))
             .collect();
         let _ = advance_live_groups(&stage_ops, &mut live_groups, &mut invalidated_arrays);
+        let int_key_ops: Vec<(&[PathStep], WriteKind, bool)> = stage_targets
+            .iter()
+            .map(|t| (t.path.as_slice(), t.kind, t.fresh || t.copies))
+            .collect();
+        advance_live_int_keys(&int_key_ops, &mut live_int_keys);
 
-        start = end;
+        kept.extend(stage_targets);
     }
 
-    targets
+    kept
 }
 
 /// A write path, relative to the node currently being reconciled, paired
@@ -7215,6 +7352,46 @@ fn chained_write_stages<'e>(
     (overlapping || copies_and_dels).then_some(stages)
 }
 
+/// Resolve `path`'s steps against `doc` for [`reconcile_presentation_by_stage`]'s `Del` replay
+/// (#8726): turns an `Index(n)` landing on an object into `Key(n.to_string())` and an
+/// integer-spelled `Key(s)` landing on an array into `Index(idx)`.
+fn resolve_del_steps_for_value(doc: &OwnedValue, path: &[PathStep]) -> Vec<PathStep> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut cur = Some(doc);
+    for step in path {
+        let resolved = match (cur, step) {
+            (Some(OwnedValue::Object(map)), PathStep::Index(n)) => {
+                let text = n.to_string();
+                cur = map.get(text.as_str());
+                PathStep::Key(text)
+            }
+            (Some(OwnedValue::Array(items)), PathStep::Key(text)) => {
+                if let Some(idx) = jq::yq_parse_int64(text) {
+                    cur = resolved_index(idx, items.len()).and_then(|at| items.get(at));
+                    PathStep::Index(idx)
+                } else {
+                    cur = None;
+                    step.clone()
+                }
+            }
+            (Some(OwnedValue::Object(map)), PathStep::Key(k)) => {
+                cur = map.get(k.as_str());
+                step.clone()
+            }
+            (Some(OwnedValue::Array(items)), PathStep::Index(i)) => {
+                cur = resolved_index(*i, items.len()).and_then(|at| items.get(at));
+                step.clone()
+            }
+            _ => {
+                cur = None;
+                step.clone()
+            }
+        };
+        out.push(resolved);
+    }
+    out
+}
+
 /// [`reconcile_presentation`] one stage of `stages` at a time, each on the document the stage
 /// before left (#7231), with the presentation a copy brings
 /// ([`propagate_assign_copied_presentation`]) placed at its own stage. `None` when a stage cannot
@@ -7225,20 +7402,45 @@ fn reconcile_presentation_by_stage(
     pristine_tree: &CommentTree,
     result_value: &OwnedValue,
     stages: &[ChainStage<'_>],
+    int_keys: &[Vec<OwnedValue>],
 ) -> Option<CommentTree> {
     let mut value = pristine_value.clone();
     let mut tree = pristine_tree.clone();
+    let mut live_int_keys: Vec<Vec<OwnedValue>> = int_keys.to_vec();
     for stage in stages {
         let mut next = value.clone();
         let (targets, copy) = match stage {
             ChainStage::Identity => continue,
             ChainStage::Set(path, literal, expr) => {
                 set_owned_at(&mut next, path, literal.clone())?;
+                advance_live_int_keys(
+                    &[(path.as_slice(), WriteKind::Set, true)],
+                    &mut live_int_keys,
+                );
                 (collect_write_targets(expr, Some(&value))?, None)
             }
             ChainStage::Copy(path, source, expr) => {
                 let read = read_owned_at(&value, source)?.clone();
                 set_owned_at(&mut next, path, read)?;
+                if !live_int_keys.is_empty() {
+                    if let Some(dst) = path_steps_as_values(path) {
+                        let copied: Vec<Vec<OwnedValue>> = path_steps_as_values(source)
+                            .map(|src| {
+                                live_int_keys
+                                    .iter()
+                                    .filter(|e| e.len() > src.len() && e[..src.len()] == src[..])
+                                    .map(|e| {
+                                        let mut moved = dst.clone();
+                                        moved.extend_from_slice(&e[src.len()..]);
+                                        moved
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        live_int_keys.retain(|e| e.len() <= dst.len() || !e.starts_with(&dst));
+                        live_int_keys.extend(copied);
+                    }
+                }
                 (collect_write_targets(expr, Some(&value))?, Some(*expr))
             }
             ChainStage::Add(path, literal, expr) => {
@@ -7247,9 +7449,23 @@ fn reconcile_presentation_by_stage(
                 (collect_write_targets(expr, Some(&value))?, None)
             }
             ChainStage::Del(path) => {
-                del_owned_at(&mut next, path)?;
+                let resolved_path = resolve_del_steps_for_value(&value, path);
+                if !live_int_keys.is_empty()
+                    && path_steps_as_values(&resolved_path).is_some_and(|vals| {
+                        live_int_keys
+                            .iter()
+                            .any(|entry| path_matches_live_int_key(&vals, entry))
+                    })
+                {
+                    continue;
+                }
+                del_owned_at(&mut next, &resolved_path)?;
+                advance_live_int_keys(
+                    &[(resolved_path.as_slice(), WriteKind::Del, false)],
+                    &mut live_int_keys,
+                );
                 let target = WriteTarget {
-                    path: path.clone(),
+                    path: resolved_path,
                     kind: WriteKind::Del,
                     fresh: false,
                     copies: false,
@@ -7292,7 +7508,7 @@ fn reconcile_presentation_by_stage(
                 for slot in removed.into_iter().rev() {
                     del_owned_at(&mut next, &at(slot))?;
                 }
-                let targets = mentions
+                let targets: Vec<WriteTarget> = mentions
                     .iter()
                     .map(|&slot| WriteTarget {
                         path: at(slot),
@@ -7305,6 +7521,13 @@ fn reconcile_presentation_by_stage(
                         spelled_keys: Vec::new(),
                     })
                     .collect();
+                if !live_int_keys.is_empty() {
+                    let ops: Vec<(&[PathStep], WriteKind, bool)> = targets
+                        .iter()
+                        .map(|t| (t.path.as_slice(), WriteKind::Del, false))
+                        .collect();
+                    advance_live_int_keys(&ops, &mut live_int_keys);
+                }
                 (targets, None)
             }
         };
@@ -19065,13 +19288,32 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
     // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
     // `"0"`). Asked under the alias table above, as the evaluator asks it.
+    let int_mapping_keys = jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
+    })
+    .then(|| jq::collect_int_mapping_keys(cursor));
+    let _int_mapping_keys_guard = int_mapping_keys.as_ref().map(|keys| {
+        jq::int_mapping_keys::enter_for_node(keys.clone(), Some(DocumentCursor::node_id(&cursor)))
+    });
+    let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
     let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
     let write_targets = presentation_sync_ctx
         .as_ref()
         .and_then(|(pristine, _)| {
-            collect_write_targets_with_aliases(expr, Some(pristine), alias_groups).or_else(|| {
+            collect_write_targets_with_aliases_and_int_keys(
+                expr,
+                Some(pristine),
+                alias_groups,
+                int_keys_slice,
+            )
+            .or_else(|| {
                 let placeholder = jq::yq_unread_rhs_write(expr, pristine)?;
-                collect_write_targets_with_aliases(&placeholder, Some(pristine), alias_groups)
+                collect_write_targets_with_aliases_and_int_keys(
+                    &placeholder,
+                    Some(pristine),
+                    alias_groups,
+                    int_keys_slice,
+                )
             })
         })
         .unwrap_or_default();
@@ -19109,7 +19351,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .as_ref()
                 .map_or_else(CommentTree::empty, |(pristine, tree)| {
                     let by_stage = chained_stages.as_deref().and_then(|stages| {
-                        reconcile_presentation_by_stage(pristine, tree, &v, stages)
+                        reconcile_presentation_by_stage(pristine, tree, &v, stages, int_keys_slice)
                     });
                     staged.set(staged.get() || by_stage.is_some());
                     by_stage.unwrap_or_else(|| {
