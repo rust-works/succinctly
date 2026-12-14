@@ -287,7 +287,9 @@ therefore belong on `EvalSemantics` (per-mode), not on per-format traits like
 `DocumentFields`.
 
 Never state a jq/yq behaviour from memory — capture it from the pinned binary (`/usr/bin/jq`
-1.7.1, Homebrew `yq` v4.53.3). That applies to "neither tool has this" as much as to any
+1.7.1, `yq` v4.53.3). Run `yq --version` before capturing: Homebrew's `yq` has moved on to
+v4.54.3 on some hosts, which keep the pinned v4.53.3 at `~/.local/bin/yq` (moving the pin is
+#8838). That applies to "neither tool has this" as much as to any
 other claim: `--front-matter`, `--split-exp` and cross-file evaluation all look like
 succinctly extensions and are all real yq features (#715). Calling reference surface an
 extension is the costly direction of that mistake, because extensions are exempt from the
