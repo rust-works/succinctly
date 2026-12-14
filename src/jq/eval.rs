@@ -2148,12 +2148,26 @@ pub mod alias_identity {
     use alloc::vec::Vec;
     use std::cell::RefCell;
 
+    /// One surviving alias group after [`AliasTable`] rebased past a deletion (#8462, #8762).
+    #[derive(Debug, Clone)]
+    pub struct RebasedAliasGroup {
+        /// Anchor definition path in the pristine document (for looking up `&name` / style).
+        pub pristine_def: Vec<OwnedValue>,
+        /// Post-evaluation anchor definition path.
+        pub def: Vec<OwnedValue>,
+        /// Post-evaluation surviving alias paths belonging to `def`.
+        pub aliases: Vec<Vec<OwnedValue>>,
+    }
+
     /// One alias-sensitive write's view of which positions share a node.
     #[derive(Debug, Clone)]
     pub struct AliasTable {
         /// `(anchor definition path, [alias paths...])`, one entry per anchor
         /// that has at least one alias — the shape `sync_aliased_paths` takes.
         groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>,
+        /// Pristine anchor definition path parallel to `groups`, preserved across rebases so
+        /// presentation reconciliation can look up each surviving group's `&name` (#8462).
+        orig_defs: Vec<Vec<OwnedValue>>,
         /// The index in `groups` of the first group holding each alias position (as
         /// [`position_key`] spells it), so a path prefix finds its anchor without a scan of every
         /// alias: a fan-out over N aliases asked each of its N paths that question (#6839).
@@ -2219,8 +2233,10 @@ pub mod alias_identity {
                 }
             }
             let alias_count = groups.iter().map(|(_, aliases)| aliases.len()).sum();
+            let orig_defs = groups.iter().map(|(def, _)| def.clone()).collect();
             Self {
                 groups,
+                orig_defs,
                 alias_group,
                 alias_prefixes,
                 alias_count,
@@ -2248,7 +2264,8 @@ pub mod alias_identity {
                 })
                 .collect();
             let mut new_groups = vec_with_capacity(self.groups.len());
-            for (def, aliases) in &self.groups {
+            let mut new_orig_defs = vec_with_capacity(self.groups.len());
+            for (orig_def, (def, aliases)) in self.orig_defs.iter().zip(&self.groups) {
                 let Some(new_def) = rebase_path(def, ops) else {
                     continue;
                 };
@@ -2258,6 +2275,7 @@ pub mod alias_identity {
                     .collect();
                 if !new_aliases.is_empty() {
                     new_groups.push((new_def, new_aliases));
+                    new_orig_defs.push(orig_def.clone());
                 }
             }
             let mut new_merged = vec_with_capacity(self.merged.len());
@@ -2412,6 +2430,7 @@ pub mod alias_identity {
             let mut table = Self::from_groups(new_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
+            table.orig_defs = new_orig_defs;
             table.wrote.set(true);
             table.rebased = true;
             table.cleared_merges = new_cleared;
@@ -2566,6 +2585,32 @@ pub mod alias_identity {
     pub fn was_rebased() -> bool {
         HAS_TABLE.with(std::cell::Cell::get)
             && TABLE.with(|t| t.borrow().as_ref().is_some_and(|table| table.rebased))
+    }
+
+    /// Post-evaluation surviving alias groups when the installed table was rebased past a deletion
+    /// during evaluation (#8462, #8762). Empty when no rebase occurred.
+    pub fn rebased_groups() -> Vec<RebasedAliasGroup> {
+        if !HAS_TABLE.with(std::cell::Cell::get) {
+            return Vec::new();
+        }
+        TABLE.with(|t| {
+            t.borrow()
+                .as_ref()
+                .filter(|table| table.rebased)
+                .map(|table| {
+                    table
+                        .orig_defs
+                        .iter()
+                        .zip(&table.groups)
+                        .map(|(pristine_def, (def, aliases))| RebasedAliasGroup {
+                            pristine_def: pristine_def.clone(),
+                            def: def.clone(),
+                            aliases: aliases.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// Post-evaluation paths of mappings whose `<<` merge slots were deleted (`del(.y["<<"])`,
@@ -4408,6 +4453,22 @@ pub mod alias_identity {
     /// Always `false`: no table can be installed without `std`.
     pub fn active() -> bool {
         false
+    }
+
+    /// One surviving alias group after rebasing (`no_std` stand-in, #8462).
+    #[derive(Debug, Clone)]
+    pub struct RebasedAliasGroup {
+        /// Anchor definition path in the pristine document.
+        pub pristine_def: Vec<OwnedValue>,
+        /// Post-evaluation anchor definition path.
+        pub def: Vec<OwnedValue>,
+        /// Post-evaluation surviving alias paths belonging to `def`.
+        pub aliases: Vec<Vec<OwnedValue>>,
+    }
+
+    /// Always empty without `std`.
+    pub fn rebased_groups() -> Vec<RebasedAliasGroup> {
+        Vec::new()
     }
 
     /// Always empty without `std`.

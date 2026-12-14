@@ -542,6 +542,26 @@ fn with_and_update_del_of_slice_removes_target_8462() -> Result<()> {
                 "b: &t [99, 5]\nl:\n  - *t\n",
             ),
             (
+                "with(.l[]; select(length == 3) | del(.[1:]))",
+                "b: &t [4, 5]\nl:\n  - [1, 2, 3]\n  - *t\n",
+                "b: &t [4, 5]\nl:\n  - *t\n",
+            ),
+            (
+                "with(.l[]; select(length == 3) | del(.[1:])) | .l[0] = [4, 5]",
+                "b: &t [4, 5]\nl:\n  - [1, 2, 3]\n  - *t\n",
+                "b: &t [4, 5]\nl:\n  - - 4\n    - 5\n",
+            ),
+            (
+                "with(.l[]; select(length == 3) | del(.[1:])) | .l[1][0] = 99",
+                "l:\n  - [1, 2, 3]\n  - &t [4, 5]\n  - *t\n",
+                "l:\n  - &t [99, 5]\n  - *t\n",
+            ),
+            (
+                "with(.l[]; select(.[0] == 1) | del(.[1:])) | .l[0][0] = 99",
+                "a: &a [1, 2]\nb: &t [4, 5]\nl:\n  - *a\n  - *t\n",
+                "a: &a [1, 2]\nb: &t [99, 5]\nl:\n  - *t\n",
+            ),
+            (
                 "with((.l[0], .l[1]); del(.[1:])) | .l[0][0] = 99",
                 "b: &t [4, 5]\nl:\n  - [1, 2]\n  - [3, 4]\n  - *t\n",
                 "b: &t [99, 5]\nl:\n  - *t\n",

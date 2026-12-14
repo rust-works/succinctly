@@ -10801,6 +10801,147 @@ fn propagate_assign_alias_marks_with_dels(
     }
 }
 
+/// Restore anchor/alias marks on a positionally reconciled [`CommentTree`] when `alias_identity`
+/// rebased tracked groups past a non-static deletion (e.g.
+/// `with(.l[]; select(length == 3) | del(.[1:])) | .l[0][0] = 99`) that
+/// [`reconcile_presentation_by_stage`] could not replay statically (#8462).
+fn restore_rebased_alias_marks(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_tree: &CommentTree,
+    comments: &mut CommentTree,
+    rebased_groups: &[alias_identity::RebasedAliasGroup],
+) {
+    fn owned_path_to_tree_steps(path: &[OwnedValue]) -> Option<Vec<TreeStep<'_>>> {
+        path.iter()
+            .map(|step| match step {
+                OwnedValue::String(k) => Some(TreeStep::Key(k.as_str())),
+                OwnedValue::Int(i) => usize::try_from(*i).ok().map(TreeStep::Index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn owned_value_at_path<'a>(
+        mut cur: &'a OwnedValue,
+        path: &[OwnedValue],
+    ) -> Option<&'a OwnedValue> {
+        for step in path {
+            cur = match (cur, step) {
+                (OwnedValue::Object(map), OwnedValue::String(k)) => map.get(k.as_str())?,
+                (OwnedValue::Array(arr), OwnedValue::Int(i)) => {
+                    arr.get(usize::try_from(*i).ok()?)?
+                }
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    fn path_matches_owned(steps: &[PathStep], path: &[OwnedValue]) -> bool {
+        steps.len() == path.len()
+            && steps.iter().zip(path.iter()).all(|(s, p)| match (s, p) {
+                (PathStep::Key(k), OwnedValue::String(s)) => k == s.as_str(),
+                (PathStep::Index(i), OwnedValue::Int(idx)) => *i >= 0 && *i == *idx,
+                _ => false,
+            })
+    }
+
+    fn collect_direct_literal_assigns(expr: &Expr, out: &mut Vec<Vec<PathStep>>) {
+        match strip_parens(expr) {
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    collect_direct_literal_assigns(stage, out);
+                }
+            }
+            Expr::Assign { path, value } if is_closed_literal(value) || builds_bool(value) => {
+                if let Some(steps) = static_path(path) {
+                    out.push(steps);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut direct_assigns = Vec::new();
+    collect_direct_literal_assigns(expr, &mut direct_assigns);
+
+    // First pass: clear stale anchor declarations left at old indices when an anchor shifted, so
+    // they do not collide with another surviving node moving into that slot.
+    for group in rebased_groups {
+        if group.pristine_def == group.def {
+            continue;
+        }
+        let Some(orig_steps) = owned_path_to_tree_steps(&group.pristine_def) else {
+            continue;
+        };
+        let Some(anchor_name) = comment_tree_at_path(pristine_tree, &orig_steps).and_then(|node| {
+            match node.anchor_mark() {
+                Some(AnchorMark::Declares(name)) => Some(name.as_str()),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+        if let Some(node) = comment_tree_at_path_mut(comments, &orig_steps) {
+            if matches!(node.anchor_mark(), Some(AnchorMark::Declares(name)) if name == anchor_name)
+            {
+                node.meta_mut().anchor = None;
+            }
+        }
+    }
+
+    // Second pass: restore shifted anchor declarations (preserving container style) and surviving
+    // alias marks at their post-rebase positions whenever the live values still agree.
+    for group in rebased_groups {
+        let Some(orig_steps) = owned_path_to_tree_steps(&group.pristine_def) else {
+            continue;
+        };
+        let Some(pristine_def_node) = comment_tree_at_path(pristine_tree, &orig_steps) else {
+            continue;
+        };
+        let Some(AnchorMark::Declares(anchor_name)) = pristine_def_node.anchor_mark() else {
+            continue;
+        };
+        let Some(def_val) = owned_value_at_path(value, &group.def) else {
+            continue;
+        };
+        if group.pristine_def != group.def {
+            if let Some(def_steps) = owned_path_to_tree_steps(&group.def) {
+                if let Some(node) = comment_tree_at_path_or_create_mut(comments, &def_steps) {
+                    node.meta_mut().anchor = Some(AnchorMark::Declares(anchor_name.clone()));
+                    if node.meta().style.is_empty() && !pristine_def_node.meta().style.is_empty() {
+                        node.meta_mut().style = pristine_def_node.meta().style;
+                    }
+                }
+            }
+        }
+        for alias_path in &group.aliases {
+            let Some(alias_steps) = owned_path_to_tree_steps(alias_path) else {
+                continue;
+            };
+            if direct_assigns
+                .iter()
+                .any(|assigned| path_matches_owned(assigned, alias_path))
+            {
+                if let Some(node) = comment_tree_at_path_mut(comments, &alias_steps) {
+                    node.meta_mut().anchor = None;
+                    node.meta_mut().style = "";
+                }
+                continue;
+            }
+            if owned_value_at_path(value, alias_path) != Some(def_val) {
+                continue;
+            }
+            if let Some(node) = comment_tree_at_path_or_create_mut(comments, &alias_steps) {
+                if !matches!(node.anchor_mark(), Some(AnchorMark::Declares(_))) {
+                    node.meta_mut().anchor = Some(AnchorMark::Aliases(anchor_name.clone()));
+                }
+            }
+        }
+    }
+}
+
 /// Propagate an alias mark through a plain assignment whose value is a
 /// static read of an aliased node (#2497, split from #1351's "case 2"):
 /// real `yq` prints `c: *x` for `.c = .b` when the source has `b: *x`,
@@ -17253,11 +17394,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     };
     let alias_rebased;
+    let rebased_groups;
     let cleared_merges;
     let mut docs = match comma_branches {
         None => {
             let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
             alias_rebased = alias_identity::was_rebased();
+            rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
             drop(alias_identity_guard.take());
             convert(sink, result)
@@ -17282,6 +17425,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 }
             }
             alias_rebased = alias_identity::was_rebased();
+            rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
             drop(alias_identity_guard.take());
             Ok(if failed { Vec::new() } else { all })
@@ -17451,6 +17595,17 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .as_ref()
                 .map(|(value, tree)| (value, tree));
             for (value, comments) in docs.iter_mut() {
+                if !rebased_groups.is_empty() && !staged.get() {
+                    if let Some((_, pristine_tree)) = pristine_ctx {
+                        restore_rebased_alias_marks(
+                            pass_expr,
+                            value,
+                            pristine_tree,
+                            comments,
+                            &rebased_groups,
+                        );
+                    }
+                }
                 propagate_assign_alias_marks(
                     pass_expr,
                     value,
