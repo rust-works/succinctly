@@ -8415,38 +8415,126 @@ fn enforce_anchor_soundness_from(
     merges
 }
 
-/// Whether `node` or any descendant declares an `&anchor` (iterative, zero recursion stack).
-fn tree_has_declared_anchor(root: &CommentTree) -> bool {
+/// Whether `y_parent` and `a_parent` carry identical key presentation for `key`, and `y_parent`
+/// does not declare a `&key_anchor` of its own (#8721).
+fn key_presentation_matches_anchor(
+    y_parent: &CommentTree,
+    a_parent: &CommentTree,
+    key: &str,
+) -> bool {
+    y_parent.key_anchor(key).is_none()
+        && y_parent.key_comment(key) == a_parent.key_comment(key)
+        && y_parent.key_style(key) == a_parent.key_style(key)
+        && y_parent.key_tag(key) == a_parent.key_tag(key)
+        && y_parent.key_alias(key) == a_parent.key_alias(key)
+}
+
+/// Whether `y_node`'s own presentation matches `a_node`'s, ignoring any `&anchor` declared on
+/// `a_node` (which `#2513` strips when copying merged members into `y`) while rejecting any
+/// `&anchor` declared on `y_node` itself (#8721).
+fn node_presentation_matches_anchor(y_node: &CommentTree, a_node: &CommentTree) -> bool {
+    let ym = y_node.meta();
+    let am = a_node.meta();
+    y_node.declared_anchor().is_none()
+        && y_node.alias_name() == a_node.alias_name()
+        && ym.comment == am.comment
+        && ym.style == am.style
+        && ym.head_comment() == am.head_comment()
+        && ym.foot_comment() == am.foot_comment()
+        && ym.tag() == am.tag()
+        && ym.spelling() == am.spelling()
+        && ym.merge_record() == am.merge_record()
+}
+
+/// Whether the entire subtree of merged field `key` in `y` matches the winning anchor's field
+/// presentation (iterative, zero recursion stack, #8721).
+///
+/// Rejects folding whenever `y`'s field carries a `&anchor` declaration (value or key) or any
+/// comment/style/tag/spelling/merge difference from the anchor (e.g. `.y.r line_comment = "hi"` or
+/// `.y.r tag = "!custom"`), so folding never silently discards a metadata write (ADR-0018 Rule 4(b)).
+fn field_presentation_matches_anchor(
+    val: &OwnedValue,
+    y_parent: &CommentTree,
+    a_parent: &CommentTree,
+    key: &str,
+) -> bool {
+    if !key_presentation_matches_anchor(y_parent, a_parent, key) {
+        return false;
+    }
+    let mut stack = vec![(val, y_parent.field(key), a_parent.field(key))];
+    while let Some((v, yn, an)) = stack.pop() {
+        if !node_presentation_matches_anchor(yn, an) {
+            return false;
+        }
+        if matches!(yn, CommentTree::Silent(_)) && matches!(an, CommentTree::Silent(_)) {
+            continue;
+        }
+        match v {
+            OwnedValue::Object(map) => {
+                for (k, cv) in map.iter() {
+                    if !key_presentation_matches_anchor(yn, an, k) {
+                        return false;
+                    }
+                    stack.push((cv, yn.field(k), an.field(k)));
+                }
+            }
+            OwnedValue::Array(items) => {
+                for (i, cv) in items.iter().enumerate() {
+                    stack.push((cv, yn.at_index(i), an.at_index(i)));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Collect every `&anchor` declared on `root` or any descendant (value or mapping key),
+/// iteratively with zero recursion stack (#8721).
+fn collect_declared_anchors_in_tree<'c>(
+    root: &'c CommentTree,
+    out: &mut std::collections::BTreeSet<&'c str>,
+) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.declared_anchor().is_some() {
-            return true;
+        if let Some(name) = node.declared_anchor() {
+            out.insert(name);
         }
         match node {
             CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
             CommentTree::Array(_, items) => stack.extend(items.iter()),
             CommentTree::Object(_, fields, _) => {
                 for (k, v) in fields.iter() {
-                    if node.key_anchor(k).is_some() {
-                        return true;
+                    if let Some(name) = node.key_anchor(k) {
+                        out.insert(name);
                     }
                     stack.push(v);
                 }
             }
         }
     }
-    false
 }
+
+/// A previously emitted `&anchor` mapping and its presentation tree, tracked by
+/// [`scan_merge_records`] (#8721).
+type DeclaredMergeAnchor<'v, 'c> = (&'v OwnedValue, &'c CommentTree);
+
+/// Validation verdict for one mapping's `MappingMergeRecord`: `Some(folded_keys)` to fold, or
+/// `None` to clear the merge record and expand cleanly (#8721).
+type MergeDecision<'v> = (Vec<TreeStep<'v>>, Option<Vec<String>>);
 
 /// Checks every soundness condition for folding `record` back into `<<: *anchor` on `obj` (#8721).
 ///
 /// Returns `Some(folded_keys)` (the keys supplied by `<<` that are omitted from local emission)
 /// when every soundness condition holds, or `None` to decline folding and expand cleanly.
-fn compute_validated_folded_keys(
-    obj: &ObjectMap,
-    comments: &CommentTree,
+/// Marked `#[inline(never)]` so its local collections never bloat [`scan_merge_records`]'s
+/// recursive stack frame (`i3260_depth_capacity`).
+#[inline(never)]
+fn compute_validated_folded_keys<'v, 'c>(
+    obj: &'v ObjectMap,
+    comments: &'c CommentTree,
     record: &MappingMergeRecord,
-    declared: &IndexMap<String, &OwnedValue>,
+    declared: &IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
     sort_keys: bool,
 ) -> Option<Vec<String>> {
     if obj.has_shadows() || obj.contains_key("<<") {
@@ -8463,7 +8551,7 @@ fn compute_validated_folded_keys(
             for anchor in &entry.anchors {
                 if !matches!(
                     declared.get(anchor.as_str()).copied(),
-                    Some(OwnedValue::Object(_))
+                    Some((OwnedValue::Object(_), _))
                 ) {
                     return None;
                 }
@@ -8513,7 +8601,7 @@ fn compute_validated_folded_keys(
                 MergeSlotRecord::Merge(entry) => {
                     if !locals_so_far.is_empty() {
                         for anchor in &entry.anchors {
-                            if let Some(OwnedValue::Object(anchor_obj)) =
+                            if let Some((OwnedValue::Object(anchor_obj), _)) =
                                 declared.get(anchor.as_str()).copied()
                             {
                                 if anchor_obj
@@ -8530,18 +8618,21 @@ fn compute_validated_folded_keys(
         }
     }
 
-    // Compute what value each key receives from the merge slots alone (earlier source wins within
-    // a sequence; in default mode, a later `<<` slot overwrites an earlier `<<` slot).
-    let mut expected_merged: IndexMap<&str, &OwnedValue> = IndexMap::new();
+    // Compute what value and presentation each key receives from the merge slots alone (earlier
+    // source wins within a sequence; in default mode, a later `<<` slot overwrites an earlier
+    // `<<` slot).
+    let mut expected_merged: IndexMap<&'v str, (&'v OwnedValue, &'c CommentTree)> = IndexMap::new();
     if record.spec_mode {
         for slot in &record.slots {
             if let MergeSlotRecord::Merge(entry) = slot {
                 for anchor in &entry.anchors {
-                    if let Some(OwnedValue::Object(anchor_obj)) =
+                    if let Some((OwnedValue::Object(anchor_obj), anchor_tree)) =
                         declared.get(anchor.as_str()).copied()
                     {
                         for (ak, av) in anchor_obj {
-                            expected_merged.entry(ak.as_str()).or_insert(av);
+                            expected_merged
+                                .entry(ak.as_str())
+                                .or_insert((av, anchor_tree));
                         }
                     }
                 }
@@ -8551,11 +8642,11 @@ fn compute_validated_folded_keys(
         for slot in &record.slots {
             if let MergeSlotRecord::Merge(entry) = slot {
                 for anchor in entry.anchors.iter().rev() {
-                    if let Some(OwnedValue::Object(anchor_obj)) =
+                    if let Some((OwnedValue::Object(anchor_obj), anchor_tree)) =
                         declared.get(anchor.as_str()).copied()
                     {
                         for (ak, av) in anchor_obj {
-                            expected_merged.insert(ak.as_str(), av);
+                            expected_merged.insert(ak.as_str(), (av, anchor_tree));
                         }
                     }
                 }
@@ -8566,38 +8657,193 @@ fn compute_validated_folded_keys(
     // Both-directions soundness check:
     // - Every non-local anchor key MUST exist in `obj` (otherwise reading back `<<: *c` would
     //   silently resurrect a deleted key).
-    // - If its value in `obj` is identical to the anchor's expected value (and its subtree holds
-    //   no `&anchor` declaration of its own), it folds into `<<`.
+    // - If its value in `obj` is identical to the anchor's expected value AND its presentation
+    //   (comments, style, tag, spelling, key/value anchors) matches the winning anchor, it folds
+    //   into `<<`. If presentation diverged (e.g. `.y.r line_comment = "hi"` or `.y.r tag = "!x"`),
+    //   decline folding so the metadata write is never silently discarded (ADR-0018 Rule 4(b)).
     // - If its value in `obj` diverged (e.g. `.y |= . + {r: 3}`), it is left out of `folded_keys`
     //   and emitted as a local override after `<<`.
     let mut folded_keys: Vec<String> = Vec::new();
-    for (ak, expected_val) in expected_merged {
+    for (&ak, &(expected_val, anchor_tree)) in &expected_merged {
         if slot_local_set.contains(ak) {
             continue;
         }
         let actual_val = obj.get(ak)?;
         if actual_val.identical(expected_val) {
-            if tree_has_declared_anchor(comments.field(ak)) {
+            if !field_presentation_matches_anchor(actual_val, comments, anchor_tree, ak) {
                 return None;
             }
             folded_keys.push(ak.to_string());
         }
     }
 
+    // Redeclaration soundness check (ADR-0018 Rule 4(a)): if any emitted local key placed BEFORE
+    // a `<<` slot declares an `&anchor` (on its key or value subtree) with the same name as a
+    // merge source anchor, emitting `<<: *c` would resolve `*c` to that local declaration on
+    // read-back. Check source slot order (used by `!sort_keys` and flow mappings), and when
+    // `sort_keys` is set also check sorted order (`k < "<<"` emitted before `!!merge <<:`).
+    {
+        let mut redeclared_before_merge: std::collections::BTreeSet<&'c str> =
+            std::collections::BTreeSet::new();
+        for slot in &record.slots {
+            match slot {
+                MergeSlotRecord::Local(k) => {
+                    if obj.contains_key(k.as_str()) && !folded_keys.iter().any(|f| f == k) {
+                        if let Some(ka) = comments.key_anchor(k) {
+                            redeclared_before_merge.insert(ka);
+                        }
+                        collect_declared_anchors_in_tree(
+                            comments.field(k),
+                            &mut redeclared_before_merge,
+                        );
+                    }
+                }
+                MergeSlotRecord::Merge(entry) => {
+                    if entry
+                        .anchors
+                        .iter()
+                        .any(|a| redeclared_before_merge.contains(a.as_str()))
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if sort_keys {
+        let mut redeclared_before_sorted_merge: std::collections::BTreeSet<&'c str> =
+            std::collections::BTreeSet::new();
+        for k in obj.keys() {
+            if k.as_str() < "<<" && !folded_keys.iter().any(|f| f == k) {
+                if let Some(ka) = comments.key_anchor(k) {
+                    redeclared_before_sorted_merge.insert(ka);
+                }
+                collect_declared_anchors_in_tree(
+                    comments.field(k),
+                    &mut redeclared_before_sorted_merge,
+                );
+            }
+        }
+        if !redeclared_before_sorted_merge.is_empty()
+            && record.slots.iter().any(|slot| match slot {
+                MergeSlotRecord::Merge(entry) => entry
+                    .anchors
+                    .iter()
+                    .any(|a| redeclared_before_sorted_merge.contains(a.as_str())),
+                MergeSlotRecord::Local(_) => false,
+            })
+        {
+            return None;
+        }
+    }
+
+    // Sorted pre-merge shadow check (ADR-0018 Rule 4(a)): under `--sort-keys` in default mode,
+    // `collect_folded_emit_items` sorts `Merge` as `"<<"`, so any non-folded override key `< "<<"`
+    // (e.g. `"1": 999`) would be emitted before `!!merge <<: *c` and clobbered on read-back.
+    if sort_keys && !record.spec_mode {
+        for k in obj.keys() {
+            if k.as_str() < "<<"
+                && !folded_keys.iter().any(|f| f == k)
+                && expected_merged.contains_key(k.as_str())
+            {
+                return None;
+            }
+        }
+    }
+
     Some(folded_keys)
 }
 
-/// Validates every `MappingMergeRecord` in `comments` in exact YAML emission order (#8721).
-fn validate_merge_records(value: &OwnedValue, comments: &mut CommentTree, sort_keys: bool) {
-    let mut declared: IndexMap<String, &OwnedValue> = IndexMap::new();
-    validate_merge_records_at_depth(value, comments, sort_keys, &mut declared, 0);
+/// Non-folded local keys of `obj` in their exact folded emission order (#8721).
+#[inline(never)]
+fn folded_emit_key_order<'v>(
+    obj: &'v ObjectMap,
+    record: &MappingMergeRecord,
+    folded_keys: &[String],
+    sort_keys: bool,
+) -> Vec<&'v String> {
+    if sort_keys {
+        let mut order: Vec<&'v String> = obj
+            .keys()
+            .filter(|k| !folded_keys.iter().any(|f| f == *k))
+            .collect();
+        order.sort();
+        return order;
+    }
+    let mut order: Vec<&'v String> = Vec::with_capacity(obj.len());
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for slot in &record.slots {
+        if let MergeSlotRecord::Local(k) = slot {
+            if !folded_keys.iter().any(|f| f == k) {
+                if let Some((ok, _)) = obj.get_key_value(k.as_str()) {
+                    if seen.insert(ok.as_str()) {
+                        order.push(ok);
+                    }
+                }
+            }
+        }
+    }
+    for k in obj.keys() {
+        if !folded_keys.iter().any(|f| f == k) && seen.insert(k.as_str()) {
+            order.push(k);
+        }
+    }
+    order
 }
 
-fn validate_merge_records_at_depth<'v>(
+/// Keys of `obj` in standard YAML emission order (sorted if `sort_keys`).
+fn sorted_object_keys<'v>(obj: &'v ObjectMap, sort_keys: bool) -> Vec<&'v String> {
+    let mut keys: Vec<&'v String> = obj.keys().collect();
+    if sort_keys {
+        keys.sort();
+    }
+    keys
+}
+
+/// Validates every `MappingMergeRecord` in `comments` in exact YAML emission order (#8721).
+///
+/// Split into an immutable scan pass (borrowing both `value` and `comments` so `declared` holds
+/// `(&OwnedValue, &CommentTree)` with zero cloning) and a mutable apply pass, mirroring
+/// [`enforce_anchor_soundness_from`].
+fn validate_merge_records(value: &OwnedValue, comments: &mut CommentTree, sort_keys: bool) {
+    let decisions: Vec<MergeDecision<'_>> = {
+        let mut declared: IndexMap<&str, DeclaredMergeAnchor<'_, '_>> = IndexMap::new();
+        let mut decisions = Vec::new();
+        let mut path = Vec::new();
+        scan_merge_records(
+            value,
+            comments,
+            sort_keys,
+            &mut declared,
+            &mut decisions,
+            &mut path,
+            0,
+        );
+        decisions
+    };
+    for (steps, outcome) in decisions {
+        if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
+            match outcome {
+                Some(folded_keys) => {
+                    if let Some(rec) = node.meta_mut().merge_record_mut() {
+                        rec.folded_keys = Some(folded_keys);
+                    }
+                }
+                None => {
+                    node.meta_mut().clear_merge_record();
+                }
+            }
+        }
+    }
+}
+
+fn scan_merge_records<'v, 'c>(
     value: &'v OwnedValue,
-    comments: &mut CommentTree,
+    comments: &'c CommentTree,
     sort_keys: bool,
-    declared: &mut IndexMap<String, &'v OwnedValue>,
+    declared: &mut IndexMap<&'c str, DeclaredMergeAnchor<'v, 'c>>,
+    decisions: &mut Vec<MergeDecision<'v>>,
+    path: &mut Vec<TreeStep<'v>>,
     depth: usize,
 ) {
     assert_value_tree_depth(depth);
@@ -8607,107 +8853,53 @@ fn validate_merge_records_at_depth<'v>(
     }
     match value {
         OwnedValue::Object(obj) => {
-            let emit_order: Option<Vec<String>> = {
-                let outcome = comments.meta().merge_record().map(|record| {
-                    compute_validated_folded_keys(obj, comments, record, declared, sort_keys).map(
-                        |folded_keys| {
-                            let mut order: Vec<String> = Vec::new();
-                            let mut seen: std::collections::BTreeSet<&str> =
-                                std::collections::BTreeSet::new();
-                            for slot in &record.slots {
-                                if let MergeSlotRecord::Local(k) = slot {
-                                    if obj.contains_key(k.as_str())
-                                        && !folded_keys.iter().any(|f| f == k)
-                                        && seen.insert(k.as_str())
-                                    {
-                                        order.push(k.clone());
-                                    }
-                                }
-                            }
-                            for k in obj.keys() {
-                                if !folded_keys.iter().any(|f| f == k) && seen.insert(k.as_str()) {
-                                    order.push(k.clone());
-                                }
-                            }
-                            if sort_keys {
-                                order.sort();
-                            }
-                            (folded_keys, order)
-                        },
-                    )
-                });
-                match outcome {
-                    Some(Some((folded_keys, order))) => {
-                        if let Some(rec) = comments.meta_mut().merge_record_mut() {
-                            rec.folded_keys = Some(folded_keys);
-                        }
-                        Some(order)
+            let keys: Vec<&'v String> = if let Some(record) = comments.meta().merge_record() {
+                match compute_validated_folded_keys(obj, comments, record, declared, sort_keys) {
+                    Some(folded_keys) => {
+                        let order = folded_emit_key_order(obj, record, &folded_keys, sort_keys);
+                        decisions.push((path.clone(), Some(folded_keys)));
+                        order
                     }
-                    Some(None) => {
-                        comments.meta_mut().clear_merge_record();
-                        None
-                    }
-                    None => None,
-                }
-            };
-
-            if let Some(keys) = emit_order {
-                for k in &keys {
-                    if let Some(key_anc) = comments.key_anchor(k).map(str::to_string) {
-                        declared.shift_remove(&key_anc);
-                    }
-                    if let (Some(v), CommentTree::Object(_, fields, _)) =
-                        (obj.get(k.as_str()), &mut *comments)
-                    {
-                        if let Some(child_tree) = fields.get_mut(k.as_str()) {
-                            validate_merge_records_at_depth(
-                                v,
-                                child_tree,
-                                sort_keys,
-                                declared,
-                                depth + 1,
-                            );
-                        }
+                    None => {
+                        decisions.push((path.clone(), None));
+                        sorted_object_keys(obj, sort_keys)
                     }
                 }
             } else {
-                let mut keys: Vec<&String> = obj.keys().collect();
-                if sort_keys {
-                    keys.sort();
+                sorted_object_keys(obj, sort_keys)
+            };
+            for k in keys {
+                if let Some(key_anc) = comments.key_anchor(k) {
+                    declared.shift_remove(key_anc);
                 }
-                for k in keys {
-                    if let Some(key_anc) = comments.key_anchor(k).map(str::to_string) {
-                        declared.shift_remove(&key_anc);
-                    }
-                    if let (Some(v), CommentTree::Object(_, fields, _)) =
-                        (obj.get(k.as_str()), &mut *comments)
-                    {
-                        if let Some(child_tree) = fields.get_mut(k.as_str()) {
-                            validate_merge_records_at_depth(
-                                v,
-                                child_tree,
-                                sort_keys,
-                                declared,
-                                depth + 1,
-                            );
-                        }
-                    }
+                if let Some(v) = obj.get(k.as_str()) {
+                    path.push(TreeStep::Key(k.as_str()));
+                    scan_merge_records(
+                        v,
+                        comments.field(k),
+                        sort_keys,
+                        declared,
+                        decisions,
+                        path,
+                        depth + 1,
+                    );
+                    path.pop();
                 }
             }
         }
         OwnedValue::Array(items) => {
-            if let CommentTree::Array(_, child_trees) = comments {
-                for (i, item) in items.iter().enumerate() {
-                    if let Some(child_tree) = child_trees.get_mut(i) {
-                        validate_merge_records_at_depth(
-                            item,
-                            child_tree,
-                            sort_keys,
-                            declared,
-                            depth + 1,
-                        );
-                    }
-                }
+            for (i, item) in items.iter().enumerate() {
+                path.push(TreeStep::Index(i));
+                scan_merge_records(
+                    item,
+                    comments.at_index(i),
+                    sort_keys,
+                    declared,
+                    decisions,
+                    path,
+                    depth + 1,
+                );
+                path.pop();
             }
         }
         _ => {}
@@ -8715,7 +8907,7 @@ fn validate_merge_records_at_depth<'v>(
     // Record `&anchor` on exit so a mapping can never fold an ancestor anchor, while every
     // subsequent sibling or later subtree sees it in exact emission order.
     if let Some(AnchorMark::Declares(name)) = comments.anchor_mark() {
-        declared.insert(name.clone(), value);
+        declared.insert(name.as_str(), (value, comments));
     }
 }
 
@@ -18151,7 +18343,7 @@ fn emit_yaml_value_at_depth(
                             let item = with_foot_trailing_comma(
                                 item,
                                 flow_collection
-                                    && matches!(v, OwnedValue::Object(o) if !o.is_empty())
+                                    && matches!(v, OwnedValue::Object(o) if !o.is_empty() || elem_comments.meta().has_validated_merge())
                                     && !elem_comments.meta().foot_comment().is_empty(),
                             );
                             let comment_suffix = trailing_comment_suffix(elem_comments, indent);
@@ -18170,7 +18362,7 @@ fn emit_yaml_value_at_depth(
                             && elem_comments.style() != "flow"
                             && !elem_comments.meta().foot_comment().is_empty()
                             && (matches!(v, OwnedValue::Array(a) if !a.is_empty())
-                                || matches!(v, OwnedValue::Object(o) if !o.is_empty()))
+                                || matches!(v, OwnedValue::Object(o) if !o.is_empty() || elem_comments.meta().has_validated_merge()))
                         {
                             let outer =
                                 &indent[..indent.len().saturating_sub(config.indent_str.len())];
@@ -18701,7 +18893,7 @@ fn flow_item(text: String, value: &OwnedValue, comments: &CommentTree) -> FlowIt
         comment: comments.own().map(str::to_string),
         container,
         mapping: comments.alias_name().is_none()
-            && matches!(value, OwnedValue::Object(o) if !o.is_empty()),
+            && matches!(value, OwnedValue::Object(o) if !o.is_empty() || comments.meta().has_validated_merge()),
         // #6334: a mapping entry's are its key's, which the tree keeps on the value's node.
         head: comments.meta().head_comment().to_vec(),
         foot: comments.meta().foot_comment().to_vec(),

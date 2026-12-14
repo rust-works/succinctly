@@ -4258,6 +4258,7 @@ pub mod alias_identity {
 #[cfg(not(feature = "std"))]
 pub mod alias_identity {
     use super::{Expr, OwnedValue};
+    use alloc::string::String;
     use alloc::vec::Vec;
 
     /// Always `false`: no table can be installed without `std`.
@@ -110940,35 +110941,36 @@ fn reorder_merged_mappings(
                 continue;
             };
 
-            let mut any_own_removed = false;
-            let effective_slots: alloc::borrow::Cow<'_, [MergedSlot]> = match ops {
-                #[cfg(feature = "std")]
-                Some(ops) => {
-                    let mut filtered = vec_with_capacity(mm.slots.len());
-                    for slot in &mm.slots {
-                        match slot {
-                            MergedSlot::Own(key) => {
-                                let mut key_path = mm.mapping.clone();
-                                key_path.push(OwnedValue::String(key.clone().into()));
-                                if alias_identity::rebase_path(&key_path, ops).is_some() {
-                                    filtered.push(slot.clone());
-                                } else {
-                                    any_own_removed = true;
+            let (effective_slots, any_own_removed): (alloc::borrow::Cow<'_, [MergedSlot]>, bool) =
+                match ops {
+                    #[cfg(feature = "std")]
+                    Some(ops) => {
+                        let mut removed = false;
+                        let mut filtered = vec_with_capacity(mm.slots.len());
+                        for slot in &mm.slots {
+                            match slot {
+                                MergedSlot::Own(key) => {
+                                    let mut key_path = mm.mapping.clone();
+                                    key_path.push(OwnedValue::String(key.clone().into()));
+                                    if alias_identity::rebase_path(&key_path, ops).is_some() {
+                                        filtered.push(slot.clone());
+                                    } else {
+                                        removed = true;
+                                    }
                                 }
+                                MergedSlot::Merge(_) => filtered.push(slot.clone()),
                             }
-                            MergedSlot::Merge(_) => filtered.push(slot.clone()),
+                        }
+                        if removed {
+                            (alloc::borrow::Cow::Owned(filtered), true)
+                        } else {
+                            (alloc::borrow::Cow::Borrowed(&mm.slots), false)
                         }
                     }
-                    if any_own_removed {
-                        alloc::borrow::Cow::Owned(filtered)
-                    } else {
-                        alloc::borrow::Cow::Borrowed(&mm.slots)
-                    }
-                }
-                #[cfg(not(feature = "std"))]
-                Some(_) => alloc::borrow::Cow::Borrowed(&mm.slots),
-                None => alloc::borrow::Cow::Borrowed(&mm.slots),
-            };
+                    #[cfg(not(feature = "std"))]
+                    Some(_) => (alloc::borrow::Cow::Borrowed(&mm.slots), false),
+                    None => (alloc::borrow::Cow::Borrowed(&mm.slots), false),
+                };
 
             let mut pre_sources: Vec<Vec<Vec<String>>> = Vec::new();
             let mut post_sources: Vec<Vec<Vec<String>>> = Vec::new();
@@ -111640,35 +111642,55 @@ fn clear_merge_keys_at(doc: &mut OwnedValue, container: Vec<OwnedValue>, ops: &m
     ops.push(RemovalOp::MergeCleared(container));
 }
 
+/// Push concrete path steps from `expr` into `out`, recursively unwrapping nested
+/// `Expr::IndexExpr` (which yq's `keep_bracket_keys` emits for `.["y"]["<<"]` and
+/// `.a["b"]["<<"]`, #8721).
+fn push_concrete_merge_steps(expr: &Expr, out: &mut Vec<OwnedValue>) -> bool {
+    match unwrap_path_component(expr).0 {
+        Expr::Identity => true,
+        Expr::Pipe(stages) => stages.iter().all(|s| push_concrete_merge_steps(s, out)),
+        Expr::Field(name) => {
+            out.push(OwnedValue::String(name.clone().into()));
+            true
+        }
+        Expr::Index { idx, .. } if *idx >= 0 => {
+            out.push(OwnedValue::Int(*idx));
+            true
+        }
+        Expr::IndexExpr { target, key } => {
+            if !push_concrete_merge_steps(target, out) {
+                return false;
+            }
+            match unwrap_path_component(key).0 {
+                Expr::Literal(Literal::String(s)) => {
+                    out.push(OwnedValue::String(s.clone()));
+                    true
+                }
+                Expr::Literal(Literal::Int(i)) if *i >= 0 => {
+                    out.push(OwnedValue::Int(*i));
+                    true
+                }
+                Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(i), _)) if *i >= 0 => {
+                    out.push(OwnedValue::Int(*i));
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// If `path_expr` is a concrete path ending at key `"<<"`, returns its container path (#8721).
 fn extract_merge_delete_container(path_expr: &Expr) -> Option<Vec<OwnedValue>> {
-    let mut components = Vec::new();
-    push_path_components(&mut components, path_expr);
-    let (last, prefix) = components.split_last()?;
-    let mut prefix_exprs: Vec<Expr> = prefix.to_vec();
-    match unwrap_path_component(last).0 {
-        Expr::Field(name) if name == "<<" => {}
-        Expr::IndexExpr { target, key } => {
-            if !matches!(
-                unwrap_path_component(key).0,
-                Expr::Literal(Literal::String(s)) if s.as_str() == "<<"
-            ) {
-                return None;
-            }
-            push_path_components(&mut prefix_exprs, target);
-        }
-        _ => return None,
+    let mut steps = Vec::new();
+    if !push_concrete_merge_steps(path_expr, &mut steps) {
+        return None;
     }
-    let mut container = vec_with_capacity(prefix_exprs.len());
-    for comp in &prefix_exprs {
-        let step = match unwrap_path_component(comp).0 {
-            Expr::Field(name) => OwnedValue::String(name.clone().into()),
-            Expr::Index { idx, .. } if *idx >= 0 => OwnedValue::Int(*idx),
-            _ => return None,
-        };
-        container.push(step);
+    match steps.pop()? {
+        OwnedValue::String(s) if s.as_str() == "<<" => Some(steps),
+        _ => None,
     }
-    Some(container)
 }
 
 /// Build a concrete `Expr` addressing `key` under `container` (#8721).

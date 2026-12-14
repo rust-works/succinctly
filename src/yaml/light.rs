@@ -11409,6 +11409,16 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             false
         }
 
+        fn elem_has_comment<W: AsRef<[u64]> + Clone>(
+            cursor: &YamlCursor<'_, W>,
+            has_standalone: bool,
+        ) -> bool {
+            YamlCursor::line_comment_raw(cursor).is_some()
+                || (has_standalone
+                    && (!DocumentCursor::head_comment_raw(cursor).is_empty()
+                        || !DocumentCursor::foot_comment_raw(cursor).is_empty()))
+        }
+
         for raw_field in YamlFields::raw(self.first_child()) {
             let key_value = raw_field.key();
             let is_merge = if spec_mode {
@@ -11417,6 +11427,18 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 is_merge_key_value(&key_value)
             };
             if is_merge {
+                // Decline quoted/non-plain merge keys (`"<<": *c`, `'<<': *c`), explicit
+                // non-`!!merge` tags (`!!str <<: *c`), and anchored `<<` keys (`&k <<: *c`) so
+                // folding never rewrites their spelling or drops the key anchor (#8721).
+                if !YamlCursor::style(&raw_field.key_cursor).is_empty()
+                    || DocumentCursor::anchor(&raw_field.key_cursor).is_some()
+                    || raw_field
+                        .key_cursor
+                        .explicit_tag()
+                        .is_some_and(|tag| reported_tag(tag) != "!!merge")
+                {
+                    return None;
+                }
                 let val_cursor = raw_field.value_cursor;
                 let (anchors, is_sequence, seq_is_flow) =
                     if let Some((name, target)) = alias_target_mapping(val_cursor) {
@@ -11427,7 +11449,16 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                     } else if let MergeNode::Sequence(elements) = classify_merge_node(val_cursor) {
                         let mut anchors = Vec::new();
                         let mut rest = elements;
-                        while let Some((elem, tail)) = rest.uncons_resolved_cursor() {
+                        while let Some((raw_elem, tail)) = rest.uncons_raw_cursor() {
+                            let elem = raw_elem.resolve_bare_seq_item();
+                            // Decline folding when any sequence item carries per-item comments
+                            // (e.g. `- *a # ca`), so folding never drops them (#8721).
+                            if elem_has_comment(&raw_elem, has_standalone)
+                                || (elem.bp_pos != raw_elem.bp_pos
+                                    && elem_has_comment(&elem, has_standalone))
+                            {
+                                return None;
+                            }
                             let (name, target) = alias_target_mapping(elem)?;
                             if !spec_mode && target_shadows_any(target, &locals_before) {
                                 return None;

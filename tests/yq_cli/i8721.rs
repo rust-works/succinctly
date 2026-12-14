@@ -34,6 +34,7 @@ fn test_added_anchor_keys_reach_merging_mappings_8721() -> Result<()> {
             JSON,
             "{\"x\":{\"r\":1,\"w\":4},\"y\":{\"r\":1,\"w\":4,\"i\":2}}\n",
         ),
+        (BASIC, ".x.w = 4 | .y.w", JSON, "4\n"),
         (
             BASIC,
             ".x = {\"r\": 9, \"w\": 4}",
@@ -190,6 +191,37 @@ fn test_added_anchor_keys_reach_merging_mappings_8721() -> Result<()> {
             JSON,
             "{\"base\":{\"m\":1,\"w\":4},\"l\":[{\"m\":1,\"w\":4},{\"m\":1,\"w\":4,\"z\":1},{\"m\":1,\"w\":4,\"z\":1}]}\n",
         ),
+        // `--yaml-fix-merge-anchor-to-spec` multi-anchor addition precedence (earlier source wins).
+        (
+            TWO,
+            ".a.w = 4",
+            SPEC_JSON,
+            "{\"a\":{\"x\":1,\"z\":9,\"w\":4},\"b\":{\"y\":2,\"z\":8},\"item\":{\"x\":1,\"z\":9,\"w\":4,\"y\":2,\"k\":0}}\n",
+        ),
+        (
+            TWO,
+            ".b.w = 4",
+            SPEC_JSON,
+            "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2,\"z\":8,\"w\":4},\"item\":{\"x\":1,\"z\":9,\"y\":2,\"w\":4,\"k\":0}}\n",
+        ),
+        (
+            TWO,
+            ".a.y = 77",
+            SPEC_JSON,
+            "{\"a\":{\"x\":1,\"z\":9,\"y\":77},\"b\":{\"y\":2,\"z\":8},\"item\":{\"x\":1,\"z\":9,\"y\":77,\"k\":0}}\n",
+        ),
+        (
+            TWO,
+            ".b.x = 77",
+            SPEC_JSON,
+            "{\"a\":{\"x\":1,\"z\":9},\"b\":{\"y\":2,\"z\":8,\"x\":77},\"item\":{\"x\":1,\"z\":9,\"y\":2,\"k\":0}}\n",
+        ),
+        (
+            TWO,
+            ".a.w = 4 | .b.w = 5",
+            SPEC_JSON,
+            "{\"a\":{\"x\":1,\"z\":9,\"w\":4},\"b\":{\"y\":2,\"z\":8,\"w\":5},\"item\":{\"x\":1,\"z\":9,\"w\":4,\"y\":2,\"k\":0}}\n",
+        ),
     ] {
         let (stdout, code) = run_yq_stdin(filter, doc, args)?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{filter} on {doc:?}");
@@ -217,6 +249,36 @@ fn test_del_merge_key_drops_unoverridden_merged_keys_8721() -> Result<()> {
         (
             BASIC,
             "del(.y[\"<<\"])",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  i: 2\n",
+        ),
+        (
+            BASIC,
+            "del(.[\"y\"][\"<<\"])",
+            JSON,
+            "{\"x\":{\"r\":1},\"y\":{\"i\":2}}\n",
+        ),
+        (
+            BASIC,
+            "del(.[\"y\"][\"<<\"])",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  i: 2\n",
+        ),
+        (
+            "x: &c\n  r: 1\na:\n  b:\n    <<: *c\n    i: 2\n",
+            "del(.a[\"b\"][\"<<\"])",
+            JSON,
+            "{\"x\":{\"r\":1},\"a\":{\"b\":{\"i\":2}}}\n",
+        ),
+        (
+            BASIC,
+            "del(.. | .[\"<<\"]?)",
+            JSON,
+            "{\"x\":{\"r\":1},\"y\":{\"i\":2}}\n",
+        ),
+        (
+            BASIC,
+            "del(.. | .[\"<<\"]?)",
             &[][..],
             "x: &c\n  r: 1\ny:\n  i: 2\n",
         ),
@@ -657,6 +719,11 @@ fn test_explode_order_soundness_and_v1_declines_expand_cleanly_8721() -> Result<
         ),
         // Anchor replaced by non-mapping cannot be merged on read-back: expand cleanly.
         (BASIC, ".x = 5", "x: &c 5\ny:\n  r: 1\n  i: 2\n"),
+        (
+            BASIC,
+            ".x = [1, 2]",
+            "x: &c\n  - 1\n  - 2\ny:\n  r: 1\n  i: 2\n",
+        ),
         // Replacing `y` wholly with a literal drops its merge record even if values match.
         (
             BASIC,
@@ -681,6 +748,116 @@ fn test_explode_order_soundness_and_v1_declines_expand_cleanly_8721() -> Result<
         // Every expanded output must parse cleanly back with no dangling anchors.
         let (_, back_code) = run_yq_stdin(".", &stdout, JSON)?;
         assert_eq!(back_code, 0, "round-trip parse failed for {stdout:?}");
+    }
+    Ok(())
+}
+
+/// Soundness declines for anchor redeclaration before `<<`, `--sort-keys` overrides sorting before
+/// `"<<"`, metadata writes on merged keys, quoted/`!!str` merge keys, and per-item comments on
+/// sequence `<<:` entries (#8721).
+#[test]
+fn test_soundness_redecl_sort_keys_and_metadata_writes_8721() -> Result<()> {
+    const SORT_OVERRIDE: &str = "x: &c\n  \"1\": 1\n  r: 2\ny:\n  <<: *c\n  \"1\": 999\n  i: 3\n";
+    const SORT_NON_SHADOW: &str = "x: &c\n  r: 2\ny:\n  <<: *c\n  \"1\": 999\n  i: 3\n";
+    const SORT_KEY_REDECL: &str = "x: &c\n  r: 1\ny:\n  <<: *c\n  &c \"1\": 0\n";
+    const STRING_R: &str = "x: &c\n  r: hello\ny:\n  <<: *c\n  i: 2\n";
+    const QUOTED_MERGE: &str = "x: &c\n  r: 1\ny:\n  \"<<\": *c\n  i: 2\n";
+    const STR_TAG_MERGE: &str = "x: &c\n  r: 1\ny:\n  !!str <<: *c\n  i: 2\n";
+    const SEQ_ITEM_COMMENTS: &str =
+        "a: &a\n  x: 1\nb: &b\n  y: 2\nitem:\n  <<:\n    - *a # ca\n    - *b # cb\n  k: 0\n";
+
+    for (doc, filter, args, want_yaml, want_json) in [
+        // Local key before `<<` redeclaring `&c`: decline folding so `*c` does not bind to `a`.
+        (
+            POS,
+            ".y.a anchor = \"c\"",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  a: &c 0\n  r: 1\n  i: 2\n",
+            "{\"x\":{\"r\":1},\"y\":{\"a\":0,\"r\":1,\"i\":2}}\n",
+        ),
+        // Key anchor `&c` moved before `<<` by `--sort-keys`: decline folding.
+        (
+            SORT_KEY_REDECL,
+            ".y.i = 2",
+            &["--sort-keys"][..],
+            "x: &c\n  r: 1\ny:\n  &c \"1\": 0\n  i: 2\n  r: 1\n",
+            "{\"x\":{\"r\":1},\"y\":{\"1\":0,\"i\":2,\"r\":1}}\n",
+        ),
+        // `--sort-keys` in default mode with override key `"1" < "<<"`: decline folding so
+        // `!!merge <<: *c` does not clobber `"1": 999` on read-back.
+        (
+            SORT_OVERRIDE,
+            ".y.i = 4",
+            &["--sort-keys"][..],
+            "x: &c\n  \"1\": 1\n  r: 2\ny:\n  \"1\": 999\n  i: 4\n  r: 2\n",
+            "{\"x\":{\"1\":1,\"r\":2},\"y\":{\"1\":999,\"i\":4,\"r\":2}}\n",
+        ),
+        // `--sort-keys` with a non-shadowed local key `"1" < "<<"` still folds cleanly.
+        (
+            SORT_NON_SHADOW,
+            ".y.i = 4",
+            &["--sort-keys"][..],
+            "x: &c\n  r: 2\ny:\n  \"1\": 999\n  !!merge <<: *c\n  i: 4\n",
+            "{\"x\":{\"r\":2},\"y\":{\"1\":999,\"r\":2,\"i\":4}}\n",
+        ),
+        // Metadata writes on merged keys decline folding so they are never silently discarded.
+        (
+            BASIC,
+            ".y.r line_comment = \"hi\"",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  r: 1 # hi\n  i: 2\n",
+            "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":2}}\n",
+        ),
+        (
+            BASIC,
+            ".y.r tag = \"!custom\"",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  r: !custom 1\n  i: 2\n",
+            "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":2}}\n",
+        ),
+        (
+            STRING_R,
+            ".y.r style = \"single\"",
+            &[][..],
+            "x: &c\n  r: hello\ny:\n  r: 'hello'\n  i: 2\n",
+            "{\"x\":{\"r\":\"hello\"},\"y\":{\"r\":\"hello\",\"i\":2}}\n",
+        ),
+        // Quoted `"<<": *c` and `!!str <<: *c` decline folding rather than rewriting as `!!merge`.
+        (
+            QUOTED_MERGE,
+            ".y.i = 3",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  r: 1\n  i: 3\n",
+            "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":3}}\n",
+        ),
+        (
+            STR_TAG_MERGE,
+            ".y.i = 3",
+            &[][..],
+            "x: &c\n  r: 1\ny:\n  r: 1\n  i: 3\n",
+            "{\"x\":{\"r\":1},\"y\":{\"r\":1,\"i\":3}}\n",
+        ),
+        // Per-item comments on sequence `<<:` decline folding rather than silently dropping them.
+        (
+            SEQ_ITEM_COMMENTS,
+            ".item.k = 1",
+            &[][..],
+            "a: &a\n  x: 1\nb: &b\n  y: 2\nitem:\n  y: 2\n  x: 1\n  k: 1\n",
+            "{\"a\":{\"x\":1},\"b\":{\"y\":2},\"item\":{\"y\":2,\"x\":1,\"k\":1}}\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (want_yaml, 0),
+            "{filter} {args:?} on {doc:?}"
+        );
+        let (back_json, back_code) = run_yq_stdin(".", &stdout, JSON)?;
+        assert_eq!(
+            (back_json.as_str(), back_code),
+            (want_json, 0),
+            "round-trip JSON mismatch for {stdout:?}"
+        );
     }
     Ok(())
 }
