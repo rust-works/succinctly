@@ -9579,11 +9579,10 @@ fn validate_merge_records(
         }
         for path in &mismatched {
             let steps = tree_steps_of(path);
-            let mut has_merge_key = false;
-            if let Some(node) = comment_tree_at_path_mut(comments, &steps) {
+            let has_merge_key = comment_tree_at_path_mut(comments, &steps).is_some_and(|node| {
                 node.meta_mut().clear_merge_record();
-                has_merge_key = is_tree_merge_key(node);
-            }
+                is_tree_merge_key(node)
+            });
             // An expanded mapping that still holds a copied aliased `"<<"` would merge it again on
             // read-back; the printed route splices it out as it does a pre-merge shadow (#8503).
             if has_merge_key
