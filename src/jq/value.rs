@@ -2625,6 +2625,93 @@ pub trait Teardown: Sized {
 /// [`OwnedValue::Object`]'s backing store: [`ObjectMapOf`] over `OwnedValue`.
 pub type ObjectMap = ObjectMapOf<OwnedValue>;
 
+/// Source-document origin and optional presentation node handle carried beside
+/// an owned container ([`ArrayOf`] or [`ObjectMapOf`]) in yq mode (ADR-0030,
+/// #7243).
+///
+/// Stored behind `Option<Rc<NodeSource>>` so containers with no source metadata
+/// (every `jq`-mode value and every freshly synthesized container) pay zero
+/// heap allocation while keeping [`ArrayVec`] at 24 bytes, [`ObjectMap`] at
+/// 16 bytes, and [`OwnedValue`] at 32 bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSource {
+    /// Zero-based document index within the input stream (`di`).
+    pub doc_index: u32,
+    /// Zero-based file index across input files (`fi`).
+    pub file_index: u32,
+    /// Optional node index inside the source document's presentation arena
+    /// (populated by presentation propagation; `None` for origin-only
+    /// metadata).
+    pub node: Option<core::num::NonZeroU32>,
+}
+
+impl NodeSource {
+    /// Creates an origin-only source handle for document `doc_index` in file
+    /// `file_index`, with no presentation node attached.
+    #[inline]
+    pub const fn origin(doc_index: u32, file_index: u32) -> Self {
+        Self {
+            doc_index,
+            file_index,
+            node: None,
+        }
+    }
+
+    /// Attaches a presentation arena `node` handle and returns the updated
+    /// source metadata.
+    #[inline]
+    pub const fn with_node(mut self, node: core::num::NonZeroU32) -> Self {
+        self.node = Some(node);
+        self
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn array_len_overflow() -> ! {
+    panic!("array length exceeds u32::MAX");
+}
+
+#[inline]
+#[track_caller]
+fn checked_array_u32(n: usize) -> u32 {
+    match u32::try_from(n) {
+        Ok(v) => v,
+        Err(_) => array_len_overflow(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_source_cold(src: &mut Option<alloc::rc::Rc<NodeSource>>) {
+    *src = None;
+}
+
+#[cold]
+#[inline(never)]
+fn drop_rc_source_cold(src: alloc::rc::Rc<NodeSource>) {
+    drop(src);
+}
+
+#[inline]
+fn clear_source_opt(src: &mut Option<alloc::rc::Rc<NodeSource>>) {
+    if src.is_some() {
+        drop_source_cold(src);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clone_source_cold(src: &alloc::rc::Rc<NodeSource>) -> alloc::rc::Rc<NodeSource> {
+    alloc::rc::Rc::clone(src)
+}
+
+#[inline]
+fn clone_source_opt(src: &Option<alloc::rc::Rc<NodeSource>>) -> Option<alloc::rc::Rc<NodeSource>> {
+    src.as_ref().map(clone_source_cold)
+}
+
 /// The backing store for an array-valued enum arm: a window over a `Vec<V>`
 /// held behind a single refcounted pointer (#2999, #6659), the array twin of
 /// [`ObjectMapOf`].
@@ -2668,16 +2755,26 @@ pub type ObjectMap = ObjectMapOf<OwnedValue>;
 pub struct ArrayOf<V: Teardown> {
     inner: ArrayInnerOf<V>,
     /// Index in `inner` of the window's first element.
-    start: usize,
-    /// How many elements the window holds.
+    ///
+    /// Bounded below [`JQ_SLICE_OFFSET_LIMIT`] (65,536), so `u32` always holds
+    /// it; narrowing `start` and `len` from `usize` to `u32` frees one word in
+    /// the 24-byte handle for `src` (ADR-0030, #7243).
+    start: u32,
+    /// How many elements the window holds (at most `u32::MAX`, matching
+    /// [`FieldMap`]'s `u32` field-index ceiling).
     ///
     /// Invariant, on which [`Deref`]'s unchecked slice relies:
-    /// `start + len <= inner.len()`. Everything that changes `inner`'s
-    /// length zeroes the window first and sets it again after, so neither a
-    /// destructor that panics part-way through a `truncate` or `drain` nor a
-    /// [`make_vec`](Self::make_vec) guard leaked with `mem::forget` can
-    /// leave a dangling window: at worst an empty one.
-    len: usize,
+    /// `start as usize + len as usize <= inner.len()`. Everything that changes
+    /// `inner`'s length zeroes the window first and sets it again after, so
+    /// neither a destructor that panics part-way through a `truncate` or
+    /// `drain` nor a [`make_vec`](Self::make_vec) guard leaked with
+    /// `mem::forget` can leave a dangling window: at worst an empty one.
+    len: u32,
+    /// Optional source-document origin and presentation node handle carried
+    /// beside this array in yq mode (ADR-0030, #7243). Always `None` in `jq`
+    /// mode. Held in `ManuallyDrop` and released via a cold helper in `Drop`
+    /// so `OwnedValue`'s drop glue inlines no `Rc` bookkeeping (#5868).
+    src: ManuallyDrop<Option<alloc::rc::Rc<NodeSource>>>,
 }
 
 /// [`OwnedValue::Array`]'s backing store: [`ArrayOf`] over `OwnedValue`.
@@ -2740,12 +2837,14 @@ impl<V: Teardown> ArrayOf<V> {
 
     /// The whole of `block` as a window.
     #[inline]
+    #[track_caller]
     fn from_block(block: array_block::Block<V>) -> Self {
-        let len = block.len();
+        let len = checked_array_u32(block.len());
         Self {
             inner: ManuallyDrop::new(block),
             start: 0,
             len,
+            src: ManuallyDrop::new(None),
         }
     }
 
@@ -2766,13 +2865,59 @@ impl<V: Teardown> ArrayOf<V> {
 
     /// Take this handle's block out of a wrapper whose `Drop` will not run.
     #[inline]
-    #[allow(unsafe_code)] // moves the one non-`Copy` field out of a `ManuallyDrop` wrapper
+    #[allow(unsafe_code)] // moves the non-`Copy` fields out of a wrapper that has a `Drop`
     fn into_block(self) -> (array_block::Block<V>, core::ops::Range<usize>) {
         let this = ManuallyDrop::new(self);
-        let window = this.start..this.start + this.len;
-        // SAFETY: `this` is never dropped, so the handle is read out (and
-        // released by its new owner) exactly once.
-        (unsafe { core::ptr::read(&*this.inner) }, window)
+        let start = this.start as usize;
+        let window = start..start + this.len as usize;
+        // Named exhaustively so a field added later is a compile error here
+        // rather than a leak in every by-value conversion.
+        let Self {
+            inner,
+            start: _,
+            len: _,
+            src,
+        } = &*this;
+        // SAFETY: `this` is never dropped and never used again, so each field
+        // is read out once (`src` is released here) while the wrapper's `Drop`
+        // cannot run.
+        let (block, src) = unsafe { (core::ptr::read(&**inner), core::ptr::read(&**src)) };
+        if let Some(rc) = src {
+            drop_rc_source_cold(rc);
+        }
+        (block, window)
+    }
+
+    /// Returns the source-document origin and optional presentation node handle
+    /// attached to this array, if any (ADR-0030, #7243).
+    #[inline]
+    pub fn source(&self) -> Option<&NodeSource> {
+        self.src.as_deref()
+    }
+
+    /// Returns the shared `Rc` to this array's source handle, if any.
+    #[inline]
+    pub fn source_rc(&self) -> Option<&alloc::rc::Rc<NodeSource>> {
+        self.src.as_ref()
+    }
+
+    /// Attaches `src` to this array, replacing any previous source handle.
+    #[inline]
+    pub fn set_source(&mut self, src: alloc::rc::Rc<NodeSource>) {
+        *self.src = Some(src);
+    }
+
+    /// Attaches `src` to this array and returns it.
+    #[inline]
+    pub fn with_source(mut self, src: alloc::rc::Rc<NodeSource>) -> Self {
+        *self.src = Some(src);
+        self
+    }
+
+    /// Drops any source handle attached to this array.
+    #[inline]
+    pub fn clear_source(&mut self) {
+        clear_source_opt(&mut self.src);
     }
 
     /// Whether `self` and `other` are two handles on the *same* node --
@@ -2788,7 +2933,8 @@ impl<V: Teardown> ArrayOf<V> {
     /// Sound as an identity test precisely because a write through either
     /// handle copies first ([`DerefMut`], [`make_vec`](Self::make_vec)):
     /// while the answer is `true`, neither handle has been written through
-    /// since they were split.
+    /// since they were split. Source handles (ADR-0030) are metadata, not
+    /// storage identity, and are ignored here.
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         self.inner.ptr_eq(&other.inner) && self.start == other.start && self.len == other.len
@@ -2806,7 +2952,7 @@ impl<V: Teardown> ArrayOf<V> {
     /// several parents can count it once (#7946).
     #[inline]
     pub(crate) fn storage_key(&self) -> (usize, usize, usize) {
-        (self.inner.addr(), self.start, self.len)
+        (self.inner.addr(), self.start as usize, self.len as usize)
     }
 
     /// How many handles share this storage, this one included.
@@ -2815,13 +2961,25 @@ impl<V: Teardown> ArrayOf<V> {
         self.inner.strong_count()
     }
 
-    /// The storage and the window, if this handle owns the storage alone.
+    /// The storage, the window, and the source slot, if this handle owns the
+    /// storage alone.
     #[inline]
+    #[allow(clippy::type_complexity)] // STYLE-0004: internal borrow-split tuple for unique ArrayOf fields
     fn unique_parts(
         &mut self,
-    ) -> Option<(array_block::UniqueBlock<'_, V>, &mut usize, &mut usize)> {
-        let Self { inner, start, len } = self;
-        inner.get_mut().map(|vec| (vec, start, len))
+    ) -> Option<(
+        array_block::UniqueBlock<'_, V>,
+        &mut u32,
+        &mut u32,
+        &mut Option<alloc::rc::Rc<NodeSource>>,
+    )> {
+        let Self {
+            inner,
+            start,
+            len,
+            src,
+        } = self;
+        inner.get_mut().map(|vec| (vec, start, len, &mut **src))
     }
 
     /// Take one step of iterative teardown (#5782, #8129): drop scalars,
@@ -2830,12 +2988,13 @@ impl<V: Teardown> ArrayOf<V> {
     /// allocation). Elements outside the window are this storage's too, and
     /// are taken apart with the rest.
     fn teardown_step(&mut self, parent: &mut Option<V>) -> TeardownStep<V> {
-        let Some((mut vec, start, len)) = self.unique_parts() else {
+        let Some((mut vec, start, len, src)) = self.unique_parts() else {
             return TeardownStep::Done;
         };
         // Zeroed first: a child's release can run a destructor.
         *start = 0;
         *len = 0;
+        clear_source_opt(src);
         while let Some(child) = vec.pop() {
             if !child.is_unique_container() {
                 continue;
@@ -2858,7 +3017,7 @@ impl<V: Teardown> ArrayOf<V> {
 
     /// Pop the parent link stored in this array by [`teardown_step`](Self::teardown_step).
     fn teardown_pop_parent(&mut self) -> Option<V> {
-        let (mut vec, _, _) = self.unique_parts()?;
+        let (mut vec, _, _, _) = self.unique_parts()?;
         vec.pop()
     }
 }
@@ -2875,25 +3034,29 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     /// - any other range is a view on the same storage: a refcount bump.
     ///
     /// The elements are shared either way; only the copy's spine is new.
+    /// A whole-window slice keeps any attached [`NodeSource`]; a proper
+    /// sub-range or empty slice drops it because the slice is no longer the
+    /// same node (ADR-0030 Q5).
     #[must_use]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn slice(&self, range: core::ops::Range<usize>) -> Self {
         // A hard check: the window this builds is read unchecked.
-        assert_window_range(&range, self.len);
+        assert_window_range(&range, self.len as usize);
         if range.start == range.end {
             return Self::new();
         }
-        if range.start == 0 && range.end == self.len {
+        if range.start == 0 && range.end == self.len as usize {
             return self.clone();
         }
-        let start = self.start + range.start;
+        let start = self.start as usize + range.start;
         if start >= JQ_SLICE_OFFSET_LIMIT {
             return Self::from_slice(&self[range]);
         }
         Self {
             inner: ManuallyDrop::new(array_block::Block::clone(&self.inner)),
-            start,
-            len: range.end - range.start,
+            start: start as u32,
+            len: (range.end - range.start) as u32,
+            src: ManuallyDrop::new(None),
         }
     }
 
@@ -2921,11 +3084,11 @@ impl<V: Teardown + Clone> ArrayOf<V> {
         outer: core::ops::Range<usize>,
         inner: core::ops::Range<usize>,
     ) -> Self {
-        assert_window_range(&outer, self.len);
+        assert_window_range(&outer, self.len as usize);
         assert_window_range(&inner, outer.end - outer.start);
         let viewed = outer.start == outer.end
-            || (outer.start == 0 && outer.end == self.len)
-            || self.start + outer.start < JQ_SLICE_OFFSET_LIMIT;
+            || (outer.start == 0 && outer.end == self.len as usize)
+            || self.start as usize + outer.start < JQ_SLICE_OFFSET_LIMIT;
         if viewed {
             return self.slice(outer).slice(inner);
         }
@@ -2954,20 +3117,25 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     /// If `range` is not within the window (`start <= end <= len`).
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn cut(&mut self, range: core::ops::Range<usize>) {
-        assert_window_range(&range, self.len);
+        let cur_len = self.len as usize;
+        assert_window_range(&range, cur_len);
         if range.start == range.end {
             *self = Self::new();
             return;
         }
-        let Some((mut vec, start, len)) = self.unique_parts() else {
+        let whole_window = range.start == 0 && range.end == cur_len;
+        let Some((mut vec, start, len, src)) = self.unique_parts() else {
             *self = self.slice(range);
             return;
         };
-        let new_start = *start + range.start;
+        let new_start = *start as usize + range.start;
         let new_len = range.end - range.start;
         // Zeroed while elements are dropped (see `len`'s invariant).
         *start = 0;
         *len = 0;
+        if !whole_window {
+            clear_source_opt(src);
+        }
         vec.truncate(new_start + new_len);
         if new_start >= JQ_SLICE_OFFSET_LIMIT {
             vec.drain(0..new_start);
@@ -2975,9 +3143,9 @@ impl<V: Teardown + Clone> ArrayOf<V> {
                 vec.shrink_to_fit();
             }
         } else {
-            *start = new_start;
+            *start = new_start as u32;
         }
-        *len = new_len;
+        *len = new_len as u32;
     }
 
     /// Append `value` to the window, in place when this handle owns its
@@ -2988,13 +3156,17 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn push(&mut self, value: V) {
-        if let Some((mut vec, start, len)) = self.unique_parts() {
-            let end = *start + *len;
+        if let Some((mut vec, start, len, src)) = self.unique_parts() {
+            let Some(next_len) = len.checked_add(1) else {
+                array_len_overflow();
+            };
+            let end = *start as usize + *len as usize;
             if end < vec.len() {
                 vec.truncate(end);
             }
+            clear_source_opt(src);
             vec.push(value);
-            *len += 1;
+            *len = next_len;
             return;
         }
         self.extend(core::iter::once(value));
@@ -3010,11 +3182,17 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn make_vec(&mut self) -> ArrayVecMut<'_, V> {
         self.own_storage();
-        let Self { inner, start, len } = self;
+        let Self {
+            inner,
+            start,
+            len,
+            src,
+        } = self;
+        clear_source_opt(src);
         let mut vec = inner
             .get_mut()
             .expect("own_storage leaves this handle unique");
-        let window = *start..*start + *len;
+        let window = *start as usize..*start as usize + *len as usize;
         // Zeroed before any element is dropped, and while the `Vec` is lent
         // out (see `len`'s invariant).
         *start = 0;
@@ -3049,13 +3227,15 @@ impl<V: Teardown + Clone> ArrayOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn into_vec(mut self) -> Vec<V> {
-        let window = self.start..self.start + self.len;
-        let Some((mut vec, start, len)) = self.unique_parts() else {
+        let start_idx = self.start as usize;
+        let window = start_idx..start_idx + self.len as usize;
+        let Some((mut vec, start, len, src)) = self.unique_parts() else {
             note_forced_copy!(ArrayUnwrap);
             return self[..].to_vec();
         };
         *start = 0;
         *len = 0;
+        clear_source_opt(src);
         if window.start > 0 || window.end < vec.len() {
             vec.truncate(window.end);
             vec.drain(0..window.start);
@@ -3075,7 +3255,7 @@ impl<V: Teardown + Clone> ArrayOf<V> {
 /// puts the array's length back into the window.
 pub struct ArrayVecMut<'a, V> {
     vec: array_block::UniqueBlock<'a, V>,
-    len: &'a mut usize,
+    len: &'a mut u32,
 }
 
 /// A `RangeBounds` over `len` elements as a `Range`, checked as `Vec`'s
@@ -3267,7 +3447,7 @@ impl<V: core::fmt::Debug> core::fmt::Debug for ArrayVecMut<'_, V> {
 impl<V> Drop for ArrayVecMut<'_, V> {
     #[inline]
     fn drop(&mut self) {
-        *self.len = self.vec.len();
+        *self.len = checked_array_u32(self.vec.len());
     }
 }
 
@@ -3292,6 +3472,7 @@ impl<V: Teardown + Clone> Clone for ArrayOf<V> {
             inner: self.inner.clone(),
             start: self.start,
             len: self.len,
+            src: ManuallyDrop::new(clone_source_opt(&self.src)),
         }
     }
 }
@@ -3321,14 +3502,12 @@ impl<V: Teardown> Deref for ArrayOf<V> {
     #[inline]
     #[allow(unsafe_code)] // the window's bounds check, on every array read (#6659)
     fn deref(&self) -> &[V] {
+        let start = self.start as usize;
+        let len = self.len as usize;
         // SAFETY: `start + len <= inner.len()` is the window's invariant
         // (see `len`): every change to the storage's length restores it
         // before the window can be read again.
-        unsafe {
-            self.inner
-                .as_slice()
-                .get_unchecked(self.start..self.start + self.len)
-        }
+        unsafe { self.inner.as_slice().get_unchecked(start..start + len) }
     }
 }
 
@@ -3343,7 +3522,8 @@ impl<V: Teardown + Clone> DerefMut for ArrayOf<V> {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     fn deref_mut(&mut self) -> &mut [V] {
         self.own_storage();
-        let (start, len) = (self.start, self.len);
+        clear_source_opt(&mut self.src);
+        let (start, len) = (self.start as usize, self.len as usize);
         let vec = self
             .inner
             .get_mut()
@@ -3387,8 +3567,9 @@ impl<V: Teardown + Clone> From<ArrayOf<V>> for Vec<V> {
 /// drop, scalars included, and left `drop_slow` as a second call (#5868).
 impl<V: Teardown> Drop for ArrayOf<V> {
     #[inline]
-    #[allow(unsafe_code)] // releases the `ManuallyDrop` field, once (#5868)
+    #[allow(unsafe_code)] // releases the `ManuallyDrop` fields, once (#5868)
     fn drop(&mut self) {
+        clear_source_opt(&mut self.src);
         // Releasing the last handle (no `Weak` is ever made) drops the
         // elements: the only release that can recurse.
         if V::ITERATIVE && self.inner.strong_count() == 1 && !self.inner.is_empty() {
@@ -3482,7 +3663,7 @@ impl<V: Teardown> ArrayOf<V> {
     #[cold]
     #[inline(never)]
     fn tear_down_cold(&mut self) {
-        if let Some((mut vec, start, len)) = self.unique_parts() {
+        if let Some((mut vec, start, len, _)) = self.unique_parts() {
             *start = 0;
             *len = 0;
             while let Some(child) = vec.pop() {
@@ -3579,17 +3760,23 @@ impl<V: Teardown + Clone> Extend<V> for ArrayOf<V> {
         // unshared view): a loop that peels the front and pushes the back
         // never compacts the head, which `make_vec` would on every round.
         self.own_storage();
-        let Self { inner, start, len } = self;
+        let Self {
+            inner,
+            start,
+            len,
+            src,
+        } = self;
+        clear_source_opt(src);
         let mut vec = inner
             .get_mut()
             .expect("own_storage leaves this handle unique");
-        let (offset, kept) = (*start, *len);
+        let (offset, kept) = (*start as usize, *len as usize);
         // Zeroed while the tail past the window is dropped and while `iter`
         // runs (see `len`'s invariant); `offset <= vec.len()` throughout.
         *len = 0;
         vec.truncate(offset + kept);
         vec.extend(iter);
-        *len = vec.len() - offset;
+        *len = checked_array_u32(vec.len() - offset);
     }
 }
 
@@ -4228,7 +4415,10 @@ impl Clone for SharableLiteral {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<SharableLiteral>() == 16);
+    assert!(core::mem::size_of::<ArrayVec>() == 24);
+    assert!(core::mem::size_of::<ObjectMap>() == 16);
     assert!(core::mem::size_of::<OwnedValue>() == 32);
+    assert!(core::mem::size_of::<NodeSource>() == 12);
 };
 
 impl SharableLiteral {
@@ -5395,6 +5585,66 @@ impl OwnedValue {
         match self {
             Self::String(s) => Some(s),
             _ => None,
+        }
+    }
+
+    /// Returns the source-document origin and optional presentation node handle
+    /// carried beside a container value (`Array` or `Object`), or `None` for
+    /// scalars and containers with no source handle (ADR-0030, #7243).
+    #[inline]
+    pub fn source(&self) -> Option<&NodeSource> {
+        match self {
+            Self::Array(arr) => arr.source(),
+            Self::Object(obj) => obj.source(),
+            _ => None,
+        }
+    }
+
+    /// Returns the shared `Rc` to the source handle carried beside a container
+    /// value, if any.
+    #[inline]
+    pub fn source_rc(&self) -> Option<&alloc::rc::Rc<NodeSource>> {
+        match self {
+            Self::Array(arr) => arr.source_rc(),
+            Self::Object(obj) => obj.source_rc(),
+            _ => None,
+        }
+    }
+
+    /// Attaches `src` to this value if it is a container (`Array` or `Object`),
+    /// returning `true`; scalars carry no inline source handle (ADR-0030) and
+    /// return `false`.
+    #[inline]
+    pub fn set_source(&mut self, src: alloc::rc::Rc<NodeSource>) -> bool {
+        match self {
+            Self::Array(arr) => {
+                arr.set_source(src);
+                true
+            }
+            Self::Object(obj) => {
+                obj.set_source(src);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Attaches `src` to a container value and returns `self` (no-op on
+    /// scalars).
+    #[inline]
+    pub fn with_source(mut self, src: alloc::rc::Rc<NodeSource>) -> Self {
+        let _ = self.set_source(src);
+        self
+    }
+
+    /// Clears any source handle carried beside this container value (no-op on
+    /// scalars).
+    #[inline]
+    pub fn clear_source(&mut self) {
+        match self {
+            Self::Array(arr) => arr.clear_source(),
+            Self::Object(obj) => obj.clear_source(),
+            _ => {}
         }
     }
 
@@ -15146,8 +15396,8 @@ mod array_window_tests_6659 {
                 a.cut(1..a.len());
                 // Never more than jq's 16-bit offset of cut-off elements kept alive, and the tail
                 // past the window is dropped at once.
-                assert!(a.start < JQ_SLICE_OFFSET_LIMIT);
-                assert_eq!(a.inner.len(), a.start + a.len());
+                assert!((a.start as usize) < JQ_SLICE_OFFSET_LIMIT);
+                assert_eq!(a.inner.len(), a.start as usize + a.len());
                 if a.start == 0 {
                     compactions += 1;
                 }
@@ -15161,7 +15411,7 @@ mod array_window_tests_6659 {
         // One compaction, where jq's offset reached 65,536 and `jvp_array_slice` copied; after
         // it the offset counts from 0 again, as the copy's does.
         assert_eq!(compactions, 1);
-        assert_eq!(a.start, len as usize - 10 - JQ_SLICE_OFFSET_LIMIT);
+        assert_eq!(a.start as usize, len as usize - 10 - JQ_SLICE_OFFSET_LIMIT);
         // Cutting to nothing gives a fresh `[]`.
         a.cut(3..3);
         assert!(a.is_empty() && a.inner.is_empty());
@@ -15346,7 +15596,7 @@ mod array_window_tests_6659 {
             lent.make_vec().truncate(2);
         }));
         assert!(caught.is_err());
-        assert!(lent.start + lent.len() <= lent.inner.len());
+        assert!(lent.start as usize + lent.len() <= lent.inner.len());
         // Defuse what is left before it drops. `cut`'s bomb went off in its own `truncate`, and
         // what is left of its storage (elements 0..4) holds none.
         for bomb in lent.make_vec().iter_mut() {
@@ -15455,5 +15705,244 @@ mod spelled_scalar_tests_2802 {
                 );
             }
         }
+    }
+}
+
+/// Carrier 2a container layout and [`NodeSource`] lifecycle tests (ADR-0030, #7243).
+#[cfg(test)]
+mod carrier_2a_tests_7243 {
+    use super::*;
+    use alloc::rc::Rc;
+    use alloc::vec;
+    use core::num::NonZeroU32;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn container_and_value_sizes_are_pinned_for_carrier_2a() {
+        assert_eq!(core::mem::size_of::<ArrayOf<OwnedValue>>(), 24);
+        assert_eq!(core::mem::size_of::<ObjectMapOf<OwnedValue>>(), 16);
+        assert_eq!(core::mem::size_of::<OwnedValue>(), 32);
+        assert_eq!(core::mem::size_of::<NodeSource>(), 12);
+        assert_eq!(core::mem::size_of::<Option<Rc<NodeSource>>>(), 8);
+    }
+
+    #[test]
+    fn array_source_clone_equality_identity_and_debug() {
+        let node = NonZeroU32::new(7).expect("7 is non-zero");
+        let src_a = Rc::new(NodeSource::origin(1, 0).with_node(node));
+        let src_b = Rc::new(NodeSource::origin(3, 2));
+
+        let plain = ArrayVec::from(vec![OwnedValue::Int(1), OwnedValue::Int(2)]);
+        assert!(plain.source().is_none());
+
+        let sourced = plain.clone().with_source(Rc::clone(&src_a));
+        assert_eq!(sourced.source(), Some(&*src_a));
+        assert_eq!(sourced.source().unwrap().doc_index, 1);
+        assert_eq!(sourced.source().unwrap().file_index, 0);
+        assert_eq!(sourced.source().unwrap().node, Some(node));
+
+        // Equality, storage identity (`ptr_eq` / `storage_key`), and `Debug` ignore `src`.
+        assert_eq!(sourced, plain);
+        assert!(sourced.ptr_eq(&plain));
+        assert_eq!(sourced.storage_key(), plain.storage_key());
+        assert_eq!(alloc::format!("{sourced:?}"), alloc::format!("{plain:?}"));
+
+        // Cloning shares the `Rc<NodeSource>`, and replacing/clearing on one handle leaves the other untouched.
+        let mut copy = sourced.clone();
+        assert!(Rc::ptr_eq(
+            sourced.source_rc().unwrap(),
+            copy.source_rc().unwrap()
+        ));
+        copy.set_source(Rc::clone(&src_b));
+        assert_eq!(sourced.source(), Some(&*src_a));
+        assert_eq!(copy.source(), Some(&*src_b));
+        copy.clear_source();
+        assert!(copy.source().is_none());
+        assert_eq!(sourced.source(), Some(&*src_a));
+
+        drop(copy);
+        drop(sourced);
+        assert_eq!(Rc::strong_count(&src_a), 1);
+        assert_eq!(Rc::strong_count(&src_b), 1);
+    }
+
+    #[test]
+    fn array_slice_cut_and_cow_mutations_propagate_or_invalidate_source() {
+        let src = Rc::new(NodeSource::origin(2, 1));
+        let build = || {
+            ArrayVec::from(vec![
+                OwnedValue::Int(10),
+                OwnedValue::Int(20),
+                OwnedValue::Int(30),
+                OwnedValue::Int(40),
+            ])
+            .with_source(Rc::clone(&src))
+        };
+
+        // Whole-window slice keeps `src`; proper sub-slice and empty slice drop it.
+        let a = build();
+        assert_eq!(a.slice(0..4).source(), Some(&*src));
+        assert!(a.slice(1..3).source().is_none());
+        assert!(a.slice(2..2).source().is_none());
+        drop(a);
+
+        // Whole-window cut keeps `src`; proper sub-cut and empty cut drop it.
+        let mut a = build();
+        a.cut(0..4);
+        assert_eq!(a.source(), Some(&*src));
+        a.cut(1..3);
+        assert!(a.source().is_none());
+        let mut a = build();
+        a.cut(2..2);
+        assert!(a.source().is_none());
+
+        // `DerefMut` clears `src` on both unique and shared handles; cloned handle keeps its `src`.
+        let mut unique = build();
+        unique[0] = OwnedValue::Int(99);
+        assert!(unique.source().is_none());
+
+        let orig = build();
+        let mut shared = orig.clone();
+        shared[0] = OwnedValue::Int(99);
+        assert!(shared.source().is_none());
+        assert_eq!(orig.source(), Some(&*src));
+
+        // `make_vec`, `push`, and `extend` clear `src` on unique and shared handles.
+        let mut a = build();
+        a.make_vec().push(OwnedValue::Int(50));
+        assert!(a.source().is_none());
+
+        let mut a = build();
+        a.push(OwnedValue::Int(50));
+        assert!(a.source().is_none());
+
+        let mut a = build();
+        a.extend([OwnedValue::Int(50)]);
+        assert!(a.source().is_none());
+
+        let mut a = orig.clone();
+        a.push(OwnedValue::Int(50));
+        assert!(a.source().is_none());
+        assert_eq!(orig.source(), Some(&*src));
+
+        // By-value conversions release `Rc<NodeSource>` cleanly with zero leaks.
+        drop(orig);
+        drop(shared);
+        drop(build().into_vec());
+        drop(build().into_iter().collect::<Vec<_>>());
+        let keep = build();
+        drop(keep.clone().into_vec());
+        drop(keep.clone().into_iter().collect::<Vec<_>>());
+        drop(keep);
+        assert_eq!(
+            Rc::strong_count(&src),
+            1,
+            "all ArrayOf drops and conversions must release Rc<NodeSource>"
+        );
+    }
+
+    #[test]
+    fn owned_value_source_accessors_work_on_containers_and_ignore_scalars() {
+        let src = Rc::new(NodeSource::origin(7, 3));
+
+        let mut arr = OwnedValue::array_from(vec![OwnedValue::Int(1)]);
+        assert!(arr.set_source(Rc::clone(&src)));
+        assert_eq!(arr.source(), Some(&*src));
+        assert!(Rc::ptr_eq(arr.source_rc().unwrap(), &src));
+        arr.clear_source();
+        assert!(arr.source().is_none());
+
+        let obj = OwnedValue::object_from(IndexMap::from([("k".into(), OwnedValue::Int(1))]))
+            .with_source(Rc::clone(&src));
+        assert_eq!(obj.source(), Some(&*src));
+        assert_eq!(
+            obj,
+            OwnedValue::object_from(IndexMap::from([("k".into(), OwnedValue::Int(1))]))
+        );
+        drop(obj);
+
+        let scalars = [
+            OwnedValue::Null,
+            OwnedValue::Bool(true),
+            OwnedValue::Int(42),
+            OwnedValue::Float(1.5),
+            OwnedValue::string("hi"),
+            OwnedValue::NumberLiteral(NumberRepr::Int(1), "1".into()),
+            OwnedValue::SpelledScalar(ScalarKind::Null, "~".into()),
+        ];
+        for mut scalar in scalars {
+            assert!(scalar.source().is_none());
+            assert!(!scalar.set_source(Rc::clone(&src)));
+            assert!(scalar.source().is_none());
+            let mut scalar = scalar.with_source(Rc::clone(&src));
+            assert!(scalar.source().is_none());
+            scalar.clear_source();
+            assert!(scalar.source().is_none());
+        }
+        assert_eq!(Rc::strong_count(&src), 1);
+    }
+
+    #[test]
+    fn deep_sourced_containers_tear_down_without_leaking_source_rc() {
+        let src = Rc::new(NodeSource::origin(0, 0));
+
+        let mut deep_arr = OwnedValue::Null;
+        for _ in 0..1_000 {
+            deep_arr = OwnedValue::array_from(vec![deep_arr]).with_source(Rc::clone(&src));
+        }
+        drop(deep_arr);
+        assert_eq!(Rc::strong_count(&src), 1);
+
+        let mut deep_obj = OwnedValue::Null;
+        for _ in 0..1_000 {
+            let mut map = ObjectMap::new();
+            map.insert("a".into(), deep_obj);
+            map.push_occurrence("a".into(), OwnedValue::Int(1));
+            map.set_source(Rc::clone(&src));
+            deep_obj = OwnedValue::Object(map);
+        }
+        drop(deep_obj);
+        assert_eq!(Rc::strong_count(&src), 1);
+
+        let mut deep_obj_src_only = OwnedValue::Null;
+        for _ in 0..1_000 {
+            let mut map = ObjectMap::new();
+            map.insert("a".into(), deep_obj_src_only);
+            map.set_source(Rc::clone(&src));
+            deep_obj_src_only = OwnedValue::Object(map);
+        }
+        drop(deep_obj_src_only);
+        assert_eq!(Rc::strong_count(&src), 1);
+
+        // Branching combs past `drop_depth::LIMIT` (256) so iterative teardown
+        // exercises `TeardownStep::Descend` and `teardown_pop_parent` clearing
+        // `self.extra = None` as well as `TeardownStep::Tail`.
+        let mut branching_obj = OwnedValue::Null;
+        for _ in 0..350 {
+            let mut map = ObjectMap::new();
+            map.insert(
+                "a".into(),
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]).with_source(Rc::clone(&src)),
+            );
+            map.push_occurrence("a".into(), branching_obj);
+            map.push_occurrence(
+                "a".into(),
+                OwnedValue::array_from(vec![OwnedValue::Int(2)]).with_source(Rc::clone(&src)),
+            );
+            map.set_source(Rc::clone(&src));
+            branching_obj = OwnedValue::Object(map);
+        }
+        drop(branching_obj);
+        assert_eq!(Rc::strong_count(&src), 1);
+
+        let mut branching_arr = OwnedValue::Null;
+        for _ in 0..350 {
+            let leaf =
+                OwnedValue::array_from(vec![OwnedValue::Int(1)]).with_source(Rc::clone(&src));
+            branching_arr =
+                OwnedValue::array_from(vec![leaf, branching_arr]).with_source(Rc::clone(&src));
+        }
+        drop(branching_arr);
+        assert_eq!(Rc::strong_count(&src), 1);
     }
 }

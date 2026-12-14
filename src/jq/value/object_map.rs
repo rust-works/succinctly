@@ -23,8 +23,9 @@
 //!   `JqValue` against those very chunk sizes). The map is an `IndexMap`'s
 //!   semantics in a plain field list, hash-indexed only past
 //!   [`SMALL_FIELDS`](super::field_map::SMALL_FIELDS) fields (#7260).
-//! - `shadows` is `None` unless some key repeats (I2). When it is `Some`, it
-//!   lists every entry in document order, so the full view
+//! - `extra` is `None` unless some key repeats (ADR-0027 shadows) or a yq
+//!   source handle is attached (ADR-0030, #7243) (I2). When shadows are
+//!   present, they list every entry in document order, so the full view
 //!   ([`ObjectMapOf::occurrences`]) is recoverable.
 //!
 //! The second pointer lives in the handle, not in the map's heap block, on
@@ -36,13 +37,16 @@
 //! Invariants, kept by every method here:
 //!
 //! - **I1.** `map` is the collapsed view described above.
-//! - **I2.** `shadows.is_none()` exactly when no key repeats.
+//! - **I2.** `extra.is_none()` exactly when no key repeats and no source
+//!   handle is attached; whenever `extra` holds shadows, at least one key
+//!   repeats.
 //! - **I3.** A shadow is created ([`ObjectMapOf::push_occurrence`]), removed
 //!   with its key, or dropped wholesale ([`ObjectMapOf::collapse`]). The one
 //!   method that writes through to a shadow is
 //!   [`ObjectMapOf::first_occurrence_mut`], which exists for yq's `+`.
-//! - **I4.** Nothing in `jq` mode creates a shadow: the producers that do are
-//!   gated on the evaluation mode, so a consumer needs no mode check.
+//! - **I4.** Nothing in `jq` mode creates a shadow or attaches a source
+//!   handle: the producers that do are gated on the evaluation mode, so a
+//!   consumer needs no mode check.
 //!
 //! # How the existing call sites stay correct
 //!
@@ -91,7 +95,7 @@ use core::ops::{Deref, DerefMut};
 use indexmap::IndexMap;
 
 use super::field_map::{self, FieldMap};
-use super::{SharableString, Teardown};
+use super::{NodeSource, SharableString, Teardown};
 
 /// Records a forced copy for [`share_stats`](crate::jq::share_stats), in the
 /// builds that read it.
@@ -142,16 +146,44 @@ pub struct ObjectMapOf<V: Teardown> {
     /// which drops every value -- runs inside a level of `drop_depth`'s count
     /// (#5868).
     map: ManuallyDrop<ObjectMapInnerOf<V>>,
-    /// Every repeated key's earlier entries, or `None` when no key repeats
-    /// (I2).
-    shadows: Option<ShadowsInnerOf<V>>,
+    /// Optional yq-only side data: repeated-key shadows (ADR-0027) and/or a
+    /// source-document handle (ADR-0030, #7243). `None` whenever neither is
+    /// present (I2), so `jq` mode and plain objects allocate nothing and stay
+    /// two pointers wide (16 B on 64-bit).
+    extra: Option<ExtraInnerOf<V>>,
 }
 
 /// [`ObjectMapOf`]'s map: refcounted.
 type ObjectMapInnerOf<V> = Rc<FieldMap<V>>;
 
-/// [`ObjectMapOf`]'s side list: refcounted.
+/// [`ObjectMapOf`]'s repeated-key side list: refcounted.
 type ShadowsInnerOf<V> = Rc<Shadows<V>>;
+
+/// [`ObjectMapOf`]'s optional side data: refcounted.
+type ExtraInnerOf<V> = Rc<ObjectExtra<V>>;
+
+/// Optional yq-only side data carried beside [`ObjectMapOf`]'s collapsed
+/// [`FieldMap`]: repeated-key shadows (ADR-0027) and/or a source-document
+/// handle (ADR-0030, #7243).
+///
+/// Storing `shadows` behind its own `Rc` keeps `ObjectExtra::clone` O(1)
+/// without a `V: Clone` bound, lets `ptr_eq`/`storage_key` compare shadow
+/// storage identity independently of `src`, and ensures clearing `src` on a
+/// live-value write never deep-copies a shared side list.
+struct ObjectExtra<V> {
+    shadows: Option<ShadowsInnerOf<V>>,
+    src: Option<Rc<NodeSource>>,
+}
+
+impl<V> Clone for ObjectExtra<V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            shadows: self.shadows.clone(),
+            src: self.src.clone(),
+        }
+    }
+}
 
 /// The document-order list of entries for a map in which some key repeats.
 ///
@@ -247,10 +279,33 @@ fn shadows_mut<V: Clone>(shadows: &mut ShadowsInnerOf<V>) -> &mut Shadows<V> {
     Rc::make_mut(shadows)
 }
 
-/// `shadows` as a mutable reference to its list, if there is one.
+/// `extra`'s side list as a mutable reference, if there is one.
 #[inline]
-fn live_shadows_mut<V: Clone>(shadows: &mut Option<ShadowsInnerOf<V>>) -> Option<&mut Shadows<V>> {
-    shadows.as_mut().map(shadows_mut)
+fn live_shadows_mut<V: Clone>(extra: &mut Option<ExtraInnerOf<V>>) -> Option<&mut Shadows<V>> {
+    let extra = extra.as_mut()?;
+    extra.shadows.as_ref()?;
+    let shadows = Rc::make_mut(extra).shadows.as_mut()?;
+    Some(shadows_mut(shadows))
+}
+
+/// Drops any source handle in `extra` while preserving repeated-key shadows
+/// (and maintaining invariant I2 by collapsing an empty `ObjectExtra` back to
+/// `None`). Out of line so `jq` mode's hot paths check one pointer and never
+/// inline `Rc` drop/make_mut bookkeeping.
+#[cold]
+#[inline(never)]
+fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
+    let Some(rc) = extra.as_mut() else {
+        return;
+    };
+    if rc.src.is_none() {
+        return;
+    }
+    if rc.shadows.is_none() {
+        *extra = None;
+        return;
+    }
+    Rc::make_mut(rc).src = None;
 }
 
 impl<V: Teardown> ObjectMapOf<V> {
@@ -266,6 +321,61 @@ impl<V: Teardown> ObjectMapOf<V> {
         Self::from(FieldMap::with_capacity(capacity))
     }
 
+    #[inline]
+    fn shadows_rc(&self) -> Option<&ShadowsInnerOf<V>> {
+        self.extra.as_deref().and_then(|e| e.shadows.as_ref())
+    }
+
+    #[inline]
+    fn shadows(&self) -> Option<&Shadows<V>> {
+        self.extra.as_deref().and_then(|e| e.shadows.as_deref())
+    }
+
+    /// Returns the source-document origin and optional presentation node handle
+    /// attached to this object, if any (ADR-0030, #7243).
+    #[inline]
+    pub fn source(&self) -> Option<&NodeSource> {
+        self.extra.as_deref().and_then(|e| e.src.as_deref())
+    }
+
+    /// Returns the shared `Rc` to this object's source handle, if any.
+    #[inline]
+    pub fn source_rc(&self) -> Option<&Rc<NodeSource>> {
+        self.extra.as_deref().and_then(|e| e.src.as_ref())
+    }
+
+    /// Attaches `src` to this object, replacing any previous source handle.
+    #[inline]
+    pub fn set_source(&mut self, src: Rc<NodeSource>) {
+        match self.extra.as_mut() {
+            Some(extra) => {
+                Rc::make_mut(extra).src = Some(src);
+            }
+            None => {
+                self.extra = Some(Rc::new(ObjectExtra {
+                    shadows: None,
+                    src: Some(src),
+                }));
+            }
+        }
+    }
+
+    /// Attaches `src` to this object and returns it.
+    #[inline]
+    pub fn with_source(mut self, src: Rc<NodeSource>) -> Self {
+        self.set_source(src);
+        self
+    }
+
+    /// Drops any source handle attached to this object while keeping
+    /// repeated-key shadows intact.
+    #[inline]
+    pub fn clear_source(&mut self) {
+        if self.extra.is_some() {
+            clear_source_extra_cold(&mut self.extra);
+        }
+    }
+
     /// Whether `self` and `other` are two handles on the *same*
     /// storage -- the pointer identity real jq's `jv_identical`
     /// has for arrays and objects, which the embed table (#2889)
@@ -277,11 +387,12 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// while the answer is `true`, neither handle has been written
     /// through since they were split. Every method that changes the side
     /// list also changes the map, so equal map pointers with different side
-    /// lists cannot happen.
+    /// lists cannot happen. Source handles (ADR-0030) are metadata, not
+    /// storage identity, and are ignored here.
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.map, &other.map)
-            && match (&self.shadows, &other.shadows) {
+            && match (self.shadows_rc(), other.shadows_rc()) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                 _ => false,
@@ -305,8 +416,7 @@ impl<V: Teardown> ObjectMapOf<V> {
     #[inline]
     pub(crate) fn storage_key(&self) -> (usize, usize) {
         let shadows = self
-            .shadows
-            .as_ref()
+            .shadows_rc()
             .map_or(0, |shadows| Rc::as_ptr(shadows) as usize);
         (Rc::as_ptr(&self.map) as usize, shadows)
     }
@@ -324,14 +434,14 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// [`occurrences`](Self::occurrences) differs from the collapsed view.
     #[inline]
     pub fn has_shadows(&self) -> bool {
-        self.shadows.is_some()
+        self.shadows_rc().is_some()
     }
 
     /// How many entries the full view has: the collapsed view's length plus
     /// one per shadow.
     #[inline]
     pub fn occurrence_len(&self) -> usize {
-        match self.shadows.as_deref() {
+        match self.shadows() {
             Some(shadows) => shadows.order.len(),
             None => self.map.len(),
         }
@@ -341,7 +451,7 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// object with no shadow this is the collapsed view's own iteration.
     #[inline]
     pub fn occurrences(&self) -> Occurrences<'_, V> {
-        Occurrences(match self.shadows.as_deref() {
+        Occurrences(match self.shadows() {
             Some(shadows) => OccurrencesInner::Ordered {
                 map: &self.map,
                 entries: shadows.order.iter(),
@@ -361,7 +471,7 @@ impl<V: Teardown> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
-        let Some(shadows) = self.shadows.as_deref() else {
+        let Some(shadows) = self.shadows() else {
             return self.map.get(key);
         };
         for entry in &shadows.order {
@@ -403,16 +513,16 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// Both fields by move, which `Drop` forbids doing by pattern.
     #[inline]
     #[allow(unsafe_code)] // the one by-value move out of a wrapper that has a `Drop` (#5782)
-    fn into_parts(self) -> (ObjectMapInnerOf<V>, Option<ShadowsInnerOf<V>>) {
+    fn into_parts(self) -> (ObjectMapInnerOf<V>, Option<ExtraInnerOf<V>>) {
         let this = ManuallyDrop::new(self);
         // Named exhaustively, so a field added later is a compile error here
         // rather than a leak in every by-value conversion.
-        let Self { map, shadows } = &*this;
+        let Self { map, extra } = &*this;
         // SAFETY: `this` is never dropped and never used again, so each
         // field is read exactly once and the wrapper's `Drop` (which would
         // have released them too) cannot run.
-        let (map, shadows) = unsafe { (core::ptr::read(map), core::ptr::read(shadows)) };
-        (ManuallyDrop::into_inner(map), shadows)
+        let (map, extra) = unsafe { (core::ptr::read(map), core::ptr::read(extra)) };
+        (ManuallyDrop::into_inner(map), extra)
     }
 
     /// The map, if this handle owns it alone.
@@ -421,10 +531,15 @@ impl<V: Teardown> ObjectMapOf<V> {
         Rc::get_mut(&mut self.map)
     }
 
-    /// The side list, if there is one and this handle owns it alone.
+    /// The side list, if there is one and this handle owns both `extra` and
+    /// `shadows` alone.
     #[inline]
     fn unique_shadows(&mut self) -> Option<&mut Shadows<V>> {
-        self.shadows.as_mut().and_then(Rc::get_mut)
+        self.extra
+            .as_mut()
+            .and_then(Rc::get_mut)
+            .and_then(|extra| extra.shadows.as_mut())
+            .and_then(Rc::get_mut)
     }
 
     /// Drop trailing `Live` slots and non-unique shadows from `order`.
@@ -454,14 +569,24 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// with only empty or shared storage so dropping it afterwards does no
     /// work.
     pub(super) fn teardown_step(&mut self, parent: &mut Option<V>) -> super::TeardownStep<V> {
-        let Self { map, shadows } = self;
-        // Release a shared side list up front (refcount decrement only, no
-        // recursion) so `shadows.is_some()` below uniquely marks a side list we
-        // own and may store the parent link in.
-        if shadows.as_ref().is_some_and(|s| Rc::strong_count(s) > 1) {
-            *shadows = None;
+        let Self { map, extra } = self;
+        // Release any shared `extra` (or one whose `shadows` is shared or
+        // absent) up front (refcount decrement only, no recursion) so a child
+        // inside `map` holding the other handle becomes its last owner, and so
+        // `extra` below uniquely owns a side list we may store the parent link
+        // in.
+        let keep_extra = extra.as_ref().is_some_and(|e| {
+            Rc::strong_count(e) == 1 && e.shadows.as_ref().is_some_and(|s| Rc::strong_count(s) == 1)
+        });
+        if !keep_extra {
+            *extra = None;
         }
-        if let Some(side) = shadows.as_mut().and_then(Rc::get_mut) {
+        if let Some(side) = extra
+            .as_mut()
+            .and_then(Rc::get_mut)
+            .and_then(|e| e.shadows.as_mut())
+            .and_then(Rc::get_mut)
+        {
             side.live_pos = Vec::new();
             while let Some(entry) = side.order.pop() {
                 let Occurrence::Shadow(_, child) = entry else {
@@ -481,7 +606,7 @@ impl<V: Teardown> ObjectMapOf<V> {
                     false
                 };
                 if !has_more {
-                    *shadows = None;
+                    *extra = None;
                     return super::TeardownStep::Tail(child);
                 }
                 if let Some(prev) = parent.take() {
@@ -489,11 +614,11 @@ impl<V: Teardown> ObjectMapOf<V> {
                     // capacity for the parent link without allocating.
                     side.order.push(Occurrence::Shadow(String::new(), prev));
                 } else if side.order.is_empty() {
-                    *shadows = None;
+                    *extra = None;
                 }
                 return super::TeardownStep::Descend(child);
             }
-            *shadows = None;
+            *extra = None;
         }
         if let Some(fields) = Rc::get_mut(map) {
             let entries = fields.teardown_entries_mut();
@@ -521,7 +646,7 @@ impl<V: Teardown> ObjectMapOf<V> {
         if let Some(side) = self.unique_shadows() {
             let entry = side.order.pop();
             if side.order.is_empty() {
-                self.shadows = None;
+                self.extra = None;
             }
             return match entry {
                 Some(Occurrence::Shadow(_, v)) => Some(v),
@@ -535,7 +660,7 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// Whether the map or the side list holds anything.
     #[inline]
     pub(super) fn has_entries(&self) -> bool {
-        !self.map.is_empty() || self.shadows.is_some()
+        !self.map.is_empty() || self.has_shadows()
     }
 
     /// Whether this handle is the last holder of the map (and the map is not
@@ -543,10 +668,9 @@ impl<V: Teardown> ObjectMapOf<V> {
     /// has storage to take values out of.
     pub(super) fn is_detachable(&self) -> bool {
         let map = !self.is_shared() && !self.map.is_empty();
-        let shadows = self
-            .shadows
-            .as_ref()
-            .is_some_and(|s| Rc::strong_count(s) == 1);
+        let shadows = self.extra.as_ref().is_some_and(|e| {
+            Rc::strong_count(e) == 1 && e.shadows.as_ref().is_some_and(|s| Rc::strong_count(s) == 1)
+        });
         map || shadows
     }
 }
@@ -557,7 +681,7 @@ impl<V: Teardown> ObjectMapOf<V> {
 /// are released before the last handle on a shared child is judged.
 ///
 /// Within the limit the level wraps the release of the map's `Rc` (and the
-/// side list's) itself, so the values are dropped by `Rc::drop_slow` and no
+/// side data's) itself, so the values are dropped by `Rc::drop_slow` and no
 /// loop over them is inlined into `OwnedValue`'s drop glue (#5868); see
 /// `ArrayOf`'s `Drop`.
 impl<V: Teardown> Drop for ObjectMapOf<V> {
@@ -571,7 +695,7 @@ impl<V: Teardown> Drop for ObjectMapOf<V> {
                     // SAFETY: the field is not used again: `drop` returns
                     // here, and nothing else releases it.
                     unsafe { ManuallyDrop::drop(&mut self.map) };
-                    drop(self.shadows.take());
+                    drop(self.extra.take());
                     return;
                 }
                 self.tear_down_cold();
@@ -590,7 +714,7 @@ impl<V: Teardown> Drop for ObjectMapOf<V> {
         // SAFETY: as above; the one release on every path that did not
         // return early. What it releases is a shared handle, an empty map, a
         // map emptied past the limit, or one whose element type has no
-        // teardown; the side list goes with the drop glue that follows.
+        // teardown; the side data goes with the drop glue that follows.
         unsafe { ManuallyDrop::drop(&mut self.map) };
     }
 }
@@ -602,16 +726,16 @@ impl<V: Teardown> ObjectMapOf<V> {
     #[cold]
     #[inline(never)]
     fn tear_down_cold(&mut self) {
-        // Release a shared side list up front (refcount decrement only, no
-        // recursion) so a child inside `map` that holds the other handle on
-        // the same side list becomes its last owner and tears it down
-        // iteratively rather than leaving `self.shadows` unique for drop glue.
-        if self
-            .shadows
-            .as_ref()
-            .is_some_and(|s| Rc::strong_count(s) > 1)
-        {
-            self.shadows = None;
+        // Release any shared `extra` (or one whose `shadows` is shared or
+        // absent) up front (refcount decrement only, no recursion) so a child
+        // inside `map` that holds the other handle on the same side list
+        // becomes its last owner and tears it down iteratively rather than
+        // leaving `self.extra`'s shadows unique for drop glue.
+        let keep_extra = self.extra.as_ref().is_some_and(|e| {
+            Rc::strong_count(e) == 1 && e.shadows.as_ref().is_some_and(|s| Rc::strong_count(s) == 1)
+        });
+        if !keep_extra {
+            self.extra = None;
         }
         if let Some(side) = self.unique_shadows() {
             side.live_pos = Vec::new();
@@ -622,7 +746,7 @@ impl<V: Teardown> ObjectMapOf<V> {
                     }
                 }
             }
-            self.shadows = None;
+            self.extra = None;
         }
         if let Some(map) = self.unique_map() {
             let entries = map.teardown_entries_mut();
@@ -637,7 +761,8 @@ impl<V: Teardown> ObjectMapOf<V> {
 
 impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// Consume the wrapper, yielding the collapsed `IndexMap` -- by move when
-    /// this handle was the last one, by copy otherwise. Shadows are dropped.
+    /// this handle was the last one, by copy otherwise. Shadows and source
+    /// handles are dropped.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn into_index_map(self) -> IndexMap<String, V> {
@@ -645,8 +770,8 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     }
 
     /// Consume the wrapper, yielding the collapsed view's [`FieldMap`] -- by
-    /// move when this handle was the last one, by copy otherwise. Shadows are
-    /// dropped.
+    /// move when this handle was the last one, by copy otherwise. Shadows and
+    /// source handles are dropped.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn into_field_map(self) -> FieldMap<V> {
@@ -663,7 +788,11 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// move when this handle was the last one, by copy otherwise.
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn into_occurrences(self) -> Vec<(String, V)> {
-        let (map, shadows) = self.into_parts();
+        let (map, extra) = self.into_parts();
+        let shadows = extra.and_then(|e| match Rc::try_unwrap(e) {
+            Ok(e) => e.shadows,
+            Err(shared) => shared.shadows.clone(),
+        });
         let (map, shadows) = {
             let shared = Rc::strong_count(&map) > 1;
             if shared {
@@ -691,10 +820,14 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     }
 
     /// Drops every shadow, leaving the collapsed view -- the answer a reader
-    /// of the bare `IndexMap` always gave.
+    /// of the bare `IndexMap` always gave. If any shadow was present, also
+    /// clears any attached source handle because the object's occurrences
+    /// changed (ADR-0030 Q5).
     #[inline]
     pub fn collapse(&mut self) {
-        self.shadows = None;
+        if self.has_shadows() {
+            self.extra = None;
+        }
     }
 
     /// Appends an entry for `key`, keeping an earlier entry for the same key.
@@ -707,10 +840,11 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// order.
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn push_occurrence(&mut self, key: String, value: V) {
+        self.clear_source();
         let map = map_mut(&mut self.map);
         let (slot, old) = map.insert_full(key, value);
         let Some(old_value) = old else {
-            if let Some(shadows) = live_shadows_mut(&mut self.shadows) {
+            if let Some(shadows) = live_shadows_mut(&mut self.extra) {
                 shadows.push_live(slot);
             }
             return;
@@ -725,6 +859,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// plain map's single-lookup `insert_full` for every member and pay for the side list only
     /// at the first repeat.
     pub fn shadow_replaced(&mut self, slot: usize, old: V) {
+        self.clear_source();
         // `insert_full` dropped the incoming key for an existing one, so the
         // shadow takes a copy of the map's. Only a repeat pays this; a key
         // seen for the first time never reaches here.
@@ -734,9 +869,16 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             .map(|(k, _)| k.clone())
             .expect("the replaced slot is live");
         let len = self.map.len();
+        let extra = Rc::make_mut(self.extra.get_or_insert_with(|| {
+            Rc::new(ObjectExtra {
+                shadows: None,
+                src: None,
+            })
+        }));
         let shadows = shadows_mut(
-            self.shadows
-                .get_or_insert_with(|| Shadows::with_live_slots(len).into()),
+            extra
+                .shadows
+                .get_or_insert_with(|| Rc::new(Shadows::with_live_slots(len))),
         );
         let pos = shadows.live_pos[slot];
         shadows.order[pos] = Occurrence::Shadow(key, old);
@@ -755,8 +897,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
+        self.clear_source();
         let map = map_mut(&mut self.map);
-        let Some(shadows) = live_shadows_mut(&mut self.shadows) else {
+        let Some(shadows) = live_shadows_mut(&mut self.extra) else {
             return map.get_mut(key);
         };
         let mut found = None;
@@ -786,6 +929,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
+        self.clear_source();
         map_mut(&mut self.map).get_mut(key)
     }
 
@@ -793,6 +937,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn get_index_mut(&mut self, index: usize) -> Option<(&String, &mut V)> {
+        self.clear_source();
         map_mut(&mut self.map).get_index_mut(index)
     }
 
@@ -800,6 +945,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn iter_mut(&mut self) -> field_map::IterMut<'_, V> {
+        self.clear_source();
         map_mut(&mut self.map).iter_mut()
     }
 
@@ -807,6 +953,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn values_mut(&mut self) -> field_map::ValuesMut<'_, V> {
+        self.clear_source();
         map_mut(&mut self.map).values_mut()
     }
 
@@ -832,6 +979,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
+        self.clear_source();
         map_mut(&mut self.map).get_full_mut(key)
     }
 
@@ -842,6 +990,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
+        self.clear_source();
         map_mut(&mut self.map).get_key_value_mut(key)
     }
 
@@ -849,6 +998,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn first_mut(&mut self) -> Option<(&String, &mut V)> {
+        self.clear_source();
         map_mut(&mut self.map).first_mut()
     }
 
@@ -856,6 +1006,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn last_mut(&mut self) -> Option<(&String, &mut V)> {
+        self.clear_source();
         map_mut(&mut self.map).last_mut()
     }
 
@@ -877,14 +1028,18 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn insert_shared(&mut self, key: SharableString, value: V) -> Option<V> {
         let map = map_mut(&mut self.map);
-        if self.shadows.is_none() {
+        if self.extra.is_none() {
+            return map.insert_shared(key, value);
+        }
+        clear_source_extra_cold(&mut self.extra);
+        if self.extra.is_none() {
             return map.insert_shared(key, value);
         }
         let (slot, old) = map.insert_shared_full(key, value);
         if old.is_none() {
             // Only a new key changes the side list; replacing a live value
             // must not copy a side list another handle shares.
-            if let Some(shadows) = live_shadows_mut(&mut self.shadows) {
+            if let Some(shadows) = live_shadows_mut(&mut self.extra) {
                 shadows.push_live(slot);
             }
         }
@@ -899,12 +1054,13 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// [`collapse`](Self::collapse).
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn entry(&mut self, key: String) -> ObjectMapEntry<'_, V> {
+        self.clear_source();
         let map = map_mut(&mut self.map);
         match map.entry(key) {
             field_map::Entry::Occupied(entry) => ObjectMapEntry::Occupied(OccupiedMapEntry(entry)),
             field_map::Entry::Vacant(entry) => ObjectMapEntry::Vacant(VacantMapEntry {
                 entry,
-                shadows: &mut self.shadows,
+                extra: &mut self.extra,
             }),
         }
     }
@@ -916,9 +1072,10 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
+        self.clear_source();
         let map = map_mut(&mut self.map);
         let (slot, value) = map.shift_remove_slot_value(key)?;
-        if let Some(shadows) = live_shadows_mut(&mut self.shadows) {
+        if let Some(shadows) = live_shadows_mut(&mut self.extra) {
             shadows.order.retain_mut(|entry| match entry {
                 Occurrence::Live(live) if *live == slot => false,
                 Occurrence::Live(live) => {
@@ -931,7 +1088,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             });
             shadows.rebuild_live_pos(map.len());
             if shadows.has_no_shadow(map.len()) {
-                self.shadows = None;
+                self.extra = None;
             }
         }
         Some(value)
@@ -949,9 +1106,10 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
+        self.clear_source();
         let map = map_mut(&mut self.map);
         let (slot, value) = map.swap_remove_slot_value(key)?;
-        if let Some(shadows) = live_shadows_mut(&mut self.shadows) {
+        if let Some(shadows) = live_shadows_mut(&mut self.extra) {
             // The key that sat in the last slot now sits in `slot`.
             let moved_from = map.len();
             shadows.order.retain_mut(|entry| match entry {
@@ -966,7 +1124,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             });
             shadows.rebuild_live_pos(map.len());
             if shadows.has_no_shadow(map.len()) {
-                self.shadows = None;
+                self.extra = None;
             }
         }
         Some(value)
@@ -979,8 +1137,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         F: FnMut(&String, &mut V) -> bool,
     {
+        self.clear_source();
         let map = map_mut(&mut self.map);
-        let Some(shadows) = live_shadows_mut(&mut self.shadows) else {
+        let Some(shadows) = live_shadows_mut(&mut self.extra) else {
             map.retain(keep);
             return;
         };
@@ -1009,7 +1168,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         });
         shadows.rebuild_live_pos(map.len());
         if shadows.has_no_shadow(map.len()) {
-            self.shadows = None;
+            self.extra = None;
         }
     }
 
@@ -1017,7 +1176,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn clear(&mut self) {
         map_mut(&mut self.map).clear();
-        self.shadows = None;
+        self.extra = None;
     }
 }
 
@@ -1036,7 +1195,7 @@ pub struct OccupiedMapEntry<'a, V>(field_map::OccupiedEntry<'a, V>);
 /// An [`ObjectMapEntry`] for a key the object lacks.
 pub struct VacantMapEntry<'a, V> {
     entry: field_map::VacantEntry<'a, V>,
-    shadows: &'a mut Option<ShadowsInnerOf<V>>,
+    extra: &'a mut Option<ExtraInnerOf<V>>,
 }
 
 impl<'a, V> OccupiedMapEntry<'a, V> {
@@ -1084,7 +1243,7 @@ impl<'a, V: Clone> VacantMapEntry<'a, V> {
     #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
         let slot = self.entry.index();
-        if let Some(shadows) = live_shadows_mut(self.shadows) {
+        if let Some(shadows) = live_shadows_mut(self.extra) {
             shadows.push_live(slot);
         }
         self.entry.insert(value)
@@ -1250,7 +1409,7 @@ impl<V: Teardown + Clone> Clone for ObjectMapOf<V> {
     fn clone(&self) -> Self {
         Self {
             map: self.map.clone(),
-            shadows: self.shadows.clone(),
+            extra: self.extra.clone(),
         }
     }
 }
@@ -1285,14 +1444,14 @@ impl<V: Teardown> Deref for ObjectMapOf<V> {
     }
 }
 
-/// The copy-on-write point, and the point where shadows are dropped: a raw
-/// `&mut FieldMap` cannot keep them in step, so the caller gets today's
-/// answer rather than a mix of today's answer and yq's.
+/// The copy-on-write point, and the point where shadows and source handles are
+/// dropped: a raw `&mut FieldMap` cannot keep them in step, so the caller gets
+/// today's answer rather than a mix of today's answer and yq's.
 impl<V: Teardown + Clone> DerefMut for ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.shadows = None;
+        self.extra = None;
         map_mut(&mut self.map)
     }
 }
@@ -1309,7 +1468,7 @@ impl<V: Teardown> From<FieldMap<V>> for ObjectMapOf<V> {
     fn from(map: FieldMap<V>) -> Self {
         Self {
             map: ManuallyDrop::new(Rc::new(map)),
-            shadows: None,
+            extra: None,
         }
     }
 }
@@ -1452,11 +1611,18 @@ impl<'a, V: Teardown + Clone> IntoIterator for &'a mut ObjectMapOf<V> {
 
 #[cfg(test)]
 impl<V: Teardown> ObjectMapOf<V> {
-    /// Checks every structural invariant of the side list (I2 and the
+    /// Checks every structural invariant of the side data (I2 and the
     /// bookkeeping the shadow-aware methods rely on).
     fn assert_invariants(&self) {
         let map = &self.map;
-        let Some(shadows) = self.shadows.as_deref() else {
+        let Some(extra) = self.extra.as_deref() else {
+            return;
+        };
+        assert!(
+            extra.shadows.is_some() || extra.src.is_some(),
+            "I2: an empty ObjectExtra is kept"
+        );
+        let Some(shadows) = extra.shadows.as_deref() else {
             return;
         };
         let shadow_count = shadows
@@ -1792,18 +1958,15 @@ mod tests {
         copy.insert("a".into(), 9);
         copy.entry("a".into()).and_modify(|v| *v += 1);
         assert!(
-            Rc::ptr_eq(
-                map.shadows.as_ref().unwrap(),
-                copy.shadows.as_ref().unwrap()
-            ),
+            Rc::ptr_eq(map.shadows_rc().unwrap(), copy.shadows_rc().unwrap()),
             "the side list was copied by a write that did not change it"
         );
         assert_eq!(owned(&copy), pairs(&[("a", 1), ("a", 10)]));
         // A new key does change it.
         copy.insert("b".into(), 5);
         assert!(!Rc::ptr_eq(
-            map.shadows.as_ref().unwrap(),
-            copy.shadows.as_ref().unwrap()
+            map.shadows_rc().unwrap(),
+            copy.shadows_rc().unwrap()
         ));
         assert_eq!(owned(&map), pairs(&[("a", 1), ("a", 2)]));
     }
@@ -2134,5 +2297,220 @@ mod tests {
                 prop_assert!(map.occurrences().eq(plain.iter()));
             }
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn object_map_and_extra_sizes_match_carrier_2a_7243() {
+        assert_eq!(core::mem::size_of::<ObjectMapOf<u32>>(), 16);
+        assert_eq!(core::mem::size_of::<ObjectExtra<u32>>(), 16);
+    }
+
+    #[test]
+    fn extra_tracks_none_shadows_only_src_only_and_both_7243() {
+        let src = Rc::new(NodeSource::origin(2, 1));
+        let src2 = Rc::new(NodeSource::origin(4, 3));
+
+        // 1. Neither shadows nor source: `extra` stays `None`.
+        let mut plain = Map::new();
+        plain.insert("a".into(), 1);
+        assert!(plain.extra.is_none());
+        assert!(!plain.has_shadows());
+        assert!(plain.source().is_none());
+        plain.assert_invariants();
+
+        // 2. Source-only: `extra` is `Some`, no shadows, `clear_source` restores `None` (I2).
+        plain.set_source(Rc::clone(&src));
+        assert!(plain.extra.is_some());
+        assert!(!plain.has_shadows());
+        assert_eq!(plain.source(), Some(&*src));
+        plain.assert_invariants();
+        // `collapse` is a no-op when there are no shadows, preserving `src`.
+        plain.collapse();
+        assert_eq!(plain.source(), Some(&*src));
+        plain.clear_source();
+        assert!(plain.extra.is_none());
+        assert!(plain.source().is_none());
+        plain.assert_invariants();
+
+        // 3. Shadows-only: `extra` is `Some`, `src` is `None`.
+        let mut with_shadow = with_repeats(&[("a", 1), ("a", 2), ("b", 3)]);
+        assert!(with_shadow.extra.is_some());
+        assert!(with_shadow.has_shadows());
+        assert!(with_shadow.source().is_none());
+        with_shadow.assert_invariants();
+
+        // 4. Both shadows and source: `set_source`, `clone`, `clear_source`, and `collapse`.
+        with_shadow.set_source(Rc::clone(&src));
+        assert!(with_shadow.has_shadows());
+        assert_eq!(with_shadow.source(), Some(&*src));
+        with_shadow.assert_invariants();
+
+        let mut cloned = with_shadow.clone();
+        assert!(with_shadow.ptr_eq(&cloned));
+        assert_eq!(with_shadow.storage_key(), cloned.storage_key());
+        assert_eq!(with_shadow, cloned);
+        assert!(with_shadow.eq_occurrences(&cloned));
+
+        // Replacing `src` on a clone does not affect the original or storage identity.
+        cloned.set_source(Rc::clone(&src2));
+        assert_eq!(with_shadow.source(), Some(&*src));
+        assert_eq!(cloned.source(), Some(&*src2));
+        assert!(with_shadow.ptr_eq(&cloned));
+        assert_eq!(with_shadow.storage_key(), cloned.storage_key());
+        assert_eq!(with_shadow, cloned);
+
+        // Clearing `src` keeps shadows intact and leaves `extra` unique to `cloned`.
+        cloned.clear_source();
+        assert!(cloned.has_shadows());
+        assert!(cloned.source().is_none());
+        assert_eq!(with_shadow.source(), Some(&*src));
+        assert!(with_shadow.ptr_eq(&cloned));
+        cloned.assert_invariants();
+
+        // Collapsing drops both shadows and `src` (restoring `extra: None`).
+        with_shadow.collapse();
+        assert!(with_shadow.extra.is_none());
+        assert!(!with_shadow.has_shadows());
+        assert!(with_shadow.source().is_none());
+        with_shadow.assert_invariants();
+    }
+
+    #[test]
+    fn live_value_write_clears_source_without_copying_shared_shadows_7243() {
+        let src = Rc::new(NodeSource::origin(1, 0));
+        let map = with_repeats(&[("a", 1), ("a", 2)]).with_source(Rc::clone(&src));
+        let mut copy = map.clone();
+        copy.insert("a".into(), 9);
+        assert!(copy.source().is_none());
+        assert_eq!(map.source(), Some(&*src));
+        assert!(
+            Rc::ptr_eq(map.shadows_rc().unwrap(), copy.shadows_rc().unwrap()),
+            "clearing src on a live-value write must not deep-copy shared shadows"
+        );
+        assert_eq!(owned(&copy), pairs(&[("a", 1), ("a", 9)]));
+        copy.assert_invariants();
+    }
+
+    #[test]
+    fn every_mutator_invalidates_object_source_and_conversions_do_not_leak_7243() {
+        let src = Rc::new(NodeSource::origin(5, 2));
+        let base = || {
+            let mut m = Map::new();
+            m.insert("a".into(), 1);
+            m.insert("b".into(), 2);
+            m.with_source(Rc::clone(&src))
+        };
+
+        // Equality, storage identity, and Debug ignore `src`.
+        let plain: Map = [("a".to_string(), 1), ("b".to_string(), 2)]
+            .into_iter()
+            .collect();
+        let sourced = base();
+        assert_eq!(sourced, plain);
+        assert!(sourced.eq_occurrences(&plain));
+        assert_eq!(format!("{sourced:?}"), format!("{plain:?}"));
+        let shared_plain = {
+            let mut c = sourced.clone();
+            c.clear_source();
+            c
+        };
+        assert!(sourced.ptr_eq(&shared_plain));
+        assert_eq!(sourced.storage_key(), shared_plain.storage_key());
+        drop(shared_plain);
+        drop(sourced);
+
+        // Mutators on src-only objects clear `src` and restore `extra: None`.
+        let mut m = base();
+        m.insert("c".into(), 3);
+        assert!(m.extra.is_none());
+        m.assert_invariants();
+
+        let mut m = base();
+        *m.get_mut("a").unwrap() = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        *m.get_index_mut(0).unwrap().1 = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        *m.get_full_mut("a").unwrap().2 = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        *m.get_key_value_mut("a").unwrap().1 = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        *m.first_mut().unwrap().1 = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        *m.last_mut().unwrap().1 = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        for (_, v) in &mut m {
+            *v += 1;
+        }
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        for v in m.values_mut() {
+            *v += 1;
+        }
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        *m.first_occurrence_mut("a").unwrap() = 10;
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        m.entry("c".into()).or_insert(3);
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        m.push_occurrence("a".into(), 9);
+        assert!(m.has_shadows());
+        assert!(m.source().is_none());
+        m.assert_invariants();
+
+        let mut m = base();
+        assert_eq!(m.shift_remove("a"), Some(1));
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        assert_eq!(m.swap_remove("a"), Some(1));
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        m.retain(|_, v| *v == 1);
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        m.clear();
+        assert!(m.extra.is_none());
+
+        let mut m = base();
+        (*m).insert("z".into(), 99);
+        assert!(m.extra.is_none());
+
+        // By-value conversions drop `Rc<NodeSource>` cleanly with no leak.
+        let before = Rc::strong_count(&src);
+        assert_eq!(before, 1);
+        drop(base().into_index_map());
+        drop(base().into_field_map());
+        drop(base().into_occurrences());
+        drop(base().into_iter().collect::<Vec<_>>());
+        let with_both = with_repeats(&[("a", 1), ("a", 2)]).with_source(Rc::clone(&src));
+        let shared = with_both.clone();
+        drop(with_both.into_occurrences());
+        drop(shared.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            Rc::strong_count(&src),
+            1,
+            "every by-value conversion must release Rc<NodeSource>"
+        );
     }
 }

@@ -56,7 +56,7 @@ by Michael Nygard.
 | [ADR-0027](adr-0027.md) | ✅ Accepted   | 2026-10-28 | Keep a Repeated Key's Earlier Entries Beside the Map (#1344)  |
 | [ADR-0028](adr-0028.md) | 🟡 Proposed   | 2026-11-10 | Carry Null and Bool Spellings in OwnedValue (#2802)           |
 | [ADR-0029](adr-0029.md) | ✅ Accepted   | 2026-11-12 | An Owned Array Is a Window on Shared Storage (#6659)          |
-| [ADR-0030](adr-0030.md) | 🟡 Proposed   | 2026-11-15 | Owned Values Carry a Handle to Their Source Node (#7243)      |
+| [ADR-0030](adr-0030.md) | ✅ Accepted   | 2026-11-15 | Owned Values Carry a Handle to Their Source Node (#7243)      |
 | [ADR-0031](adr-0031.md) | ✅ Accepted   | 2026-11-27 | jq-Mode Regex Runs on Oniguruma at jq 1.7.1's Pin (#7965)     |
 | [ADR-0032](adr-0032.md) | ✅ Accepted   | 2026-11-27 | A Call Machine for jq Programs with a Recursive `def` (#7977) |
 | [ADR-0033](adr-0033.md) | ✅ Accepted   | 2026-11-27 | One Model of jq's Input Reader Entered at Sync Points (#7987) |

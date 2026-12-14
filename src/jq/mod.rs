@@ -302,7 +302,7 @@ pub use value::{
     assert_value_tree_depth, field_map, format_i64_bytes, format_jq_bare_float_bytes,
     format_number_jq_compat, format_u64_bytes, jq_bare_float_display, jq_float_is_scientific,
     nesting_depth_exceeded_message, write_jq_bare_float, ArrayIntoIter, ArrayOf, ArrayVec,
-    ArrayVecMut, FieldMap, FlaggedOccurrences, NumberRepr, ObjectMap, ObjectMapEntry,
+    ArrayVecMut, FieldMap, FlaggedOccurrences, NodeSource, NumberRepr, ObjectMap, ObjectMapEntry,
     ObjectMapIntoIter, ObjectMapOf, OccupiedMapEntry, Occurrences, OwnedValue, ReindexedDoc,
     ScalarKind, SharableLiteral, SharableString, Teardown, VacantMapEntry, JQ_MAX_PRINT_DEPTH,
     MAX_VALUE_TREE_DEPTH, SKIPPED_TOO_DEEP, STACK_FLOOR_NESTING_MESSAGE,
