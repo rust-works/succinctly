@@ -21529,6 +21529,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 if first_holds_selected_doc {
                     if check_inplace_yaml_readback
                         && eval_all_outcome.emitted_string
+                        && !output.is_empty()
                         && YamlIndex::build_yq(&output).is_err()
                     {
                         let _wrap_guard = WrapScalarsGuard::enable();
@@ -22477,6 +22478,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             if check_inplace_yaml_readback
                 && emitted_string
                 && will_hold_back
+                && !output_buffer.is_empty()
                 && YamlIndex::build_yq(&output_buffer).is_err()
             {
                 let _wrap_guard = WrapScalarsGuard::enable();
@@ -22522,6 +22524,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 ),
                             },
                         )?;
+                        if re_sink.hit() {
+                            anyhow::bail!(
+                                "cannot write in-place output to {file_path}: failed to re-render with --unwrapScalar=false"
+                            );
+                        }
                         let is_multi_doc = collected.len() > 1;
                         render_inplace_doc_results(
                             &collected,

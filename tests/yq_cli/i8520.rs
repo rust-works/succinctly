@@ -227,6 +227,13 @@ fn readable_as_other_value_strings_stay_unquoted_under_inplace_8520() -> Result<
         assert_eq!(std::fs::read_to_string(&path)?, want_yaml, "{name}");
         assert_eq!(read_back_json(&path)?, want_json, "{name}");
     }
+
+    // Valid 0-byte YAML output (`-N` stripping the `---` preamble of an unwrapped empty string)
+    // must not trigger `YamlError::EmptyInput` and get rewritten to `""\n`.
+    let empty_str = write_file(&dir, "empty_no_doc.yaml", b"---\n\"\"\n")?;
+    let (stdout, stderr, code) = run_yq_files(".", &[&empty_str], &["-i", "-N", "-P"])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+    assert_eq!(std::fs::read(&empty_str)?, b"");
     Ok(())
 }
 
@@ -343,6 +350,13 @@ fn front_matter_process_inplace_checks_only_front_matter_8520() -> Result<()> {
     // Unreadable front-matter strings are re-quoted without failing on the Markdown body.
     for (name, fm_yaml, filter, want_fm, want_json) in [
         (
+            "fm_identity.md",
+            "'*e0'\n",
+            ".",
+            "---\n'*e0'\n",
+            "\"*e0\"\n",
+        ),
+        (
             "fm_single.md",
             "title: '*e0'\n",
             ".title",
@@ -405,6 +419,19 @@ fn format_gating_json_in_yaml_out_vs_other_formats_8520() -> Result<()> {
     assert_eq!((stderr.as_str(), code), ("", 0));
     assert_eq!(std::fs::read_to_string(&j2)?, "'*e0'\n");
     let (out, err, status) = run_yq_files(".", &[&j2], &["-p", "yaml", "-o=json", "-I0"])?;
+    assert_eq!((out.as_str(), err.as_str(), status), ("\"*e0\"\n", "", 0));
+
+    // `-p auto -i` on `.json` resolves `-o` to JSON (untouched); `-p auto -o yaml -i` quotes.
+    let j_auto = write_file(&dir, "auto_json.json", b"{\"a\": 1}\n")?;
+    let (_, stderr, code) = run_yq_files("\"*e0\"", &[&j_auto], &["-i"])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(&j_auto)?, "\"*e0\"\n");
+
+    let j_auto_yaml = write_file(&dir, "auto_json_yaml.json", b"{\"a\": 1}\n")?;
+    let (_, stderr, code) = run_yq_files("\"*e0\"", &[&j_auto_yaml], &["-o", "yaml", "-i"])?;
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    assert_eq!(std::fs::read_to_string(&j_auto_yaml)?, "'*e0'\n");
+    let (out, err, status) = run_yq_files(".", &[&j_auto_yaml], &["-p", "yaml", "-o=json", "-I0"])?;
     assert_eq!((out.as_str(), err.as_str(), status), ("\"*e0\"\n", "", 0));
 
     // `-p base64 -i`, `-p props -i`, `-o json -i`, and `-0 -i` are untouched.
