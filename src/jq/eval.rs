@@ -52519,7 +52519,7 @@ fn yq_assign_path_is_tracked(path_expr: &Expr) -> bool {
         | Expr::Index { .. }
         | Expr::Slice { .. }
         | Expr::Iterate
-        | Expr::Builtin(Builtin::Select(_)) => true,
+        | Expr::Builtin(Builtin::Select(_) | Builtin::Parent | Builtin::ParentN(_)) => true,
         Expr::Pipe(stages) => stages.iter().all(yq_assign_path_is_tracked),
         Expr::Comma(branches) => branches.iter().all(yq_assign_path_is_tracked),
         Expr::Optional(inner) | Expr::Paren(inner) => yq_assign_path_is_tracked(inner),
@@ -52611,7 +52611,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
         || !filters.iter().all(|stage| {
             matches!(
                 **stage,
-                Expr::Builtin(Builtin::Select(_))
+                Expr::Builtin(Builtin::Select(_) | Builtin::Parent | Builtin::ParentN(_))
                     | Expr::Field(_)
                     | Expr::Index { key: None, .. }
                     | Expr::Slice { .. }
@@ -56794,10 +56794,31 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
     let rhs_document = yq_targets.rhs_document().cloned();
     let YqAssignTargets {
-        doc: mut pristine, ..
+        doc: mut pristine,
+        paths: resolved_targets,
+        ..
     } = yq_targets;
     // Each target as the concrete path it names in the vivified document (`.a[]` as `.a.x`, `.a.y`).
-    let Some(mut paths) = concrete_rename_paths::<S>(&prefix, &pristine) else {
+    // #8934: when the prefix uses `parent`/`parent(n)`, `yq_resolve_assign_targets` has already
+    // resolved the parent path(s) in write-target mode; expand each resolved path rather than
+    // re-running `path(...)` on the raw `parent` expression.
+    let concrete = if reads_parent(&prefix) {
+        let mut expanded = vec_with_capacity(resolved_targets.len());
+        let mut ok = true;
+        for resolved_path in &resolved_targets {
+            match concrete_rename_paths::<S>(resolved_path, &pristine) {
+                Some(more) => expanded.extend(more),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok.then_some(expanded)
+    } else {
+        concrete_rename_paths::<S>(&prefix, &pristine)
+    };
+    let Some(mut paths) = concrete else {
         return QueryResult::Error(EvalError::new(
             "(PATH | key) names members that cannot be resolved to paths (#6089)",
         ));
@@ -64067,6 +64088,8 @@ pub(crate) struct Frame {
     /// Whether the resolver is currently walking the left operand of a yq `//` write target whose
     /// right operand may produce a variable-rooted no-op target (#8935).
     yq_in_alt_var_left: bool,
+    /// Document root for resolving `parent`/`parent(n)` in a yq write target (#8934).
+    yq_write_root: Option<Rc<OwnedValue>>,
 }
 
 /// Whether, and where, a branch's path register was lost (#3267) -- see
@@ -64125,6 +64148,7 @@ impl Frame {
             yq_write_target: YqWriteTarget::None,
             yq_alt_vivify: None,
             yq_in_alt_var_left: false,
+            yq_write_root: None,
         }
     }
 
@@ -64141,6 +64165,7 @@ impl Frame {
             yq_write_target: YqWriteTarget::None,
             yq_alt_vivify: None,
             yq_in_alt_var_left: false,
+            yq_write_root: None,
         }
     }
 
@@ -64156,6 +64181,7 @@ impl Frame {
             yq_write_target: self.yq_write_target,
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_var_left: self.yq_in_alt_var_left,
+            yq_write_root: self.yq_write_root.clone(),
         }
     }
 
@@ -64189,6 +64215,7 @@ impl Frame {
             yq_write_target: self.yq_write_target,
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_var_left: self.yq_in_alt_var_left,
+            yq_write_root: self.yq_write_root.clone(),
         }
     }
 
@@ -64247,6 +64274,24 @@ impl Frame {
             yq_write_target: self.yq_write_target,
             yq_alt_vivify: self.yq_alt_vivify.clone(),
             yq_in_alt_var_left: self.yq_in_alt_var_left,
+            yq_write_root: self.yq_write_root.clone(),
+        }
+    }
+
+    /// The same invocation, repositioned at the absolute `path` (after a yq `parent` /
+    /// `parent(n)` write-target step, #8934).
+    fn with_at(&self, path: Rc<PathPrefix>) -> Self {
+        Self {
+            invocation: self.invocation,
+            at: self.at.is_some().then_some(path),
+            at_key: false,
+            register: None,
+            register_loss: self.register_loss.clone(),
+            live_non_null: false,
+            yq_write_target: self.yq_write_target,
+            yq_alt_vivify: self.yq_alt_vivify.clone(),
+            yq_in_alt_var_left: self.yq_in_alt_var_left,
+            yq_write_root: self.yq_write_root.clone(),
         }
     }
 
@@ -67044,6 +67089,10 @@ struct PathBranch<'a> {
     /// Whether this branch stands on a mapping key node emitted by yq's `...` (#8718),
     /// rather than on the value at `path` (which may be an alias).
     key_node: bool,
+    /// Whether `path` is already absolute from the invocation root (produced by a yq `parent` /
+    /// `parent(n)` write-target step, #8934) rather than relative to the enclosing stage's
+    /// `prefix`.
+    absolute_path: bool,
     /// Whether this untracked branch came from a yq variable-rooted write target (#2643).
     /// Carries the evaluated value so intermediate combinators (`//`, trailing pipe stages) see
     /// truthiness and can keep stepping through `$v`'s copy without raising `Invalid path
@@ -67129,6 +67178,7 @@ impl<'a> PathBranch<'a> {
             trackable,
             vivify_empty: false,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: YqVarNoop::None,
             snapshot: Snapshot::No,
             // A navigation step's own value is the register (or it is
@@ -67144,6 +67194,28 @@ impl<'a> PathBranch<'a> {
         self
     }
 
+    /// Preserves whether `self.path` is already absolute from the invocation root (#8934).
+    fn with_absolute_path(mut self, absolute_path: bool) -> Self {
+        self.absolute_path = absolute_path;
+        self
+    }
+
+    /// Build a trackable branch whose `path` is already absolute from the invocation root
+    /// (produced by a yq `parent` / `parent(n)` write-target step, #8934).
+    fn absolute(path: Rc<PathPrefix>, value: Cow<'a, OwnedValue>) -> Self {
+        Self {
+            path,
+            value,
+            trackable: true,
+            vivify_empty: false,
+            key_node: false,
+            absolute_path: true,
+            yq_var_noop: YqVarNoop::None,
+            snapshot: Snapshot::No,
+            register: BranchRegister::None,
+        }
+    }
+
     /// Build a vivify-only empty-iterate branch for a yq empty-key index over
     /// an absent or `null` target (#8458).
     fn vivify_empty(path: Rc<PathPrefix>) -> Self {
@@ -67153,6 +67225,7 @@ impl<'a> PathBranch<'a> {
             trackable: true,
             vivify_empty: true,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: YqVarNoop::None,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
@@ -67167,6 +67240,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: mode,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
@@ -67205,6 +67279,7 @@ impl<'a> PathBranch<'a> {
             trackable,
             vivify_empty: false,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: YqVarNoop::None,
             snapshot: if trackable { Snapshot::No } else { snapshot },
             // #1573: `passthrough` hands a value straight through without
@@ -67230,6 +67305,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: YqVarNoop::None,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
@@ -67246,6 +67322,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: YqVarNoop::None,
             snapshot: Snapshot::Marked(origin),
             register: BranchRegister::None,
@@ -67269,6 +67346,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            absolute_path: false,
             yq_var_noop: YqVarNoop::None,
             snapshot: Snapshot::At(origin),
             register: BranchRegister::None,
@@ -67357,6 +67435,7 @@ impl<'a> PathBranch<'a> {
             trackable: self.trackable,
             vivify_empty: self.vivify_empty,
             key_node: self.key_node,
+            absolute_path: self.absolute_path,
             yq_var_noop: self.yq_var_noop,
             snapshot: self.snapshot,
             // Same reason as `value`: a borrowed register would cap this
@@ -69862,6 +69941,18 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 sink,
             )
         }
+        // #8934 (yq mode): `parent` / `parent(n)` in a write target climbs to the ancestor node
+        // in the document (or yields nothing when past the root).
+        Expr::Builtin(Builtin::Parent)
+            if S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() =>
+        {
+            resolve_yq_parent_write_sink::<S>(None, value, trackable, frame, sink)
+        }
+        Expr::Builtin(Builtin::ParentN(n_expr))
+            if S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() =>
+        {
+            resolve_yq_parent_write_sink::<S>(Some(n_expr), value, trackable, frame, sink)
+        }
         // #3297: a `def` declared *inside* `path(...)` (`path(def f: .a; f)`)
         // has no arm here, so it fell to the eager fallback below, which
         // evaluates the whole `FuncDef` -- definition and `then` alike --
@@ -72067,6 +72158,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         trackable,
         vivify_empty,
         key_node,
+        absolute_path,
         yq_var_noop,
         snapshot,
         register,
@@ -72079,6 +72171,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
             trackable,
             vivify_empty,
             key_node,
+            absolute_path,
             yq_var_noop,
             snapshot,
         };
@@ -72114,6 +72207,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         trackable,
         vivify_empty,
         key_node,
+        absolute_path,
         yq_var_noop,
         snapshot,
     }
@@ -74942,6 +75036,7 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
             trackable: node_trackable,
             vivify_empty: _,
             key_node: node_key_node,
+            absolute_path: node_absolute_path,
             yq_var_noop: _,
             snapshot: node_snapshot,
             // #3580: the seed's own statement (`AtEntry`); every child is
@@ -74955,6 +75050,7 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
             trackable: node_trackable,
             vivify_empty: false,
             key_node: node_key_node,
+            absolute_path: node_absolute_path,
             yq_var_noop: YqVarNoop::None,
             snapshot: node_snapshot,
             register,
@@ -94136,13 +94232,18 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: node_trackable,
             vivify_empty: _,
             key_node: _,
+            absolute_path: node_absolute_path,
             yq_var_noop: _,
             snapshot: node_snapshot,
             register: _,
         } = node;
         let is_null_current = matches!(current.as_ref(), OwnedValue::Null);
         let node_frame = if node_trackable {
-            self.frame.extend(&prefix)
+            if node_absolute_path {
+                self.frame.with_at(Rc::clone(&prefix))
+            } else {
+                self.frame.extend(&prefix)
+            }
         } else {
             self.frame.unknown()
         };
@@ -94157,13 +94258,22 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             keep,
             &mut |child| {
                 abort.begin(); // #3293
+                let (child_path, child_abs) = if child.absolute_path {
+                    (child.path, true)
+                } else {
+                    (
+                        PathPrefix::extend_many(&prefix, child.path.to_vec()),
+                        node_absolute_path,
+                    )
+                };
                 let child = PathBranch {
-                    path: PathPrefix::extend_many(&prefix, child.path.to_vec()),
+                    path: child_path,
                     value: child.value,
                     register: BranchRegister::None,
                     trackable: node_trackable && child.trackable,
                     vivify_empty: child.vivify_empty && node_trackable && child.trackable,
                     key_node: child.key_node,
+                    absolute_path: child_abs,
                     yq_var_noop: YqVarNoop::None,
                     snapshot: child.snapshot,
                 };
@@ -94254,6 +94364,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: node.trackable,
             vivify_empty: node.vivify_empty,
             key_node: node.key_node,
+            absolute_path: node.absolute_path,
             yq_var_noop: node.yq_var_noop,
             // Carried, not assumed `false` (#1591): this is the value the
             // caller actually observes, so it is the one whose provenance a
@@ -94316,6 +94427,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: node_trackable,
             vivify_empty: _,
             key_node: _,
+            absolute_path: node_absolute_path,
             yq_var_noop: _,
             snapshot: node_snapshot,
             // #1573: the recurse family walks *into* the document, so every
@@ -94357,7 +94469,11 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
         // `path(.a as $y | .a | recurse(if . == $y then $y.b else empty
         // end))` certifies `$y` at `["a"]` (jq `["a"]`, `["a","b"]`).
         let node_frame = if node_trackable {
-            self.frame.extend(&prefix)
+            if node_absolute_path {
+                self.frame.with_at(Rc::clone(&prefix))
+            } else {
+                self.frame.extend(&prefix)
+            }
         } else {
             self.frame.unknown()
         };
@@ -94385,12 +94501,20 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: child_trackable,
             vivify_empty: child_vivify_empty,
             key_node: child_key_node,
+            absolute_path: child_absolute_path,
             yq_var_noop: _,
             snapshot: child_snapshot,
             register: _,
         } in children
         {
-            let path = PathPrefix::extend_many(&prefix, child_components.to_vec());
+            let (path, abs) = if child_absolute_path {
+                (child_components, true)
+            } else {
+                (
+                    PathPrefix::extend_many(&prefix, child_components.to_vec()),
+                    node_absolute_path,
+                )
+            };
 
             match self.cond {
                 None => {
@@ -94413,6 +94537,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             trackable: node_trackable && child_trackable,
                             vivify_empty: child_vivify_empty && node_trackable && child_trackable,
                             key_node: child_key_node,
+                            absolute_path: abs,
                             yq_var_noop: YqVarNoop::None,
                             // `f`'s own mark, propagated (#1591). Unlike
                             // `trackable` this is not `&&`-ed with the
@@ -94453,6 +94578,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             trackable: node_trackable && child_trackable,
                             vivify_empty: child_vivify_empty && node_trackable && child_trackable,
                             key_node: child_key_node,
+                            absolute_path: abs,
                             yq_var_noop: YqVarNoop::None,
                             // Same propagation as the `None` arm above
                             // (#1591); `cond` gates whether the child is
@@ -95211,6 +95337,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             value: target_value,
             trackable: branch_trackable,
             vivify_empty: branch_vivify_empty,
+            absolute_path: branch_absolute_path,
             yq_var_noop: branch_yq_var_noop,
             snapshot: branch_snapshot,
             ..
@@ -95222,7 +95349,10 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                 // without indexing `k` into it.
                 saw_vivify = true;
                 if !vivify_emitted
-                    && sink(PathBranch::vivify_empty(Rc::clone(components))) == Demand::Stop
+                    && sink(
+                        PathBranch::vivify_empty(Rc::clone(components))
+                            .with_absolute_path(*branch_absolute_path),
+                    ) == Demand::Stop
                 {
                     stopped_at = Some(pipe_retry_generation());
                     return Demand::Stop;
@@ -95349,7 +95479,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                     },
                 );
                 // Untracked non-var targets were rejected above.
-                PathBranch::new(path, next_value, true)
+                PathBranch::new(path, next_value, true).with_absolute_path(*branch_absolute_path)
             };
             if sink(next_branch) == Demand::Stop {
                 stopped_at = Some(pipe_retry_generation());
@@ -95443,7 +95573,12 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
             if !branch.trackable {
                 return Demand::Continue;
             }
-            let PathBranch { path, value, .. } = branch;
+            let PathBranch {
+                path,
+                value,
+                absolute_path,
+                ..
+            } = branch;
             match value.as_ref() {
                 OwnedValue::Array(items) => {
                     for (i, item) in items.iter().enumerate() {
@@ -95457,7 +95592,8 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                             ),
                             Cow::Owned(item.clone()),
                             true,
-                        );
+                        )
+                        .with_absolute_path(absolute_path);
                         if sink(child) == Demand::Stop {
                             return Demand::Stop;
                         }
@@ -95470,17 +95606,18 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                             PathPrefix::extend(&path, Expr::Field(k.clone())),
                             Cow::Owned(v.clone()),
                             true,
-                        );
+                        )
+                        .with_absolute_path(absolute_path);
                         if sink(child) == Demand::Stop {
                             return Demand::Stop;
                         }
                     }
                     Demand::Continue
                 }
-                OwnedValue::Null => sink(PathBranch::vivify_empty(PathPrefix::extend(
-                    &path,
-                    Expr::Iterate,
-                ))),
+                OwnedValue::Null => sink(
+                    PathBranch::vivify_empty(PathPrefix::extend(&path, Expr::Iterate))
+                        .with_absolute_path(absolute_path),
+                ),
                 // Non-null scalar: children are none, no-op.
                 _ => Demand::Continue,
             }
@@ -95727,6 +95864,7 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             path: components,
             value: target_value,
             trackable: branch_trackable,
+            absolute_path: branch_absolute_path,
             yq_var_noop: branch_yq_var_noop,
             snapshot: branch_snapshot,
             ..
@@ -95870,6 +96008,7 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
                 );
                 // Untracked non-var targets were rejected above.
                 PathBranch::new(path, Cow::Owned(next_value), true)
+                    .with_absolute_path(*branch_absolute_path)
             };
             if sink(next_branch) == Demand::Stop {
                 return Ok(Demand::Stop);
@@ -96819,6 +96958,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         trackable,
         vivify_empty: _,
         key_node,
+        absolute_path,
         yq_var_noop,
         snapshot,
         register,
@@ -96874,6 +97014,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         trackable,
         vivify_empty: false,
         key_node: tail.is_empty() && key_node,
+        absolute_path,
         yq_var_noop: if tail.is_empty() {
             yq_var_noop
         } else {
@@ -97373,7 +97514,8 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
             Cow::Owned(end),
             seed.trackable,
             branch_snapshot,
-        );
+        )
+        .with_absolute_path(seed.absolute_path);
         return match sink(branch) {
             Demand::Continue => ResolveFlow::Exhausted,
             Demand::Stop => ResolveFlow::Stopped,
@@ -97469,6 +97611,37 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
                 Cow::Owned(Expr::Pipe(tail.to_vec().into()))
             };
             return emit_yq_var_noop_values(&tail_expr, &branch.value, branch.yq_var_noop, sink);
+        }
+        // #8934: when a later stage is `parent` / `parent(n)` (e.g. `($y.b | parent) = 5`),
+        // step the leading variable-copy stage one stage at a time so `$y.b` still validates
+        // errors without raising `Invalid path expression` and `parent` sees `!trackable`.
+        if is_yq_var_write_subexpr(&tail[0]) {
+            let mut downstream_flow = ResolveFlow::Exhausted;
+            let flow = emit_yq_var_noop_values(
+                &tail[0],
+                &branch.value,
+                branch.yq_var_noop,
+                &mut |next_branch| match resolve_seq_stage::<S>(
+                    flat,
+                    last_dynamic,
+                    stage_index + 1,
+                    next_branch,
+                    frame,
+                    keep,
+                    input,
+                    sink,
+                ) {
+                    ResolveFlow::Exhausted => Demand::Continue,
+                    other => {
+                        downstream_flow = other;
+                        Demand::Stop
+                    }
+                },
+            );
+            return match downstream_flow {
+                ResolveFlow::Exhausted => flow,
+                other => other,
+            };
         }
     }
     // #2643: in yq mode, a write target headed by a bound variable (`TrackedVar`) addresses `$v`'s
@@ -97641,6 +97814,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
         trackable: branch_trackable,
         vivify_empty: _,
         key_node: branch_key_node,
+        absolute_path: branch_absolute_path,
         yq_var_noop: _,
         snapshot: branch_snapshot,
         // The path register as it stands *entering* this stage (#1573).
@@ -97691,14 +97865,16 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     // nested in this stage (under `try`/`if`/`,`) or its `catch` handler can
     // seed itself with it -- see `Frame::register`. Independent of `at`:
     // the frame may know the register's value without a provable position.
-    let mut stage_frame =
-        frame
-            .extend(&prefix)
-            .with_register(if branch_trackable || S::TAG != EvalTag::Jq {
-                None
-            } else {
-                carried_register.as_deref()
-            });
+    let mut stage_frame = if branch_absolute_path {
+        frame.with_at(Rc::clone(&prefix))
+    } else {
+        frame.extend(&prefix)
+    }
+    .with_register(if branch_trackable || S::TAG != EvalTag::Jq {
+        None
+    } else {
+        carried_register.as_deref()
+    });
     stage_frame.at_key = branch_key_node;
     // Whether this stage can carry a live path register across itself
     // at all (#1573). `false` is the answer for every stage this
@@ -97814,6 +97990,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             trackable: step_trackable,
             vivify_empty: step_vivify_empty,
             key_node: step_key_node,
+            absolute_path: step_absolute_path,
             yq_var_noop: step_yq_var_noop,
             snapshot: step_snapshot,
             register: step_register,
@@ -97898,22 +98075,30 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             };
         let reestablished =
             reestablishes_register::<S>(&facts, register_entering, &stage_frame, &resulting);
-        let path = if reestablished {
-            Rc::clone(&prefix)
+        let (path, placed_absolute_path) = if reestablished {
+            (Rc::clone(&prefix), branch_absolute_path)
+        } else if step_absolute_path {
+            (components, true)
         } else if S::TAG == EvalTag::Jq && prefix.depth() == 0 {
             // Placed onto the root, a result's chain is its path already (#7789).
-            components
+            (components, false)
         } else if S::TAG == EvalTag::Jq
             && facts.navigated
             && *descent_stage.get_or_insert_with(|| is_descent_stage(element))
         {
-            PathPrefix::graft(
-                &prefix,
-                &components,
-                graft.get_or_insert_with(PathGraft::default),
+            (
+                PathPrefix::graft(
+                    &prefix,
+                    &components,
+                    graft.get_or_insert_with(PathGraft::default),
+                ),
+                false,
             )
         } else {
-            PathPrefix::extend_many(&prefix, components.to_vec())
+            (
+                PathPrefix::extend_many(&prefix, components.to_vec()),
+                branch_absolute_path,
+            )
         };
         let trackable =
             reestablished || ((branch_trackable || step_may_reestablish) && step_trackable);
@@ -98038,11 +98223,12 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             // `reestablishes_register`.
             trackable,
             vivify_empty: step_vivify_empty && trackable,
-            key_node: if facts.navigated {
+            key_node: if facts.navigated || step_absolute_path {
                 step_key_node
             } else {
                 branch_key_node || step_key_node
             },
+            absolute_path: placed_absolute_path,
             yq_var_noop: if trackable {
                 YqVarNoop::None
             } else {
@@ -98363,6 +98549,17 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     // semantics directly during path resolution.
     if S::TAG == EvalTag::Yq && alias_identity::active() && frame.at.is_none() {
         frame.at = Some(PathPrefix::root());
+    }
+    // #8934: in yq write-target mode, track the resolver's position and document root whenever the
+    // target may step through `parent` / `parent(n)` (including through a `def` call).
+    if S::TAG == EvalTag::Yq
+        && yq_write_target.is_write()
+        && (reads_parent(expr) || any_subexpr(expr, &mut |e| matches!(e, Expr::DefCall { .. })))
+    {
+        if frame.at.is_none() {
+            frame.at = Some(PathPrefix::root());
+        }
+        frame.yq_write_root = Some(Rc::new(input.clone()));
     }
     // #3134: an anchored marker is certified by navigating from this
     // invocation's own root, so record it for as long as the invocation runs.
@@ -100335,6 +100532,158 @@ fn eval_yq_dont_auto_create(expr: &Expr, input: &OwnedValue, out: &mut Vec<Owned
     }
 }
 
+/// Number of `parent` hops from `steps` to the document root (#8934): each non-slice component
+/// contributes one level, while a slice (`CreateReplacement`) stands in its target's own slot.
+fn yq_parent_depth(steps: &[Expr]) -> usize {
+    steps
+        .iter()
+        .filter(|step| !matches!(unwrap_path_component(step).0, Expr::Slice { .. }))
+        .count()
+}
+
+/// Pop one `parent` hop off `steps` (#8934), stripping any trailing slice run together with the
+/// sliced node it replaced. Returns `false` once past the root.
+fn yq_pop_parent_step(steps: &mut Vec<Expr>) -> bool {
+    while matches!(
+        steps.last().map(|s| unwrap_path_component(s).0),
+        Some(Expr::Slice { .. })
+    ) {
+        steps.pop();
+    }
+    steps.pop().is_some()
+}
+
+/// Walk one flattened path component over `current` under yq write-target semantics (#8934).
+/// Returns `None` for a dead scalar step (field/index into a non-null scalar, which produces no
+/// node in yq) so `(.a.b[.k] | parent) = 5` on scalar `.a.b` prunes instead of climbing back to
+/// `.a.b`.
+fn yq_parent_walk_step<S: EvalSemantics>(current: &OwnedValue, step: &Expr) -> Option<OwnedValue> {
+    match unwrap_path_component(step).0 {
+        Expr::Identity => Some(current.clone()),
+        Expr::Field(name) => match current {
+            OwnedValue::Object(map) => {
+                Some(map.get(name.as_str()).cloned().unwrap_or(OwnedValue::Null))
+            }
+            OwnedValue::Null => Some(OwnedValue::Null),
+            OwnedValue::Array(items) => {
+                let idx = yq_field_name_as_index::<S>(name)?;
+                let elem = array_slot(items.len(), idx)
+                    .and_then(|i| items.get(i))
+                    .cloned()
+                    .unwrap_or(OwnedValue::Null);
+                Some(elem)
+            }
+            _ => None,
+        },
+        Expr::Index { idx, key } => match current {
+            OwnedValue::Array(items) => {
+                let elem = array_slot(items.len(), *idx)
+                    .and_then(|i| items.get(i))
+                    .cloned()
+                    .unwrap_or(OwnedValue::Null);
+                Some(elem)
+            }
+            OwnedValue::Object(map) => {
+                let text = yq_literal_index_text::<S>(*idx, key.as_ref());
+                Some(
+                    text.and_then(|t| map.get(t.as_str()).cloned())
+                        .unwrap_or(OwnedValue::Null),
+                )
+            }
+            OwnedValue::Null => Some(OwnedValue::Null),
+            _ => None,
+        },
+        Expr::Slice { start, end, .. } => slice_owned_value_read::<S>(current, *start, *end, false)
+            .ok()
+            .flatten(),
+        _ => None,
+    }
+}
+
+/// Resolve yq `parent` / `parent(n)` in a write target (`=`, `|=`, `op=`, `//=`, key rename)
+/// (#8934). Kept out-of-line so [`resolve_node_sink`]'s stack frame stays flat (ADR-0025).
+#[cold]
+#[inline(never)]
+fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
+    n_expr: Option<&Expr>,
+    value: &'a OwnedValue,
+    trackable: bool,
+    frame: &Frame,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> ResolveFlow {
+    if !trackable {
+        return ResolveFlow::Exhausted;
+    }
+    let (Some(at), Some(doc)) = (frame.at.as_ref(), frame.yq_write_root.as_deref()) else {
+        return ResolveFlow::Exhausted;
+    };
+    let mut steps = Vec::new();
+    for component in at.to_vec() {
+        let cleaned = strip_resolved_optional(component);
+        push_path_components(&mut steps, &cleaned);
+    }
+    // Redirect paths descending through an alias or merge key before popping so `(.c.b | parent)`
+    // over `a: {p: &x {b: 1}} / c: *x` lands on `.a.p` (and `parent | parent` lands on `.a`),
+    // while `(.c | parent)` and `(.c[1:] | parent)` stay on `.c`'s own slot (root).
+    if alias_identity::active() && !steps.is_empty() {
+        let mut one = vec![flatten_components(steps.clone())];
+        alias_identity::redirect_paths(&mut one, doc, alias_identity::Redirect::THROUGH);
+        steps.clear();
+        if let Some(redirected) = one.into_iter().next() {
+            push_path_components(&mut steps, &redirected);
+        }
+    }
+    // Verify no step walked through a dead scalar no-op and cache values along the prefix in one
+    // pass so downstream stages (`parent | .x`, `parent | select(...)`, `parent | .[]`) read the
+    // ancestor value directly.
+    let mut prefix_values = vec_with_capacity(steps.len() + 1);
+    prefix_values.push(doc.clone());
+    for step in &steps {
+        let Some(next) = yq_parent_walk_step::<S>(prefix_values.last().expect("non-empty"), step)
+        else {
+            return ResolveFlow::Exhausted;
+        };
+        prefix_values.push(next);
+    }
+
+    let mut emit_hops = |hops: usize| -> Demand {
+        let mut target_steps = steps.clone();
+        for _ in 0..hops {
+            if !yq_pop_parent_step(&mut target_steps) {
+                return Demand::Continue;
+            }
+        }
+        let target_val = prefix_values[target_steps.len()].clone();
+        sink(PathBranch::absolute(
+            PathPrefix::from_components(target_steps),
+            Cow::Owned(target_val),
+        ))
+    };
+
+    let Some(n_expr) = n_expr else {
+        return match emit_hops(1) {
+            Demand::Continue => ResolveFlow::Exhausted,
+            Demand::Stop => ResolveFlow::Stopped,
+        };
+    };
+
+    let depth = yq_parent_depth(&steps);
+    let (counts, escape) = eval_owned_multi_keep_partial::<S>(n_expr, value);
+    for n_val in counts {
+        let hops = match classify_parent_n::<S>(&n_val, depth) {
+            Ok(h) => h,
+            Err(e) => return ResolveFlow::Escaped(e.into()),
+        };
+        if emit_hops(hops) == Demand::Stop {
+            return ResolveFlow::Stopped;
+        }
+    }
+    match escape {
+        Some(esc) => ResolveFlow::Escaped(esc),
+        None => ResolveFlow::Exhausted,
+    }
+}
+
 /// Evaluate a yq variable-rooted write target for read/index/slice/explicit errors and deliver
 /// each produced value as a [`PathBranch::yq_var_noop`] so intermediate combinators (`//`,
 /// downstream pipe stages) see its truthiness and value while `resolve_terminal_sink` skips it
@@ -100672,14 +101021,31 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
     let at = stages
         .iter()
         .position(|stage| matches!(unwrap_paren(stage), Expr::Iterate))?;
+    let tail = &stages[at + 1..];
+    let has_parent_tail = tail.iter().any(|stage| {
+        matches!(
+            unwrap_paren(stage),
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+        )
+    });
+    let tail_admitted = if has_parent_tail {
+        tail.iter().all(|stage| match unwrap_paren(stage) {
+            Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Builtin(Builtin::Select(_) | Builtin::Parent) => true,
+            Expr::Builtin(Builtin::ParentN(n)) => matches!(unwrap_paren(n), Expr::Literal(_)),
+            _ => false,
+        })
+    } else {
+        tail.iter()
+            .all(|stage| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Select(_))))
+    };
     if at == 0
         || !stages[..at]
             .iter()
             .all(|stage| matches!(unwrap_paren(stage), Expr::Field(_) | Expr::Index { .. }))
-        || stages[at + 1..].is_empty()
-        || !stages[at + 1..]
-            .iter()
-            .all(|stage| matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Select(_))))
+        || tail.is_empty()
+        || !tail_admitted
     {
         return None;
     }

@@ -603,17 +603,24 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         );
     }
 
-    // `parent` in an unrelated sibling does not disable var-noop across the whole LHS (#2643).
-    // `(.c.b | parent) = 5` itself still leaves the document unchanged per yq limitations
-    // (`docs/compliance/yq/limitations.md`), so these exit 0 without `Invalid path expression`
-    // while a disjoint live sibling (`.a.b`) still writes.
+    // `parent` in an unrelated sibling does not disable var-noop across the whole LHS (#2643),
+    // and now writes the parent node as yq does (#8934).
     for (filter, expected) in [
-        ("((.a as $y | .c | $y.b), (.c.b | parent)) = 5", MAP_JSON),
-        ("((.a as $y | .c | $y.b), (.c.b | parent)) |= 5", MAP_JSON),
-        ("(.a as $y | ($y.b, (.c.b | parent))) = 5", MAP_JSON),
+        (
+            "((.a as $y | .c | $y.b), (.c.b | parent)) = 5",
+            "{\"a\":{\"b\":1},\"c\":5}\n",
+        ),
+        (
+            "((.a as $y | .c | $y.b), (.c.b | parent)) |= 5",
+            "{\"a\":{\"b\":1},\"c\":5}\n",
+        ),
+        (
+            "(.a as $y | ($y.b, (.c.b | parent))) = 5",
+            "{\"a\":{\"b\":1},\"c\":5}\n",
+        ),
         (
             "((.a as $y | .c | $y.b), (.c.b | parent), .a.b) = 5",
-            "{\"a\":{\"b\":5},\"c\":{\"b\":1}}\n",
+            "{\"a\":{\"b\":5},\"c\":5}\n",
         ),
     ] {
         let (out, err, code) = run(filter, MAP)?;

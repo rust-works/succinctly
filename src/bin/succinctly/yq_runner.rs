@@ -15456,7 +15456,14 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                 .filter(|at| matches!(at, Expr::Identity))
                 .count()
         };
-        let answers_root = |stages: &[&Expr]| stages.iter().all(|stage| may_answer_root(stage));
+        let answers_root = |stages: &[&Expr]| {
+            stages.iter().all(|stage| may_answer_root(stage))
+                || stages.iter().any(|stage| {
+                    jq::walk::any_subexpr(stage, &mut |e| {
+                        matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+                    })
+                })
+        };
         if roots(found) == 0 || answers_root(stages) {
             return false;
         }
@@ -15747,7 +15754,8 @@ fn navigates_and_filters_only(target: &Expr) -> bool {
         | Expr::Iterate
         | Expr::RecursiveDescent
         | Expr::RecursiveDescentWithKeys
-        | Expr::Builtin(Builtin::Select(_)) => true,
+        | Expr::Builtin(Builtin::Select(_) | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(n)) => matches!(strip_parens(n), Expr::Literal(_)),
         // yq's `first(f)`/`last(f)` pick a child of the context (`first(.[]? | select(f))`).
         Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
             navigates_and_filters_only(inner)
