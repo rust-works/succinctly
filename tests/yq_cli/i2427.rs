@@ -270,27 +270,113 @@ fn every_result_of_a_later_file_is_separated_2427() -> Result<()> {
     Ok(())
 }
 
-/// A filter whose results are not all their document's own nodes keeps the separator before each
-/// document's first result only, as before: where yq's separators depend on each result's origin
-/// (`.a, "x"` separates the literal from the second document on) is left to ADR-0030 P3b, and
-/// `docs/compliance/yq/limitations.md` records it. yq prints
-/// `null`, `x`, `---`, `1`, `x`, `---`, `5`, `---`, `x`, `---`, `7`, `---`, `x`.
+/// Fixtures for the per-result rows below: `cm` has comments, an anchor and quoting, `em` holds
+/// an empty sequence and mapping, `lz` a document whose `map(.a.b)` fails while it drains (#8522),
+/// and `ta` takes a write, whose root `length` replaces.
+const ORIGIN_FILES: &[(&str, &str)] = &[
+    ("x1", "x: 1\n"),
+    ("x2", "x: 2\n"),
+    ("m3", "a: 1\nb: x\n---\na: 5\nb: y\n---\na: 7\nb: z\n"),
+    ("l3", "l: [1, 2]\n---\nl: [3]\n---\nl: []\n"),
+    ("a2d", "a: [1, 2]\n---\na: [5, 6]\n"),
+    (
+        "cm",
+        "# head\na: 1 # one\nb: &k {p: 1}\nc: *k\n---\n# second\na: 5\nb: \"q\"\nc: [1, 2]\n",
+    ),
+    ("em", "- a: {b: 1}\n---\n[]\n---\n{}\n---\n5\n"),
+    ("lz", "- a: {b: 1}\n---\n- a: [1, 2]\n"),
+    ("ta", "a: 1\n---\na: 2\n"),
+    (
+        "op",
+        "name: n0\nopt: x\n---\nname: n1\n---\nname: n2\nopt: z\n",
+    ),
+];
+
+/// (files, flags, filter, stdout, exit code): `yq FLAGS FILTER FILES` captured from yq v4.53.3.
+///
+/// A filter whose results may or may not be nodes of their document (ADR-0030 P3b): each result
+/// is separated by its own document and file, as yq's printer reads them, so `.a, "x"` puts the
+/// literal (document 0) apart from the second document's `5`. `--eval-all` separates its one list
+/// of results the same way. A failure prints nothing of its document (#2392), a lazy `map` that
+/// fails while draining included (#8522), and `-e` reads the results as before.
+#[rustfmt::skip]
+const ORIGIN_ROWS: &[(&[&str], &[&str], &str, &str, i32)] = &[
+    (&["m3"], &[], ".zz // 9", "9\n9\n9\n", 0),
+    (&["m3"], &[], ".z // \"x\"", "x\nx\nx\n", 0),
+    (&["m3"], &[], ".z + 1", "1\n1\n1\n", 0),
+    (&["m3"], &[], "del(.a) | head_comment", "\n\n\n", 0),
+    (&["m3"], &[], ".a, \"x\"", "1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
+    (&["m3"], &[], ".a, head_comment", "1\n\n---\n5\n---\n\n---\n7\n---\n\n", 0),
+    (&["m3"], &[], ".. | alias", "\n1\nx\n\n---\n5\ny\n---\n\n---\n7\nz\n", 0),
+    (&["l3"], &[], ".l | map(.) | length", "2\n1\n---\n0\n", 0),
+    (&["l3"], &[], ".l | map(.)", "[1, 2]\n[3]\n---\n[]\n", 0),
+    (&["x1", "m3"], &[], "(.a, \"x\")", "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
+    (&["x1", "m3"], &[], ".zz // 9", "9\n9\n9\n9\n", 0),
+    (&["x1", "x2"], &[], ".x, 1", "1\n1\n---\n2\n1\n", 0),
+    (&["m3"], &[], ".a // \"d\"", "1\n---\n5\n---\n7\n", 0),
+    (&["m3"], &[], ".. | select(tag == \"!!int\")", "1\n---\n5\n---\n7\n", 0),
+    (&["m3"], &["ea"], ".a + 1", "2\n2\n2\n---\n6\n6\n6\n---\n8\n8\n8\n", 0),
+    (&["a2d"], &["ea"], ".a | .[] | . + 1", "2\n3\n---\n6\n7\n", 0),
+    (&["x1", "x2"], &["ea"], ".x, .x", "1\n---\n2\n1\n---\n2\n", 0),
+    (&["x1", "x2"], &["ea"], ".x + 1", "2\n2\n---\n3\n---\n3\n", 0),
+    (&["m3"], &["ea"], ".a, .a", "1\n---\n5\n---\n7\n---\n1\n---\n5\n---\n7\n", 0),
+    (&["x1", "m3"], &["-0"], ".a, \"x\"", "null\0x\0---\n1\0x\0---\n5\0---\nx\0---\n7\0---\nx\0", 0),
+    (&["x1", "m3"], &["-C"], ".a, \"x\"", "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
+    (&["x1", "m3"], &["-P"], ".a, \"x\"", "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
+    (&["x1", "m3"], &["-N"], ".a, \"x\"", "null\nx\n1\nx\n5\nx\n7\nx\n", 0),
+    (&["x1", "m3"], &["-o=json"], ".a, \"x\"", "null\n\"x\"\n1\n\"x\"\n5\n\"x\"\n7\n\"x\"\n", 0),
+    (&["m3"], &["ea", "-0"], ".a + 1", "2\02\02\0---\n6\06\06\0---\n8\08\08\0", 0),
+    (&["cm"], &[], ".a, \"x\"", "1\nx\n---\n5\n---\nx\n", 0),
+    (&["cm"], &[], "(.b, \"x\")", "&k {p: 1}\nx\n---\nq\n---\nx\n", 0),
+    (&["cm"], &[], ".b // \"d\"", "&k {p: 1}\n---\nq\n", 0),
+    (&["cm"], &[], ".. | alias", "\n1\n\n1\nk\n\n---\n5\nq\n\n1\n2\n", 0),
+    (&["cm", "m3"], &[], ".b, 1", "&k {p: 1}\n1\n---\nq\n---\n1\n---\nx\n1\n---\ny\n---\n1\n---\nz\n---\n1\n", 0),
+    (&["cm"], &[], ".c | map(.)", "- 1\n[1, 2]\n", 0),
+    (&["op"], &[], ".opt // \"d\"", "x\nd\n---\nz\n", 0),
+    (&["op"], &["-e"], ".opt // \"d\"", "x\nd\n---\nz\n", 0),
+    (&["op"], &["-e"], ".opt // false", "x\nfalse\n---\nz\n", 0),
+    (&["op"], &["-e"], ".missing, false", "null\nfalse\n---\nnull\n---\nfalse\n---\nnull\n---\nfalse\n", 1),
+    (&["em"], &[], "map(.)", "- a: {b: 1}\n---\n[]\n---\n{}\n---\n5\n", 0),
+    (&["em"], &[], "map(.) | length", "1\n0\n0\n1\n", 0),
+    (&["em"], &[], "map(.a.b)", "- 1\n---\n[]\n---\n{}\n---\n5\n", 0),
+    (&["op"], &[], ".name, \"x\", error(\"boom\")", "", 1),
+    (&["op"], &[], "select(.opt) | (.name, \"x\")", "n0\nx\nx\n---\nn2\n---\nx\n", 0),
+    (&["lz"], &[], "\"x\", map(.a.b)", "x\n- 1\n", 1),
+    (&["lz"], &[], "map(.a.b), \"x\"", "- 1\nx\n", 1),
+    (&["lz"], &["-0"], "\"x\", map(.a.b)", "x\0- 1\0", 1),
+    (&["lz"], &["-C"], "\"x\", map(.a.b)", "x\n-\u{1b}[95m 1\u{1b}[0m\n", 1),
+    (&["ta"], &[], ".a = 1 | length", "1\n1\n", 0),
+    (&["ta"], &[], "del(.x) | length", "1\n1\n", 0),
+    (&["ta"], &[], "sort_keys(.) | (length, .a)", "1\n1\n1\n---\n2\n", 0),
+    (&["em"], &[], "map(.) | document_index", "0\n1\n2\n3\n", 0),
+];
+
 #[test]
-fn a_filter_of_mixed_results_keeps_one_separator_per_document_2427() -> Result<()> {
-    let fixtures = separator_fixtures()?;
-    let paths: Vec<&std::path::Path> = ["x1", "m3"]
+fn each_result_is_separated_by_its_own_origin_2427() -> Result<()> {
+    let fixtures: Vec<(&str, NamedTempFile)> = ORIGIN_FILES
         .iter()
-        .map(|name| {
-            fixtures
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, file)| file.path())
-                .expect("fixture")
+        .map(|(name, body)| {
+            let mut file = tempfile::Builder::new().suffix(".yaml").tempfile()?;
+            write!(file, "{body}")?;
+            Ok((*name, file))
         })
-        .collect();
-    let (stdout, stderr, code) = run_yq_files(".a, \"x\"", &paths, &[])?;
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(stdout, "null\nx\n---\n1\nx\n---\n5\nx\n---\n7\nx\n");
+        .collect::<Result<_>>()?;
+    let path = |name: &str| {
+        fixtures
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, file)| file.path())
+            .expect("fixture")
+    };
+    for (names, flags, filter, expected, code) in ORIGIN_ROWS {
+        let paths: Vec<&std::path::Path> = names.iter().map(|name| path(name)).collect();
+        let (stdout, stderr, status) = run_yq_files(filter, &paths, flags)?;
+        assert_eq!(
+            (stdout.as_str(), status),
+            (*expected, *code),
+            "{names:?} {flags:?} {filter}: {stderr}"
+        );
+    }
     Ok(())
 }
 

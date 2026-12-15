@@ -3706,6 +3706,7 @@ fn evaluate_yaml_direct_filtered(
                     )?;
                     // Only include documents that have results (select may filter them out)
                     if !results.is_empty() {
+                        file_dom_origins(local_idx, results.len());
                         doc_results.push(results);
                     }
                 }
@@ -20533,19 +20534,52 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let alias_rebased;
     let rebased_groups;
     let cleared_merges;
+    // #2427: a comma whose results' origins are read is evaluated whole, as the M2 route does.
+    let comma_branches = comma_branches.filter(|_| !dom_reads_origins(cursor.document_index()));
     let mut docs = match comma_branches {
         None => {
             let self_del_guard = presentation_sync_ctx
                 .is_some()
                 .then(jq::yq_self_delete_log::enter);
-            let result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
+            // #2427: each result with its document and file, as yq's printer reads them.
+            let with_origins = dom_reads_origins(cursor.document_index())
+                .then(|| generic_results_with_origins(expr, cursor));
+            let result = match with_origins {
+                Some(_) => GenericResult::None,
+                None => eval_with_cursor_using::<YqSemantics, _>(expr, cursor),
+            };
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
             *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
-            convert(sink, result)
+            match with_origins {
+                Some((results, origins)) => {
+                    // As one result: a failure anywhere prints nothing (#2392).
+                    let reports = sink.report_count();
+                    // Sized as the results: every document's results are kept until the run
+                    // prints them.
+                    let mut converted = Vec::with_capacity(results.len());
+                    let mut converted_origins = Vec::with_capacity(results.len());
+                    let mut origins = origins.into_iter();
+                    for result in results {
+                        let origin = origins.next();
+                        let pairs = convert(sink, result)?;
+                        if let Some(origin) = origin {
+                            converted_origins.extend(core::iter::repeat_n(origin, pairs.len()));
+                        }
+                        converted.extend(pairs);
+                    }
+                    if sink.report_count() != reports {
+                        converted.clear();
+                        converted_origins.clear();
+                    }
+                    set_last_dom_origins(converted_origins);
+                    Ok(converted)
+                }
+                None => convert(sink, result),
+            }
         }
         Some(branches) => {
             // Each branch is evaluated and converted on its own: a node keeps the comments, style
@@ -24211,6 +24245,180 @@ fn stream_branch_results<C: DocumentCursor + Copy>(
     BranchResults::Many(results.into_iter())
 }
 
+/// A document's results with each one's document and file index, as yq's printer reads them to
+/// place its `---` separators (ADR-0030 P3b, #2427), for a filter whose results may or may not be
+/// nodes of the input document (`.a, "x"`, `.z // "x"`).
+///
+/// The results are the ones [`stream_branch_results`] would answer for the whole program, by the
+/// sink route that knows each one's origin as it is pushed: a failure is the document's only
+/// result (#2392), a lazy sequence is settled first when there are several (#8522), and a halt
+/// ends the results it follows.
+fn results_with_origins<C: DocumentCursor + Copy>(
+    expr: &Expr,
+    cursor: C,
+) -> (
+    BranchResults<C::Value>,
+    std::vec::IntoIter<jq::ResultOrigin>,
+) {
+    let (results, origins) = generic_results_with_origins(expr, cursor);
+    (
+        BranchResults::Many(results.into_iter()),
+        origins.into_iter(),
+    )
+}
+
+/// [`results_with_origins`]'s results and origins, for either output route. A failure or a halt
+/// has no origin, so the origins can be fewer than the results.
+fn generic_results_with_origins<C: DocumentCursor + Copy>(
+    expr: &Expr,
+    cursor: C,
+) -> (Vec<GenericResult<C::Value>>, Vec<jq::ResultOrigin>) {
+    let mut results = Vec::new();
+    let mut origins = Vec::new();
+    let control = jq::eval_each_with_cursor_and_origins(expr, cursor, &mut |result, origin| {
+        results.push(result);
+        origins.push(origin);
+        true
+    });
+    let failed = |result| (vec![result], Vec::new());
+    let halt = match control {
+        None => None,
+        Some(jq::Control::Error(e)) => return failed(GenericResult::Error(e)),
+        Some(jq::Control::Break(label)) => return failed(GenericResult::Break(label)),
+        Some(jq::Control::Halt(code)) => Some(code),
+    };
+    if results.len() > 1 {
+        results = results
+            .into_iter()
+            .map(GenericResult::settle_lazy_seq)
+            .collect();
+        if let Some(at) = results.iter().position(GenericResult::is_failure) {
+            return failed(results.swap_remove(at));
+        }
+    }
+    if let Some(code) = halt {
+        results.push(GenericResult::Halt(code));
+    }
+    (results, origins)
+}
+
+/// The DOM route's share of ADR-0030 P3b (#2427): while a file is evaluated, each document's
+/// results' origins, in the order of its results.
+struct DomOrigins {
+    file: usize,
+    /// The origins of the results the last evaluation of a document answered.
+    last: Vec<jq::ResultOrigin>,
+    /// One entry per document with results, as `evaluate_yaml_direct_filtered` answers them.
+    documents: Vec<Vec<jq::ResultOrigin>>,
+}
+
+thread_local! {
+    static DOM_ORIGINS: core::cell::RefCell<Option<DomOrigins>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Collects [`DomOrigins`] for one file until dropped.
+#[must_use]
+struct DomOriginsScope;
+
+impl DomOriginsScope {
+    fn enter(file: usize) -> Self {
+        DOM_ORIGINS.with(|origins| {
+            *origins.borrow_mut() = Some(DomOrigins {
+                file,
+                last: Vec::new(),
+                documents: Vec::new(),
+            });
+        });
+        Self
+    }
+
+    /// The origins of each document of the file with results.
+    fn take_documents(&self) -> Vec<Vec<jq::ResultOrigin>> {
+        DOM_ORIGINS.with(|origins| {
+            origins
+                .borrow_mut()
+                .as_mut()
+                .map(|origins| std::mem::take(&mut origins.documents))
+                .unwrap_or_default()
+        })
+    }
+}
+
+impl Drop for DomOriginsScope {
+    fn drop(&mut self) {
+        DOM_ORIGINS.with(|origins| *origins.borrow_mut() = None);
+    }
+}
+
+/// Whether the DOM route reads the origin of each result of `document` (#2427): not for the first
+/// file's first document, whose results are all of document 0 and file 0.
+fn dom_reads_origins(document: Option<usize>) -> bool {
+    DOM_ORIGINS.with(|origins| {
+        origins
+            .borrow()
+            .as_ref()
+            .is_some_and(|origins| origins.file > 0 || document.is_some_and(|d| d > 0))
+    })
+}
+
+/// Files the origins of the results a document's evaluation answered: `results` of them, or none
+/// when they cannot be paired with the results (the caller then separates as before).
+fn file_dom_origins(local_document: usize, results: usize) {
+    DOM_ORIGINS.with(|origins| {
+        if let Some(origins) = origins.borrow_mut().as_mut() {
+            let last = std::mem::take(&mut origins.last);
+            let paired = if last.len() == results {
+                last
+            } else if origins.file == 0 && local_document == 0 {
+                vec![
+                    jq::ResultOrigin {
+                        document: 0,
+                        file: 0,
+                    };
+                    results
+                ]
+            } else {
+                Vec::new()
+            };
+            origins.documents.push(paired);
+        }
+    });
+}
+
+/// Records the origins of the results the DOM route converted from one evaluation.
+fn set_last_dom_origins(last: Vec<jq::ResultOrigin>) {
+    DOM_ORIGINS.with(|origins| {
+        if let Some(origins) = origins.borrow_mut().as_mut() {
+            origins.last = last;
+        }
+    });
+}
+
+/// yq's printer rule for `---` (`printer.go` v4.53.3, #2427): a result is separated from the one
+/// printed before it when its document differs from that result's, or its file from the first
+/// printed result's.
+#[derive(Default)]
+struct PrintedOrigins {
+    /// The last printed result's origin, and the first printed result's file.
+    printed: Cell<Option<(jq::ResultOrigin, usize)>>,
+}
+
+impl PrintedOrigins {
+    /// Whether a result of `origin` is written after a `---`, if anything was printed before it.
+    fn separates(&self, origin: jq::ResultOrigin) -> bool {
+        self.printed.get().is_some_and(|(last, first_file)| {
+            last.document != origin.document || origin.file != first_file
+        })
+    }
+
+    /// A result of `origin` was printed.
+    fn printed(&self, origin: jq::ResultOrigin) {
+        let first_file = self.printed.get().map_or(origin.file, |(_, file)| file);
+        self.printed.set(Some((origin, first_file)));
+    }
+}
+
 /// Main entry point for the yq command.
 ///
 /// Runs [`run_yq_inner`] behind the net for the depth guards yq's own write
@@ -24883,10 +25091,35 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #2427: yq separates every result of a file after the first printed result's when each is a
     // node of its own document; a plain run over several files only (`--eval-all` reads them as
     // one list, and `-i` writes each file on its own).
-    let results_are_input_documents = !args.eval_all
+    let input_document_results =
+        crate::cli::yq_result_document::results_are_input_documents(&program.expr);
+    let results_are_input_documents =
+        !args.eval_all && !args.inplace && input_files.len() > 1 && input_document_results;
+    // ADR-0030 P3b (#2427): a filter that is neither has its results' documents and files read one
+    // by one as the evaluator hands them over (`results_with_origins`), for every document but the
+    // first file's first, whose results are all of document 0 and file 0.
+    // Not under `--doc`, succinctly's own flag, whose document prints as if it were the only one.
+    let per_result_origin = !args.eval_all
         && !args.inplace
-        && input_files.len() > 1
-        && crate::cli::yq_result_document::results_are_input_documents(&program.expr);
+        && !args.null_input
+        && args.document.is_none()
+        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+        && !results_have_no_document
+        && !input_document_results
+        && !contains_split_doc(&program.expr);
+    let printed_origins = PrintedOrigins::default();
+    // The same for `--eval-all`, whose one evaluation hands its results over with their origins.
+    // Its results interleave the documents (`.x, .x` is each document's `.x`, then each again), so
+    // results that are all nodes of the input documents are read one by one too.
+    let eval_all_origins = args.eval_all
+        && !args.inplace
+        && !args.null_input
+        && args.document.is_none()
+        && matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto)
+        && !results_have_no_document
+        && !contains_split_doc(&program.expr);
+    let mut eval_all_result_origins: Option<Vec<jq::ResultOrigin>> = None;
+    let m2_file_index = Cell::new(0usize);
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
     // `--eval-all`, where an array collects every document's results into one (#4380).
     if !args.eval_all {
@@ -25123,9 +25356,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &gathered.0);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
-                let query_result: QueryResult<'_, Vec<u64>> =
-                    jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
+                let (query_result, origins) = eval_documents_together_noting_origins(
+                    &program.expr,
+                    &all_docs,
+                    eval_all_origins,
+                );
                 let results = query_result_to_owned_values(query_result, &mut sink);
+                eval_all_result_origins = origins;
                 if per_document_by_list
                     && sink.report_count() == reported
                     && sink.halted().is_none()
@@ -25615,15 +25852,31 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // first that produces output may write the document's `---`.
                     let mut doc_has_output = false;
                     let errors_before = sink.program_error_count();
-                    let branch_results =
-                        stream_branch_results(&stream_branches, $cursor, streams_nodes);
+                    // #2427: yq's printer separates results by their own document and file.
+                    let per_result_origin =
+                        per_result_origin && !streams_nodes && !$output_config.no_doc;
+                    let origins_route = per_result_origin
+                        && (m2_file_index.get() > 0
+                            || DocumentCursor::document_index(&$cursor).is_some_and(|d| d > 0));
+                    let (branch_results, mut result_origins) = if origins_route {
+                        results_with_origins(&program.expr, $cursor)
+                    } else {
+                        (
+                            stream_branch_results(&stream_branches, $cursor, streams_nodes),
+                            Vec::new().into_iter(),
+                        )
+                    };
                     for result in branch_results {
+                        let origin = result_origins.next();
+                        // Separated as yq's printer would (#2427), whatever was printed before.
+                        let mut origin_separates =
+                            origin.is_some_and(|origin| printed_origins.separates(origin));
                         // A throwaway flag once the document has output: `emit_yaml_doc_separator` sets it.
                         // Not when every result is separated (#2427): each branch writes its own.
                         let mut comma_dummy = false;
-                        let doc_streamed_ref: &mut bool = if doc_has_output
-                            && !separate_every_result()
-                        {
+                        let doc_streamed_ref: &mut bool = if origin.is_some() {
+                            &mut origin_separates
+                        } else if doc_has_output && !separate_every_result() {
                             &mut comma_dummy
                         } else {
                             $doc_streamed
@@ -25722,6 +25975,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         };
                         if stats.count > 0 || stats.truncated {
                             doc_has_output = true;
+                        }
+                        if per_result_origin && stats.count > 0 {
+                            // The first file's first document's results are all of document 0 and
+                            // file 0.
+                            printed_origins.printed(origin.unwrap_or(jq::ResultOrigin {
+                                document: 0,
+                                file: 0,
+                            }));
+                            *$doc_streamed = true;
                         }
                         if check_inplace_yaml_readback
                             && !stream_emitted_string.get()
@@ -26125,6 +26387,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // #5721: entered once the file is read, which is when the run learns whether
                 // its document is the synthesized empty one (that has no file to name).
                 let _file_index_scope = file_index_scope_for(file_index);
+                m2_file_index.set(file_index);
                 // #2427: a file after the first printed result's separates every result.
                 let _every_result =
                     SeparateEveryResult::enter(results_are_input_documents && yaml_doc_streamed);
@@ -26401,9 +26664,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);
-                let query_result: QueryResult<'_, Vec<u64>> =
-                    jq::eval_documents_together::<Vec<u64>, YqSemantics>(&program.expr, &all_docs);
+                let (query_result, origins) = eval_documents_together_noting_origins(
+                    &program.expr,
+                    &all_docs,
+                    eval_all_origins,
+                );
                 let results = query_result_to_owned_values(query_result, &mut sink);
+                eval_all_result_origins = origins;
                 if is_key_rename {
                     renamed_docs = Some(all_docs);
                 }
@@ -26458,6 +26725,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // Both routes to here count the documents they read; none counted keeps the separator.
             && eval_all_document_count.map_or(true, |count| count > 1);
         let eval_all_render = EvalAllRender {
+            origins: eval_all_result_origins
+                .as_deref()
+                .filter(|origins| origins.len() == results.len()),
             merged_tree: merged_tree.as_ref(),
             rename_trees: rename_trees.as_deref(),
             output_config: &output_config,
@@ -27653,6 +27923,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // internally by `evaluate_yaml_direct_filtered`'s `need_comments`
         // gate below.
         let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
+        // #2427: each file's documents' result origins, where they are read.
+        let mut all_origins: Vec<Vec<Vec<jq::ResultOrigin>>> = Vec::new();
         let mut global_doc_index: usize = 0;
         'collect: for (bytes, format, _, after_bom, file_index) in &input_sources {
             enter_gathered_front_matter(*file_index);
@@ -27664,6 +27936,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // equivalent, and `yq 'file_index' f1 f2` prints `0` then `1`
             // on both binaries because of it.
             let _file_index_scope = file_index_scope_for(*file_index);
+            let dom_origins = per_result_origin.then(|| DomOriginsScope::enter(*file_index));
 
             // Yaml/Auto and Json both go through the same cursor-native
             // evaluator now (#1398) -- see the matching comment on the
@@ -27695,6 +27968,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             )?;
             global_doc_index += num_docs;
             all_results.push(doc_results);
+            all_origins.push(
+                dom_origins
+                    .as_ref()
+                    .map(DomOriginsScope::take_documents)
+                    .unwrap_or_default(),
+            );
             // halt/halt_error (#791) outranks evaluating any further
             // files — whatever was collected so far still prints below.
             if sink.halted().is_some() {
@@ -27751,7 +28030,22 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 output_basis_format(&args, &input_files, source_format),
             );
 
-            for results in doc_results {
+            let mut file_origins = all_origins.get_mut(file_idx).map(std::mem::take);
+            for (document_position, results) in doc_results.into_iter().enumerate() {
+                // #2427: each result is separated by its own document and file, as yq's printer
+                // separates it, where the route read them.
+                let origins = file_origins
+                    .as_mut()
+                    .and_then(|origins| origins.get_mut(document_position))
+                    .map(std::mem::take)
+                    .filter(|origins| origins.len() == results.len())
+                    .filter(|_| {
+                        per_result_origin
+                            && file_output_config.output_format == OutputFormat::Yaml
+                            && !output_config.no_doc
+                            && front_matter_body.is_none()
+                    });
+                let mut origins = origins.map(Vec::into_iter);
                 // Add document separator in YAML mode for multi-doc,
                 // between YAML-resolved documents only, not before the
                 // first one (`any_yaml_doc_output`, see this loop's own
@@ -27767,7 +28061,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // YAML document immediately after a JSON one would
                 // wrongly get a leading separator, while the same YAML
                 // document appearing first would not.
-                let wants_doc_separator = !has_split_doc
+                let wants_doc_separator = origins.is_none()
+                    && !has_split_doc
                     && file_output_config.output_format == OutputFormat::Yaml
                     && !output_config.no_doc
                     && is_multi_doc
@@ -27793,9 +28088,17 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // 2's own (unwanted) separator check to fire on it too.
                 let mut first_result_in_doc = true;
                 for (result, mut comments) in results {
+                    let origin = origins.as_mut().and_then(Iterator::next);
+                    let mut origin_separates =
+                        origin.is_some_and(|origin| printed_origins.separates(origin));
+                    if origin_separates && !file_output_config.nul_output {
+                        writeln!(writer, "---")?;
+                    }
                     // A later file's `---` preamble marker is the separator written above
                     // (#4086): yq prints it once.
-                    if wants_doc_separator && !defer_to_nul_check {
+                    if (wants_doc_separator && !defer_to_nul_check)
+                        || (origin_separates && !file_output_config.nul_output)
+                    {
                         if let Some(rest) = comments
                             .meta()
                             .preamble()
@@ -27822,14 +28125,22 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     if next_in_document && !defer_to_nul_check && split_separator.is_none() {
                         writeln!(writer, "---")?;
                     }
-                    let separator = split_separator.or_else(|| {
-                        (defer_to_nul_check && (first_result_in_doc || next_in_document)).then_some(
+                    let separator = if origin.is_some() {
+                        (origin_separates && file_output_config.nul_output).then_some(
                             DocSeparatorArgs {
-                                doc_streamed: &mut any_yaml_doc_output,
+                                doc_streamed: &mut origin_separates,
                                 no_doc: output_config.no_doc,
                             },
                         )
-                    });
+                    } else {
+                        split_separator.or_else(|| {
+                            (defer_to_nul_check && (first_result_in_doc || next_in_document))
+                                .then_some(DocSeparatorArgs {
+                                    doc_streamed: &mut any_yaml_doc_output,
+                                    no_doc: output_config.no_doc,
+                                })
+                        })
+                    };
                     output_value(
                         &mut writer,
                         &result,
@@ -27837,6 +28148,10 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         &file_output_config,
                         separator,
                     )?;
+                    if let Some(origin) = origin {
+                        printed_origins.printed(origin);
+                        any_yaml_doc_output = true;
+                    }
                     first_result_in_doc = false;
                 }
             }
@@ -27962,6 +28277,9 @@ fn generic_result_has_top_level_string<V: DocumentValue>(result: &GenericResult<
 /// Parameters for [`render_eval_all_results`], shared by the initial render and the `-i`
 /// `--unwrapScalar=false` fallback (#8520).
 struct EvalAllRender<'a> {
+    /// Each result's document and file, where the evaluation handed them over (#2427): yq's
+    /// printer separates the results by them.
+    origins: Option<&'a [jq::ResultOrigin]>,
     merged_tree: Option<&'a CommentTree>,
     rename_trees: Option<&'a [Option<CommentTree>]>,
     output_config: &'a OutputConfig,
@@ -27975,6 +28293,25 @@ struct EvalAllRenderOutcome {
     emitted_string: bool,
 }
 
+/// `--eval-all`'s one evaluation of every document, and each result's document and file when
+/// `origins` asks for them (#2427).
+fn eval_documents_together_noting_origins<'a>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: bool,
+) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
+    if origins {
+        let (result, origins) =
+            jq::eval_documents_together_with_origins::<Vec<u64>, YqSemantics>(expr, documents);
+        (result, Some(origins))
+    } else {
+        (
+            jq::eval_documents_together::<Vec<u64>, YqSemantics>(expr, documents),
+            None,
+        )
+    }
+}
+
 /// Render `--eval-all` results into `writer`, returning whether any result was truthy and whether
 /// any top-level result was a string (#8520).
 fn render_eval_all_results<W: Write>(
@@ -27985,11 +28322,17 @@ fn render_eval_all_results<W: Write>(
     let mut split_doc_state = SplitDocState::new(render.has_split_doc);
     let mut any_truthy = false;
     let mut emitted_string = false;
+    let yaml_documents = !render.has_split_doc
+        && render.output_config.output_format == OutputFormat::Yaml
+        && !render.output_config.no_doc;
+    let origins = render.origins.filter(|_| yaml_documents);
+    let printed_origins = PrintedOrigins::default();
     for (i, result) in results.iter().enumerate() {
-        let wants_doc_separator = !render.has_split_doc
-            && render.output_config.output_format == OutputFormat::Yaml
-            && !render.output_config.no_doc
-            && render.several_documents;
+        let origin = origins.map(|origins| origins[i]);
+        let wants_doc_separator = match origin {
+            Some(origin) => printed_origins.separates(origin),
+            None => yaml_documents && render.several_documents,
+        };
         let mut doc_streamed = i > 0;
         let separator = if render.has_split_doc {
             // The filter explicitly marks its outputs as separate
@@ -28031,6 +28374,9 @@ fn render_eval_all_results<W: Write>(
             render.output_config,
             separator,
         )?;
+        if let Some(origin) = origin {
+            printed_origins.printed(origin);
+        }
     }
     Ok(EvalAllRenderOutcome {
         any_truthy,

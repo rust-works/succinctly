@@ -26902,10 +26902,9 @@ fn test_eval_all_file_index_in_map() -> Result<()> {
     // #2427: `map(f)` is `[.[] | f]` applied to each *document*, so it walks
     // that document's own values -- file 0's document keeps both of them and
     // file 1's keeps none. Real yq prints the same two arrays (`- 1 / - first`
-    // then `[]`); the `---` between them is succinctly's own separator
-    // divergence, which needs per-node document/file provenance real yq's
-    // printer reads and succinctly does not carry (#2427 divergence 2).
-    assert_eq!(stdout, "- 1\n- first\n---\n[]\n");
+    // then `[]`), with no `---` between them: both are new sequences, which have
+    // no document or file, and yq's printer separates by each result's own (#2427).
+    assert_eq!(stdout, "- 1\n- first\n[]\n");
     Ok(())
 }
 
