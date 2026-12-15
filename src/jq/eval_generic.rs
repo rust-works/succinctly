@@ -98473,8 +98473,8 @@ mod direct_select_and_object_fastpath_tests {
         // Pure identity updates preserve `copied_merge`.
         for filter in [
             r#".a[0] | .["<<"] |= ."#,
-            r#".a[0] | .[] |= ."#,
-            r#".a[0] | map_values(.)"#,
+            ".a[0] | .[] |= .",
+            ".a[0] | map_values(.)",
         ] {
             let expr = parse_with_mode(filter, ParserMode::Yq).unwrap();
             let val = eval_with_cursor_using::<YqSemantics, _>(&expr, top)
