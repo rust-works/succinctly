@@ -55369,6 +55369,9 @@ fn yq_reread_path_reachable<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> 
 /// return `false` so the hot path pays zero extra cost.
 pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
     fn has_dynamic(expr: &Expr) -> bool {
+        if is_yq_built_collection_head_member(expr) {
+            return false;
+        }
         match expr {
             Expr::Identity
             | Expr::Field(_)
@@ -55378,7 +55381,17 @@ pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
             | Expr::Literal(_)
             | Expr::Var(_)
             | Expr::TrackedVar(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Error(_)
             | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::Empty) => false,
+            Expr::As { expr, var, body }
+                if var_reaches_path_position(body, var)
+                    && !has_dynamic(expr)
+                    && !has_dynamic(body) =>
+            {
+                false
+            }
             Expr::Paren(inner) | Expr::Optional(inner) => has_dynamic(inner),
             Expr::Pipe(stages) => stages.iter().any(has_dynamic),
             Expr::Comma(branches) => branches.iter().any(has_dynamic),
@@ -55483,9 +55496,7 @@ fn yq_path_value_is_truthy<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> b
     }
     // STYLE-0012: fallback only when `path` contains a non-static step (`Iterate`/`Slice`) that
     // `navigate_prefix_value` cannot walk directly; a non-indexable scalar yields no truthy node.
-    eval_owned_multi::<S>(path, doc)
-        .ok()
-        .is_some_and(|vals| vals.iter().any(OwnedValue::is_truthy))
+    eval_owned_multi::<S>(path, doc).is_ok_and(|vals| vals.iter().any(OwnedValue::is_truthy))
 }
 
 fn yq_pre_select_prefix(expr: &Expr) -> Option<Expr> {
@@ -55807,6 +55818,22 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
     Ok(())
 }
 
+/// Reverse [`crate::jq::parser::yq_first_node_key`]'s synthetic `%key context` wrapper
+/// (`$var | K` -> `K`) when sequential pipe-comma resolution already evaluates each branch's key
+/// directly against `prefixes[0]` (#8973).
+fn yq_strip_key_context_var(expr: &Expr, var: &str) -> Expr {
+    match expr {
+        Expr::Pipe(stages) if matches!(stages.first(), Some(Expr::Var(name)) if name == var) => {
+            let rest: Vec<Expr> = stages[1..]
+                .iter()
+                .map(|s| yq_strip_key_context_var(s, var))
+                .collect();
+            flatten_components(rest)
+        }
+        other => map_subexprs(other, &mut |e| yq_strip_key_context_var(e, var)),
+    }
+}
+
 /// Resolve `target[key]` (or `target[key]?` when `optional` is `true`) sequentially when `target`
 /// carries mutations across comma / `//` branches (#8973). `target` and `key` are evaluated
 /// without optional error suppression so explicit `error(...)` in `key` and out-of-range negative
@@ -55909,7 +55936,11 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
                     } else {
                         navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
                     };
-                    let (vals, _) = eval_owned_multi_keep_partial::<S>(left, left_input);
+                    let (vals, _) = {
+                        let _ro = matches!(cfg.mode, YqSeqReread::ReadOnlyCheck)
+                            .then(yq_read_only_context::enter);
+                        eval_owned_multi_keep_partial::<S>(left, left_input)
+                    };
                     if vals.is_empty() {
                         1
                     } else {
@@ -55984,7 +56015,9 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
                         break;
                     }
                 }
-                if all_expanded {
+                if all_expanded
+                    && (!next_prefixes.is_empty() || yq_assign_path_is_tracked(&tail_expr))
+                {
                     if next_prefixes.is_empty() {
                         return Ok(());
                     }
@@ -56037,6 +56070,10 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
         }
         Expr::IndexExpr { target, key } => {
             yq_resolve_sequential_index_expr::<S>(target, key, false, doc, prefixes, cfg, out_paths)
+        }
+        Expr::As { var, body, .. } if crate::jq::parser::is_yq_key_context_var(var) => {
+            let stripped = yq_strip_key_context_var(body, var);
+            yq_resolve_sequential_expr::<S>(&stripped, doc, prefixes, cfg, out_paths)
         }
         Expr::As {
             expr: bind_expr,
