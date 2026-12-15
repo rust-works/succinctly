@@ -99746,10 +99746,8 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
             let index_key = yq_array_string_key_index::<YqSemantics>(key);
             // Pass 1 (`emit_yq_var_noop_values`) or `resolve_index_expr_sink` already propagated
             // any real index error before this `DontAutoCreate` step runs.
-            match index_one_owned::<YqSemantics>(target, index_key.as_ref().unwrap_or(key), true) {
-                Ok(v) => v,
-                Err(_) => None,
-            }
+            index_one_owned::<YqSemantics>(target, index_key.as_ref().unwrap_or(key), true)
+                .unwrap_or_default()
         }
         OwnedValue::Null => match &*key.canonical() {
             OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
@@ -99803,8 +99801,33 @@ fn eval_yq_dont_auto_create(expr: &Expr, input: &OwnedValue, out: &mut Vec<Owned
         Expr::Pipe(stages) => {
             let mut current = vec![input.clone()];
             for stage in stages {
+                if is_yq_var_stage_once_prefix(stage).is_some() {
+                    // #6821 drain prefix: Pass 1 already validated errors; clear `current` so the
+                    // following `$v`-headed stage runs once.
+                    current.clear();
+                    continue;
+                }
+                if is_yq_tracked_var_headed_write(stage) {
+                    // #6821: yq's `GET_VARIABLE` emits `$v` once regardless of whether the
+                    // preceding stage produced 0 or N outputs.
+                    let mut next = Vec::new();
+                    eval_yq_dont_auto_create(stage, &OwnedValue::Null, &mut next);
+                    current = next;
+                    continue;
+                }
                 if current.is_empty() {
-                    return;
+                    // Inside a comma on an empty context (e.g. `$y.missing | ($y.b, .x)`), any
+                    // `$v`-headed comma member still emits once in yq.
+                    if let Expr::Comma(items) = unwrap_paren(stage) {
+                        let mut next = Vec::new();
+                        for item in items {
+                            if is_yq_tracked_var_headed_write(item) {
+                                eval_yq_dont_auto_create(item, &OwnedValue::Null, &mut next);
+                            }
+                        }
+                        current = next;
+                    }
+                    continue;
                 }
                 let mut next = Vec::new();
                 for v in &current {

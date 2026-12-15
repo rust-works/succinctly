@@ -468,6 +468,41 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
             "(.a as $y | ((.a.missing, $y.b) // .c.b)) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
         ),
+        // `#6821`: inside plain `=` Pass 2, a later `$y` stage still re-seeds once even after an
+        // earlier `$y.missing` stage yielded 0 outputs.
+        ("(.a as $y | (($y.missing | $y.b) // .c.b)) = 5", MAP_JSON),
+        (
+            "(.a as $y | (($y.missing | $y | .b) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | .x | $y.b) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | $y.missing) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing | $y | .missing) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing | ($y.b, .x)) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | ($y.missing, $y.b)) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | ((($y.missing | $y.b), $y.missing) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | ($y.missing // $y.b)) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
     ];
     for (filter, expected) in alt_cases {
         let (out, err, code) = run(filter, MAP)?;
@@ -517,6 +552,11 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
             "(.a as $y | (($y[5], $y[0]) // .c.b)) = 5",
             "a: [1, 2]\nc: {b: 1}\n",
             "{\"a\":[1,2],\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y[] | $y[0]) // .c.b)) = 5",
+            "a: [1, 2]\nc: {b: 1}\n",
+            "{\"a\":[1,2],\"c\":{\"b\":1}}\n",
         ),
         (
             "(.a as $y | (($y[.k], $y.b) // .c.b)) = 5",
