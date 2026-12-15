@@ -308,7 +308,7 @@ fn obj_op() -> impl Strategy<Value = ObjOp> {
 /// (shadowed repeats included), not just the collapsed view.
 fn snapshot(m: &ObjectMap) -> Vec<(String, OwnedValue)> {
     m.occurrences()
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.to_string(), v.clone()))
         .collect()
 }
 

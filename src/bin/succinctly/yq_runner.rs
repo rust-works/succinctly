@@ -10231,8 +10231,8 @@ fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> Owne
             let mut out = ObjectMap::with_capacity(map.len());
             for (key, member) in map {
                 if key != "<<" || sources.is_none() {
-                    out.insert(
-                        key.clone(),
+                    out.insert_shared(
+                        succinctly::jq::SharableString::from(key),
                         merges_resolved(member, tree.field(key), depth + 1),
                     );
                 }
@@ -10240,9 +10240,9 @@ fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> Owne
             for (source, source_tree) in sources.unwrap_or_default() {
                 if let OwnedValue::Object(members) = merges_resolved(source, source_tree, depth + 1)
                 {
-                    for (key, member) in &members {
-                        if !out.contains_key(key) {
-                            out.insert(key.clone(), member.clone());
+                    for (key, member) in members.into_shared_iter() {
+                        if !out.contains_key(key.as_str()) {
+                            out.insert_shared(key, member);
                         }
                     }
                 }

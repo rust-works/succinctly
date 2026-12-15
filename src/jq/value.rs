@@ -4300,7 +4300,7 @@ impl SharableString {
         *self = Self {
             repr: SharableStringRepr {
                 shared: SharedStringParts {
-                    ptr: raw as *const u8,
+                    ptr: raw.cast::<u8>(),
                     len,
                     tag_word: TAG_SHARED_WORD,
                 },
