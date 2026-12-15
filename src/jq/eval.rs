@@ -99978,9 +99978,7 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
                     del_target_shape(s) == DelTargetShape::Navigation
                         && !yq_del_target_has_side_effect(s)
                 });
-                let suffix_safe = suffix.iter().all(|s| {
-                    !yq_stage_can_reemit(s) && !super::eval_generic::yq_stage_built_once(s)
-                });
+                let suffix_safe = suffix.iter().all(|s| !yq_stage_may_reemit_over_empty(s));
                 if !prefix_safe || !suffix_safe {
                     out.push(Cow::Borrowed(expr));
                     return true;
@@ -100279,7 +100277,7 @@ fn yq_del_target_may_reemit_after_empty(target: &Expr) -> bool {
     stages.len() > 1
         && stages[1..]
             .iter()
-            .any(|s| yq_stage_can_reemit(s) || super::eval_generic::yq_stage_built_once(s))
+            .any(|s| yq_stage_may_reemit_over_empty(s))
 }
 
 /// Whether `target` is a pipe whose last stage yq always answers once over an empty context
@@ -100295,10 +100293,30 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
     let last = stages[stages.len() - 1];
     let intermediate_may_reemit = stages[1..stages.len() - 1]
         .iter()
-        .any(|s| yq_stage_can_reemit(s) || super::eval_generic::yq_stage_built_once(s));
+        .any(|s| yq_stage_may_reemit_over_empty(s));
     !intermediate_may_reemit
         && del_target_shape(last) == DelTargetShape::Parentless
         && yq_constant_cannot_raise(last)
+}
+
+/// Whether `expr` may produce an output (or raise) when evaluated over an empty context in yq,
+/// including through unmarked `IndexExpr`/`SliceExpr` targets (#8267).
+fn yq_stage_may_reemit_over_empty(expr: &Expr) -> bool {
+    if yq_stage_can_reemit(expr) || super::eval_generic::yq_stage_built_once(expr) {
+        return true;
+    }
+    match unwrap_paren(expr) {
+        Expr::Optional(inner)
+        | Expr::IndexExpr { target: inner, .. }
+        | Expr::SliceExpr { target: inner, .. } => yq_stage_may_reemit_over_empty(inner),
+        Expr::Pipe(stages) => stages.iter().any(yq_stage_may_reemit_over_empty),
+        Expr::Comma(branches) => branches.iter().any(yq_stage_may_reemit_over_empty),
+        Expr::Alternative(a, b)
+        | Expr::As {
+            expr: a, body: b, ..
+        } => yq_stage_may_reemit_over_empty(a) || yq_stage_may_reemit_over_empty(b),
+        _ => false,
+    }
 }
 
 /// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
@@ -100334,21 +100352,44 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
                     )
         )
     }
+    /// Conservatively whether `expr` is guaranteed to yield at least one output on a non-empty
+    /// parentless input (so `Or`, `Compare`, and `+` cannot fall back to `right`'s parent).
+    fn expr_always_yields(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Identity
+            | Expr::Literal(_)
+            | Expr::Array(_)
+            | Expr::StringInterpolation(_)
+            | Expr::Not
+            | Expr::Builtin(
+                Builtin::StrEnv(_)
+                | Builtin::Now
+                | Builtin::ToString
+                | Builtin::Length
+                | Builtin::Type,
+            ) => true,
+            other if is_parentless_var(other) => true,
+            _ => false,
+        }
+    }
     fn operand(expr: &Expr, empty_input: bool) -> bool {
         match unwrap_paren(expr) {
             Expr::Arithmetic { left, right, .. } => {
                 operand(left, empty_input) && operand(right, empty_input)
             }
-            Expr::Compare { left, .. } | Expr::And(left, _) | Expr::Or(left, _) => {
+            Expr::And(left, _) => operand(left, empty_input),
+            Expr::Compare { left, right, .. } | Expr::Or(left, right) => {
                 operand(left, empty_input)
+                    && (empty_input || operand(right, false) || expr_always_yields(left))
             }
             Expr::Alternative(left, right) => {
                 operand(left, empty_input)
                     && (operand(right, empty_input)
-                        || (empty_input
-                            && !yq_stage_can_reemit(right)
-                            && !super::eval_generic::yq_stage_built_once(right)))
+                        || (empty_input && !yq_stage_may_reemit_over_empty(right)))
             }
+            Expr::Array(_) => empty_input,
+            Expr::Pipe(_) => tail(expr, empty_input, false),
+            Expr::SliceExpr { target, .. } => operand(target, empty_input),
             Expr::StringInterpolation(_) | Expr::Error(Some(_)) => true,
             other if is_parentless_var(other) => true,
             other => {
@@ -100365,12 +100406,25 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
             | Expr::Format(_)
             | Expr::Slice { .. }
             | Expr::Builtin(Builtin::Select(_) | Builtin::Map(_) | Builtin::Filter(_)) => true,
-            Expr::SliceExpr { target, .. } => preserves_parentless_expr(target),
-            Expr::Negate(inner) => preserves_parentless_expr(inner),
-            Expr::Arithmetic { left, .. }
-            | Expr::Compare { left, .. }
-            | Expr::And(left, _)
-            | Expr::Or(left, _) => preserves_parentless_expr(left),
+            Expr::Optional(inner) => preserves_parentless_stage(inner),
+            Expr::SliceExpr { target: inner, .. } | Expr::Negate(inner) => {
+                preserves_parentless_expr(inner)
+            }
+            // When `left` may yield empty on a non-empty input, yq's `+`, comparisons, and `or`
+            // fall back to `right` and keep `right`'s parent (`rn.replace(...)`), so `right` must
+            // also preserve parentlessness unless `left` is guaranteed to yield.
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            }
+            | Expr::Compare { left, right, .. }
+            | Expr::Or(left, right) => {
+                preserves_parentless_expr(left)
+                    && (preserves_parentless_expr(right) || expr_always_yields(left))
+            }
+            Expr::Arithmetic { left, .. } | Expr::And(left, _) => preserves_parentless_expr(left),
             Expr::Alternative(left, right) => {
                 preserves_parentless_expr(left) && preserves_parentless_expr(right)
             }
@@ -100384,7 +100438,6 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
     }
     fn preserves_parentless_expr(expr: &Expr) -> bool {
         match unwrap_paren(expr) {
-            Expr::Identity => true,
             Expr::Pipe(stages) => stages.iter().all(preserves_parentless_stage),
             other => operand(other, false) || preserves_parentless_stage(other),
         }
@@ -100397,10 +100450,8 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
                 judged.is_some_and(|at| {
                     let start = usize::from(skip_head).min(at);
                     let prior = &flat[start..at];
-                    let stage_empty = empty_input
-                        && !prior.iter().any(|s| {
-                            yq_stage_can_reemit(s) || super::eval_generic::yq_stage_built_once(s)
-                        });
+                    let stage_empty =
+                        empty_input && !prior.iter().any(|s| yq_stage_may_reemit_over_empty(s));
                     tail(flat[at], stage_empty, false)
                 })
             }
@@ -101048,27 +101099,53 @@ fn del_target_shape(expr: &Expr) -> DelTargetShape {
         ) => Parentless,
         Expr::Optional(inner) | Expr::Paren(inner) => del_target_shape(inner),
         Expr::Pipe(stages) => {
+            fn expr_ends_in_array(e: &Expr) -> bool {
+                match unwrap_paren(e) {
+                    Expr::Array(_) => true,
+                    Expr::Optional(inner) => expr_ends_in_array(inner),
+                    Expr::Comma(branches) => branches.iter().any(expr_ends_in_array),
+                    _ => false,
+                }
+            }
             // A trailing `select` hands its input on (#8020): `1 | select(true)` and
             // `line | select(true)` are still that parentless node, so `del(.a, (1 | select(true)))`
             // deletes nothing and `del((1 | select(true)), .a)` deletes `.a`, as in yq.
-            let judged = stages
+            let flat = flatten_pipe_stages(stages);
+            let judged = flat
                 .iter()
-                .rposition(|s| !matches!(s, Expr::Builtin(Builtin::Select(_))))
-                .map_or(stages.len(), |at| at + 1);
-            let judged_last = stages[..judged].last();
+                .rposition(|s| !matches!(unwrap_paren(*s), Expr::Builtin(Builtin::Select(_))))
+                .map_or(flat.len(), |at| at + 1);
+            let judged_last = flat[..judged].last().copied();
             // #8454: a metadata reader after a live bound variable (`$v | ... | tag`) keeps
             // `$v`'s slot in yq rather than producing a parentless root node; never silently
             // classify an un-admitted variable pipe as `Parentless`.
             if judged_last.is_some_and(is_yq_metadata_reader)
-                && stages[..judged.saturating_sub(1)]
+                && flat[..judged.saturating_sub(1)]
                     .iter()
-                    .any(has_live_yq_bind_slot)
+                    .any(|s| has_live_yq_bind_slot(s))
+            {
+                return Other;
+            }
+            // #8267: an array constructor (`[...]`) uses `CreateReplacement` in yq, so after a
+            // stage that may yield a node with a parent (`.c[] | [.]`, `.c[] | [1]`, `$v | [.]`)
+            // it keeps that node's slot rather than acting as a parentless stop. Only a bare `[...]`
+            // or a prefix of root/parentless/`select` stages guarantees a parentless result; when
+            // the prefix yields nothing (`.e[] | [1]`), `yq_del_target_ends_in_constant` and
+            // `yq_del_target_ends_once` still supply the empty-context stop.
+            if judged_last.is_some_and(expr_ends_in_array)
+                && judged > 1
+                && flat[..judged - 1].iter().any(|s| {
+                    !matches!(
+                        unwrap_paren(s),
+                        Expr::Identity | Expr::Builtin(Builtin::Select(_))
+                    ) && del_target_shape(s) != Parentless
+                })
             {
                 return Other;
             }
             match judged_last.map(del_target_shape) {
                 Some(Parentless) => Parentless,
-                _ if stages.iter().all(|s| del_target_shape(s) == Navigation) => Navigation,
+                _ if flat.iter().all(|s| del_target_shape(s) == Navigation) => Navigation,
                 _ => Other,
             }
         }
@@ -125889,6 +125966,7 @@ fn yq_del_walk_empty_context(
     // pipes without flattening through `eval_owned_multi_keep_partial`.
     match expr {
         Expr::Paren(inner) => return yq_del_walk_empty_context(inner, doc, optional, mode),
+        Expr::Optional(inner) => return yq_del_walk_empty_context(inner, doc, true, mode),
         Expr::Comma(branches) => {
             let mut out = Vec::new();
             for branch in branches {
@@ -126040,6 +126118,50 @@ fn yq_del_walk_empty_context(
                 }
             }
             return Ok(out);
+        }
+        Expr::IndexExpr { target, key } => {
+            let target_nodes = yq_del_walk_empty_context(target, doc, false, mode)?;
+            if target_nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let key_nodes = yq_del_walk_empty_context(
+                key,
+                doc,
+                false,
+                YqDelWalkMode::Subexpr {
+                    absent_field_is_null: false,
+                },
+            )?;
+            if key_nodes.is_empty() {
+                return yq_del_walk_expr_inner(&Expr::Iterate, target_nodes, doc, false, mode);
+            }
+            let mut out = Vec::new();
+            for kn in &key_nodes {
+                let step = Expr::IndexExpr {
+                    target: Box::new(Expr::Identity),
+                    key: Box::new(owned_to_expr(kn.value(doc))),
+                };
+                out.extend(yq_del_walk_expr_inner(
+                    &step,
+                    target_nodes.clone(),
+                    doc,
+                    optional,
+                    mode,
+                )?);
+            }
+            return Ok(out);
+        }
+        Expr::SliceExpr { target, start, end } => {
+            let target_nodes = yq_del_walk_empty_context(target, doc, false, mode)?;
+            if target_nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let slice = Expr::SliceExpr {
+                target: Box::new(Expr::Identity),
+                start: start.clone(),
+                end: end.clone(),
+            };
+            return yq_del_walk_expr_inner(&slice, target_nodes, doc, optional, mode);
         }
         Expr::Pipe(stages)
             if expr.yq_dotless_index_expr().is_none()
