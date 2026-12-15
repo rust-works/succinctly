@@ -67064,11 +67064,9 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                     } => Some((path, rhs, matches!(op, AssignOp::Add))),
                     _ => None,
                 };
+                let is_plain_assign = matches!(strip_parens(stage), Expr::Assign { .. });
                 // #8012: a `=` takes a computed key's no-op while its targets resolve here.
-                let noop = super::eval::yq_pathless_noop::enter(matches!(
-                    strip_parens(stage),
-                    Expr::Assign { .. }
-                ));
+                let noop = super::eval::yq_pathless_noop::enter(is_plain_assign);
                 // #8135: yq never reads the right side of an assignment whose targets are no-ops
                 // or only create what they walk, so neither does a prefetch of it: the write runs
                 // with a `null` it never reads (`.r[] = (.b | error(key))` over `r: null` is
@@ -67095,7 +67093,13 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 }
                 let rhs_document = match assign {
                     Some((path, rhs, scalar_slice_noop)) => {
-                        match yq_assign_rhs_document::<S>(path, rhs, &value, scalar_slice_noop) {
+                        match yq_assign_rhs_document::<S>(
+                            path,
+                            rhs,
+                            &value,
+                            scalar_slice_noop,
+                            is_plain_assign,
+                        ) {
                             Ok(doc) => doc,
                             Err(EvalEscape::Error(_)) if optional => return Flow::Exhausted,
                             Err(EvalEscape::Error(e)) => return Flow::Escaped(Control::Error(e)),

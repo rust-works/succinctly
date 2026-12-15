@@ -1690,7 +1690,7 @@ Three things differ.
   A prefix of single-valued navigation is not rewritten, so `.n as $v | .x | $v | line` is `2` and its flow style is kept.
 - **A path expression.**
   The argument of `path(f)` (a `--jq-extensions` form, yq's `path` being nullary) keeps its per-node reading, as it had no oracle.
-  `del(.x[] | $v)` is `Invalid path expression` here, as before this change, and a no-op in yq ([#2643](https://github.com/rust-works/succinctly/issues/2643)).
+  `del(.x[] | $v)` deletes `$v`'s live slot in both yq and here since [#8454](https://github.com/rust-works/succinctly/issues/8454) ([#2643](https://github.com/rust-works/succinctly/issues/2643)).
   The left side of a write (`(.x[] | $v) = 5`) is a no-op in both.
 
 ### `env(NAME)` and `strenv(NAME)` read the variable once for their whole context ([#7996](https://github.com/rust-works/succinctly/issues/7996))
@@ -3450,11 +3450,7 @@ bare `del(.)` prints nothing. The check is syntactic -- the target is a variable
 else -- because the resolved branch does not remember how it reached the root. So a spelling
 that reaches the root variable through anything but identities still empties the document:
 `. as $y | del($y // .)` and `. as $y | del($y | select(true))` print nothing where yq prints it.
-What stays
-different, all of it yq's node identity ([#2643](https://github.com/rust-works/succinctly/issues/2643)):
-a variable bound below the root (`.a as $y | del($y)` deletes `.a` in yq, refuses here),
-and the mixed orders `del(., $y)` / `del(.a, $y)` (yq keeps the document, succinctly empties it): a bound variable
-is tracked here, so it does not end the loop the way yq's parentless node does.
+Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), a variable bound below the root (`.a as $y | del($y)` deletes `.a`) and the mixed orders (`del(.a, $y)`, `del($y, .a)`) match yq as well (`tests/yq_cli/i2643b.rs` and `tests/yq_cli/i8454.rs`).
 
 A `null`/`true`/`false` literal identical to the input that sits in a `del()` the order rule
 does not cover (a derived or bound sibling, so the group refuses) is still skipped only when
@@ -6265,18 +6261,19 @@ Captured on `a: [1, 2, 3]`:
 The parser does it in yq mode (`yq_var_write_rebind` in [src/jq/parser.rs](../../../src/jq/parser.rs)): the first stage of an `as` body that writes a path rooted at `$x` becomes a rebinding of `$x` to the written copy, and a later such stage is rewritten the same way, so both evaluators and every output route see one shape.
 `succinctly jq` matches jq 1.7.1 (`Invalid path expression ...`, exit 5) and is not affected.
 
-Since [#8454](https://github.com/rust-works/succinctly/issues/8454), `del($x)`, `del($x | length)`, `del($x | tag)`, `del($x | kind)`, `del($x | key)`, `del($x[1:])`, `del($x[$i:])`, `del($x[0] | parent)`, `del(.a as $x | $x)`, `.a[1] as $y | del(.a[0]) | del($y)`, and relative subtree forms (`.a.b as $y | .a | del($y)`, `.a.b as $y | .c | del($y)`) also match yq: `$x` carries the bound node's live slot so `del($x)` and parent-preserving stages delete it from the document while stepping into `$x`'s copy (`del($x[0])`, `del($x[])`) still mutates only the copy.
+Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), `del($x)`, `del($x | length)`, `del($x | tag)`, `del($x | kind)`, `del($x | key)`, `del($x[1:])`, `del($x[$i:])`, `del($x[0] | parent)`, `del(.a as $x | $x)`, `del(.a as $x | .c | $x)`, `.a as $y | del($y) | .a = 3 | del($y)`, `.a[1] as $y | del(.a[0]) | del($y)`, and relative subtree forms (`.a.b as $y | .a | del($y)`, `.a.b as $y | .c | del($y)`) also match yq: `$x` carries the bound node's live slot so `del($x)` and parent-preserving stages delete it from the document while stepping into `$x`'s copy (`del($x[0])`, `del($x[])`) still mutates only the copy.
+Variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`, `(.a as $y | .a | $y.b) = 5`, `(. as $y | $y.a) = 5`, `(. as $y | $y.a.b) = 5`, `(.a as $y | $y) = 5`, `|=`, `+=`, `-=`, `*=`, `//=` under `--jq-extensions`, `//` alternatives such as `(.a as $y | ($y.b // .c.b)) = 5`, mixed commas with live siblings including `(.a as $y | ($y, .c) | .b) = 5`, and writes inside constructions such as `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}`) also leave the document unchanged in yq mode while propagating LHS, RHS, update-filter, and compound-arithmetic errors (pinned in `tests/yq_cli/i2643b.rs`).
 
 Still different, each in yq v4.53.3 against `succinctly yq`:
 
-- **A variable-rooted path inside the left side of a write.**
-  `(.a as $y | .c | $y.b) = 5` and `(.a as $y | .a | $y.b) = 5` keep the document in yq, and refuse here.
-  `(. as $y | $y.a) = 5` keeps the document in yq and writes `.a` here.
-- **A write inside a construction.**
-  `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}` collect the unchanged document in yq, and refuse here.
-  Only stages of the `as` body's pipe, of a pipe nested in it, and of the body of a nested `as` are rewritten.
-- **Mutating a sibling subtree through `with(...)`.**
-  `.a.b as $v | with(.c; del($v))` mutates `.a` in place in yq (`{"a":{},"c":{"b":9}}`), while `succinctly yq` evaluates `with(.c; ...)` on `.c` alone and leaves `.a` unchanged.
+- **Vivifying an absent prefix or absent `//` left before a variable-rooted write target.**
+  `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and `(.a as $y | (.missing // $y.b)) = 5` creates `missing: null` in yq; both leave the document unchanged here.
+- **Bracket-indexing a variable after an empty prefix (`select(false) | $y[-5]`).**
+  In yq `select(false) | $y[-5]` evaluates the bracket index against the empty context and splats `$y[]` (so `(.a as $y | select(false) | $y[-5]) = 5` exits 0 in yq), whereas succinctly lowers `$y[-5]` to `$y | .[-5]` and raises out-of-range on both reads and writes.
+- **Climbing back to the live document via `parent` in a variable-rooted write target.**
+  `(.a as $y | .c | $y | parent) = 5` replaces the document with `5` in yq, and leaves the document unchanged here.
+- **Mutating a sibling subtree through `with(...)` or `|=`.**
+  `.a.b as $v | with(.c; del($v))` and `.a as $y | .c |= del($y)` mutate `.a` in place in yq, while `succinctly yq` evaluates the update body on `.c` alone and leaves `.a` unchanged.
 - **`.[] as $y | del($y)`.**
   Both results are the one mutated root in yq (`{}` twice), where each binding here has its own copy.
 - **Unadmitted collection transforms after `$x` inside `del(...)`.**

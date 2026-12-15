@@ -4,9 +4,9 @@
 //! stage's input and not against `$y`, and the write stage itself answers its input. Every row is
 //! `yq -o=json -I0 FILTER` captured from yq v4.53.3.
 //!
-//! Not covered here, and recorded in `docs/compliance/yq/limitations.md`: a bare `del($y)` (yq
-//! deletes the bound node from its live parent), a var-rooted path nested in an assignment's left
-//! side (`(.a as $y | .c | $y.b) = 5`), and a write inside a comma.
+//! Bare `del($y)` and variable-rooted paths nested in a write's left side
+//! (`(.a as $y | .c | $y.b) = 5`, `(. as $y | $y.a) = 5`, etc.) are covered in `i2643b.rs` and
+//! `i8454.rs`.
 
 use anyhow::Result;
 
