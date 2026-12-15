@@ -56329,7 +56329,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
                     alias_identity::Redirect::THROUGH,
                 );
                 redirect_yq_vivify_paths(&mut alt_vivify_paths2, &doc);
-                if !paths2.is_empty()
+                if (!paths2.is_empty() || !alt_vivify_paths2.is_empty())
                     && paths2.len() >= paths.len()
                     && paths2
                         .iter()

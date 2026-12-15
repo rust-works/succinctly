@@ -534,6 +534,22 @@ fn comma_cross_field_pipe_select_alt_and_as_8973() -> Result<()> {
                 "{\"a\":1,\"zz\":[null]}\n",
             ),
             (
+                "(.zz[(.zz|tag)] // 1) = 5",
+                "{\"a\":1,\"zz\":{\"!!null\":null}}\n",
+            ),
+            (
+                "(.zz[(.zz|length)] // .b) = 5",
+                "{\"a\":1,\"zz\":[null,null],\"b\":5}\n",
+            ),
+            (
+                "(.zz[(.zz|length)] // .b) = (.zz | length)",
+                "{\"a\":1,\"zz\":[null,null],\"b\":2}\n",
+            ),
+            (
+                "(.zz[(.zz|tag)] // .b) = 5",
+                "{\"a\":1,\"zz\":{\"!!null\":null},\"b\":5}\n",
+            ),
+            (
                 "(.zz[(.zz|length)] // select(false)) = 5",
                 "{\"a\":1,\"zz\":[null,5]}\n",
             ),
