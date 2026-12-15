@@ -110379,7 +110379,25 @@ mod fold_env {
     use core::cell::{Cell, RefCell};
     use core::marker::PhantomData;
 
-    use super::{substitute_var, Expr, OwnedValue};
+    use super::{
+        any_subexpr, reads_var, substitute_var, substitute_var_impl, Expr, LazyMarker, Origin,
+        OwnedValue,
+    };
+
+    /// Substitute `$var` with `value` during [`materialize`], preserving `Rc` container identity
+    /// (#3069/#3943) and `#6832` refcounted shared strings via an untracked [`LazyMarker`]
+    /// instead of rebuilding containers as literal AST (#8943).
+    #[inline]
+    fn substitute_for_materialize(expr: &Expr, var: &str, value: &OwnedValue) -> Expr {
+        if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+            || matches!(value, OwnedValue::String(s) if s.is_shared())
+        {
+            let marker = LazyMarker::new(value, Origin::Untracked, None);
+            substitute_var_impl(expr, var, value, Some(&marker))
+        } else {
+            substitute_var(expr, var, value)
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum Frame {
@@ -110581,13 +110599,15 @@ mod fold_env {
         })
     }
 
-    /// Cold helper for `shared_value_ask`: materializes any active `fold_env` variables into
-    /// `expr` so bytecode compilation (`shared_value_code`) sees a self-contained expression.
+    /// Cold helper for `shared_value_ask` and `LazySeq::push_map_in_place`: materializes any
+    /// active `fold_env` variables read by `expr` so bytecode compilation (`shared_value_code`)
+    /// and deferred `map(f)` stages see a self-contained expression with container identity
+    /// (#3069/#3943) and `#6832` shared strings preserved (#8943).
     #[cold]
     #[inline(never)]
     #[allow(unsafe_code)] // reads borrowed pointers guaranteed live by their active `Guard`
     pub(super) fn materialize(expr: &Expr) -> Cow<'_, Expr> {
-        if DEPTH.with(Cell::get) == 0 {
+        if DEPTH.with(Cell::get) == 0 || !any_subexpr(expr, &mut |e| matches!(e, Expr::Var(_))) {
             return Cow::Borrowed(expr);
         }
         STACK.with(|stack| {
@@ -110605,9 +110625,11 @@ mod fold_env {
                         let k = unsafe { &*frame_name };
                         if !seen.contains(&k) {
                             seen.push(k);
-                            let v = unsafe { &*value };
                             let cur = rebuilt.as_ref().unwrap_or(expr);
-                            rebuilt = Some(substitute_var(cur, k, v));
+                            if reads_var(cur, k) {
+                                let v = unsafe { &*value };
+                                rebuilt = Some(substitute_for_materialize(cur, k, v));
+                            }
                         }
                     }
                     Frame::Slice {
@@ -110620,7 +110642,9 @@ mod fold_env {
                             if !seen.contains(&k.as_str()) {
                                 seen.push(k.as_str());
                                 let cur = rebuilt.as_ref().unwrap_or(expr);
-                                rebuilt = Some(substitute_var(cur, k, v));
+                                if reads_var(cur, k) {
+                                    rebuilt = Some(substitute_for_materialize(cur, k, v));
+                                }
                             }
                         }
                         // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
@@ -110629,7 +110653,9 @@ mod fold_env {
                             if !seen.contains(&k.as_str()) {
                                 seen.push(k.as_str());
                                 let cur = rebuilt.as_ref().unwrap_or(expr);
-                                rebuilt = Some(substitute_var(cur, k, &null_val));
+                                if reads_var(cur, k) {
+                                    rebuilt = Some(substitute_var(cur, k, &null_val));
+                                }
                             }
                         }
                     }

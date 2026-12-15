@@ -119,3 +119,29 @@ fn fold_env_foreach_suspends_across_continuation_sink_8943() -> Result<()> {
     }
     Ok(())
 }
+
+/// Covers `fold_env::materialize` preserving jq container identity (#3069/#3943) when snapshotting
+/// bound arrays/objects into `LazySeq` `map(f)` stages (observable via `nan` pointer identity).
+#[test]
+fn fold_env_lazy_seq_snapshot_preserves_container_identity_8943() -> Result<()> {
+    let rows = [
+        ("[1]", "[nan] as $a | (map($a) | .[0] == $a)", "true\n"),
+        ("[1]", "[nan] as $a | (map([$a]) | .[0][[$a]])", "[0]\n"),
+        ("[1]", "{x: nan} as $a | (map($a) | .[0] == $a)", "true\n"),
+        ("[1,2]", "[nan] as $a | (map($a) | .[0] == .[1])", "true\n"),
+        (
+            "[1,2]",
+            "{x: nan} as $a | (map($a) | .[0] == .[1])",
+            "true\n",
+        ),
+    ];
+    for (input, program, expected) in rows {
+        let (out, err, code) = run_jq_full(&["-c", program], Some(input))?;
+        assert_eq!(
+            (out.as_str(), err.as_str(), code),
+            (expected, "", 0),
+            "`{program}`"
+        );
+    }
+    Ok(())
+}
