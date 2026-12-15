@@ -1418,6 +1418,8 @@ What still differs:
 - `document_index` read after a replacement of a written document's root answers that document, where yq answers `0`: `.a = 1 | length | document_index` over `a: 1` / `---` / `a: 2` is `0` / `1` here and `0` / `0` in yq.
   The separators of `.a = 1 | length` agree: the evaluator hands the result over with yq's origin, and only the builtin's read of it differs.
 - `--doc N`, succinctly's own flag, prints the selected document as if it were the only one, so its results are separated as before #2427.
+- A value `eval` builds from a literal keeps the document it was evaluated in, where yq's is a fresh node of document 0: `.a, eval("\"x\"")` over `a: 1` / `---` / `a: 2` is `1`, `x`, `---`, `2`, `x` here and `1`, `x`, `---`, `2`, `---`, `x` in yq.
+  Before #2427 the second `x` was not separated either; `eval` alone already differs from yq in other ways.
 
 ### Unreadable top-level string results under `-i` are quoted (or refused) — ADR-0018 rule 4(a) (#8520)
 
