@@ -30316,9 +30316,13 @@ pub fn yq_sort_permutation(items: &[OwnedValue], key_expr: Option<&Expr>) -> Opt
         return Some((0..n).collect());
     }
     let Some(f) = key_expr.filter(|f| !is_bare_identity(f)) else {
-        let mut indices: Vec<usize> = (0..n).collect();
-        yq_sort_by(&mut indices, |&i| core::slice::from_ref(&items[i]));
-        return Some(indices);
+        let mut keyed: Vec<(OwnedValue, usize)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.clone(), i))
+            .collect();
+        yq_sort_by(&mut keyed, |(item, _)| core::slice::from_ref(item));
+        return Some(keyed.into_iter().map(|(_, i)| i).collect());
     };
     let _scope = by_key_scope::<YqSemantics>();
     let mut keyed: Vec<(Vec<OwnedValue>, usize)> = vec_with_capacity(n);
