@@ -256,12 +256,30 @@ fn computed_union_absent_branch_and_slice_flow_style_8959() -> Result<()> {
             "[\"flow\",\"\",{},{\"k\":1}]\n",
         ),
         (
+            ".a[1:] | [.[] | (., . + {\"k\": 1}) | (line, .)]",
+            "[3,3,{},{\"k\":1}]\n",
+        ),
+        (
             ".a[1:][0] + {\"k\": 1} | [style, line, .]",
             "[\"\",3,{\"k\":1}]\n",
         ),
     ];
     check(doc_flow, flow_rows)?;
-    check_ea(doc_flow, flow_rows)
+    // `--eval-all` reindexes YAML through JSON without YAML styles (#4380), while `line` is
+    // resolved from the source index (#4646, #8523).
+    check_ea(
+        doc_flow,
+        &[
+            (
+                ".a[1:] | [.[] | (., . + {\"k\": 1}) | (line, .)]",
+                "[3,3,{},{\"k\":1}]\n",
+            ),
+            (
+                ".a[1:][0] + {\"k\": 1} | [style, line, .]",
+                "[\"\",3,{\"k\":1}]\n",
+            ),
+        ],
+    )
 }
 
 /// `succinctly jq` keeps jq 1.7.1's element-major order and is unaffected.

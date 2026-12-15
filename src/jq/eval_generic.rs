@@ -33962,8 +33962,8 @@ fn run_yq_stages_positioned<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let stages = rest.stages();
-    if !stages.iter().any(needs_path_context)
-        && !(matches!(pos.node, PathNode::Owned(_, Some(_)))
+    if !(stages.iter().any(needs_path_context)
+        || matches!(pos.node, PathNode::Owned(_, Some(_)))
             && stages.first().is_some_and(path_context_is_navigational))
     {
         return continue_pipe_element_generic::<S, V>(
@@ -65498,16 +65498,19 @@ fn owned_identity_operand<S: EvalSemantics, V: DocumentValue>(
                 };
                 let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
                 let (val, mut oid) = match &pos.node {
-                    PathNode::At(c)
-                        if !path_context_at_slice_member::<S, V>(&pos)
-                            && !pos.trail_overrides_cursor_path =>
-                    {
-                        (to_owned_cursor::<S, _>(c)?, OwnedIdentity::kept(*c))
+                    PathNode::At(c) => {
+                        // STYLE-0012: decoding a live document cursor raises decode failures
+                        // regardless of `optional` (#1755), matching `eval_pos_absent_rest`.
+                        let val = to_owned_cursor::<S, _>(c)?;
+                        let oid = if path_context_at_slice_member::<S, V>(&pos)
+                            || pos.trail_overrides_cursor_path
+                        {
+                            path_context_absent_identity::<V, S>(&pos, &mut base_cache)?
+                        } else {
+                            OwnedIdentity::kept(*c)
+                        };
+                        (val, oid)
                     }
-                    PathNode::At(c) => (
-                        to_owned_cursor::<S, _>(c)?,
-                        path_context_absent_identity::<V, S>(&pos, &mut base_cache)?,
-                    ),
                     PathNode::Owned(v, _) => (
                         (**v).clone(),
                         path_context_absent_identity::<V, S>(&pos, &mut base_cache)?.without_meta(),
@@ -65521,7 +65524,7 @@ fn owned_identity_operand<S: EvalSemantics, V: DocumentValue>(
                     oid.origin_detached = true;
                     oid.origin_src = None;
                 } else if oid.origin_src.is_none() {
-                    oid.origin_src = id.origin_src.clone();
+                    oid.origin_src.clone_from(&id.origin_src);
                 }
                 return Ok(Some((val, oid)));
             }
