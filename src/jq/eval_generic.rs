@@ -34325,7 +34325,7 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     let leaving = &stages[leave_at];
     let after = &stages[leave_at + 1..];
     let preserves = stages[leave_at..].iter().all(yq_stage_preserves_node);
-    let key_stage = matches!(strip_parens(leaving), Expr::Builtin(Builtin::Key));
+    let leaving_preserves = yq_stage_preserves_node(leaving);
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     for item in mid.iter() {
         let YqContextNode::Cursor(c) = item.node else {
@@ -34354,8 +34354,16 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                     .as_ref()
                     .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
                 eval_each_generic::<S, V>(leaving, c.value(), optional, Some(c), &mut |gen_item| {
-                    if key_stage && matches!(gen_item, GenericItem::OneCursor(_)) {
-                        let entry = match yq_context_item::<_, S>(gen_item, item.tag) {
+                    if let GenericItem::OneCursor(c_out) | GenericItem::OneCursorValue(c_out, _) =
+                        &gen_item
+                    {
+                        let cursor_tag = YqContextTag {
+                            together: item.tag.together && leaving_preserves,
+                            origin: item.tag.origin,
+                            detached,
+                            at_doc_root: c_out.document_parent().is_none(),
+                        };
+                        let entry = match yq_context_item::<_, S>(gen_item, cursor_tag) {
                             Ok(e) => e,
                             Err(control) => return stop_with_escape(&mut stray, control),
                         };
@@ -35051,10 +35059,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             None => RestTail::unowned(stages),
         });
         let detached_stages: Option<Vec<Expr>> = if S::TAG == EvalTag::Yq
-            && inputs
-                .iter()
-                .any(|item| item.bind_slot_detached && matches!(item.node, YqContextNode::Owned(_)))
-        {
+            && inputs.iter().any(|item| {
+                item.bind_slot_detached
+                    && matches!(
+                        item.node,
+                        YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                    )
+            }) {
             rebase_yq_stages_unplaced(stages)
         } else {
             None
@@ -35092,12 +35103,15 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 cur.set_item_id(id);
             }
             // A rest of the pipe the walk owns is one entry's (see `REEMIT_SUPPRESSED`).
-            let active_rest =
-                if item.bind_slot_detached && matches!(item.node, YqContextNode::Owned(_)) {
-                    detached_rest.as_mut().unwrap_or(&mut rest)
-                } else {
-                    &mut rest
-                };
+            let active_rest = if item.bind_slot_detached
+                && matches!(
+                    item.node,
+                    YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                ) {
+                detached_rest.as_mut().unwrap_or(&mut rest)
+            } else {
+                &mut rest
+            };
             let flow = {
                 let _handed_off = ReemitSuppressed::raise(owner.is_some());
                 let _item_int_keys = item
@@ -35283,7 +35297,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                         }
                         if S::TAG == EvalTag::Yq && !yq_stage_keeps_doc_for_bind_slot(branch) {
                             for item in &mut branch_items {
-                                if matches!(item.node, YqContextNode::Owned(_)) {
+                                if matches!(
+                                    item.node,
+                                    YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                                ) {
                                     item.bind_slot_detached = true;
                                 }
                             }
@@ -35345,7 +35362,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             match collect_together::<S, V>(&stages[at], &context, optional, cur) {
                 Ok(mut item) => {
                     if S::TAG == EvalTag::Yq {
-                        if matches!(item.node, YqContextNode::Owned(_)) {
+                        if matches!(
+                            item.node,
+                            YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                        ) {
                             item.bind_slot_detached = true;
                         }
                         if int_keys_active
@@ -35373,13 +35393,11 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
                         .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
                     for item in &mut items {
-                        if matches!(item.node, YqContextNode::Owned(_)) {
-                            item.bind_slot_detached = true;
-                        }
                         if matches!(
                             item.node,
                             YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
                         ) {
+                            item.bind_slot_detached = true;
                             if let Some(ref empty) = empty_int {
                                 item.int_keys = Some(empty.clone());
                             }
@@ -35435,13 +35453,11 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
                         .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
                     for item in &mut items {
-                        if matches!(item.node, YqContextNode::Owned(_)) {
-                            item.bind_slot_detached = true;
-                        }
                         if matches!(
                             item.node,
                             YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
                         ) {
+                            item.bind_slot_detached = true;
                             if let Some(ref empty) = empty_int {
                                 item.int_keys = Some(empty.clone());
                             }
@@ -35568,9 +35584,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
 
     if S::TAG == EvalTag::Yq
         && !produced.is_empty()
-        && produced
-            .iter()
-            .all(|item| item.bind_slot_detached && matches!(item.node, YqContextNode::Owned(_)))
+        && produced.iter().all(|item| {
+            item.bind_slot_detached
+                && matches!(
+                    item.node,
+                    YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                )
+        })
     {
         if let Some(detached) = rebase_yq_stages_unplaced(rest) {
             return eval_yq_context_pipe::<S, V>(&detached, &produced, optional, cur, sink);
@@ -38155,9 +38175,7 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         Some(a) => core::slice::from_ref(a),
         None => &[],
     };
-    let track_pos = flat
-        .iter()
-        .any(|s| needs_path_context(s) || expr_reads_any_node_metadata(s));
+    let track_pos = flat.iter().any(expr_reads_any_node_metadata);
     let cur = YqContextCursor::new(root_tag, anchors, track_pos);
     Some(eval_yq_context_pipe::<S, V>(
         &flat,
@@ -56690,9 +56708,13 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 } =>
         {
             let eval_meta = at.jq_meta.expect("checked");
-            match eval_meta(b)? {
-                Some(val) => Expr::tracked_value(val),
-                None => expr.clone(),
+            match eval_meta(b) {
+                Ok(Some(val)) => Expr::tracked_value(val),
+                Ok(None) => expr.clone(),
+                Err(e) if S::TAG == EvalTag::Yq && !e.is_decode_failure() => Expr::Error(Some(
+                    Box::new(Expr::Literal(Literal::String(e.to_string().into()))),
+                )),
+                Err(e) => return Err(e),
             }
         }
         Expr::Builtin(Builtin::AtOffset(_) | Builtin::AtPosition(..))
