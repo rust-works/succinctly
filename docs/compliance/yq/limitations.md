@@ -1763,7 +1763,7 @@ Any other body is still read once per node, which answers the same.
   `[.x[] | with_dtf("2006"; . + 1, 0) | path]` is `[["x",0],["x",1],["x",2],[],[],[]]` in yq and `[["x",0],["x",0],["x",1],["x",1],["x",2],["x",2]]` here (a body that only navigates, `., 0`, answers as in yq since #8078), and `[.x[0] | (with_dtf("2006"; ., . + 1), 5) | path]` is `[["x",0],["x",0],[]]` in yq and `[[],[],[]]` here.
   The reader is the one the owned identity route asks about (`reads_node_position`): a metadata getter counts only as a stage of its own, not inside an operand, and `document_index`, `tag` and `kind` do not count, as the call keeps each node's origin and tag either way.
   A `key` or `path` inside the body is not seen from outside the call, as path context does not look into a `with_dtf`: `[.a.x | with_dtf("2006"; key)]` over `a: {x: 5}` is `["x"]` in yq and `[]` here, on main as well (a body the walk takes reads its nodes, so `with_dtf("2006"; key, 0)` there is `["x",0]` in both).
-  Over a missing key such a body still reads no position, on main as well: over `a: {}`, `[.a.x | with_dtf("2006"; key, 0)]` is `["x",0]` in yq and `[0]` here, and `[.a.x | with_dtf("2006"; path, 0)]` is `[["a","x"],0]` in yq and `[[],0]` here.
+  Since [#4931](https://github.com/rust-works/succinctly/issues/4931) such a walk-owned body reads absent positions too, so over `a: {}` `[.a.x | with_dtf("2006"; key, 0)]` is `["x",0]` and `[.a.x | with_dtf("2006"; path, 0)]` is `[["a","x"],0]`, both matching yq.
 - **A write's right side, and a call on the owned-value route.**
   Since [#8111](https://github.com/rust-works/succinctly/issues/8111) a pipe the walk owns runs over the whole context list on the owned-value route too, which evaluates a value a stage built and a write's right side: `[1, 2, 3] | [.[] | (. + 1, 0)]`, `[with_dtf("2006"; .x[] | (. + 1, 0))]` and `.y = [.x[] | with_dtf("2006"; . + 1, 0)]` give `[2,3,4,0,0,0]` in both, and `.y = [.x[] | ({}, {})]` writes two `{}`, as in yq.
   A pipe that reads where a node stands (`key`, `path`, `parent`) is answered by the owned identity route, which runs it over the list too since [#8052](https://github.com/rust-works/succinctly/issues/8052): `.x | sort | [.[] | (key, 0)]` over `x: [1, 2, 3]` is `[0,1,2,0,0,0]` in both.
@@ -6042,12 +6042,11 @@ yq's `mapOperator` splats the node and runs `f` once over the whole list of memb
 `succinctly yq` writes a union-bodied `map` over a sequence or a non-empty mapping as `[.[] | f]`, which the context-list walk answers that way.
 A scalar, `null` and an empty mapping keep the `map` arm, and `succinctly jq` still runs the body per member.
 A body that reads its own path or key is branch-major too since [#8052](https://github.com/rust-works/succinctly/issues/8052) (`.c | map(path, key)` over `c: [1, 2, 3]` is every path, then every key), and a union-bodied `map` on the right of an assignment (`.c |= map(. + 1, . + 2)`, `.d |= map(key, .)`) or over a value the program computed first (`[.c[]] | map(., 0)`) agrees with yq as well.
-The plain pipe that writes such a `map` out behind a navigation still interleaves: `.c | [.[] | (path, key)]` is every path then every key in yq and path, key per member here, because the path-context walk answers it one position at a time.
-So does such a pipe after a head that can be absent (`[.b | (.x, .y) | (key, .)]`) or over a slice (`.a | [.[1:][] | (key, .)]`), which the context-list walk cannot yet place ([#8672](https://github.com/rust-works/succinctly/issues/8672)).
+The plain pipe that writes such a `map` out behind a navigation (`.c | [.[] | (path, key)]`), after a head that can be absent (`[.b | (.x, .y) | (key, .)]`), or over a slice (`.a | [.[1:][] | (key, .)]`) is branch-major too since [#8460](https://github.com/rust-works/succinctly/issues/8460) and [#4931](https://github.com/rust-works/succinctly/issues/4931) ([#8672](https://github.com/rust-works/succinctly/issues/8672)).
 An `as` body in such a `map` is a pipe of its own per member, so a literal after a stage that matched nothing is built once for each (`.b | map(. as $v | select(key == "x") | 3)` over `b: {x: 1, y: 2}` is `[3,3]` in both).
 In a write target (`del(.a | map(., 0))`) it is as it was: yq changes nothing there, and the call is refused here.
 
-Four related divergences are **not** covered and stay open:
+Three related divergences are **not** covered and stay open (a fourth is now resolved):
 
 - **`EvaluateTogether`** ([#2427](https://github.com/rust-works/succinctly/issues/2427)) is
   what makes `[...]` collect once across documents and binary operators go cartesian under
@@ -6083,31 +6082,10 @@ Four related divergences are **not** covered and stay open:
   what places this with rule 2's backing-list comparison rather than with variables as such.
   Not chased: collapsing a fan-out to one output is the direction that loses data, and
   nothing in the corpus needs it.
-- **A missing-key stage in front of a union.** Rule 1 carries its context list as cursors,
-  and an absent position (`.a.x` where `x` is not a key) is not a cursor, so a pipe whose
-  prefix can land on one keeps spine 2416's path-context walk instead — which is exact for
-  those pipes but element-major. `.a.x | (key, path)` is therefore right (`"x"`,
-  `["a","x"]`), while `(.a, .b) | .c | (key, path)` keeps jq's interleaving. Every
-  multi-valued shape the oracle sweep exercises has either an empty prefix or an iterating
-  one (`.a[]`), neither of which can yield an absent node, so the sweep is clean.
-- **A comma-fed or `//`-fed stage in front of a union (#2831).** A stage that produces several
-  nodes through a comma (`.x | (.a, .b)`) or through `//` (`.x | ((.a, .b) // 9)`) hands the
-  union that follows an element-major context, so `(key, key)` and `(path, path)` after it come
-  out as `"a"` `"a"` `"b"` `"b"` where yq prints the whole context twice (`"a"` `"b"` `"a"` `"b"`).
-  Captured on `x: {a: 1, b: 2}`:
-
-  | filter                                 | yq v4.53.3                          | `succinctly yq`                     |
-  |----------------------------------------|-------------------------------------|-------------------------------------|
-  | `.x \| (.a, .b) \| (key, key)`         | `"a"` `"b"` `"a"` `"b"`             | `"a"` `"a"` `"b"` `"b"`             |
-  | `.x \| ((.a, .b) // 9) \| (key, key)`  | `"a"` `"b"` `"a"` `"b"`             | `"a"` `"a"` `"b"` `"b"`             |
-  | `.x \| ((.a, .b) // 9) \| (key, path)` | `"a"` `"b"` `["x","a"]` `["x","b"]` | `"a"` `["x","a"]` `"b"` `["x","b"]` |
-
-  The same union after a navigated source is right (`(.x.a, .x.b) | (key, key)`, `.x[] | (key, key)`,
-  `.x | (.a // 9, .b // 9) | (key, key)`), and a value-only union agrees on the same shape
-  (`.x | (.a, .b) | (., .)` is `1` `2` in both: yq's union drops a right operand that is the very same
-  list, #4183). Only the path-tracked builtins (`key`, `path`) show the order, because only they read
-  where a node stands. The `//` case is #2817's per-left-output rule composed with a multi-output
-  rest, which its sweep's `alt_l`/`alt_r` wrappers did not generate.
+- **A missing-key, comma-fed, or `//`-fed stage in front of a union (#2831) — resolved ([#4931](https://github.com/rust-works/succinctly/issues/4931)).**
+  `eval_yq_context_pipe` now carries navigational, `select`, and position-preserving `//` prefixes through `YqContextNode::Positioned` (`KeepPositions::SlicesAndAbsent`), so unions reading `key`, `path`, `parent`, `line`, or `column` run branch-major over the full context list while preserving absent positions.
+  `.x | (.a, .b) | (key, key)`, `.x | ((.a, .b) // 9) | (key, path)`, `.x | (.a, .b) | (line, path)`, `(.a, .b) | .c | (key, path)`, `.a.x | (key, path)`, and `--eval-all` equivalents all match `yq v4.53.3`.
+  Only non-position-steppable prefixes before a union (such as a `//` whose operand is `tostring` or `path`) stay on the owned-identity route, which already evaluates single-input unions branch-major since [#8052](https://github.com/rust-works/succinctly/issues/8052).
 
 ### `from_entries`/`with_entries` want exact `key` and `value` fields — resolved ([#4399](https://github.com/rust-works/succinctly/issues/4399)); a container key and duplicate entries remain
 
@@ -8460,7 +8438,7 @@ The write has to be the whole filter, or the first stage of a pipe: a later stag
 So does metadata read in the right side of `|=` (`.[] |= (select(style == "double") | 5)`).
 When the paths cannot be resolved on the cursor (the left side errors, or a path step is neither a string key nor an integer index) the write runs as written, which is the same silent no-op.
 A key that is not there after a selection is created, as in yq ([#8621](https://github.com/rust-works/succinctly/issues/8621)): the paths of the left side as far as its last selection are asked for, and the key and index steps after it are appended as written.
-Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), or one key of a comma after the selection is missing (`(select(line == 1) | (.hit, .m)) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known.
+Where the selected node itself is not there (`(.nokey | select(style == "")) = 9`), the write is refused where yq creates the key, and a `del()` removes only the keys whose paths are known (a comma of keys after a selection, such as `(select(line == 1) | (.hit, .m)) = 9`, creates missing keys as yq does since [#4931](https://github.com/rust-works/succinctly/issues/4931)).
 A key missing after `..` or `.[]` and a selection that reads node metadata, in a document with merge keys, refuses the write and the `del()` alike.
 A selection that reads none (`select(kind == "map")`, #8623) writes as the same filter without it does, which expands a merge key where yq keeps it.
 A comma that names both the document and a missing node (`((., .nokey) | select(line == 1)) = 1`) is refused too, and its `del()` leaves the document, where yq writes or deletes the document; so is a comma with more than 32 ways through it that answers the root.

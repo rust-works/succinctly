@@ -185,8 +185,7 @@ fn a_with_dtf_body_runs_over_the_whole_list_8076() -> Result<()> {
 }
 
 /// The body reads its nodes where they stand: `key` and `path` inside it are the member's, as in
-/// yq. Over a missing key (`a: {}`) the body reads no position, recorded in
-/// `docs/compliance/yq/limitations.md`, on main as well (yq: `["x",0]` and `[["a","x"],0]`).
+/// yq — including over a missing key (`a: {}`) since #4931.
 #[test]
 fn the_body_reads_the_nodes_positions_8076() -> Result<()> {
     for (filter, stdin, want) in [
@@ -200,11 +199,15 @@ fn the_body_reads_the_nodes_positions_8076() -> Result<()> {
             "a: {x: 5}\n",
             "[[\"a\",\"x\"],0]\n",
         ),
-        ("[.a.x | with_dtf(\"2006\"; key, 0)]", "a: {}\n", "[0]\n"),
+        (
+            "[.a.x | with_dtf(\"2006\"; key, 0)]",
+            "a: {}\n",
+            "[\"x\",0]\n",
+        ),
         (
             "[.a.x | with_dtf(\"2006\"; path, 0)]",
             "a: {}\n",
-            "[[],0]\n",
+            "[[\"a\",\"x\"],0]\n",
         ),
     ] {
         let got = run(&["-o", "json", "-I0"], filter, stdin)?;
