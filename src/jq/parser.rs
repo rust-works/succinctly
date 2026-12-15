@@ -4402,6 +4402,20 @@ enum VarWrite {
     Delete,
 }
 
+/// Whether a variable-write target tail may reach `parent` / `parent(n)` (directly, via
+/// `eval(...)`, or through a `def` call) (#8951). Rewriting such a write onto the detached copy
+/// of `$v` would evaluate `parent` with `$v` as the root and silently drop the write instead of
+/// letting runtime path resolution refuse loudly.
+fn var_write_tail_may_climb_parent(tail: &Expr) -> bool {
+    any_subexpr(tail, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
+                | Expr::FuncCall { .. }
+        )
+    })
+}
+
 impl VarWrite {
     /// The write stage that is a var-rooted write, and its path after the variable. A bare
     /// `del($y)` or `del($y | length)` / `del($y[1:])` is not one: yq deletes the node `$y` was
@@ -4412,27 +4426,28 @@ impl VarWrite {
         while let Expr::Paren(inner) = stage {
             stage = inner;
         }
-        match stage {
+        let (tail, write) = match stage {
             Expr::Assign { path, value } => {
-                Some((var_write_tail(path, var)?, Self::Assign((**value).clone())))
+                (var_write_tail(path, var)?, Self::Assign((**value).clone()))
             }
-            Expr::CompoundAssign { op, path, value } => Some((
+            Expr::CompoundAssign { op, path, value } => (
                 var_write_tail(path, var)?,
                 Self::Compound(*op, (**value).clone()),
-            )),
-            Expr::AlternativeAssign { path, value } => Some((
+            ),
+            Expr::AlternativeAssign { path, value } => (
                 var_write_tail(path, var)?,
                 Self::Alternative((**value).clone()),
-            )),
+            ),
             Expr::Update { path, filter } => {
-                Some((var_write_tail(path, var)?, Self::Update((**filter).clone())))
+                (var_write_tail(path, var)?, Self::Update((**filter).clone()))
             }
             Expr::Builtin(Builtin::Del(path)) => match var_write_tail(path, var)? {
-                tail if del_tail_targets_var_copy(&tail) => Some((tail, Self::Delete)),
-                _ => None,
+                tail if del_tail_targets_var_copy(&tail) => return Some((tail, Self::Delete)),
+                _ => return None,
             },
-            _ => None,
-        }
+            _ => return None,
+        };
+        (!var_write_tail_may_climb_parent(&tail)).then_some((tail, write))
     }
 
     /// Whether the right side is read against the stage's input, and so needs [`VAR_WRITE_INPUT`].
