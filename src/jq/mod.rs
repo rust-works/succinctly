@@ -169,6 +169,8 @@ pub use eval::{
     with_stderr_muted,
 };
 #[doc(hidden)]
+pub use eval::{yq_resolve_slice_expr_range, yq_sort_permutation};
+#[doc(hidden)]
 pub use eval::{yq_self_delete_log, RemovalOp};
 // #8315: the call machine is on by default in the library too; this is its opt-out.
 pub use path_mode::set_call_machine;

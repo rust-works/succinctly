@@ -19521,8 +19521,13 @@ fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
         let (val, tree) = reshape_presentation::sequence_of_nodes(items).ok()?;
         return matches!(val, OwnedValue::Array(_)).then_some((val, tree));
     }
-    // 2. Chained slices (`.a[1:][1:]`, `.a[1:] | .[1:]`, `[.a[]] | .[1:]`): peel the trailing
-    //    literal slice stage, resolve the inner sequence, and slice both values and trees in step.
+    // 2. Chained slices (`.a[1:][1:]`, `.a[1:] | .[1:]`, `.a[1:] | .[0:$i]`, `[.a[]] | .[1:]`):
+    //    peel the trailing slice stage, resolve the inner sequence, and slice values and trees in
+    //    step.
+    enum TrailingSlice<'a> {
+        Literal(Option<i64>, Option<i64>),
+        Computed(Option<&'a Expr>, Option<&'a Expr>),
+    }
     if let Expr::Pipe(parts) = prefix {
         if let Some((last, earlier)) = parts.split_last() {
             if !earlier.is_empty() {
@@ -19530,23 +19535,41 @@ fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
                     Expr::Optional(inner) => strip_parens(inner),
                     other => other,
                 };
-                if let Expr::Slice { start, end, .. } = last_unwrapped {
+                let slice_spec = match last_unwrapped {
+                    Expr::Slice { start, end, .. } => Some(TrailingSlice::Literal(*start, *end)),
+                    Expr::SliceExpr { target, start, end }
+                        if matches!(strip_parens(target), Expr::Identity) =>
+                    {
+                        Some(TrailingSlice::Computed(start.as_deref(), end.as_deref()))
+                    }
+                    _ => None,
+                };
+                if let Some(slice_spec) = slice_spec {
                     let inner = match earlier {
                         [only] => only.clone(),
                         _ => Expr::Pipe(earlier.to_vec().into()),
                     };
-                    if let Some((OwnedValue::Array(vals), CommentTree::Array(_, trees))) =
+                    if let Some((seq_val, seq_tree)) =
                         eval_prefix_as_seq_with_tree_at_depth(&inner, cursor, depth + 1)
                     {
-                        if vals.len() == trees.len() {
-                            let range =
-                                succinctly::jq::literal_slice_range(*start, *end, vals.len());
-                            let sliced_vals: Vec<OwnedValue> = vals[range.clone()].to_vec();
-                            let sliced_trees: Vec<CommentTree> = trees[range].to_vec();
-                            return Some((
-                                OwnedValue::array_from(sliced_vals),
-                                CommentTree::array(NodeMeta::empty(), sliced_trees),
-                            ));
+                        if let OwnedValue::Array(vals) = &seq_val {
+                            let range = match slice_spec {
+                                TrailingSlice::Literal(start, end) => {
+                                    Some(jq::literal_slice_range(start, end, vals.len()))
+                                }
+                                TrailingSlice::Computed(start, end) => {
+                                    jq::yq_resolve_slice_expr_range(&seq_val, start, end)
+                                }
+                            };
+                            if let Some(range) = range {
+                                let sliced_vals: Vec<OwnedValue> = vals[range.clone()].to_vec();
+                                let sliced_trees: Vec<CommentTree> =
+                                    range.map(|i| seq_tree.at_index(i).clone()).collect();
+                                return Some((
+                                    OwnedValue::array_from(sliced_vals),
+                                    CommentTree::array(NodeMeta::empty(), sliced_trees),
+                                ));
+                            }
                         }
                     }
                 }
@@ -20189,6 +20212,542 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
     Ok(Some(out))
 }
 
+/// Leading slice or collected sequence split off from a read-only reshape pipeline (#8485).
+///
+/// Covers `reverse`, `sort`, `sort_by(...)`, chained slices, optional `.[]` iteration, and
+/// optional trailing navigation (`[0]`, `[-1]`, `.p`, `[$i]`), optionally wrapped in outer pure
+/// `EXPR as $var` bindings.
+struct LeadingSeqReshapeSplit<'e> {
+    binds: Vec<(&'e str, &'e Expr)>,
+    prefix: Expr,
+    reshape_stages: Vec<Expr>,
+    iterate_tail: bool,
+    nav_tail: Vec<Expr>,
+}
+
+/// Whether `expr` is a pure subexpression safe to replay on materialized sequence elements
+/// (#8485): no writes, side effects, `def` calls, or node-context reads.
+fn is_pure_reshape_subexpr(expr: &Expr) -> bool {
+    !holds_write(expr)
+        && !condition_has_effect(expr)
+        && !calls_a_def(expr)
+        && !reads_node_context(expr)
+}
+
+/// Cheap O(1) check whether a single stage can end a sequence presentation prefix (#8485), used
+/// to avoid cloning prefix ASTs on ordinary navigation pipelines.
+fn may_end_seq_presentation_prefix(stage: &Expr) -> bool {
+    let s = match strip_parens(stage) {
+        Expr::Optional(inner) => strip_parens(inner),
+        other => other,
+    };
+    matches!(
+        s,
+        Expr::Slice { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Array(_)
+            | Expr::Arithmetic {
+                op: ArithOp::Add,
+                ..
+            }
+    )
+}
+
+/// Classify a pipe stage after a leading slice or collected sequence for `#8485`.
+///
+/// Returns `Some(true)` for a real sequence-reshaping stage (`reverse`, `sort`, `sort_by`, slice),
+/// `Some(false)` for a pure pass-through (`Identity`, `select(...)`), or `None` otherwise.
+fn classify_seq_reshape_stage(stage: &Expr) -> Option<bool> {
+    let s = match strip_parens(stage) {
+        Expr::Optional(inner) => strip_parens(inner),
+        other => other,
+    };
+    match s {
+        Expr::Builtin(Builtin::Reverse | Builtin::Sort) | Expr::Slice { .. } => Some(true),
+        Expr::Builtin(Builtin::SortBy(f)) => is_pure_reshape_subexpr(f).then_some(true),
+        Expr::SliceExpr { target, start, end }
+            if matches!(strip_parens(target), Expr::Identity)
+                && start.as_deref().map_or(true, is_pure_reshape_subexpr)
+                && end.as_deref().map_or(true, is_pure_reshape_subexpr) =>
+        {
+            Some(true)
+        }
+        Expr::Identity => Some(false),
+        Expr::Builtin(Builtin::Select(cond)) => is_pure_reshape_subexpr(cond).then_some(false),
+        _ => None,
+    }
+}
+
+/// Whether `stage` is a pure trailing navigation step after a sequence reshape (#8485): field,
+/// positive or negative index, pure bracket index, `Identity`, or pure `select(...)`.
+fn is_seq_reshape_nav_stage(stage: &Expr) -> bool {
+    let s = match strip_parens(stage) {
+        Expr::Optional(inner) => strip_parens(inner),
+        other => other,
+    };
+    match s {
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::IndexExpr { target, key } => {
+            matches!(strip_parens(target), Expr::Identity) && is_pure_reshape_subexpr(key)
+        }
+        Expr::Builtin(Builtin::Select(cond)) => is_pure_reshape_subexpr(cond),
+        _ => false,
+    }
+}
+
+/// Split `expr` into a leading slice or collected sequence followed by one or more sequence
+/// reshapes (`reverse`, `sort`, `sort_by`, chained slice) and optional `.[]`/navigation tail
+/// (#8485).
+fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<'_>> {
+    if holds_write(expr) {
+        return None;
+    }
+    let (binds, inner) = peel_leading_pure_as_binds(expr);
+    let mut stages = Vec::new();
+    flatten_plain_pipe(inner, &mut stages);
+    if stages.len() < 2 {
+        return None;
+    }
+    // Fast exit on ordinary navigation/builtin pipes with zero `Expr` clones.
+    if !stages[..stages.len() - 1]
+        .iter()
+        .copied()
+        .any(may_end_seq_presentation_prefix)
+    {
+        return None;
+    }
+    for split in 1..stages.len() {
+        if !may_end_seq_presentation_prefix(stages[split - 1]) {
+            continue;
+        }
+        let rest = &stages[split..];
+        let mut idx = 0;
+        let mut has_real_reshape = false;
+        while idx < rest.len() {
+            match classify_seq_reshape_stage(rest[idx]) {
+                Some(is_real) => {
+                    has_real_reshape |= is_real;
+                    idx += 1;
+                }
+                None => break,
+            }
+        }
+        let mut iterate_tail = false;
+        if idx < rest.len() {
+            let next = match strip_parens(rest[idx]) {
+                Expr::Optional(inner) => strip_parens(inner),
+                other => other,
+            };
+            if matches!(next, Expr::Iterate) {
+                iterate_tail = true;
+                idx += 1;
+            }
+        }
+        let nav_slice = &rest[idx..];
+        if !nav_slice.iter().copied().all(is_seq_reshape_nav_stage) {
+            continue;
+        }
+        let is_array_sum_nav = !nav_slice.is_empty()
+            && split == 1
+            && matches!(
+                strip_parens(stages[0]),
+                Expr::Arithmetic {
+                    op: ArithOp::Add,
+                    ..
+                }
+            );
+        if !has_real_reshape && !is_array_sum_nav {
+            continue;
+        }
+        let prefix_stages = &stages[..split];
+        let prefix = pipe_of(prefix_stages);
+        if !is_seq_presentation_prefix(prefix_stages, &prefix) {
+            continue;
+        }
+        let reshape_end = idx - usize::from(iterate_tail);
+        return Some(LeadingSeqReshapeSplit {
+            binds,
+            prefix,
+            reshape_stages: rest[..reshape_end].iter().map(|s| (*s).clone()).collect(),
+            iterate_tail,
+            nav_tail: nav_slice.iter().map(|s| (*s).clone()).collect(),
+        });
+    }
+    None
+}
+
+/// Replay one sequence-reshaping stage (`reverse`, `sort`, `sort_by`, slice, `Identity`, or pure
+/// `select`) on `(val, tree)` by exact element index (#8485).
+///
+/// Returns `None` to decline replay or `Some(None)` when `select` filters the sequence out.
+fn replay_seq_reshape_stage(
+    stage: &Expr,
+    val: OwnedValue,
+    tree: CommentTree,
+) -> Option<Option<ResultWithComments>> {
+    let s = match strip_parens(stage) {
+        Expr::Optional(inner) => strip_parens(inner),
+        other => other,
+    };
+    match s {
+        Expr::Identity => Some(Some((val, tree))),
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let cond_vals = evaluate_input_quiet(&val, cond)?;
+            if cond_vals.len() != 1 {
+                return None;
+            }
+            if matches!(cond_vals[0], OwnedValue::Null | OwnedValue::Bool(false)) {
+                Some(None)
+            } else {
+                Some(Some((val, tree)))
+            }
+        }
+        Expr::Builtin(Builtin::Reverse) => {
+            let OwnedValue::Array(items) = val else {
+                return None;
+            };
+            let mut vals: Vec<OwnedValue> = items.to_vec();
+            let mut trees: Vec<CommentTree> =
+                (0..vals.len()).map(|i| tree.at_index(i).clone()).collect();
+            vals.reverse();
+            trees.reverse();
+            Some(Some((
+                OwnedValue::array_from(vals),
+                CommentTree::array(NodeMeta::empty(), trees),
+            )))
+        }
+        Expr::Builtin(Builtin::Sort) => {
+            let OwnedValue::Array(items) = val else {
+                return None;
+            };
+            let perm = jq::yq_sort_permutation(&items, None)?;
+            let vals: Vec<OwnedValue> = perm.iter().map(|&i| items[i].clone()).collect();
+            let trees: Vec<CommentTree> = perm.iter().map(|&i| tree.at_index(i).clone()).collect();
+            Some(Some((
+                OwnedValue::array_from(vals),
+                CommentTree::array(NodeMeta::empty(), trees),
+            )))
+        }
+        Expr::Builtin(Builtin::SortBy(f)) => {
+            let OwnedValue::Array(items) = val else {
+                return None;
+            };
+            let perm = jq::yq_sort_permutation(&items, Some(f))?;
+            let vals: Vec<OwnedValue> = perm.iter().map(|&i| items[i].clone()).collect();
+            let trees: Vec<CommentTree> = perm.iter().map(|&i| tree.at_index(i).clone()).collect();
+            Some(Some((
+                OwnedValue::array_from(vals),
+                CommentTree::array(NodeMeta::empty(), trees),
+            )))
+        }
+        Expr::Slice { start, end, .. } => {
+            let OwnedValue::Array(items) = val else {
+                return None;
+            };
+            let range = jq::literal_slice_range(*start, *end, items.len());
+            let vals: Vec<OwnedValue> = items[range.clone()].to_vec();
+            let trees: Vec<CommentTree> = range.map(|i| tree.at_index(i).clone()).collect();
+            Some(Some((
+                OwnedValue::array_from(vals),
+                CommentTree::array(NodeMeta::empty(), trees),
+            )))
+        }
+        Expr::SliceExpr { start, end, .. } => {
+            let range = jq::yq_resolve_slice_expr_range(&val, start.as_deref(), end.as_deref())?;
+            let OwnedValue::Array(items) = val else {
+                return None;
+            };
+            let vals: Vec<OwnedValue> = items[range.clone()].to_vec();
+            let trees: Vec<CommentTree> = range.map(|i| tree.at_index(i).clone()).collect();
+            Some(Some((
+                OwnedValue::array_from(vals),
+                CommentTree::array(NodeMeta::empty(), trees),
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// Apply one pure trailing navigation stage (`Field`, `Index`, pure `IndexExpr`, `Identity`, or
+/// pure `select`) to `(val, tree)` (#8485).
+///
+/// Returns `None` to decline replay or `Some(None)` when `select` filters the item out.
+fn step_seq_reshape_nav(
+    stage: &Expr,
+    val: OwnedValue,
+    tree: CommentTree,
+) -> Option<Option<ResultWithComments>> {
+    fn step_field(
+        name: &str,
+        val: OwnedValue,
+        tree: CommentTree,
+    ) -> Option<Option<ResultWithComments>> {
+        match val {
+            OwnedValue::Object(map) => match map.get(name) {
+                Some(child) => {
+                    let mut child_tree = tree.field(name).clone();
+                    // A mapping value's standalone comments print with its key, not when read on
+                    // its own.
+                    *child_tree.meta_mut() =
+                        child_tree.meta().with_head_foot(Vec::new(), Vec::new());
+                    Some(Some((child.clone(), child_tree)))
+                }
+                None => Some(Some((OwnedValue::Null, CommentTree::empty()))),
+            },
+            OwnedValue::Null => Some(Some((OwnedValue::Null, CommentTree::empty()))),
+            _ => None,
+        }
+    }
+
+    fn step_index(
+        idx: i64,
+        val: OwnedValue,
+        tree: CommentTree,
+    ) -> Option<Option<ResultWithComments>> {
+        match val {
+            OwnedValue::Array(items) => {
+                let len = i64::try_from(items.len()).ok()?;
+                let resolved = if idx < 0 { len + idx } else { idx };
+                if resolved < 0 {
+                    return None;
+                }
+                match usize::try_from(resolved).ok().filter(|&i| i < items.len()) {
+                    Some(i) => Some(Some((items[i].clone(), tree.at_index(i).clone()))),
+                    None => Some(Some((OwnedValue::Null, CommentTree::empty()))),
+                }
+            }
+            OwnedValue::Null => Some(Some((OwnedValue::Null, CommentTree::empty()))),
+            _ => None,
+        }
+    }
+
+    let s = match strip_parens(stage) {
+        Expr::Optional(inner) => strip_parens(inner),
+        other => other,
+    };
+    match s {
+        Expr::Identity => Some(Some((val, tree))),
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let cond_vals = evaluate_input_quiet(&val, cond)?;
+            if cond_vals.len() != 1 {
+                return None;
+            }
+            if matches!(cond_vals[0], OwnedValue::Null | OwnedValue::Bool(false)) {
+                Some(None)
+            } else {
+                Some(Some((val, tree)))
+            }
+        }
+        Expr::Field(name) => step_field(name, val, tree),
+        Expr::Index { idx, .. } => step_index(*idx, val, tree),
+        Expr::IndexExpr { target, key } if matches!(strip_parens(target), Expr::Identity) => {
+            if let Some((_, name)) = s.literal_bracket_key() {
+                return step_field(name, val, tree);
+            }
+            if let Some((_, idx, text)) = s.spelled_int_bracket() {
+                return if matches!(val, OwnedValue::Object(_)) {
+                    step_field(text, val, tree)
+                } else {
+                    step_index(idx, val, tree)
+                };
+            }
+            let key_vals = evaluate_input_quiet(&val, key)?;
+            if key_vals.len() != 1 {
+                return None;
+            }
+            match &key_vals[0] {
+                OwnedValue::String(name) => step_field(name, val, tree),
+                OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _) => {
+                    if matches!(val, OwnedValue::Object(_)) {
+                        step_field(&idx.to_string(), val, tree)
+                    } else {
+                        step_index(*idx, val, tree)
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate a leading slice or collected sequence piped into `reverse`, `sort`, `sort_by`, or a
+/// second slice (optionally followed by `.[]` or navigation) while preserving element comments,
+/// tags, quoting, anchors, and flow style (#8485).
+///
+/// Authoritative evaluation runs first so errors, breaks, halts, and empty results match the
+/// generic evaluator verbatim; replayed presentation trees are accepted only after confirming
+/// exact value agreement with the authoritative result, and anchor soundness runs on every output.
+fn evaluate_leading_seq_then_reshape<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+    places_held_comments: bool,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    let Some(split) = split_leading_seq_then_reshape(expr) else {
+        return Ok(None);
+    };
+    let (prefix, reshape_stages, nav_tail) = if split.binds.is_empty() {
+        (split.prefix, split.reshape_stages, split.nav_tail)
+    } else {
+        let Some(bound) = eval_pure_as_binds(&split.binds, cursor) else {
+            return Ok(None);
+        };
+        let sub = |e: &Expr| jq::substitute_vars(e, bound.iter().map(|(k, v)| (*k, v)));
+        (
+            sub(&split.prefix),
+            split.reshape_stages.iter().map(sub).collect(),
+            split.nav_tail.iter().map(sub).collect(),
+        )
+    };
+    let Some((mut cur_val, mut cur_tree)) = eval_prefix_as_seq_with_tree(&prefix, cursor) else {
+        return Ok(None);
+    };
+
+    let raw_result = eval_with_cursor_using::<YqSemantics, _>(expr, cursor);
+    let auth_values = match raw_result {
+        GenericResult::Owned(v) => vec![v],
+        GenericResult::ManyOwned(vs) => vs,
+        GenericResult::OneCursor(c) => {
+            let Some(v) = sink.materialize(
+                DiagStyle::Yq,
+                generic_to_owned_cursor::<YqSemantics, _>(&c),
+                &no_location(),
+            ) else {
+                return Ok(Some(Vec::new()));
+            };
+            vec![v]
+        }
+        GenericResult::ManyCursor(cs) => {
+            let Some(vs) = sink.materialize(
+                DiagStyle::Yq,
+                cs.iter()
+                    .map(generic_to_owned_cursor::<YqSemantics, _>)
+                    .collect::<core::result::Result<Vec<_>, _>>(),
+                &no_location(),
+            ) else {
+                return Ok(Some(Vec::new()));
+            };
+            vs
+        }
+        GenericResult::LazySeq(seq) => match seq.materialize_atomic::<YqSemantics>() {
+            Ok(v) => vec![v],
+            Err(jq::Control::Error(e)) => {
+                sink.report(DiagStyle::Yq, &e, &no_location());
+                return Ok(Some(Vec::new()));
+            }
+            Err(jq::Control::Break(label)) => {
+                sink.report_break(DiagStyle::Yq, &label, &no_location());
+                return Ok(Some(Vec::new()));
+            }
+            Err(jq::Control::Halt(code)) => {
+                sink.request_halt(code);
+                return Ok(Some(Vec::new()));
+            }
+        },
+        GenericResult::None => return Ok(Some(Vec::new())),
+        GenericResult::Error(e) | GenericResult::Partial(_, jq::Control::Error(e)) => {
+            sink.report(DiagStyle::Yq, &e, &no_location());
+            return Ok(Some(Vec::new()));
+        }
+        GenericResult::Break(label) | GenericResult::Partial(_, jq::Control::Break(label)) => {
+            sink.report_break(DiagStyle::Yq, &label, &no_location());
+            return Ok(Some(Vec::new()));
+        }
+        GenericResult::Halt(code) => {
+            sink.request_halt(code);
+            return Ok(Some(Vec::new()));
+        }
+        _ => return Ok(None),
+    };
+
+    let plain_fallback = |values: Vec<OwnedValue>| -> Result<Option<Vec<ResultWithComments>>> {
+        Ok(Some(
+            values
+                .into_iter()
+                .map(|v| (v, CommentTree::empty()))
+                .collect(),
+        ))
+    };
+
+    for stage in &reshape_stages {
+        match replay_seq_reshape_stage(stage, cur_val, cur_tree) {
+            Some(Some((next_val, next_tree))) => {
+                cur_val = next_val;
+                cur_tree = next_tree;
+            }
+            Some(None) => {
+                if auth_values.is_empty() {
+                    return Ok(Some(Vec::new()));
+                }
+                return plain_fallback(auth_values);
+            }
+            None => return plain_fallback(auth_values),
+        }
+    }
+
+    let mut docs: Vec<ResultWithComments> = if split.iterate_tail {
+        let OwnedValue::Array(items) = cur_val else {
+            return plain_fallback(auth_values);
+        };
+        let trees: Vec<CommentTree> = (0..items.len())
+            .map(|i| cur_tree.at_index(i).clone())
+            .collect();
+        items.into_iter().zip(trees).collect()
+    } else {
+        vec![(cur_val, cur_tree)]
+    };
+
+    for stage in &nav_tail {
+        let mut next_docs = Vec::with_capacity(docs.len());
+        for (val, tree) in docs {
+            match step_seq_reshape_nav(stage, val, tree) {
+                Some(Some(pair)) => next_docs.push(pair),
+                Some(None) => {}
+                None => return plain_fallback(auth_values),
+            }
+        }
+        docs = next_docs;
+    }
+
+    let agrees = docs.len() == auth_values.len()
+        && docs
+            .iter()
+            .zip(&auth_values)
+            .all(|((rv, _), av)| rv == av || rv.identical(av));
+    if !agrees {
+        return plain_fallback(auth_values);
+    }
+
+    let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+    let check_anchors = flags.need_comments && cursor.index().has_aliases();
+    for (value, comments) in &mut docs {
+        if unwrap_bare_scalars && !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+            let spelling = comments.meta().spelling().map(str::to_string);
+            *comments = CommentTree::leaf(
+                NodeMeta::from_comment_and_style(comments.own().map(str::to_string), "")
+                    .with_spelling(spelling),
+            );
+        }
+        if flags.need_comments && places_held_comments {
+            defer_held_line_comments(value, comments, flags.strip_style);
+        }
+        if flags.strip_style {
+            *comments = strip_presentation_style(value, comments);
+        }
+        if check_anchors {
+            if places_held_comments {
+                enforce_anchor_soundness_printed(value, comments, flags.sort_keys, None);
+            } else {
+                enforce_anchor_soundness_from(value, comments, flags.sort_keys, None);
+            }
+        }
+    }
+
+    Ok(Some(docs))
+}
+
 /// Whether `expr` is `key` (parentheses allowed).
 fn is_key_stage(expr: &Expr) -> bool {
     let mut expr = expr;
@@ -20698,24 +21257,24 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
         return Ok(vec![(auth_value, CommentTree::empty())]);
     }
-    // #8484: `-o props`/`-o xml` appends a comment-aware encoder to the filter; when the inner
-    // expression is a leading slice or collected sequence followed by a write, evaluate it with
-    // comments and encode each result from its reconciled presentation tree (as
+    // #8484, #8485: `-o props`/`-o xml` appends a comment-aware encoder to the filter; when the
+    // inner expression is a leading slice or collected sequence followed by a write or reshape,
+    // evaluate it with comments and encode each result from its presentation tree (as
     // `evaluate_yaml_cursor_core` does for whole-document writes, #7156).
-    if let Some((inner, encoder)) = split_comment_encoder(expr)
-        .filter(|(inner, _)| split_leading_seq_then_write(inner).is_some())
-    {
-        if let Some(results) = evaluate_leading_seq_then_write(
-            cursor,
-            &inner,
-            sink,
-            AliasEvalFlags {
-                need_comments: true,
-                strip_style,
-                sort_keys,
-            },
-            false,
-        )? {
+    if let Some((inner, encoder)) = split_comment_encoder(expr) {
+        let flags = AliasEvalFlags {
+            need_comments: true,
+            strip_style,
+            sort_keys,
+        };
+        let seq_results = if split_leading_seq_then_write(&inner).is_some() {
+            evaluate_leading_seq_then_write(cursor, &inner, sink, flags, false)?
+        } else if split_leading_seq_then_reshape(&inner).is_some() {
+            evaluate_leading_seq_then_reshape(cursor, &inner, sink, flags, false)?
+        } else {
+            None
+        };
+        if let Some(results) = seq_results {
             let mut encoded = Vec::with_capacity(results.len());
             for (value, tree) in results {
                 match jq::format_yq_encoder_from_tree(encoder, &value, &tree, &cursor) {
@@ -20808,6 +21367,24 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
     // soundness drops any `*name` whose `&name` is absent or whose value diverged).
     if need_comments || writes_tag(expr) {
         if let Some(results) = evaluate_leading_seq_then_write(
+            cursor,
+            expr,
+            sink,
+            AliasEvalFlags {
+                need_comments,
+                strip_style,
+                sort_keys,
+            },
+            true,
+        )? {
+            return Ok(results);
+        }
+    }
+    // #8485: a slice or collected sequence piped into `reverse`, `sort`, `sort_by`, or a second
+    // slice (optionally followed by `.[]` or navigation such as `.[0]`, `.[-1]`, `.[0].p`) replays
+    // element presentation by index while verifying exact value agreement and anchor soundness.
+    if need_comments {
+        if let Some(results) = evaluate_leading_seq_then_reshape(
             cursor,
             expr,
             sink,
