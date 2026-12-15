@@ -34134,7 +34134,14 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 let mut united: Vec<YqContextItem<V>> = Vec::new();
                 for branch in branches {
                     let mut flat: Vec<Expr> = Vec::new();
-                    yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                    if context.is_empty() {
+                        super::eval::yq_flatten_keeping_dotless(
+                            core::slice::from_ref(branch),
+                            &mut flat,
+                        );
+                    } else {
+                        yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                    }
                     united.extend(collect_yq_context_with_positions::<S, V>(
                         &flat,
                         &context,
@@ -35526,7 +35533,17 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             let mut united: Vec<YqContextItem<V>> = Vec::new();
             for (i, branch) in branches.iter().enumerate() {
                 let mut flat: Vec<Expr> = Vec::new();
-                yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                if context.is_empty() {
+                    // #8053, #8933: keep dotless-bracket sentinels when flattening union branches
+                    // over an empty context so `reemit_over_empty_context_list` splats `$y[-5]` /
+                    // `$y[$i]` instead of lowering them to `$y | .[-5]`.
+                    super::eval::yq_flatten_keeping_dotless(
+                        core::slice::from_ref(branch),
+                        &mut flat,
+                    );
+                } else {
+                    yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                }
                 // Same as `eval_each_generic`'s own `Comma` arm: a branch that
                 // escapes ends the union, and the branches after it are not
                 // evaluated -- with the whole union's result discarded, per

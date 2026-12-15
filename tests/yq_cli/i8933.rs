@@ -316,7 +316,13 @@ fn empty_context_var_bracket_reads_on_arrays_8933() -> Result<()> {
             "1\n2\n",
         ),
         (".a as $y | select(false) | ($y[-5], 9)", ARR2, "1\n2\n9\n"),
+        (
+            "(-5) as $i | [10, 20] as $y | select(false) | ($y[$i], 9)",
+            "a: 1\n",
+            "10\n20\n9\n",
+        ),
         (".a as $y | select(false) | $y[0] + 1", ARR2, "2\n3\n"),
+        (".a as $y | select(false) | 1 + $y[0]", ARR2, "2\n3\n"),
         (
             ".a as $y | select(false) | $y[0] | select(false) | $y[-5]",
             ARR2,
@@ -881,6 +887,16 @@ fn multidoc_yaml_presentation_and_jq_unchanged_8933() -> Result<()> {
         &["--eval-all", "-o=json", "-I=0"],
     )?;
     assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n2\n3\n4\n", ""));
+
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        ".a as $y | select(false) | ($y[-5], 9)",
+        multidoc,
+        &["--eval-all", "-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "1\n2\n9\n3\n4\n9\n", "")
+    );
 
     let (out, err, code) = run_yq_stdin_with_stderr(
         ".a as $y | select(di == 1) | $y[0]",
