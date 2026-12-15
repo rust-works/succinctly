@@ -12910,6 +12910,10 @@ fn copy_alias_marks(src: &CommentTree, dst: &mut CommentTree) {
 
 /// One assignment whose right side was a variable bound to a pristine node before a later stage
 /// mutated or deleted that node (`.q as $v | .q = "new" | .d = $v`, #8742).
+///
+/// Deferred copies run after reconciliation and are evicted if a later stage writes over `target`
+/// (e.g. `.q as $v | .q = "new" | .c = $v | .c = 5`, which still produces the right value without
+/// copying stale presentation).
 struct PristineVarCopy {
     target: Vec<MetaPathStep>,
     source: Vec<MetaPathStep>,
@@ -12935,9 +12939,11 @@ fn resolve_computed_assign_value(
     expr: &Expr,
     root: &OwnedValue,
     tree: &CommentTree,
+    alias_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    int_keys: &[Vec<OwnedValue>],
 ) -> Option<ResolvedAssignChain> {
     if has_top_level_as(expr) {
-        return unbound_assign_chain(expr, root, tree);
+        return unbound_assign_chain(expr, root, tree, alias_groups, int_keys);
     }
     resolve_first_computed_assign_value(expr, root, tree).map(|expr| ResolvedAssignChain {
         expr,
@@ -12952,6 +12958,28 @@ fn has_top_level_as(expr: &Expr) -> bool {
         Expr::As { .. } => true,
         Expr::Paren(inner) | Expr::Optional(inner) => has_top_level_as(inner),
         Expr::Pipe(stages) => stages.iter().any(has_top_level_as),
+        _ => false,
+    }
+}
+
+/// Cheap O(AST) pre-check that every top-level stage of `expr` is one [`UnbindState::walk`] can
+/// accept, so unsupported `as` queries bail out before cloning `root` or running any probe.
+fn has_unbindable_shape(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity
+        | Expr::Assign { .. }
+        | Expr::CompoundAssign {
+            op: AssignOp::Add | AssignOp::Sub,
+            ..
+        } => true,
+        Expr::Builtin(Builtin::Del(inner)) => {
+            let mut steps = Vec::new();
+            static_path_steps(inner, &mut steps) && matches!(steps.last(), Some(PathStep::Key(_)))
+        }
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
+            has_unbindable_shape(inner)
+        }
+        Expr::Pipe(stages) => stages.iter().all(has_unbindable_shape),
         _ => false,
     }
 }
@@ -13050,6 +13078,16 @@ fn owned_value_to_expr(value: &OwnedValue) -> Expr {
     jq::substitute_vars(&Expr::Var("v".to_string()), [("v", value)])
 }
 
+fn owned_path_to_meta_path(path: &[OwnedValue]) -> Option<Vec<MetaPathStep>> {
+    path.iter()
+        .map(|step| match step {
+            OwnedValue::String(k) => Some(MetaPathStep::Key(k.to_string())),
+            OwnedValue::Int(i) => usize::try_from(*i).ok().map(MetaPathStep::Index),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What one active `as` binding stands for at the point it ran in [`unbound_assign_chain`].
 struct BoundVar<'e> {
     var: &'e str,
@@ -13078,6 +13116,8 @@ enum ResolvedRhs {
 struct UnbindState<'a, 'e> {
     tree: &'a CommentTree,
     cur_doc: OwnedValue,
+    alias_groups: Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)>,
+    live_int_keys: Vec<Vec<OwnedValue>>,
     mutated_paths: Vec<Vec<MetaPathStep>>,
     bindings: Vec<BoundVar<'e>>,
     out_stages: Vec<Expr>,
@@ -13092,7 +13132,17 @@ impl<'e> UnbindState<'_, 'e> {
             .any(|mutated| meta_paths_overlap(mutated, path))
     }
 
-    fn note_mutation(&mut self, written: &[MetaPathStep]) {
+    fn pristine_source_for(&self, path: &[MetaPathStep]) -> Option<Vec<MetaPathStep>> {
+        self.pristine_copies.iter().rev().find_map(|copy| {
+            path.strip_prefix(copy.target.as_slice()).map(|rest| {
+                let mut src = copy.source.clone();
+                src.extend_from_slice(rest);
+                src
+            })
+        })
+    }
+
+    fn note_mutation_path(&mut self, written: &[MetaPathStep]) {
         self.mutated_paths.push(written.to_vec());
         for binding in &mut self.bindings {
             if binding
@@ -13105,6 +13155,41 @@ impl<'e> UnbindState<'_, 'e> {
         }
         self.pristine_copies
             .retain(|copy| !meta_paths_overlap(&copy.target, written));
+    }
+
+    fn note_mutation(&mut self, written: &[MetaPathStep]) {
+        self.note_mutation_path(written);
+        if self.alias_groups.is_empty() {
+            return;
+        }
+        let mut mirrored: Vec<Vec<MetaPathStep>> = Vec::new();
+        for (anchor, aliases) in &self.alias_groups {
+            if let Some(rest) = written.strip_prefix(anchor.as_slice()) {
+                for alias in aliases {
+                    let mut path = alias.clone();
+                    path.extend_from_slice(rest);
+                    mirrored.push(path);
+                }
+            } else if let Some(rest) = aliases.iter().find_map(|alias| {
+                (written.len() > alias.len())
+                    .then(|| written.strip_prefix(alias.as_slice()))
+                    .flatten()
+            }) {
+                let mut anchor_path = anchor.clone();
+                anchor_path.extend_from_slice(rest);
+                mirrored.push(anchor_path);
+                for alias in aliases {
+                    let mut path = alias.clone();
+                    path.extend_from_slice(rest);
+                    if path.as_slice() != written {
+                        mirrored.push(path);
+                    }
+                }
+            }
+        }
+        for path in mirrored {
+            self.note_mutation_path(&path);
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<&BoundVar<'e>> {
@@ -13153,6 +13238,9 @@ impl<'e> UnbindState<'_, 'e> {
     fn bind_var(&mut self, bound_expr: &'e Expr, var: &'e str) -> Option<bool> {
         if let Expr::Var(src_name) = strip_parens(bound_expr) {
             let src = self.lookup(src_name)?;
+            if src.absent_read && self.lookup(var).is_some() {
+                return Some(false);
+            }
             let cloned = BoundVar {
                 var,
                 node_path: src.node_path.clone(),
@@ -13168,52 +13256,60 @@ impl<'e> UnbindState<'_, 'e> {
             return None;
         }
         let eval_expr = self.substitute_visible(bound_expr);
-        let probe_once = Expr::As {
+        // Single probe: `[[]]` means the source produced no candidate while running the body once;
+        // `[[v]]` means one bound value `v`; any other outer length means the body ran != 1 time.
+        let probe = Expr::As {
             expr: Box::new(eval_expr.clone()),
             var: var.to_string(),
-            body: Box::new(Expr::Literal(Literal::Null)),
+            body: Box::new(Expr::Array(Box::new(Expr::Var(var.to_string())))),
         };
-        if evaluate_input_quiet(&self.cur_doc, &probe_once)?.len() != 1 {
+        let probed = evaluate_input_quiet(&self.cur_doc, &probe)?;
+        let [OwnedValue::Array(bound_vals)] = <[OwnedValue; 1]>::try_from(probed).ok()? else {
             return None;
-        }
-        let probe_val = Expr::As {
-            expr: Box::new(eval_expr.clone()),
-            var: var.to_string(),
-            body: Box::new(Expr::Var(var.to_string())),
         };
-        let bound_vals = evaluate_input_quiet(&self.cur_doc, &probe_val)?;
-        if bound_vals.is_empty() {
-            // yq's `as` runs its body once with any outer binding of `var` untouched when the
-            // source produces no candidate (`.nope as $v`, `select(false) as $v`).
-            if self.lookup(var).is_some() {
-                return Some(false);
+        let val = match &*bound_vals {
+            [] => {
+                // yq's `as` runs its body once with any outer binding of `var` untouched when the
+                // source produces no candidate (`.nope as $v`, `select(false) as $v`).
+                if self.lookup(var).is_some() {
+                    return Some(false);
+                }
+                self.bindings.push(BoundVar {
+                    var,
+                    node_path: None,
+                    was_pristine: false,
+                    mutated_after_bind: false,
+                    absent_read: true,
+                    value: OwnedValue::Null,
+                });
+                return Some(true);
             }
-            self.bindings.push(BoundVar {
-                var,
-                node_path: None,
-                was_pristine: false,
-                mutated_after_bind: false,
-                absent_read: true,
-                value: OwnedValue::Null,
-            });
-            return Some(true);
-        }
-        let [val] = <[OwnedValue; 1]>::try_from(bound_vals).ok()?;
-        let node_path = if let Some((path, _)) = self.resolve_static_nav_in_cur(&eval_expr) {
+            [only] => only.clone(),
+            _ => return None,
+        };
+        let raw_node_path = if let Some((path, _)) = self.resolve_static_nav_in_cur(&eval_expr) {
             (owned_value_at(&self.cur_doc, &path) == Some(&val)).then_some(path)
         } else if may_name_a_node(&eval_expr) {
             static_read_path_of(&eval_expr, &self.cur_doc, self.slice_tree())
         } else {
             None
         };
-        let was_pristine = node_path
-            .as_deref()
-            .is_some_and(|path| self.is_pristine(path));
+        let (node_path, was_pristine, mutated_after_bind) = match raw_node_path {
+            Some(path) => {
+                if let Some(pristine_src) = self.pristine_source_for(&path) {
+                    (Some(pristine_src), true, true)
+                } else {
+                    let pristine = self.is_pristine(&path);
+                    (Some(path), pristine, false)
+                }
+            }
+            None => (None, false, false),
+        };
         self.bindings.push(BoundVar {
             var,
             node_path,
             was_pristine,
-            mutated_after_bind: false,
+            mutated_after_bind,
             absent_read: false,
             value: val,
         });
@@ -13350,10 +13446,18 @@ impl<'e> UnbindState<'_, 'e> {
             return Some(ResolvedRhs::Expr(owned_value_to_expr(&binding.value)));
         }
         if let Some((path, nav)) = self.resolve_static_nav_in_cur(stripped) {
-            return Some(if owned_value_at(&self.cur_doc, &path).is_some() {
-                ResolvedRhs::Expr(nav)
-            } else {
-                ResolvedRhs::Absent
+            return Some(match owned_value_at(&self.cur_doc, &path) {
+                Some(val) => {
+                    if let Some(source) = self.pristine_source_for(&path) {
+                        ResolvedRhs::PristineCopy {
+                            literal: owned_value_to_expr(val),
+                            source,
+                        }
+                    } else {
+                        ResolvedRhs::Expr(nav)
+                    }
+                }
+                None => ResolvedRhs::Absent,
             });
         }
         if is_closed_literal(stripped) {
@@ -13405,17 +13509,36 @@ impl<'e> UnbindState<'_, 'e> {
             Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => value.as_ref(),
             _ => return None,
         };
-        let fast_ok = match compound_op {
-            None => advance_owned_assign(&mut self.cur_doc, &path_targets, value_expr),
-            Some(op) => advance_owned_compound(&mut self.cur_doc, &op, &path_targets, value_expr),
-        };
-        if fast_ok {
-            return Some(());
+        if path_targets.len() == 1 {
+            let fast_ok = match compound_op {
+                None => advance_owned_assign(&mut self.cur_doc, &path_targets, value_expr),
+                Some(op) => {
+                    advance_owned_compound(&mut self.cur_doc, &op, &path_targets, value_expr)
+                }
+            };
+            if fast_ok {
+                return Some(());
+            }
         }
         let outputs = evaluate_input_quiet(&self.cur_doc, stage_expr)?;
         let [next] = <[OwnedValue; 1]>::try_from(outputs).ok()?;
         self.cur_doc = next;
         Some(())
+    }
+
+    fn advance_int_keys_for_set(&mut self, target_meta_paths: &[Vec<MetaPathStep>]) {
+        if self.live_int_keys.is_empty() {
+            return;
+        }
+        let path_targets: Vec<Vec<PathStep>> = target_meta_paths
+            .iter()
+            .map(|p| meta_path_to_path_steps(p))
+            .collect();
+        let ops: Vec<(&[PathStep], WriteKind, bool)> = path_targets
+            .iter()
+            .map(|p| (p.as_slice(), WriteKind::Set, true))
+            .collect();
+        advance_live_int_keys(&ops, &mut self.live_int_keys);
     }
 
     fn walk_assign(
@@ -13453,6 +13576,9 @@ impl<'e> UnbindState<'_, 'e> {
                     },
                 };
                 self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+                if compound_op.is_none() {
+                    self.advance_int_keys_for_set(&target_meta_paths);
+                }
                 for target in &target_meta_paths {
                     self.note_mutation(target);
                 }
@@ -13475,7 +13601,8 @@ impl<'e> UnbindState<'_, 'e> {
                     .iter()
                     .filter(|target| {
                         compound_op.is_none()
-                            || owned_value_at(&self.cur_doc, target).is_none_or(OwnedValue::is_null)
+                            || owned_value_at(&self.cur_doc, target)
+                                .map_or(true, OwnedValue::is_null)
                     })
                     .map(|target| PristineVarCopy {
                         target: target.clone(),
@@ -13484,6 +13611,9 @@ impl<'e> UnbindState<'_, 'e> {
                     })
                     .collect();
                 self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+                if compound_op.is_none() {
+                    self.advance_int_keys_for_set(&target_meta_paths);
+                }
                 for target in &target_meta_paths {
                     self.note_mutation(target);
                 }
@@ -13535,7 +13665,22 @@ impl<'e> UnbindState<'_, 'e> {
                         PathStep::Each => None,
                     })
                     .collect::<Option<_>>()?;
+                if !self.live_int_keys.is_empty()
+                    && path_steps_as_values(&steps).is_some_and(|vals| {
+                        self.live_int_keys
+                            .iter()
+                            .any(|entry| path_matches_live_int_key(&vals, entry))
+                    })
+                {
+                    return Some(());
+                }
                 del_owned_at(&mut self.cur_doc, &steps)?;
+                if !self.live_int_keys.is_empty() {
+                    advance_live_int_keys(
+                        &[(steps.as_slice(), WriteKind::Del, false)],
+                        &mut self.live_int_keys,
+                    );
+                }
                 self.note_mutation(&meta);
                 self.out_stages.push(expr.clone());
                 Some(())
@@ -13556,10 +13701,28 @@ fn unbound_assign_chain(
     expr: &Expr,
     root: &OwnedValue,
     tree: &CommentTree,
+    alias_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+    int_keys: &[Vec<OwnedValue>],
 ) -> Option<ResolvedAssignChain> {
+    if !has_unbindable_shape(expr) {
+        return None;
+    }
+    let meta_alias_groups: Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)> = alias_groups
+        .iter()
+        .filter_map(|(anchor, aliases)| {
+            let anchor = owned_path_to_meta_path(anchor)?;
+            let aliases = aliases
+                .iter()
+                .filter_map(|p| owned_path_to_meta_path(p))
+                .collect::<Vec<_>>();
+            (!aliases.is_empty()).then_some((anchor, aliases))
+        })
+        .collect();
     let mut state = UnbindState {
         tree,
         cur_doc: root.clone(),
+        alias_groups: meta_alias_groups,
+        live_int_keys: int_keys.to_vec(),
         mutated_paths: Vec::new(),
         bindings: Vec::new(),
         out_stages: Vec::new(),
@@ -13645,6 +13808,45 @@ fn apply_pristine_var_copy_aliases(
     }
 }
 
+fn copy_spellings_recursive(source: &CommentTree, written: &OwnedValue, target: &mut CommentTree) {
+    match (source, written, target) {
+        (CommentTree::Leaf(_), _, node @ CommentTree::Leaf(_)) => {
+            let spelling = source
+                .meta()
+                .spelling()
+                .filter(|spelling| spelling_names_value(spelling, written))
+                .or_else(|| tagged_spelling(source.meta(), written))
+                .map(str::to_string);
+            let meta = node.meta().with_spelling(spelling);
+            *node.meta_mut() = meta;
+        }
+        (
+            CommentTree::Array(_, src_items),
+            OwnedValue::Array(vals),
+            CommentTree::Array(_, dst_items),
+        ) => {
+            for ((src, val), dst) in src_items.iter().zip(vals.iter()).zip(dst_items.iter_mut()) {
+                copy_spellings_recursive(src, val, dst);
+            }
+        }
+        (
+            CommentTree::Object(_, src_fields, _),
+            OwnedValue::Object(vals),
+            CommentTree::Object(_, dst_fields, _),
+        ) => {
+            for (key, val) in vals {
+                if let (Some(src), Some(dst)) = (
+                    src_fields.get(key.as_str()),
+                    dst_fields.get_mut(key.as_str()),
+                ) {
+                    copy_spellings_recursive(src, val, dst);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Apply scalar-spelling copies deferred for variables bound to a pristine node before a later
 /// stage mutated or deleted that node (#8742).
 fn apply_pristine_var_copy_spellings(
@@ -13665,18 +13867,9 @@ fn apply_pristine_var_copy_spellings(
         let Some(source) = comment_tree_at_path(pristine, &src_steps) else {
             continue;
         };
-        let spelling = source
-            .meta()
-            .spelling()
-            .filter(|spelling| spelling_names_value(spelling, written))
-            .or_else(|| tagged_spelling(source.meta(), written))
-            .map(str::to_string);
         let dst_steps = meta_path_to_tree_steps(&copy.target);
-        if let Some(node @ CommentTree::Leaf(_)) =
-            comment_tree_at_path_or_create_mut(tree, &dst_steps)
-        {
-            let meta = node.meta().with_spelling(spelling);
-            *node.meta_mut() = meta;
+        if let Some(target) = comment_tree_at_path_or_create_mut(tree, &dst_steps) {
+            copy_spellings_recursive(source, written, target);
         }
     }
 }
@@ -22060,6 +22253,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => Vec::new(),
     };
 
+    let int_mapping_keys = jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
+    })
+    .then(|| jq::collect_int_mapping_keys(cursor));
+    let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
+    let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
+
     // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
     // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
     // reconciliation and the three presentation passes below. Resolved before `alias_identity` is
@@ -22067,7 +22267,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let resolved_chain = presentation_sync_ctx
         .as_ref()
         .and_then(|(pristine_value, pristine)| {
-            resolve_computed_assign_value(expr, pristine_value, pristine)
+            resolve_computed_assign_value(
+                expr,
+                pristine_value,
+                pristine,
+                alias_groups,
+                int_keys_slice,
+            )
         });
     let pass_expr = resolved_chain.as_ref().map_or(expr, |r| &r.expr);
     let pristine_var_copies = resolved_chain
@@ -22098,15 +22304,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // where its own targets cannot be told (a right side that is no literal, past a `[]`), the
     // nodes it creates are those of that write (`.r["0"][] = error("m")` creates the string key
     // `"0"`). Asked under the alias table above, as the evaluator asks it.
-    let int_mapping_keys = jq::walk::contains_builtin(expr, |b| {
-        matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
-    })
-    .then(|| jq::collect_int_mapping_keys(cursor));
     let _int_mapping_keys_guard = int_mapping_keys.as_ref().map(|keys| {
         jq::int_mapping_keys::enter_for_node(keys.clone(), Some(DocumentCursor::node_id(&cursor)))
     });
-    let int_keys_slice = int_mapping_keys.as_deref().unwrap_or(&[]);
-    let alias_groups = alias_sync_ctx.map_or(&[][..], |(_, groups, _, _)| groups.as_slice());
     let write_targets = presentation_sync_ctx
         .as_ref()
         .and_then(|(pristine, _)| {
@@ -22648,7 +22848,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     comments,
                 );
                 propagate_appended_copy_presentation(
-                    expr,
+                    pass_expr,
                     value,
                     pristine_value,
                     pristine,

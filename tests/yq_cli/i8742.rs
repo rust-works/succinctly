@@ -70,6 +70,10 @@ const ISSUE_ROWS: &[(&str, &str)] = &[
         ".q as $v | .nope as $v | .c = $v",
         "q: \"s\" # qc\nc: \"s\" # qc\n",
     ),
+    (
+        ".nope as $v | .q as $w | $v as $w | .c = $w",
+        "q: \"s\" # qc\nc: \"s\" # qc\n",
+    ),
 ];
 
 /// Mutation ordering relative to `as` bindings over `SMALL`.
@@ -102,6 +106,15 @@ const MUTATION_ROWS: &[(&str, &str)] = &[
         "q: 5 # qc\nc: \"s\" # qc\nd: \"s\" # qc\n",
     ),
     (".q as $v | .q = 5 | .q = $v", "q: \"s\" # qc\nc: 3\n"),
+    // Chained read / rebind of a deferred pristine copy.
+    (
+        ".q as $v | .q = \"new\" | .d = $v | .e = .d",
+        "q: \"new\" # qc\nc: 3\nd: \"s\" # qc\ne: \"s\" # qc\n",
+    ),
+    (
+        ".q as $v | .q = \"new\" | .d = $v | .d as $w | .e = $w",
+        "q: \"new\" # qc\nc: 3\nd: \"s\" # qc\ne: \"s\" # qc\n",
+    ),
     // Staged overwrite / source overwrite with mid-pipe or leading `as`.
     (".c = .q | 1 as $i | .c = 5", "q: \"s\" # qc\nc: 5 # qc\n"),
     (".c = .q | 1 as $i | .q = 5", "q: 5 # qc\nc: \"s\" # qc\n"),
@@ -233,11 +246,11 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
         ".b as $v | .b = 5 | .d = $v",
         "x: &x [1] # xc\nb: 5 # bc\nc: 3\nd: *x # bc\n",
     ),
-    // Overwriting an anchor declaration while copying its alias through `$v`.
+    // Mutating through an alias invalidates a binding on the anchor's field.
     (
-        "x: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: 3\n",
-        ".b as $v | .c = .q | .x = 9 | .d = $v",
-        "x: &x 9 # xc\nb: *x\nq: \"s\" # qc\nc: \"s\" # qc\nd: *x\n",
+        "x: &x\n  p: \"s\" # pc\nb: *x\nc: 3\n",
+        ".x.p as $v | .b.p = \"new\" | .d = $v",
+        "x: &x\n  p: \"new\" # pc\nb: *x\nc: 3\nd: \"s\" # pc\n",
     ),
     // Overwriting and restoring an anchored node preserves `&x` without duplicating it.
     (
@@ -271,6 +284,28 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
         "n: ~ # nc\nc: 3\n",
         ".n as $v | .n = 5 | .d = $v",
         "n: 5 # nc\nc: 3\nd: ~ # nc\n",
+    ),
+    (
+        "m:\n  a: ~ # ac\nc: 3\n",
+        ".m as $v | .m = 5 | .d = $v",
+        "m: 5\nc: 3\nd:\n  a: ~ # ac\n",
+    ),
+    // Appended copies through `as` bindings (`+= [$v]` and `+= $v`).
+    (
+        "q: \"s\" # qc\narr:\n  - a\n",
+        ".q as $v | .arr += [$v]",
+        "q: \"s\" # qc\narr:\n  - a\n  - \"s\" # qc\n",
+    ),
+    (
+        "q: \"s\" # qc\narr:\n  - a\n",
+        ".q as $v | .arr += $v",
+        "q: \"s\" # qc\narr:\n  - a\n  - s # qc\n",
+    ),
+    // Integer-keyed `del(.["1"])` under `as` leaves integer key `1` intact.
+    (
+        "1: x\nq: \"s\" # qc\nc: 3\n",
+        "1 as $i | del(.[\"1\"]) | .c = .q",
+        "1: x\nq: \"s\" # qc\nc: \"s\" # qc\n",
     ),
     // `+=`, `-=`, and `del` mixed with mid-pipe `as`.
     (
