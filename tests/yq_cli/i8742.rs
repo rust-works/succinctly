@@ -67,12 +67,16 @@ const ISSUE_ROWS: &[(&str, &str)] = &[
         "q: \"s\" # qc\nc: \"s\" # qc\nd: \"s\" # qc\n",
     ),
     (
-        ".q as $v | .nope as $v | .c = $v",
-        "q: \"s\" # qc\nc: \"s\" # qc\n",
+        ". as $d | .c = .q | .d = $d.q",
+        "q: \"s\" # qc\nc: \"s\" # qc\nd: \"s\" # qc\n",
     ),
     (
-        ".nope as $v | .q as $w | $v as $w | .c = $w",
-        "q: \"s\" # qc\nc: \"s\" # qc\n",
+        ". as $d | $d.q as $v | .c = .q | .d = $v",
+        "q: \"s\" # qc\nc: \"s\" # qc\nd: \"s\" # qc\n",
+    ),
+    (
+        ".c = .q | . as $d | .d = $d.c",
+        "q: \"s\" # qc\nc: \"s\" # qc\nd: \"s\" # qc\n",
     ),
 ];
 
@@ -94,6 +98,10 @@ const MUTATION_ROWS: &[(&str, &str)] = &[
     // Binding before mutation keeps the pristine node's presentation.
     (
         ".q as $v | .q = \"new\" | .d = $v",
+        "q: \"new\" # qc\nc: 3\nd: \"s\" # qc\n",
+    ),
+    (
+        ". as $d | .q = \"new\" | .d = $d.q",
         "q: \"new\" # qc\nc: 3\nd: \"s\" # qc\n",
     ),
     (
@@ -322,6 +330,22 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
         "k: 1\nq: \"s\" # qc\nr: 't' # rc\nc: 3\n",
         ".c = .q | 1 as $i | del(.k) | .d = .r",
         "q: \"s\" # qc\nr: 't' # rc\nc: \"s\" # qc\nd: 't' # rc\n",
+    ),
+    // Navigation through a bound container or root binding with index variable.
+    (
+        "m:\n  a: \"inner\" # ac\nq: \"s\" # qc\nc: 3\n",
+        ".m as $v | .c = .q | .d = $v.a",
+        "m:\n  a: \"inner\" # ac\nq: \"s\" # qc\nc: \"s\" # qc\nd: \"inner\" # ac\n",
+    ),
+    (
+        "m:\n  a: \"inner\" # ac\nc: 3\n",
+        ".m as $v | .m.a = 9 | .d = $v.a",
+        "m:\n  a: 9 # ac\nc: 3\nd: \"inner\" # ac\n",
+    ),
+    (
+        "k: 1\na: [0, {p: 1}]\nq: \"s\" # qc\nc: 3\n",
+        ". as $d | .k as $i | .c = .q | .d = $d.a[$i]",
+        "k: 1\na: [0, {p: 1}]\nq: \"s\" # qc\nc: \"s\" # qc\nd: {p: 1}\n",
     ),
     // Computed index binding before vs after mutating the index key.
     (

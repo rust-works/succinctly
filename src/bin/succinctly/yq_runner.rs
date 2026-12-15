@@ -13091,11 +13091,58 @@ fn owned_path_to_meta_path(path: &[OwnedValue]) -> Option<Vec<MetaPathStep>> {
 /// What one active `as` binding stands for at the point it ran in [`unbound_assign_chain`].
 struct BoundVar<'e> {
     var: &'e str,
+    /// Static path of the bound document node (`Some(vec![])` for root `.`), if any.
     node_path: Option<Vec<MetaPathStep>>,
-    was_pristine: bool,
-    mutated_after_bind: bool,
+    /// Index into `UnbindState::mutated_paths` at the point `node_path` was bound.
+    bound_at: usize,
     absent_read: bool,
     value: OwnedValue,
+}
+
+/// If `expr` is a navigation chain rooted at a variable (`$d.b`, `$d[0]`, `$d.a[$i]`, `$d[$k]`,
+/// `($d).b`), return `(var_name, tail)` where `tail` is the same navigation rooted at `.`.
+fn split_var_rooted_nav(expr: &Expr) -> Option<(&str, Expr)> {
+    match strip_parens(expr) {
+        Expr::Pipe(stages) => {
+            let (first, rest) = stages.split_first()?;
+            if rest.is_empty() {
+                return None;
+            }
+            if let Expr::Var(name) = strip_parens(first) {
+                let tail = if rest.len() == 1 {
+                    rest[0].clone()
+                } else {
+                    Expr::pipe(rest.to_vec())
+                };
+                return Some((name.as_str(), tail));
+            }
+            let (name, head_tail) = split_var_rooted_nav(first)?;
+            let mut combined = Vec::with_capacity(rest.len() + 1);
+            combined.push(head_tail);
+            combined.extend_from_slice(rest);
+            Some((name, Expr::pipe(combined)))
+        }
+        Expr::IndexExpr { target, key } => {
+            if let Expr::Var(name) = strip_parens(target) {
+                return Some((
+                    name.as_str(),
+                    Expr::IndexExpr {
+                        target: Box::new(Expr::Identity),
+                        key: key.clone(),
+                    },
+                ));
+            }
+            let (name, target_tail) = split_var_rooted_nav(target)?;
+            Some((
+                name,
+                Expr::IndexExpr {
+                    target: Box::new(target_tail),
+                    key: key.clone(),
+                },
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// What one assignment's right side resolved to in [`unbound_assign_chain`].
@@ -13111,6 +13158,12 @@ enum ResolvedRhs {
         literal: Expr,
         source: Vec<MetaPathStep>,
     },
+}
+
+/// Outcome of resolving a bare variable or variable-rooted navigation (`$v`, `$d.b`, `$d.a[$i]`).
+enum VarNav {
+    Absent,
+    Node(Vec<MetaPathStep>, usize, OwnedValue),
 }
 
 struct UnbindState<'a, 'e> {
@@ -13132,6 +13185,18 @@ impl<'e> UnbindState<'_, 'e> {
             .any(|mutated| meta_paths_overlap(mutated, path))
     }
 
+    fn was_mutated_before(&self, bound_at: usize, path: &[MetaPathStep]) -> bool {
+        self.mutated_paths[..bound_at]
+            .iter()
+            .any(|mutated| meta_paths_overlap(mutated, path))
+    }
+
+    fn was_mutated_since(&self, bound_at: usize, path: &[MetaPathStep]) -> bool {
+        self.mutated_paths[bound_at..]
+            .iter()
+            .any(|mutated| meta_paths_overlap(mutated, path))
+    }
+
     fn pristine_source_for(&self, path: &[MetaPathStep]) -> Option<Vec<MetaPathStep>> {
         self.pristine_copies.iter().rev().find_map(|copy| {
             path.strip_prefix(copy.target.as_slice()).map(|rest| {
@@ -13144,15 +13209,6 @@ impl<'e> UnbindState<'_, 'e> {
 
     fn note_mutation_path(&mut self, written: &[MetaPathStep]) {
         self.mutated_paths.push(written.to_vec());
-        for binding in &mut self.bindings {
-            if binding
-                .node_path
-                .as_deref()
-                .is_some_and(|path| meta_paths_overlap(path, written))
-            {
-                binding.mutated_after_bind = true;
-            }
-        }
         self.pristine_copies
             .retain(|copy| !meta_paths_overlap(&copy.target, written));
     }
@@ -13197,10 +13253,14 @@ impl<'e> UnbindState<'_, 'e> {
     }
 
     fn visible_var_subs(&self) -> Vec<(&str, &OwnedValue)> {
+        let mut seen: Vec<&str> = Vec::new();
         let mut subs: Vec<(&str, &OwnedValue)> = Vec::new();
         for binding in self.bindings.iter().rev() {
-            if !binding.absent_read && !subs.iter().any(|(name, _)| *name == binding.var) {
-                subs.push((binding.var, &binding.value));
+            if !seen.contains(&binding.var) {
+                seen.push(binding.var);
+                if !binding.absent_read {
+                    subs.push((binding.var, &binding.value));
+                }
             }
         }
         subs
@@ -13226,31 +13286,123 @@ impl<'e> UnbindState<'_, 'e> {
         )
     }
 
-    fn resolve_static_nav_in_cur(&self, expr: &Expr) -> Option<(Vec<MetaPathStep>, Expr)> {
-        let resolved = resolve_static_steps(expr, &self.cur_doc, true);
+    fn resolve_static_nav_in_val(
+        expr: &Expr,
+        val: &OwnedValue,
+    ) -> Option<(Vec<MetaPathStep>, Expr)> {
+        let resolved = resolve_static_steps(expr, val, true);
         let named = resolved.as_ref().unwrap_or(expr);
-        let steps = static_nav_steps_in(named, Some(&self.cur_doc))?;
+        let steps = static_nav_steps_in(named, Some(val))?;
         let meta = meta_path_of(&steps);
         let nav = nav_expr_of(&meta)?;
         Some((meta, nav))
     }
 
-    fn bind_var(&mut self, bound_expr: &'e Expr, var: &'e str) -> Option<bool> {
-        if let Expr::Var(src_name) = strip_parens(bound_expr) {
-            let src = self.lookup(src_name)?;
-            if src.absent_read && self.lookup(var).is_some() {
-                return Some(false);
+    fn resolve_static_nav_in_cur(&self, expr: &Expr) -> Option<(Vec<MetaPathStep>, Expr)> {
+        Self::resolve_static_nav_in_val(expr, &self.cur_doc)
+    }
+
+    /// Resolve a bare variable (`$v`) or variable-rooted navigation (`$d.b`, `$v.a`, `$d.a[$i]`)
+    /// into [`VarNav::Node`], or [`VarNav::Absent`] when the bound var or member is absent.
+    /// Returns `None` when `expr` is not rooted at a node-bound variable.
+    fn resolve_var_nav(&self, expr: &Expr) -> Option<VarNav> {
+        let stripped = strip_parens(expr);
+        if let Expr::Var(name) = stripped {
+            let binding = self.lookup(name)?;
+            if binding.absent_read {
+                return Some(VarNav::Absent);
             }
+            let path = binding.node_path.as_ref()?;
+            if path.is_empty() {
+                return None;
+            }
+            return Some(VarNav::Node(
+                path.clone(),
+                binding.bound_at,
+                binding.value.clone(),
+            ));
+        }
+        let (var_name, tail) = split_var_rooted_nav(stripped)?;
+        let binding = self.lookup(var_name)?;
+        if binding.absent_read {
+            return Some(VarNav::Absent);
+        }
+        let base_path = binding.node_path.as_ref()?;
+        if self.has_unbound_var(&tail) {
+            return None;
+        }
+        let sub_tail = self.substitute_visible(&tail);
+        let rel_path = if let Some((rel, _)) =
+            Self::resolve_static_nav_in_val(&sub_tail, &binding.value)
+        {
+            rel
+        } else if may_name_a_node(&sub_tail)
+            && !jq::walk::any_subexpr(
+                &sub_tail,
+                &mut |e| matches!(e, Expr::IndexExpr { key, .. } if !is_closed_literal(key)),
+            )
+        {
+            let slice_tree = (base_path.is_empty() && binding.bound_at == 0).then_some(self.tree);
+            static_read_path_of(&sub_tail, &binding.value, slice_tree)?
+        } else {
+            return None;
+        };
+        let Some(val) = owned_value_at(&binding.value, &rel_path) else {
+            return Some(VarNav::Absent);
+        };
+        let mut full_path = base_path.clone();
+        full_path.extend(rel_path);
+        if full_path.is_empty() {
+            return None;
+        }
+        Some(VarNav::Node(full_path, binding.bound_at, val.clone()))
+    }
+
+    fn bind_var(&mut self, bound_expr: &'e Expr, var: &'e str) -> Option<()> {
+        let stripped = strip_parens(bound_expr);
+        if let Expr::Var(src_name) = stripped {
+            let src = self.lookup(src_name)?;
             let cloned = BoundVar {
                 var,
                 node_path: src.node_path.clone(),
-                was_pristine: src.was_pristine,
-                mutated_after_bind: src.mutated_after_bind,
+                bound_at: src.bound_at,
                 absent_read: src.absent_read,
                 value: src.value.clone(),
             };
             self.bindings.push(cloned);
-            return Some(true);
+            return Some(());
+        }
+        if let Some(var_nav) = self.resolve_var_nav(stripped) {
+            match var_nav {
+                VarNav::Node(path, bound_at, val) => {
+                    let (node_path, bound_at) = if !self.was_mutated_since(bound_at, &path) {
+                        if let Some(pristine_src) = self.pristine_source_for(&path) {
+                            (Some(pristine_src), 0)
+                        } else {
+                            (Some(path), bound_at)
+                        }
+                    } else {
+                        (Some(path), bound_at)
+                    };
+                    self.bindings.push(BoundVar {
+                        var,
+                        node_path,
+                        bound_at,
+                        absent_read: false,
+                        value: val,
+                    });
+                }
+                VarNav::Absent => {
+                    self.bindings.push(BoundVar {
+                        var,
+                        node_path: None,
+                        bound_at: self.mutated_paths.len(),
+                        absent_read: true,
+                        value: OwnedValue::Null,
+                    });
+                }
+            }
+            return Some(());
         }
         if self.has_unbound_var(bound_expr) {
             return None;
@@ -13269,51 +13421,45 @@ impl<'e> UnbindState<'_, 'e> {
         };
         let val = match &*bound_vals {
             [] => {
-                // yq's `as` runs its body once with any outer binding of `var` untouched when the
-                // source produces no candidate (`.nope as $v`, `select(false) as $v`).
-                if self.lookup(var).is_some() {
-                    return Some(false);
-                }
                 self.bindings.push(BoundVar {
                     var,
                     node_path: None,
-                    was_pristine: false,
-                    mutated_after_bind: false,
+                    bound_at: self.mutated_paths.len(),
                     absent_read: true,
                     value: OwnedValue::Null,
                 });
-                return Some(true);
+                return Some(());
             }
             [only] => only.clone(),
             _ => return None,
         };
-        let raw_node_path = if let Some((path, _)) = self.resolve_static_nav_in_cur(&eval_expr) {
+        let raw_node_path = if matches!(strip_parens(&eval_expr), Expr::Identity) {
+            Some(Vec::new())
+        } else if let Some((path, _)) = self.resolve_static_nav_in_cur(&eval_expr) {
             (owned_value_at(&self.cur_doc, &path) == Some(&val)).then_some(path)
         } else if may_name_a_node(&eval_expr) {
             static_read_path_of(&eval_expr, &self.cur_doc, self.slice_tree())
         } else {
             None
         };
-        let (node_path, was_pristine, mutated_after_bind) = match raw_node_path {
-            Some(path) => {
+        let (node_path, bound_at) = match raw_node_path {
+            Some(path) if !path.is_empty() => {
                 if let Some(pristine_src) = self.pristine_source_for(&path) {
-                    (Some(pristine_src), true, true)
+                    (Some(pristine_src), 0)
                 } else {
-                    let pristine = self.is_pristine(&path);
-                    (Some(path), pristine, false)
+                    (Some(path), self.mutated_paths.len())
                 }
             }
-            None => (None, false, false),
+            other => (other, self.mutated_paths.len()),
         };
         self.bindings.push(BoundVar {
             var,
             node_path,
-            was_pristine,
-            mutated_after_bind,
+            bound_at,
             absent_read: false,
             value: val,
         });
-        Some(true)
+        Some(())
     }
 
     fn resolve_target_path(&self, path_expr: &Expr) -> Option<(Expr, Vec<Vec<MetaPathStep>>)> {
@@ -13350,16 +13496,18 @@ impl<'e> UnbindState<'_, 'e> {
         let mut resolved = Vec::with_capacity(items.len());
         for item in items {
             let stripped = strip_parens(item);
-            if let Expr::Var(name) = stripped {
-                let binding = self.lookup(name)?;
-                if binding.absent_read {
-                    continue;
+            if let Some(var_nav) = self.resolve_var_nav(stripped) {
+                match var_nav {
+                    VarNav::Absent => continue,
+                    VarNav::Node(src_path, bound_at, _) => {
+                        if self.was_mutated_since(bound_at, &src_path)
+                            || self.pristine_source_for(&src_path).is_some()
+                        {
+                            return None;
+                        }
+                        resolved.push(nav_expr_of(&src_path)?);
+                    }
                 }
-                let src_path = binding.node_path.as_deref()?;
-                if binding.mutated_after_bind {
-                    return None;
-                }
-                resolved.push(nav_expr_of(src_path)?);
             } else if let Some((path, nav)) = self.resolve_static_nav_in_cur(stripped) {
                 if owned_value_at(&self.cur_doc, &path).is_some() {
                     resolved.push(nav);
@@ -13399,22 +13547,24 @@ impl<'e> UnbindState<'_, 'e> {
                 }
                 Some(Expr::Object(out))
             }
-            Expr::Var(name) => {
-                let binding = self.lookup(name)?;
-                if binding.absent_read {
-                    return None;
-                }
-                if let Some(src_path) = binding
-                    .node_path
-                    .as_deref()
-                    .filter(|_| !binding.mutated_after_bind)
-                {
-                    return nav_expr_of(src_path);
-                }
-                Some(owned_value_to_expr(&binding.value))
-            }
             Expr::Literal(_) => Some(expr.clone()),
             _ => {
+                if let Some(var_nav) = self.resolve_var_nav(expr) {
+                    let VarNav::Node(src_path, bound_at, val) = var_nav else {
+                        return None;
+                    };
+                    if !self.was_mutated_since(bound_at, &src_path) {
+                        return nav_expr_of(&src_path);
+                    }
+                    return Some(owned_value_to_expr(&val));
+                }
+                if let Expr::Var(name) = strip_parens(expr) {
+                    let binding = self.lookup(name)?;
+                    if binding.absent_read {
+                        return None;
+                    }
+                    return Some(owned_value_to_expr(&binding.value));
+                }
                 let (path, nav) = self.resolve_static_nav_in_cur(expr)?;
                 owned_value_at(&self.cur_doc, &path)
                     .is_some()
@@ -13425,23 +13575,34 @@ impl<'e> UnbindState<'_, 'e> {
 
     fn resolve_assign_rhs(&self, value_expr: &Expr, is_compound: bool) -> Option<ResolvedRhs> {
         let stripped = strip_parens(value_expr);
+        if let Some(var_nav) = self.resolve_var_nav(stripped) {
+            return Some(match var_nav {
+                VarNav::Absent => ResolvedRhs::Absent,
+                VarNav::Node(src_path, bound_at, val) => {
+                    if !self.was_mutated_since(bound_at, &src_path) {
+                        if let Some(pristine_src) = self.pristine_source_for(&src_path) {
+                            ResolvedRhs::PristineCopy {
+                                literal: owned_value_to_expr(&val),
+                                source: pristine_src,
+                            }
+                        } else {
+                            ResolvedRhs::Expr(nav_expr_of(&src_path)?)
+                        }
+                    } else if !self.was_mutated_before(bound_at, &src_path) {
+                        ResolvedRhs::PristineCopy {
+                            literal: owned_value_to_expr(&val),
+                            source: src_path,
+                        }
+                    } else {
+                        ResolvedRhs::Expr(owned_value_to_expr(&val))
+                    }
+                }
+            });
+        }
         if let Expr::Var(name) = stripped {
             let binding = self.lookup(name)?;
             if binding.absent_read {
                 return Some(ResolvedRhs::Absent);
-            }
-            if let Some(src_path) = &binding.node_path {
-                if !binding.mutated_after_bind {
-                    return Some(ResolvedRhs::Expr(nav_expr_of(src_path)?));
-                }
-                let literal = owned_value_to_expr(&binding.value);
-                if binding.was_pristine {
-                    return Some(ResolvedRhs::PristineCopy {
-                        literal,
-                        source: src_path.clone(),
-                    });
-                }
-                return Some(ResolvedRhs::Expr(literal));
             }
             return Some(ResolvedRhs::Expr(owned_value_to_expr(&binding.value)));
         }
@@ -13635,11 +13796,9 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             Expr::As { expr, var, body } => {
-                let pushed = self.bind_var(expr, var)?;
+                self.bind_var(expr, var)?;
                 let res = self.walk(body);
-                if pushed {
-                    self.bindings.pop();
-                }
+                self.bindings.pop();
                 res
             }
             Expr::Assign { path, value } => self.walk_assign(None, path, value),
