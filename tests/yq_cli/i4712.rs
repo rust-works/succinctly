@@ -736,3 +736,56 @@ fn test_nested_metadata_jq_extensions_and_jq_mode_untouched_4712() -> Result<()>
     }
     Ok(())
 }
+
+/// Regression guard: a comma branch that navigates to an absent field and reads `path`/`key`
+/// (`[., path]`, `[., key]`) before a downstream node-metadata reader (`line`) must not split at
+/// the leaving stage and drop the absent node's path/key. Captured live from yq v4.53.3.
+#[test]
+fn test_ea_absent_path_and_key_inside_comma_with_downstream_line_4712() -> Result<()> {
+    let doc = "a:\n  b: 1\n  c: 2\n";
+    let rows: &[(&str, &str)] = &[
+        (
+            "(select(false), (.missing | [., path])) | [., line]",
+            "[[null,[\"missing\"]],0]\n",
+        ),
+        (
+            "(select(false), (.a.missing | [., path])) | [., line]",
+            "[[null,[\"a\",\"missing\"]],0]\n",
+        ),
+        (
+            "(select(false), (.a.missing | [., key])) | [., line]",
+            "[[null,\"missing\"],0]\n",
+        ),
+        (
+            "(select(false), (.a.missing | [., path])) | select(line == 0)",
+            "[null,[\"a\",\"missing\"]]\n",
+        ),
+        (
+            "((.a | del(.b)), (.missing | [., path])) | [., line]",
+            "[{\"c\":2},2]\n[[null,[\"missing\"]],0]\n",
+        ),
+        (
+            "((.a | del(.b)), (.missing | [., key])) | [., line]",
+            "[{\"c\":2},2]\n[[null,\"missing\"],0]\n",
+        ),
+        (
+            "((.a | del(.b)), (.a.missing | [., path])) | [., line] | select(.[0] | kind == \"seq\")",
+            "[[null,[\"a\",\"missing\"]],0]\n",
+        ),
+        (
+            "((.a | del(.b)), (.a.missing | [., key])) | [., line] | select(.[0] | kind == \"seq\")",
+            "[[null,\"missing\"],0]\n",
+        ),
+    ];
+    for &(filter, expected) in rows {
+        for args in [&["-o=json", "-I=0"][..], &["ea", "-o=json", "-I=0"][..]] {
+            let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, args)?;
+            assert_eq!(
+                (code, stdout.as_str()),
+                (0, expected),
+                "`{filter}` ({args:?}): {stderr:?}"
+            );
+        }
+    }
+    Ok(())
+}

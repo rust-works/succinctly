@@ -34090,6 +34090,11 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             .flatten()
             .filter(|&at| {
                 !stages[..at].iter().any(stage_builds_a_slice)
+                    && !needs_path_context(&stages[at])
+                    && !matches!(
+                        owned_identity_rule(&stages[at]),
+                        Some(OwnedIdentityRule::Detaches)
+                    )
                     && owned_identity_leaving_stage_supported(&stages[at])
                     && owned_identity_pipe_supported(&stages[at + 1..])
             }) {
