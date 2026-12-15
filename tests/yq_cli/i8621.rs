@@ -31,6 +31,10 @@ fn assigning_a_missing_key_creates_it() -> Result<()> {
     check(
         r#"(.. | select(kind == "map") | .nokey) = 9"#,
         r#"{"z":0,"m":2,"x":{"p":1,"nokey":9},"s":["a",{"q":2,"nokey":9}],"nokey":9}"#,
+    )?;
+    check(
+        "(select(line == 1) | (.hit, .m)) = 9",
+        r#"{"z":0,"m":9,"x":{"p":1},"s":["a",{"q":2}],"hit":9}"#,
     )
 }
 
@@ -46,18 +50,14 @@ fn deleting_a_missing_key_removes_nothing() -> Result<()> {
     )
 }
 
-/// yq creates `hit` and `m` for these. The selection is of a node that is not there, so there is
-/// no path to write to: a refusal, never a replaced document.
+/// yq creates `nokey` here. The selection is of a node that is not there, so there is no path to
+/// write to: a refusal, never a replaced document.
 #[test]
 fn a_selected_missing_node_is_refused() -> Result<()> {
-    for filter in [
-        r#"(.nokey | select(style == "")) = 9"#,
-        "(select(line == 1) | (.hit, .m)) = 9",
-    ] {
-        let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
-        assert_eq!((out.as_str(), code), ("", 1), "{filter}");
-        assert!(err.contains("missing node"), "{filter}: {err}");
-    }
+    let filter = r#"(.nokey | select(style == "")) = 9"#;
+    let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
+    assert_eq!((out.as_str(), code), ("", 1), "{filter}");
+    assert!(err.contains("missing node"), "{filter}: {err}");
     Ok(())
 }
 
@@ -93,12 +93,15 @@ fn a_selection_over_a_merge_key_keeps_its_paths() -> Result<()> {
     Ok(())
 }
 
-/// A comma with one member that can answer its input does not make a missing key the root.
+/// A comma holding a missing key creates it on each selected map instead of replacing the
+/// document (matching yq v4.53.3 since #4931).
 #[test]
 fn a_comma_holding_a_missing_key_never_replaces_the_document() -> Result<()> {
     let target = r#".. | select(kind == "map") | (.nokey, select(false))"#;
-    let (out, _, code) = run_yq_stdin_with_stderr(&format!("({target}) = 9"), DOC, &[])?;
-    assert_eq!((out.as_str(), code), ("", 1));
+    check(
+        &format!("({target}) = 9"),
+        r#"{"z":0,"m":2,"x":{"p":1,"nokey":9},"s":["a",{"q":2,"nokey":9}],"nokey":9}"#,
+    )?;
     check(
         &format!("del({target})"),
         r#"{"z":0,"m":2,"x":{"p":1},"s":["a",{"q":2}]}"#,

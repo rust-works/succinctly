@@ -48495,12 +48495,18 @@ fn path_context_step_pos<S: EvalSemantics, V: DocumentValue>(
             }
         }
     }
+    // #4103: `as_object()` on a merged mapping omits its raw `<<` entry, so climbing
+    // back from a `<<` value cursor via `cursor_parent_and_slot` can miss the slot.
+    // Keep the walked trail authoritative across `Positioned` hand-offs.
+    let merge_key_step = S::TAG == EvalTag::Yq
+        && matches!(node, PathNode::At(_))
+        && matches!(trail.last_component(), Some(OwnedValue::String(k)) if k.as_str() == "<<");
     Ok(PathContextPos {
         node,
         trail,
         at_key: false,
         detached_origin: child_detached,
-        trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
+        trail_overrides_cursor_path: pos.trail_overrides_cursor_path || merge_key_step,
     })
 }
 
