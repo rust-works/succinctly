@@ -175,13 +175,23 @@ const ROWS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "%TAG !! tag:q.com,2000:\n---\nb: !!str 2\n---\nb: !!str 2\n",
-        &["--eval-all", "[.]"],
-        "- b: !<tag:q.com,2000:str> 2\n- b: !!str 2\n",
+        &["--eval-all", "."],
+        "b: !<tag:q.com,2000:str> 2\n---\nb: !!str 2\n",
     ),
     (
         "%TAG !! tag:q.com,2000:\n---\nb: !!str 2\n---\nb: !!str 2\n",
         &["--eval-all", "-o=json", "-I0", "[.]"],
         "[{\"b\":2},{\"b\":\"2\"}]\n",
+    ),
+    (
+        "%TAG !! tag:q.com,2000:\n---\nb: !!str 2\n---\nb: !!str 2\n",
+        &["--eval-all", "-o=json", "-I0", "[.b]"],
+        "[2,\"2\"]\n",
+    ),
+    (
+        "%TAG !! tag:q.com,2000:\n---\nb: !!str 2\n---\nb: !!str 2\n",
+        &["--eval-all", "-o=json", "-I0", "[.b + 1]"],
+        "[3,\"21\"]\n",
     ),
     (
         "%TAG ! tag:p.com,2000:\n---\na: !x 2\n...\n%TAG ! tag:yaml.org,2002:\n---\na: !str 2\n...\n---\na: !str 2\n",
