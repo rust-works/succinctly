@@ -629,8 +629,8 @@ struct Parser<'a, const HAS_CR: bool> {
     explicit_key_scalar_start: Option<usize>,
 
     /// Whether the pending explicit key's whole content is a node that ended on its own line, a
-    /// quoted scalar or a flow collection (#6382). The line after it that is more indented than the
-    /// `?` has nothing to attach to, comment or not.
+    /// quoted scalar, a flow collection, or an alias (#6382, #8952). The line after it that is
+    /// more indented than the `?` has nothing to attach to, comment or not.
     explicit_key_node_closed: bool,
 
     /// Whether the key named by [`Self::pending_explicit_key`] was a bare `?`
@@ -6517,6 +6517,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // into the plain scalar below.
                     self.parse_alias()?;
                     self.reject_content_after_inline_value()?;
+                    self.reject_deeper_line_after_value()?;
                 }
                 Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Block sequence indicator inline with a compact mapping's own
@@ -6927,6 +6928,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             if self.peek() == Some(b'*') {
                 self.parse_alias()?;
                 self.reject_content_after_inline_value()?;
+                self.reject_deeper_line_after_value()?;
                 return Ok(());
             }
 
@@ -7415,6 +7417,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // on a later line.
                 self.parse_alias()?;
                 self.reject_content_after_inline_value()?;
+                self.explicit_key_node_closed = true;
             }
             Some(b'"') => {
                 // Double-quoted key
@@ -7796,6 +7799,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 self.attach_mapping_value_head(self.bp_pos, indent);
                 self.parse_alias()?;
                 self.reject_content_after_inline_value()?;
+                self.reject_deeper_line_after_value()?;
             }
             _ => {
                 self.attach_mapping_value_head(self.bp_pos, indent);
@@ -7922,6 +7926,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.peek() == Some(b'*') {
             self.parse_alias()?;
             self.reject_content_after_inline_value()?;
+            self.reject_deeper_line_after_value()?;
             return Ok(());
         }
 
@@ -9884,12 +9889,13 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         })
     }
 
-    /// After a complete quoted or flow value (`k: "a"`, `- [1]`), the next line with content must not sit deeper
-    /// than the block that holds it either (#5086): the value cannot be continued, and a line still deeper than its
-    /// block belongs to nothing. yq stops there with `did not find expected key` (`... '-' indicator` in a
-    /// sequence); it was read as a key of its own or dropped (`k:` / `  "a"` / `  z: 1` is `{"k":"a"}`). Not at the
-    /// document root (#5070), and not when something other than blanks and a comment follows the value on its line:
-    /// that is [`Self::reject_content_after_inline_value`]'s.
+    /// After a complete quoted, flow, or alias value (`k: "a"`, `- [1]`, `k: *x`), the next line
+    /// with content must not sit deeper than the block that holds it either (#5086, #8952): the
+    /// value cannot be continued, and a line still deeper than its block belongs to nothing. yq
+    /// stops there with `did not find expected key` (`... '-' indicator` in a sequence); it was
+    /// read as a key of its own or dropped (`k:` / `  "a"` / `  z: 1` is `{"k":"a"}`). Not at the
+    /// document root (#5070), and not when something other than blanks and a comment follows the
+    /// value on its line: that is [`Self::reject_content_after_inline_value`]'s.
     fn reject_deeper_line_after_value(&mut self) -> Result<(), YamlError> {
         if self.type_stack.len() <= 1 {
             return Ok(());
@@ -12015,8 +12021,8 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 return Err(self.err_stray_line());
             }
         }
-        // #6382: and the line after one whose content is a quoted scalar or a flow collection, which
-        // no comment is needed to end (`? "a"⏎  b⏎: v`).
+        // #6382, #8952: and the line after one whose content is a quoted scalar, a flow collection,
+        // or an alias, which no comment is needed to end (`? "a"⏎  b⏎: v`, `? *x⏎  b⏎: v`).
         if core::mem::take(&mut self.explicit_key_node_closed)
             && self.line_is_beyond_the_pending_explicit_key(indent)
         {
@@ -12325,6 +12331,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.attach_document_root_node(indent);
                     self.parse_alias()?;
                     self.reject_content_after_inline_value()?;
+                    self.reject_deeper_line_after_value()?;
                 }
             }
             // #4259: a block scalar whose header sits on a line of its own, below the `-` or
