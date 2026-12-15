@@ -7029,6 +7029,12 @@ fn elem_sources(arr: &super::value::ArrayVec) -> Vec<Option<SrcRef>> {
     }
 }
 
+/// Whether either array carries a source handle (ADR-0030 P2, #5429).
+#[inline]
+pub(crate) fn either_has_source(a: &super::value::ArrayVec, b: &super::value::ArrayVec) -> bool {
+    a.source().is_some() || b.source().is_some()
+}
+
 /// `a + b` for two arrays at least one of which carries per-element handles (ADR-0030 P2,
 /// #5429): the concatenation, with each element's handle beside it. Out of line: only a yq run
 /// under the presentation gate reaches it.

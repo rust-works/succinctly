@@ -21,7 +21,9 @@
 
 use super::value::SrcRef;
 
-/// Whether `text` may spell presentation that a copied node would carry: a comment (`#`), quoting
+/// Whether `text` may spell presentation that a copied node would carry.
+///
+/// That is a comment (`#`), quoting
 /// (`'`, `"`), a flow collection (`[`, `{`), a block scalar (`|`, `>`), an anchor or alias (`&`,
 /// `*`), a tag (`!`), or a null spelled other than `null` (`~`, or an `N` before a `u`, which
 /// `Null` and `NULL` begin with). A plain document with none of these prints the same with or
@@ -34,10 +36,10 @@ pub fn may_hold_presentation(text: &[u8]) -> bool {
     let mut start = 0;
     while start + BLOCK < text.len() {
         let block = &text[start..start + BLOCK];
-        let next = &text[start + 1..start + BLOCK + 1];
+        let next = &text[start + 1..=start + BLOCK];
         let mut hit = 0u8;
-        for at in 0..BLOCK {
-            hit |= u8::from(is_mark(block[at], next[at]));
+        for (&b, &after) in block.iter().zip(next) {
+            hit |= u8::from(is_mark(b, after));
         }
         if hit != 0 {
             return true;
@@ -47,8 +49,10 @@ pub fn may_hold_presentation(text: &[u8]) -> bool {
     (start..text.len()).any(|at| is_mark(text[at], text.get(at + 1).copied().unwrap_or(0)))
 }
 
-/// Whether byte `b`, followed by `next`, is one [`may_hold_presentation`] looks for.
+/// Whether byte `b`, followed by `next`, is one [`may_hold_presentation`] looks for. Bitwise on
+/// purpose: a short-circuiting `||` is a branch per byte, which the block loop must not have.
 #[inline(always)]
+#[allow(clippy::needless_bitwise_bool)]
 fn is_mark(b: u8, next: u8) -> bool {
     (b == b'#')
         | (b == b'\'')

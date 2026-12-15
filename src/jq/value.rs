@@ -16923,7 +16923,6 @@ mod carrier_2a_tests_7243 {
     use super::*;
     use alloc::rc::Rc;
     use alloc::vec;
-    use core::num::NonZeroU32;
 
     #[test]
     #[cfg(target_pointer_width = "64")]

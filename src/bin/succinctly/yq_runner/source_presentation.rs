@@ -41,7 +41,7 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
         OwnedValue::Object(map) if !map.has_shadows() => {
             let mut trees = IndexMap::with_capacity(map.len());
             let mut any = false;
-            for (key, item) in map.iter() {
+            for (key, item) in map {
                 let tree = tree_at(item, root, depth + 1);
                 any |= tree.is_some();
                 trees.insert(key.to_string(), tree.unwrap_or_else(CommentTree::empty));

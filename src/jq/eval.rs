@@ -28468,7 +28468,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
             if !b.is_empty() {
                 // ADR-0030 P2 (#5429): each element keeps the handle of the node it was copied
                 // from, as yq's concatenation keeps the operands' nodes.
-                if S::TAG == EvalTag::Yq && (a.source().is_some() || b.source().is_some()) {
+                if S::TAG == EvalTag::Yq && super::eval_generic::either_has_source(&a, &b) {
                     return Ok(super::eval_generic::concat_with_elem_sources(a, b));
                 }
                 a.extend(b);
