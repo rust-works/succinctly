@@ -9417,6 +9417,35 @@ fn comma_array_generic<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// yq-mode `[a, b, ...]` keeping every YAML element node as its cursor (#8483).
+///
+/// Mirrors `eval_comma_generic`'s per-branch evaluation and `alias_identity::Scope` while keeping
+/// cursor elements intact (including scalars and aliases), so indexing or iterating the collected
+/// sequence (`[.a[1], .a[2]] | .[1] | alias`, `[.a[1], .a[2]] | .[1]`) preserves `alias`, `line`,
+/// `line_comment`, and presentation. Atomic, like the rest of `Expr::Array`.
+#[inline(never)]
+fn yq_comma_array_generic<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    let mut array = CommaArray::new();
+    let multi = exprs.len() > 1
+        || exprs
+            .first()
+            .is_some_and(|e| matches!(unwrap_paren(e), Expr::Comma(_)));
+    let alias_scope = super::eval::alias_identity::Scope::<S>::enter_if(multi);
+    for expr in CommaBranches::new(exprs) {
+        let _branch = alias_scope.enter_body();
+        let result = eval_single::<S, _>(expr, value.clone(), optional, cursor);
+        if let Some(control) = array.push::<S>(result) {
+            return partial_generic(Vec::new(), control);
+        }
+    }
+    array.finish_yq_nodes()
+}
+
 /// How [`run_comma_branches`] left its input.
 enum BranchesEnd<V: DocumentValue> {
     /// Every branch ran; the array may take the next input.
@@ -9641,6 +9670,33 @@ impl<V: DocumentValue> CommaArray<V> {
             }
         }
         GenericResult::LazySeq(Box::new(LazySeq::from_mixed(elems)))
+    }
+
+    /// The array a yq-mode `,` construction makes (#8483): keeps every YAML document node as its
+    /// cursor (scalars and aliases included), building an owned array only when empty or when no
+    /// element is a document node.
+    fn finish_yq_nodes(self) -> GenericResult<V> {
+        let Self { mut nodes, elems } = self;
+        let Some(elems) = elems else {
+            if nodes.is_empty() {
+                return GenericResult::Owned(OwnedValue::array());
+            }
+            if nodes.len() >= SHRINK_NODES_AT {
+                nodes.shrink_to_fit();
+            }
+            return GenericResult::LazySeq(Box::new(LazySeq::from_repeating_cursors(nodes)));
+        };
+        if elems.iter().any(|e| matches!(e, LazyElem::Cursor(_))) {
+            return GenericResult::LazySeq(Box::new(LazySeq::from_mixed(elems)));
+        }
+        let out = elems
+            .into_iter()
+            .filter_map(|e| match e {
+                LazyElem::Owned(o) => Some(o),
+                LazyElem::Cursor(_) => None, // patchcov: coverage tolerate-line reason="unreachable: checked no LazyElem::Cursor above (#8483)"
+            })
+            .collect();
+        GenericResult::Owned(OwnedValue::array_from(out))
     }
 }
 
@@ -22092,7 +22148,22 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                         | Expr::Builtin(Builtin::Last)
                         | Expr::Slice { .. }
                 )
-            ) {
+            ) || (S::TAG == EvalTag::Yq
+                && matches!(
+                    stages.first().map(unwrap_paren),
+                    Some(Expr::IndexExpr { target, key })
+                        if matches!(unwrap_paren(target), Expr::Identity)
+                            && closed_index_int::<S>(key).is_some()
+                ))
+                || (S::TAG == EvalTag::Yq
+                    && matches!(
+                        stages.first().map(unwrap_paren),
+                        Some(Expr::SliceExpr { target, start, end })
+                            if matches!(unwrap_paren(target), Expr::Identity)
+                                && crate::jq::eval::owned_closed_slice_bounds::<S>(start, end)
+                                    .is_some()
+                    ))
+            {
                 let head = &stages[0];
                 let rest = RestTail::whole(stages).rest();
                 let head_result = fold_lazy_seq_stage::<S, V>(seq, head, optional, None);
@@ -22136,6 +22207,25 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                         None => GenericResult::Owned(OwnedValue::Null),
                     };
                 }
+                // #8483: closed computed index on a yq cursor sequence (`.k as $i | [.a[]] | .[$i + 1]`).
+                Expr::IndexExpr { target, key }
+                    if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
+                {
+                    if let Some(idx) = closed_index_int::<S>(key) {
+                        let len = remaining.len();
+                        let resolved = if idx < 0 { len as i64 + idx } else { idx };
+                        if let Some(e) = yq_negative_index_check::<S>(idx, resolved, len) {
+                            return GenericResult::Error(e);
+                        }
+                        return match usize::try_from(resolved)
+                            .ok()
+                            .and_then(|i| remaining.get(i).copied())
+                        {
+                            Some(c) => GenericResult::OneCursor(c),
+                            None => GenericResult::Owned(OwnedValue::Null),
+                        };
+                    }
+                }
                 Expr::Builtin(Builtin::Last) => {
                     return match remaining.last().copied() {
                         Some(c) => GenericResult::OneCursor(c),
@@ -22158,6 +22248,32 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     } else {
                         LazySeq::from_cursors(slice)
                     }));
+                }
+                // #8483: closed computed slice on a yq cursor sequence (`.k as $i | [.a[]] | .[$i:]`).
+                Expr::SliceExpr { target, start, end }
+                    if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
+                {
+                    if let Some((start, end)) =
+                        crate::jq::eval::owned_closed_slice_bounds::<S>(start, end)
+                    {
+                        if let Ok((start, end)) =
+                            crate::jq::eval::resolve_computed_slice_bounds_for::<S>(
+                                SliceTargetKind::Sliceable,
+                                &start,
+                                &end,
+                                || Some(remaining.len()),
+                            )
+                        {
+                            let range =
+                                SliceBounds::from_literals(start, end).resolve(remaining.len());
+                            let slice = remaining[range].to_vec();
+                            return GenericResult::LazySeq(Box::new(if *may_repeat {
+                                LazySeq::from_repeating_cursors(slice)
+                            } else {
+                                LazySeq::from_cursors(slice)
+                            }));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -22184,12 +22300,50 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                             .and_then(|i| remaining.get(i)),
                     );
                 }
+                Expr::IndexExpr { target, key }
+                    if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
+                {
+                    if let Some(idx) = closed_index_int::<S>(key) {
+                        let len = remaining.len();
+                        let resolved = if idx < 0 { len as i64 + idx } else { idx };
+                        if let Some(e) = yq_negative_index_check::<S>(idx, resolved, len) {
+                            return GenericResult::Error(e);
+                        }
+                        return element(
+                            usize::try_from(resolved)
+                                .ok()
+                                .and_then(|i| remaining.get(i)),
+                        );
+                    }
+                }
                 Expr::Builtin(Builtin::Last) => return element(remaining.last()),
                 Expr::Slice { start, end, .. } => {
                     let range = SliceBounds::from_literals(*start, *end).resolve(remaining.len());
                     return GenericResult::LazySeq(Box::new(LazySeq::from_mixed(
                         remaining[range].to_vec(),
                     )));
+                }
+                Expr::SliceExpr { target, start, end }
+                    if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
+                {
+                    if let Some((start, end)) =
+                        crate::jq::eval::owned_closed_slice_bounds::<S>(start, end)
+                    {
+                        if let Ok((start, end)) =
+                            crate::jq::eval::resolve_computed_slice_bounds_for::<S>(
+                                SliceTargetKind::Sliceable,
+                                &start,
+                                &end,
+                                || Some(remaining.len()),
+                            )
+                        {
+                            let range =
+                                SliceBounds::from_literals(start, end).resolve(remaining.len());
+                            return GenericResult::LazySeq(Box::new(LazySeq::from_mixed(
+                                remaining[range].to_vec(),
+                            )));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -23806,6 +23960,14 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 return result;
             }
         }
+        // #8483: a yq collected sequence (`[.a[]]`, `[.a[1:][]]`, `[.a[1], .a[2]]`) piped into
+        // navigation and path-context/metadata reads keeps each element's original node cursor
+        // alongside the collected sequence's own indices and parent.
+        if let Some(root) = cursor {
+            if let Some(result) = try_yq_collected_seq_path_walk::<S, V>(exprs, root) {
+                return result;
+            }
+        }
         // #2416 step 2: a head that can land on an absent node.
         if let Some(root) = cursor {
             if let Some(result) = try_path_context_absent_walk::<S, V>(exprs, root) {
@@ -25330,6 +25492,15 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                     {
                         return result;
                     }
+                }
+            } else if S::TAG == EvalTag::Yq && cursor.is_some_and(|c| c.kind().is_some()) {
+                // #8483: a yq `,` array (`[.a[1], .a[2]]`, `[.a[1], 99, .a[2]]`) keeps every YAML
+                // element node as its cursor (including scalars and aliases), so indexing or
+                // iterating it preserves `alias`, `line`, `line_comment`, and presentation. Gated
+                // on a YAML cursor (`kind().is_some()`) so jq-parsed unit tests over JSON stay on
+                // the owned arm.
+                if let Some((exprs, false)) = comma_group(inner) {
+                    return yq_comma_array_generic::<S, V>(exprs, &value, optional, cursor);
                 }
             }
             let inner_result = eval_single::<S, _>(inner, value, optional, cursor);
@@ -32556,6 +32727,12 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         // door below.
         if let Some(root) = cursor {
             if let Some(flow) = try_path_context_walk_sink::<S, V>(exprs, root, sink) {
+                return flow;
+            }
+        }
+        if let Some(root) = cursor {
+            if let Some(flow) = try_yq_collected_seq_path_sink::<S, V>(exprs, root, optional, sink)
+            {
                 return flow;
             }
         }
@@ -47368,42 +47545,73 @@ enum PathNode<V: DocumentValue> {
 /// which is keyed by the list: a loop of `.[k]` reads over the slice is O(1) a read, where
 /// walking from the first member on every read made `.a[1:] | .[range(0; length)] | key` quadratic
 /// (3.6 s at 15,000 members, #8493's review).
-struct SliceMembers<V: DocumentValue> {
-    list: V::Elements,
-    start: usize,
-    len: usize,
+enum SliceMembers<V: DocumentValue> {
+    /// A contiguous slice of a document sequence (#8444): O(1) to build and O(1) per lookup via
+    /// the sequence's element memo.
+    Range {
+        list: V::Elements,
+        start: usize,
+        len: usize,
+    },
+    /// Explicit per-slot cursors (`None` for computed elements) from a collected yq sequence such
+    /// as `[.a[]]`, `[.a[1:][]]`, or `[.a[1], .a[2]]` (#8483).
+    Items(Vec<Option<V::Cursor>>),
 }
 
 impl<V: DocumentValue> SliceMembers<V> {
-    /// The member at `index`, read through the sequence's element memo.
-    fn get(&self, index: usize) -> Option<V::Cursor> {
-        if index >= self.len {
-            return None;
+    /// Number of elements in the slice or collected sequence.
+    fn len(&self) -> usize {
+        match self {
+            Self::Range { len, .. } => *len,
+            Self::Items(items) => items.len(),
         }
-        crate::jq::array_index::get_cursor_memoized(&self.list, self.start.checked_add(index)?)
     }
 
-    /// The members of a slice of this slice that took `range` of them.
-    fn range(&self, range: core::ops::Range<usize>) -> Option<Self> {
-        let len = range.end.checked_sub(range.start)?;
-        if range.end > self.len {
-            return None;
+    /// The member at `index`, read through the sequence's element memo or collected slot list.
+    fn get(&self, index: usize) -> Option<V::Cursor> {
+        match self {
+            Self::Range { list, start, len } => {
+                if index >= *len {
+                    return None;
+                }
+                crate::jq::array_index::get_cursor_memoized(list, start.checked_add(index)?)
+            }
+            Self::Items(items) => items.get(index).copied().flatten(),
         }
-        Some(Self {
-            list: self.list,
-            start: self.start.checked_add(range.start)?,
-            len,
-        })
+    }
+
+    /// The members of a slice of this slice or collected sequence that took `range` of them.
+    fn range(&self, range: core::ops::Range<usize>) -> Option<Self> {
+        match self {
+            Self::Range { list, start, len } => {
+                let sub_len = range.end.checked_sub(range.start)?;
+                if range.end > *len {
+                    return None;
+                }
+                Some(Self::Range {
+                    list: *list,
+                    start: start.checked_add(range.start)?,
+                    len: sub_len,
+                })
+            }
+            Self::Items(items) => items.get(range).map(|slice| Self::Items(slice.to_vec())),
+        }
     }
 
     /// The list standing at the slice's first member, for a step that reads every member in
-    /// order (`.[]`): one walk to the start, then one step a member.
+    /// order (`.[]`): one walk to the start, then one step a member. `None` for [`Self::Items`],
+    /// whose [`Self::get`] is already an O(1) slice lookup.
     fn first_member_list(&self) -> Option<V::Elements> {
-        let mut list = self.list;
-        for _ in 0..self.start {
-            list = list.uncons_cursor()?.1;
+        match self {
+            Self::Range { list, start, .. } => {
+                let mut cur = *list;
+                for _ in 0..*start {
+                    cur = cur.uncons_cursor()?.1;
+                }
+                Some(cur)
+            }
+            Self::Items(_) => None,
         }
-        Some(list)
     }
 }
 
@@ -48836,13 +49044,13 @@ fn slice_member_child<V: DocumentValue>(
     next: &mut Option<(usize, V::Elements)>,
 ) -> PathNode<V> {
     let len = slice.as_array().map(<[OwnedValue]>::len);
-    if len != Some(members.len) {
+    if len != Some(members.len()) {
         return PathNode::Owned(Rc::new(child), None);
     }
     match (expr, component) {
         (Expr::Index { .. } | Expr::Iterate, Some(OwnedValue::Int(i))) => {
             let member = usize::try_from(*i).ok().and_then(|i| match next {
-                Some((at, list)) if *at == i && i < members.len => {
+                Some((at, list)) if *at == i && i < members.len() => {
                     let (member, rest) = list.uncons_cursor()?;
                     *next = Some((i + 1, rest));
                     Some(member)
@@ -48855,7 +49063,7 @@ fn slice_member_child<V: DocumentValue>(
             }
         }
         (Expr::Slice { start, end, .. }, None) => {
-            let range = crate::jq::slice::literal_slice_range(*start, *end, members.len);
+            let range = crate::jq::slice::literal_slice_range(*start, *end, members.len());
             let sub = slice_members::<V>(members, range, &child);
             PathNode::Owned(Rc::new(child), sub)
         }
@@ -48880,7 +49088,7 @@ fn slice_source_members<S: EvalSemantics, V: DocumentValue>(
         // yq's slice of an alias node is empty, not the anchor's elements, so an alias holds no
         // members to hand out (#8444, #8523).
         PathNode::At(c) if yq_unexploded_alias(c) => None,
-        PathNode::At(c) => Some(Rc::new(SliceMembers {
+        PathNode::At(c) => Some(Rc::new(SliceMembers::Range {
             list: c.value().as_array()?,
             start: 0,
             len: value.as_array()?.len(),
@@ -50311,7 +50519,7 @@ fn path_context_step_owned_nav<S: EvalSemantics, V: DocumentValue>(
         let (Some(source), Expr::Slice { start, end, .. }) = (&source, expr) else {
             return None;
         };
-        let range = crate::jq::slice::literal_slice_range(*start, *end, source.len);
+        let range = crate::jq::slice::literal_slice_range(*start, *end, source.len());
         slice_members::<V>(source, range, child)
     });
     control.map_or(Ok(()), Err)
@@ -50559,7 +50767,7 @@ fn path_context_step_computed_slice<S: EvalSemantics, V: DocumentValue>(
                         let range = computed_slice_range::<S>(
                             start.map(|_| &s),
                             end.map(|_| &e),
-                            source.len,
+                            source.len(),
                         )?;
                         slice_members::<V>(source, range, child)
                     },
@@ -58007,6 +58215,272 @@ fn try_yq_nav_owned_union_sink<S: EvalSemantics, V: DocumentValue>(
         &mut base_cache,
         sink,
     ))
+}
+
+/// Exact integer value of a closed index expression (`$i`, `$i + 1`, `1 + 1`), or `None` when
+/// the expression reads `.`, fails to evaluate, or is not an exact integer (#8483).
+fn closed_index_int<S: EvalSemantics>(key: &Expr) -> Option<i64> {
+    match crate::jq::eval::eval_owned_closed::<S>(key)? {
+        OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => Some(n),
+        OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
+            if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 =>
+        {
+            Some(f as i64)
+        }
+        _ => None,
+    }
+}
+
+/// How the tail after a collected sequence's navigation steps runs (#8483).
+enum CollectedSeqTail {
+    /// `after_nav` ends on a cursor-walkable emitting stage (or pure navigation) and `rest` is empty.
+    Walk,
+    /// `rest` runs through `eval_absent_head_and_rest` with this route.
+    Absent(AbsentRestRoute),
+}
+
+/// Split a yq-mode pipe containing a collected sequence `[...]` followed by navigation and
+/// path-context/metadata reads (#8483), returning `(nav_prefix, array_expr, after_nav, rest, tail)`.
+fn yq_collected_seq_path_split(
+    exprs: &[Expr],
+) -> Option<(&[Expr], &Expr, &[Expr], &[Expr], CollectedSeqTail)> {
+    let i = exprs
+        .iter()
+        .position(|stage| !path_context_is_navigational(stage))?;
+    let array_expr = unwrap_paren(&exprs[i]);
+    let Expr::Array(inner) = array_expr else {
+        return None;
+    };
+    if needs_path_context(inner) {
+        return None;
+    }
+    let nav_prefix = &exprs[..i];
+    // When `nav_prefix` builds a slice, `PathNode::Owned(_, Some(members))` is reused directly
+    // for `[.[]]` without losing element cursors; other array bodies over a slice keep
+    // `eval_slice_array_rest`.
+    if nav_prefix.iter().any(stage_builds_a_slice) && !matches!(unwrap_paren(inner), Expr::Iterate)
+    {
+        return None;
+    }
+    let after = &exprs[i + 1..];
+    if after.is_empty() {
+        return None;
+    }
+    if path_context_pipe_is_walkable(after) {
+        if after.first().is_some_and(path_context_is_navigational) {
+            return Some((nav_prefix, array_expr, after, &[], CollectedSeqTail::Walk));
+        }
+        return None;
+    }
+    let nav_len = after
+        .iter()
+        .take_while(|stage| path_context_is_navigational(stage))
+        .count();
+    if nav_len == 0 {
+        return None;
+    }
+    let (after_nav, rest) = after.split_at(nav_len);
+    let route = path_context_absent_rest_route(rest)?;
+    Some((
+        nav_prefix,
+        array_expr,
+        after_nav,
+        rest,
+        CollectedSeqTail::Absent(route),
+    ))
+}
+
+/// Evaluate a yq collected-sequence stage `array_expr` (`Expr::Array(inner)`) at `pos`, preserving
+/// each element's original document cursor in [`SliceMembers::Items`] (#8483).
+fn eval_yq_collected_seq_at<S: EvalSemantics, V: DocumentValue>(
+    array_expr: &Expr,
+    pos: &PathContextPos<V>,
+) -> Result<(Rc<OwnedValue>, Option<Rc<SliceMembers<V>>>), Control> {
+    let Expr::Array(inner) = array_expr else {
+        unreachable!("yq_collected_seq_path_split only yields Expr::Array");
+    };
+    match &pos.node {
+        PathNode::At(c) => match eval_single::<S, V>(array_expr, c.value(), false, Some(*c)) {
+            GenericResult::LazySeq(seq) => {
+                let elems = seq.drain_atomic()?;
+                let mut values = vec_with_capacity(elems.len());
+                let mut cursors = vec_with_capacity(elems.len());
+                let mut has_cursor = false;
+                for elem in elems {
+                    match elem {
+                        LazyElem::Cursor(node) => {
+                            // STYLE-0012: atomic array construction raises decode failures
+                            // regardless of `optional` (#1755, #8483).
+                            values.push(to_owned_cursor::<S, _>(&node).map_err(Control::Error)?);
+                            cursors.push(Some(node));
+                            has_cursor = true;
+                        }
+                        LazyElem::Owned(val) => {
+                            values.push(val);
+                            cursors.push(None);
+                        }
+                    }
+                }
+                let members = has_cursor.then(|| Rc::new(SliceMembers::Items(cursors)));
+                Ok((Rc::new(OwnedValue::array_from(values)), members))
+            }
+            GenericResult::Owned(val) => Ok((Rc::new(val), None)),
+            GenericResult::One(v) => {
+                Ok((Rc::new(to_owned::<S, _>(&v).map_err(Control::Error)?), None))
+            }
+            GenericResult::OneCursor(node) => {
+                // STYLE-0012: atomic array construction raises decode failures regardless of
+                // `optional` (#1755, #8483).
+                Ok((
+                    Rc::new(to_owned_cursor::<S, _>(&node).map_err(Control::Error)?),
+                    None,
+                ))
+            }
+            GenericResult::Error(e) | GenericResult::Partial(_, Control::Error(e)) => {
+                Err(Control::Error(e))
+            }
+            GenericResult::Break(l) | GenericResult::Partial(_, Control::Break(l)) => {
+                Err(Control::Break(l))
+            }
+            GenericResult::Halt(c) | GenericResult::Partial(_, Control::Halt(c)) => {
+                Err(Control::Halt(c))
+            }
+            _ => Ok((Rc::new(OwnedValue::array()), None)),
+        },
+        PathNode::Owned(v, Some(members))
+            if matches!(unwrap_paren(inner), Expr::Iterate)
+                && matches!(v.as_ref(), OwnedValue::Array(_)) =>
+        {
+            Ok((Rc::clone(v), Some(Rc::clone(members))))
+        }
+        PathNode::Absent | PathNode::Owned(..) => {
+            let owned = match &pos.node {
+                PathNode::Owned(v, _) => v.as_ref(),
+                _ => &OwnedValue::Null,
+            };
+            let (mut vals, escape) =
+                owned_identity_values::<S>(array_expr, owned, false, &RootWitness::Owned);
+            if let Some(control) = escape {
+                return Err(control);
+            }
+            Ok((Rc::new(vals.pop().unwrap_or_else(OwnedValue::array)), None))
+        }
+    }
+}
+
+/// Sink entry for [`yq_collected_seq_path_split`] (#8483).
+#[cold]
+#[inline(never)]
+fn try_yq_collected_seq_path_sink<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let flat_owned = if yq_collected_seq_path_split(exprs).is_some() {
+        None
+    } else if yq_pipe_has_flattenable_stage(exprs) {
+        let mut flat = Vec::new();
+        super::eval::yq_flatten_keeping_dotless(exprs, &mut flat);
+        Some(flat)
+    } else {
+        return None;
+    };
+    let stages = flat_owned.as_deref().unwrap_or(exprs);
+    let (nav_prefix, array_expr, after_nav, rest, tail) = yq_collected_seq_path_split(stages)?;
+    let root_pos = match path_context_root_for::<S, V>(root) {
+        Ok(pos) => pos,
+        Err(control) => return Some(Flow::Escaped(control)),
+    };
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+    let mut downstream_flow: Option<Flow> = None;
+    let stepped = path_context_step_pipe_each::<S, V>(nav_prefix, &root_pos, &mut |pos| {
+        let (arr_val, members) = match eval_yq_collected_seq_at::<S, V>(array_expr, &pos) {
+            Ok(pair) => pair,
+            Err(control) => {
+                downstream_flow = Some(Flow::Escaped(control));
+                return Demand::Stop;
+            }
+        };
+        let detached_origin = pos.detached_origin || pos_is_root_for_slice(&pos);
+        let seq_pos = PathContextPos {
+            node: PathNode::Owned(arr_val, members),
+            trail: pos.trail.clone(),
+            at_key: false,
+            detached_origin,
+            trail_overrides_cursor_path: pos.trail_overrides_cursor_path,
+        };
+        let flow = match tail {
+            CollectedSeqTail::Walk => {
+                match path_context_walk_pipe::<S, V>(after_nav, &seq_pos, sink) {
+                    Ok(Demand::Continue) => Flow::Exhausted,
+                    Ok(Demand::Stop) => Flow::Stopped { pending: None },
+                    Err(control) => Flow::Escaped(control),
+                }
+            }
+            CollectedSeqTail::Absent(route) => eval_absent_head_and_rest::<S, V>(
+                after_nav,
+                &seq_pos,
+                rest,
+                route,
+                optional,
+                &mut base_cache,
+                sink,
+            ),
+        };
+        match flow {
+            Flow::Exhausted => Demand::Continue,
+            other => {
+                downstream_flow = Some(other);
+                Demand::Stop
+            }
+        }
+    });
+    Some(finish_positioned_step(stepped, downstream_flow, optional))
+}
+
+/// Non-sink (`eval_single`) twin of [`try_yq_collected_seq_path_sink`] (#8483).
+#[cold]
+#[inline(never)]
+fn try_yq_collected_seq_path_walk<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+) -> Option<GenericResult<V>> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let mut items: Vec<GenericItem<V>> = Vec::new();
+    let flow =
+        try_yq_collected_seq_path_sink::<S, V>(exprs, root, false, &mut |item: GenericItem<V>| {
+            items.push(item);
+            Demand::Continue
+        })?;
+    let control = match flow {
+        Flow::Exhausted | Flow::Stopped { pending: None } => {
+            if items.len() == 1 && matches!(items[0], GenericItem::LazySeq(_)) {
+                return items.pop().map(generic_item_to_result);
+            }
+            return Some(match items_to_generic_result::<_, S>(items) {
+                Ok(result) => result,
+                Err((prefix, control)) => partial_generic(prefix, control),
+            });
+        }
+        Flow::Stopped {
+            pending: Some(control),
+        }
+        | Flow::Escaped(control) => control,
+    };
+    let mut owned = vec_with_capacity(items.len());
+    for item in items {
+        match generic_item_into_owned::<_, S>(item) {
+            Ok(v) => owned.push(v),
+            Err(failure) => return Some(partial_generic(owned, failure)),
+        }
+    }
+    Some(partial_generic(owned, control))
 }
 
 /// Non-sink (`eval_single`) twin of [`try_yq_nav_owned_union_sink`] (#8672).
