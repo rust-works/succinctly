@@ -703,3 +703,192 @@ fn assign_through_parent_errors_yaml_presentation_and_jq_unchanged_8934() -> Res
     }
     Ok(())
 }
+
+/// Regression tests for review findings on #8934: cursor metadata `answers_root`, `--eval-all`
+/// `may_yield_its_input`, variable-rooted and built-collection `parent` under `//` and `error()`,
+/// alias slice after `parent`, vivified null/missing parent truthiness under `//`, `parent |
+/// select(false)` RHS skipping, and non-numeric `parent("x")` after missing `.[]`.
+#[test]
+fn assign_through_parent_review_regressions_8934() -> Result<()> {
+    let cases: &[(&str, &str, &str)] = &[
+        // Cursor metadata `answers_root`: only marks root when `parent` is not followed by a
+        // downward step, not inside `select(...)`, and not mixed with a missing comma sibling.
+        (
+            "a: \"hi\"\nb: 2\n",
+            "(.a | select(style == \"double\") | parent | .missing) = 5",
+            "{\"a\":\"hi\",\"b\":2,\"missing\":5}\n",
+        ),
+        (
+            "a: {x: \"hi\"}\nb: 2\n",
+            "(.a | select((.x | style == \"double\") and (parent | .b == 2)) | .missing) = 5",
+            "{\"a\":{\"x\":\"hi\",\"missing\":5},\"b\":2}\n",
+        ),
+        (
+            "a: {x: \"hi\"}\nb: 2\n",
+            "((.a.x | select(style == \"double\") | parent), .missing) = 5",
+            "{\"a\":5,\"b\":2,\"missing\":5}\n",
+        ),
+        (
+            "a: \"hi\"\nb: 2\n",
+            "(.a | select(style == \"double\") | parent) = 5",
+            "5\n",
+        ),
+        // Variable-rooted and built-collection `parent` under `//`: detached truthy targets
+        // suppress fallback to `.c.b` while empty/past-root targets fall through.
+        (MAP, "(.a as $y | (($y.b | parent) // .c.b)) = 5", MAP_JSON),
+        (
+            MAP,
+            "(.a as $y | (($y.b | parent(0)) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            MAP,
+            "(.a as $y | (($y.b | parent(99)) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            MAP,
+            "(.a as $y | (($y.missing | parent) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            MAP,
+            "(.a as $y | (($y.missing | parent) // .c.b)) |= 5",
+            MAP_JSON,
+        ),
+        (
+            "a: [1, 2]\nc: {b: 1}\n",
+            "(.a as $y | (($y[0] | parent) // .c.b)) = 5",
+            "{\"a\":[1,2],\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "a: {b: 1}\nk: b\nc: {b: 1}\n",
+            "(.a as $y | (($y[.k] | parent) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"k\":\"b\",\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "a: {sub: [10, 20]}\nc: {b: 1}\n",
+            "(.a as $y | (($y.sub[0] | parent(2)) // .c.b)) = 5",
+            "{\"a\":{\"sub\":[10,20]},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "a: {b: {d: 1}}\nc: {b: 1}\n",
+            "(.a as $y | (($y.b.d | parent) // .c.b)) = 5",
+            "{\"a\":{\"b\":{\"d\":1}},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "a: {b: {d: 1}}\nc: {b: 1}\n",
+            "(.a as $y | (($y.b.d | parent(2)) // .c.b)) = 5",
+            "{\"a\":{\"b\":{\"d\":1}},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "a: null\nc: {b: 1}\n",
+            "(.a as $y | (($y.b | parent) // .c.b)) = 5",
+            "{\"a\":null,\"c\":{\"b\":5}}\n",
+        ),
+        (MAP, "(([1, 2] | .[0] | parent) // .c.b) = 5", MAP_JSON),
+        (
+            MAP,
+            "(([1, 2] | .[0] | parent(2)) // .c.b) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        // Alias slice after `parent` uses the absolute path frame.
+        (
+            "a: {p: &x [1, 2, 3]}\nc: *x\n",
+            "(.c | parent | .c[1:]) = 5",
+            "{\"a\":{\"p\":[1,2,3]},\"c\":[1,2,3]}\n",
+        ),
+        (
+            "a: {p: &x [1, 2, 3]}\nc: *x\n",
+            "(.c[0] | parent | .[1:]) = [9]",
+            "{\"a\":{\"p\":[1,2,3]},\"c\":[1,2,3]}\n",
+        ),
+        // Vivified null/missing parent container is truthy under `//`.
+        (
+            "a: null\nc: {b: 1}\n",
+            "((.a.b | parent) // .c.b) = 5",
+            "{\"a\":5,\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "c: {b: 1}\n",
+            "((.a.b | parent) // .c.b) = 5",
+            "{\"c\":{\"b\":1},\"a\":5}\n",
+        ),
+        (
+            "a: null\nc: {b: 1}\n",
+            "((.a[0] | parent) // .c.b) = 5",
+            "{\"a\":5,\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "c: {b: 1}\n",
+            "((.a[0] | parent) // .c.b) = 5",
+            "{\"c\":{\"b\":1},\"a\":5}\n",
+        ),
+        // `parent | select(false)` skips RHS evaluation (and preserves any vivified missing prefix).
+        (
+            MAP,
+            "(.a | parent | select(false)) = error(\"boom\")",
+            MAP_JSON,
+        ),
+        (MAP, "(parent | select(false)) = error(\"boom\")", MAP_JSON),
+        (
+            MAP,
+            "(.c.b | parent | select(false)) = error(\"boom\")",
+            MAP_JSON,
+        ),
+        (
+            MAP,
+            "(.missing.deep | parent | select(false)) = error(\"boom\")",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"missing\":{\"deep\":null}}\n",
+        ),
+        (
+            MAP,
+            "(.a.b.x | parent | select(false)) = error(\"boom\")",
+            MAP_JSON,
+        ),
+    ];
+    for (doc, filter, expected) in cases {
+        let (out, err, code) = run(filter, doc)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, *expected, ""),
+            "{filter} on {doc:?}"
+        );
+    }
+
+    // `--eval-all` `del(... | parent)` stays on the multi-doc route instead of deleting every
+    // document per-document.
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        "del(.[] | select(style == \"\") | parent)",
+        "a: 1\n---\nb: 2\n",
+        &["ea", "-o=json", "-I=0"],
+    )?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "{\"a\":1}\n", ""));
+    // Safe-direction guard (#8054/#8103): `ea` owned route keeps both docs rather than deleting
+    // both documents on `style == "double"`.
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        "del(.[] | select(style == \"double\") | parent)",
+        "a: \"hi\"\n---\nb: \"lo\"\n",
+        &["ea", "-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "{\"a\":\"hi\"}\n{\"b\":\"lo\"}\n", "")
+    );
+
+    // Variable-rooted and built-collection `parent` still propagate RHS/update errors, and
+    // non-numeric `parent("x")` after a missing `.[]` still raises an error.
+    for filter in [
+        "(.a as $y | ($y.b | parent)) = error(\"boom\")",
+        "(.a as $y | ($y.b | parent)) |= error(\"boom\")",
+        "([1, 2] | .[0] | parent) = error(\"boom\")",
+        "([1, 2] | .[0] | parent) |= error(\"boom\")",
+        "(.missing[] | parent(\"x\")) = 5",
+    ] {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(code, 1, "{filter}");
+        assert_eq!(out, "", "{filter}");
+        assert_ne!(err, "", "{filter}");
+    }
+    Ok(())
+}

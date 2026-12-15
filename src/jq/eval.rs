@@ -52553,7 +52553,8 @@ fn yq_assign_path_survives_empty(path_expr: &Expr) -> bool {
     }
     fn navigates_nowhere(expr: &Expr) -> bool {
         match expr {
-            Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+            Expr::Identity
+            | Expr::Builtin(Builtin::Select(_) | Builtin::Parent | Builtin::ParentN(_)) => true,
             Expr::Pipe(stages) => stages.iter().all(navigates_nowhere),
             Expr::Comma(branches) => branches.iter().all(navigates_nowhere),
             Expr::Optional(inner) | Expr::Paren(inner) => navigates_nowhere(inner),
@@ -52582,6 +52583,7 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
     pristine: &OwnedValue,
 ) -> Option<FilteredCreation> {
     // Where a walk of one navigation stage stands on one value.
+    #[derive(Clone)]
     enum Slot<'v> {
         // A node the document holds.
         Found(&'v OwnedValue),
@@ -52589,6 +52591,32 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
         Missing,
         // Under a scalar: yq creates nothing there.
         Dead,
+    }
+    fn numeric_parent_hops(expr: &Expr, depth: usize) -> Option<usize> {
+        let mut neg = false;
+        let mut cur = unwrap_paren(expr);
+        while let Expr::Negate(inner) = cur {
+            neg = !neg;
+            cur = unwrap_paren(inner);
+        }
+        let Expr::Literal(lit @ (Literal::Int(_) | Literal::Float(_) | Literal::NumberLiteral(..))) =
+            cur
+        else {
+            return None;
+        };
+        let mut val = literal_to_owned(lit);
+        if neg {
+            val = match val {
+                OwnedValue::Int(i) => OwnedValue::Int(i.checked_neg()?),
+                OwnedValue::Float(f) => OwnedValue::Float(-f),
+                OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => {
+                    OwnedValue::Int(i.checked_neg()?)
+                }
+                OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => OwnedValue::Float(-f),
+                _ => return None,
+            };
+        }
+        classify_parent_n::<YqSemantics>(&val, depth).ok()
     }
     // The stages of a pipe, flattened through the nested pipes and parentheses the parser builds
     // for a postfix chain (`.a[]` is a pipe inside the pipe).
@@ -52621,31 +52649,41 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
     {
         return None;
     }
-    let mut current = vec![Slot::Found(pristine)];
+    let mut current: Vec<(Slot<'_>, Vec<Slot<'_>>)> = vec![(Slot::Found(pristine), Vec::new())];
     let mut creates = false;
     for stage in nav {
-        let mut next = Vec::new();
-        for slot in &current {
+        let mut next: Vec<(Slot<'_>, Vec<Slot<'_>>)> = Vec::new();
+        for (slot, ancestors) in &current {
+            let push_child =
+                |next: &mut Vec<(Slot<'_>, Vec<Slot<'_>>)>, child: Slot<'_>, parent: &Slot<'_>| {
+                    let mut anc = ancestors.clone();
+                    anc.push(parent.clone());
+                    next.push((child, anc));
+                };
             match (&**stage, slot) {
-                (Expr::Identity, Slot::Found(v)) => next.push(Slot::Found(v)),
+                (Expr::Identity, Slot::Found(v)) => {
+                    next.push((Slot::Found(v), ancestors.clone()));
+                }
                 (Expr::Field(name), Slot::Found(OwnedValue::Object(map))) => {
-                    match map.get(name.as_str()) {
-                        Some(child) => next.push(Slot::Found(child)),
-                        None => next.push(Slot::Missing),
-                    }
+                    let child = match map.get(name.as_str()) {
+                        Some(child) => Slot::Found(child),
+                        None => Slot::Missing,
+                    };
+                    push_child(&mut next, child, slot);
                 }
                 (Expr::Index { idx, key: None }, Slot::Found(OwnedValue::Array(items))) => {
-                    match usize::try_from(*idx).ok().and_then(|at| items.get(at)) {
-                        Some(child) => next.push(Slot::Found(child)),
-                        None => next.push(Slot::Missing),
-                    }
+                    let child = match usize::try_from(*idx).ok().and_then(|at| items.get(at)) {
+                        Some(child) => Slot::Found(child),
+                        None => Slot::Missing,
+                    };
+                    push_child(&mut next, child, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(OwnedValue::Null)) => {
-                    next.push(Slot::Missing);
+                    push_child(&mut next, Slot::Missing, slot);
                 }
                 // A scalar of any kind (a number keeps its source text in a `NumberLiteral`).
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Dead) => {
-                    next.push(Slot::Dead);
+                    push_child(&mut next, Slot::Dead, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(v))
                     if !matches!(
@@ -52653,32 +52691,78 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                         OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
                     ) =>
                 {
-                    next.push(Slot::Dead);
+                    push_child(&mut next, Slot::Dead, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Missing) => {
-                    next.push(Slot::Missing);
+                    push_child(&mut next, Slot::Missing, slot);
                 }
                 (Expr::Iterate, Slot::Found(OwnedValue::Array(items))) => {
-                    next.extend(items.iter().map(Slot::Found));
+                    for item in items {
+                        push_child(&mut next, Slot::Found(item), slot);
+                    }
                 }
                 (Expr::Iterate, Slot::Found(OwnedValue::Object(map))) => {
-                    next.extend(map.values().map(Slot::Found));
+                    for item in map.values() {
+                        push_child(&mut next, Slot::Found(item), slot);
+                    }
                 }
                 // #6902: yq turns the missing or `null` step an iteration reaches into `[]`
                 // and iterates nothing; the write below creates it the same way.
                 (Expr::Iterate, Slot::Missing | Slot::Found(OwnedValue::Null)) => {
                     creates = true;
                 }
+                // #8934: climbing via `parent` / `parent(n)` creates nothing new; a dead scalar
+                // child produced no node, so climbing from it yields nothing.
+                (Expr::Builtin(Builtin::Parent), Slot::Dead) => {}
+                (Expr::Builtin(Builtin::Parent), _) => {
+                    if let Some((parent, rest)) = ancestors.split_last() {
+                        next.push((parent.clone(), rest.to_vec()));
+                    }
+                }
+                (Expr::Builtin(Builtin::ParentN(n_expr)), Slot::Dead) => {
+                    // Validate numeric literal even on a dead slot so non-numeric `parent("x")`
+                    // still declines and propagates its error.
+                    numeric_parent_hops(n_expr, ancestors.len())?;
+                }
+                (Expr::Builtin(Builtin::ParentN(n_expr)), _) => {
+                    let hops = numeric_parent_hops(n_expr, ancestors.len())?;
+                    if hops == 0 {
+                        next.push((slot.clone(), ancestors.clone()));
+                    } else if hops <= ancestors.len() {
+                        let new_len = ancestors.len() - hops;
+                        next.push((ancestors[new_len].clone(), ancestors[..new_len].to_vec()));
+                    }
+                }
                 _ => return None,
             }
         }
-        creates |= next.iter().any(|slot| matches!(slot, Slot::Missing));
+        creates |= next.iter().any(|(slot, _)| matches!(slot, Slot::Missing));
         current = next;
     }
     if !creates {
         return Some(FilteredCreation::Unchanged);
     }
-    let prefix = match nav {
+    let mut create_end = nav.len();
+    while create_end > 0
+        && matches!(
+            nav[create_end - 1],
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+        )
+    {
+        create_end -= 1;
+    }
+    let create_nav = &nav[..create_end];
+    if create_nav.is_empty()
+        || create_nav.iter().any(|stage| {
+            matches!(
+                **stage,
+                Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+            )
+        })
+    {
+        return None;
+    }
+    let prefix = match create_nav {
         [only] => (*only).clone(),
         many => Expr::pipe(many.iter().map(|stage| (*stage).clone()).collect()),
     };
@@ -71592,7 +71676,7 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
         .map_or(0, |v| v.borrow().pending.len());
     let mut produced = false;
     let mut verdict: Option<ResolveFlow> = None;
-    let flow = resolve_node_sink::<S>(
+    let mut flow = resolve_node_sink::<S>(
         left,
         value,
         trackable,
@@ -71660,6 +71744,59 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
             }
         },
     );
+    // #8934: in yq write-target mode, a built-collection-headed left operand (e.g.
+    // `([1, 2] | .[0] | parent) // .c.b`) raises an untracked-navigation error in path
+    // resolution; evaluate it for truthiness so a truthy detached target suppresses fallback
+    // while an empty/falsy one (`parent(2)`) falls through to `right`.
+    if S::TAG == EvalTag::Yq
+        && frame.yq_write_target.is_write()
+        && !produced
+        && matches!(&flow, ResolveFlow::Escaped(EvalEscape::Error(e)) if e.is_untracked_navigation_error())
+        && is_yq_built_collection_head_member(left)
+    {
+        let (vals, escape) = eval_owned_multi_keep_partial::<YqSemantics>(left, value);
+        flow = ResolveFlow::Exhausted;
+        for val in vals {
+            produced = true;
+            let branch = PathBranch::untracked(Cow::Owned(val));
+            let demand = if branch.value.is_truthy() {
+                deliver_alternative_branch(sink, &mut verdict, branch)
+            } else {
+                let mut replaced = false;
+                let right_flow = resolve_node_sink::<S>(
+                    right,
+                    value,
+                    trackable,
+                    snapshot,
+                    frame,
+                    keep,
+                    &mut |replacement| {
+                        replaced = true;
+                        sink(carry_frame_register(right, replacement, frame))
+                    },
+                );
+                match right_flow {
+                    ResolveFlow::Exhausted if replaced => Demand::Continue,
+                    ResolveFlow::Exhausted => {
+                        deliver_alternative_branch(sink, &mut verdict, branch)
+                    }
+                    other => {
+                        verdict = Some(other);
+                        Demand::Stop
+                    }
+                }
+            };
+            if demand == Demand::Stop {
+                flow = ResolveFlow::Stopped;
+                break;
+            }
+        }
+        if !matches!(flow, ResolveFlow::Stopped) {
+            if let Some(esc) = escape {
+                flow = ResolveFlow::Escaped(esc);
+            }
+        }
+    }
     if matches!(flow, ResolveFlow::Escaped(EvalEscape::Halt(_))) {
         return flow;
     }
@@ -95916,8 +96053,12 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             // `path(.[(0,"x",1):]?)` resumes with `1` instead of
             // raising at the pull site.
             //
-            let alias_target =
-                !is_var_noop && frame_is_alias_at::<S>(frame, Some(components.as_ref()));
+            let alias_target = !is_var_noop
+                && if *branch_absolute_path {
+                    frame_is_alias_at::<S>(&frame.with_at(Rc::clone(components)), None)
+                } else {
+                    frame_is_alias_at::<S>(frame, Some(components.as_ref()))
+                };
             let kind = if alias_target {
                 SliceTargetKind::Sliceable
             } else {
@@ -97611,37 +97752,6 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
                 Cow::Owned(Expr::Pipe(tail.to_vec().into()))
             };
             return emit_yq_var_noop_values(&tail_expr, &branch.value, branch.yq_var_noop, sink);
-        }
-        // #8934: when a later stage is `parent` / `parent(n)` (e.g. `($y.b | parent) = 5`),
-        // step the leading variable-copy stage one stage at a time so `$y.b` still validates
-        // errors without raising `Invalid path expression` and `parent` sees `!trackable`.
-        if is_yq_var_write_subexpr(&tail[0]) {
-            let mut downstream_flow = ResolveFlow::Exhausted;
-            let flow = emit_yq_var_noop_values(
-                &tail[0],
-                &branch.value,
-                branch.yq_var_noop,
-                &mut |next_branch| match resolve_seq_stage::<S>(
-                    flat,
-                    last_dynamic,
-                    stage_index + 1,
-                    next_branch,
-                    frame,
-                    keep,
-                    input,
-                    sink,
-                ) {
-                    ResolveFlow::Exhausted => Demand::Continue,
-                    other => {
-                        downstream_flow = other;
-                        Demand::Stop
-                    }
-                },
-            );
-            return match downstream_flow {
-                ResolveFlow::Exhausted => flow,
-                other => other,
-            };
         }
     }
     // #2643: in yq mode, a write target headed by a bound variable (`TrackedVar`) addresses `$v`'s
@@ -100185,6 +100295,8 @@ fn is_yq_built_collection_head_member(expr: &Expr) -> bool {
                 | Builtin::ToEntries
                 | Builtin::ToString
                 | Builtin::Type
+                | Builtin::Parent
+                | Builtin::ParentN(_)
                 | Builtin::Select(_),
             ) => Visit::Descend,
             _ => Visit::Found,
@@ -100216,9 +100328,10 @@ fn yq_has_built_collection_head_member(path_expr: &Expr) -> bool {
 }
 
 /// Whether every subexpression in `expr` is admitted for a yq variable-rooted write target
-/// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`, and `#6821`
-/// drain prefixes, excluding `parent`/`parent(n)` (which can climb back to the live document) and
-/// jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`, `getpath`, `to_entries`, `map`).
+/// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`,
+/// `parent`/`parent(n)` over the variable's detached copy (#8934), and `#6821` drain prefixes,
+/// excluding jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`, `getpath`,
+/// `to_entries`, `map`).
 fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
     !search_subexpr(expr, &mut |node| {
         if let Some(prefix) = is_yq_var_stage_once_prefix(node) {
@@ -100262,6 +100375,8 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
                 | Builtin::ToString
                 | Builtin::Type
                 | Builtin::Key
+                | Builtin::Parent
+                | Builtin::ParentN(_)
                 | Builtin::Select(_),
             ) => Visit::Descend,
             _ => Visit::Found,
@@ -100356,10 +100471,108 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
 #[inline(never)]
 fn eval_yq_dont_auto_create_pipe(
     stages: &[Expr],
-    mut current: Vec<OwnedValue>,
+    initial: Vec<OwnedValue>,
     out: &mut Vec<OwnedValue>,
 ) {
+    let mut tracked = Vec::new();
+    let seeded: Vec<(OwnedValue, Vec<OwnedValue>)> =
+        initial.into_iter().map(|v| (v, Vec::new())).collect();
+    eval_yq_dont_auto_create_pipe_tracked(stages, seeded, &mut tracked);
+    out.extend(tracked.into_iter().map(|(v, _)| v));
+}
+
+/// Inner worker for [`eval_yq_dont_auto_create_pipe`] that carries each value's ancestor stack
+/// through field/index steps so `parent` / `parent(n)` over a variable's detached copy yields the
+/// right truthiness under `//` (#8934).
+#[cold]
+#[inline(never)]
+fn eval_yq_dont_auto_create_pipe_tracked(
+    stages: &[Expr],
+    mut current: Vec<(OwnedValue, Vec<OwnedValue>)>,
+    out: &mut Vec<(OwnedValue, Vec<OwnedValue>)>,
+) {
+    fn flatten_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match unwrap_paren(expr) {
+            Expr::Pipe(inner) => inner.iter().for_each(|s| flatten_stages(s, out)),
+            other => out.push(other),
+        }
+    }
+    fn eval_index_expr_tracked(
+        target: &Expr,
+        key: &Expr,
+        input: &OwnedValue,
+        ancestors: &[OwnedValue],
+        key_ctx: &OwnedValue,
+        out: &mut Vec<(OwnedValue, Vec<OwnedValue>)>,
+    ) {
+        let mut targets: Vec<(OwnedValue, Vec<OwnedValue>)> = Vec::new();
+        match unwrap_paren(target) {
+            Expr::Optional(inner) => {
+                eval_index_expr_tracked(inner, key, input, ancestors, key_ctx, out);
+                return;
+            }
+            Expr::Pipe(inner) => {
+                eval_yq_dont_auto_create_pipe_tracked(
+                    inner,
+                    vec![(input.clone(), ancestors.to_vec())],
+                    &mut targets,
+                );
+            }
+            Expr::IndexExpr {
+                target: inner_target,
+                key: inner_key,
+            } => {
+                eval_index_expr_tracked(
+                    inner_target,
+                    inner_key,
+                    input,
+                    ancestors,
+                    key_ctx,
+                    &mut targets,
+                );
+            }
+            Expr::Field(_) | Expr::Index { .. } => {
+                let mut vals = Vec::new();
+                eval_yq_dont_auto_create(target, input, &mut vals);
+                for v in vals {
+                    let mut anc = ancestors.to_vec();
+                    anc.push(input.clone());
+                    targets.push((v, anc));
+                }
+            }
+            _ => {
+                let mut vals = Vec::new();
+                eval_yq_dont_auto_create(target, input, &mut vals);
+                let preserve_anc = matches!(unwrap_paren(target), Expr::Identity);
+                for v in vals {
+                    let anc = if preserve_anc {
+                        ancestors.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    targets.push((v, anc));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let (keys, _) = eval_owned_multi_keep_partial::<YqSemantics>(key, key_ctx);
+        for (t, t_anc) in &targets {
+            for k in &keys {
+                if let Some(val) = yq_dont_auto_create_index_step(t, k) {
+                    let mut child_anc = t_anc.clone();
+                    child_anc.push(t.clone());
+                    out.push((val, child_anc));
+                }
+            }
+        }
+    }
+    let mut flat = Vec::new();
     for stage in stages {
+        flatten_stages(stage, &mut flat);
+    }
+    for stage in flat {
         if is_yq_var_stage_once_prefix(stage).is_some() {
             // #6821 drain prefix: Pass 1 already validated errors; clear `current` so the
             // following `$v`-headed stage runs once.
@@ -100368,23 +100581,90 @@ fn eval_yq_dont_auto_create_pipe(
         }
         if is_yq_tracked_var_headed_write(stage) {
             // #6821: yq's `GET_VARIABLE` emits `$v` once regardless of whether the preceding stage
-            // produced 0 or N outputs.
-            let mut next = Vec::new();
-            eval_yq_dont_auto_create(stage, &OwnedValue::Null, &mut next);
-            current = next;
+            // produced 0 or N outputs. Preserve the bound container as parent when `stage` is an
+            // index expression (`$y[0] | parent`, `$y[.k] | parent`, `$y.sub[0] | parent(2)`,
+            // #8934).
+            let key_ctx = current
+                .first()
+                .map_or(&OwnedValue::Null, |(v, _)| v)
+                .clone();
+            if let Expr::IndexExpr { target, key } = unwrap_paren(stage) {
+                let mut next = Vec::new();
+                eval_index_expr_tracked(target, key, &key_ctx, &[], &key_ctx, &mut next);
+                current = next;
+                continue;
+            }
+            let mut vals = Vec::new();
+            eval_yq_dont_auto_create(stage, &key_ctx, &mut vals);
+            current = vals.into_iter().map(|v| (v, Vec::new())).collect();
             continue;
         }
         if current.is_empty() {
-            let mut next = Vec::new();
-            eval_yq_dont_auto_create_empty(stage, &mut next);
-            current = next;
+            let mut vals = Vec::new();
+            eval_yq_dont_auto_create_empty(stage, &mut vals);
+            current = vals.into_iter().map(|v| (v, Vec::new())).collect();
             continue;
         }
-        let mut next = Vec::new();
-        for v in &current {
-            eval_yq_dont_auto_create(stage, v, &mut next);
+        match unwrap_paren(stage) {
+            Expr::Identity => {}
+            Expr::Builtin(Builtin::Parent) => {
+                let mut next = Vec::new();
+                for (_, mut ancestors) in current {
+                    if let Some(parent_val) = ancestors.pop() {
+                        next.push((parent_val, ancestors));
+                    }
+                }
+                current = next;
+            }
+            Expr::Builtin(Builtin::ParentN(n_expr)) => {
+                let mut next = Vec::new();
+                for (val, ancestors) in current {
+                    let (counts, _) = eval_owned_multi_keep_partial::<YqSemantics>(n_expr, &val);
+                    for n_val in counts {
+                        let Ok(hops) = classify_parent_n::<YqSemantics>(&n_val, ancestors.len())
+                        else {
+                            continue;
+                        };
+                        if hops == 0 {
+                            next.push((val.clone(), ancestors.clone()));
+                        } else if hops <= ancestors.len() {
+                            let new_len = ancestors.len() - hops;
+                            next.push((ancestors[new_len].clone(), ancestors[..new_len].to_vec()));
+                        }
+                    }
+                }
+                current = next;
+            }
+            Expr::IndexExpr { target, key } => {
+                let mut next = Vec::new();
+                for (val, ancestors) in &current {
+                    eval_index_expr_tracked(target, key, val, ancestors, val, &mut next);
+                }
+                current = next;
+            }
+            Expr::Field(_) | Expr::Index { .. } => {
+                let mut next = Vec::new();
+                for (val, ancestors) in current {
+                    let mut step_vals = Vec::new();
+                    eval_yq_dont_auto_create(stage, &val, &mut step_vals);
+                    for child in step_vals {
+                        let mut child_anc = ancestors.clone();
+                        child_anc.push(val.clone());
+                        next.push((child, child_anc));
+                    }
+                }
+                current = next;
+            }
+            _ => {
+                let mut next = Vec::new();
+                for (val, _) in current {
+                    let mut step_vals = Vec::new();
+                    eval_yq_dont_auto_create(stage, &val, &mut step_vals);
+                    next.extend(step_vals.into_iter().map(|v| (v, Vec::new())));
+                }
+                current = next;
+            }
         }
-        current = next;
     }
     out.extend(current);
 }
@@ -100627,7 +100907,7 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
     // while `(.c | parent)` and `(.c[1:] | parent)` stay on `.c`'s own slot (root).
     if alias_identity::active() && !steps.is_empty() {
         let mut one = vec![flatten_components(steps.clone())];
-        alias_identity::redirect_paths(&mut one, doc, alias_identity::Redirect::THROUGH);
+        alias_identity::redirect_paths(&mut one, doc, alias_identity::Redirect::SINGLE);
         steps.clear();
         if let Some(redirected) = one.into_iter().next() {
             push_path_components(&mut steps, &redirected);
@@ -100653,7 +100933,19 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
                 return Demand::Continue;
             }
         }
-        let target_val = prefix_values[target_steps.len()].clone();
+        let mut target_val = prefix_values[target_steps.len()].clone();
+        // #8934: when traversing through a missing or `null` ancestor, yq vivifies that ancestor
+        // into the container kind required by the child step (`{}` for a field, `[]` for an
+        // index), so `//` and `select(...)` observe a truthy container rather than `null`.
+        if hops > 0 && matches!(target_val, OwnedValue::Null) {
+            if let Some(child_step) = steps.get(target_steps.len()) {
+                match unwrap_path_component(child_step).0 {
+                    Expr::Field(_) => target_val = OwnedValue::object(),
+                    Expr::Index { .. } => target_val = OwnedValue::array(),
+                    _ => {}
+                }
+            }
+        }
         sink(PathBranch::absolute(
             PathPrefix::from_components(target_steps),
             Cow::Owned(target_val),
@@ -101028,12 +101320,19 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
             Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
         )
     });
+    fn is_numeric_parent_arg(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Literal(Literal::Int(_) | Literal::Float(_) | Literal::NumberLiteral(..)) => true,
+            Expr::Negate(inner) => is_numeric_parent_arg(inner),
+            _ => false,
+        }
+    }
     let tail_admitted = if has_parent_tail {
         tail.iter().all(|stage| match unwrap_paren(stage) {
             Expr::Field(_)
             | Expr::Index { .. }
             | Expr::Builtin(Builtin::Select(_) | Builtin::Parent) => true,
-            Expr::Builtin(Builtin::ParentN(n)) => matches!(unwrap_paren(n), Expr::Literal(_)),
+            Expr::Builtin(Builtin::ParentN(n)) => is_numeric_parent_arg(n),
             _ => false,
         })
     } else {
