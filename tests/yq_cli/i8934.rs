@@ -733,6 +733,11 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
             "(.a | select(style == \"double\") | parent) = 5",
             "5\n",
         ),
+        (
+            "a: \"hi\"\nb: 2\n",
+            "(.missing | (. | select(style == \"\"))) = 5",
+            "{\"a\":\"hi\",\"b\":2,\"missing\":5}\n",
+        ),
         // Variable-rooted and built-collection `parent` under `//`: detached truthy targets
         // suppress fallback to `.c.b` while empty/past-root targets fall through.
         (MAP, "(.a as $y | (($y.b | parent) // .c.b)) = 5", MAP_JSON),

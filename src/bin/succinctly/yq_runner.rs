@@ -15598,10 +15598,9 @@ fn stages_may_answer_root(stages: &[&Expr]) -> bool {
             Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
                 stage_climbs_to_root(inner)
             }
-            Expr::Pipe(inner) => {
-                let refs: Vec<&Expr> = inner.iter().collect();
-                stages_may_answer_root(&refs)
-            }
+            Expr::Pipe(inner) => inner.iter().enumerate().any(|(i, s)| {
+                stage_climbs_to_root(s) && inner[i + 1..].iter().all(may_answer_root)
+            }),
             Expr::Comma(items) => !items.is_empty() && items.iter().all(stage_climbs_to_root),
             _ => false,
         }
@@ -15655,7 +15654,9 @@ fn may_yield_its_input(target: &Expr) -> bool {
     fn stage_may_climb(stage: &Expr) -> bool {
         match strip_parens(stage) {
             Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
-            Expr::Optional(inner) => stage_may_climb(inner),
+            Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
+                stage_may_climb(inner)
+            }
             Expr::Pipe(stages) => stages.iter().enumerate().any(|(i, s)| {
                 stage_may_climb(s) && stages[i + 1..].iter().all(may_yield_its_input)
             }),
@@ -15778,8 +15779,7 @@ fn is_pure_navigation(stage: &Expr) -> bool {
     }
 }
 
-/// Whether every output of a write target is a node of the document it navigated to: `.`, `..`,
-/// keys, indexes, `.[]`, slices and `select`, through pipes, commas, `?` and parentheses (#8020).
+/// Whether `expr` is a numeric literal (with optional unary negation) for `parent(n)` (#8934).
 fn is_numeric_parent_arg(expr: &Expr) -> bool {
     match strip_parens(expr) {
         Expr::Literal(Literal::Int(_) | Literal::Float(_) | Literal::NumberLiteral(..)) => true,
@@ -15788,6 +15788,8 @@ fn is_numeric_parent_arg(expr: &Expr) -> bool {
     }
 }
 
+/// Whether every output of a write target is a node of the document it navigated to: `.`, `..`,
+/// keys, indexes, `.[]`, slices and `select`, through pipes, commas, `?` and parentheses (#8020).
 fn navigates_and_filters_only(target: &Expr) -> bool {
     match strip_parens(target) {
         Expr::Identity
