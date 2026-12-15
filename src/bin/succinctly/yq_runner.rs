@@ -4557,11 +4557,10 @@ fn static_path_steps_each(expr: &Expr, each: bool, out: &mut Vec<PathStep>) -> b
         }
         // #2126: `del(.["a"][0])` keeps the bracket form; it is `del(.a[0])` to the reconcile.
         // #7999: a spelled integer key is a field or an index, which the document decides.
-        Expr::IndexExpr { target, .. } => {
-            let step = match (expr.literal_bracket_key(), expr.spelled_int_bracket()) {
-                (Some((_, name)), _) => PathStep::Key(name.into()),
-                (None, Some((_, idx, text))) => PathStep::Spelled(idx, text.into()),
-                (None, None) => return false,
+        // #8484: substituted integer literals (`0 as $i | del(.[$i])`) stay `IndexExpr` too.
+        Expr::IndexExpr { target, key } => {
+            let Some(step) = static_comma_key_step(key) else {
+                return false;
             };
             static_path_steps_each(target, each, out) && {
                 out.push(step);
@@ -19339,6 +19338,9 @@ fn is_seq_presentation_prefix(stages: &[&Expr], prefix: &Expr) -> bool {
 /// write pipeline (and an optional trailing static navigation), optionally wrapped in outer pure
 /// `as` bindings (#8484).
 fn split_leading_seq_then_write(expr: &Expr) -> Option<LeadingSeqWriteSplit<'_>> {
+    if !holds_write(expr) {
+        return None;
+    }
     let (binds, inner) = peel_leading_pure_as_binds(expr);
     let mut stages = Vec::new();
     flatten_plain_pipe(inner, &mut stages);
@@ -19452,6 +19454,128 @@ fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
     }
 }
 
+/// Resolve a dynamic single-index `del(.[EXPR])` at the head of a slice/sequence write tail
+/// against `seq_val` (e.g. `.a[0:] | del(.[length - 4])`, #8484).
+///
+/// Returns a copy of `write_tail` with that `del` rewritten to `del(.[idx])` for target and
+/// reconciliation analysis only; authoritative evaluation still runs the original expression.
+fn resolve_leading_del_index(write_tail: &Expr, seq_val: &OwnedValue) -> Option<Expr> {
+    fn resolve_single_del(stage: &Expr, seq_val: &OwnedValue) -> Option<Expr> {
+        let Expr::Builtin(Builtin::Del(arg)) = strip_parens(stage) else {
+            return None;
+        };
+        let Expr::IndexExpr { target, key } = strip_parens(arg) else {
+            return None;
+        };
+        if !matches!(strip_parens(target), Expr::Identity)
+            || static_comma_key_step(key).is_some()
+            || holds_write(key)
+            || condition_has_effect(key)
+            || calls_a_def(key)
+        {
+            return None;
+        }
+        let vals = evaluate_input_quiet(seq_val, key)?;
+        let [idx_val] = vals.as_slice() else {
+            return None;
+        };
+        let idx = match idx_val {
+            OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => *i,
+            _ => return None,
+        };
+        Some(Expr::Builtin(Builtin::Del(Box::new(Expr::index(idx)))))
+    }
+
+    match strip_parens(write_tail) {
+        Expr::Pipe(stages) if !stages.is_empty() => {
+            let first = resolve_single_del(&stages[0], seq_val)?;
+            let mut out = Vec::with_capacity(stages.len());
+            out.push(first);
+            out.extend_from_slice(&stages[1..]);
+            Some(Expr::Pipe(out.into()))
+        }
+        other => resolve_single_del(other, seq_val),
+    }
+}
+
+/// Whether `expr` contains a `del(...)` or `delpaths(...)` whose target is not a static path
+/// (#8484), so root-level element deletions may not be accounted for in `write_targets`.
+fn has_non_static_del(expr: &Expr) -> bool {
+    fn static_del_arg(arg: &Expr) -> bool {
+        match strip_parens(arg) {
+            Expr::Comma(items) => items.iter().all(static_del_arg),
+            other => {
+                let mut steps = Vec::new();
+                static_path_steps(other, &mut steps) && !steps.is_empty()
+            }
+        }
+    }
+    jq::walk::any_subexpr(expr, &mut |e| match e {
+        Expr::Builtin(Builtin::DelPaths(_)) => true,
+        Expr::Builtin(Builtin::Del(arg)) => !static_del_arg(arg),
+        _ => false,
+    })
+}
+
+/// Reconcile a slice/sequence write `(seq_val, seq_tree) -> result` without falling back to blind
+/// positional lockstep when deletions or length changes are unaccounted for (#8484).
+///
+/// Ordinary in-place writes and exact static `del` remaps delegate to [`reconcile_presentation`].
+/// When a `del`/`delpaths` is non-static (`del(.[] | select(...))`) or combined with an append or
+/// update whose length differs from `survivors.len()` (`del(.[0]) | . += ["z"]`,
+/// `del(.[0]) | . |= . + ["tail"]`), statically deleted slots are dropped first and surviving
+/// elements are aligned by value, leaving unmatched/new elements with [`CommentTree::empty`].
+fn reconcile_seq_write_tree(
+    seq_val: &OwnedValue,
+    seq_tree: &CommentTree,
+    result: &OwnedValue,
+    write_tail: &Expr,
+    write_targets: &[WriteTarget],
+) -> CommentTree {
+    let (OwnedValue::Array(p_items), OwnedValue::Array(r_items)) = (seq_val, result) else {
+        return reconcile_presentation(seq_val, seq_tree, result, write_targets);
+    };
+    let non_static_del = has_non_static_del(write_tail);
+    let mut removed: Vec<usize> = write_targets
+        .iter()
+        .filter_map(|t| match (t.path.as_slice(), t.kind) {
+            ([PathStep::Index(n)], WriteKind::Del) => resolve_index(*n, p_items.len()),
+            _ => None,
+        })
+        .collect();
+    if !removed.is_empty() {
+        removed = effective_removals(&removed);
+        let survivors: Vec<usize> = (0..p_items.len())
+            .filter(|i| removed.binary_search(i).is_err())
+            .collect();
+        if survivors.len() == r_items.len() && !non_static_del {
+            return reconcile_presentation(seq_val, seq_tree, result, write_targets);
+        }
+        let surv_vals: Vec<OwnedValue> = survivors.iter().map(|&i| p_items[i].clone()).collect();
+        let aligned = align_by_value(&surv_vals, r_items);
+        let items = aligned
+            .into_iter()
+            .map(|src| {
+                src.map_or_else(CommentTree::empty, |s_idx| {
+                    seq_tree.at_index(survivors[s_idx]).clone()
+                })
+            })
+            .collect();
+        return CommentTree::array(seq_tree.meta().clone(), items);
+    }
+    if non_static_del || r_items.len() < p_items.len() {
+        let aligned = align_by_value(p_items, r_items);
+        let items = aligned
+            .into_iter()
+            .map(|src| {
+                src.map_or_else(CommentTree::empty, |p_idx| seq_tree.at_index(p_idx).clone())
+            })
+            .collect();
+        return CommentTree::array(seq_tree.meta().clone(), items);
+    }
+    reconcile_presentation(seq_val, seq_tree, result, write_targets)
+}
+
 /// Evaluate a leading slice or collected sequence piped into a presentation-preserving write
 /// (#8484), returning `Ok(None)` to fall back to the standard route when `expr` does not match or
 /// its prefix does not produce a cursor-backed sequence.
@@ -19527,10 +19651,12 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
         _ => return Ok(None),
     };
 
+    let resolved_del_tail = resolve_leading_del_index(&write_tail, &seq_val);
+    let analysis_tail = resolved_del_tail.as_ref().unwrap_or(&write_tail);
     let write_targets =
-        collect_write_targets_with_aliases_and_int_keys(&write_tail, Some(&seq_val), &[], &[])
+        collect_write_targets_with_aliases_and_int_keys(analysis_tail, Some(&seq_val), &[], &[])
             .or_else(|| {
-                let placeholder = jq::yq_unread_rhs_write(&write_tail, &seq_val)?;
+                let placeholder = jq::yq_unread_rhs_write(analysis_tail, &seq_val)?;
                 collect_write_targets_with_aliases_and_int_keys(
                     &placeholder,
                     Some(&seq_val),
@@ -19540,12 +19666,12 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
             })
             .unwrap_or_default();
     let chained_stages = (!seq_has_aliases)
-        .then(|| chained_write_stages(&write_tail, &write_targets))
+        .then(|| chained_write_stages(analysis_tail, &write_targets))
         .flatten();
-    let lone_write = is_lone_write(&write_tail);
-    let has_unconditional_self_del = has_unconditional_self_deleting_update(&write_tail);
-    let resolved_value = resolve_computed_assign_value(&write_tail, &seq_val, &seq_tree);
-    let pass_expr = resolved_value.as_ref().unwrap_or(&write_tail);
+    let lone_write = is_lone_write(analysis_tail);
+    let has_unconditional_self_del = has_unconditional_self_deleting_update(analysis_tail);
+    let resolved_value = resolve_computed_assign_value(analysis_tail, &seq_val, &seq_tree);
+    let pass_expr = resolved_value.as_ref().unwrap_or(analysis_tail);
     let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     let check_anchors = flags.need_comments && (has_aliases || writes_alias(&write_tail));
     let finalize_doc = |value: &mut OwnedValue, comments: &mut CommentTree| {
@@ -19588,7 +19714,13 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                             );
                         }
                     }
-                    reconcile_presentation(&seq_val, &seq_tree, &value, &write_targets)
+                    reconcile_seq_write_tree(
+                        &seq_val,
+                        &seq_tree,
+                        &value,
+                        analysis_tail,
+                        &write_targets,
+                    )
                 },
                 |tree| {
                     staged = true;

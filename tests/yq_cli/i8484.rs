@@ -388,3 +388,87 @@ fn edge_cases_empty_select_multidoc_and_flags_8484() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn filtered_dynamic_and_combined_deletes_never_steal_presentation_8484() -> Result<()> {
+    let tagged_doc = "a:\n  - !Custom 1 # c0\n  - \"hello\" # c1\n  - {k: 1} # c2\n";
+    let alias_doc = "a:\n  - &one {p: 1} # c0\n  - *one # c1\n  - two # c2\n  - !Ref Foo # c3\n";
+
+    // 1. Filtered delete (`del(.[] | select(...))`) aligns survivors by value instead of stealing
+    //    earlier elements' tags, anchors, or comments.
+    assert_yaml_and_roundtrip(
+        tagged_doc,
+        ".a[0:] | del(.[] | select(. == 1))",
+        "- \"hello\" # c1\n- {k: 1} # c2\n",
+        "[\"hello\",{\"k\":1}]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        alias_doc,
+        r#".a[0:] | del(.[] | select(. == "two"))"#,
+        "- &one {p: 1} # c0\n- *one # c1\n- !Ref Foo # c3\n",
+        "[{\"p\":1},{\"p\":1},\"Foo\"]\n",
+    )?;
+    // On `alias_doc`, owned evaluation sees both `{p: 1}` elements as maps and deletes both;
+    // surviving `two` and `!Ref Foo` must keep `# c2` and `!Ref`/`# c3` without stealing `&one` or
+    // `# c0` from the deleted elements.
+    assert_yaml_and_roundtrip(
+        alias_doc,
+        r#".a[0:] | del(.[] | select(kind == "map"))"#,
+        "- two # c2\n- !Ref Foo # c3\n",
+        "[\"two\",\"Foo\"]\n",
+    )?;
+
+    // 2. Bound and dynamic index deletes (`0 as $i | del(.[$i])`, `del(.[length - 4])`) remove
+    //    index 0 (`&one # c0`) and keep `*one`'s `# c1`, `two # c2`, and `!Ref Foo # c3`.
+    for filter in [
+        "0 as $i | .a[0:] | del(.[$i])",
+        ".a[0:] | del(.[length - 4])",
+    ] {
+        assert_yaml_and_roundtrip(
+            alias_doc,
+            filter,
+            "- p: 1\n  # c1\n- two # c2\n- !Ref Foo # c3\n",
+            "[{\"p\":1},\"two\",\"Foo\"]\n",
+        )?;
+    }
+
+    // 3. Delete followed by append on an alias-bearing sequence never steals `!Ref` or `# c3` onto
+    //    the newly appended element and never steals `&one # c0` onto `*one`.
+    assert_yaml_and_roundtrip(
+        alias_doc,
+        r#".a[0:] | del(.[0]) | . += ["z"]"#,
+        "- p: 1\n  # c1\n- two # c2\n- !Ref Foo # c3\n- z\n",
+        "[{\"p\":1},\"two\",\"Foo\",\"z\"]\n",
+    )?;
+
+    // 4. Delete followed by non-literal append or `|= . + [...]` preserves surviving elements and
+    //    leaves the appended element plain.
+    assert_yaml_and_roundtrip(
+        tagged_doc,
+        ".a[0:] | del(.[0]) | . += [(. | length)]",
+        "- \"hello\" # c1\n- {k: 1} # c2\n- 2\n",
+        "[\"hello\",{\"k\":1},2]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        tagged_doc,
+        r#".a[0:] | del(.[0]) | . |= . + ["tail"]"#,
+        "- \"hello\" # c1\n- {k: 1} # c2\n- tail\n",
+        "[\"hello\",{\"k\":1},\"tail\"]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        alias_doc,
+        r#".a[0:] | del(.[0]) | . |= . + ["tail"]"#,
+        "- p: 1\n  # c1\n- two # c2\n- !Ref Foo # c3\n- tail\n",
+        "[{\"p\":1},\"two\",\"Foo\",\"tail\"]\n",
+    )?;
+
+    // Nested static `del(.[0].k)` still preserves the surviving container's flow style & comment.
+    assert_yaml_and_roundtrip(
+        "a:\n  - {k: 1, m: 2} # c0\n  - {k: 3} # c1\n",
+        ".a[0:] | del(.[0].k)",
+        "- {m: 2} # c0\n- {k: 3} # c1\n",
+        "[{\"m\":2},{\"k\":3}]\n",
+    )?;
+
+    Ok(())
+}

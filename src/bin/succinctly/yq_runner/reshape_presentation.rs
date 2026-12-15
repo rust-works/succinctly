@@ -629,7 +629,17 @@ fn node_pair_as<C: DocumentCursor>(
             let head = node.head_comment_raw();
             let foot = node.foot_comment_raw();
             if !head.is_empty() || !foot.is_empty() {
-                *tree.meta_mut() = tree.meta().with_head_foot(head, foot);
+                let kept_head = if head.is_empty() {
+                    tree.meta().head_comment().to_vec()
+                } else {
+                    head
+                };
+                let kept_foot = if foot.is_empty() {
+                    tree.meta().foot_comment().to_vec()
+                } else {
+                    foot
+                };
+                *tree.meta_mut() = tree.meta().with_head_foot(kept_head, kept_foot);
             }
         }
         // #4231, #8484: a sequence item's `- # comment` above a nested value rides on the dash
