@@ -534,3 +534,523 @@ fn a_collection_result_keeps_the_head_comment_and_a_read_prints_none_7089() -> R
         ("# lead\nnull\n", &[], ".a = 1", "# lead\na: 1\n"),
     ])
 }
+
+// Family 3: behind a byte-order mark (or `--header-preprocess=false`), a scalar or flow-collection
+// root whose leading comments include a blank-line-detached block above an attached block joins the
+// attached block directly onto the detached document-head block with no newline (`# c1` / blank /
+// `# c2` / `5` or `{a: 1}` -> `c1# c2`), because go-yaml places the detached block(s) on the
+// document node and the attached block on the root content node, and yq concatenates the two.
+// Earlier detached blocks stay blank-separated (`# c1` / blank / `# c2` / blank / `# c3` ->
+// `c1\n\nc2# c3`); a blank line before the root, a leading `---`, a block map or sequence, or an
+// input without a byte-order mark keeps them separate. Every row is captured from yq v4.53.3.
+
+#[test]
+fn scalar_and_flow_root_two_block_head_comment_joins_without_newline_7089() -> Result<()> {
+    let rows: &[(bool, &str, [&str; 4])] = &[
+        // All 5 two-block gluing shapes from scripts/yq-bom-leading-block-sweep.py (CBC, CCBC,
+        // CBCC, CBBC, BCBC) on scalar, flow map and flow sequence.
+        (
+            true,
+            "# c1\n\n# c2\n5\n",
+            ["[\"c1# c2\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n{a: 1}\n",
+            [
+                "[\"c1# c2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n",
+                "# c1# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n[1, 2]\n",
+            [
+                "[\"c1# c2\",\"\",[],[\"\",\"\"],[\"\",\"\"]]\n",
+                "# c1# c2\n[1, 2]\n",
+                "# c1# c2\n- 1\n- 2\n",
+                "0 = 1\n1 = 2\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n# c2\n\n# c3\n5\n",
+            ["[\"c1\\nc2# c3\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n# c2\n\n# c3\n{a: 1}\n",
+            [
+                "[\"c1\\nc2# c3\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n# c2# c3\n{a: 1}\n",
+                "# c1\n# c2# c3\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n# c3\n5\n",
+            ["[\"c1# c2\\nc3\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n# c3\n{a: 1}\n",
+            [
+                "[\"c1# c2\\nc3\",\"\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n# c3\n{a: 1}\n",
+                "# c1# c2\n# c3\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n\n# c2\n5\n",
+            ["[\"c1# c2\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n\n# c2\n{a: 1}\n",
+            [
+                "[\"c1# c2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n",
+                "# c1# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "\n# c1\n\n# c2\n5\n",
+            ["[\"c1# c2\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "\n# c1\n\n# c2\n{a: 1}\n",
+            [
+                "[\"c1# c2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n",
+                "# c1# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        // Three blocks: detached blocks keep their blank line, only the attached block glues.
+        (
+            true,
+            "# c1\n\n# c2\n\n# c3\n5\n",
+            ["[\"c1\\n\\nc2# c3\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n\n# c3\n{a: 1}\n",
+            [
+                "[\"c1\\n\\nc2# c3\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2# c3\n{a: 1}\n",
+                "# c1\n\n# c2# c3\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n# c1b\n\n# c2\n# c2b\n\n# c3\n# c3b\n{a: 1}\n",
+            [
+                "[\"c1\\nc1b\\n\\nc2\\nc2b# c3\\nc3b\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n# c1b\n\n# c2\n# c2b# c3\n# c3b\n{a: 1}\n",
+                "# c1\n# c1b\n\n# c2\n# c2b# c3\n# c3b\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        // Controls that must NOT glue: trailing blank detaches the last block too.
+        (
+            true,
+            "# c1\n\n# c2\n\n5\n",
+            ["[\"c1\\n\\nc2\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n\n{a: 1}\n",
+            [
+                "[\"c1\\n\\nc2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2\n{a: 1}\n",
+                "# c1\n\n# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n\n# c3\n\n{a: 1}\n",
+            [
+                "[\"c1\\n\\nc2\\n\\nc3\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2\n\n# c3\n{a: 1}\n",
+                "# c1\n\n# c2\n\n# c3\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        // Explicit `---` marker: all blocks belong to the content node, so no glue.
+        (
+            true,
+            "---\n# c1\n\n# c2\n5\n",
+            ["[\"c1\\n\\nc2\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "---\n# c1\n\n# c2\n{a: 1}\n",
+            [
+                "[\"c1\\n\\nc2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2\n{a: 1}\n",
+                "# c1\n\n# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n---\n5\n",
+            ["[\"c1\\n\\nc2\",\"\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n---\n{a: 1}\n",
+            [
+                "[\"c1\\n\\nc2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2\n{a: 1}\n",
+                "# c1\n\n# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        // Block map and block sequence: detached block is document head, attached is first child's.
+        (
+            true,
+            "# c1\n\n# c2\na: 1\n",
+            [
+                "[\"c1\",\"\",[\"c2\",\"\"],[]]\n",
+                "# c1\n# c2\na: 1\n",
+                "# c1\n# c2\na: 1\n",
+                "# c2\na = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n- 1\n",
+            [
+                "[\"c1\",\"\",[],[\"c2\",\"\"]]\n",
+                "# c1\n# c2\n- 1\n",
+                "# c1\n# c2\n- 1\n",
+                "# c2\n0 = 1\n",
+            ],
+        ),
+        // Without a byte-order mark: header preprocessing slurps both blocks together, no glue.
+        (
+            false,
+            "# c1\n\n# c2\n5\n",
+            [
+                "[\"c1\\n\\nc2\",\"\",[],[]]\n",
+                "# c1\n\n# c2\n5\n",
+                "# c1\n\n# c2\n5\n",
+                "# c1\n\n# c2\n5\n",
+            ],
+        ),
+        (
+            false,
+            "# c1\n\n# c2\n{a: 1}\n",
+            [
+                "[\"c1\\n\\nc2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2\n{a: 1}\n",
+                "# c1\n\n# c2\na: 1\n",
+                "# c1\n\n# c2\na = 1\n",
+            ],
+        ),
+        // Comment spelling edge cases: no space, tab, bare `#`, indentation, trailing space, CRLF.
+        (
+            true,
+            "#c1\n\n#c2\n{a: 1}\n",
+            [
+                "[\"#c1#c2\",\"\",[\"\",\"\"],[]]\n",
+                "#c1#c2\n{a: 1}\n",
+                "#c1#c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "#\tc1\n\n#\tc2\n{a: 1}\n",
+            [
+                "[\"#\\tc1#\\tc2\",\"\",[\"\",\"\"],[]]\n",
+                "#\tc1#\tc2\n{a: 1}\n",
+                "#\tc1#\tc2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "#\n\n# c2\n{a: 1}\n",
+            [
+                "[\"## c2\",\"\",[\"\",\"\"],[]]\n",
+                "## c2\n{a: 1}\n",
+                "## c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n#\n{a: 1}\n",
+            [
+                "[\"c1#\",\"\",[\"\",\"\"],[]]\n",
+                "# c1#\n{a: 1}\n",
+                "# c1#\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "#\n\n#\n{a: 1}\n",
+            [
+                "[\"##\",\"\",[\"\",\"\"],[]]\n",
+                "##\n{a: 1}\n",
+                "##\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "  # c1\n\n  # c2\n{a: 1}\n",
+            [
+                "[\"c1# c2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n",
+                "# c1# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "  # c1\n\n  # c2\na: 1\n",
+            [
+                "[\"c1\",\"\",[\"c2\",\"\"],[]]\n",
+                "# c1\n# c2\na: 1\n",
+                "# c1\n# c2\na: 1\n",
+                "# c2\na = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1 \n\n# c2\n{a: 1}\n",
+            [
+                "[\"c1 # c2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1 # c2\n{a: 1}\n",
+                "# c1 # c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\r\n\r\n# c2\r\n{a: 1}\r\n",
+            [
+                "[\"c1\\n\\nc2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1\n\n# c2\n{a: 1}\n",
+                "# c1\n\n# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\r\n\r\n# c2\n{a: 1}\n",
+            [
+                "[\"c1# c2\",\"\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n",
+                "# c1# c2\na: 1\n",
+                "a = 1\n",
+            ],
+        ),
+        // Quoted scalar, foot comment, and second document tails.
+        (
+            true,
+            "# c1\n\n# c2\n'hi'\n",
+            ["[\"c1# c2\",\"\",[],[]]\n", "hi\n", "hi\n", "hi\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n{a: 1}\n# f1\n",
+            [
+                "[\"c1# c2\",\"f1\",[\"\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n# f1\n",
+                "# c1# c2\na: 1\n# f1\n",
+                "a = 1\n",
+            ],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n5\n# f1\n",
+            ["[\"c1# c2\",\"f1\",[],[]]\n", "5\n", "5\n", "5\n"],
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n{a: 1}\n---\n# t1\n\n# t2\nb: 2\n",
+            [
+                "[\"c1# c2\",\"t1\",[\"\",\"\"],[]]\n[\"\",\"\",[\"t2\",\"\"],[]]\n",
+                "# c1# c2\n{a: 1}\n# t1\n---\n# t2\nb: 2\n",
+                "# c1# c2\na: 1\n# t1\n---\n# t2\nb: 2\n",
+                "a = 1\n# t2\nb = 2\n",
+            ],
+        ),
+    ];
+    for &(bom, text, want) in rows {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let runs: [(&str, &[&str]); 4] = [
+            (F, &["-o=json", "-I0"]),
+            (".", &[]),
+            (".", &["-P"]),
+            (".", &["-o=props"]),
+        ];
+        for ((filter, args), want) in runs.into_iter().zip(want) {
+            let (stdout, code) = run_yq_stdin(filter, &input, args)?;
+            assert_eq!(code, 0, "{text:?}: {stdout}");
+            assert_eq!(stdout, want, "{filter} {args:?} of {text:?} (bom: {bom})");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_and_flow_root_two_block_head_writes_unwrap_and_no_header_7089() -> Result<()> {
+    let rows: &[(bool, &str, &[&str], &str, &str)] = &[
+        // `--unwrapScalar=false` prints the glued head comment above a scalar root.
+        (
+            true,
+            "# c1\n\n# c2\n5\n",
+            &["--unwrapScalar=false"],
+            ".",
+            "# c1# c2\n5\n",
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n5\n",
+            &["--unwrapScalar=false", "-P"],
+            ".",
+            "# c1# c2\n5\n",
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n\n# c3\n5\n",
+            &["--unwrapScalar=false"],
+            ".",
+            "# c1\n\n# c2# c3\n5\n",
+        ),
+        // Writes keep the glued head on collection results and drop it on scalar results.
+        (
+            true,
+            "# c1\n\n# c2\n{a: 1}\n",
+            &[],
+            ".a = 2",
+            "# c1# c2\n{a: 2}\n",
+        ),
+        (true, "# c1\n\n# c2\n{a: 1}\n", &[], ". = 6", "6\n"),
+        (
+            true,
+            "# c1\n\n# c2\n[1, 2]\n",
+            &[],
+            ".[0] = 9",
+            "# c1# c2\n[9, 2]\n",
+        ),
+        (true, "# c1\n\n# c2\n5\n", &[], ". = [7]", "# c1# c2\n- 7\n"),
+        (true, "# c1\n\n# c2\n5\n", &[], ". = 6", "6\n"),
+        (true, "# c1\n\n# c2\n5\n", &[], ".a = 1", "5\n"),
+        (
+            true,
+            "# c1\n\n# c2\nnull\n",
+            &[],
+            ".a = 1",
+            "# c1# c2\na: 1\n",
+        ),
+        // Empty flow collections, block scalar, and anchored/tagged flow roots.
+        (
+            true,
+            "# c1\n\n# c2\n{}\n",
+            &["-o=json", "-I0"],
+            F,
+            "[\"c1# c2\",\"\",[],[]]\n",
+        ),
+        (true, "# c1\n\n# c2\n{}\n", &[], ".", "# c1# c2\n{}\n"),
+        (
+            true,
+            "# c1\n\n# c2\n[]\n",
+            &["-o=json", "-I0"],
+            F,
+            "[\"c1# c2\",\"\",[],[]]\n",
+        ),
+        (true, "# c1\n\n# c2\n[]\n", &[], ".", "# c1# c2\n[]\n"),
+        (
+            true,
+            "# c1\n\n# c2\n|\n  hi\n",
+            &["-o=json", "-I0"],
+            F,
+            "[\"c1# c2\",\"\",[],[]]\n",
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n&x {a: 1}\n",
+            &[],
+            ".",
+            "# c1# c2\n&x {a: 1}\n",
+        ),
+        (
+            true,
+            "# c1\n\n# c2\n!!map {a: 1}\n",
+            &[],
+            ".",
+            "# c1# c2\n!!map {a: 1}\n",
+        ),
+        (
+            true,
+            "# c1\n\n&x\n# c2\n{a: 1}\n",
+            &[],
+            ".",
+            "# c1# c2\n&x {a: 1}\n",
+        ),
+        // `--header-preprocess=false` without a BOM follows the same rule.
+        (
+            false,
+            "# c1\n\n# c2\n5\n",
+            &["--header-preprocess=false", "-o=json", "-I0"],
+            F,
+            "[\"c1# c2\",\"\",[],[]]\n",
+        ),
+        (
+            false,
+            "# c1\n\n# c2\n{a: 1}\n",
+            &["--header-preprocess=false"],
+            ".",
+            "# c1# c2\n{a: 1}\n",
+        ),
+        (
+            false,
+            "# c1\n\n# c2\n{a: 1}\n",
+            &["--header-preprocess=false", "-P"],
+            ".",
+            "# c1# c2\na: 1\n",
+        ),
+        (
+            false,
+            "# c1\n\n# c2\n5\n",
+            &["--header-preprocess=false", "--unwrapScalar=false"],
+            ".",
+            "# c1# c2\n5\n",
+        ),
+    ];
+    for &(bom, text, flags, filter, expected) in rows {
+        let input = if bom {
+            format!("\u{feff}{text}")
+        } else {
+            text.to_string()
+        };
+        let (out, status) = run_yq_stdin(filter, &input, flags)?;
+        assert_eq!(
+            (out.as_str(), status),
+            (expected, 0),
+            "{filter} {flags:?} on {text:?} (bom: {bom})"
+        );
+    }
+    Ok(())
+}

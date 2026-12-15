@@ -797,11 +797,11 @@ These shapes still differ from yq after a mark, each captured from v4.53.3:
   A marker at the very start, a block with no blank line under it and a file with no byte-order mark are not changed.
   Only the first block under the marker is the foot: a later one stays the node's head, as in yq.
   Still different: that block together with a foot comment after the body (`a: 1` / `# f1`) or with a second document, where yq's `c2` and `f1` do not combine as they do here, a second block directly above the node (`# c1` / `---` / `# c2` / blank / `# c3` / `a: 1`, where yq makes `c2` the foot and `c3` the head), and a blank line between the block above the marker and the marker (`# c1` / blank / `---` / `# c2` / blank / `a: 1`), where yq's head `c1` keeps a trailing line break.
-  The head comment of a scalar or flow-collection document that has two blocks (`# l1` / blank / `# l2` / `5`) is `l1# l2` in yq and the two blocks with their blank line here.
+  The head comment of a scalar or flow-collection document with a detached block above an attached block (`# l1` / blank / `# l2` / `5` or `{a: 1}`) joins the attached block onto the detached document-head block with no line break (`l1# l2`, and `# l1# l2` when printed), as in yq ([#7089](https://github.com/rust-works/succinctly/issues/7089), `tests/yq_cli/i7089.rs`), while earlier detached blocks keep their blank line (`l1\n\nl2# l3`), and a trailing blank line, an explicit `---`, or a file without a byte-order mark keeps them separate.
   A scalar root writes no head comment through yq's encoder, and since #7089 none here: `# lead` / `5` is `5` under `-P .`, `.a = 1` over it and `. = 6` over a scalar, a mapping or a sequence root, as in yq, while `.` prints none either and `head_comment` reads `lead`.
   `--unwrapScalar=false` prints the scalar as the node it is, head comment included, in yq and since [#8178](https://github.com/rust-works/succinctly/issues/8178) here: `# lead` / `5` and `. = 6` over it.
   A scalar that starts on its `---` line (`--- |`, `--- !!str x`) keeps the old answer.
-  Output and `-i` alike still differ from yq where it also prints the foot comment below the scalar, and where it joins two blocks of the head comment (`# l1# l2` for `# l1`, a blank line and `# l2`, printed apart here).
+  Output and `-i` alike still differ from yq where it also prints the foot comment below the scalar.
   Still different: a collection built from the scalar root keeps the comment in yq (`[.]` over `# lead` / `5` is `# lead` / `- 5`, here `- 5`), a comment-only document written into a collection (`# lead` alone, `.a = 1`: yq prints no comment), and a `null` root merged into a mapping (`. * {"z": 1}`: yq keeps it).
 - A first document written on its marker line (`--- # c`, `--- !!map`, `--- |`) is not read as yq reads it: `--- # c` / `a: 1` prints `# c` / `a: 1` in yq, `--- !!map` / `a: 1` prints `!!map` / `a: 1`, and `--- |` / `  x` is a parse error here.
 - `%YAML 1.2` as the first line is an error in yq (`found incompatible YAML document`), and is read here.
@@ -9123,7 +9123,7 @@ Matching either needs a string that can hold bytes that are not UTF-8, or the su
   - `%YAML 1.1` or `1.2` with no `---` after it, an error in yq and read here;
   - a blank line made of a tab or a carriage return among comment lines (CRLF text): yq writes it back as a `#` line, and this reads the text as a document and prints a blank line;
   - the `line` of a document with no content (`---` / `---` / `a: 1` is `[0,2]` in yq and `[0,3]` here).
-  A scalar or flow-collection document with two comment blocks, not in that sweep, differs as after a byte-order mark ([#7089](https://github.com/rust-works/succinctly/issues/7089)).
+  A scalar or flow-collection document with a detached block above an attached block joins them as after a byte-order mark ([#7089](https://github.com/rust-works/succinctly/issues/7089)).
   The flag is one setting for the run, so under `--eval-all` and with several files every input is read with no header, as yq does.
   `--front-matter` keeps its own reading, and a JSON input has no header either way.
 - **A missing `--split-exp-file` is worded differently.**

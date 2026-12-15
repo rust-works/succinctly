@@ -706,6 +706,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             self.index.get_head_comments(bp),
             self.header_end(),
             self.index.after_bom(),
+            self.index.head_comment_glue_at(bp),
         )
     }
 
@@ -796,6 +797,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             &combined,
             self.header_end(),
             self.index.after_bom(),
+            None,
         )
     }
 
@@ -2644,6 +2646,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 self.text,
                                 self.index.get_head_comments(self.bp_pos),
                                 self.index.after_bom(),
+                                self.index.head_comment_glue_at(self.bp_pos),
                             );
                             if !head.is_empty() {
                                 out.write_char('{')?;
@@ -2722,6 +2725,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                         self.text,
                                         self.index.get_head_comments(self.bp_pos),
                                         self.index.after_bom(),
+                                        self.index.head_comment_glue_at(self.bp_pos),
                                     );
                                 }
                             }
@@ -3058,6 +3062,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                         self.text,
                                         value_head_ranges,
                                         self.index.after_bom(),
+                                        None,
                                     );
                                     if !lines.is_empty() {
                                         if prev_had_foot {
@@ -3118,6 +3123,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                         self.text,
                                         self.index.get_head_comments(self.bp_pos),
                                         self.index.after_bom(),
+                                        self.index.head_comment_glue_at(self.bp_pos),
                                     );
                                 }
                             }
@@ -4266,7 +4272,8 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         if ranges.is_empty() {
             return Vec::new();
         }
-        let mut lines = head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom());
+        let mut lines =
+            head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom(), None);
         // A block of blank lines is one blank (#8788): `null` / blank / `# f` / blank / `# g`.
         lines.dedup_by(|next, prev| next.is_empty() && prev.is_empty());
         lines
@@ -11137,7 +11144,7 @@ impl<W: AsRef<[u64]> + Clone> YamlCursor<'_, W> {
         let mut lines: Vec<String> = match header_lines {
             Some(lines) => lines,
             None if skip_header => {
-                head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom())
+                head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom(), None)
             }
             None => <Self as DocumentCursor>::head_comment_raw(self)
                 .into_iter()
@@ -11951,7 +11958,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
                 return lines;
             }
         }
-        let mut lines = head_comment_lines_with_blanks(self.text, ranges, self.index.after_bom());
+        let mut lines = head_comment_lines_with_blanks(
+            self.text,
+            ranges,
+            self.index.after_bom(),
+            self.index.head_comment_glue_at(self.bp_pos),
+        );
         // #4093: the blank lines between the block and a node at column 0 are kept by
         // yq (an indented node drops them, and so does a block that itself follows a
         // blank line: yq then reads it as the previous node's foot), and are the block's
@@ -14270,14 +14282,18 @@ pub(super) fn blank_line_between_head_lines(
 /// streaming-only, a separate documented gap), so it has nothing to skip --
 /// every head line, including the first document's leading block, goes
 /// through this same structured path.
+/// `glue_at`, when `Some(idx)`, concatenates `ranges[idx]` onto the previous line with no line
+/// break or blank line (#7089: behind a byte-order mark, yq concatenates a scalar or flow root's
+/// attached head comment directly onto the detached document-head block above it).
 fn head_comment_lines_with_blanks(
     text: &[u8],
     ranges: &[(u32, u32)],
     cut_at_marker: bool,
+    glue_at: Option<usize>,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(ranges.len());
     let mut prev_end: Option<usize> = None;
-    for &(start, end) in ranges {
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
         let (start, end) = (start as usize, end as usize);
         let Ok(line) = core::str::from_utf8(&text[start..end]) else {
             // Same rationale as `write_head_comment_lines`'s identical
@@ -14289,6 +14305,11 @@ fn head_comment_lines_with_blanks(
             }
             continue;
         };
+        if let Some(last) = out.last_mut().filter(|_| glue_at == Some(idx)) {
+            last.push_str(line);
+            prev_end = Some(end);
+            continue;
+        }
         if let Some(pe) = prev_end {
             if blank_line_between_head_lines(text, pe, start, cut_at_marker) {
                 out.push(String::new());
@@ -14312,7 +14333,8 @@ fn head_comment_lines_with_blanks(
 /// `skip_before` drops lines starting before that byte offset -- the first
 /// document's leading block is written verbatim by [`write_yq_header`]
 /// instead, and must not print twice. Lines that aren't valid UTF-8 are
-/// skipped, as [`YamlCursor::head_comment_raw`] does.
+/// skipped, as [`YamlCursor::head_comment_raw`] does. `glue_at` mirrors
+/// [`head_comment_lines_with_blanks`]'s join for `#7089`.
 fn write_head_comment_lines<Out: core::fmt::Write>(
     out: &mut Out,
     indent: &str,
@@ -14320,9 +14342,10 @@ fn write_head_comment_lines<Out: core::fmt::Write>(
     ranges: &[(u32, u32)],
     skip_before: usize,
     cut_at_marker: bool,
+    glue_at: Option<usize>,
 ) -> core::fmt::Result {
     let mut prev_end: Option<usize> = None;
-    for &(start, end) in ranges {
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
         let (start, end) = (start as usize, end as usize);
         if start < skip_before {
             continue;
@@ -14345,17 +14368,18 @@ fn write_head_comment_lines<Out: core::fmt::Write>(
             }
             continue;
         };
-        if let Some(prev_end) = prev_end {
+        if let Some(prev_end) = prev_end.filter(|_| glue_at != Some(idx)) {
+            out.write_char('\n')?;
             if blank_line_between_head_lines(text, prev_end, start, cut_at_marker) {
                 out.write_char('\n')?;
             }
             out.write_str(indent)?;
         }
         out.write_str(line)?;
-        out.write_char('\n')?;
         prev_end = Some(end);
     }
     if prev_end.is_some() {
+        out.write_char('\n')?;
         out.write_str(indent)?;
     }
     Ok(())
@@ -24228,6 +24252,56 @@ plain: hello
             assert!(is_marker_line(b"--- # c"));
             assert!(!is_marker_line(b"---x"));
             assert!(!is_marker_line(b" ---"));
+        }
+
+        /// #7089: behind a byte-order mark, a scalar or flow-collection root joins its own
+        /// attached head block directly onto the detached document-head block(s) above it with no
+        /// line break (`# c1` / blank / `# c2` / `5` or `{a: 1}` -> `# c1# c2`), while a blank
+        /// line before the root, a leading `---`, or text without a mark keeps them separate.
+        #[test]
+        fn scalar_and_flow_root_glue_attached_head_after_bom_7089() {
+            use crate::jq::document::DocumentCursor;
+
+            fn printed(index: &YamlIndex<Vec<u64>>, yaml: &[u8]) -> String {
+                let mut out = String::new();
+                index
+                    .root(yaml)
+                    .stream_yaml_document(&mut out, IndentSpec::spaces(2), false)
+                    .unwrap();
+                out
+            }
+
+            let cases: [&[u8]; 2] = [b"# c1\n\n# c2\n5\n", b"# c1\n\n# c2\n{a: 1}\n"];
+            for yaml in cases {
+                let bom = YamlIndex::build_yq_after_bom(yaml).unwrap();
+                let first = bom.root(yaml).first_child().expect("a document");
+                assert_eq!(DocumentCursor::head_comment_raw(&first), ["# c1# c2"]);
+                assert_eq!(DocumentCursor::head_comment(&first), ["c1# c2"]);
+
+                let plain = YamlIndex::build_yq(yaml).unwrap();
+                let first_plain = plain.root(yaml).first_child().expect("a document");
+                assert_eq!(DocumentCursor::head_comment(&first_plain), ["c1", "", "c2"]);
+            }
+
+            let flow_three = b"# c1\n\n# c2\n\n# c3\n{a: 1}\n";
+            let bom = YamlIndex::build_yq_after_bom(flow_three).unwrap();
+            let first = bom.root(flow_three).first_child().expect("a document");
+            assert_eq!(DocumentCursor::head_comment(&first), ["c1", "", "c2# c3"]);
+            assert_eq!(printed(&bom, flow_three), "# c1\n\n# c2# c3\n{a: 1}");
+
+            // A blank line before the root detaches `# c2` too: no glue.
+            let detached = b"# c1\n\n# c2\n\n{a: 1}\n";
+            let bom = YamlIndex::build_yq_after_bom(detached).unwrap();
+            let first = bom.root(detached).first_child().expect("a document");
+            assert_eq!(DocumentCursor::head_comment(&first), ["c1", "", "c2"]);
+            assert_eq!(printed(&bom, detached), "# c1\n\n# c2\n{a: 1}");
+
+            // A leading `---` puts every block on the content node: no glue.
+            let marked = b"---\n# c1\n\n# c2\n{a: 1}\n";
+            let bom = YamlIndex::build_yq_after_bom(marked).unwrap();
+            let first = bom.root(marked).first_child().expect("a document");
+            assert_eq!(DocumentCursor::head_comment(&first), ["c1", "", "c2"]);
+            assert_eq!(printed(&bom, marked), "# c1\n\n# c2\n{a: 1}");
         }
 
         #[test]
