@@ -39,12 +39,12 @@ use succinctly::json::validate;
 use succinctly::json::JsonIndex;
 use succinctly::yaml::flow_layout::{flow_continuation, render_flow, FlowItem};
 use succinctly::yaml::{
-    deeper_yaml_indent, format_float_yq_yaml, format_float_yq_yaml_nested, go_yaml_block_scalar,
-    go_yaml_dom_scalar, go_yaml_double_quoted_scalar, go_yaml_explicit_key_scalar,
-    go_yaml_forces_double_quotes, go_yaml_key_is_simple, go_yaml_resolved_tag,
-    go_yaml_single_quoted_line_feed, go_yaml_tagged_str_scalar, go_yaml_unicode_separator_scalar,
-    opens_block_scalar, resolve_plain_sourced, stream_json_sequence, stream_yaml_sequence,
-    ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
+    collect_alias_groups, deeper_yaml_indent, format_float_yq_yaml, format_float_yq_yaml_nested,
+    go_yaml_block_scalar, go_yaml_dom_scalar, go_yaml_double_quoted_scalar,
+    go_yaml_explicit_key_scalar, go_yaml_forces_double_quotes, go_yaml_key_is_simple,
+    go_yaml_resolved_tag, go_yaml_single_quoted_line_feed, go_yaml_tagged_str_scalar,
+    go_yaml_unicode_separator_scalar, opens_block_scalar, resolve_plain_sourced,
+    stream_json_sequence, stream_yaml_sequence, ResolvedScalar, YamlCursor, YamlIndex, YamlValue,
 };
 
 use super::m2_gate::{
@@ -2833,16 +2833,32 @@ fn eval_all_documents(
     Ok(all_docs)
 }
 
+/// Alias groups and live [`alias_identity::AliasTable`] for a loaded document replayed by
+/// `reshape_presentation::trace` (#8281).
+struct LoadedAliasInfo {
+    groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>,
+    table: alias_identity::AliasTable,
+}
+
 /// The document `load("name")` reads, with its presentation (#5439): the file as a later file of an
 /// `--eval-all` run is read, its header comments heading its first node. `None` for what is not replayed:
 /// a name that is not a YAML file, a header a blank line detaches, a comment on the `---` line, or a file
 /// that does not read. An anchor or an alias in the file is kept: the result's own soundness pass
 /// (`enforce_anchor_soundness`) drops a `*name` its document cannot resolve.
 fn load_document_pair(name: &str) -> Option<ResultWithComments> {
+    load_document_pair_with_aliases(name, false).map(|(pair, _)| pair)
+}
+
+/// [`load_document_pair`], optionally also collecting the loaded file's alias groups and live
+/// [`alias_identity::AliasTable`] when `with_aliases` is `true` (#8281).
+fn load_document_pair_with_aliases(
+    name: &str,
+    with_aliases: bool,
+) -> Option<(ResultWithComments, Option<LoadedAliasInfo>)> {
     if name.to_ascii_lowercase().ends_with(".json") {
         return None;
     }
-    document_pair(&std::fs::read(name).ok()?)
+    document_pair_with_aliases(&std::fs::read(name).ok()?, with_aliases)
 }
 
 /// The value `env(NAME)` decodes, with its presentation (#8009): yq reads the variable's text through
@@ -2869,6 +2885,13 @@ fn env_document_pair(name: &str) -> Option<ResultWithComments> {
 
 /// The first document of the YAML `bytes` with its presentation, as [`load_document_pair`] describes.
 fn document_pair(bytes: &[u8]) -> Option<ResultWithComments> {
+    document_pair_with_aliases(bytes, false).map(|(pair, _)| pair)
+}
+
+fn document_pair_with_aliases(
+    bytes: &[u8],
+    with_aliases: bool,
+) -> Option<(ResultWithComments, Option<LoadedAliasInfo>)> {
     // A comment on the `---` line is the first node's head comment to yq, which the tree below does
     // not carry, so that file keeps the route that prints no comments.
     let marker_comment = bytes
@@ -2886,7 +2909,23 @@ fn document_pair(bytes: &[u8]) -> Option<ResultWithComments> {
         return None;
     };
     let (cursor, _) = docs.uncons_cursor()?;
-    to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok()
+    let pair = to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok()?;
+    let alias_info = if with_aliases && index.has_aliases() {
+        let groups = collect_alias_groups(cursor);
+        let (merged, merged_mappings) = succinctly::yaml::collect_merge_info(cursor);
+        if groups.is_empty() && merged.is_empty() && merged_mappings.is_empty() {
+            None
+        } else {
+            let table = alias_identity::AliasTable::from_groups(groups.clone())
+                .with_merged(merged)
+                .with_merged_mappings(merged_mappings)
+                .with_pristine(pair.0.clone());
+            Some(LoadedAliasInfo { groups, table })
+        }
+    } else {
+        None
+    };
+    Some((pair, alias_info))
 }
 
 /// Whether the comments at the start of `bytes` are separated from the first node by a blank line,
@@ -4343,84 +4382,6 @@ fn query_result_to_owned_values(
 // library (`jq::is_alias_sensitive_assign`, #1351) so the alias-identity
 // redirect's `|=` terminal rule and this file's alias-sync/presentation gates
 // read one definition.
-
-/// Walk `cursor`'s document collecting, for every anchor with at least one
-/// alias, its definition path and the path of every alias that resolves to
-/// it (#711). Paths are plain `String`/`i64` key sequences -- the same shape
-/// `sync_aliased_paths` (and jq's own `getpath`/`setpath`) use -- so they
-/// line up with coordinates in the `OwnedValue` tree `to_owned` builds from
-/// this same document.
-///
-/// Mirrors `to_owned_with_comments`'s recursion, including its treatment of
-/// merge keys (`<<: *base`): `Mapping` walks `as_object_rendered()`
-/// (`MergeView::Rendering`) so every alias path — including a nested merge's
-/// copied `"<<"` alias (e.g. `mid: &mid {<<: *base}` merged into
-/// `a[0]: {<<: *mid}`) — lines up with coordinates in `OwnedValue` (#8503).
-fn collect_alias_groups<W: AsRef<[u64]> + Clone>(
-    cursor: YamlCursor<'_, W>,
-) -> Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> {
-    let mut defs: IndexMap<String, Vec<OwnedValue>> = IndexMap::new();
-    let mut aliases: IndexMap<String, Vec<Vec<OwnedValue>>> = IndexMap::new();
-    let mut path = Vec::new();
-    walk_alias_groups(cursor, &mut path, &mut defs, &mut aliases);
-    defs.into_iter()
-        .filter_map(|(name, def_path)| Some((def_path, aliases.swap_remove(&name)?)))
-        .collect()
-}
-
-fn walk_alias_groups<W: AsRef<[u64]> + Clone>(
-    cursor: YamlCursor<'_, W>,
-    path: &mut Vec<OwnedValue>,
-    defs: &mut IndexMap<String, Vec<OwnedValue>>,
-    aliases: &mut IndexMap<String, Vec<Vec<OwnedValue>>>,
-) {
-    // `anchor()` returns `None` for alias nodes, so an alias is never
-    // mistaken for its own definition here.
-    if let Some(name) = cursor.anchor() {
-        defs.insert(name.to_string(), path.clone());
-    }
-    match cursor.value() {
-        val @ YamlValue::Mapping(_) => {
-            // Walk the rendered view (`MergeView::Rendering`), matching `OwnedValue` so a
-            // nested merge's copied `"<<"` alias (e.g. `mid: &mid {<<: *base}` merged into
-            // `a[0]: {<<: *mid}`) stays synced when `&base` is mutated (#8503).
-            if let Some(fields) = val.as_object_rendered() {
-                for field in fields {
-                    path.push(OwnedValue::String(
-                        field.key().key_string().into_owned().into(),
-                    ));
-                    walk_alias_groups(field.value_cursor(), path, defs, aliases);
-                    path.pop();
-                }
-            }
-        }
-        YamlValue::Sequence(elements) => {
-            let mut idx = 0i64;
-            let mut rest = elements;
-            // `uncons_resolved_cursor`, not `uncons_cursor`: a bare `-`
-            // item's own anchor (if any) sits on the deferred value's line,
-            // not the wrapper's, and this function's own `cursor.anchor()`
-            // check above doesn't resolve through the wrapper itself (see
-            // `YamlCursor::anchor`'s doc comment) — an unresolved cursor
-            // here would silently miss the anchor and break alias-sync
-            // bookkeeping for a bare-dash-deferred anchored value (#835).
-            while let Some((elem_cursor, next_rest)) = rest.uncons_resolved_cursor() {
-                path.push(OwnedValue::Int(idx));
-                walk_alias_groups(elem_cursor, path, defs, aliases);
-                path.pop();
-                idx += 1;
-                rest = next_rest;
-            }
-        }
-        YamlValue::Alias { anchor_name, .. } => {
-            aliases
-                .entry(anchor_name.to_string())
-                .or_default()
-                .push(path.clone());
-        }
-        _ => {}
-    }
-}
 
 /// One step of a *statically resolvable* write path (#870).
 ///
@@ -10762,6 +10723,16 @@ fn holds_alias_mark(node: &CommentTree) -> bool {
         }
 }
 
+/// Whether `node` or anything under it carries a recorded `<<: *anchor` merge (#8721, #8281).
+fn holds_merge_record(node: &CommentTree) -> bool {
+    node.meta().merge_record().is_some()
+        || match node {
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+            CommentTree::Array(_, items) => items.iter().any(holds_merge_record),
+            CommentTree::Object(_, fields, _) => fields.values().any(holds_merge_record),
+        }
+}
+
 /// The aliases [`scan_anchor_soundness`] found unresolvable: the path of each node whose own
 /// `*name` mark fails, and (#5469) the path of each mapping holding a key that is such an alias,
 /// with that key.
@@ -10929,7 +10900,13 @@ fn scan_anchor_soundness<'v, 'c>(
                 .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
             {
                 // #8285: a kept alias still needs an anchor emitted before it, which `-S` can undo.
-                Some(kept) => kept && declared.contains_key(name.as_str()),
+                // #8281: a loaded document now follows writes to its anchor and through its
+                // aliases, so an alias whose value agrees with its preceding declaration stays
+                // valid too.
+                Some(kept) => {
+                    matches!(declared.get(name.as_str()), Some(d) if d.identical(value))
+                        || (kept && declared.contains_key(name.as_str()))
+                }
                 None => matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
             } =>
         {
@@ -23457,6 +23434,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // What the trees a replay below read said, where it gave the result a tree with an `*alias`
     // mark (#8273).
     let mut replay_origin: Option<ReplayOrigin> = None;
+    // Whether a replay below produced a tree carrying a `<<: *anchor` merge record (#8281).
+    let mut replay_has_merge = false;
 
     // Resolve every `PATH <slot> = value` / `PATH <slot> |= filter` (#798)
     // in `expr` before evaluation begins, starting from the pristine
@@ -24057,6 +24036,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                             sources.extend(input.iter().cloned());
                             replay_origin = ReplayOrigin::new(&sources, &tree);
                         }
+                        if holds_merge_record(&tree) {
+                            replay_has_merge = true;
+                        }
                         results[0].1 = tree;
                         reconciles = true;
                     }
@@ -24394,6 +24376,14 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
             for (value, comments) in docs.iter_mut() {
                 settle(value, comments, Some(origin));
+            }
+        } else if replay_has_merge {
+            // #8281: validate recorded `<<: *anchor` merges on a replayed loaded document so sound
+            // merges fold to `!!merge <<: *anchor` even when the outer input has no aliases.
+            if let Ok(docs) = &mut docs {
+                for (value, comments) in docs.iter_mut() {
+                    settle(value, comments, None);
+                }
             }
         }
     }

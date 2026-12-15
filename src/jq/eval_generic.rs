@@ -21034,6 +21034,8 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     optional: bool,
 ) -> GenericResult<V> {
+    #[cfg(feature = "std")]
+    let mut alias_pipe_guard = crate::jq::eval::alias_identity::PipeGuard::new();
     for (j, expr) in stages.iter().enumerate() {
         // #7337: see `fold_pipe_stages_sink`. The stages, which hold a `?//` bind, run as one pipe
         // over each value in hand, so a later stage's error retries the bind's next alternative.
@@ -21151,6 +21153,33 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 Err(other) => other,
             };
         }
+        #[cfg(feature = "std")]
+        let alias_has_more = j + 1 < stages.len();
+        #[cfg(feature = "std")]
+        let alias_pre_doc = (S::TAG == EvalTag::Yq
+            && alias_has_more
+            && crate::jq::eval::alias_identity::active()
+            && !crate::jq::eval::alias_identity::stage_keeps_alias_root(expr)
+            && crate::jq::eval::alias_identity::is_static_nav_stage(expr))
+        .then(|| match &current {
+            GenericResult::Owned(o) => Some(o.clone()),
+            // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `expr` runs.
+            GenericResult::One(v) => to_owned::<S, _>(v).ok(),
+            // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `expr` runs.
+            GenericResult::OneCursor(c) => to_owned_cursor::<S, _>(c).ok(),
+            _ => None,
+        })
+        .flatten();
+        #[cfg(feature = "std")]
+        let loaded_capture = crate::jq::eval::alias_identity::LoadStageCapture::enter(
+            S::TAG == EvalTag::Yq
+                && crate::jq::eval::alias_identity::stage_may_yield_loaded(expr)
+                && (crate::jq::eval::alias_identity::accepting_loaded()
+                    || (alias_has_more
+                        && crate::jq::eval::alias_identity::stages_may_write_alias(
+                            &stages[j + 1..],
+                        ))),
+        );
         current = match current {
             // The previous stage produced `vs` before terminating in
             // `outer_control` (#400, #494): pipe that prefix through
@@ -21358,6 +21387,27 @@ fn fold_pipe_stages<S: EvalSemantics, V: DocumentValue>(
             GenericResult::Break(label) => return GenericResult::Break(label),
             GenericResult::Halt(code) => return GenericResult::Halt(code),
         };
+        #[cfg(feature = "std")]
+        {
+            let loaded_table = loaded_capture.finish();
+            if S::TAG == EvalTag::Yq {
+                if alias_has_more {
+                    crate::jq::eval::alias_identity::apply_stage_transition(
+                        &mut alias_pipe_guard,
+                        loaded_table,
+                        expr,
+                        alias_pre_doc.as_ref(),
+                    );
+                } else {
+                    crate::jq::eval::alias_identity::republish_loaded(loaded_table);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && alias_pipe_guard.transitioned() {
+        crate::jq::eval::alias_identity::publish_current_if_accepting_empty();
     }
 
     current
@@ -24179,7 +24229,53 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     if exprs.len() > 1 && cursor.is_some() && descent_collects_cursors::<S>(&exprs[0]) {
         return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
     }
+    #[cfg(feature = "std")]
+    let alias_pre_doc = (S::TAG == EvalTag::Yq
+        && exprs.len() > 1
+        && crate::jq::eval::alias_identity::active()
+        && !crate::jq::eval::alias_identity::stage_keeps_alias_root(&exprs[0])
+        && crate::jq::eval::alias_identity::is_static_nav_stage(&exprs[0]))
+    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `exprs[0]` runs.
+    .then(|| to_owned_with_cursor::<_, S>(&value, cursor).ok())
+    .flatten();
+    #[cfg(feature = "std")]
+    let loaded_capture = crate::jq::eval::alias_identity::LoadStageCapture::enter(
+        S::TAG == EvalTag::Yq
+            && crate::jq::eval::alias_identity::stage_may_yield_loaded(&exprs[0])
+            && (crate::jq::eval::alias_identity::accepting_loaded()
+                || (exprs.len() > 1
+                    && crate::jq::eval::alias_identity::stages_may_write_alias(&exprs[1..]))),
+    );
     let current = eval_single::<S, _>(&exprs[0], value, optional, cursor);
+    #[cfg(feature = "std")]
+    let loaded_table = loaded_capture.finish();
+    if exprs.len() == 1 {
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq {
+            crate::jq::eval::alias_identity::republish_loaded(loaded_table);
+        }
+        return current;
+    }
+    #[cfg(feature = "std")]
+    let loaded_alias_guard = if S::TAG == EvalTag::Yq {
+        crate::jq::eval::alias_identity::transition_after_stage(
+            loaded_table,
+            &exprs[0],
+            alias_pre_doc.as_ref(),
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "std")]
+    {
+        let out = fold_pipe_stages::<S, V>(current, &exprs[1..], optional);
+        if S::TAG == EvalTag::Yq && loaded_alias_guard.is_some() {
+            crate::jq::eval::alias_identity::publish_current_if_accepting_empty();
+        }
+        drop(loaded_alias_guard);
+        out
+    }
+    #[cfg(not(feature = "std"))]
     fold_pipe_stages::<S, V>(current, &exprs[1..], optional)
 }
 
@@ -25502,6 +25598,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
 
         Expr::Array(inner) => {
+            #[cfg(feature = "std")]
+            let _suppress_loaded = (S::TAG == EvalTag::Yq)
+                .then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
             // #8119: a `with_dtf` scope inside the collect is not declined by a reader outside it.
             let _scopes = ScopesDeclined::lift::<S>();
             // A failure after a `?//` (a label break, a try escape, an
@@ -25713,9 +25812,15 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // built.
         // #7859: an operand with an effect is read as each object is built, as `eval.rs` builds it.
         Expr::Object(entries) if crate::jq::eval::object_runs_depth_first::<S>(entries) => {
+            #[cfg(feature = "std")]
+            let _suppress_loaded = (S::TAG == EvalTag::Yq)
+                .then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
         Expr::Object(entries) => {
+            #[cfg(feature = "std")]
+            let _suppress_loaded = (S::TAG == EvalTag::Yq)
+                .then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
             object_construction_generic::<S, V>(entries, value, optional, cursor)
         }
 
@@ -26718,6 +26823,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             })
         }
         Expr::Object(entries) => {
+            #[cfg(feature = "std")]
+            let _suppress_loaded = (S::TAG == EvalTag::Yq)
+                .then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
             object_construction_sink_generic::<S, V>(entries, value, optional, cursor, sink)
         }
         // Ungated since #2626. This arm bridged an operand that reads no
@@ -28063,6 +28171,9 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
+    #[cfg(feature = "std")]
+    let _suppress_loaded =
+        (S::TAG == EvalTag::Yq).then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
     if S::TAG == EvalTag::Jq {
         if let Some(flow) =
             try_direct_arith_sink_jq::<S, V>(op, left, right, cursor, optional, sink)
@@ -28867,6 +28978,10 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
         };
         let _branch_scope = alias_scope.enter_body();
         let _branch_origin = outer_origin.enter();
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq {
+            crate::jq::eval::alias_identity::clear_pending_loaded();
+        }
         let branch = if truthy { then_branch } else { else_branch };
         match eval_each_generic::<S, V>(branch, value.clone(), optional, cursor, sink) {
             Flow::Exhausted => Demand::Continue,
@@ -29976,6 +30091,10 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
         &defer,
         |bound| {
             let _body_alias = alias_scope.enter_body();
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                crate::jq::eval::alias_identity::clear_pending_loaded();
+            }
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
@@ -30410,6 +30529,10 @@ fn each_as_pattern_generic<S: EvalSemantics, V: DocumentValue>(
         cursor,
         |bound_val, origin| {
             let _body_alias = alias_scope.enter_body();
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                crate::jq::eval::alias_identity::clear_pending_loaded();
+            }
             // A source that names no node of this document (an owned value,
             // a constructed one, another document) binds by value alone.
             let source = cursor
@@ -33172,11 +33295,40 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
             || int_keys_iterate.is_some()
             || int_keys_comma.is_some()))
     .then(crate::jq::eval::int_mapping_keys::take_snapshot);
+    #[cfg(feature = "std")]
+    let alias_pre_doc = (S::TAG == EvalTag::Yq
+        && crate::jq::eval::alias_identity::active()
+        && !crate::jq::eval::alias_identity::stage_keeps_alias_root(first)
+        && crate::jq::eval::alias_identity::is_static_nav_stage(first))
+    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `first` runs.
+    .then(|| to_owned_with_cursor::<_, S>(&value, cursor).ok())
+    .flatten();
+    #[cfg(feature = "std")]
+    let loaded_capture = crate::jq::eval::alias_identity::LoadStageCapture::enter(
+        S::TAG == EvalTag::Yq
+            && crate::jq::eval::alias_identity::stage_may_yield_loaded(first)
+            && (crate::jq::eval::alias_identity::accepting_loaded()
+                || crate::jq::eval::alias_identity::stages_may_write_alias(rest.stages())),
+    );
     let upstream = {
         let mut item_idx = 0usize;
         let mut driver = forward_budget(outer_budget, |item: GenericItem<V>| -> Demand {
             let idx = item_idx;
             item_idx += 1;
+            #[cfg(feature = "std")]
+            let (loaded_table, _capture_pause) = loaded_capture.pause_for_downstream();
+            #[cfg(feature = "std")]
+            let loaded_alias_guard = if S::TAG == EvalTag::Yq {
+                crate::jq::eval::alias_identity::transition_after_stage(
+                    loaded_table,
+                    first,
+                    alias_pre_doc.as_ref(),
+                )
+            } else {
+                None
+            };
+            #[cfg(feature = "std")]
+            let export_loaded = S::TAG == EvalTag::Yq && loaded_alias_guard.is_some();
             // #8726: when `first` produces an owned/lazy value or a re-indexed JSON cursor (not a
             // self-describing YAML cursor), transition `int_mapping_keys` past `first` so
             // constructed literals (`{"0": 1}`, `{0: 1}`, `[., {"0": 2}]`) and navigated owned
@@ -33275,17 +33427,24 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 let flow = {
                     let mut forcing = WithBudget {
                         budget: outer_budget,
-                        f: |inner: GenericItem<V>| match inner {
-                            lazy @ GenericItem::LazySeq(_) => {
-                                match generic_item_into_owned::<V, S>(lazy) {
-                                    Ok(owned) => sink.push(GenericItem::Owned(owned)),
-                                    Err(control) => {
-                                        forced = Some(control);
-                                        Demand::Stop
+                        f: |inner: GenericItem<V>| {
+                            #[cfg(feature = "std")]
+                            if export_loaded {
+                                crate::jq::eval::alias_identity::publish_current_if_accepting_empty(
+                                );
+                            }
+                            match inner {
+                                lazy @ GenericItem::LazySeq(_) => {
+                                    match generic_item_into_owned::<V, S>(lazy) {
+                                        Ok(owned) => sink.push(GenericItem::Owned(owned)),
+                                        Err(control) => {
+                                            forced = Some(control);
+                                            Demand::Stop
+                                        }
                                     }
                                 }
+                                other => sink.push(other),
                             }
-                            other => sink.push(other),
                         },
                     };
                     run(item, &mut forcing)
@@ -33295,6 +33454,20 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     None => flow,
                 }
             } else {
+                #[cfg(feature = "std")]
+                if export_loaded {
+                    let mut exporting = WithBudget {
+                        budget: outer_budget,
+                        f: |inner: GenericItem<V>| {
+                            crate::jq::eval::alias_identity::publish_current_if_accepting_empty();
+                            sink.push(inner)
+                        },
+                    };
+                    run(item, &mut exporting)
+                } else {
+                    run(item, &mut *sink)
+                }
+                #[cfg(not(feature = "std"))]
                 run(item, &mut *sink)
             };
             match flow {
@@ -33308,6 +33481,8 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         });
         eval_each_generic::<S, V>(first, value, optional, cursor, &mut driver)
     };
+    #[cfg(feature = "std")]
+    drop(loaded_capture);
 
     crate::jq::eval::pipe_terminal_after_retry(
         upstream,
@@ -33439,6 +33614,10 @@ struct YqContextItem<V: DocumentValue> {
     /// `eval_yq_context_pipe` (`Union`, `Collect`, `Binary`, `BuiltOnce`, #8726). `None` inherits
     /// the ambient table (or the item's own YAML cursor when `node` is a YAML cursor).
     int_keys: Option<crate::jq::eval::int_mapping_keys::Snapshot>,
+    /// Per-item loaded-document `AliasTable` transition carried through `eval_yq_context_pipe`
+    /// (`(load(f1), load(f2)) | .c.d = 2`, #8281).
+    #[cfg(feature = "std")]
+    alias_table: crate::jq::eval::alias_identity::LoadedTable,
 }
 
 impl<V: DocumentValue> YqContextItem<V> {
@@ -33448,6 +33627,8 @@ impl<V: DocumentValue> YqContextItem<V> {
             tag,
             bind_slot_detached: false,
             int_keys: None,
+            #[cfg(feature = "std")]
+            alias_table: crate::jq::eval::alias_identity::LoadedTable::None,
         }
     }
 
@@ -34567,6 +34748,13 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     }
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     let mut stray: Option<Control> = None;
+    #[cfg(feature = "std")]
+    let loaded_capture = crate::jq::eval::alias_identity::LoadStageCapture::enter(
+        S::TAG == EvalTag::Yq
+            && stages
+                .iter()
+                .any(crate::jq::eval::alias_identity::stage_may_yield_loaded),
+    );
     let flow =
         eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, &mut |item: GenericItem<
             V,
@@ -34604,6 +34792,15 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 None => yq_context_item::<_, S>(item, tag),
             };
             match entry {
+                #[cfg(feature = "std")]
+                Ok(mut entry) => {
+                    if S::TAG == EvalTag::Yq && loaded_capture.is_active() {
+                        entry.alias_table = loaded_capture.take_loaded();
+                    }
+                    out.push(entry);
+                    Demand::Continue
+                }
+                #[cfg(not(feature = "std"))]
                 Ok(entry) => {
                     out.push(entry);
                     Demand::Continue
@@ -34611,6 +34808,8 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 Err(control) => stop_with_escape(&mut stray, control),
             }
         });
+    #[cfg(feature = "std")]
+    drop(loaded_capture);
     match (stray, flow) {
         (Some(control), _) | (None, Flow::Escaped(control)) => Err(control),
         // This sink only ever says `Stop` on the `stray` path handled above,
@@ -35863,6 +36062,8 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     .int_keys
                     .as_ref()
                     .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
+                #[cfg(feature = "std")]
+                let _item_alias = item.alias_table.enter_guard();
                 run_yq_stages_over_item_cached::<S, V>(
                     active_rest,
                     item,
@@ -36115,6 +36316,26 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                                 }
                             }
                         }
+                        #[cfg(feature = "std")]
+                        if S::TAG == EvalTag::Yq
+                            && crate::jq::eval::alias_identity::stage_keeps_alias_root(branch)
+                        {
+                            if let [only] = context.as_slice() {
+                                if !matches!(
+                                    only.alias_table,
+                                    crate::jq::eval::alias_identity::LoadedTable::None
+                                ) {
+                                    for item in &mut branch_items {
+                                        if matches!(
+                                            item.alias_table,
+                                            crate::jq::eval::alias_identity::LoadedTable::None
+                                        ) {
+                                            item.alias_table = only.alias_table.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         united.extend(branch_items);
                     }
                     Err(control) => return Flow::Escaped(control),
@@ -36140,7 +36361,13 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 },
                 _ => None,
             };
-            match collect_together::<S, V>(&stages[at], &context, optional, cur) {
+            let collected = {
+                #[cfg(feature = "std")]
+                let _suppress_loaded = (S::TAG == EvalTag::Yq)
+                    .then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
+                collect_together::<S, V>(&stages[at], &context, optional, cur)
+            };
+            match collected {
                 Ok(mut item) => {
                     if S::TAG == EvalTag::Yq {
                         if matches!(
@@ -36148,6 +36375,11 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                             YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
                         ) {
                             item.bind_slot_detached = true;
+                            #[cfg(feature = "std")]
+                            if crate::jq::eval::alias_identity::active() {
+                                item.alias_table =
+                                    crate::jq::eval::alias_identity::LoadedTable::Cleared;
+                            }
                         }
                         if int_keys_active
                             && matches!(
@@ -36168,27 +36400,42 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 Err(flow) => return flow,
             }
         }
-        YqListStage::Binary => match cross_together::<S, V>(&stages[at], &context, optional, cur) {
-            Ok(mut items) => {
-                if S::TAG == EvalTag::Yq {
-                    let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
-                        .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
-                    for item in &mut items {
-                        if matches!(
-                            item.node,
-                            YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
-                        ) {
-                            item.bind_slot_detached = true;
-                            if let Some(ref empty) = empty_int {
-                                item.int_keys = Some(empty.clone());
+        YqListStage::Binary => {
+            let crossed = {
+                #[cfg(feature = "std")]
+                let _suppress_loaded = (S::TAG == EvalTag::Yq)
+                    .then(crate::jq::eval::alias_identity::SuppressLoaded::enter);
+                cross_together::<S, V>(&stages[at], &context, optional, cur)
+            };
+            match crossed {
+                Ok(mut items) => {
+                    if S::TAG == EvalTag::Yq {
+                        let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
+                            .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
+                        #[cfg(feature = "std")]
+                        let clear_alias = crate::jq::eval::alias_identity::active();
+                        for item in &mut items {
+                            if matches!(
+                                item.node,
+                                YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                            ) {
+                                item.bind_slot_detached = true;
+                                if let Some(ref empty) = empty_int {
+                                    item.int_keys = Some(empty.clone());
+                                }
+                                #[cfg(feature = "std")]
+                                if clear_alias {
+                                    item.alias_table =
+                                        crate::jq::eval::alias_identity::LoadedTable::Cleared;
+                                }
                             }
                         }
                     }
+                    items
                 }
-                items
+                Err(flow) => return flow,
             }
-            Err(flow) => return flow,
-        },
+        }
         YqListStage::Fold => match fold_together::<S, V>(&stages[at], &context, optional, cur) {
             Ok(items) => items,
             Err(flow) => return flow,

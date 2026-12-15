@@ -2061,7 +2061,27 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
 }
 
 pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    trace_at_depth(expr, input, 0)
+    trace_at_depth(expr, input, &[], 0)
+}
+
+/// Literal file name of a `load("f.yaml")` stage (unwrapping parentheses), for replaying writes
+/// with the loaded file's alias identity (#8281).
+fn literal_load_document_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Paren(inner) => literal_load_document_name(inner),
+        Expr::Builtin(Builtin::Load(file, LoadKind::Document)) => match &**file {
+            Expr::Literal(Literal::String(name)) => Some(name.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unwrap_paren_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    expr
 }
 
 /// Whether `expr` is an entries operator applied to the whole document: `to_entries`, `from_entries`,
@@ -2108,16 +2128,17 @@ pub(super) fn carry_document_leading(rebuilt: &mut CommentTree, root: &CommentTr
 fn trace_at_depth(
     expr: &Expr,
     input: &ResultWithComments,
+    active_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     depth: usize,
 ) -> Option<ResultWithComments> {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None;
     }
     let (value, tree) = input;
-    let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, depth + 1);
+    let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
     match expr {
         Expr::Identity => Some(input.clone()),
-        Expr::Paren(inner) => next(inner, input),
+        Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1),
         Expr::Field(key) => Some((evaluated(expr, value)?, tree.field(key).clone())),
         Expr::Index { idx, .. } => {
             let OwnedValue::Array(items) = value else {
@@ -2146,9 +2167,45 @@ fn trace_at_depth(
         }
         Expr::Pipe(parts) => {
             let mut pair = input.clone();
-            for part in parts {
-                pair = next(part, &pair)?;
+            let mut alias_guard: Option<succinctly::jq::alias_identity::Guard> = None;
+            let mut loaded_groups: Option<Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>> = None;
+            for (i, part) in parts.iter().enumerate() {
+                let has_more = i + 1 < parts.len();
+                if has_more {
+                    if let Some(name) = literal_load_document_name(part) {
+                        let (loaded_pair, alias_info) =
+                            super::load_document_pair_with_aliases(name, true)?;
+                        pair = loaded_pair;
+                        // Drop any prior guard before installing the new one so drop order
+                        // restores the outer state rather than clobbering the newly entered table.
+                        alias_guard = None;
+                        match alias_info {
+                            Some(info) => {
+                                loaded_groups = Some(info.groups);
+                                alias_guard =
+                                    Some(succinctly::jq::alias_identity::enter(info.table));
+                            }
+                            None => {
+                                loaded_groups = None;
+                                alias_guard = Some(succinctly::jq::alias_identity::enter_cleared());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let groups = loaded_groups.as_deref().unwrap_or(active_groups);
+                pair = trace_at_depth(part, &pair, groups, depth + 1)?;
+                if has_more
+                    && !matches!(
+                        unwrap_paren_expr(part),
+                        Expr::Identity | Expr::Assign { .. } | Expr::Update { .. }
+                    )
+                {
+                    loaded_groups = None;
+                    alias_guard = None;
+                }
             }
+            drop(alias_guard);
             // #6674: yq keeps a mapping's head comment across `to_entries | from_entries` with
             // nothing between the two, where a `map` between them builds a new sequence and drops it.
             if matches!(
@@ -2579,7 +2636,11 @@ fn trace_at_depth(
         }
         Expr::Assign { .. } | Expr::Update { .. } => {
             let result = evaluated(expr, value)?;
-            let targets = collect_write_targets(expr, Some(value))?;
+            let targets = if active_groups.is_empty() {
+                collect_write_targets(expr, Some(value))?
+            } else {
+                super::collect_write_targets_with_aliases(expr, Some(value), active_groups)?
+            };
             let meta = reconcile_presentation(value, tree, &result, &targets);
             Some((result, meta))
         }

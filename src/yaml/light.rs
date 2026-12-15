@@ -8704,6 +8704,76 @@ pub fn holds_spelled_scalars<W: AsRef<[u64]> + Clone>(
     (bools, nulls)
 }
 
+/// Collects `(anchor_def_path, [alias_paths...])` for every anchor in the document `cursor` roots
+/// that has at least one alias, in declaration order (#8281).
+///
+/// Mirrors `to_owned_with_comments`'s recursion, including `as_object_rendered()` for `<<` merge
+/// keys (#8503) and `uncons_resolved_cursor()` for bare-dash deferred sequence items (#835).
+/// Tracks each declaration separately so a redeclared anchor name (`b: &a 1 / c: *a / e: &a 2 /
+/// f: *a`) pairs each alias with its own preceding declaration.
+#[allow(clippy::type_complexity)] // STYLE-0004: matches AliasTable::from_groups's established pair shape
+pub fn collect_alias_groups<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+) -> Vec<(Vec<crate::jq::OwnedValue>, Vec<Vec<crate::jq::OwnedValue>>)> {
+    use crate::jq::OwnedValue;
+
+    fn walk<W: AsRef<[u64]> + Clone>(
+        cursor: YamlCursor<'_, W>,
+        path: &mut Vec<OwnedValue>,
+        current_def: &mut BTreeMap<String, usize>,
+        groups: &mut Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>,
+    ) {
+        // `anchor()` returns `None` for alias nodes, so an alias is never mistaken for its own
+        // definition here.
+        if let Some(name) = cursor.anchor() {
+            let idx = groups.len();
+            groups.push((path.clone(), Vec::new()));
+            current_def.insert(name.to_string(), idx);
+        }
+        match cursor.value() {
+            val @ YamlValue::Mapping(_) => {
+                // Walk the rendered view (`MergeView::Rendering`), matching `OwnedValue` so a
+                // nested merge's copied `"<<"` alias stays synced when its base is mutated (#8503).
+                if let Some(fields) = val.as_object_rendered() {
+                    for field in fields {
+                        path.push(OwnedValue::String(
+                            field.key().key_string().into_owned().into(),
+                        ));
+                        walk(field.value_cursor(), path, current_def, groups);
+                        path.pop();
+                    }
+                }
+            }
+            YamlValue::Sequence(elements) => {
+                let mut idx = 0i64;
+                let mut rest = elements;
+                // `uncons_resolved_cursor`, not `uncons_cursor`, so bare-dash deferred anchored
+                // items do not miss their anchor (#835).
+                while let Some((elem_cursor, next_rest)) = rest.uncons_resolved_cursor() {
+                    path.push(OwnedValue::Int(idx));
+                    walk(elem_cursor, path, current_def, groups);
+                    path.pop();
+                    idx += 1;
+                    rest = next_rest;
+                }
+            }
+            YamlValue::Alias { anchor_name, .. } => {
+                if let Some(&group_idx) = current_def.get(anchor_name) {
+                    groups[group_idx].1.push(path.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut current_def: BTreeMap<String, usize> = BTreeMap::new();
+    let mut groups: Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> = Vec::new();
+    let mut path = Vec::new();
+    walk(cursor, &mut path, &mut current_def, &mut groups);
+    groups.retain(|(_, aliases)| !aliases.is_empty());
+    groups
+}
+
 /// The members `<<` merges bring into the mappings of the document `cursor` roots, each with the
 /// position of the node a write through it lands on and the node its value is copied from (#6785).
 ///

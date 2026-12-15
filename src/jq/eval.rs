@@ -2393,7 +2393,8 @@ pub(crate) struct DeleteRemovals {
 #[cfg(feature = "std")]
 pub mod alias_identity {
     use super::{
-        array_slot, index_component_value, yq_field_name_as_index, yq_scalar_text, YqSemantics,
+        any_subexpr, array_slot, index_component_value, unwrap_paren, yq_field_name_as_index,
+        yq_scalar_text, Builtin, LoadKind, YqSemantics,
     };
     use super::{
         assert_value_tree_depth, existing_slot_mut, get_value_at_path, propagate_anchor_writes,
@@ -2792,6 +2793,148 @@ pub mod alias_identity {
         fn hop_bound(&self) -> usize {
             self.alias_count + self.merged.len() + 1
         }
+
+        /// Restricts this table to the subtree rooted at `prefix` (following aliases along
+        /// `prefix`), returning `None` when no tracked alias groups or merged members remain under
+        /// it (#8281).
+        fn descend_prefix(&self, prefix: &[OwnedValue]) -> Option<Self> {
+            fn strip_prefix(path: &[OwnedValue], prefix: &[OwnedValue]) -> Option<Vec<OwnedValue>> {
+                if path.len() < prefix.len() {
+                    return None;
+                }
+                if !path.iter().zip(prefix).all(|(step, p)| step.identical(p)) {
+                    return None;
+                }
+                Some(path[prefix.len()..].to_vec())
+            }
+
+            let mut resolved = prefix.to_vec();
+            for _ in 0..self.hop_bound() {
+                let mut redirected = None;
+                for cut in 1..=resolved.len() {
+                    if let Some(def) = self.anchor_for(&resolved[..cut]) {
+                        let mut next = vec_with_capacity(def.len() + resolved.len() - cut);
+                        next.extend_from_slice(def);
+                        next.extend_from_slice(&resolved[cut..]);
+                        redirected = Some(next);
+                        break;
+                    }
+                }
+                match redirected {
+                    Some(next) => resolved = next,
+                    None => break,
+                }
+            }
+
+            let mut new_groups = Vec::new();
+            for (def, aliases) in &self.groups {
+                let Some(new_def) = strip_prefix(def, &resolved) else {
+                    continue;
+                };
+                let new_aliases: Vec<Vec<OwnedValue>> = aliases
+                    .iter()
+                    .filter_map(|alias| strip_prefix(alias, &resolved))
+                    .collect();
+                if !new_aliases.is_empty() {
+                    new_groups.push((new_def, new_aliases));
+                }
+            }
+
+            let mut new_merged = Vec::new();
+            for m in &self.merged {
+                let Some(member) = strip_prefix(&m.member, &resolved) else {
+                    continue;
+                };
+                let Some(write_home) = strip_prefix(&m.write_home, &resolved) else {
+                    continue;
+                };
+                let Some(render_home) = strip_prefix(&m.render_home, &resolved) else {
+                    continue;
+                };
+                let fallbacks: Vec<Vec<OwnedValue>> = m
+                    .fallbacks
+                    .iter()
+                    .filter_map(|fb| strip_prefix(fb, &resolved))
+                    .collect();
+                new_merged.push(MergedMember {
+                    member,
+                    write_home,
+                    render_home,
+                    fallbacks,
+                });
+            }
+
+            let mut new_mappings = Vec::new();
+            for mm in &self.merged_mappings {
+                let Some(mapping) = strip_prefix(&mm.mapping, &resolved) else {
+                    continue;
+                };
+                let mut slots = vec_with_capacity(mm.slots.len());
+                for slot in &mm.slots {
+                    match slot {
+                        MergedSlot::Own(k) => slots.push(MergedSlot::Own(k.clone())),
+                        MergedSlot::Merge(sources) => {
+                            let new_sources = sources
+                                .iter()
+                                .map(|src| MergedSource {
+                                    path: src
+                                        .path
+                                        .as_deref()
+                                        .and_then(|p| strip_prefix(p, &resolved)),
+                                    keys: src.keys.clone(),
+                                })
+                                .collect();
+                            slots.push(MergedSlot::Merge(new_sources));
+                        }
+                    }
+                }
+                new_mappings.push(MergedMapping {
+                    mapping,
+                    slots,
+                    spec_mode: mm.spec_mode,
+                });
+            }
+
+            if new_groups.is_empty() && new_merged.is_empty() && new_mappings.is_empty() {
+                return None;
+            }
+            let mut table = Self::from_groups(new_groups)
+                .with_merged(new_merged)
+                .with_merged_mappings(new_mappings);
+            if let Some(pristine) = self
+                .pristine
+                .as_ref()
+                .and_then(|p| get_value_at_path(p, &resolved))
+            {
+                table.pristine = Some(pristine);
+            }
+            Some(table)
+        }
+    }
+
+    /// Alias-table transition produced by evaluating a pipe stage that loaded or decoded a YAML
+    /// document (`load`, `env`, `from_yaml`) or a nested pipe returning one (#8281).
+    #[derive(Clone)]
+    pub(crate) enum LoadedTable {
+        /// The stage did not load a fresh document.
+        None,
+        /// The stage loaded a single YAML document with aliases or merge keys.
+        Table(Rc<AliasTable>),
+        /// The stage loaded a document without aliases (or multi-doc / JSON / non-YAML);
+        /// clear any inherited table for downstream stages.
+        Cleared,
+    }
+
+    impl LoadedTable {
+        /// Installs this table transition until the returned [`Guard`] drops.
+        #[inline(always)]
+        pub(crate) fn enter_guard(&self) -> Option<Guard> {
+            match self {
+                Self::None => None,
+                Self::Table(table) => Some(enter_rc(Rc::clone(table))),
+                Self::Cleared => Some(enter_cleared()),
+            }
+        }
     }
 
     thread_local! {
@@ -2806,6 +2949,11 @@ pub mod alias_identity {
         static NO_SLICE_COLLAPSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many update bodies are running with a path of their own (see [`enter_update_body`]).
         static BODY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Depth of enclosing pipe stages waiting to adopt a loaded document's alias table (#8281).
+        static LOAD_CONSUMER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Pending loaded table handed from a stage (`load`/`env`/`from_yaml` or inner pipe) to
+        /// its enclosing pipe driver (#8281).
+        static PENDING_LOADED: RefCell<LoadedTable> = const { RefCell::new(LoadedTable::None) };
     }
 
     // STYLE-0004: outer Option tracks whether saved/recorded; inner Option holds optional active table.
@@ -2817,6 +2965,8 @@ pub mod alias_identity {
         pre_int: Option<Rc<super::int_mapping_keys::IntKeyTable>>,
         saved_source_int: Option<Option<Rc<super::int_mapping_keys::IntKeyTable>>>,
         last_body_int: Option<Option<Rc<super::int_mapping_keys::IntKeyTable>>>,
+        saved_load_depth: usize,
+        saved_pending_loaded: LoadedTable,
     }
 
     const SCOPE_INACTIVE: u32 = u32::MAX;
@@ -3001,6 +3151,39 @@ pub mod alias_identity {
                 pre_int,
                 saved_source_int: None,
                 last_body_int: None,
+                saved_load_depth: 0,
+                saved_pending_loaded: LoadedTable::None,
+            });
+            idx
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_push_isolated_slow() -> u32 {
+        let pre = TABLE.with(|t| t.borrow().clone());
+        let pre_int = super::int_mapping_keys::snapshot();
+        let saved_load_depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
+        let saved_pending_loaded = if saved_load_depth > 0 {
+            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None))
+        } else {
+            LoadedTable::None
+        };
+        if pre.is_none() && pre_int.is_none() && saved_load_depth == 0 {
+            return SCOPE_INACTIVE;
+        }
+        SCOPES.with(|s| {
+            let mut scopes = s.borrow_mut();
+            let idx = scopes.len() as u32;
+            scopes.push(ScopeFrame {
+                pre,
+                saved_source: None,
+                last_body: None,
+                pre_int,
+                saved_source_int: None,
+                last_body_int: None,
+                saved_load_depth,
+                saved_pending_loaded,
             });
             idx
         })
@@ -3077,27 +3260,40 @@ pub mod alias_identity {
     #[cold]
     #[inline(never)]
     fn scope_pop_slow(idx: u32) {
-        let (restore, restore_int) = SCOPES.with(|s| {
+        let (restore, restore_int, saved_load_depth, saved_pending_loaded) = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             debug_assert_eq!(scopes.len(), idx as usize + 1);
             let frame = scopes.pop().expect("balanced alias scope");
             (
                 frame.last_body.unwrap_or(frame.pre),
                 frame.last_body_int.unwrap_or(frame.pre_int),
+                frame.saved_load_depth,
+                frame.saved_pending_loaded,
             )
         });
         HAS_TABLE.with(|a| a.set(restore.is_some()));
         TABLE.with(|t| *t.borrow_mut() = restore);
         super::int_mapping_keys::restore(restore_int);
+        if saved_load_depth > 0 {
+            LOAD_CONSUMER_DEPTH.with(|d| d.set(saved_load_depth));
+            PENDING_LOADED.with(|p| *p.borrow_mut() = saved_pending_loaded);
+        }
     }
 
-    /// RAII guard that snapshots the active `AliasTable` and restores it on drop (#8762), so a
-    /// subexpression evaluating against `.` without replacing the outer document (assignment RHS,
-    /// dynamic LHS index, `select` predicate, `setpath`/`delpaths` arguments, `debug(msg)`) cannot
-    /// rebase or mutate the outer table. Zero-cost for `JqSemantics`.
+    /// RAII guard that snapshots the active `AliasTable` and restores it on drop (#8762), and
+    /// suppresses loaded-document table publishing (#8281), so a subexpression evaluating against
+    /// `.` without replacing the outer document (assignment RHS, dynamic LHS index, `select`
+    /// predicate, `setpath`/`delpaths` arguments, `debug(msg)`) cannot rebase, mutate, or hijack
+    /// the outer table. Zero-cost for `JqSemantics`.
     #[inline(always)]
     pub(crate) fn isolate_subexpr<S: super::EvalSemantics>() -> Scope<S> {
-        Scope::enter()
+        if S::TAG == super::EvalTag::Yq
+            && (active() || super::int_mapping_keys::has_scope() || accepting_loaded())
+        {
+            Scope(scope_push_isolated_slow(), core::marker::PhantomData)
+        } else {
+            Scope(SCOPE_INACTIVE, core::marker::PhantomData)
+        }
     }
 
     fn with_table<R>(f: impl FnOnce(&AliasTable) -> R) -> Option<R> {
@@ -3139,9 +3335,432 @@ pub mod alias_identity {
 
     /// Installs `table` for the caller's scope.
     pub fn enter(table: AliasTable) -> Guard {
-        let previous = TABLE.with(|t| t.borrow_mut().replace(Rc::new(table)));
+        enter_rc(Rc::new(table))
+    }
+
+    /// Installs a shared `AliasTable` for the caller's scope (#8281).
+    pub(crate) fn enter_rc(table: Rc<AliasTable>) -> Guard {
+        let previous = TABLE.with(|t| t.borrow_mut().replace(table));
         HAS_TABLE.with(|a| a.set(true));
         Guard(previous)
+    }
+
+    /// Clears any active `AliasTable` for the caller's scope, restoring the previous one on drop
+    /// (#8281).
+    pub fn enter_cleared() -> Guard {
+        let previous = TABLE.with(|t| t.borrow_mut().take());
+        HAS_TABLE.with(|a| a.set(false));
+        Guard(previous)
+    }
+
+    /// Whether an enclosing pipe stage is ready to adopt a freshly loaded YAML document's
+    /// `AliasTable` (#8281).
+    #[inline(always)]
+    pub(crate) fn accepting_loaded() -> bool {
+        LOAD_CONSUMER_DEPTH.with(std::cell::Cell::get) > 0
+    }
+
+    /// Clears any pending loaded table published by a discarded sub-evaluation (#8281).
+    #[inline(always)]
+    pub(crate) fn clear_pending_loaded() {
+        if accepting_loaded() {
+            PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::None);
+        }
+    }
+
+    /// Records the alias identity of a freshly loaded single-document YAML cursor when an
+    /// enclosing pipe is waiting to adopt it (#8281).
+    pub(crate) fn publish_loaded_cursor<W: AsRef<[u64]> + Clone>(
+        cursor: crate::yaml::YamlCursor<'_, W>,
+        pristine: &OwnedValue,
+    ) {
+        if !accepting_loaded() {
+            return;
+        }
+        if !cursor.index().has_aliases() {
+            PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::Cleared);
+            return;
+        }
+        let groups = crate::yaml::collect_alias_groups(cursor);
+        let (merged, merged_mappings) = crate::yaml::collect_merge_info(cursor);
+        let next = if groups.is_empty() && merged.is_empty() && merged_mappings.is_empty() {
+            LoadedTable::Cleared
+        } else {
+            LoadedTable::Table(Rc::new(
+                AliasTable::from_groups(groups)
+                    .with_merged(merged)
+                    .with_merged_mappings(merged_mappings)
+                    .with_pristine(pristine.clone()),
+            ))
+        };
+        PENDING_LOADED.with(|p| *p.borrow_mut() = next);
+    }
+
+    /// Marks that a loaded/decoded stage produced a document with no YAML alias identity (e.g.
+    /// multi-document YAML, JSON, `load_str`, `load_props`, `load_xml`, `load_base64`) so any
+    /// inherited alias table is cleared for downstream stages (#8281).
+    #[inline(always)]
+    pub(crate) fn publish_loaded_cleared() {
+        if accepting_loaded() {
+            PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::Cleared);
+        }
+    }
+
+    /// Re-publishes `loaded` to an outer waiting pipe when a stage finishes without consuming it
+    /// (#8281).
+    #[inline(always)]
+    pub(crate) fn republish_loaded(loaded: LoadedTable) {
+        if accepting_loaded() && !matches!(loaded, LoadedTable::None) {
+            PENDING_LOADED.with(|p| *p.borrow_mut() = loaded);
+        }
+    }
+
+    /// Exports the currently installed `TABLE` to an enclosing waiting pipe if that pipe has not
+    /// already received a newer loaded table (#8281).
+    #[inline(always)]
+    pub(crate) fn publish_current_if_accepting_empty() {
+        if !accepting_loaded() {
+            return;
+        }
+        PENDING_LOADED.with(|p| {
+            let mut slot = p.borrow_mut();
+            if matches!(*slot, LoadedTable::None) {
+                *slot = match TABLE.with(|t| t.borrow().clone()) {
+                    Some(table) => LoadedTable::Table(table),
+                    None => LoadedTable::Cleared,
+                };
+            }
+        });
+    }
+
+    /// RAII capture for one pipe stage that may yield a freshly loaded YAML document (#8281).
+    #[must_use]
+    pub(crate) struct LoadStageCapture {
+        prev_pending: LoadedTable,
+        active: bool,
+    }
+
+    impl LoadStageCapture {
+        #[inline(always)]
+        pub(crate) fn enter(want: bool) -> Self {
+            if want {
+                LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() + 1));
+                let prev_pending = PENDING_LOADED
+                    .with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+                Self {
+                    prev_pending,
+                    active: true,
+                }
+            } else {
+                Self {
+                    prev_pending: LoadedTable::None,
+                    active: false,
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn is_active(&self) -> bool {
+            self.active
+        }
+
+        #[inline(always)]
+        pub(crate) fn take_loaded(&self) -> LoadedTable {
+            if self.active {
+                PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None))
+            } else {
+                LoadedTable::None
+            }
+        }
+
+        /// Takes the stage's published table and temporarily restores the outer
+        /// `LOAD_CONSUMER_DEPTH` while downstream stages run on one streamed item (#8281).
+        #[inline(always)]
+        pub(crate) fn pause_for_downstream(&self) -> (LoadedTable, Option<CapturePause>) {
+            if !self.active {
+                return (LoadedTable::None, None);
+            }
+            let loaded = PENDING_LOADED
+                .with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+            LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() - 1));
+            (loaded, Some(CapturePause))
+        }
+
+        #[inline(always)]
+        pub(crate) fn finish(mut self) -> LoadedTable {
+            if self.active {
+                self.active = false;
+                LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() - 1));
+                let prev = core::mem::replace(&mut self.prev_pending, LoadedTable::None);
+                PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), prev))
+            } else {
+                LoadedTable::None
+            }
+        }
+    }
+
+    impl Drop for LoadStageCapture {
+        fn drop(&mut self) {
+            if self.active {
+                self.active = false;
+                LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() - 1));
+                let prev = core::mem::replace(&mut self.prev_pending, LoadedTable::None);
+                PENDING_LOADED.with(|p| *p.borrow_mut() = prev);
+            }
+        }
+    }
+
+    /// Re-arms [`LoadStageCapture`] when a streaming pipe's downstream callback returns (#8281).
+    #[must_use]
+    pub(crate) struct CapturePause;
+
+    impl Drop for CapturePause {
+        fn drop(&mut self) {
+            LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() + 1));
+            PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::None);
+        }
+    }
+
+    /// RAII guard that temporarily suppresses `LOAD_CONSUMER_DEPTH` while evaluating a wrapped
+    /// subexpression (array/object construction, arithmetic, `load()` filename, `as` source, `if`
+    /// condition) so a nested `load(...)` cannot publish its table to an outer pipe (#8281).
+    #[must_use]
+    pub(crate) struct SuppressLoaded {
+        saved_depth: usize,
+        saved_pending: LoadedTable,
+    }
+
+    impl SuppressLoaded {
+        #[inline(always)]
+        pub(crate) fn enter() -> Option<Self> {
+            let depth = LOAD_CONSUMER_DEPTH.with(std::cell::Cell::get);
+            if depth == 0 {
+                return None;
+            }
+            LOAD_CONSUMER_DEPTH.with(|d| d.set(0));
+            let saved_pending = PENDING_LOADED
+                .with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+            Some(Self {
+                saved_depth: depth,
+                saved_pending,
+            })
+        }
+    }
+
+    impl Drop for SuppressLoaded {
+        fn drop(&mut self) {
+            LOAD_CONSUMER_DEPTH.with(|d| d.set(self.saved_depth));
+            let saved = core::mem::replace(&mut self.saved_pending, LoadedTable::None);
+            PENDING_LOADED.with(|p| *p.borrow_mut() = saved);
+        }
+    }
+
+    /// Saves the active `TABLE` once on the first transition in an iterative pipe loop and
+    /// restores it on drop, with zero heap allocation (#8281).
+    // STYLE-0004: outer Option tracks whether a transition occurred; inner Option is the saved table.
+    #[allow(clippy::option_option)]
+    #[must_use]
+    pub(crate) struct PipeGuard {
+        saved: Option<Option<Rc<AliasTable>>>,
+    }
+
+    impl PipeGuard {
+        #[inline(always)]
+        pub(crate) const fn new() -> Self {
+            Self { saved: None }
+        }
+
+        #[inline(always)]
+        pub(crate) fn transitioned(&self) -> bool {
+            self.saved.is_some()
+        }
+
+        pub(crate) fn replace(&mut self, next: Option<Rc<AliasTable>>) {
+            let has_next = next.is_some();
+            let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
+            HAS_TABLE.with(|a| a.set(has_next));
+            if self.saved.is_none() {
+                self.saved = Some(prev);
+            }
+        }
+    }
+
+    impl Drop for PipeGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if let Some(prev) = self.saved.take() {
+                HAS_TABLE.with(|a| a.set(prev.is_some()));
+                TABLE.with(|t| *t.borrow_mut() = prev);
+            }
+        }
+    }
+
+    /// Whether `stage` may return a freshly loaded YAML document directly (as opposed to wrapping
+    /// it in a constructed array/object, arithmetic, or assignment, #8281).
+    pub(crate) fn stage_may_yield_loaded(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Builtin(
+                Builtin::Load(_, LoadKind::Document) | Builtin::EnvObject(_) | Builtin::FromYaml,
+            )
+            | Expr::FuncCall { .. }
+            | Expr::DefCall { .. } => true,
+            Expr::Optional(inner) | Expr::Shared(inner) => stage_may_yield_loaded(inner),
+            Expr::Pipe(stages) | Expr::Comma(stages) => stages.iter().any(stage_may_yield_loaded),
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => stage_may_yield_loaded(then_branch) || stage_may_yield_loaded(else_branch),
+            Expr::Alternative(left, right) => {
+                stage_may_yield_loaded(left) || stage_may_yield_loaded(right)
+            }
+            Expr::Try { expr, catch } => {
+                stage_may_yield_loaded(expr) || catch.as_deref().is_some_and(stage_may_yield_loaded)
+            }
+            Expr::As { body, .. } | Expr::AsPattern { body, .. } => stage_may_yield_loaded(body),
+            Expr::FuncDef { then, .. } => stage_may_yield_loaded(then),
+            _ => false,
+        }
+    }
+
+    /// Whether `stage` preserves root coordinates of the current document, so an active
+    /// `AliasTable` stays valid for downstream stages (#8281).
+    pub(crate) fn stage_keeps_alias_root(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Identity
+            | Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::MetaAssign { .. }
+            | Expr::Builtin(
+                Builtin::Select(_)
+                | Builtin::Del(_)
+                | Builtin::DelPaths(_)
+                | Builtin::SetPath(_, _)
+                | Builtin::SortKeys(_)
+                | Builtin::Empty
+                | Builtin::Debug
+                | Builtin::DebugMsg(_),
+            ) => true,
+            Expr::Optional(inner) | Expr::Shared(inner) => stage_keeps_alias_root(inner),
+            Expr::Pipe(stages) => stages.iter().all(stage_keeps_alias_root),
+            Expr::As { body, .. } | Expr::AsPattern { body, .. } => stage_keeps_alias_root(body),
+            Expr::FuncDef { then, .. } => stage_keeps_alias_root(then),
+            Expr::Try { expr, catch } => {
+                stage_keeps_alias_root(expr)
+                    && catch.as_deref().map_or(true, stage_keeps_alias_root)
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => stage_keeps_alias_root(then_branch) && stage_keeps_alias_root(else_branch),
+            Expr::Alternative(left, right) => {
+                stage_keeps_alias_root(left) && stage_keeps_alias_root(right)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether any stage in `stages` may perform an alias-sensitive write or deletion (#8281).
+    pub(crate) fn stages_may_write_alias(stages: &[Expr]) -> bool {
+        stages.iter().any(expr_may_write_alias)
+    }
+
+    fn expr_may_write_alias(expr: &Expr) -> bool {
+        any_subexpr(expr, &mut |e| {
+            matches!(
+                e,
+                Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::CompoundAssign { .. }
+                    | Expr::AlternativeAssign { .. }
+                    | Expr::MetaAssign { .. }
+                    | Expr::FuncCall { .. }
+                    | Expr::DefCall { .. }
+                    | Expr::Builtin(
+                        Builtin::Del(_)
+                            | Builtin::DelPaths(_)
+                            | Builtin::SetPath(_, _)
+                            | Builtin::SortKeys(_)
+                    )
+            )
+        })
+    }
+
+    /// Whether `stage` is a pure static field/index navigation chain (`.m`, `.[0]`, `.m.sub`),
+    /// for descending an active `AliasTable` into a child subtree (#8281).
+    pub(crate) fn is_static_nav_stage(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Field(_) | Expr::Index { .. } => true,
+            Expr::Optional(inner) | Expr::Shared(inner) => is_static_nav_stage(inner),
+            Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_static_nav_stage),
+            _ => false,
+        }
+    }
+
+    fn descend_active_table_for_stage(
+        stage: &Expr,
+        pre_doc: Option<&OwnedValue>,
+    ) -> Option<Rc<AliasTable>> {
+        if !is_static_nav_stage(stage) {
+            return None;
+        }
+        let mut components = Vec::new();
+        push_path_components(&mut components, stage);
+        let mut steps = vec_with_capacity(components.len());
+        let mut cur_val = pre_doc.cloned();
+        for component in &components {
+            let step = resolve_step_for_container(component, cur_val.as_ref(), false)?;
+            cur_val = cur_val
+                .as_ref()
+                .and_then(|v| get_value_at_path(v, core::slice::from_ref(&step)));
+            steps.push(step);
+        }
+        with_table(|table| table.descend_prefix(&steps).map(Rc::new)).flatten()
+    }
+
+    /// Computes and installs the `AliasTable` guard for stages following `stage` (#8281).
+    pub(crate) fn transition_after_stage(
+        loaded: LoadedTable,
+        stage: &Expr,
+        pre_doc: Option<&OwnedValue>,
+    ) -> Option<Guard> {
+        match loaded {
+            LoadedTable::Table(table) => Some(enter_rc(table)),
+            LoadedTable::Cleared => Some(enter_cleared()),
+            LoadedTable::None => {
+                if !active() || stage_keeps_alias_root(stage) {
+                    return None;
+                }
+                match descend_active_table_for_stage(stage, pre_doc) {
+                    Some(sub) => Some(enter_rc(sub)),
+                    None => Some(enter_cleared()),
+                }
+            }
+        }
+    }
+
+    /// Applies the `AliasTable` transition for stages following `stage` onto an iterative
+    /// [`PipeGuard`] (#8281).
+    pub(crate) fn apply_stage_transition(
+        guard: &mut PipeGuard,
+        loaded: LoadedTable,
+        stage: &Expr,
+        pre_doc: Option<&OwnedValue>,
+    ) {
+        match loaded {
+            LoadedTable::Table(table) => guard.replace(Some(table)),
+            LoadedTable::Cleared => guard.replace(None),
+            LoadedTable::None => {
+                if !active() || stage_keeps_alias_root(stage) {
+                    return;
+                }
+                let next = descend_active_table_for_stage(stage, pre_doc);
+                guard.replace(next);
+            }
+        }
     }
 
     /// One concrete path step as the `Expr` component the write walkers take.
@@ -10729,6 +11348,8 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
+    let _suppress_loaded = (S::TAG == EvalTag::Yq).then(alias_identity::SuppressLoaded::enter);
     // #8002: in yq a collect's body is a pipe over its input like any other, so a literal or
     // `error` after a stage that matched nothing still runs once: `[.[] | select(false) | 3]` is
     // `[3]` over a computed array as over the document (#6943).
@@ -11171,6 +11792,8 @@ fn eval_object_construction_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     eval_operand: &mut ObjectSlotEvaluator<'_>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
+    let _suppress_loaded = (S::TAG == EvalTag::Yq).then(alias_identity::SuppressLoaded::enter);
     let route = yq_object_route::<S>(entries);
     if route == ObjectRoute::Union {
         return eval_object_collect::<W, S>(entries, eval_operand, optional);
@@ -14999,6 +15622,10 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         };
         let _branch_scope = alias_scope.enter_body();
         let _branch_origin = outer_origin.enter();
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq {
+            alias_identity::clear_pending_loaded();
+        }
         match eval_each::<W, S>(branch, value.clone(), optional, sink) {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
@@ -15171,6 +15798,10 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         |mut bound_val, origin| {
             bound_any = true;
             let _body_alias = alias_scope.enter_body();
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                alias_identity::clear_pending_loaded();
+            }
             // #2889 Stage B: the mirror of `each_as_generic`'s own push --
             // the binding holds this node's `OwnedValue` for the body's
             // whole dynamic extent, so registering it makes a later
@@ -15429,6 +16060,10 @@ fn each_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let alias_scope = alias_identity::Scope::<S>::enter();
     fanout_arg_each_with_origin::<W, S, _>(expr, value.clone(), optional, |bound_val, origin| {
         let _body_alias = alias_scope.enter_body();
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq {
+            alias_identity::clear_pending_loaded();
+        }
         // A source that names no node of this document (an owned value, a
         // constructed one, another document) binds by value alone.
         let source = anchor
@@ -17670,11 +18305,35 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Some(stages) => RestPipe::new(stages),
         None => RestPipe::of_tail(tail.rest()),
     };
+    #[cfg(feature = "std")]
+    let alias_pre_doc = (S::TAG == EvalTag::Yq
+        && alias_identity::active()
+        && !alias_identity::stage_keeps_alias_root(first)
+        && alias_identity::is_static_nav_stage(first))
+    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `first` runs.
+    .then(|| to_owned::<S, _>(&value).ok())
+    .flatten();
+    #[cfg(feature = "std")]
+    let loaded_capture = alias_identity::LoadStageCapture::enter(
+        S::TAG == EvalTag::Yq
+            && alias_identity::stage_may_yield_loaded(first)
+            && (alias_identity::accepting_loaded() || alias_identity::stages_may_write_alias(rest)),
+    );
     let upstream = {
         let mut item_idx = 0usize;
         let mut driver = |item: Item<'a, W>| -> Demand {
             let idx = item_idx;
             item_idx += 1;
+            #[cfg(feature = "std")]
+            let (loaded_table, _capture_pause) = loaded_capture.pause_for_downstream();
+            #[cfg(feature = "std")]
+            let loaded_alias_guard = if S::TAG == EvalTag::Yq {
+                alias_identity::transition_after_stage(loaded_table, first, alias_pre_doc.as_ref())
+            } else {
+                None
+            };
+            #[cfg(feature = "std")]
+            let export_loaded = S::TAG == EvalTag::Yq && loaded_alias_guard.is_some();
             let leave_root = yq_first_is_root && idx > 0;
             let _at_root_guard = leave_root.then(|| yq_owned_at_doc_root::enter(false));
             let _alias_target_guard =
@@ -17700,11 +18359,18 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             } else {
                 None
             };
+            let mut forward_sink = |out_item: Item<'a, W>| -> Demand {
+                #[cfg(feature = "std")]
+                if export_loaded {
+                    alias_identity::publish_current_if_accepting_empty();
+                }
+                sink(out_item)
+            };
             let flow = match item {
                 // The whole pipe needs no path context, so no suffix of it does
                 // (#5417): not walked again at each stage.
                 Item::Borrowed(v) => {
-                    eval_each_pipe::<W, S>(tail.rest(), Some(false), v, optional, &mut *sink)
+                    eval_each_pipe::<W, S>(tail.rest(), Some(false), v, optional, &mut forward_sink)
                 }
                 // Re-enters `eval_each`'s own `Expr::Pipe` arm on the
                 // reindexed owned value (same serialize-and-reindex bridge as
@@ -17717,14 +18383,14 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     match step_owned_transpose_pipe::<S>(rest_pipe.stages(), v, optional) {
                         TransposePipeStep::Declined(v) => {
                             rest_pipe.run_owned::<S>(&v, optional, Reentry::REBUILT, &mut |o| {
-                                sink(Item::Owned(o))
+                                forward_sink(Item::Owned(o))
                             })
                         }
                         TransposePipeStep::Suppressed => Flow::Exhausted,
                         TransposePipeStep::Error(error) => Flow::Escaped(Control::Error(error)),
                         TransposePipeStep::Stepped { value, remaining } => {
                             if remaining.is_empty() {
-                                match sink(Item::Owned(value)) {
+                                match forward_sink(Item::Owned(value)) {
                                     Demand::Continue => Flow::Exhausted,
                                     Demand::Stop => Flow::Stopped { pending: None },
                                 }
@@ -17733,7 +18399,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                     &value,
                                     optional,
                                     Reentry::REBUILT,
-                                    &mut |o| sink(Item::Owned(o)),
+                                    &mut |o| forward_sink(Item::Owned(o)),
                                 )
                             }
                         }
@@ -17751,6 +18417,8 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         };
         eval_each::<W, S>(first, value, optional, &mut driver)
     };
+    #[cfg(feature = "std")]
+    drop(loaded_capture);
 
     pipe_terminal_after_retry(
         upstream,
@@ -28340,6 +29008,8 @@ fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    #[cfg(feature = "std")]
+    let _suppress_loaded = (S::TAG == EvalTag::Yq).then(alias_identity::SuppressLoaded::enter);
     eval_binary_fanout::<W, S>(
         left,
         right,
@@ -30953,7 +31623,11 @@ fn eval_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     let alias_scope = alias_identity::Scope::<S>::enter();
-    let cond_result = eval_single::<W, S>(cond, value.clone(), optional);
+    let cond_result = {
+        #[cfg(feature = "std")]
+        let _suppress_loaded = (S::TAG == EvalTag::Yq).then(alias_identity::SuppressLoaded::enter);
+        eval_single::<W, S>(cond, value.clone(), optional)
+    };
     eval_fanout::<_, S>(cond_result, |truthy| {
         let _branch = alias_scope.enter_body();
         if truthy {
@@ -41362,7 +42036,17 @@ fn decode_yaml_text_with_controls<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>
         _ => root, // patchcov: coverage tolerate-line reason="unreachable: a YAML index's root is always the document sequence (#4206)"
     };
     match super::eval_generic::to_owned_yaml_cursor::<S, _>(&first) {
-        Ok(v) => QueryResult::Owned(v),
+        Ok(v) => {
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                if allow_controls {
+                    alias_identity::publish_loaded_cleared();
+                } else {
+                    alias_identity::publish_loaded_cursor(first, &v);
+                }
+            }
+            QueryResult::Owned(v)
+        }
         Err(e) => suppress_or_raise(e, optional),
     }
 }
@@ -47412,13 +48096,41 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
+    #[cfg(feature = "std")]
+    let alias_pre_doc = (S::TAG == EvalTag::Yq
+        && !rest.is_empty()
+        && alias_identity::active()
+        && !alias_identity::stage_keeps_alias_root(first)
+        && alias_identity::is_static_nav_stage(first))
+    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `first` runs.
+    .then(|| to_owned::<S, _>(&value).ok())
+    .flatten();
+    #[cfg(feature = "std")]
+    let loaded_capture = alias_identity::LoadStageCapture::enter(
+        S::TAG == EvalTag::Yq
+            && alias_identity::stage_may_yield_loaded(first)
+            && (alias_identity::accepting_loaded()
+                || (!rest.is_empty() && alias_identity::stages_may_write_alias(rest))),
+    );
 
     // Evaluate first expression
     let result = eval_single::<W, S>(first, value, optional);
+    #[cfg(feature = "std")]
+    let loaded_table = loaded_capture.finish();
 
     if rest.is_empty() {
+        #[cfg(feature = "std")]
+        if S::TAG == EvalTag::Yq {
+            alias_identity::republish_loaded(loaded_table);
+        }
         return result;
     }
+    #[cfg(feature = "std")]
+    let loaded_alias_guard = if S::TAG == EvalTag::Yq {
+        alias_identity::transition_after_stage(loaded_table, first, alias_pre_doc.as_ref())
+    } else {
+        None
+    };
 
     let track_yq = S::TAG == EvalTag::Yq && super::eval_generic::node_origin::tracking_active();
     let yq_at_root = track_yq && yq_owned_at_doc_root::active();
@@ -47464,7 +48176,9 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     };
 
     // Apply remaining expressions to the result
-    match result.materialize_cursor() {
+    #[cfg_attr(not(feature = "std"), allow(clippy::let_and_return))]
+    // STYLE-0004: std post-step runs before returning `out`
+    let out = match result.materialize_cursor() {
         QueryResult::One(v) => eval_pipe::<W, S>(rest_tail, Some(false), Some(false), v, optional),
         QueryResult::OneCursor(_) => unreachable!(),
         QueryResult::Many(values) => {
@@ -47649,7 +48363,14 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 int_keys_pre_doc.as_ref(),
             ),
         ),
+    };
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq && loaded_alias_guard.is_some() {
+        alias_identity::publish_current_if_accepting_empty();
     }
+    #[cfg(feature = "std")]
+    drop(loaded_alias_guard);
+    out
 }
 
 /// Child steps yielded by `Expr::Iterate` / `.m[]` / `map` in yq mode so `int_mapping_keys`
@@ -106467,6 +107188,8 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let source_scope = yq_as_source_scope::<S>();
     let source_outputs = |source: &Expr| {
         // Evaluate the expression to get the value to bind
+        #[cfg(feature = "std")]
+        let _suppress_loaded = (S::TAG == EvalTag::Yq).then(alias_identity::SuppressLoaded::enter);
         let bound_result = eval_single::<W, S>(source, value.clone(), optional);
 
         // Get all values from the expression. A `Partial` (#400, #494) still has
@@ -136381,8 +137104,10 @@ fn builtin_load<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return QueryResult::Error(EvalError::new(refusal));
     }
     if S::TAG == EvalTag::Yq {
-        let (names, trailing) =
-            stream_outputs::<_, S>(eval_single::<W, S>(file_expr, value, optional));
+        let (names, trailing) = {
+            let _suppress_loaded = alias_identity::SuppressLoaded::enter();
+            stream_outputs::<_, S>(eval_single::<W, S>(file_expr, value, optional))
+        };
         if let Some(control) = trailing {
             return partial(Vec::new(), control);
         }
@@ -136672,9 +137397,12 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         LoadKind::Document => {}
         // The bytes as they are, a byte-order mark included, as yq reads them.
         LoadKind::Text => {
+            if yq {
+                alias_identity::publish_loaded_cleared();
+            }
             return QueryResult::Owned(OwnedValue::from(owned_string_from_decoded_bytes::<S>(
                 file_bytes,
-            )))
+            )));
         }
         // The file read as `-p props` / `-p xml` reads it (#6998), its decode error behind `bad file`.
         LoadKind::Props | LoadKind::Xml => {
@@ -136684,7 +137412,12 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 TextCodec::FromXml
             };
             return match decode_text_codec(codec, &file_bytes) {
-                Ok(yaml) if yaml.is_empty() => QueryResult::Owned(OwnedValue::Null),
+                Ok(yaml) if yaml.is_empty() => {
+                    if yq {
+                        alias_identity::publish_loaded_cleared();
+                    }
+                    QueryResult::Owned(OwnedValue::Null)
+                }
                 Ok(yaml) => decode_yaml_text_with_controls::<W, S>(
                     String::from_utf8_lossy(&yaml).into_owned(),
                     optional,
@@ -136699,7 +137432,12 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         LoadKind::Base64 => {
             let text = OwnedValue::from(owned_string_from_decoded_bytes::<S>(file_bytes));
             return match format_base64d::<S>(&text, false) {
-                Ok(decoded) => QueryResult::Owned(OwnedValue::from(decoded)),
+                Ok(decoded) => {
+                    if yq {
+                        alias_identity::publish_loaded_cleared();
+                    }
+                    QueryResult::Owned(OwnedValue::from(decoded))
+                }
                 Err(e) => QueryResult::Error(EvalError::new(format!(
                     "failed to load {filename}: bad file '{filename}': {}",
                     e.message
@@ -136723,7 +137461,12 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // value in the loaded file must raise, not silently
         // become "".
         match to_owned::<S, _>(&cursor.value()) {
-            Ok(v) => QueryResult::Owned(v),
+            Ok(v) => {
+                if yq {
+                    alias_identity::publish_loaded_cleared();
+                }
+                QueryResult::Owned(v)
+            }
             Err(e) => suppress_or_raise(e, optional),
         }
     } else {
@@ -136747,7 +137490,11 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     crate::yaml::YamlValue::Sequence(mut docs) => {
                         // If single document, return it directly; otherwise return array
                         let mut doc_values = Vec::new();
+                        let mut first_doc_cursor = None;
                         while let Some((doc_cursor, rest)) = docs.uncons_cursor() {
+                            if first_doc_cursor.is_none() {
+                                first_doc_cursor = Some(doc_cursor.clone());
+                            }
                             let loaded =
                                 super::eval_generic::to_owned_yaml_cursor::<S, _>(&doc_cursor);
                             match loaded {
@@ -136765,8 +137512,17 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                             docs = rest;
                         }
                         if doc_values.len() == 1 {
-                            QueryResult::Owned(doc_values.into_iter().next().unwrap())
+                            let doc = doc_values.into_iter().next().unwrap();
+                            if yq {
+                                if let Some(doc_cursor) = first_doc_cursor {
+                                    alias_identity::publish_loaded_cursor(doc_cursor, &doc);
+                                }
+                            }
+                            QueryResult::Owned(doc)
                         } else {
+                            if yq {
+                                alias_identity::publish_loaded_cleared();
+                            }
                             QueryResult::Owned(OwnedValue::array_from(doc_values))
                         }
                     }
@@ -141249,7 +142005,11 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     let alias_scope = alias_identity::Scope::<S>::enter();
     // Evaluate the expression to get the value to destructure
-    let bound_result = eval_single::<W, S>(expr, value.clone(), optional);
+    let bound_result = {
+        #[cfg(feature = "std")]
+        let _suppress_loaded = (S::TAG == EvalTag::Yq).then(alias_identity::SuppressLoaded::enter);
+        eval_single::<W, S>(expr, value.clone(), optional)
+    };
 
     // A `Partial` bind expression (#400, #494) still has its produced prefix
     // destructured and run through the body below, same as `eval_as`; the

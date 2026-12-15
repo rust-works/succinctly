@@ -27,10 +27,14 @@ const FILES: &[(&str, &str)] = &[
 /// (flags, filter, input file or `-n`, stdout here and in yq). Each reads back as its `-o json` value.
 #[rustfmt::skip]
 const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
-    // The issue's rows: a write or a merge that replaces the node an alias stood on.
+    // The issue's rows: a write or a merge that replaces the node an alias stood on, plus writes to
+    // an anchor or through an alias (#8281).
     (&[], "load(\"f.yaml\") | .c = 2", None, "b: &a 1\nc: 2\n"),
     (&[], "load(\"f.yaml\") | .c |= 3", None, "b: &a 1\nc: 3\n"),
     (&["-o", "json", "-I0"], "load(\"f.yaml\") | .c = 2", None, "{\"b\":1,\"c\":2}\n"),
+    (&[], "load(\"f.yaml\") | .b = 2", None, "b: &a 2\nc: *a\n"),
+    (&[], "load(\"s.yaml\") | .[0] = 5", None, "- &i 5\n- *i\n"),
+    (&[], "load(\"g.yaml\") | .c.d = 2", None, "b: &x {d: 2}\nc: *x\n"),
     // Aliases a write leaves as they were: on a key, and after a rename.
     (&[], "load(\"k.yaml\") | .n = 1", None, "a: &v v\n*v : 2\nn: 1\n"),
     (&[], "load(\"f.yaml\") | (.b | key) = \"x\"", None, "x: &a 1\nc: *a\n"),
@@ -44,14 +48,10 @@ const SAME: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&[], ".x = load(\"f.yaml\") | .x", Some("in.yaml"), "b: &a 1\nc: *a\n"),
 ];
 
-/// (filter over `-n`, stdout here, in main and in yq). A loaded document is an owned copy, so a write
-/// to an anchor does not reach its aliases here; the alias's own node still holds what it read as, and
-/// it is kept as main and yq print it, though it reads back as the anchor's new value. yq's `+` on an
-/// alias node leaves it as it was, and so does this one.
+/// (filter over `-n`, stdout here, in main and in yq). Key aliases (`*v : 2`) do not follow writes
+/// to their anchor's value here, and yq's `+` on an alias node leaves it as it was.
 #[rustfmt::skip]
 const ANCHOR_WRITTEN: &[(&str, &str)] = &[
-    ("load(\"f.yaml\") | .b = 2", "b: &a 2\nc: *a\n"),
-    ("load(\"s.yaml\") | .[0] = 5", "- &i 5\n- *i\n"),
     ("load(\"k.yaml\") | .a = \"w\"", "a: &v w\n*v : 2\n"),
     ("load(\"t.yaml\") | .c |= . + 0", "b: &a x\nc: *a\nd: *a\n"),
 ];
@@ -77,8 +77,6 @@ type Row = (
 
 #[rustfmt::skip]
 const DIFFERENT: &[Row] = &[
-    // A write through an alias changes that node only here: its alias is dropped.
-    (&[], "load(\"g.yaml\") | .c.d = 2", None, "b: &x {d: 1}\nc:\n  d: 2\n", "b: &x {d: 2}\nc: *x\n"),
     // The loaded `&a` shadows the input's for `q`, whose alias is dropped: yq's `q: *a` reads
     // back as 1.
     (&[], ".x = load(\"f.yaml\")", Some("in.yaml"), "p: &a 9\nx:\n  b: &a 1\n  c: *a\nq: 9\n", "p: &a 9\nx:\n  b: &a 1\n  c: *a\nq: *a\n"),

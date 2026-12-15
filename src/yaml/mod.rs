@@ -465,7 +465,7 @@ pub use index::YamlIndex;
 pub use light::deeper_yaml_indent;
 #[doc(hidden)] // held by the `succinctly yq` runner; not a supported API
 pub use light::JsonResultRun;
-pub use light::{collect_merge_info, collect_merged_members};
+pub use light::{collect_alias_groups, collect_merge_info, collect_merged_members};
 pub use light::{
     format_float_with_fraction, format_float_yq, format_float_yq_yaml, format_float_yq_yaml_nested,
     stream_json_sequence, stream_yaml_sequence, yq_float_is_scientific, ChompingIndicator,
