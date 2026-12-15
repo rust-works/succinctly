@@ -7919,14 +7919,34 @@ fn del_owned_at(node: &mut OwnedValue, path: &[PathStep]) -> Option<()> {
 /// (`.zzz = 1`, `.a += 1`, `.a = {"b": 2}`) and every other kind of write (`|=`, `del()`, ...)
 /// read no source.
 fn assign_reads_tree_by_shape(expr: &Expr) -> bool {
-    collect_copy_chain(expr).is_some_and(|stages| {
-        stages.iter().any(|stage| match stage {
-            CopyStage::Assign(_, value) | CopyStage::AddSub(_, _, value) => {
-                !is_closed_literal(value)
+    fn walk(expr: &Expr, reads: &mut bool) -> bool {
+        match expr {
+            Expr::Assign { value, .. }
+            | Expr::CompoundAssign {
+                op: AssignOp::Add | AssignOp::Sub,
+                value,
+                ..
+            } => {
+                if !is_closed_literal(value) {
+                    *reads = true;
+                }
+                true
             }
-            CopyStage::Del(_) => false,
-        })
-    })
+            Expr::Builtin(Builtin::Del(inner)) => {
+                let mut steps = Vec::new();
+                static_path_steps(inner, &mut steps)
+                    && matches!(steps.last(), Some(PathStep::Key(_)))
+            }
+            Expr::Identity => true,
+            Expr::Paren(inner) | Expr::Optional(inner) | Expr::As { body: inner, .. } => {
+                walk(inner, reads)
+            }
+            Expr::Pipe(stages) => stages.iter().all(|stage| walk(stage, reads)),
+            _ => false,
+        }
+    }
+    let mut reads = false;
+    walk(expr, &mut reads) && reads
 }
 
 /// [`assert_value_tree_depth`] for every node of `value`, `depth` being the level of its root:
@@ -12888,18 +12908,57 @@ fn copy_alias_marks(src: &CommentTree, dst: &mut CommentTree) {
     }
 }
 
-/// `expr` with the value operand of its first plain assignment replaced by the static read of
-/// the node it evaluates to, when it is a computed expression that still names one existing node
-/// (#5249): `.c = (.b // 0)` and `.c = (.a | select(true))` hand `=` the node `.b`/`.a` itself, so
-/// yq copies its tag, quoting, comment and alias as it does for `.c = .b`, where the value alone
-/// would be written plain.
+/// One assignment whose right side was a variable bound to a pristine node before a later stage
+/// mutated or deleted that node (`.q as $v | .q = "new" | .d = $v`, #8742).
+struct PristineVarCopy {
+    target: Vec<MetaPathStep>,
+    source: Vec<MetaPathStep>,
+    /// Whether `target` was still untouched since the pristine document when this copy ran.
+    old_from_pristine: bool,
+}
+
+/// The result of resolving computed right sides and `as` bindings for the presentation passes.
+struct ResolvedAssignChain {
+    expr: Expr,
+    pristine_copies: Vec<PristineVarCopy>,
+}
+
+/// `expr` with computed value operands and `as` bindings resolved into static document reads for
+/// the presentation passes (#5249, #8516, #8742).
 ///
-/// Only the first assignment of a pipe, which reads the document as it came in: a later stage
-/// reads what an earlier one wrote. `None` when there is nothing to resolve, which is also the
-/// answer for an operand that is already a static read, for a construction (`[.b]`, a node of its
-/// own), for several results or several paths, and for a path that does not hold the value the
-/// operand evaluates to.
+/// Without `as`, only the first assignment of a pipe is resolved (`.c = (.b // 0)`,
+/// `.c = (.a | select(true))`), because it reads the document as it came in. When the pipeline
+/// contains one or more `as` bindings (at the start or part-way through), [`unbound_assign_chain`]
+/// walks the chain stage by stage, tracking lexical bindings and document mutations so later
+/// assignments reading bound variables or computed indices keep their source presentation too.
 fn resolve_computed_assign_value(
+    expr: &Expr,
+    root: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<ResolvedAssignChain> {
+    if has_top_level_as(expr) {
+        return unbound_assign_chain(expr, root, tree);
+    }
+    resolve_first_computed_assign_value(expr, root, tree).map(|expr| ResolvedAssignChain {
+        expr,
+        pristine_copies: Vec::new(),
+    })
+}
+
+/// Whether `expr`'s top-level pipeline contains any `as` binding (at the start, part-way through a
+/// pipe, or inside parentheses/optionals).
+fn has_top_level_as(expr: &Expr) -> bool {
+    match expr {
+        Expr::As { .. } => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => has_top_level_as(inner),
+        Expr::Pipe(stages) => stages.iter().any(has_top_level_as),
+        _ => false,
+    }
+}
+
+/// [`resolve_computed_assign_value`] for a chain with no `as` binding (#5249): resolves only the
+/// first plain or `+=`/`-=` assignment when its value operand is a computed read of one node.
+fn resolve_first_computed_assign_value(
     expr: &Expr,
     root: &OwnedValue,
     tree: &CommentTree,
@@ -12930,138 +12989,695 @@ fn resolve_computed_assign_value(
                 value: Box::new(read),
             })
         }
-        Expr::Paren(inner) => resolve_computed_assign_value(inner, root, tree).map(Expr::paren),
+        Expr::Paren(inner) => {
+            resolve_first_computed_assign_value(inner, root, tree).map(Expr::paren)
+        }
         Expr::Pipe(stages) => {
-            let resolved = resolve_computed_assign_value(stages.first()?, root, tree)?;
+            let resolved = resolve_first_computed_assign_value(stages.first()?, root, tree)?;
             let mut stages = stages.to_vec();
             stages[0] = resolved;
             Some(Expr::pipe(stages))
         }
-        Expr::As { .. } => unbound_assign_chain(expr, root, tree),
         _ => None,
     }
 }
 
-/// An assignment chain under `as` bindings, as the bare chain the presentation passes read
-/// (#8516): `.k as $i | .c = .a[$i]` copies `.a[1]`'s style and comment as `.c = .a[1]` does.
-/// `None` unless the bindings give exactly one value between them, so that the body runs once,
-/// and the body is a plain assignment chain.
-///
-/// Only the first assignment's right side is resolved, as for a chain with no binding: a
-/// variable stands for the node it was bound from (`.q as $v | .c = $v`), and a computed read
-/// is asked under the bindings. Every other right side has to be a literal or a read of a node
-/// the document has.
-fn unbound_assign_chain(expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
-    let mut bindings: Vec<(&Expr, &str)> = Vec::new();
-    let mut body = expr;
-    loop {
-        match body {
-            Expr::As {
-                expr,
-                var,
-                body: inner,
-            } => {
-                bindings.push((expr, var));
-                body = inner;
+/// Static navigation expression for a non-empty [`MetaPathStep`] path.
+fn nav_expr_of(steps: &[MetaPathStep]) -> Option<Expr> {
+    if steps.is_empty() {
+        return None;
+    }
+    let navigation: Vec<Expr> = steps
+        .iter()
+        .map(|step| match step {
+            MetaPathStep::Key(key) => Expr::Field(key.clone()),
+            MetaPathStep::Index(idx) => Expr::Index {
+                idx: *idx as i64,
+                key: None,
+            },
+        })
+        .collect();
+    Some(if navigation.len() == 1 {
+        navigation.into_iter().next()?
+    } else {
+        Expr::pipe(navigation)
+    })
+}
+
+fn meta_path_to_tree_steps(path: &[MetaPathStep]) -> Vec<TreeStep<'_>> {
+    path.iter()
+        .map(|step| match step {
+            MetaPathStep::Key(k) => TreeStep::Key(k.as_str()),
+            MetaPathStep::Index(i) => TreeStep::Index(*i),
+        })
+        .collect()
+}
+
+fn meta_path_to_path_steps(path: &[MetaPathStep]) -> Vec<PathStep> {
+    path.iter()
+        .map(|step| match step {
+            MetaPathStep::Key(k) => PathStep::Key(k.clone()),
+            MetaPathStep::Index(i) => PathStep::Index(*i as i64),
+        })
+        .collect()
+}
+
+fn meta_paths_overlap(a: &[MetaPathStep], b: &[MetaPathStep]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn owned_value_to_expr(value: &OwnedValue) -> Expr {
+    jq::substitute_vars(&Expr::Var("v".to_string()), [("v", value)])
+}
+
+/// What one active `as` binding stands for at the point it ran in [`unbound_assign_chain`].
+struct BoundVar<'e> {
+    var: &'e str,
+    node_path: Option<Vec<MetaPathStep>>,
+    was_pristine: bool,
+    mutated_after_bind: bool,
+    absent_read: bool,
+    value: OwnedValue,
+}
+
+/// What one assignment's right side resolved to in [`unbound_assign_chain`].
+enum ResolvedRhs {
+    /// Reads an absent node or yields nothing: no-op on existing targets (keeps aliases) and sets
+    /// absent targets to `null`.
+    Absent,
+    /// Rewritten right side for the unbound chain.
+    Expr(Expr),
+    /// A variable bound to a pristine node at `source` that was later mutated or deleted before
+    /// this assignment ran; emit `literal` in the unbound chain and defer copying from `pristine`.
+    PristineCopy {
+        literal: Expr,
+        source: Vec<MetaPathStep>,
+    },
+}
+
+struct UnbindState<'a, 'e> {
+    tree: &'a CommentTree,
+    cur_doc: OwnedValue,
+    mutated_paths: Vec<Vec<MetaPathStep>>,
+    bindings: Vec<BoundVar<'e>>,
+    out_stages: Vec<Expr>,
+    pristine_copies: Vec<PristineVarCopy>,
+}
+
+impl<'e> UnbindState<'_, 'e> {
+    fn is_pristine(&self, path: &[MetaPathStep]) -> bool {
+        !self
+            .mutated_paths
+            .iter()
+            .any(|mutated| meta_paths_overlap(mutated, path))
+    }
+
+    fn note_mutation(&mut self, written: &[MetaPathStep]) {
+        self.mutated_paths.push(written.to_vec());
+        for binding in &mut self.bindings {
+            if binding
+                .node_path
+                .as_deref()
+                .is_some_and(|path| meta_paths_overlap(path, written))
+            {
+                binding.mutated_after_bind = true;
             }
-            Expr::Paren(inner) => body = inner,
-            _ => break,
+        }
+        self.pristine_copies
+            .retain(|copy| !meta_paths_overlap(&copy.target, written));
+    }
+
+    fn lookup(&self, name: &str) -> Option<&BoundVar<'e>> {
+        self.bindings.iter().rev().find(|b| b.var == name)
+    }
+
+    fn visible_var_subs(&self) -> Vec<(&str, &OwnedValue)> {
+        let mut subs: Vec<(&str, &OwnedValue)> = Vec::new();
+        for binding in self.bindings.iter().rev() {
+            if !binding.absent_read && !subs.iter().any(|(name, _)| *name == binding.var) {
+                subs.push((binding.var, &binding.value));
+            }
+        }
+        subs
+    }
+
+    fn substitute_visible(&self, expr: &Expr) -> Expr {
+        let subs = self.visible_var_subs();
+        if subs.is_empty() {
+            expr.clone()
+        } else {
+            jq::substitute_vars(expr, subs)
         }
     }
-    if !is_plain_assign_chain(body) {
-        return None;
-    }
-    let once = under_bindings(&bindings, Expr::Literal(Literal::Null));
-    if evaluate_input_quiet(root, &once)?.len() != 1 {
-        return None;
-    }
-    let resolved = collect_assign_chain(body)
-        .and_then(|stages| stages.first().map(|(_, value)| *value))
-        .filter(|value| static_nav_steps(value).is_none())
-        .and_then(|value| bound_read(value, &bindings, root, tree))
-        .and_then(|read| with_first_assigned(body, &read));
-    let chain = resolved.unwrap_or_else(|| body.clone());
-    // The alias pass drops a target's alias for a right side it cannot read (a variable left in
-    // a later assignment, a read of nothing), so such a chain keeps its bindings, which copies
-    // and drops nothing.
-    let readable = |value: &Expr| match static_nav_steps(value) {
-        Some(steps) => owned_value_at(root, &meta_path_of(&steps)).is_some(),
-        None => matches!(value, Expr::Literal(_)),
-    };
-    collect_assign_chain(&chain)?
-        .iter()
-        .all(|(_, value)| readable(value))
-        .then_some(())?;
-    Some(chain)
-}
 
-/// `inner` inside `bindings`, outermost first.
-fn under_bindings(bindings: &[(&Expr, &str)], inner: Expr) -> Expr {
-    bindings
-        .iter()
-        .rev()
-        .fold(inner, |body, (bound, var)| Expr::As {
-            expr: Box::new((*bound).clone()),
-            var: (*var).to_string(),
-            body: Box::new(body),
+    fn slice_tree(&self) -> Option<&CommentTree> {
+        self.mutated_paths.is_empty().then_some(self.tree)
+    }
+
+    fn has_unbound_var(&self, expr: &Expr) -> bool {
+        jq::walk::any_subexpr(
+            expr,
+            &mut |e| matches!(e, Expr::Var(name) if self.lookup(name).is_none()),
+        )
+    }
+
+    fn resolve_static_nav_in_cur(&self, expr: &Expr) -> Option<(Vec<MetaPathStep>, Expr)> {
+        let resolved = resolve_static_steps(expr, &self.cur_doc, true);
+        let named = resolved.as_ref().unwrap_or(expr);
+        let steps = static_nav_steps_in(named, Some(&self.cur_doc))?;
+        let meta = meta_path_of(&steps);
+        let nav = nav_expr_of(&meta)?;
+        Some((meta, nav))
+    }
+
+    fn bind_var(&mut self, bound_expr: &'e Expr, var: &'e str) -> Option<bool> {
+        if let Expr::Var(src_name) = strip_parens(bound_expr) {
+            let src = self.lookup(src_name)?;
+            let cloned = BoundVar {
+                var,
+                node_path: src.node_path.clone(),
+                was_pristine: src.was_pristine,
+                mutated_after_bind: src.mutated_after_bind,
+                absent_read: src.absent_read,
+                value: src.value.clone(),
+            };
+            self.bindings.push(cloned);
+            return Some(true);
+        }
+        if self.has_unbound_var(bound_expr) {
+            return None;
+        }
+        let eval_expr = self.substitute_visible(bound_expr);
+        let probe_once = Expr::As {
+            expr: Box::new(eval_expr.clone()),
+            var: var.to_string(),
+            body: Box::new(Expr::Literal(Literal::Null)),
+        };
+        if evaluate_input_quiet(&self.cur_doc, &probe_once)?.len() != 1 {
+            return None;
+        }
+        let probe_val = Expr::As {
+            expr: Box::new(eval_expr.clone()),
+            var: var.to_string(),
+            body: Box::new(Expr::Var(var.to_string())),
+        };
+        let bound_vals = evaluate_input_quiet(&self.cur_doc, &probe_val)?;
+        if bound_vals.is_empty() {
+            // yq's `as` runs its body once with any outer binding of `var` untouched when the
+            // source produces no candidate (`.nope as $v`, `select(false) as $v`).
+            if self.lookup(var).is_some() {
+                return Some(false);
+            }
+            self.bindings.push(BoundVar {
+                var,
+                node_path: None,
+                was_pristine: false,
+                mutated_after_bind: false,
+                absent_read: true,
+                value: OwnedValue::Null,
+            });
+            return Some(true);
+        }
+        let [val] = <[OwnedValue; 1]>::try_from(bound_vals).ok()?;
+        let node_path = if let Some((path, _)) = self.resolve_static_nav_in_cur(&eval_expr) {
+            (owned_value_at(&self.cur_doc, &path) == Some(&val)).then_some(path)
+        } else if may_name_a_node(&eval_expr) {
+            static_read_path_of(&eval_expr, &self.cur_doc, self.slice_tree())
+        } else {
+            None
+        };
+        let was_pristine = node_path
+            .as_deref()
+            .is_some_and(|path| self.is_pristine(path));
+        self.bindings.push(BoundVar {
+            var,
+            node_path,
+            was_pristine,
+            mutated_after_bind: false,
+            absent_read: false,
+            value: val,
+        });
+        Some(true)
+    }
+
+    fn resolve_target_path(&self, path_expr: &Expr) -> Option<(Expr, Vec<Vec<MetaPathStep>>)> {
+        if static_nav_targets(path_expr, true).is_some() {
+            let resolved = resolve_static_steps(path_expr, &self.cur_doc, true);
+            let named = resolved.as_ref().unwrap_or(path_expr);
+            let targets = static_nav_targets(named, true)?;
+            let meta_targets = targets.iter().map(|t| meta_path_of(t)).collect();
+            return Some((named.clone(), meta_targets));
+        }
+        if let Some(resolved) = resolve_static_steps(path_expr, &self.cur_doc, true) {
+            if let Some(targets) = static_nav_targets(&resolved, true) {
+                let meta_targets = targets.iter().map(|t| meta_path_of(t)).collect();
+                return Some((resolved, meta_targets));
+            }
+        }
+        if !self.has_unbound_var(path_expr)
+            && jq::walk::any_subexpr(path_expr, &mut |e| matches!(e, Expr::Var(_)))
+        {
+            let sub = self.substitute_visible(path_expr);
+            let asked = Expr::Builtin(Builtin::Path(Box::new(sub)));
+            let paths = evaluate_input_quiet(&self.cur_doc, &asked)?;
+            let [path] = paths.as_slice() else {
+                return None;
+            };
+            let steps = meta_path_from_value(path, &self.cur_doc)?;
+            let nav = nav_expr_of(&steps)?;
+            return Some((nav, vec![steps]));
+        }
+        None
+    }
+
+    fn resolve_comma_rhs(&self, items: &[Expr]) -> Option<ResolvedRhs> {
+        let mut resolved = Vec::with_capacity(items.len());
+        for item in items {
+            let stripped = strip_parens(item);
+            if let Expr::Var(name) = stripped {
+                let binding = self.lookup(name)?;
+                if binding.absent_read {
+                    continue;
+                }
+                let src_path = binding.node_path.as_deref()?;
+                if binding.mutated_after_bind {
+                    return None;
+                }
+                resolved.push(nav_expr_of(src_path)?);
+            } else if let Some((path, nav)) = self.resolve_static_nav_in_cur(stripped) {
+                if owned_value_at(&self.cur_doc, &path).is_some() {
+                    resolved.push(nav);
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(match resolved.len() {
+            0 => ResolvedRhs::Absent,
+            1 => ResolvedRhs::Expr(resolved.into_iter().next()?),
+            _ => ResolvedRhs::Expr(Expr::Comma(resolved)),
         })
+    }
+
+    fn resolve_construction_rhs(&self, expr: &Expr) -> Option<Expr> {
+        match expr {
+            Expr::Paren(inner) => self.resolve_construction_rhs(inner).map(Expr::paren),
+            Expr::Array(inner) => self
+                .resolve_construction_rhs(inner)
+                .map(|e| Expr::Array(Box::new(e))),
+            Expr::Comma(items) => items
+                .iter()
+                .map(|item| self.resolve_construction_rhs(item))
+                .collect::<Option<Vec<_>>>()
+                .map(Expr::Comma),
+            Expr::Object(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if !matches!(entry.key, ObjectKey::Literal(_)) {
+                        return None;
+                    }
+                    out.push(jq::ObjectEntry {
+                        key: entry.key.clone(),
+                        value: self.resolve_construction_rhs(&entry.value)?,
+                    });
+                }
+                Some(Expr::Object(out))
+            }
+            Expr::Var(name) => {
+                let binding = self.lookup(name)?;
+                if binding.absent_read {
+                    return None;
+                }
+                if let Some(src_path) = binding
+                    .node_path
+                    .as_deref()
+                    .filter(|_| !binding.mutated_after_bind)
+                {
+                    return nav_expr_of(src_path);
+                }
+                Some(owned_value_to_expr(&binding.value))
+            }
+            Expr::Literal(_) => Some(expr.clone()),
+            _ => {
+                let (path, nav) = self.resolve_static_nav_in_cur(expr)?;
+                owned_value_at(&self.cur_doc, &path)
+                    .is_some()
+                    .then_some(nav)
+            }
+        }
+    }
+
+    fn resolve_assign_rhs(&self, value_expr: &Expr, is_compound: bool) -> Option<ResolvedRhs> {
+        let stripped = strip_parens(value_expr);
+        if let Expr::Var(name) = stripped {
+            let binding = self.lookup(name)?;
+            if binding.absent_read {
+                return Some(ResolvedRhs::Absent);
+            }
+            if let Some(src_path) = &binding.node_path {
+                if !binding.mutated_after_bind {
+                    return Some(ResolvedRhs::Expr(nav_expr_of(src_path)?));
+                }
+                let literal = owned_value_to_expr(&binding.value);
+                if binding.was_pristine {
+                    return Some(ResolvedRhs::PristineCopy {
+                        literal,
+                        source: src_path.clone(),
+                    });
+                }
+                return Some(ResolvedRhs::Expr(literal));
+            }
+            return Some(ResolvedRhs::Expr(owned_value_to_expr(&binding.value)));
+        }
+        if let Some((path, nav)) = self.resolve_static_nav_in_cur(stripped) {
+            return Some(if owned_value_at(&self.cur_doc, &path).is_some() {
+                ResolvedRhs::Expr(nav)
+            } else {
+                ResolvedRhs::Absent
+            });
+        }
+        if is_closed_literal(stripped) {
+            return Some(ResolvedRhs::Expr(value_expr.clone()));
+        }
+        if !is_compound {
+            if let Expr::Comma(items) = stripped {
+                if let Some(resolved) = self.resolve_comma_rhs(items) {
+                    return Some(resolved);
+                }
+            }
+        }
+        if matches!(stripped, Expr::Array(_) | Expr::Object(_)) {
+            if let Some(constructed) = self.resolve_construction_rhs(stripped) {
+                return Some(ResolvedRhs::Expr(constructed));
+            }
+        }
+        if self.has_unbound_var(stripped) {
+            return None;
+        }
+        let sub = self.substitute_visible(stripped);
+        if may_name_a_node(&sub) {
+            if let Some(steps) = static_read_path_of(&sub, &self.cur_doc, self.slice_tree()) {
+                return Some(ResolvedRhs::Expr(nav_expr_of(&steps)?));
+            }
+        }
+        if !is_compound && is_assign_merge_rhs(&sub) {
+            return Some(ResolvedRhs::Expr(sub));
+        }
+        let outputs = evaluate_input_quiet(&self.cur_doc, &sub)?;
+        if outputs.is_empty() {
+            return Some(ResolvedRhs::Absent);
+        }
+        let [val] = <[OwnedValue; 1]>::try_from(outputs).ok()?;
+        Some(ResolvedRhs::Expr(owned_value_to_expr(&val)))
+    }
+
+    fn advance_stage(
+        &mut self,
+        stage_expr: &Expr,
+        compound_op: Option<AssignOp>,
+        target_meta_paths: &[Vec<MetaPathStep>],
+    ) -> Option<()> {
+        let path_targets: Vec<Vec<PathStep>> = target_meta_paths
+            .iter()
+            .map(|p| meta_path_to_path_steps(p))
+            .collect();
+        let value_expr = match stage_expr {
+            Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => value.as_ref(),
+            _ => return None,
+        };
+        let fast_ok = match compound_op {
+            None => advance_owned_assign(&mut self.cur_doc, &path_targets, value_expr),
+            Some(op) => advance_owned_compound(&mut self.cur_doc, &op, &path_targets, value_expr),
+        };
+        if fast_ok {
+            return Some(());
+        }
+        let outputs = evaluate_input_quiet(&self.cur_doc, stage_expr)?;
+        let [next] = <[OwnedValue; 1]>::try_from(outputs).ok()?;
+        self.cur_doc = next;
+        Some(())
+    }
+
+    fn walk_assign(
+        &mut self,
+        compound_op: Option<AssignOp>,
+        path_expr: &'e Expr,
+        value_expr: &'e Expr,
+    ) -> Option<()> {
+        let (resolved_path, target_meta_paths) = self.resolve_target_path(path_expr)?;
+        if target_meta_paths.is_empty() {
+            return Some(());
+        }
+        let resolved_rhs = self.resolve_assign_rhs(value_expr, compound_op.is_some())?;
+        match resolved_rhs {
+            ResolvedRhs::Absent => {
+                for target in &target_meta_paths {
+                    if owned_value_at(&self.cur_doc, target).is_none() {
+                        let path_steps = meta_path_to_path_steps(target);
+                        set_owned_at(&mut self.cur_doc, &path_steps, OwnedValue::Null)?;
+                        self.note_mutation(target);
+                    }
+                }
+                Some(())
+            }
+            ResolvedRhs::Expr(rhs_expr) => {
+                let stage_expr = match compound_op {
+                    None => Expr::Assign {
+                        path: Box::new(resolved_path),
+                        value: Box::new(rhs_expr),
+                    },
+                    Some(op) => Expr::CompoundAssign {
+                        op,
+                        path: Box::new(resolved_path),
+                        value: Box::new(rhs_expr),
+                    },
+                };
+                self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+                for target in &target_meta_paths {
+                    self.note_mutation(target);
+                }
+                self.out_stages.push(stage_expr);
+                Some(())
+            }
+            ResolvedRhs::PristineCopy { literal, source } => {
+                let stage_expr = match compound_op {
+                    None => Expr::Assign {
+                        path: Box::new(resolved_path),
+                        value: Box::new(literal),
+                    },
+                    Some(op) => Expr::CompoundAssign {
+                        op,
+                        path: Box::new(resolved_path),
+                        value: Box::new(literal),
+                    },
+                };
+                let new_copies: Vec<PristineVarCopy> = target_meta_paths
+                    .iter()
+                    .filter(|target| {
+                        compound_op.is_none()
+                            || owned_value_at(&self.cur_doc, target).is_none_or(OwnedValue::is_null)
+                    })
+                    .map(|target| PristineVarCopy {
+                        target: target.clone(),
+                        source: source.clone(),
+                        old_from_pristine: self.is_pristine(target),
+                    })
+                    .collect();
+                self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
+                for target in &target_meta_paths {
+                    self.note_mutation(target);
+                }
+                self.pristine_copies.extend(new_copies);
+                self.out_stages.push(stage_expr);
+                Some(())
+            }
+        }
+    }
+
+    fn walk(&mut self, expr: &'e Expr) -> Option<()> {
+        match expr {
+            Expr::Identity => Some(()),
+            Expr::Paren(inner) | Expr::Optional(inner) => self.walk(inner),
+            Expr::Pipe(stages) => {
+                for stage in stages {
+                    self.walk(stage)?;
+                }
+                Some(())
+            }
+            Expr::As { expr, var, body } => {
+                let pushed = self.bind_var(expr, var)?;
+                let res = self.walk(body);
+                if pushed {
+                    self.bindings.pop();
+                }
+                res
+            }
+            Expr::Assign { path, value } => self.walk_assign(None, path, value),
+            Expr::CompoundAssign {
+                op: op @ (AssignOp::Add | AssignOp::Sub),
+                path,
+                value,
+            } => self.walk_assign(Some(*op), path, value),
+            Expr::Builtin(Builtin::Del(inner)) => {
+                let mut steps = Vec::new();
+                if !static_path_steps(inner, &mut steps)
+                    || !matches!(steps.last(), Some(PathStep::Key(_)))
+                {
+                    return None;
+                }
+                let meta: Vec<MetaPathStep> = steps
+                    .iter()
+                    .map(|step| match step {
+                        PathStep::Key(k) => Some(MetaPathStep::Key(k.clone())),
+                        PathStep::Index(i) | PathStep::Spelled(i, _) => {
+                            usize::try_from(*i).ok().map(MetaPathStep::Index)
+                        }
+                        PathStep::Each => None,
+                    })
+                    .collect::<Option<_>>()?;
+                del_owned_at(&mut self.cur_doc, &steps)?;
+                self.note_mutation(&meta);
+                self.out_stages.push(expr.clone());
+                Some(())
+            }
+            _ => None,
+        }
+    }
 }
 
-/// The static read `value` names under `bindings`, for [`unbound_assign_chain`].
-fn bound_read<'e>(
-    mut value: &'e Expr,
-    bindings: &[(&'e Expr, &str)],
+/// An assignment chain with `as` bindings anywhere in its pipe, rewritten into the bare chain the
+/// presentation passes read (#8516, #8742).
+///
+/// Walks the chain left-to-right, tracking each binding's lexical scope, bound document path, and
+/// document mutations so both leading bindings (`.q as $v | .c = .q | .d = $v`) and mid-pipe
+/// bindings (`.c = .q | 1 as $i | .d = .q`) copy presentation, aliases, and spellings. Returns
+/// `None` if any binding produces more than one output or any stage is outside the copy-chain set.
+fn unbound_assign_chain(
+    expr: &Expr,
     root: &OwnedValue,
     tree: &CommentTree,
-) -> Option<Expr> {
-    let mut visible = bindings.len();
-    loop {
-        match value {
-            Expr::Paren(inner) => value = inner,
-            // The binding a variable names is read under the bindings outside it.
-            Expr::Var(name) => {
-                visible = bindings[..visible]
-                    .iter()
-                    .rposition(|(_, var)| var == name)?;
-                value = bindings[visible].0;
-            }
-            _ => break,
-        }
-    }
-    if static_nav_steps(value).is_some() {
-        return Some(value.clone());
-    }
-    if !may_name_a_node(value) {
-        return None;
-    }
-    static_read_of(
-        &under_bindings(&bindings[..visible], value.clone()),
-        root,
+) -> Option<ResolvedAssignChain> {
+    let mut state = UnbindState {
         tree,
-    )
+        cur_doc: root.clone(),
+        mutated_paths: Vec::new(),
+        bindings: Vec::new(),
+        out_stages: Vec::new(),
+        pristine_copies: Vec::new(),
+    };
+    state.walk(expr)?;
+    let out_expr = match state.out_stages.len() {
+        0 => Expr::Identity,
+        1 => state.out_stages.into_iter().next()?,
+        _ => Expr::pipe(state.out_stages),
+    };
+    Some(ResolvedAssignChain {
+        expr: out_expr,
+        pristine_copies: state.pristine_copies,
+    })
 }
 
-/// The plain assignment chain `expr` with the first assignment's right side replaced by `read`.
-fn with_first_assigned(expr: &Expr, read: &Expr) -> Option<Expr> {
-    match expr {
-        Expr::Assign { path, .. } => Some(Expr::Assign {
-            path: path.clone(),
-            value: Box::new(read.clone()),
-        }),
-        Expr::Paren(inner) => with_first_assigned(inner, read).map(Expr::paren),
-        Expr::Optional(inner) => {
-            with_first_assigned(inner, read).map(|inner| Expr::Optional(Box::new(inner)))
+/// Apply presentation copies deferred for variables bound to a pristine node before a later stage
+/// mutated or deleted that node (#8742).
+fn apply_pristine_var_copies(
+    copies: &[PristineVarCopy],
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    for copy in copies {
+        let Some(read) = owned_value_at(pristine_value, &copy.source) else {
+            continue;
+        };
+        if owned_value_at(value, &copy.target) != Some(read) {
+            continue;
         }
-        Expr::Pipe(stages) => {
-            let mut stages = stages.to_vec();
-            let (at, replaced) = stages
-                .iter()
-                .enumerate()
-                .find_map(|(at, stage)| Some((at, with_first_assigned(stage, read)?)))?;
-            stages[at] = replaced;
-            Some(Expr::pipe(stages))
+        let src_steps = meta_path_to_tree_steps(&copy.source);
+        let Some(source) = comment_tree_at_path(pristine, &src_steps) else {
+            continue;
+        };
+        let dst_steps = meta_path_to_tree_steps(&copy.target);
+        let Some(target) = comment_tree_at_path_or_create_mut(tree, &dst_steps) else {
+            continue;
+        };
+        let old = if copy.old_from_pristine {
+            comment_tree_at_path(pristine, &dst_steps)
+                .zip(owned_value_at(pristine_value, &copy.target))
+        } else {
+            None
+        };
+        *target = copied_node(target.meta().clone(), source, read, old);
+    }
+}
+
+/// Apply alias-mark copies deferred for variables bound to a pristine node before a later stage
+/// mutated or deleted that node (#8742).
+fn apply_pristine_var_copy_aliases(
+    copies: &[PristineVarCopy],
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    for copy in copies {
+        let Some(read) = owned_value_at(pristine_value, &copy.source) else {
+            continue;
+        };
+        if owned_value_at(value, &copy.target) != Some(read) {
+            continue;
         }
-        _ => None,
+        let src_steps = meta_path_to_tree_steps(&copy.source);
+        let Some(source) =
+            comment_tree_at_path(pristine, &src_steps).filter(|node| contains_alias_mark(node))
+        else {
+            continue;
+        };
+        let dst_steps = meta_path_to_tree_steps(&copy.target);
+        apply_resolved_alias_marks(
+            std::slice::from_ref(&dst_steps),
+            1,
+            Some(source),
+            None,
+            false,
+            tree,
+        );
+    }
+}
+
+/// Apply scalar-spelling copies deferred for variables bound to a pristine node before a later
+/// stage mutated or deleted that node (#8742).
+fn apply_pristine_var_copy_spellings(
+    copies: &[PristineVarCopy],
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    for copy in copies {
+        let Some(written) = owned_value_at(value, &copy.target) else {
+            continue;
+        };
+        if owned_value_at(pristine_value, &copy.source) != Some(written) {
+            continue;
+        }
+        let src_steps = meta_path_to_tree_steps(&copy.source);
+        let Some(source) = comment_tree_at_path(pristine, &src_steps) else {
+            continue;
+        };
+        let spelling = source
+            .meta()
+            .spelling()
+            .filter(|spelling| spelling_names_value(spelling, written))
+            .or_else(|| tagged_spelling(source.meta(), written))
+            .map(str::to_string);
+        let dst_steps = meta_path_to_tree_steps(&copy.target);
+        if let Some(node @ CommentTree::Leaf(_)) =
+            comment_tree_at_path_or_create_mut(tree, &dst_steps)
+        {
+            let meta = node.meta().with_spelling(spelling);
+            *node.meta_mut() = meta;
+        }
     }
 }
 
@@ -13170,15 +13786,19 @@ fn path_through_slices(
         .then(|| OwnedValue::Array(out.into_iter().collect()))
 }
 
-/// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`. `tree` is
-/// `root`'s comment tree, which still marks the aliases `root` has expanded.
-fn static_read_of(value_expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
+/// The static path to the one node `value_expr` evaluates to over `root`, or `None`. `tree`, when
+/// given, is `root`'s comment tree for slice folding (still marking aliases `root` has expanded).
+fn static_read_path_of(
+    value_expr: &Expr,
+    root: &OwnedValue,
+    tree: Option<&CommentTree>,
+) -> Option<Vec<MetaPathStep>> {
     let asked = Expr::Builtin(Builtin::Path(Box::new(value_expr.clone())));
     let paths = evaluate_input_quiet(root, &asked)?;
     let [path] = paths.as_slice() else {
         return None;
     };
-    let folded = path_through_slices(path, root, tree);
+    let folded = tree.and_then(|tree| path_through_slices(path, root, tree));
     let steps = meta_path_from_value(folded.as_ref().unwrap_or(path), root)?;
     if steps.is_empty() {
         return None;
@@ -13189,21 +13809,14 @@ fn static_read_of(value_expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> O
     if values.as_slice() != std::slice::from_ref(node) {
         return None;
     }
-    let navigation = steps
-        .into_iter()
-        .map(|step| match step {
-            MetaPathStep::Key(key) => Expr::Field(key),
-            MetaPathStep::Index(idx) => Expr::Index {
-                idx: idx as i64,
-                key: None,
-            },
-        })
-        .collect::<Vec<_>>();
-    Some(if navigation.len() == 1 {
-        navigation.into_iter().next()?
-    } else {
-        Expr::pipe(navigation)
-    })
+    Some(steps)
+}
+
+/// The static navigation to the one node `value_expr` evaluates to over `root`, or `None`. `tree` is
+/// `root`'s comment tree, which still marks the aliases `root` has expanded.
+fn static_read_of(value_expr: &Expr, root: &OwnedValue, tree: &CommentTree) -> Option<Expr> {
+    let steps = static_read_path_of(value_expr, root, Some(tree))?;
+    nav_expr_of(&steps)
 }
 
 /// One stage of a chain read by [`propagate_assign_copied_presentation`] and
@@ -14320,7 +14933,9 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
             }
             None => drop_tagged_text(tree),
         },
-        Expr::MetaAssign { .. } | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => {}
+        Expr::Identity
+        | Expr::MetaAssign { .. }
+        | Expr::Builtin(Builtin::Del(_) | Builtin::SortKeys(_)) => {}
         read if static_nav_steps(read).is_some() => {}
         _ => drop_tagged_text(tree),
     }
@@ -21445,6 +22060,20 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => Vec::new(),
     };
 
+    // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
+    // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
+    // reconciliation and the three presentation passes below. Resolved before `alias_identity` is
+    // entered so probes run without mutating alias-sync state.
+    let resolved_chain = presentation_sync_ctx
+        .as_ref()
+        .and_then(|(pristine_value, pristine)| {
+            resolve_computed_assign_value(expr, pristine_value, pristine)
+        });
+    let pass_expr = resolved_chain.as_ref().map_or(expr, |r| &r.expr);
+    let pristine_var_copies = resolved_chain
+        .as_ref()
+        .map_or(&[][..], |r| r.pristine_copies.as_slice());
+
     // #1351: for the duration of the write, let the evaluator's write entry
     // points see which positions share a node, so a path descending *through*
     // an alias (`.b.p = 9` on `b: *x`) lands on the anchor's node and every
@@ -21512,7 +22141,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let chained_stages = presentation_sync_ctx
         .as_ref()
         .filter(|_| !has_aliases)
-        .and_then(|_| chained_write_stages(expr, &write_targets));
+        .and_then(|_| chained_write_stages(pass_expr, &write_targets));
     let staged = std::cell::Cell::new(false);
     // #8137: a value the filter constructs outright (`{"1": 5}`) has string keys, which a key
     // spelled like another type shows by being quoted. Only worked out when some key needs it.
@@ -22005,30 +22634,36 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     }
 
-    // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) is
-    // read as that node by the three passes below (#5249). Only the first assignment of a chain
-    // is resolved: a later one reads what an earlier one wrote.
-    let resolved_value = presentation_sync_ctx
-        .as_ref()
-        .and_then(|(pristine_value, pristine)| {
-            resolve_computed_assign_value(expr, pristine_value, pristine)
-        });
-    let pass_expr = resolved_value.as_ref().unwrap_or(expr);
     // Copy the source's trailing comment and flow style through a plain assignment from a static
     // read (#5249). It comes before the alias pass below and carries no anchor mark of its own,
     // so that pass stays the one place an alias mark is decided.
-    if let Some((pristine_value, pristine)) =
-        presentation_sync_ctx.as_ref().filter(|_| !staged.get())
-    {
+    if let Some((pristine_value, pristine)) = presentation_sync_ctx.as_ref() {
         for (value, comments) in docs.iter_mut().flatten() {
-            propagate_assign_copied_presentation(
-                pass_expr,
-                value,
-                pristine_value,
-                pristine,
-                comments,
-            );
-            propagate_appended_copy_presentation(expr, value, pristine_value, pristine, comments);
+            if !staged.get() {
+                propagate_assign_copied_presentation(
+                    pass_expr,
+                    value,
+                    pristine_value,
+                    pristine,
+                    comments,
+                );
+                propagate_appended_copy_presentation(
+                    expr,
+                    value,
+                    pristine_value,
+                    pristine,
+                    comments,
+                );
+            }
+            if !pristine_var_copies.is_empty() {
+                apply_pristine_var_copies(
+                    pristine_var_copies,
+                    value,
+                    pristine_value,
+                    pristine,
+                    comments,
+                );
+            }
         }
     }
 
@@ -22072,17 +22707,37 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     alias_groups,
                     comments,
                 );
+                if !pristine_var_copies.is_empty() {
+                    if let Some((pristine_value, pristine_tree)) = pristine_ctx {
+                        apply_pristine_var_copy_aliases(
+                            pristine_var_copies,
+                            value,
+                            pristine_value,
+                            pristine_tree,
+                            comments,
+                        );
+                    }
+                }
             }
         }
     }
 
     // The same for a scalar's source spelling (#2875): not gated on `has_aliases`, since a
     // document with no alias in it still holds `a:` and `a: ~`.
-    if let Some((pristine_value, _)) = presentation_sync_ctx.as_ref() {
+    if let Some((pristine_value, pristine_tree)) = presentation_sync_ctx.as_ref() {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 drop_replaced_tagged_text(pass_expr, comments);
                 propagate_assign_spellings(pass_expr, value, pristine_value, comments);
+                if !pristine_var_copies.is_empty() {
+                    apply_pristine_var_copy_spellings(
+                        pristine_var_copies,
+                        value,
+                        pristine_value,
+                        pristine_tree,
+                        comments,
+                    );
+                }
             }
         }
     }
