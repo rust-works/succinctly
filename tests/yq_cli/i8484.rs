@@ -117,20 +117,33 @@ fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_848
         "[{\"p\":1},9]\n",
     )?;
 
-    // Merge-key slice writes: `<<: *b` outside the slice expands soundly, `<<: *m` folds when
-    // `&m` is unchanged and expands soundly when `&m` diverges after the write.
+    // Merge-key slice writes: `<<: *b` outside the slice expands soundly; `<<: *m` folds when
+    // `&m` is unchanged and appends a local override key (`r: 3`, per #8721) when `&m` diverges
+    // after the write so YAML read-back keeps the exact value (`r: 3, s: 4`).
     assert_yaml_and_roundtrip(
         MERGE_SEQ,
         ".a[0:] | .[0].q = 9",
         "- p: 1\n  q: 9\n- &m {r: 3}\n- !!merge <<: *m\n  s: 4\n",
         "[{\"p\":1,\"q\":9},{\"r\":3},{\"r\":3,\"s\":4}]\n",
     )?;
-    assert_yaml_and_roundtrip(
-        MERGE_SEQ,
-        ".a[1:] | .[0].r = 9",
-        "- &m {r: 9}\n- r: 3\n  s: 4\n",
-        "[{\"r\":9},{\"r\":3,\"s\":4}]\n",
-    )?;
+    let (yaml_out, yaml_err, yaml_code) =
+        run_yq_stdin_with_stderr(".a[1:] | .[0].r = 9", MERGE_SEQ, &[])?;
+    assert_eq!(
+        (yaml_out.as_str(), yaml_err.as_str(), yaml_code),
+        ("- &m {r: 9}\n- !!merge <<: *m\n  s: 4\n  r: 3\n", "", 0)
+    );
+    let (json_out, json_err, json_code) =
+        run_yq_stdin_with_stderr(".a[1:] | .[0].r = 9", MERGE_SEQ, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (json_out.as_str(), json_err.as_str(), json_code),
+        ("[{\"r\":9},{\"r\":3,\"s\":4}]\n", "", 0)
+    );
+    let (rt_out, rt_err, rt_code) =
+        run_yq_stdin_with_stderr("sort_keys(..)", &yaml_out, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (rt_out.as_str(), rt_err.as_str(), rt_code),
+        ("[{\"r\":9},{\"r\":3,\"s\":4}]\n", "", 0)
+    );
 
     Ok(())
 }
@@ -241,6 +254,8 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         // Trailing static nav to a bare scalar keeps its source spelling (`0x1F`, `~`)
         ("a:\n  - 0\n  - 0x1F\n  - 2\n", ".a[1:] | .[1] = 9 | .[0]", "0x1F\n"),
         ("a:\n  - 0\n  - ~\n  - 2\n", ".a[1:] | .[1] = 9 | .[0]", "~\n"),
+        // Tag assignment on a collected sequence element (live yq v4.53.3: `- "1"`).
+        ("a: 1\nb: 2\n", "[.a] | .[0] tag = \"!!str\"", "- \"1\"\n"),
         // Overwriting tagged scalar keeps core tag for same type, drops for different type
         (
             SEQ,
