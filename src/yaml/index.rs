@@ -1229,7 +1229,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         self.comments.get(&bp_pos).map_or(&[], |c| &c.head)
     }
 
-    /// Index in [`Self::get_head_comments`]`(bp_pos)` where the attached root block joins the
+    /// Index in [`Self::get_head_comments`] for `bp_pos` where the attached root block joins the
     /// detached document-head block(s) above it with no line break (#7089), if any.
     #[inline]
     pub(crate) fn head_comment_glue_at(&self, bp_pos: usize) -> Option<usize> {
