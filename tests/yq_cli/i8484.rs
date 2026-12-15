@@ -472,3 +472,135 @@ fn filtered_dynamic_and_combined_deletes_never_steal_presentation_8484() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn duplicate_values_with_unequal_multiplicity_or_reorder_drop_presentation_8484() -> Result<()> {
+    let dup_x = "a:\n  - x # c0\n  - x # c1\n  - !T x # c2\n";
+    let one_first = "a:\n  - &one {p: 1} # c0\n  - *one # c1\n  - {p: 1} # c2\n";
+    let one_mid = "a:\n  - {p: 1} # c0\n  - &one {p: 1} # c1\n  - *one # c2\n";
+    let tag_k = "a:\n  - {k: 1} # c0\n  - !T {k: 1} # c1\n";
+    let swap_x = "a:\n  - x # c0\n  - !T x # c1\n";
+
+    // Row 1: comma delete with a dynamic index over duplicate scalars drops ambiguous
+    // presentation rather than stealing `# c0` onto the surviving `!T x # c2`.
+    assert_yaml_and_roundtrip(
+        dup_x,
+        ".a[0:] | del(.[0], .[length - 2])",
+        "- x\n",
+        "[\"x\"]\n",
+    )?;
+
+    // Row 2: comma delete with a dynamic index over `&one`/`*one`/`{p: 1}` drops ambiguous
+    // presentation rather than moving deleted `&one # c0` onto the surviving element.
+    assert_yaml_and_roundtrip(
+        one_first,
+        ".a[0:] | del(.[0], .[length - 2])",
+        "- p: 1\n",
+        "[{\"p\":1}]\n",
+    )?;
+
+    // Row 3: `del(.[0])` followed by prepend of an equal value (`pool_count=2 != result_count=3`)
+    // drops presentation on all 3 occurrences rather than stealing `&one`/`*one`/`# c1`/`# c2`.
+    assert_yaml_and_roundtrip(
+        one_mid,
+        r#".a[0:] | del(.[0]) | . = [{"p": 1}] + ."#,
+        "- p: 1\n- p: 1\n- p: 1\n",
+        "[{\"p\":1},{\"p\":1},{\"p\":1}]\n",
+    )?;
+
+    // Row 4: non-leading dynamic deletes after `. |= .` drop ambiguous presentation rather than
+    // copying `&one # c0` and `*one # c1` onto shifted slots.
+    for filter in [
+        ".a[0:] | . |= . | del(.[length - 3])",
+        ".a[0:] | . |= . | del(.[length - 2])",
+    ] {
+        assert_yaml_and_roundtrip(
+            one_first,
+            filter,
+            "- p: 1\n- p: 1\n",
+            "[{\"p\":1},{\"p\":1}]\n",
+        )?;
+    }
+
+    // Row 5: `del(.[0])` followed by scalar prepend (`pool_count=2 != result_count=3`) drops
+    // ambiguous presentation rather than stealing `# c1` / `!T # c2` onto shifted slots.
+    assert_yaml_and_roundtrip(
+        dup_x,
+        r#".a[0:] | del(.[0]) | . = ["x"] + ."#,
+        "- x\n- x\n- x\n",
+        "[\"x\",\"x\",\"x\"]\n",
+    )?;
+
+    // Row 6: dynamic delete after `. |= .` on duplicate scalars drops ambiguous presentation.
+    assert_yaml_and_roundtrip(
+        dup_x,
+        ".a[0:] | . |= . | del(.[length - 2])",
+        "- x\n- x\n",
+        "[\"x\",\"x\"]\n",
+    )?;
+
+    // Row 7: filtered delete on a single index over equal-valued tagged/untagged maps drops
+    // ambiguous presentation rather than stealing `# c0` onto `!T {k: 1} # c1`.
+    assert_yaml_and_roundtrip(
+        tag_k,
+        ".a[0:] | del(.[0] | select(.k == 1))",
+        "- k: 1\n",
+        "[{\"k\":1}]\n",
+    )?;
+
+    // Equal-multiplicity reorder/prepend (`pool_count == result_count == 2`, not order-preserving)
+    // and no-`del` prepend (`pool_count=3 != result_count=4`) drop presentation rather than
+    // emitting tags/comments on the wrong elements.
+    assert_yaml_and_roundtrip(
+        swap_x,
+        ".a[0:] | . = [.[1], .[0]]",
+        "- x\n- x\n",
+        "[\"x\",\"x\"]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        swap_x,
+        r#".a[0:] | . = ["x"] + .[0:1]"#,
+        "- x\n- x\n",
+        "[\"x\",\"x\"]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        dup_x,
+        r#".a[0:] | . = ["x"] + ."#,
+        "- x\n- x\n- x\n- x\n",
+        "[\"x\",\"x\",\"x\",\"x\"]\n",
+    )?;
+
+    // Static single `del` followed by trailing append still preserves the exact surviving prefix
+    // even when the appended value duplicates existing items (matches live yq).
+    assert_yaml_and_roundtrip(
+        dup_x,
+        r#".a[0:] | del(.[0]) | . += ["x"]"#,
+        "- x # c1\n- !T x # c2\n- x\n",
+        "[\"x\",\"x\",\"x\"]\n",
+    )?;
+
+    // Value-colliding transforms or non-static deletes combined with colliding writes/appends drop
+    // presentation rather than stealing `!T # c1` from a deleted or neighbouring element.
+    let colliding = "a:\n  - 1 # c0\n  - !T 2 # c1\n";
+    let colliding_three = "a:\n  - 1 # c0\n  - !T 2 # c1\n  - 3 # c2\n";
+    assert_yaml_and_roundtrip(
+        colliding,
+        ".a[0:] | . |= [.[] + 1]",
+        "- 2\n- 3\n",
+        "[2,3]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        colliding_three,
+        ".a[0:] | del(.[] | select(. == 2)) | .[0] = 2",
+        "- 2\n- 3\n",
+        "[2,3]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        colliding_three,
+        ".a[0:] | del(.[] | select(. == 2)) | . += [2]",
+        "- 1\n- 3\n- 2\n",
+        "[1,3,2]\n",
+    )?;
+
+    Ok(())
+}

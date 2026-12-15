@@ -19517,14 +19517,186 @@ fn has_non_static_del(expr: &Expr) -> bool {
     })
 }
 
-/// Reconcile a slice/sequence write `(seq_val, seq_tree) -> result` without falling back to blind
-/// positional lockstep when deletions or length changes are unaccounted for (#8484).
+/// Structural shape of a sequence write tail for presentation reconciliation (#8484).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeqTailShape {
+    /// Only identity/pass-throughs and `del`/`delpaths` stages: every result element is an
+    /// unmodified survivor from the input sequence in original document order.
+    PureDel,
+    /// Only identity/pass-throughs, a single `del` stage, and trailing appends (`. += X`,
+    /// `. |= . + X`, `. = . + X`) with every append occurring after the `del`.
+    SingleDelThenAppend,
+    /// Any other write tail (element writes, root replacements, prepends, reorders, or multiple
+    /// interleaved deletes and appends).
+    Other,
+}
+
+/// Whether `rhs` is a trailing sequence append `. + X` (#8484).
+fn is_trailing_seq_append_rhs(rhs: &Expr) -> bool {
+    matches!(
+        strip_parens(rhs),
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            ..
+        } if matches!(strip_parens(left), Expr::Identity)
+    )
+}
+
+/// Whether a single flattened pipe stage is a root-level pass-through (`. |= .`, `. = .`) or
+/// trailing append (`. += X`, `. |= . + X`, `. = . + X`) (#8484).
+fn is_root_passthrough_or_append_stage(stage: &Expr) -> bool {
+    match strip_parens(stage) {
+        Expr::Update { path, filter: rhs } | Expr::Assign { path, value: rhs }
+            if matches!(strip_parens(path), Expr::Identity) =>
+        {
+            matches!(strip_parens(rhs), Expr::Identity) || is_trailing_seq_append_rhs(rhs)
+        }
+        Expr::CompoundAssign {
+            path,
+            op: AssignOp::Add,
+            ..
+        } if matches!(strip_parens(path), Expr::Identity) => true,
+        _ => false,
+    }
+}
+
+/// Classify `expr`'s flattened pipe stages for sequence reconciliation (#8484), returning both the
+/// [`SeqTailShape`] and the count of top-level `del`/`delpaths` stages.
+fn classify_seq_write_tail(expr: &Expr) -> (SeqTailShape, usize) {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    let mut del_stages = 0usize;
+    let mut seen_append = false;
+    let mut del_after_append = false;
+    let mut all_del_or_append = true;
+
+    for stage in stages {
+        match strip_parens(stage) {
+            Expr::Identity
+            | Expr::Builtin(Builtin::Select(_) | Builtin::Debug | Builtin::DebugMsg(_)) => {}
+            Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => {
+                del_stages += 1;
+                if seen_append {
+                    del_after_append = true;
+                }
+            }
+            Expr::Update { path, filter: rhs } | Expr::Assign { path, value: rhs }
+                if matches!(strip_parens(path), Expr::Identity) =>
+            {
+                if is_trailing_seq_append_rhs(rhs) {
+                    seen_append = true;
+                } else if !matches!(strip_parens(rhs), Expr::Identity) {
+                    all_del_or_append = false;
+                }
+            }
+            Expr::CompoundAssign {
+                path,
+                op: AssignOp::Add,
+                ..
+            } if matches!(strip_parens(path), Expr::Identity) => {
+                seen_append = true;
+            }
+            _ => {
+                all_del_or_append = false;
+            }
+        }
+    }
+
+    let shape = if all_del_or_append && !seen_append {
+        SeqTailShape::PureDel
+    } else if all_del_or_append && del_stages == 1 && !del_after_append {
+        SeqTailShape::SingleDelThenAppend
+    } else {
+        SeqTailShape::Other
+    };
+    (shape, del_stages)
+}
+
+/// Whether `expr` contains a root-level write (`. = ...`, `. |= ...`, `. op= ...`) that is neither
+/// a closed literal nor a provably order-preserving pass-through/trailing append (#8484).
+fn has_non_preserving_root_write(expr: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    stages.iter().any(|stage| match strip_parens(stage) {
+        Expr::Assign { path, value: rhs } | Expr::Update { path, filter: rhs }
+            if matches!(strip_parens(path), Expr::Identity) =>
+        {
+            !is_closed_literal(rhs) && !is_root_passthrough_or_append_stage(stage)
+        }
+        Expr::CompoundAssign { path, .. } | Expr::AlternativeAssign { path, .. }
+            if matches!(strip_parens(path), Expr::Identity) =>
+        {
+            !is_root_passthrough_or_append_stage(stage)
+        }
+        _ => false,
+    })
+}
+
+/// Match `r_items` against `pool` by jq value equality with multiplicity checks (#8484).
 ///
-/// Ordinary in-place writes and exact static `del` remaps delegate to [`reconcile_presentation`].
-/// When a `del`/`delpaths` is non-static (`del(.[] | select(...))`) or combined with an append or
-/// update whose length differs from `survivors.len()` (`del(.[0]) | . += ["z"]`,
-/// `del(.[0]) | . |= . + ["tail"]`), statically deleted slots are dropped first and surviving
-/// elements are aligned by value, leaving unmatched/new elements with [`CommentTree::empty`].
+/// Unique matches (`pool_count == 1 && result_count == 1`) always match; equal multiplicities
+/// (`pool_count == result_count >= 2`) match in order only when `allow_equal_multi_in_order` holds.
+/// Unequal multiplicities, non-order-preserving duplicates, and `NaN` map every occurrence to
+/// `None` so presentation is dropped rather than moved onto the wrong element.
+fn align_by_value_multiplicity_checked(
+    pool: &[OwnedValue],
+    r_items: &[OwnedValue],
+    allow_equal_multi_in_order: bool,
+) -> Vec<Option<usize>> {
+    let mut pool_buckets: HashMap<u64, Vec<Vec<usize>>> = HashMap::new();
+    for (i, v) in pool.iter().enumerate() {
+        let groups = pool_buckets.entry(owned_value_align_hash(v)).or_default();
+        if let Some(group) = groups.iter_mut().find(|g| pool[g[0]] == *v) {
+            group.push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    let mut result_buckets: HashMap<u64, Vec<Vec<usize>>> = HashMap::new();
+    for (i, v) in r_items.iter().enumerate() {
+        let groups = result_buckets.entry(owned_value_align_hash(v)).or_default();
+        if let Some(group) = groups.iter_mut().find(|g| r_items[g[0]] == *v) {
+            group.push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+
+    let mut out = vec![None; r_items.len()];
+    for (h, r_groups) in result_buckets {
+        let Some(p_groups) = pool_buckets.get(&h) else {
+            continue;
+        };
+        for r_group in r_groups {
+            let sample = &r_items[r_group[0]];
+            // `NaN` (or any container holding `NaN`) never satisfies `==`, so `find` returns `None`.
+            let Some(p_group) = p_groups.iter().find(|g| pool[g[0]] == *sample) else {
+                continue;
+            };
+            let pool_count = p_group.len();
+            let result_count = r_group.len();
+            let may_match = (pool_count == 1 && result_count == 1)
+                || (pool_count >= 2 && pool_count == result_count && allow_equal_multi_in_order);
+            if may_match {
+                for (r_idx, &p_idx) in r_group.into_iter().zip(p_group) {
+                    out[r_idx] = Some(p_idx);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reconcile a slice/sequence write `(seq_val, seq_tree) -> result` without falling back to blind
+/// positional lockstep when deletions, prepends, reorders, or length changes are unaccounted for
+/// (#8484).
+///
+/// Ordinary in-place writes and exact single-stage static `del` remaps delegate to
+/// [`reconcile_presentation`]. Static single-stage `del` followed by trailing appends preserves the
+/// exact surviving prefix. Pure-delete tails align survivors via
+/// [`align_by_value_multiplicity_checked`]. Any other unaccounted deletion, length change, or
+/// non-preserving root write drops element presentation rather than risking misattribution.
 fn reconcile_seq_write_tree(
     seq_val: &OwnedValue,
     seq_tree: &CommentTree,
@@ -19536,6 +19708,8 @@ fn reconcile_seq_write_tree(
         return reconcile_presentation(seq_val, seq_tree, result, write_targets);
     };
     let non_static_del = has_non_static_del(write_tail);
+    let (tail_shape, del_stages) = classify_seq_write_tail(write_tail);
+    let non_preserving_root = has_non_preserving_root_write(write_tail);
     let mut removed: Vec<usize> = write_targets
         .iter()
         .filter_map(|t| match (t.path.as_slice(), t.kind) {
@@ -19543,36 +19717,73 @@ fn reconcile_seq_write_tree(
             _ => None,
         })
         .collect();
+    let drop_all = || {
+        CommentTree::array(
+            seq_tree.meta().clone(),
+            vec![CommentTree::empty(); r_items.len()],
+        )
+    };
+    let align_from = |pool_vals: &[OwnedValue], idx_map: Option<&[usize]>| {
+        let aligned = align_by_value_multiplicity_checked(pool_vals, r_items, true);
+        let items = aligned
+            .into_iter()
+            .map(|src| {
+                src.map_or_else(CommentTree::empty, |idx| {
+                    let p_idx = idx_map.map_or(idx, |m| m[idx]);
+                    seq_tree.at_index(p_idx).clone()
+                })
+            })
+            .collect();
+        CommentTree::array(seq_tree.meta().clone(), items)
+    };
+
     if !removed.is_empty() {
         removed = effective_removals(&removed);
         let survivors: Vec<usize> = (0..p_items.len())
             .filter(|i| removed.binary_search(i).is_err())
             .collect();
-        if survivors.len() == r_items.len() && !non_static_del {
+        if del_stages == 1
+            && survivors.len() == r_items.len()
+            && !non_static_del
+            && !non_preserving_root
+        {
             return reconcile_presentation(seq_val, seq_tree, result, write_targets);
         }
-        let surv_vals: Vec<OwnedValue> = survivors.iter().map(|&i| p_items[i].clone()).collect();
-        let aligned = align_by_value(&surv_vals, r_items);
-        let items = aligned
-            .into_iter()
-            .map(|src| {
-                src.map_or_else(CommentTree::empty, |s_idx| {
-                    seq_tree.at_index(survivors[s_idx]).clone()
-                })
-            })
-            .collect();
-        return CommentTree::array(seq_tree.meta().clone(), items);
+        // Static single `del` followed only by trailing appends: the surviving prefix is exact.
+        if tail_shape == SeqTailShape::SingleDelThenAppend
+            && !non_static_del
+            && r_items.len() >= survivors.len()
+            && survivors
+                .iter()
+                .enumerate()
+                .all(|(i, &p_idx)| r_items[i] == p_items[p_idx])
+        {
+            let mut items = vec![CommentTree::empty(); r_items.len()];
+            for (slot, &p_idx) in items.iter_mut().zip(&survivors) {
+                *slot = seq_tree.at_index(p_idx).clone();
+            }
+            return CommentTree::array(seq_tree.meta().clone(), items);
+        }
+        // Pure deletions only (e.g. `del(.[0], .[length - 2])`): every surviving element is an
+        // unmodified pristine item in document order, so multiplicity-checked matching is sound.
+        if tail_shape == SeqTailShape::PureDel {
+            if del_stages == 1 {
+                let surv_vals: Vec<OwnedValue> =
+                    survivors.iter().map(|&i| p_items[i].clone()).collect();
+                return align_from(&surv_vals, Some(&survivors));
+            }
+            return align_from(p_items, None);
+        }
+        return drop_all();
     }
-    if non_static_del || r_items.len() < p_items.len() {
-        let aligned = align_by_value(p_items, r_items);
-        let items = aligned
-            .into_iter()
-            .map(|src| {
-                src.map_or_else(CommentTree::empty, |p_idx| seq_tree.at_index(p_idx).clone())
-            })
-            .collect();
-        return CommentTree::array(seq_tree.meta().clone(), items);
+
+    if non_static_del || non_preserving_root || r_items.len() < p_items.len() {
+        if tail_shape == SeqTailShape::PureDel {
+            return align_from(p_items, None);
+        }
+        return drop_all();
     }
+
     reconcile_presentation(seq_val, seq_tree, result, write_targets)
 }
 
