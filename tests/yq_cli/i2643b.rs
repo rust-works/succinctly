@@ -1,7 +1,7 @@
 //! #2643 steps 2 & 3: bare `del($y)` (live-slot deletion from the bound node's parent) and
 //! variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`,
-//! `(. as $y | $y.a) = 5`, `|=`, `+=`, `-=`, `*=`, `//=`, mixed commas, and writes inside
-//! constructions) in yq mode, while keeping jq mode 100% untouched.
+//! `(. as $y | $y.a) = 5`, `|=`, `+=`, `-=`, `*=`, `//=` under `--jq-extensions` (#6981), mixed
+//! commas, and writes inside constructions) in yq mode, while keeping jq mode 100% untouched.
 //!
 //! Every expected output and exit status below was captured live from pinned yq v4.53.3
 //! (`-o=json -I=0`, plus default YAML for anchor-soundness and comment-preservation checks) and
@@ -170,14 +170,23 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         "(.a as $y | .c | $y.b) -= 1",
         "(. as $y | $y.a.b) -= 1",
         "(.a as $y | .c | $y.b) *= 2",
-        "(.a as $y | .c | $y.b) //= 5",
-        "(. as $y | $y.a) //= 5",
         "(.a as $y | .c | $y.b) = (1, 2)",
         "(.a as $y | .c | $y.b) = select(false)",
         "(.a as $y | .c | $y | select(false) | .b) |= error(\"boom\")",
     ];
     for filter in noops {
         let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, MAP_JSON, ""),
+            "{filter}"
+        );
+    }
+
+    // `//=` requires `--jq-extensions` in yq mode (#6981) and matches `|=` as a no-op.
+    let jq_ext = &["-o=json", "-I=0", "--jq-extensions"];
+    for filter in ["(.a as $y | .c | $y.b) //= 5", "(. as $y | $y.a) //= 5"] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, MAP, jq_ext)?;
         assert_eq!(
             (code, out.as_str(), err.as_str()),
             (0, MAP_JSON, ""),
@@ -344,6 +353,11 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
             ARR2,
             "Error: boom\n",
         ),
+        (
+            "(.a as $y | ($y.b, (.c | select(false)))) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
     ];
     for (filter, doc, expected_err) in exact_errors {
         let (out, err, code) = run(filter, doc)?;
@@ -354,12 +368,17 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
         );
     }
 
-    // Compound assignment type errors propagate.
-    for filter in [
-        "(. as $y | $y.a.b) -= \"bad\"",
-        "(.a as $y | .c | $y.b) -= \"bad\"",
+    // Compound assignment type errors propagate, including inside nested mixed commas.
+    for (filter, doc) in [
+        ("(. as $y | $y.a.b) -= \"bad\"", MAP),
+        ("(.a as $y | .c | $y.b) -= \"bad\"", MAP),
+        (
+            "(.a as $y | ($y.b, .c.b)) -= [1]",
+            "a: {b: 1}\nc: {b: [1]}\n",
+        ),
+        ("(.a as $y | .c | ($y, .b)) += 1", MAP),
     ] {
-        let (out, err, code) = run(filter, MAP)?;
+        let (out, err, code) = run(filter, doc)?;
         assert_eq!(code, 1, "{filter}");
         assert_eq!(out, "", "{filter}");
         assert_ne!(err, "", "{filter}");

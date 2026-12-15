@@ -85334,6 +85334,12 @@ fn resolve_as_source_sink<'a, S: EvalSemantics>(
             identity_at.clone(),
             if ambiguous {
                 Some(Origin::Unproven)
+            } else if S::TAG == EvalTag::Yq && frame.yq_write_target {
+                // #2643: in yq write-target resolution, wrap every `as`-bound value in
+                // `Expr::TrackedVar` (even non-identity sources like `.a as $y`) so downstream
+                // stages can distinguish a variable-rooted target (`$y.b`) from a plain literal or
+                // constructed value, without certifying it as a live document path.
+                origin.or(Some(Origin::Untracked))
             } else {
                 origin
             },
@@ -99544,10 +99550,10 @@ fn try_resolve_yq_var_write_stages(tail: &[Expr], value: &OwnedValue) -> Option<
 }
 
 /// Whether `expr` is a single yq write target rooted at a bound variable (either an outer
-/// substituted [`Expr::TrackedVar`] or an inner `as` binding inside the LHS) whose steps all stay
+/// substituted [`Expr::TrackedVar`] or an inner `as` binding in `bound_vars`) whose steps all stay
 /// inside the variable's copy (#2643).
 #[inline(never)]
-fn is_yq_var_rooted_write_member(expr: &Expr) -> bool {
+fn is_yq_var_rooted_write_member_in(expr: &Expr, bound_vars: &[&str]) -> bool {
     fn is_var_rooted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
         match unwrap_paren(expr) {
             Expr::TrackedVar(_) => true,
@@ -99570,28 +99576,100 @@ fn is_yq_var_rooted_write_member(expr: &Expr) -> bool {
             _ => false,
         }
     }
-    is_var_rooted_in(expr, &[]) && is_yq_var_write_subexpr(expr)
+    is_var_rooted_in(expr, bound_vars) && is_yq_var_write_subexpr(expr)
 }
 
 /// Whether `expr` is a single yq write target that leaves the document unchanged because its head
 /// is either a built collection (#8454) or a bound variable (#2643).
-fn is_yq_noop_write_member(expr: &Expr) -> bool {
-    is_yq_built_collection_head_member(expr) || is_yq_var_rooted_write_member(expr)
+fn is_yq_noop_write_member_in(expr: &Expr, bound_vars: &[&str]) -> bool {
+    is_yq_built_collection_head_member(expr) || is_yq_var_rooted_write_member_in(expr, bound_vars)
 }
 
-/// Whether `path_expr` is or contains (in a top-level comma) a built-collection-headed (#8454) or
-/// variable-rooted (#2643) write member.
+/// Whether `path_expr` is or contains (including inside nested `as` / pipe / comma wrappers) a
+/// built-collection-headed (#8454) or variable-rooted (#2643) write member.
 #[inline(never)]
 fn yq_has_noop_write_member(path_expr: &Expr) -> bool {
+    fn has_in(expr: &Expr, bound_vars: &[&str]) -> bool {
+        if is_yq_noop_write_member_in(expr, bound_vars) {
+            return true;
+        }
+        match unwrap_paren(expr) {
+            Expr::Comma(members) => members.iter().any(|m| has_in(m, bound_vars)),
+            Expr::As {
+                expr: rhs,
+                var,
+                body,
+            } if is_yq_var_write_subexpr(rhs) => {
+                let mut next = bound_vars.to_vec();
+                next.push(var.as_str());
+                has_in(body, &next)
+            }
+            Expr::Pipe(stages) if stages.iter().all(is_yq_var_write_subexpr) => {
+                stages.iter().any(|stage| has_in(stage, bound_vars))
+            }
+            _ => false,
+        }
+    }
+    has_in(path_expr, &[])
+}
+
+/// Project `path_expr` down to only its built-collection-headed (#8454) and variable-rooted
+/// (#2643) write targets, preserving enclosing `as` bindings and pipe prefixes while pruning live
+/// document siblings from top-level and nested commas. Returns `None` when `path_expr` contains no
+/// such no-op target.
+#[cold]
+#[inline(never)]
+fn yq_extract_noop_write_expr(path_expr: &Expr, bound_vars: &[&str]) -> Option<Expr> {
+    if is_yq_noop_write_member_in(path_expr, bound_vars) {
+        return Some(path_expr.clone());
+    }
     match unwrap_paren(path_expr) {
-        Expr::Comma(members) => members.iter().any(yq_has_noop_write_member),
-        _ => is_yq_noop_write_member(path_expr),
+        Expr::Comma(members) => {
+            let mut kept: Vec<Expr> = Vec::new();
+            for member in members {
+                if let Some(noop) = yq_extract_noop_write_expr(member, bound_vars) {
+                    kept.push(noop);
+                }
+            }
+            match kept.len() {
+                0 => None,
+                1 => kept.into_iter().next(),
+                _ => Some(Expr::Comma(kept)),
+            }
+        }
+        Expr::As {
+            expr: rhs,
+            var,
+            body,
+        } if is_yq_var_write_subexpr(rhs) => {
+            let mut next = bound_vars.to_vec();
+            next.push(var.as_str());
+            let noop_body = yq_extract_noop_write_expr(body, &next)?;
+            Some(Expr::As {
+                expr: rhs.clone(),
+                var: var.clone(),
+                body: Box::new(noop_body),
+            })
+        }
+        Expr::Pipe(stages) if stages.iter().all(is_yq_var_write_subexpr) => {
+            for (i, stage) in stages.iter().enumerate() {
+                if let Some(noop_stage) = yq_extract_noop_write_expr(stage, bound_vars) {
+                    let mut rebuilt = Vec::with_capacity(stages.len());
+                    rebuilt.extend(stages[..i].iter().cloned());
+                    rebuilt.push(noop_stage);
+                    rebuilt.extend(stages[i + 1..].iter().cloned());
+                    return Some(Expr::Pipe(rebuilt.into()));
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
 /// Run `filter_expr` against every target produced by built-collection-headed (#8454) or
-/// variable-rooted (#2643) member(s) of `path_expr`, discarding outputs and propagating the first
-/// escape.
+/// variable-rooted (#2643) member(s) of `path_expr` (including inside nested `as` / pipe / comma
+/// wrappers), discarding outputs and propagating the first escape.
 #[cold]
 #[inline(never)]
 fn run_yq_noop_target_update_filter(
@@ -99599,17 +99677,13 @@ fn run_yq_noop_target_update_filter(
     filter_expr: &Expr,
     doc: &OwnedValue,
 ) -> Result<(), EvalEscape> {
-    match unwrap_paren(path_expr) {
-        Expr::Comma(members) => {
-            for member in members {
-                run_yq_noop_target_update_filter(member, filter_expr, doc)?;
-            }
-            return Ok(());
-        }
-        _ if !is_yq_noop_write_member(path_expr) => return Ok(()),
-        _ => {}
+    if !yq_has_noop_write_member(path_expr) {
+        return Ok(());
     }
-    let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(path_expr, doc);
+    let Some(noop_expr) = yq_extract_noop_write_expr(path_expr, &[]) else {
+        return Ok(());
+    };
+    let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(&noop_expr, doc);
     if let Some(esc) = escape {
         return Err(esc);
     }
