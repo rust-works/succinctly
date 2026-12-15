@@ -24819,16 +24819,25 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 FormatType::YqYaml(n) => crate::jq::stream::yq_to_yaml_indent_width(*n),
                 _ => 2,
             };
-            // #8790: an unwrapped scalar or null document root keeps its leading header and raw
-            // spelling (`# h\n!foo\n# c` -> `# h\n`, `# h\n!!null\n# c` -> `# h\n`, `!!null\n# c`
-            // -> `\n`), which `stream_yaml_as_document` writes identically to the CLI's identity
-            // path. A header-only document's header already ends in its own `\n`.
+            // #8790, #8770: an unwrapped YAML scalar cursor keeps its raw text (and, for a
+            // document root, its leading header: `# h\n!foo\n# c` -> `# h\n`, `# h\n!!null\n# c`
+            // -> `# h\n`, `!!null\n# c` -> `\n`), written identically to the CLI's streaming path
+            // by `stream_yaml_as_document`. For a navigated scalar (`.c | to_yaml` over
+            // `c: !!bool maybe`, `c: !!null zzz`, `c: ~`, `c: True`), this preserves the node's
+            // own spelling instead of falling back to the canonical owned value. A header-only
+            // document's header already ends in its own `\n`.
             let unwrapped_doc_scalar = if super::eval::yq_unwraps_scalars()
                 && !matches!(owned, OwnedValue::Array(_) | OwnedValue::Object(_))
             {
                 cursor
                     .as_ref()
-                    .filter(|c| !c.is_alias() && c.is_document_content())
+                    .filter(|c| {
+                        !c.is_alias()
+                            && (c.is_document_content()
+                                || (c.kind() == Some("scalar")
+                                    && !value.is_array()
+                                    && !value.is_object()))
+                    })
                     .and_then(|c| {
                         let mut text = String::new();
                         c.stream_yaml_as_document(&mut text, IndentSpec::spaces(indent), false)

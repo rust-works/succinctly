@@ -926,7 +926,8 @@ $ printf 'd: !!int 1_000\n' | succinctly yq -o json -I0 '.d + 1'         # 1001 
 Not covered here:
 - A form yq cannot encode (`!!int 0b1_0`, `!!int 1_0.5`, `!!int 9_223_372_036_854_775_808`, `!!float 0x1_f`) is an error in yq's JSON encoder and an arithmetic error; this reads it as the string, as it does `!!int abc`.
   A prefixed integer under `!!float` (`!!float 0x1_2`, `!!float 0o1_7`) is the float `18.0`/`15.0` here on the routes that compute, where yq's float parser refuses it; the streamed `-o=json` writer refuses `!!float 0x12` and `0o17` with `ParseFloat`'s syntax error as yq does (#7115).
-- An underscored `!!float` (`!!float 1_0.5`, `1_000`, `1_0e1_0`) keeps its text through `tostring`, YAML output, a copy and the JSON writers (`1000.0`), as an underscored `!!int` does (#6958). Three residuals: `-P` over a document that holds one keeps the `!!float` tag, where yq strips it (`a: 1_0.5`); `to_yaml` of one prints the tag under YAML output (`!!float 1_0.5`), where yq prints the text alone (JSON output agrees: `"!!float 1_0.5\n"`); and an untagged `a: 1_0.5` is the string `1_0.5` here, where yq reads the float 10.5 (the recorded input-spec divergence for underscored numbers).
+- An underscored `!!float` (`!!float 1_0.5`, `1_000`, `1_0e1_0`) keeps its text through `tostring`, `to_yaml`, YAML output, a copy and the JSON writers (`1000.0`), as an underscored `!!int` does (#6958, #8770).
+  Two residuals remain: `-P` over a document that holds one keeps the `!!float` tag, where yq strips it (`a: 1_0.5`), and an untagged `a: 1_0.5` is the string `1_0.5` here, where yq reads the float 10.5 (the recorded input-spec divergence for underscored numbers).
 
 ### A scalar under an unknown `!!` tag is its text (#6299)
 
@@ -6668,6 +6669,8 @@ its text (`numeric_display_string`, so `==` and `tostring` agree about a compute
     along there (`.c = .a` on `a: "x" # n` is `c: "x" # n`); the trailing comment and the flow
     style of a plain `=` from a static read are copied since #5249, the quoting is copied since #5257;
   - an empty value inside a flow collection (`{x: , y: 1}`) prints `null` where yq prints `''`.
+  - a mis-tagged `!!bool` or `!!null` scalar whose text does not name its value (`!!bool maybe`, `!!null zzz`, `!!bool yes`) keeps its text through `=`, `|=`, `del`, `sort_keys`, metadata writes ([#8524](https://github.com/rust-works/succinctly/issues/8524)), bare single-stage `|= reverse`, `to_yaml`/`@yaml`, and unwrapped bound reads such as `1 as $i | .c` ([#8770](https://github.com/rust-works/succinctly/issues/8770), `tests/yq_cli/i8770.rs`).
+    Other routes — `with(...)` updates (`with(.c; . |= .)`), non-bare sequence reorders (`.d |= (. | reverse)`, `.d |= sort`, `sort_by`, `unique`, `unique_by`), copy-then-overwrite chains (`.e = .c | .c = false`), and compound assignments (`+=`, `*=`, `-=`, `//=`) — still drop the mis-tagged text conservatively to avoid misattributing text onto the wrong element and wait on [ADR-0028](../adrs/adr-0028.md) Alternative A (`OwnedValue::SpelledScalar`, [#8770](https://github.com/rust-works/succinctly/issues/8770)).
 - **Spellings `OwnedValue` cannot keep** ([#2802](https://github.com/rust-works/succinctly/issues/2802)):
   `True == "true"` and `!!bool "yes" == true` are `true` here (yq `false`, its text is
   `True`/`yes`), and `"~" == null` is `true` here (yq `false`).
@@ -8384,7 +8387,8 @@ What is left is a value with no node to read: `[.a] | to_yaml` over `a: {b: 1}` 
 A string at the top level of `@yaml` or `to_yaml` is its own text while `--unwrapScalar` holds, which is the default ([#5836](https://github.com/rust-works/succinctly/issues/5836), `tests/yq_cli/i5836.rs`).
 yq's encoder unwraps a scalar root.
 With `--unwrapScalar` off, `@yaml` and `to_yaml` of a scalar node write it as it was written, anchor, tag, quoting, block style and comments included ([#8662](https://github.com/rust-works/succinctly/issues/8662), `tests/yq_cli/i8662.rs`).
-Differences that remain include these: a comment on its own line above a value that sits below its key (`a:` / `  # h` / `  x`) is not written, and under `--unwrapScalar` a `~`, `Null` or `TRUE` node is respelled (`null`, `true`) where yq keeps the text.
+Under `--unwrapScalar`, `@yaml` and `to_yaml` of a YAML scalar node also keep the node's own text (`~`, `Null`, `TRUE`, `!!bool maybe`, `!!null zzz`, [#8770](https://github.com/rust-works/succinctly/issues/8770), `tests/yq_cli/i8770.rs`).
+One difference remains: a comment on its own line above a value that sits below its key (`a:` / `  # h` / `  x`) is not written.
 So `"<<" | @yaml` is `<<`, `"1"` is `1`, `"- x"` is `- x` and `"x\ny"` is two lines.
 go-yaml would quote each of them, and they were quoted here.
 A string node that is an alias is still `*name`, as the unwrapped root is the alias node.
