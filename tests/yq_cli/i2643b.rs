@@ -503,6 +503,30 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
             "(.a as $y | (($y.missing | ($y.missing // $y.b)) // .c.b)) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
         ),
+        (
+            "(.a as $y | (($y.missing | ($y.b // .x)) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | ($y.missing, ($y.b, .x))) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | (select(false) | $y.b)) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | (.x // $y.b)) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing | (.a as $z | $z.b)) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing | ($y.missing // .x)) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
     ];
     for (filter, expected) in alt_cases {
         let (out, err, code) = run(filter, MAP)?;
@@ -545,6 +569,11 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         ),
         (
             "(.a as $y | (($y.f.sub, $y.b) // .c.b)) = 5",
+            "a: {b: 1, f: null}\nc: {b: 1}\n",
+            "{\"a\":{\"b\":1,\"f\":null},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing | ($y.f // $y.b)) // .c.b)) = 5",
             "a: {b: 1, f: null}\nc: {b: 1}\n",
             "{\"a\":{\"b\":1,\"f\":null},\"c\":{\"b\":1}}\n",
         ),

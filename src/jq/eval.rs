@@ -99759,6 +99759,89 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
     }
 }
 
+/// Evaluate `stages` under yq plain-assignment Pass 2 (`DontAutoCreate: true`, #2643) starting
+/// from `initial` (which may be empty for a nested pipe inside an empty context).
+#[cold]
+#[inline(never)]
+fn eval_yq_dont_auto_create_pipe(
+    stages: &[Expr],
+    mut current: Vec<OwnedValue>,
+    out: &mut Vec<OwnedValue>,
+) {
+    for stage in stages {
+        if is_yq_var_stage_once_prefix(stage).is_some() {
+            // #6821 drain prefix: Pass 1 already validated errors; clear `current` so the
+            // following `$v`-headed stage runs once.
+            current.clear();
+            continue;
+        }
+        if is_yq_tracked_var_headed_write(stage) {
+            // #6821: yq's `GET_VARIABLE` emits `$v` once regardless of whether the preceding stage
+            // produced 0 or N outputs.
+            let mut next = Vec::new();
+            eval_yq_dont_auto_create(stage, &OwnedValue::Null, &mut next);
+            current = next;
+            continue;
+        }
+        if current.is_empty() {
+            let mut next = Vec::new();
+            eval_yq_dont_auto_create_empty(stage, &mut next);
+            current = next;
+            continue;
+        }
+        let mut next = Vec::new();
+        for v in &current {
+            eval_yq_dont_auto_create(stage, v, &mut next);
+        }
+        current = next;
+    }
+    out.extend(current);
+}
+
+/// Evaluate `expr` over an empty yq context under plain-assignment Pass 2 (`DontAutoCreate: true`,
+/// #2643): `$v`-headed subexpressions still emit once via `#6821` `GET_VARIABLE`, nested commas
+/// and pipes propagate that re-seeding, and `//` runs its per-output check over whatever `left`
+/// produced (emitting nothing when `left` itself yields zero outputs on the empty context).
+#[cold]
+#[inline(never)]
+fn eval_yq_dont_auto_create_empty(expr: &Expr, out: &mut Vec<OwnedValue>) {
+    if is_yq_tracked_var_headed_write(expr) {
+        eval_yq_dont_auto_create(expr, &OwnedValue::Null, out);
+        return;
+    }
+    match expr {
+        Expr::Paren(inner) | Expr::Optional(inner) => {
+            eval_yq_dont_auto_create_empty(inner, out);
+        }
+        Expr::Comma(items) => {
+            for item in items {
+                eval_yq_dont_auto_create_empty(item, out);
+            }
+        }
+        Expr::Pipe(stages) => {
+            eval_yq_dont_auto_create_pipe(stages, Vec::new(), out);
+        }
+        Expr::Alternative(left, right) => {
+            let mut left_vals = Vec::new();
+            eval_yq_dont_auto_create_empty(left, &mut left_vals);
+            for lv in left_vals {
+                if lv.is_truthy() {
+                    out.push(lv);
+                } else {
+                    let mut right_vals = Vec::new();
+                    eval_yq_dont_auto_create_empty(right, &mut right_vals);
+                    if right_vals.is_empty() {
+                        out.push(lv);
+                    } else {
+                        out.extend(right_vals);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Evaluate a yq variable-rooted write target under yq plain-assignment Pass 2
 /// (`DontAutoCreate: true`, #2643) after Pass 1 has already validated errors: missing mapping keys
 /// on objects (and field/string lookups on `null`/scalars) yield zero outputs instead of `null`.
@@ -99799,43 +99882,7 @@ fn eval_yq_dont_auto_create(expr: &Expr, input: &OwnedValue, out: &mut Vec<Owned
             }
         }
         Expr::Pipe(stages) => {
-            let mut current = vec![input.clone()];
-            for stage in stages {
-                if is_yq_var_stage_once_prefix(stage).is_some() {
-                    // #6821 drain prefix: Pass 1 already validated errors; clear `current` so the
-                    // following `$v`-headed stage runs once.
-                    current.clear();
-                    continue;
-                }
-                if is_yq_tracked_var_headed_write(stage) {
-                    // #6821: yq's `GET_VARIABLE` emits `$v` once regardless of whether the
-                    // preceding stage produced 0 or N outputs.
-                    let mut next = Vec::new();
-                    eval_yq_dont_auto_create(stage, &OwnedValue::Null, &mut next);
-                    current = next;
-                    continue;
-                }
-                if current.is_empty() {
-                    // Inside a comma on an empty context (e.g. `$y.missing | ($y.b, .x)`), any
-                    // `$v`-headed comma member still emits once in yq.
-                    if let Expr::Comma(items) = unwrap_paren(stage) {
-                        let mut next = Vec::new();
-                        for item in items {
-                            if is_yq_tracked_var_headed_write(item) {
-                                eval_yq_dont_auto_create(item, &OwnedValue::Null, &mut next);
-                            }
-                        }
-                        current = next;
-                    }
-                    continue;
-                }
-                let mut next = Vec::new();
-                for v in &current {
-                    eval_yq_dont_auto_create(stage, v, &mut next);
-                }
-                current = next;
-            }
-            out.extend(current);
+            eval_yq_dont_auto_create_pipe(stages, vec![input.clone()], out);
         }
         Expr::Comma(items) => {
             for item in items {
