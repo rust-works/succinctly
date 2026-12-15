@@ -14900,9 +14900,19 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         }
         _ => false,
     };
+    let explicit_tags = cursor.index().has_explicit_tags();
     // A value derived from a node keeps that node's slot (or detaches cleanly) as a `del()`
     // target in yq (#4476): `tostring`, `length`, `tojson`, `type`, `not`, formats, arithmetic,
     // comparisons, boolean ops, `map`/`filter`, and pure deriving builtins.
+    let has_unowned_subexpr = |expr: &Expr| {
+        jq::walk::any_subexpr(expr, &mut |sub| match sub {
+            Expr::FuncCall { .. }
+            | Expr::DefCall { .. }
+            | Expr::Builtin(Builtin::EvalExpr(..) | Builtin::Load(..)) => true,
+            Expr::Builtin(Builtin::Tag | Builtin::Type) => explicit_tags,
+            _ => false,
+        })
+    };
     let is_deriving = |stage: &Expr| {
         let unwrapped = strip_parens(stage);
         if matches!(
@@ -14916,6 +14926,7 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         deleting
             && !selects_by_node_metadata(unwrapped)
             && !jq::walk::uses_cursor_metadata_builtins(unwrapped)
+            && !has_unowned_subexpr(unwrapped)
             && matches!(
                 unwrapped,
                 Expr::Arithmetic { .. }
@@ -14935,7 +14946,6 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                             | Builtin::Reverse
                             | Builtin::Unique
                             | Builtin::UniqueBy(_)
-                            | Builtin::Flatten
                             | Builtin::ToEntries
                             | Builtin::FromEntries
                             | Builtin::FromJson
@@ -14962,11 +14972,9 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                             | Builtin::Pick(_)
                             | Builtin::Omit(_)
                             | Builtin::GroupBy(_)
-                            | Builtin::MapValues(_)
                             | Builtin::Keys
                             | Builtin::KeysUnsorted
                             | Builtin::WithEntries(_)
-                            | Builtin::ArrayToMap
                     )
             )
     };
@@ -14995,7 +15003,6 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // `first(..)` of navigation and readers (`first(.a, line)`, `.b | (style, .)`) -- selects
     // nothing, and the evaluator takes its fresh node as yq does. A condition with an effect of its
     // own (`input`, `debug`, `halt`) is not run twice: the target runs as written.
-    let explicit_tags = cursor.index().has_explicit_tags();
     let mut effectful = false;
     // `eval(..)` runs its program detached from the document, so even the cursor answers
     // `eval("style")` with `""`: a target whose selection holds one refuses.

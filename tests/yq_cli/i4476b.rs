@@ -16,6 +16,7 @@ const DOC2: &str = r#"{"a":1,"b":2,"c":3,"s":"x","arr":[1,2,3],"empty_arr":[],"o
 const DOC_MIX: &str = r#"{"a":1,"b":"x","c":[1,2],"d":{"k":1}}"#;
 const DOC_ALIAS: &str = "a: &x\n  p: 1\n  q: 2\nb: *x\nc: 3\n";
 const DOC_SCALAR_ALIAS: &str = "a: &x 1\nb: *x\nc: 2\n";
+const DOC_MERGED: &str = "base: &m\n  p: 1\n  q: 2\nderived:\n  <<: *m\n  q: 20\n  r: 30\n";
 const DOC_STYLED: &str = "a: \"x\"\nb: 1\n";
 
 fn assert_yq_json_rows(doc: &str, rows: &[(&str, &str)]) -> Result<()> {
@@ -123,6 +124,59 @@ fn test_4476_recurse_derived_del_targets() -> Result<()> {
         (DOC_ALIAS, "del(.c, (.b | .. | tostring))", "{\"a\":{\"p\":1,\"q\":2}}\n"),
         (DOC_SCALAR_ALIAS, r#"del(.. | select(type == "!!int") | tostring)"#, "{\"b\":1}\n"),
         (DOC_SCALAR_ALIAS, "del(.. | select(. == 1) | tostring)", "{\"b\":1,\"c\":2}\n"),
+        // Merged mappings (`<<: *m`): `..` / `...` skip non-own merged keys so anchor keys are
+        // never corrupted.
+        (
+            DOC_MERGED,
+            "del(.derived | .. | select(. == 1) | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":20,\"r\":30}}\n",
+        ),
+        (
+            DOC_MERGED,
+            ".x = 1 | del(.derived | .. | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2},\"x\":1}\n",
+        ),
+        (
+            DOC_MERGED,
+            "del(.derived | .. | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2}}\n",
+        ),
+        (
+            DOC_MERGED,
+            "del(.derived | .. | select(. == 20) | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":2,\"r\":30}}\n",
+        ),
+        (
+            DOC_MERGED,
+            "del(.derived | .. | select(. == 30) | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":20}}\n",
+        ),
+        (
+            DOC_MERGED,
+            "del(.. | select(. == 1) | tostring)",
+            "{\"base\":{\"q\":2},\"derived\":{\"q\":20,\"r\":30}}\n",
+        ),
+        (
+            DOC_MERGED,
+            "del(.. | select(. == 20) | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":2,\"r\":30}}\n",
+        ),
+        (DOC_MERGED, "del(.. | tostring)", "{}\n"),
+        (
+            DOC_MERGED,
+            "del(.derived | ... | select(. == 1) | tostring)",
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":20,\"r\":30}}\n",
+        ),
+        (
+            DOC_MERGED,
+            r#"del(.derived | ... | select(. == "p") | tostring)"#,
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":20,\"r\":30}}\n",
+        ),
+        (
+            DOC_MERGED,
+            r#"del(.derived | ... | select(. == "r") | tostring)"#,
+            "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":20}}\n",
+        ),
         (
             DOC2,
             ".o |= del(.. | tostring)",
@@ -354,6 +408,13 @@ fn test_4476_arith_compare_boolean_and_post_select_del_targets() -> Result<()> {
             ("del((.f and true) | select(not))", no_f),
             ("del(.b, (. | tostring | select(false)))", no_b),
             ("del(.b, (. | tostring | select(true)))", &unchanged),
+            // Empty-context operand re-emission inside binary operators (may synthesize `If`).
+            ("del(((1 | select(false)) // .zz) + .b)", no_b),
+            ("del(((1 | select(false)) == .zz) or .b)", &unchanged),
+            ("del(((1 | select(false)) as $x | $x) + .b)", no_b),
+            ("del(.a, (((1 | select(false)) // .zz) + 1))", &unchanged),
+            ("del(.a, (((1 | select(false)) == .zz) or false))", &unchanged),
+            ("del(.a, (((1 | select(false)) as $x | $x) + 1))", &unchanged),
             // `parent` after derived values.
             ("del(.o.p + 1 | parent)", no_o),
             ("del(.o.p | tostring | parent)", no_o),
@@ -436,10 +497,6 @@ fn test_4476_map_filter_and_other_deriving_stages() -> Result<()> {
             ("del(.arr | reverse)", no_arr),
             ("del(.arr | unique)", no_arr),
             ("del(.arr | unique_by(.))", no_arr),
-            (
-                "del(.nested | flatten)",
-                "{\"a\":1,\"b\":2,\"c\":3,\"s\":\"x\",\"arr\":[1,2,3],\"empty_arr\":[],\"o\":{\"p\":5,\"q\":6},\"empty_o\":{},\"t\":true,\"f\":false,\"z\":null,\"nested2\":[[1],[2,3],[]]}\n",
-            ),
             ("del(.s | upcase)", no_s),
             ("del(.s | downcase)", no_s),
             ("del(.s | trim)", no_s),
@@ -456,7 +513,6 @@ fn test_4476_map_filter_and_other_deriving_stages() -> Result<()> {
             ("del(.o | with_entries(.))", &unchanged),
             ("del(.a, (.o | with_entries(.)))", &unchanged),
             ("del((.o | with_entries(.)), .a)", no_a),
-            ("del(.o | map_values(.))", no_o),
             (r#"del(.o | pick(["p"]))"#, no_o),
             (r#"del(.o | omit(["p"]))"#, no_o),
             ("del(.o | keys)", &unchanged),
@@ -526,7 +582,6 @@ fn test_4476_deriving_stage_errors_still_raise() -> Result<()> {
         (DOC2, "del(.a | sort)"),
         (DOC2, "del(.a | reverse)"),
         (DOC2, "del(.a | unique)"),
-        (DOC2, "del(.a | flatten)"),
         (DOC2, "del(.a | to_entries)"),
         (DOC2, "del(.o | from_entries)"),
         (DOC2, "del(.a | with_entries(.))"),

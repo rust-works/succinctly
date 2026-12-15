@@ -121913,7 +121913,7 @@ fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
 
 /// Whether an argument expression to a pure deriving builtin in `yq_del_walk_expr` can be
 /// evaluated directly against `OwnedValue` without needing walker side effects, path context,
-/// cursor metadata, or jq-only builtins (#4476).
+/// cursor metadata, `#8020`-sensitive owned reads, or jq-only builtins (#4476).
 fn yq_del_arg_is_pure_owned(arg: &Expr, bound_vars: &[&str]) -> bool {
     if contains_jq_only_del_subexpr_builtin(arg)
         || needs_path_context_outside_errors(arg)
@@ -121922,71 +121922,24 @@ fn yq_del_arg_is_pure_owned(arg: &Expr, bound_vars: &[&str]) -> bool {
         return false;
     }
     let shape = yq_owned_document::current();
+    if yq_condition_reads_differently_on_owned(arg, shape) {
+        return false;
+    }
     !any_subexpr(arg, &mut |e| match e {
         Expr::Var(name) => !bound_vars.contains(&name.as_str()),
         Expr::FuncCall { .. }
         | Expr::DefCall { .. }
         | Expr::Builtin(Builtin::EvalExpr(..) | Builtin::Load(..)) => true,
-        Expr::Builtin(Builtin::Select(cond)) => {
-            yq_condition_reads_differently_on_owned(cond, shape)
-        }
         other => is_yq_metadata_reader(other),
     })
 }
 
 /// Whether `builtin` is a yq deriving stage that keeps its input node's slot via
 /// `CreateReplacement` (`OwnedIdentityRule::Keeps`) and is evaluated in `yq_del_walk_expr`
-/// (#4476).
-fn yq_del_is_keeps_builtin(builtin: &Builtin) -> bool {
-    matches!(
-        builtin,
-        Builtin::ToString
-            | Builtin::Length
-            | Builtin::ToJson
-            | Builtin::Type
-            | Builtin::Upcase
-            | Builtin::Downcase
-            | Builtin::Trim
-            | Builtin::ToNumber
-            | Builtin::Sort
-            | Builtin::Reverse
-            | Builtin::Unique
-            | Builtin::Flatten
-            | Builtin::ToEntries
-            | Builtin::FromEntries
-            | Builtin::FromJson
-            | Builtin::FromYaml
-            | Builtin::Any
-            | Builtin::All
-            | Builtin::ToUnix
-            | Builtin::Shuffle
-            | Builtin::TextCodec(_)
-            | Builtin::Split(_)
-            | Builtin::Join(_)
-            | Builtin::Has(_)
-            | Builtin::Contains(_)
-            | Builtin::Test(_)
-            | Builtin::TestFlags(..)
-            | Builtin::Match(_)
-            | Builtin::MatchFlags(..)
-            | Builtin::Capture(_)
-            | Builtin::CaptureFlags(..)
-            | Builtin::Sub(..)
-            | Builtin::SubFlags(..)
-            | Builtin::Pick(_)
-            | Builtin::Omit(_)
-            | Builtin::SortBy(_)
-            | Builtin::UniqueBy(_)
-            | Builtin::GroupBy(_)
-            | Builtin::MapValues(_)
-            | Builtin::AnyC(..)
-            | Builtin::AllC(..)
-    )
-}
-
-/// Whether `builtin` is a `Keeps` deriving stage whose arguments (if any) are safe to evaluate on
-/// `OwnedValue` inside `yq_del_walk_expr` (#4476).
-fn yq_del_admitted_keeps_builtin(builtin: &Builtin, bound_vars: &[&str]) -> bool {
+/// (#4476). When `check_args` is `Some(bound_vars)`, also validates that every argument is safe
+/// to evaluate directly on `OwnedValue`.
+fn yq_del_keeps_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bool {
+    let pure = |arg: &Expr| check_args.map_or(true, |bv| yq_del_arg_is_pure_owned(arg, bv));
     match builtin {
         Builtin::ToString
         | Builtin::Length
@@ -121999,7 +121952,6 @@ fn yq_del_admitted_keeps_builtin(builtin: &Builtin, bound_vars: &[&str]) -> bool
         | Builtin::Sort
         | Builtin::Reverse
         | Builtin::Unique
-        | Builtin::Flatten
         | Builtin::ToEntries
         | Builtin::FromEntries
         | Builtin::FromJson
@@ -122020,55 +121972,34 @@ fn yq_del_admitted_keeps_builtin(builtin: &Builtin, bound_vars: &[&str]) -> bool
         | Builtin::Omit(arg)
         | Builtin::SortBy(arg)
         | Builtin::UniqueBy(arg)
-        | Builtin::GroupBy(arg)
-        | Builtin::MapValues(arg) => yq_del_arg_is_pure_owned(arg, bound_vars),
+        | Builtin::GroupBy(arg) => pure(arg),
         Builtin::TestFlags(a, b)
         | Builtin::MatchFlags(a, b)
         | Builtin::CaptureFlags(a, b)
-        | Builtin::Sub(a, b) => {
-            yq_del_arg_is_pure_owned(a, bound_vars) && yq_del_arg_is_pure_owned(b, bound_vars)
-        }
-        Builtin::SubFlags(a, b, c) => {
-            yq_del_arg_is_pure_owned(a, bound_vars)
-                && yq_del_arg_is_pure_owned(b, bound_vars)
-                && yq_del_arg_is_pure_owned(c, bound_vars)
-        }
+        | Builtin::Sub(a, b) => pure(a) && pure(b),
+        Builtin::SubFlags(a, b, c) => pure(a) && pure(b) && pure(c),
         Builtin::AnyC(a, b) | Builtin::AllC(a, b) => {
             // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73.
-            yq_del_arg_is_pure_owned(a, bound_vars)
-                && b.as_deref()
-                    .map_or(true, |e| yq_del_arg_is_pure_owned(e, bound_vars))
+            pure(a) && b.as_deref().map_or(true, pure)
         }
         _ => false,
     }
 }
 
 /// Whether `builtin` is a yq stage that always produces a parentless node
-/// (`OwnedIdentityRule::Detaches`) in `yq_del_walk_expr` (#4476).
-fn yq_del_is_detaches_builtin(builtin: &Builtin) -> bool {
-    matches!(
-        builtin,
-        Builtin::Keys
-            | Builtin::KeysUnsorted
-            | Builtin::EnvObject(_)
-            | Builtin::StrEnv(_)
-            | Builtin::Now
-            | Builtin::ArrayToMap
-            | Builtin::WithEntries(_)
-    )
-}
-
-/// Whether `builtin` is a `Detaches` stage whose arguments (if any) are safe to evaluate on
-/// `OwnedValue` inside `yq_del_walk_expr` (#4476).
-fn yq_del_admitted_detaches_builtin(builtin: &Builtin, bound_vars: &[&str]) -> bool {
+/// (`OwnedIdentityRule::Detaches`) in `yq_del_walk_expr` (#4476). When `check_args` is
+/// `Some(bound_vars)`, also validates that its argument (if any) is safe to evaluate directly on
+/// `OwnedValue`.
+fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bool {
     match builtin {
         Builtin::Keys
         | Builtin::KeysUnsorted
         | Builtin::EnvObject(_)
         | Builtin::StrEnv(_)
-        | Builtin::Now
-        | Builtin::ArrayToMap => true,
-        Builtin::WithEntries(arg) => yq_del_arg_is_pure_owned(arg, bound_vars),
+        | Builtin::Now => true,
+        Builtin::WithEntries(arg) => {
+            check_args.map_or(true, |bv| yq_del_arg_is_pure_owned(arg, bv))
+        }
         _ => false,
     }
 }
@@ -122076,14 +122007,14 @@ fn yq_del_admitted_detaches_builtin(builtin: &Builtin, bound_vars: &[&str]) -> b
 /// Whether `expr` can be walked faithfully by [`yq_del_walk_expr`] (#8728, #8454, #4476). Declined
 /// shapes (unbound variables at the spine, `DefCall`/`FuncDef`, metadata readers,
 /// `reduce`/`foreach`, `try`/`catch`, `if`, fractional literal indices/slices, path-context
-/// conditions like `key`, and `select(...)` conditions that read differently on expanded
-/// `OwnedValue` under `#8020`) fall back to the general resolver.
+/// conditions like `key`, and `select(...)`/`filter(...)` conditions that read differently on
+/// expanded `OwnedValue` under `#8020`) fall back to the general resolver.
 fn yq_del_walk_admitted(expr: &Expr) -> bool {
-    yq_del_walk_admitted_in(expr, &[])
+    yq_del_walk_admitted_in(expr, &[], false)
 }
 
 #[inline(never)]
-fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
+fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -> bool {
     if native_stack_exhausted() {
         return false;
     }
@@ -122106,8 +122037,8 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
         | Expr::Format(_)
         | Expr::Builtin(Builtin::Empty | Builtin::Parent) => true,
         Expr::Builtin(b)
-            if yq_del_admitted_keeps_builtin(b, bound_vars)
-                || yq_del_admitted_detaches_builtin(b, bound_vars) =>
+            if yq_del_keeps_builtin(b, Some(bound_vars))
+                || yq_del_detaches_builtin(b, Some(bound_vars)) =>
         {
             true
         }
@@ -122117,8 +122048,10 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
             yq_del_subexpr_admitted(cond)
                 && !yq_condition_reads_differently_on_owned(cond, yq_owned_document::current())
         }
-        Expr::Builtin(Builtin::Map(body) | Builtin::Filter(body)) => {
-            yq_del_walk_admitted_in(body, bound_vars)
+        Expr::Builtin(Builtin::Map(body)) => yq_del_walk_admitted_in(body, bound_vars, true),
+        Expr::Builtin(Builtin::Filter(pred)) => {
+            yq_del_walk_admitted_in(pred, bound_vars, true)
+                && !yq_condition_reads_differently_on_owned(pred, yq_owned_document::current())
         }
         Expr::Array(inner) => yq_del_subexpr_admitted(inner),
         Expr::Object(entries) => entries.iter().all(|entry| {
@@ -122129,39 +122062,43 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
                 }
         }),
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => {
-            yq_del_walk_admitted_in(inner, bound_vars)
+            yq_del_walk_admitted_in(inner, bound_vars, in_subexpr)
         }
         Expr::Pipe(stages) => {
-            let prefix_len =
-                yq_del_var_slot_reader_tail_split(stages, bound_vars).unwrap_or(stages.len());
+            let prefix_len = if in_subexpr {
+                stages.len()
+            } else {
+                yq_del_var_slot_reader_tail_split(stages, bound_vars).unwrap_or(stages.len())
+            };
             stages[..prefix_len].iter().enumerate().all(|(i, stage)| {
                 if let Some(input) = stages[..prefix_len]
                     .get(i + 1)
                     .filter(|next| yq_stage_starts_with_once_target(next, bound_vars))
                     .and_then(|_| is_yq_var_stage_once_prefix(stage))
                 {
-                    yq_del_walk_admitted_in(input, bound_vars)
+                    yq_del_walk_admitted_in(input, bound_vars, in_subexpr)
                 } else {
-                    yq_del_walk_admitted_in(stage, bound_vars)
+                    yq_del_walk_admitted_in(stage, bound_vars, in_subexpr)
                 }
             })
         }
         Expr::Comma(branches) => branches
             .iter()
-            .all(|branch| yq_del_walk_admitted_in(branch, bound_vars)),
+            .all(|branch| yq_del_walk_admitted_in(branch, bound_vars, in_subexpr)),
         Expr::Alternative(left, right)
         | Expr::Arithmetic { left, right, .. }
         | Expr::Compare { left, right, .. }
         | Expr::And(left, right)
         | Expr::Or(left, right) => {
-            yq_del_walk_admitted_in(left, bound_vars) && yq_del_walk_admitted_in(right, bound_vars)
+            yq_del_walk_admitted_in(left, bound_vars, in_subexpr)
+                && yq_del_walk_admitted_in(right, bound_vars, in_subexpr)
         }
         Expr::IndexExpr { target, key } => {
-            yq_del_walk_admitted_in(target, bound_vars) && yq_del_subexpr_admitted(key)
+            yq_del_walk_admitted_in(target, bound_vars, in_subexpr) && yq_del_subexpr_admitted(key)
         }
         Expr::SliceExpr { target, start, end } => {
             // `map_or(true, ..)`, not `is_none_or`: clippy's `msrv` (clippy.toml) is 1.73.
-            yq_del_walk_admitted_in(target, bound_vars)
+            yq_del_walk_admitted_in(target, bound_vars, in_subexpr)
                 && start.as_deref().map_or(true, yq_del_subexpr_admitted)
                 && end.as_deref().map_or(true, yq_del_subexpr_admitted)
         }
@@ -122175,7 +122112,7 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
             }
             let mut next_bound = bound_vars.to_vec();
             next_bound.push(var.as_str());
-            yq_del_walk_admitted_in(body, &next_bound)
+            yq_del_walk_admitted_in(body, &next_bound, in_subexpr)
         }
         _ => false,
     }
@@ -122836,6 +122773,50 @@ fn yq_del_eval_subexpr_with(
     Ok(nodes.into_iter().map(|n| n.value(doc).clone()).collect())
 }
 
+/// Evaluates an empty-context re-emission (`yq_empty_context_reemit`) for an operand of a binary
+/// operator (`+`, comparisons, `and`/`or`) during yq's `del()` walk (#4476).
+///
+/// Seeds with `Parentless(Null)` in `Subexpr { absent_field_is_null: false }` mode so synthesized
+/// rewrites (such as `Expr::If`) never inherit the outer live slot and never trip target-mode
+/// assertions.
+#[inline(never)]
+fn yq_del_walk_operand_reemit(
+    operand: &Expr,
+    doc: &mut OwnedValue,
+    optional: bool,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let Some(reemit) = yq_empty_context_reemit(operand) else {
+        return Ok(Vec::new());
+    };
+    let subexpr_mode = YqDelWalkMode::Subexpr {
+        absent_field_is_null: false,
+    };
+    if yq_del_walk_admitted(&reemit) || yq_del_subexpr_admitted(&reemit) {
+        return match yq_del_walk_expr_inner(
+            &reemit,
+            vec![YqDelNode::parentless(OwnedValue::Null)],
+            doc,
+            false,
+            subexpr_mode,
+        ) {
+            Ok(ns) => Ok(ns),
+            Err(EvalEscape::Error(e)) if suppresses(&e, optional) => Ok(Vec::new()),
+            Err(other) => Err(other),
+        };
+    }
+    let (values, escape) = {
+        let _scope = yq_as_source_scope::<YqSemantics>();
+        eval_owned_multi_keep_partial::<YqSemantics>(&reemit, &OwnedValue::Null)
+    };
+    if let Some(esc) = escape {
+        return match esc {
+            EvalEscape::Error(e) if suppresses(&e, optional) => Ok(Vec::new()),
+            other => Err(other),
+        };
+    }
+    Ok(values.into_iter().map(YqDelNode::parentless).collect())
+}
+
 fn yq_del_eval_binary_subexpr(
     operands: (&Expr, &Expr),
     nodes: Vec<YqDelNode>,
@@ -122856,29 +122837,26 @@ fn yq_del_eval_binary_subexpr(
     let mut out = Vec::new();
     for node in nodes {
         let mut left_nodes =
-            yq_del_walk_expr_inner(left, vec![node.clone()], doc, false, operand_mode)?;
+            match yq_del_walk_expr_inner(left, vec![node.clone()], doc, false, operand_mode) {
+                Ok(ns) => ns,
+                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                Err(other) => return Err(other),
+            };
         if left_nodes.is_empty() {
-            if let Some(reemit) = yq_empty_context_reemit(left) {
-                left_nodes =
-                    yq_del_walk_expr_inner(&reemit, vec![node.clone()], doc, false, operand_mode)?;
-            }
+            left_nodes = yq_del_walk_operand_reemit(left, doc, optional)?;
         }
         if left_nodes.is_empty() {
             if yq_empty_left_skips_right(op) {
                 continue;
             }
             let mut right_nodes =
-                yq_del_walk_expr_inner(right, vec![node.clone()], doc, false, operand_mode)?;
+                match yq_del_walk_expr_inner(right, vec![node.clone()], doc, false, operand_mode) {
+                    Ok(ns) => ns,
+                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                    Err(other) => return Err(other),
+                };
             if right_nodes.is_empty() {
-                if let Some(reemit) = yq_empty_context_reemit(right) {
-                    right_nodes = yq_del_walk_expr_inner(
-                        &reemit,
-                        vec![node.clone()],
-                        doc,
-                        false,
-                        operand_mode,
-                    )?;
-                }
+                right_nodes = yq_del_walk_operand_reemit(right, doc, optional)?;
             }
             if right_nodes.is_empty() {
                 if let Some(v) = yq_empty_operand_output(op, None) {
@@ -122896,17 +122874,13 @@ fn yq_del_eval_binary_subexpr(
         for ln in left_nodes {
             let lval = ln.value(doc).clone();
             let mut right_nodes =
-                yq_del_walk_expr_inner(right, vec![node.clone()], doc, false, operand_mode)?;
+                match yq_del_walk_expr_inner(right, vec![node.clone()], doc, false, operand_mode) {
+                    Ok(ns) => ns,
+                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                    Err(other) => return Err(other),
+                };
             if right_nodes.is_empty() {
-                if let Some(reemit) = yq_empty_context_reemit(right) {
-                    right_nodes = yq_del_walk_expr_inner(
-                        &reemit,
-                        vec![node.clone()],
-                        doc,
-                        false,
-                        operand_mode,
-                    )?;
-                }
+                right_nodes = yq_del_walk_operand_reemit(right, doc, optional)?;
             }
             if right_nodes.is_empty() {
                 if let Some(v) = yq_empty_operand_output(op, Some(&lval)) {
@@ -122984,7 +122958,28 @@ fn yq_del_walk_recursive_descent(
                         }
                     }
                     Some(OwnedValue::Object(map)) => {
-                        let keys: Vec<String> = map.keys().cloned().collect();
+                        let merged_keys: Vec<String> = if alias_identity::active() {
+                            let redirected = yq_del_redirect_container_path(doc, path);
+                            let check_path = redirected.as_deref().unwrap_or(path);
+                            let owned_path: Vec<OwnedValue> = check_path
+                                .iter()
+                                .map(|step| match step {
+                                    YqDelPathStep::Field(k) | YqDelPathStep::ObjectIntKey(k) => {
+                                        OwnedValue::String(k.clone().into())
+                                    }
+                                    YqDelPathStep::Index(i) => OwnedValue::Int(*i as i64),
+                                })
+                                .collect();
+                            alias_identity::merge_key_delete_targets(doc, &owned_path)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let keys: Vec<String> = map
+                            .keys()
+                            .filter(|k| !merged_keys.iter().any(|mk| mk == k.as_str()))
+                            .cloned()
+                            .collect();
                         for k in keys.into_iter().rev() {
                             let mut p = path.clone();
                             p.push(YqDelPathStep::Field(k.clone()));
@@ -123183,19 +123178,7 @@ fn yq_del_eval_boolean(
                 Err(other) => return Err(other),
             };
         if left_nodes.is_empty() {
-            if let Some(reemit) = yq_empty_context_reemit(left) {
-                left_nodes = match yq_del_walk_expr_inner(
-                    &reemit,
-                    vec![node.clone()],
-                    doc,
-                    false,
-                    operand_mode,
-                ) {
-                    Ok(ns) => ns,
-                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                    Err(other) => return Err(other),
-                };
-            }
+            left_nodes = yq_del_walk_operand_reemit(left, doc, optional)?;
         }
         if left_nodes.is_empty() {
             if short_circuit {
@@ -123211,19 +123194,7 @@ fn yq_del_eval_boolean(
                     Err(other) => return Err(other),
                 };
                 if right_nodes.is_empty() {
-                    if let Some(reemit) = yq_empty_context_reemit(right) {
-                        right_nodes = match yq_del_walk_expr_inner(
-                            &reemit,
-                            vec![node.clone()],
-                            doc,
-                            false,
-                            operand_mode,
-                        ) {
-                            Ok(ns) => ns,
-                            Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                            Err(other) => return Err(other),
-                        };
-                    }
+                    right_nodes = yq_del_walk_operand_reemit(right, doc, optional)?;
                 }
                 if right_nodes.is_empty() {
                     out.push(YqDelNode::parentless(OwnedValue::Bool(false)));
@@ -123251,19 +123222,7 @@ fn yq_del_eval_boolean(
                     Err(other) => return Err(other),
                 };
             if right_nodes.is_empty() {
-                if let Some(reemit) = yq_empty_context_reemit(right) {
-                    right_nodes = match yq_del_walk_expr_inner(
-                        &reemit,
-                        vec![node.clone()],
-                        doc,
-                        false,
-                        operand_mode,
-                    ) {
-                        Ok(ns) => ns,
-                        Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
-                        Err(other) => return Err(other),
-                    };
-                }
+                right_nodes = yq_del_walk_operand_reemit(right, doc, optional)?;
             }
             if right_nodes.is_empty() {
                 out.push(ln.replace(OwnedValue::Bool(false)));
@@ -124054,7 +124013,7 @@ fn yq_del_walk_expr_inner(
             Ok(out)
         }
         Expr::Literal(_) => yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, false),
-        Expr::Builtin(b) if yq_del_is_detaches_builtin(b) => {
+        Expr::Builtin(b) if yq_del_detaches_builtin(b, None) => {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, false)
         }
         stage if !mode.is_subexpr() && is_yq_metadata_reader(stage) => {
@@ -124085,7 +124044,7 @@ fn yq_del_walk_expr_inner(
         Expr::Not | Expr::Format(_) => {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, true)
         }
-        Expr::Builtin(b) if yq_del_is_keeps_builtin(b) => {
+        Expr::Builtin(b) if yq_del_keeps_builtin(b, None) => {
             yq_del_eval_owned_nodes(expr, nodes, doc, optional, mode, true)
         }
         Expr::Error(_) => {
