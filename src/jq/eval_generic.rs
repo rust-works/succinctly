@@ -9443,7 +9443,7 @@ fn yq_comma_array_generic<S: EvalSemantics, V: DocumentValue>(
             return partial_generic(Vec::new(), control);
         }
     }
-    array.finish_yq_nodes()
+    array.finish_yq_nodes::<S>()
 }
 
 /// How [`run_comma_branches`] left its input.
@@ -9673,9 +9673,10 @@ impl<V: DocumentValue> CommaArray<V> {
     }
 
     /// The array a yq-mode `,` construction makes (#8483): keeps every YAML document node as its
-    /// cursor (scalars and aliases included), building an owned array only when empty or when no
-    /// element is a document node.
-    fn finish_yq_nodes(self) -> GenericResult<V> {
+    /// cursor (scalars and aliases included), building an owned array only when empty, when no
+    /// element is a document node, or when `int_mapping_keys` is scoped (`del`/`delpaths`, #8726)
+    /// and mixed owned elements need the array-level int-key table.
+    fn finish_yq_nodes<S: EvalSemantics>(self) -> GenericResult<V> {
         let Self { mut nodes, elems } = self;
         let Some(elems) = elems else {
             if nodes.is_empty() {
@@ -9686,17 +9687,15 @@ impl<V: DocumentValue> CommaArray<V> {
             }
             return GenericResult::LazySeq(Box::new(LazySeq::from_repeating_cursors(nodes)));
         };
-        if elems.iter().any(|e| matches!(e, LazyElem::Cursor(_))) {
+        if !crate::jq::eval::int_mapping_keys::has_scope()
+            && elems.iter().any(|e| matches!(e, LazyElem::Cursor(_)))
+        {
             return GenericResult::LazySeq(Box::new(LazySeq::from_mixed(elems)));
         }
-        let out = elems
-            .into_iter()
-            .filter_map(|e| match e {
-                LazyElem::Owned(o) => Some(o),
-                LazyElem::Cursor(_) => None, // patchcov: coverage tolerate-line reason="unreachable: checked no LazyElem::Cursor above (#8483)"
-            })
-            .collect();
-        GenericResult::Owned(OwnedValue::array_from(out))
+        match to_owned_all_elems_shared::<S, V>(&elems) {
+            Ok(out) => GenericResult::Owned(OwnedValue::array_from(out)),
+            Err(e) => GenericResult::Error(e),
+        }
     }
 }
 
@@ -22153,15 +22152,14 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                     stages.first().map(unwrap_paren),
                     Some(Expr::IndexExpr { target, key })
                         if matches!(unwrap_paren(target), Expr::Identity)
-                            && closed_index_int::<S>(key).is_some()
+                            && closed_index_int::<S, V>(key).is_some()
                 ))
                 || (S::TAG == EvalTag::Yq
                     && matches!(
                         stages.first().map(unwrap_paren),
                         Some(Expr::SliceExpr { target, start, end })
                             if matches!(unwrap_paren(target), Expr::Identity)
-                                && crate::jq::eval::owned_closed_slice_bounds::<S>(start, end)
-                                    .is_some()
+                                && closed_slice_bounds::<S, V>(start, end).is_some()
                     ))
             {
                 let head = &stages[0];
@@ -22211,7 +22209,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 Expr::IndexExpr { target, key }
                     if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
                 {
-                    if let Some(idx) = closed_index_int::<S>(key) {
+                    if let Some(idx) = closed_index_int::<S, V>(key) {
                         let len = remaining.len();
                         let resolved = if idx < 0 { len as i64 + idx } else { idx };
                         if let Some(e) = yq_negative_index_check::<S>(idx, resolved, len) {
@@ -22253,9 +22251,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 Expr::SliceExpr { target, start, end }
                     if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
                 {
-                    if let Some((start, end)) =
-                        crate::jq::eval::owned_closed_slice_bounds::<S>(start, end)
-                    {
+                    if let Some((start, end)) = closed_slice_bounds::<S, V>(start, end) {
                         if let Ok((start, end)) =
                             crate::jq::eval::resolve_computed_slice_bounds_for::<S>(
                                 SliceTargetKind::Sliceable,
@@ -22303,7 +22299,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 Expr::IndexExpr { target, key }
                     if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
                 {
-                    if let Some(idx) = closed_index_int::<S>(key) {
+                    if let Some(idx) = closed_index_int::<S, V>(key) {
                         let len = remaining.len();
                         let resolved = if idx < 0 { len as i64 + idx } else { idx };
                         if let Some(e) = yq_negative_index_check::<S>(idx, resolved, len) {
@@ -22326,9 +22322,7 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
                 Expr::SliceExpr { target, start, end }
                     if S::TAG == EvalTag::Yq && matches!(unwrap_paren(target), Expr::Identity) =>
                 {
-                    if let Some((start, end)) =
-                        crate::jq::eval::owned_closed_slice_bounds::<S>(start, end)
-                    {
+                    if let Some((start, end)) = closed_slice_bounds::<S, V>(start, end) {
                         if let Ok((start, end)) =
                             crate::jq::eval::resolve_computed_slice_bounds_for::<S>(
                                 SliceTargetKind::Sliceable,
@@ -22420,7 +22414,16 @@ fn fold_lazy_seq_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // existing heap slot instead of freeing it and allocating a
         // same-size replacement -- the hot path for a chained
         // `map(f) | map(g) | map(h)`, where this arm runs once per stage.
-        Expr::Builtin(Builtin::Map(h)) => {
+        // #8726: in yq mode with `int_mapping_keys` scoped, a `map` body that runs `del`/`delpaths`
+        // must evaluate eagerly under the active array-level int-key table rather than deferring
+        // past the stage's guard drop.
+        Expr::Builtin(Builtin::Map(h))
+            if !(S::TAG == EvalTag::Yq
+                && crate::jq::eval::int_mapping_keys::has_scope()
+                && crate::jq::walk::contains_builtin(h, |b| {
+                    matches!(b, Builtin::Del(_) | Builtin::DelPaths(_))
+                })) =>
+        {
             // #7565: jq's `map(f)` is `[.[] | f]`, so `map(f) | map(g)` runs `f` on every
             // element before `g` sees the array. Fusing `h` onto the chain runs the stages
             // element by element instead, which is unobservable only when `h` or every stage
@@ -58217,10 +58220,36 @@ fn try_yq_nav_owned_union_sink<S: EvalSemantics, V: DocumentValue>(
     ))
 }
 
-/// Exact integer value of a closed index expression (`$i`, `$i + 1`, `1 + 1`), or `None` when
-/// the expression reads `.`, fails to evaluate, or is not an exact integer (#8483).
-fn closed_index_int<S: EvalSemantics>(key: &Expr) -> Option<i64> {
-    match crate::jq::eval::eval_owned_closed::<S>(key)? {
+/// Evaluate a pure, input-free expression (`$i`, `$i + 1`, `-$i`, `1 + 1`) to a single owned
+/// value without reading `.`, or `None` when the expression reads `.`, is not pure, fans out, or
+/// fails (#8483).
+///
+/// Tries [`crate::jq::eval::eval_owned_closed`] first for literals and jq-closed expressions, then
+/// falls back to `eval_on_owned` against `OwnedValue::Null` for pure input-free yq expressions
+/// (`Expr::TrackedVar` with document origin, yq `Expr::Arithmetic`, `Expr::Negate`).
+fn eval_input_free_pure_value<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+) -> Option<OwnedValue> {
+    if let Some(val) = crate::jq::eval::eval_owned_closed::<S>(expr) {
+        return Some(val);
+    }
+    if !(super::path_mode::is_input_free(expr) && is_pure_slice_operand(expr)) {
+        return None;
+    }
+    let _ro = (S::TAG == EvalTag::Yq).then(yq_read_only_context::enter);
+    // STYLE-0012: declining returns to the ordinary route, which surfaces any decode failure.
+    match eval_on_owned::<S, V>(expr, OwnedValue::Null, false, Reentry::REBUILT) {
+        GenericResult::Owned(v) => Some(v),
+        GenericResult::One(v) => to_owned::<S, _>(&v).ok(),
+        GenericResult::OneCursor(c) => to_owned_cursor::<S, _>(&c).ok(),
+        _ => None,
+    }
+}
+
+/// Exact integer value of a closed/input-free index expression (`$i`, `$i + 1`, `1 + 1`), or
+/// `None` when the expression reads `.`, fails to evaluate, or is not an exact integer (#8483).
+fn closed_index_int<S: EvalSemantics, V: DocumentValue>(key: &Expr) -> Option<i64> {
+    match eval_input_free_pure_value::<S, V>(key)? {
         OwnedValue::Int(n) | OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => Some(n),
         OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
             if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 =>
@@ -58231,6 +58260,26 @@ fn closed_index_int<S: EvalSemantics>(key: &Expr) -> Option<i64> {
     }
 }
 
+/// Resolved bounds of a closed/input-free computed slice (`[$i:]`, `[($i + 0):]`) on a yq
+/// `LazySeq`, or `None` when either bound reads `.`, is not pure, or fails to classify (#8483).
+fn closed_slice_bounds<S: EvalSemantics, V: DocumentValue>(
+    start: &Option<Box<Expr>>,
+    end: &Option<Box<Expr>>,
+) -> Option<(ComputedSliceBound, ComputedSliceBound)> {
+    let bound = |b: &Option<Box<Expr>>, round: fn(f64) -> f64| match b {
+        None => Some(Ok(None)),
+        Some(expr) => {
+            let val = eval_input_free_pure_value::<S, V>(expr)?;
+            let resolved = owned_bound_to_i64_for::<S>(&val, round);
+            if S::TAG == EvalTag::Yq && resolved.is_err() {
+                return None;
+            }
+            Some(resolved)
+        }
+    };
+    Some((bound(start, f64::floor)?, bound(end, f64::ceil)?))
+}
+
 /// How the tail after a collected sequence's navigation steps runs (#8483).
 enum CollectedSeqTail {
     /// `after_nav` ends on a cursor-walkable emitting stage (or pure navigation) and `rest` is empty.
@@ -58239,11 +58288,22 @@ enum CollectedSeqTail {
     Absent(AbsentRestRoute),
 }
 
+/// Parsed layout of a yq-mode pipe containing a collected sequence `[...]` followed by navigation
+/// and path-context/metadata reads (#8483).
+struct CollectedSeqSplit<'a> {
+    nav_prefix: &'a [Expr],
+    array_expr: &'a Expr,
+    after_nav: &'a [Expr],
+    rest: &'a [Expr],
+    tail: CollectedSeqTail,
+}
+
+/// Materialized array value and preserved per-element cursors of a collected sequence (#8483).
+type CollectedSeqEval<V> = (Rc<OwnedValue>, Option<Rc<SliceMembers<V>>>);
+
 /// Split a yq-mode pipe containing a collected sequence `[...]` followed by navigation and
-/// path-context/metadata reads (#8483), returning `(nav_prefix, array_expr, after_nav, rest, tail)`.
-fn yq_collected_seq_path_split(
-    exprs: &[Expr],
-) -> Option<(&[Expr], &Expr, &[Expr], &[Expr], CollectedSeqTail)> {
+/// path-context/metadata reads (#8483).
+fn yq_collected_seq_path_split(exprs: &[Expr]) -> Option<CollectedSeqSplit<'_>> {
     let i = exprs
         .iter()
         .position(|stage| !path_context_is_navigational(stage))?;
@@ -58268,7 +58328,13 @@ fn yq_collected_seq_path_split(
     }
     if path_context_pipe_is_walkable(after) {
         if after.first().is_some_and(path_context_is_navigational) {
-            return Some((nav_prefix, array_expr, after, &[], CollectedSeqTail::Walk));
+            return Some(CollectedSeqSplit {
+                nav_prefix,
+                array_expr,
+                after_nav: after,
+                rest: &[],
+                tail: CollectedSeqTail::Walk,
+            });
         }
         return None;
     }
@@ -58281,13 +58347,13 @@ fn yq_collected_seq_path_split(
     }
     let (after_nav, rest) = after.split_at(nav_len);
     let route = path_context_absent_rest_route(rest)?;
-    Some((
+    Some(CollectedSeqSplit {
         nav_prefix,
         array_expr,
         after_nav,
         rest,
-        CollectedSeqTail::Absent(route),
-    ))
+        tail: CollectedSeqTail::Absent(route),
+    })
 }
 
 /// Evaluate a yq collected-sequence stage `array_expr` (`Expr::Array(inner)`) at `pos`, preserving
@@ -58295,7 +58361,7 @@ fn yq_collected_seq_path_split(
 fn eval_yq_collected_seq_at<S: EvalSemantics, V: DocumentValue>(
     array_expr: &Expr,
     pos: &PathContextPos<V>,
-) -> Result<(Rc<OwnedValue>, Option<Rc<SliceMembers<V>>>), Control> {
+) -> Result<CollectedSeqEval<V>, Control> {
     let Expr::Array(inner) = array_expr else {
         unreachable!("yq_collected_seq_path_split only yields Expr::Array");
     };
@@ -58390,7 +58456,13 @@ fn try_yq_collected_seq_path_sink<S: EvalSemantics, V: DocumentValue>(
         return None;
     };
     let stages = flat_owned.as_deref().unwrap_or(exprs);
-    let (nav_prefix, array_expr, after_nav, rest, tail) = yq_collected_seq_path_split(stages)?;
+    let CollectedSeqSplit {
+        nav_prefix,
+        array_expr,
+        after_nav,
+        rest,
+        tail,
+    } = yq_collected_seq_path_split(stages)?;
     let root_pos = match path_context_root_for::<S, V>(root) {
         Ok(pos) => pos,
         Err(control) => return Some(Flow::Escaped(control)),

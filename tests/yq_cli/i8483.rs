@@ -75,7 +75,22 @@ fn alias_read_through_slice_and_collected_sequence_matches_yq_8483() -> Result<(
             ".k as $i | [.a[]] | .[$i:] | .[1] | alias",
             "\"one\"\n",
         ),
+        (
+            SEQ,
+            ".k as $i | [.a[]] | .[($i + 0):] | .[1] | alias",
+            "\"one\"\n",
+        ),
         (SEQ, ".k as $i | [.a[$i:][]] | .[1] | alias", "\"one\"\n"),
+        (
+            SEQ,
+            ".k as $i | [.a[1], .a[2]] | .[$i] | alias",
+            "\"one\"\n",
+        ),
+        (
+            SEQ,
+            ".k as $i | [.a[1], 99, .a[2]] | .[$i + 1] | alias",
+            "\"one\"\n",
+        ),
         // Non-alias elements: scalars answer their node text, containers answer `""`.
         (SEQ, ".a[1:] | .[0] | alias", "\"two\"\n"),
         (SEQ, ".a[1:] | .[2] | alias", "\"3\"\n"),
@@ -196,6 +211,14 @@ fn metadata_and_path_getters_on_slice_and_collected_sequence_alias_8483() -> Res
             "[[\"a\",0,\"p\"],4]\n",
         ),
         ("[.a[]] | .[] | select(key == 2) | alias", "\"one\"\n"),
+        (
+            ".k as $i | [.a[]] | .[$i + 1] | [alias, key, path]",
+            "[\"one\",2,[2]]\n",
+        ),
+        (
+            ".k as $i | [.a[]] | .[$i:] | .[1] | [alias, key, path]",
+            "[\"one\",1,[1]]\n",
+        ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, SEQ, &["-o=json", "-I=0"])?;
         assert_eq!(
@@ -285,6 +308,8 @@ fn out_of_scope_alias_expands_soundly_keeping_line_comment_and_flow_style_8483()
         "[.a[1], .a[2]] | .[1]",
         "[.a[1], .a[2]] | .[1] | .",
         ".k as $i | [.a[]] | .[$i + 1]",
+        ".k as $i | [.a[]] | .[$i:] | .[1]",
+        ".k as $i | [.a[1], .a[2]] | .[$i]",
     ] {
         assert_yaml_and_roundtrip(SEQ, filter, "{p: 1} # line of alias\n", "{\"p\":1}\n")?;
     }
