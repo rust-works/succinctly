@@ -4744,12 +4744,23 @@ fn del_tail_targets_var_copy(tail: &Expr) -> bool {
     }
     fn climbs_out_via_parent(expr: &Expr) -> bool {
         match expr {
-            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
-            Expr::Paren(inner) | Expr::Optional(inner) => climbs_out_via_parent(inner),
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
+            | Expr::FuncCall { .. } => true,
+            Expr::Paren(inner)
+            | Expr::Optional(inner)
+            | Expr::Builtin(Builtin::WithDtf(_, inner)) => climbs_out_via_parent(inner),
             Expr::Pipe(stages) => stages.iter().any(climbs_out_via_parent),
             Expr::Comma(items) => items.iter().any(climbs_out_via_parent),
             Expr::Alternative(left, right) => {
                 climbs_out_via_parent(left) || climbs_out_via_parent(right)
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => climbs_out_via_parent(then_branch) || climbs_out_via_parent(else_branch),
+            Expr::Try { expr, catch } => {
+                climbs_out_via_parent(expr) || catch.as_deref().is_some_and(climbs_out_via_parent)
             }
             Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
                 climbs_out_via_parent(target)
