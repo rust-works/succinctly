@@ -338,6 +338,54 @@ fn assign_rereads_mapping_existing_key_and_keeps_adr0018_non_discard_8466() -> R
             (".zz[(.zz | tag)] = 99", "{\"zz\":{\"!!null\":99}}\n"),
             (".zz[.zz // \"d\"] = 99", "{\"zz\":{\"d\":99}}\n"),
         ],
+    )?;
+    // Float indices (`NumberKey`, `key: Some(_)`) are mapping keys on `null` in yq, so yq's Pass 2
+    // leaves `{}` and discards the write; ADR-0018 rule 4(b) keeps Pass 1's target (matching `|=`).
+    check(
+        "zz: [10]\n",
+        &[
+            (
+                ".zz[(.zz | length)][0.5] = 99",
+                "{\"zz\":[10,{\"0.5\":99}]}\n",
+            ),
+            (
+                ".zz[(.zz | length)][0.0] = 99",
+                "{\"zz\":[10,{\"0.0\":99}]}\n",
+            ),
+            (
+                ".zz[(.zz | length)][0.5] |= 99",
+                "{\"zz\":[10,{\"0.5\":99}]}\n",
+            ),
+            (
+                ".zz[(.zz | length)][0.0] |= 99",
+                "{\"zz\":[10,{\"0.0\":99}]}\n",
+            ),
+        ],
+    )?;
+    // Partial write discard on comma + `select(...)`: Pass 2 drops the first branch so yq discards
+    // its write; requiring non-shrinking target counts keeps Pass 1 per ADR-0018 rule 4(b).
+    check(
+        "a: {}\n",
+        &[
+            (
+                "(.a | select(has(\"x\") | not)).x = 1",
+                "{\"a\":{\"x\":1}}\n",
+            ),
+            (
+                "((.a | select(has(\"x\") | not)).x, .b) = 1",
+                "{\"a\":{\"x\":1},\"b\":1}\n",
+            ),
+        ],
+    )?;
+    check(
+        "zz: []\n",
+        &[
+            ("(.zz | select(length == 0))[0] = 1", "{\"zz\":[1]}\n"),
+            (
+                "((.zz | select(length == 0))[0], .b) = 1",
+                "{\"zz\":[1],\"b\":1}\n",
+            ),
+        ],
     )
 }
 
@@ -414,6 +462,33 @@ fn assign_rereads_lhs_across_multidoc_eval_and_eval_all_8466() -> Result<()> {
             "a: [1, 2]\n---\na: 5\n",
             ".a[(.a | length)] = 99",
             "{\"a\":[1,99,null,99]}\n{\"a\":5}\n",
+        ),
+        // `//` left-side vivification under `--eval-all`: Pass 2 checks `alt_vivify_paths` so no
+        // phantom `"!!map"` key is created when `(.zz | tag)` changes, and avoids a 3rd pass when
+        // `(.yy | length)` stays unresolved inside `//`.
+        (
+            "a: 1\n---\na: 2\n",
+            "(.xx[(.xx | length)], (.zz[(.zz | tag)] // .other)) = 99",
+            "{\"a\":1,\"xx\":[99],\"zz\":{\"!!null\":null},\"other\":99}\n\
+             {\"a\":2,\"xx\":[99],\"zz\":{\"!!null\":null},\"other\":99}\n",
+        ),
+        (
+            "a: 1\n---\na: 2\n",
+            "(.xx[(.xx | length)], (.yy[(.yy | length)] // .other)) = 99",
+            "{\"a\":1,\"xx\":[null,99],\"yy\":[null,null],\"other\":99}\n\
+             {\"a\":2,\"xx\":[null,99],\"yy\":[null,null],\"other\":99}\n",
+        ),
+        (
+            "a: 1\n---\na: 2\n",
+            "(.xx[(.xx | length)], (.yy[(.yy | length)] // .other)) = (.yy | length)",
+            "{\"a\":1,\"xx\":[null,2],\"yy\":[null,null],\"other\":2}\n\
+             {\"a\":2,\"xx\":[null,2],\"yy\":[null,null],\"other\":2}\n",
+        ),
+        (
+            "a: 1\n---\na: 2\n",
+            "(.xx[(.xx | length)], (.yy[(.yy | length)] // .other)) = 99 | .zz[(.zz | length)] = 1",
+            "{\"a\":1,\"xx\":[null,99],\"yy\":[null,null],\"other\":99,\"zz\":[null,1]}\n\
+             {\"a\":2,\"xx\":[null,99],\"yy\":[null,null],\"other\":99,\"zz\":[null,1]}\n",
         ),
     ] {
         let mut file = NamedTempFile::new()?;

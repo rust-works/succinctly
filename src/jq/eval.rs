@@ -2053,6 +2053,62 @@ pub(crate) mod yq_pathless_noop {
     }
 }
 
+/// Suppresses `yq_assign_targets_from`'s Pass 2 re-read when `--eval-all`
+/// (`eval_yq_index_keys_stage`) has already performed Pass 1 + Pass 2 across the document list
+/// (#8466), preventing a third pass when `pass2_path` still contains an unresolved dynamic
+/// subexpression (such as inside `//`).
+#[cfg(feature = "std")]
+pub(crate) mod yq_assign_reread_done {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(on)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_assign_reread_done {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.load(Ordering::Relaxed)
+    }
+
+    /// Restores the previous state on drop.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.swap(on, Ordering::Relaxed))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.store(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Whether the current evaluation is re-emitting a stage after an empty yq context (#8454).
 ///
 /// Any value produced during empty-context re-emission (e.g. `(.a | select(false) | [1]) as $v`
@@ -55141,8 +55197,8 @@ fn yq_reread_path_reachable<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> 
                 _ => false,
             },
             Expr::Index { idx, key } => match current {
-                OwnedValue::Array(items) => step_array::<S>(items, *idx, rest),
-                v if v.is_null() => *idx >= 0 && walk::<S>(NULL_VALUE, rest),
+                OwnedValue::Array(items) => key.is_none() && step_array::<S>(items, *idx, rest),
+                v if v.is_null() => key.is_none() && *idx >= 0 && walk::<S>(NULL_VALUE, rest),
                 OwnedValue::Object(map) => {
                     let Some(text) =
                         yq_scalar_text::<S>(&index_component_value(*idx, key.as_ref()))
@@ -55168,22 +55224,44 @@ fn yq_reread_path_reachable<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> 
     walk::<S>(doc, &steps)
 }
 
+/// Number of concrete write targets `path_expr` resolves to on `doc` during Pass 1 of a top-level
+/// `--eval-all` plain assignment (#8466), so Pass 2 can reject a shrinking target set that would
+/// silently discard part of the write (ADR-0018 rule 4(b)).
+pub(crate) fn yq_reread_pass1_path_count<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+) -> Option<usize> {
+    resolve_dynamic_indexes_with::<S>(path_expr, doc, false, YqWriteTarget::PlainAssign, None)
+        .ok()
+        .map(|paths| paths.len())
+}
+
 /// Whether `path_expr` (a Pass-2 `--eval-all` plain-assign target whose computed keys are already
-/// resolved) resolves on `doc` to non-empty paths that all stay reachable in yq's read-only second
-/// LHS pass (#8466).
+/// resolved) resolves on `doc` to at least `min_paths` non-empty targets (and any `//` left-side
+/// vivification paths) that all stay reachable in yq's read-only second LHS pass (#8466).
 pub(crate) fn yq_reread_resolved_path_reachable<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
+    min_paths: usize,
 ) -> bool {
-    let Ok(paths) =
-        resolve_dynamic_indexes_with::<S>(path_expr, doc, false, YqWriteTarget::PlainAssign, None)
-    else {
+    let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
+    let Ok(paths) = resolve_dynamic_indexes_with::<S>(
+        path_expr,
+        doc,
+        false,
+        YqWriteTarget::PlainAssign,
+        Some(&mut alt_vivify_paths),
+    ) else {
         return false;
     };
     !paths.is_empty()
+        && paths.len() >= min_paths
         && paths
             .iter()
             .all(|path| yq_reread_path_reachable::<S>(doc, path))
+        && alt_vivify_paths
+            .iter()
+            .all(|vp| yq_reread_path_reachable::<S>(doc, &vp.path))
 }
 
 /// [`yq_prepare_assign_targets`] once the input is owned and the targets are
@@ -55213,8 +55291,9 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     // `=` with a dynamic left side that may need yq's Pass 2 re-read (#8466).
     // A static path with a bare literal (`.a = 5`, the overwhelmingly common
     // shape) skips the copy outright and reports `created: false`.
-    let reread_path = plain_assign_path
-        .filter(|path_expr| S::TAG == EvalTag::Yq && needs_path_prepass(path_expr));
+    let reread_path = plain_assign_path.filter(|path_expr| {
+        S::TAG == EvalTag::Yq && !yq_assign_reread_done::active() && needs_path_prepass(path_expr)
+    });
     let rhs_reads_doc = !matches!(
         super::eval_generic::strip_parens(value_expr),
         Expr::Literal(_)
@@ -55242,8 +55321,9 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     // read-only over the mutated document (still padding integer array indices, while leaving
     // missing mapping keys uncreated). When Pass 1 mutated `doc`, re-resolve `path_expr` against
     // `doc` and adopt Pass 2's targets whenever all of them remain reachable in yq's read-only
-    // pass; where Pass 2 would miss a mapping key or error (and yq would discard the write),
-    // keep Pass 1's targets per ADR-0018 rule 4(b).
+    // pass without dropping any Pass-1 target; where Pass 2 would miss a mapping key, drop a
+    // branch, or error (and yq would discard part or all of the write), keep Pass 1's targets
+    // per ADR-0018 rule 4(b).
     if let Some(path_expr) = reread_path {
         if before.as_ref().is_some_and(|before| doc != *before)
             && !super::eval_generic::has_an_effect(path_expr)
@@ -55263,6 +55343,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
                 );
                 redirect_yq_vivify_paths(&mut alt_vivify_paths2, &doc);
                 if !paths2.is_empty()
+                    && paths2.len() >= paths.len()
                     && paths2
                         .iter()
                         .all(|path| yq_reread_path_reachable::<S>(&doc, path))
