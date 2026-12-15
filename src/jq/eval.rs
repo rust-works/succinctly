@@ -28135,7 +28135,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
                     }
                 }
             } else if !b.is_empty() {
-                a.extend(b);
+                a.extend_from_map(b);
             }
             Ok(OwnedValue::Object(a))
         }
@@ -28875,6 +28875,9 @@ fn merge_object_fields(
     flags: MergeFlags,
     depth: usize,
 ) -> ObjectMap {
+    if !flags.only_existing && !right.is_empty() {
+        left.reserve(right.len());
+    }
     for (k, v) in right {
         match left.entry(k) {
             ObjectMapEntry::Occupied(mut e) => {

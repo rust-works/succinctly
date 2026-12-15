@@ -1513,6 +1513,32 @@ impl<V: Teardown> FromIterator<(String, V)> for ObjectMapOf<V> {
     }
 }
 
+impl<V: Teardown + Clone> ObjectMapOf<V> {
+    /// Reserve capacity for `additional` more fields without dropping repeated-key shadows.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn reserve(&mut self, additional: usize) {
+        map_mut(&mut self.map).reserve(additional);
+    }
+
+    /// Merge all collapsed entries of `other` into `self`, pre-sizing (and
+    /// pre-promoting `Small -> Large` when needed) and preserving promoted
+    /// [`SharableString`] key sharing without cloning keys to owned `String`s.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn extend_from_map(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        let target = &mut **self;
+        let (other_map, _extra) = other.into_parts();
+        match Rc::try_unwrap(other_map) {
+            Ok(owned_other) => target.extend_from_field_map(owned_other),
+            Err(shared_other) => target.extend_from_field_map_ref(&shared_other),
+        }
+    }
+}
+
 impl<V: Teardown + Clone> Extend<(String, V)> for ObjectMapOf<V> {
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]

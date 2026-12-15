@@ -24,7 +24,10 @@ use alloc::vec::Vec;
 
 use super::eval::{transpose_exceeds_cap, JqSemantics};
 use super::eval_generic::{ObjectBuilder, SiblingShape};
-use super::value::{ArrayVec, ObjectMap, OwnedValue, SharableString, ARRAY_EXTERNAL_MIN_BYTES};
+use super::value::{
+    ArrayVec, NumberRepr, ObjectMap, OwnedValue, SharableLiteral, SharableString,
+    ARRAY_EXTERNAL_MIN_BYTES,
+};
 
 /// Deeper than this the general route decides (it enforces the document nesting ceilings and
 /// words the refusal).
@@ -250,6 +253,42 @@ fn find_string_special(bytes: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// 256-entry lookup table mapping ASCII hex digits to `0..=15`, and all other bytes to `0xFF`.
+const HEX_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = b'0';
+    while i <= b'9' {
+        t[i as usize] = i - b'0';
+        i += 1;
+    }
+    let mut i = b'a';
+    while i <= b'f' {
+        t[i as usize] = i - b'a' + 10;
+        i += 1;
+    }
+    let mut i = b'A';
+    while i <= b'F' {
+        t[i as usize] = i - b'A' + 10;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn parse_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let d0 = HEX_LUT[bytes[0] as usize];
+    let d1 = HEX_LUT[bytes[1] as usize];
+    let d2 = HEX_LUT[bytes[2] as usize];
+    let d3 = HEX_LUT[bytes[3] as usize];
+    if (d0 | d1 | d2 | d3) & 0xF0 != 0 {
+        return None;
+    }
+    Some((u32::from(d0) << 12) | (u32::from(d1) << 8) | (u32::from(d2) << 4) | u32::from(d3))
 }
 
 impl Skip<'_> {
@@ -565,8 +604,57 @@ impl<'a> Reader<'a> {
         Some(value)
     }
 
+    #[inline]
     fn number(&mut self) -> Option<OwnedValue> {
         let start = self.at;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = start;
+        let neg = if p < len && bytes[p] == b'-' {
+            p += 1;
+            true
+        } else {
+            false
+        };
+        if p < len {
+            let first = bytes[p];
+            if first == b'0' && !neg {
+                // Single `0` not followed by digit / `.` / `e` / `E` / `-` / `+`.
+                let next = bytes.get(p + 1).copied();
+                if !matches!(next, Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'-' | b'+')) {
+                    self.at = p + 1;
+                    return Some(OwnedValue::NumberLiteral(
+                        NumberRepr::Int(0),
+                        SharableLiteral::from("0"),
+                    ));
+                }
+            } else if first.is_ascii_digit() && first != b'0' {
+                // Fast single-pass decimal integer up to 15 digits (< 10^15 < 2^53).
+                // Preserves `OwnedValue::NumberLiteral` spelling inline (<=14 bytes zero-alloc)
+                // so document-literal identity and comparison match `from_number_literal` exactly.
+                let mut acc = u64::from(first - b'0');
+                let mut q = p + 1;
+                let limit = (p + 15).min(len);
+                while q < limit {
+                    let d = bytes[q].wrapping_sub(b'0');
+                    if d <= 9 {
+                        acc = acc * 10 + u64::from(d);
+                        q += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let next = bytes.get(q).copied();
+                if !matches!(next, Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'-' | b'+')) {
+                    self.at = q;
+                    let val = if neg { -(acc as i64) } else { acc as i64 };
+                    return Some(OwnedValue::NumberLiteral(
+                        NumberRepr::Int(val),
+                        SharableLiteral::from(self.slice(start, q)?),
+                    ));
+                }
+            }
+        }
         let mut end = start;
         while matches!(
             self.bytes.get(end),
@@ -619,22 +707,14 @@ impl<'a> Reader<'a> {
                         b'r' => '\r',
                         b't' => '\t',
                         b'u' => {
-                            let hex = self.slice(at + 2, at + 6)?;
-                            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                return None;
-                            }
-                            let unit = u32::from_str_radix(hex, 16).ok()?;
+                            let unit = parse_hex4(self.bytes.get(at + 2..at + 6)?)?;
                             if (0xd800..0xdc00).contains(&unit) {
                                 // A high half must be followed by a low half; a lone one is the
                                 // general route's (it words the refusal).
                                 if self.bytes.get(at + 6..at + 8)? != b"\\u" {
                                     return None;
                                 }
-                                let low_hex = self.slice(at + 8, at + 12)?;
-                                if !low_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                    return None;
-                                }
-                                let low = u32::from_str_radix(low_hex, 16).ok()?;
+                                let low = parse_hex4(self.bytes.get(at + 8..at + 12)?)?;
                                 if !(0xdc00..0xe000).contains(&low) {
                                     return None;
                                 }
@@ -658,13 +738,10 @@ impl<'a> Reader<'a> {
                 }
                 0..=0x1f => return None,
                 _ => {
-                    // A run of ordinary bytes, copied whole (the text is UTF-8, and a quote or a
-                    // backslash is never a continuation byte).
+                    // SWAR scan to the next quote, backslash, or control byte.
                     let run = at;
-                    while matches!(self.bytes.get(at), Some(b) if *b != b'"' && *b != b'\\' && *b >= 0x20)
-                    {
-                        at += 1;
-                    }
+                    let delta = find_string_special(self.bytes.get(run..)?)?;
+                    at = run + delta;
                     out.push_str(self.slice(run, at)?);
                 }
             }
@@ -899,6 +976,7 @@ impl<'a> Reader<'a> {
             self.at += 1;
             return Some(OwnedValue::Object(members.finish()));
         }
+        let mut all_matched_prev = prev.as_deref().is_some_and(|p| !p.has_shadows());
         let mut count = 0usize;
         loop {
             self.space();
@@ -911,6 +989,9 @@ impl<'a> Reader<'a> {
                 None => None,
             };
             let repeats = shared.is_some();
+            if !repeats {
+                all_matched_prev = false;
+            }
             let key = match shared {
                 Some(key) => key,
                 None => SharableString::from(self.string()?),
@@ -930,7 +1011,11 @@ impl<'a> Reader<'a> {
                 }
                 _ => self.value(depth + 1)?,
             };
-            members.push_shared::<JqSemantics>(key, value);
+            if all_matched_prev {
+                members.push_shared_unique(key, value);
+            } else {
+                members.push_shared::<JqSemantics>(key, value);
+            }
             count += 1;
             self.space();
             match *self.bytes.get(self.at)? {
