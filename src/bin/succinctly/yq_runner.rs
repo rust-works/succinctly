@@ -5403,6 +5403,13 @@ fn collect_write_targets_with_aliases_and_int_keys(
             // not closed is a `copies` write: the node it copies brings its presentation.
             Expr::Assign { path, value } => {
                 let closed = is_closed_literal(value) || builds_bool(value);
+                // `.a = .a + ...`: grows or extends the target itself rather than copying another
+                // node onto it, so an empty flow `[]` / `{}` becomes block-styled (`grown`, #7070).
+                let self_add = matches!(
+                    strip_parens(value),
+                    Expr::Arithmetic { op: ArithOp::Add, left, .. }
+                        if strip_parens(left) == strip_parens(path)
+                );
                 // `.a = .a + "z"`: the right side reads the same path and adds a string literal.
                 let appends = matches!(
                     strip_parens(value),
@@ -5410,8 +5417,13 @@ fn collect_write_targets_with_aliases_and_int_keys(
                         if strip_parens(left) == strip_parens(path) && is_string_literal(right)
                 );
                 let before = out.len();
-                push_appending(path, WriteKind::Set, (closed, !closed), appends, out)
-                    && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
+                push_appending(
+                    path,
+                    WriteKind::Set,
+                    (closed, !closed && !self_add),
+                    appends,
+                    out,
+                ) && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
             }
             Expr::Update { path, filter } => {
                 // #8462: `with(.x; del(.[1:]))` / `.x |= del(.[1:])` deletes `path` itself; a
@@ -13393,6 +13405,69 @@ fn propagate_assign_copied_presentation(
                     }
                 }
             }
+        } else if let Some(left) = compound_op
+            .map_or(true, |op| matches!(op, AssignOp::Add))
+            .then(|| assign_merge_left(value_expr))
+            .flatten()
+        {
+            // #7070: a plain assignment (or `+=` into an absent/null target) whose right side is a
+            // `+` / `*` merge (`.c = .a + null`, `.c = (.a + "z")`, `.c = .m + .absent`,
+            // `.c = .a * null`): trace the right side's presentation and copy it onto each target
+            // that still holds the traced container value. Skip a target written back onto the
+            // left operand itself (`.a = .a + "z"`), which `reconcile_presentation` already
+            // handles in place without stripping anchors on its elements.
+            let resolved_left = stage_val.and_then(|v| resolve_static_steps(left, v, true));
+            let left_path = static_nav_steps(resolved_left.as_ref().unwrap_or(left))
+                .map(|steps| meta_path_of(&steps));
+            let eligible: Vec<_> = raw_targets
+                .iter()
+                .filter(|steps| {
+                    compound_op.is_some()
+                        || left_path.as_deref() != Some(meta_path_of(steps).as_slice())
+                })
+                .filter(|steps| {
+                    if compound_op.is_some() {
+                        stage_val.is_some_and(|v| {
+                            owned_value_at(v, &meta_path_of(steps))
+                                .map_or(true, OwnedValue::is_null)
+                        })
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if !eligible.is_empty() {
+                let traced = if stage == 0 {
+                    reshape_presentation::trace(
+                        value_expr,
+                        &(pristine_value.clone(), pristine.clone()),
+                    )
+                } else {
+                    reshape_presentation::trace(value_expr, &(value.clone(), tree.clone()))
+                };
+                if let Some((traced_val, traced_tree)) = traced
+                    .filter(|(v, _)| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)))
+                {
+                    for path_steps in eligible {
+                        if owned_value_at(value, &meta_path_of(path_steps)) != Some(&traced_val) {
+                            continue;
+                        }
+                        if let Some(target) = comment_tree_at_path_or_create_mut(tree, path_steps) {
+                            let pristine_old = comment_tree_at_path(pristine, path_steps)
+                                .zip(owned_value_at(pristine_value, &meta_path_of(path_steps)));
+                            let old = if stage > 0 && compound_op.is_some() {
+                                let cur_held = stage_val
+                                    .and_then(|v| owned_value_at(v, &meta_path_of(path_steps)));
+                                pristine_old.filter(|(_, pv)| Some(*pv) == cur_held)
+                            } else {
+                                pristine_old
+                            };
+                            *target =
+                                copied_node(target.meta().clone(), &traced_tree, &traced_val, old);
+                        } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
+                    }
+                }
+            }
         }
         let path_targets: Vec<Vec<PathStep>> = raw_targets
             .iter()
@@ -13404,6 +13479,19 @@ fn propagate_assign_copied_presentation(
         }) {
             cur_value = None;
         }
+    }
+}
+
+/// The left operand of a `+` or `*` expression whose presentation [`reshape_presentation::trace`]
+/// can replay as the right side of an assignment (`.c = .a + null`, `.c = (.a + "z")`, #7070).
+fn assign_merge_left(expr: &Expr) -> Option<&Expr> {
+    match strip_parens(expr) {
+        Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Mul(_),
+            left,
+            ..
+        } if reshape_presentation::assign_rhs_supported(expr) => Some(left),
+        _ => None,
     }
 }
 

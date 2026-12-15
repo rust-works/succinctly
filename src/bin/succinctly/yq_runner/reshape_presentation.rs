@@ -412,6 +412,13 @@ fn pure_tail_stage(expr: &Expr) -> bool {
         && !succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Load(..)))
 }
 
+/// Whether `expr` is a pure expression [`trace`] can safely replay as the right side of an
+/// assignment (`.c = .a + null`, `.c = (.a + "z")`, #7070): no variables, environment reads,
+/// file loads, or `pick`/`omit` whole-document walks.
+pub(super) fn assign_rhs_supported(expr: &Expr) -> bool {
+    pure_tail_stage(expr) && !contains_pick(expr)
+}
+
 /// Index `k` where a pipe `parts` splits into a `keys`-bearing navigation construction
 /// (`parts[..=k]`) followed by one or more pure supported stages (`parts[k + 1..]`, #5469),
 /// without allocating or cloning. Non-`keys` staged constructions (`[.] | .[0]`,
@@ -530,6 +537,12 @@ fn land<C: DocumentCursor>(expr: &Expr, from: Landed<C>) -> Option<Landed<C>> {
                     element: false,
                 });
             };
+            if node.value().is_null() {
+                return Some(Landed {
+                    node: None,
+                    element: false,
+                });
+            }
             let found = node.value().as_object()?.find_cursor(name).ok()?;
             Some(Landed {
                 node: found,
@@ -1402,6 +1415,17 @@ fn trace_navigation_construction_at_depth<C: DocumentCursor>(
 
 /// One entry of a navigation construction, with the presentation it brings.
 fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<ResultWithComments> {
+    entry_pair_opt(e, root, depth).map(|(pair, _)| pair)
+}
+
+/// [`entry_pair`], also reporting whether the entry read an absent mapping key (an empty operand
+/// under yq's read-only arithmetic context, so `+` returns the other operand untouched:
+/// `[.m + .z]` is `- {x: 1}`, #7070).
+fn entry_pair_opt<C: DocumentCursor>(
+    e: &Expr,
+    root: &C,
+    depth: usize,
+) -> Option<(ResultWithComments, bool)> {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None;
     }
@@ -1410,12 +1434,21 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
         element: false,
     };
     match e {
-        Expr::Paren(inner) => entry_pair(inner, root, depth + 1),
+        Expr::Paren(inner) => entry_pair_opt(inner, root, depth + 1),
         Expr::Arithmetic {
             op, left, right, ..
         } if plain_op(op) => {
-            let l = entry_pair(left, root, depth + 1)?;
-            let r = entry_pair(right, root, depth + 1)?;
+            let (l, l_absent) = entry_pair_opt(left, root, depth + 1)?;
+            let (r, r_absent) = entry_pair_opt(right, root, depth + 1)?;
+            match (l_absent, r_absent) {
+                (false, false) => {}
+                (true, true) if *op == ArithOp::Add => {
+                    return Some(((OwnedValue::Null, CommentTree::empty()), true));
+                }
+                (false, true) if *op == ArithOp::Add => return Some((l, false)),
+                (true, false) if *op == ArithOp::Add => return Some((r, false)),
+                _ => return None,
+            }
             let sum = Expr::arithmetic(
                 *op,
                 Expr::tracked_value(l.0.clone()),
@@ -1440,7 +1473,7 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
                 // A number computed from a node keeps the node's comment and style.
                 CommentTree::leaf(l.1.meta().clone())
             };
-            Some((result, tree))
+            Some(((result, tree), false))
         }
         Expr::Pipe(parts) => {
             if matches!(parts.last(), Some(Expr::Builtin(Builtin::Length))) {
@@ -1450,7 +1483,7 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
                     None => 0,
                     Some(node) => node_length(node)?,
                 };
-                Some((OwnedValue::Int(length), CommentTree::empty()))
+                Some(((OwnedValue::Int(length), CommentTree::empty()), false))
             } else if let Some((path, flow)) = keys_pipe_parts(e) {
                 // `[.c | keys]`, `{x: (.c | keys)}`, `[keys | . style="flow"]`: each key is its
                 // node, as a bare `.c | keys` prints it (#5469, #4913). An absent node and a
@@ -1465,19 +1498,31 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
                 if flow {
                     tree.meta_mut().style = "flow";
                 }
-                Some((value, tree))
+                Some(((value, tree), false))
             } else if static_path(e) {
-                landed_pair(&land(e, start())?)
+                let at = land(e, start())?;
+                let absent = at.node.is_none() && !at.element;
+                Some((landed_pair(&at)?, absent))
             } else if navigation_construction(e) {
-                trace_navigation_construction_at_depth(e, root, depth + 1)
+                Some((
+                    trace_navigation_construction_at_depth(e, root, depth + 1)?,
+                    false,
+                ))
             } else {
                 None
             }
         }
-        Expr::Builtin(Builtin::KeysUnsorted) => node_keys_pair(root),
-        _ if is_closed_literal(e) => Some((evaluated(e, &OwnedValue::Null)?, CommentTree::empty())),
-        _ if static_path(e) => landed_pair(&land(e, start())?),
-        _ => construct(e, root, depth + 1),
+        Expr::Builtin(Builtin::KeysUnsorted) => Some((node_keys_pair(root)?, false)),
+        _ if is_closed_literal(e) => Some((
+            (evaluated(e, &OwnedValue::Null)?, CommentTree::empty()),
+            false,
+        )),
+        _ if static_path(e) => {
+            let at = land(e, start())?;
+            let absent = at.node.is_none() && !at.element;
+            Some((landed_pair(&at)?, absent))
+        }
+        _ => Some((construct(e, root, depth + 1)?, false)),
     }
 }
 
@@ -3051,7 +3096,14 @@ fn merge_tree(
                 .map(|i| lt.at_index(i).clone())
                 .chain((0..r.len()).map(|i| rt.at_index(i).clone()))
                 .collect();
-            return Some(CommentTree::array(lt.meta().clone(), children));
+            // #7070: an empty flow sequence `[]` that `+` fills becomes a block sequence in yq
+            // (`a: []` with `.a + ["z"]` is `- z`), keeping any anchor (`&anc\n- z`).
+            let mut meta = lt.meta().clone();
+            if l.is_empty() && !out.is_empty() && meta.style == "flow" {
+                meta.style = "";
+                meta.comment = None;
+            }
+            return Some(CommentTree::array(meta, children));
         }
         if flags.deep_merge_arrays {
             // `*d` (#6900): the arrays merge by index, an element on both sides merging as the
@@ -3103,24 +3155,36 @@ fn merge_tree(
             return None;
         }
     }
-    // #7070: a scalar appended to a sequence (`.a + "z"`, `.a += 5`) takes the quote style of the
+    // #7070: a scalar appended to a sequence (`.a + "z"`, `.a += 5`) takes the style of the
     // sequence's first element, as yq copies that node's `Style` onto the new one: `['x']` and `"z"`
-    // is `['x', 'z']` and `[x, 'y']` and `"z"` is `[x, 'y', z]`. Another style (a block scalar, a
-    // flow collection) is not copied. yq also quotes a number or a boolean this way (`['x', '5']`),
+    // is `['x', 'z']`, `[x, 'y']` and `"z"` is `[x, 'y', z]`, and a literal or folded block copies
+    // its block style (`|-` / `>-`). yq also quotes a number or a boolean this way (`['x', '5']`),
     // which the leaf renderer does not do for a non-string value: recorded in the limitations page.
     if let (OwnedValue::Array(l), OwnedValue::Array(out)) = (lv, result) {
         if !deep
-            && !l.is_empty()
             && out.len() == l.len() + 1
             && !matches!(
                 rv,
                 OwnedValue::Array(_) | OwnedValue::Object(_) | OwnedValue::Null
             )
         {
+            if l.is_empty() {
+                // `[] + scalar` becomes a block sequence (`a: []` with `.a + "z"` is `- z`,
+                // `a: []\nb: 'q'` with `.a + .b` is `- 'q'`), keeping any anchor on `a`.
+                let mut meta = lt.meta().clone();
+                if meta.style == "flow" {
+                    meta.style = "";
+                    meta.comment = None;
+                }
+                return Some(CommentTree::array(meta, vec![rt.clone()]));
+            }
             let style = lt.at_index(0).style();
-            // The scalar keeps what it carries (an anchor, a comment) and takes the quote style; the
+            // The scalar keeps what it carries (an anchor, a comment) and takes the style; the
             // copied `Style` overwrites yq's tagged-style bit too, so an explicit tag is not kept.
-            let appended = if matches!(style, "" | "flow" | "single" | "double") {
+            let appended = if matches!(
+                style,
+                "" | "flow" | "single" | "double" | "literal" | "folded"
+            ) {
                 // A flow style means nothing to a scalar, which is then plain.
                 let style = if style == "flow" { "" } else { style };
                 CommentTree::leaf(rt.meta().with_style(style).with_tag(None))
@@ -3198,11 +3262,17 @@ fn merge_tree(
                 keys.insert(key.clone(), meta);
             }
         }
-        let own = if deep && !flags.only_new {
+        let mut own = if deep && !flags.only_new {
             assigned_comments(&lt.meta().without_declared_anchor(), rt.meta())
         } else {
             lt.meta().without_declared_anchor()
         };
+        // #7070: an empty flow mapping `{}` that `+` or `*` fills becomes a block mapping in yq
+        // (`a: {}` with `.a + {"k": 1}` or `.a * .b` is `k: 1`).
+        if l.is_empty() && !out.is_empty() && own.style == "flow" {
+            own.style = "";
+            own.comment = None;
+        }
         Some(CommentTree::object(own, fields, keys))
     } else if !matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
         && !matches!(rv, OwnedValue::Array(_) | OwnedValue::Object(_))
