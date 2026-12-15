@@ -46248,9 +46248,11 @@ fn yq_split_ignores_arguments<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 fn swar_find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     let mut i = 0;
     let len = haystack.len();
-    let splat = u64::from_ne_bytes([needle; 8]);
+    let splat = u64::from_le_bytes([needle; 8]);
     while i + 8 <= len {
-        let chunk = u64::from_ne_bytes([
+        // Little-endian lane order guarantees the lowest zero byte cannot receive a
+        // borrow from any earlier byte on both little-endian and big-endian targets.
+        let chunk = u64::from_le_bytes([
             haystack[i],
             haystack[i + 1],
             haystack[i + 2],
@@ -46263,10 +46265,7 @@ fn swar_find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
         let eq = chunk ^ splat;
         let mask = eq.wrapping_sub(0x0101_0101_0101_0101) & !eq & 0x8080_8080_8080_8080;
         if mask != 0 {
-            #[cfg(target_endian = "little")]
             return Some(i + (mask.trailing_zeros() >> 3) as usize);
-            #[cfg(target_endian = "big")]
-            return Some(i + (mask.leading_zeros() >> 3) as usize);
         }
         i += 8;
     }
@@ -46298,7 +46297,10 @@ fn swar_count_byte(haystack: &[u8], needle: u8) -> usize {
             haystack[i + 7],
         ]);
         let eq = chunk ^ splat;
-        let mask = eq.wrapping_sub(0x0101_0101_0101_0101) & !eq & 0x8080_8080_8080_8080;
+        // Borrow-free / carry-free zero-byte detection: `(eq & 0x7f) + 0x7f` never
+        // carries out of a lane (max 0xfe), setting bit 7 iff any of bits 0..7 is set.
+        let mask = !(eq | ((eq & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f)))
+            & 0x8080_8080_8080_8080;
         count += mask.count_ones() as usize;
         i += 8;
     }
@@ -214539,5 +214541,36 @@ mod key_span_before_value_8338 {
         );
         // Container-NaN fallback exercises reusable nan_stack.
         assert_eq!(run_both("null", "[[nan], [1], [nan]] | sort | length"), "3");
+    }
+
+    #[test]
+    fn swar_split_borrow_and_offset_edge_cases() {
+        // Pairs where `other == needle ^ 1` (so `other ^ needle == 0x01`) would
+        // trigger cross-byte borrow propagation in naive `sub(0x0101...)` SWAR.
+        for (needle, other) in [(b',', b'-'), (b'/', b'.'), (b' ', b'!'), (b':', b';')] {
+            for offset in 0..8 {
+                let mut buf = vec![other; 16];
+                buf[offset] = needle;
+                assert_eq!(swar_find_byte(&buf, needle), Some(offset));
+                assert_eq!(swar_count_byte(&buf, needle), 1);
+
+                // Needle followed by runs of `needle ^ 1` and a second needle.
+                buf[offset + 8] = needle;
+                assert_eq!(swar_find_byte(&buf, needle), Some(offset));
+                assert_eq!(swar_count_byte(&buf, needle), 2);
+            }
+            // All `needle ^ 1` (0 matches) and all `needle` (16 matches).
+            assert_eq!(swar_find_byte(&[other; 16], needle), None);
+            assert_eq!(swar_count_byte(&[other; 16], needle), 0);
+            assert_eq!(swar_find_byte(&[needle; 16], needle), Some(0));
+            assert_eq!(swar_count_byte(&[needle; 16], needle), 16);
+        }
+        // End-to-end `split(c) | length` checks on exact repro strings.
+        assert_eq!(split_piece_count(",-------", ","), 2);
+        assert_eq!(split_piece_count("/./foo/bar", "/"), 4);
+        assert_eq!(split_piece_count(" !hello world", " "), 3);
+        assert_eq!(split_string(",-------", ",").len(), 2);
+        assert_eq!(split_string("/./foo/bar", "/").len(), 4);
+        assert_eq!(split_string(" !hello world", " ").len(), 3);
     }
 }

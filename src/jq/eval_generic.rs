@@ -40454,57 +40454,33 @@ fn each_string_parts_generic<S: EvalSemantics, V: DocumentValue>(
                             let rendered = crate::jq::eval::owned_to_string::<S>(owned);
                             drive(&rendered)
                         }
-                        GenericItem::OneCursor(c) if c.explicit_tag().is_none() => {
-                            let node = c.value();
-                            if let Some(s) = node.as_str() {
-                                if node.string_decode_error().is_none() {
-                                    return drive(&s);
+                        item @ (GenericItem::OneCursor(_) | GenericItem::OneCursorValue(_, _))
+                            if V::Cursor::HAS_DELIMITER_CHECKS =>
+                        {
+                            let (c, node) = match item {
+                                GenericItem::OneCursor(c) => {
+                                    let node = c.value();
+                                    (c, node)
                                 }
-                            } else if let Some(i) = node.as_i64() {
-                                if V::Cursor::HAS_DELIMITER_CHECKS {
-                                    if let Some(raw) = node.valid_number_text() {
-                                        if !raw.starts_with("-0") && raw.len() <= 15 {
-                                            return drive(&raw);
-                                        }
-                                    }
-                                } else {
-                                    let mut num_buf = [0u8; 24];
-                                    return drive(format_i64_stack(i, &mut num_buf));
-                                }
-                            } else if let Some(b) = node.as_bool() {
-                                return drive(if b { "true" } else { "false" });
-                            } else if node.is_null() {
-                                return drive("null");
-                            }
-                            let owned = match generic_item_into_owned::<_, S>(
-                                GenericItem::OneCursorValue(c, node),
-                            ) {
-                                Ok(v) => v,
-                                Err(control) => return escape.stop(control),
+                                GenericItem::OneCursorValue(c, node) => (c, node),
+                                _ => unreachable!(),
                             };
-                            let rendered = crate::jq::eval::owned_to_string::<S>(&owned);
-                            drive(&rendered)
-                        }
-                        GenericItem::OneCursorValue(c, node) if c.explicit_tag().is_none() => {
-                            if let Some(s) = node.as_str() {
-                                if node.string_decode_error().is_none() {
-                                    return drive(&s);
-                                }
-                            } else if let Some(i) = node.as_i64() {
-                                if V::Cursor::HAS_DELIMITER_CHECKS {
+                            if c.explicit_tag().is_none() {
+                                if let Some(s) = node.as_str() {
+                                    if node.string_decode_error().is_none() {
+                                        return drive(&s);
+                                    }
+                                } else if node.as_i64().is_some() {
                                     if let Some(raw) = node.valid_number_text() {
                                         if !raw.starts_with("-0") && raw.len() <= 15 {
                                             return drive(&raw);
                                         }
                                     }
-                                } else {
-                                    let mut num_buf = [0u8; 24];
-                                    return drive(format_i64_stack(i, &mut num_buf));
+                                } else if let Some(b) = node.as_bool() {
+                                    return drive(if b { "true" } else { "false" });
+                                } else if node.is_null() {
+                                    return drive("null");
                                 }
-                            } else if let Some(b) = node.as_bool() {
-                                return drive(if b { "true" } else { "false" });
-                            } else if node.is_null() {
-                                return drive("null");
                             }
                             let owned = match generic_item_into_owned::<_, S>(
                                 GenericItem::OneCursorValue(c, node),
@@ -45928,9 +45904,11 @@ impl AddFold {
                 return Ok(());
             }
         }
-        // In-place String + String accumulation: borrow the document string directly
-        // without allocating an intermediate `OwnedValue::String`.
-        if self.failed.is_none() {
+        // In-place String + String accumulation: borrow JSON document strings directly
+        // without allocating an intermediate `OwnedValue::String`. Gated on
+        // `HAS_DELIMITER_CHECKS` because `YamlValue::as_str()` returns `Some` for
+        // unquoted plain scalars (`null`, `~`, `true`, `123`).
+        if self.failed.is_none() && C::HAS_DELIMITER_CHECKS {
             if let Some(OwnedValue::String(ref mut acc)) = self.total {
                 if element.explicit_tag().is_none() {
                     let v = element.value();
@@ -96414,5 +96392,65 @@ mod direct_select_and_object_fastpath_tests {
         );
         // `5` is detached: `$x | fi` is 0.
         assert_eq!(eval_yq_one("5 as $x | $x | fi"), OwnedValue::Int(0));
+    }
+
+    #[test]
+    fn yaml_cursor_add_and_interpolation_preserve_plain_scalar_types() {
+        let run_yaml = |yaml: &str, expr: &str| -> Result<Vec<OwnedValue>, EvalError> {
+            let idx = crate::yaml::YamlIndex::build(yaml.as_bytes()).unwrap();
+            let doc = idx.root(yaml.as_bytes()).first_child().unwrap();
+            let parsed = crate::jq::parse(expr).unwrap();
+            let mut out = Vec::new();
+            let mut err = None;
+            let flow = eval_each_generic::<JqSemantics, _>(
+                &parsed,
+                doc.value(),
+                false,
+                Some(doc),
+                &mut |item| match generic_item_into_owned::<_, JqSemantics>(item) {
+                    Ok(v) => {
+                        out.push(v);
+                        Demand::Continue
+                    }
+                    Err(Control::Error(e)) => {
+                        err = Some(e);
+                        Demand::Stop
+                    }
+                    Err(_) => Demand::Stop,
+                },
+            );
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Flow::Escaped(Control::Error(e)) = flow {
+                return Err(e);
+            }
+            // Also verify the collecting entry point agrees.
+            let doc2 = idx.root(yaml.as_bytes()).first_child().unwrap();
+            match eval_with_cursor(&parsed, doc2) {
+                GenericResult::Owned(v) => assert_eq!(out, vec![v]),
+                GenericResult::Error(e) => return Err(e),
+                other => panic!("unexpected collecting result: {other:?}"),
+            }
+            Ok(out)
+        };
+        // `["a", null] | add` must yield `"a"` (null is additive identity), NOT `"anull"`.
+        assert_eq!(
+            run_yaml("- a\n- null\n", "add").unwrap(),
+            vec![OwnedValue::String("a".into())]
+        );
+        assert_eq!(
+            run_yaml("- a\n- ~\n", "add").unwrap(),
+            vec![OwnedValue::String("a".into())]
+        );
+        // `["a", 1] | add` and `["a", true] | add` must raise a type error, NOT `"a1"`/`"atrue"`.
+        assert!(run_yaml("- a\n- 1\n", "add").is_err());
+        assert!(run_yaml("- a\n- true\n", "add").is_err());
+        // String interpolation over YAML plain scalars must resolve `~`, `True`, `0x10`
+        // rather than echoing raw YAML spelling via `YamlValue::as_str()`.
+        assert_eq!(
+            run_yaml("a: ~\nb: True\nc: 0x10\n", r#""\(.a)-\(.b)-\(.c)""#).unwrap(),
+            vec![OwnedValue::String("null-true-16".into())]
+        );
     }
 }
