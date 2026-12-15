@@ -35130,10 +35130,13 @@ fn yq_list_stage_over(
         }
     }
     let (at, kind) = found?;
-    let needs_absent_path = stages[at..].iter().any(|s| {
+    let tail_reads_path = stages[at..].iter().any(|s| {
         needs_path_context(s) && (file_origin::current().is_some() || expr_reads_structural_path(s))
     });
-    if needs_absent_path
+    let prefix_loses_meta_after_path = stages[at..].iter().any(expr_reads_any_node_metadata)
+        && stages[..at].iter().any(needs_path_context)
+        && !path_context_pipe_is_walkable(&stages[..at]);
+    if (tail_reads_path || prefix_loses_meta_after_path)
         && head_can_yield_absent(&stages[..at])
         && !matches!(
             kind,
@@ -57724,7 +57727,17 @@ fn eval_yq_context_owned_union<S: EvalSemantics, V: DocumentValue>(
             Err(control) => return Flow::Escaped(control),
         };
         let mut id = match item.owned_identity::<S>(true, &mut base_cache) {
-            Ok(Some(id)) => id,
+            Ok(Some(mut id)) => {
+                if matches!(
+                    item.node,
+                    YqContextNode::Cursor(_) | YqContextNode::Positioned(_)
+                ) {
+                    id.origin_detached = item.tag.detached;
+                } else if item.tag.detached {
+                    id.origin_detached = true;
+                }
+                id
+            }
             Ok(None) => {
                 let mut unplaced = OwnedIdentity::unplaced();
                 unplaced.origin_detached = item.tag.detached;
@@ -57733,9 +57746,6 @@ fn eval_yq_context_owned_union<S: EvalSemantics, V: DocumentValue>(
             }
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
-        if item.tag.detached {
-            id.origin_detached = true;
-        }
         if id.origin_src.is_none() && !id.origin_detached {
             if let Some(origin) = item.tag.origin {
                 if let (Ok(file_index), Ok(doc_index)) = (
@@ -57785,10 +57795,13 @@ fn eval_yq_context_owned_union<S: EvalSemantics, V: DocumentValue>(
                 at_doc_root: vid.origin_at_root,
             });
             if cur.track_pos {
-                cur.set_item_id(Some(vid));
+                cur.set_item_id(Some(vid.clone()));
             }
             produced = true;
-            match sink.push(GenericItem::Owned(v.into_owned())) {
+            let demand = with_owned_identity_origin::<S, V, _>(&vid, || {
+                sink.push(GenericItem::Owned(v.into_owned()))
+            });
+            match demand {
                 Demand::Continue => Flow::Exhausted,
                 Demand::Stop => Flow::Stopped { pending: None },
             }
@@ -57799,7 +57812,7 @@ fn eval_yq_context_owned_union<S: EvalSemantics, V: DocumentValue>(
         cur.set_item_id(saved_id);
     }
     if !produced && matches!(flow, Flow::Exhausted) {
-        return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, cur, sink);
+        return reemit_over_empty_context_list::<S, V>(&flat, inputs, optional, cur, sink);
     }
     flow
 }
@@ -57899,6 +57912,22 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
             YqContextCursor::new(root_tag, &[], flat.iter().any(expr_reads_any_node_metadata));
         return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, &cur, sink);
     }
+    if positions.len() == 1 && matches!(positions[0].node, PathNode::Owned(_, Some(_))) {
+        if let Some((first, after)) = flat.split_first() {
+            if let Expr::Array(inner) = unwrap_paren(first) {
+                if !after.iter().any(needs_path_context) || owned_identity_pipe_supported(after) {
+                    return eval_slice_array_rest::<S, V>(
+                        &positions[0],
+                        inner,
+                        after,
+                        optional,
+                        base_cache,
+                        sink,
+                    );
+                }
+            }
+        }
+    }
     let mut entries: Vec<(OwnedValue, OwnedIdentity<V>)> = vec_with_capacity(positions.len());
     for pos in &positions {
         let (val, mut id) = match &pos.node {
@@ -57947,17 +57976,55 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
         )
     };
     if !produced && matches!(flow, Flow::Exhausted) {
-        let root_tag = YqContextTag {
-            together: false,
-            origin: node_origin::current(),
-            detached: ambient_origin_detached(),
-            at_doc_root: false,
-        };
-        let cur =
-            YqContextCursor::new(root_tag, &[], flat.iter().any(expr_reads_any_node_metadata));
-        return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, &cur, sink);
+        return reemit_owned_identity_over_empty_prefix::<S, V>(&flat, &entries, optional, sink);
     }
     flow
+}
+
+/// Re-emit a stage in `stages` whose own prefix emptied a non-empty owned-identity input list
+/// (#8672): mirrors [`reemit_over_empty_context_list`] for `at >= 1` so `at == 0` never falsely
+/// treats a non-empty incoming list as empty.
+#[cold]
+#[inline(never)]
+fn reemit_owned_identity_over_empty_prefix<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    entries: &[(OwnedValue, OwnedIdentity<V>)],
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    for at in 1..stages.len() {
+        if !yq_stage_can_reemit(&stages[at]) {
+            continue;
+        }
+        let Some(head) = yq_empty_input_reemit(&stages[at]) else {
+            continue;
+        };
+        match collect_owned_identity_over_list::<S, V>(&stages[..at], entries, optional) {
+            Ok(prefix) if prefix.is_empty() => {
+                let reemitted = super::eval::yq_reemit_rest(head, &stages[at + 1..]);
+                let stand_in = [YqContextItem::new(
+                    YqContextNode::Owned(OwnedValue::Null),
+                    YqContextTag::fresh(),
+                )];
+                let root_tag = YqContextTag {
+                    together: false,
+                    origin: node_origin::current(),
+                    detached: ambient_origin_detached(),
+                    at_doc_root: false,
+                };
+                let cur = YqContextCursor::new(
+                    root_tag,
+                    &[],
+                    reemitted.iter().any(expr_reads_any_node_metadata),
+                );
+                let _reemit = yq_empty_reemit::enter();
+                return eval_yq_context_pipe::<S, V>(&reemitted, &stand_in, optional, &cur, sink);
+            }
+            Ok(_) => {}
+            Err(control) => return Flow::Escaped(control),
+        }
+    }
+    Flow::Exhausted
 }
 
 /// Evaluate `[inner] | after` starting from a yq slice position holding [`SliceMembers`] (#8672),
@@ -57969,6 +58036,7 @@ fn eval_slice_array_rest<S: EvalSemantics, V: DocumentValue>(
     inner: &Expr,
     after: &[Expr],
     optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let detached = pos.detached_origin || ambient_origin_detached();
@@ -58033,7 +58101,10 @@ fn eval_slice_array_rest<S: EvalSemantics, V: DocumentValue>(
             sink,
         );
     }
-    let mut id = OwnedIdentity::detached();
+    let mut id = match path_context_absent_identity::<V, S>(pos, base_cache) {
+        Ok(id) => id.without_meta(),
+        Err(e) => return Flow::Escaped(Control::Error(e)),
+    };
     if detached {
         id.origin_detached = true;
     }
@@ -58143,7 +58214,7 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
                             || owned_identity_pipe_supported(after)
                         {
                             return eval_slice_array_rest::<S, V>(
-                                pos, inner, after, optional, sink,
+                                pos, inner, after, optional, base_cache, sink,
                             );
                         }
                     }

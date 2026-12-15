@@ -402,6 +402,18 @@ fn union_after_path_emitting_or_computed_stage_is_branch_major_8672() -> Result<
             (".missing | .[] | . + 1 | (key, 9)", "9\n"),
             (".missing | .[] | . + 1 | (key, .)", ""),
             (".b | .[] | select(false) | . + 1 | (key, 9)", "9\n"),
+            (".b | .[] | . + 1 | select(false) | (key, 9)", "9\n"),
+            ("(.a, .b) | .[] | select(false) | . + 1 | (key, 9)", "9\n"),
+            // Downstream filter dropping all outputs over a non-empty list must not trigger
+            // `at == 0` empty-input re-emission.
+            (".b | .[] | [.] | (key, .) | select(. == [])", ""),
+            ("(.a, .b) | [.] | (key, .) | select(. == [])", ""),
+            (
+                ".b | .[] | [5, 6][99] | (., key) | select(. != null and . != 99)",
+                "",
+            ),
+            (".b | .[] | [.] | (key, .) | select(false)", ""),
+            ("(.a, .b) | [.] | (key, .) | select(false)", ""),
             (
                 ".b | .[] | . + 1 | (select(key == \"zz\") | 1, key)",
                 "1\n\"x\"\n\"y\"\n",
@@ -455,6 +467,33 @@ fn metadata_nested_and_slice_array_unions_8672() -> Result<()> {
             ),
             (".a[1:] | [.[] | [key, line]]", "[[0,3],[1,4]]\n"),
             (".a[1:] | [.[] | (key, line)] | length", "4\n"),
+            // Slice array preserves container path/key/parent AND inner live `line` metadata.
+            (
+                ".a[1:] | [.[] | (key, .)] | (path, key, parent)",
+                "[\"a\"]\n\"a\"\n{\"a\":[1,2,3],\"b\":{\"x\":1,\"y\":2},\"c\":[10,20,30]}\n",
+            ),
+            (
+                ".a[1:] | [.[] | (key, line)] | (path, key, parent)",
+                "[\"a\"]\n\"a\"\n{\"a\":[1,2,3],\"b\":{\"x\":1,\"y\":2},\"c\":[10,20,30]}\n",
+            ),
+            (
+                ".a[1:] | [.[] | (line, key)] | (path, .)",
+                "[\"a\"]\n[3,4,0,1]\n",
+            ),
+            (
+                ".a[1:] | [.[] | (line, key)] | (., length)",
+                "[3,4,0,1]\n4\n",
+            ),
+            (".a[1:] | [.[] | (line, key)] | path", "[\"a\"]\n"),
+            (".a[1:] | [.[] | (line, key)] | key", "\"a\"\n"),
+            (
+                ".a[1:] | [.[] | (line, key)] | parent",
+                "{\"a\":[1,2,3],\"b\":{\"x\":1,\"y\":2},\"c\":[10,20,30]}\n",
+            ),
+            (
+                ".a[1:] | [.[] | (line, key)] | (key, .)",
+                "\"a\"\n[3,4,0,1]\n",
+            ),
             (
                 ".b | [(.x, .missing) | (key, line)]",
                 "[\"x\",\"missing\",6,0]\n",
@@ -463,6 +502,28 @@ fn metadata_nested_and_slice_array_unions_8672() -> Result<()> {
             (".b | .[] | key | (line, .)", "6\n7\n\"x\"\n\"y\"\n"),
             (".b | [.[] | key | (line, .)]", "[6,7,\"x\",\"y\"]\n"),
             (".b | .[] | key | (column, .)", "3\n3\n\"x\"\n\"y\"\n"),
+            // Metadata after path-context + cursor-leaving prefix stays live and branch-major.
+            (
+                ".b | .[] | key | . + \"!\" | (line, .)",
+                "6\n7\n\"x!\"\n\"y!\"\n",
+            ),
+            (
+                ".b | .[] | key | . + \"!\" | (column, .)",
+                "3\n3\n\"x!\"\n\"y!\"\n",
+            ),
+            (
+                ".b | (.x, .missing) | key | . + \"!\" | (line, .)",
+                "6\n0\n\"x!\"\n\"missing!\"\n",
+            ),
+            (".a | .[] | . + 1 | select(key == 1) | (line, .)", "3\n3\n"),
+            (
+                ".b | .[] | . + 1 | select(key == \"y\") | (line, .)",
+                "7\n3\n",
+            ),
+            (
+                ".b | .[] | . + 1 | select(key == \"x\") | (column, .)",
+                "6\n2\n",
+            ),
             (
                 ".b | (.x, .missing) | key | (line, .)",
                 "6\n0\n\"x\"\n\"missing\"\n",
@@ -607,6 +668,18 @@ fn eval_all_path_reading_and_slice_unions_8672() -> Result<()> {
             (
                 "(.a, .b) | .[] | key | (di, .)",
                 "0\n0\n1\n1\n0\n0\n1\n1\n0\n1\n0\n1\n0\n1\n0\n1\n",
+            ),
+            (
+                "((.a, .b) | .[] | . + 1 | (key, .)) | (di, .)",
+                "0\n0\n1\n1\n0\n0\n1\n1\n0\n0\n1\n1\n0\n0\n1\n1\n0\n1\n0\n1\n0\n1\n0\n1\n2\n3\n4\n5\n11\n21\n31\n41\n",
+            ),
+            (
+                "((.a, .b) | .[] | . + 1 | (path, .)) | (di, .)",
+                "0\n0\n1\n1\n0\n0\n1\n1\n0\n0\n1\n1\n0\n0\n1\n1\n[\"a\",0]\n[\"a\",1]\n[\"a\",0]\n[\"a\",1]\n[\"b\",0]\n[\"b\",1]\n[\"b\",0]\n[\"b\",1]\n2\n3\n4\n5\n11\n21\n31\n41\n",
+            ),
+            (
+                "(.a, .b) | .[] | . + 1 | (key, .) | (di, .)",
+                "0\n0\n1\n1\n0\n0\n1\n1\n0\n0\n1\n1\n0\n0\n1\n1\n0\n1\n0\n1\n0\n1\n0\n1\n2\n3\n4\n5\n11\n21\n31\n41\n",
             ),
         ],
     )?;
