@@ -33988,24 +33988,9 @@ fn run_yq_stages_positioned<S: EvalSemantics, V: DocumentValue>(
         return finish_positioned_step(stepped, downstream, optional);
     }
     if let Some(route) = path_context_absent_rest_route(tail) {
-        let tail_is_cursor_native = !path_context_needs_owned_position(tail);
-        let mut downstream: Option<Flow> = None;
-        let stepped = path_context_step_pipe_each::<S, V>(head, pos, &mut |next_pos| {
-            let flow = eval_pos_absent_rest::<S, V>(
-                &next_pos,
-                tail,
-                route,
-                tail_is_cursor_native,
-                optional,
-                base_cache,
-                sink,
-            );
-            match flow {
-                Flow::Exhausted => Demand::Continue,
-                other => stop_with_downstream(&mut downstream, other),
-            }
-        });
-        return finish_positioned_step(stepped, downstream, optional);
+        return eval_absent_head_and_rest::<S, V>(
+            head, pos, tail, route, optional, base_cache, sink,
+        );
     }
     continue_pipe_element_generic::<S, V>(
         path_context_emit_node(&pos.node),
@@ -35145,7 +35130,7 @@ fn yq_list_stage_over(
         }
     }
     let (at, kind) = found?;
-    let needs_absent_path = stages.iter().any(|s| {
+    let needs_absent_path = stages[at..].iter().any(|s| {
         needs_path_context(s) && (file_origin::current().is_some() || expr_reads_structural_path(s))
     });
     if needs_absent_path
@@ -35223,6 +35208,20 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
     let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
+        if S::TAG == EvalTag::Yq
+            && inputs.len() > 1
+            && yq_stages_have_union(stages)
+            && owned_identity_pipe_supported(stages)
+            && !stages.iter().any(update_order_is_seen)
+            && !stages.iter().any(yq_pipe_generates_unbounded)
+            && !inputs.iter().any(|item| {
+                item.bind_slot_detached
+                    || item.int_keys.is_some()
+                    || item.tag.origin.is_some_and(|o| o.json_sourced)
+            })
+        {
+            return eval_yq_context_owned_union::<S, V>(stages, inputs, optional, cur, sink);
+        }
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -52608,6 +52607,16 @@ fn path_context_step_pipe_each<S: EvalSemantics, V: DocumentValue>(
     pos: &PathContextPos<V>,
     sink: &mut dyn FnMut(PathContextPos<V>) -> Demand,
 ) -> Result<Demand, Control> {
+    if S::TAG == EvalTag::Yq && owned_identity_union_after_head(exprs) {
+        let mut flat = Vec::new();
+        yq_flatten_pipe_stages(exprs, &mut flat);
+        for next in path_context_step_list_yq::<S, V>(&flat, core::slice::from_ref(pos))? {
+            if matches!(sink(next), Demand::Stop) {
+                return Ok(Demand::Stop);
+            }
+        }
+        return Ok(Demand::Continue);
+    }
     match exprs.split_first() {
         None => Ok(sink(pos.clone())),
         Some((first, [])) => path_context_step_each::<S, V>(first, pos, sink),
@@ -57670,6 +57679,156 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
         Ok(pos) => pos,
         Err(control) => return Some(Flow::Escaped(control)),
     };
+    // #8439: the deepest live ancestor of the positions a fan-out reaches is mostly one node (`.a`
+    // under `.a[1:][]`), so its owned value is decoded once and shared, not once per position:
+    // that decode is the size of the node, and per position it made the route quadratic.
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+    Some(eval_absent_head_and_rest::<S, V>(
+        head,
+        &root_pos,
+        rest,
+        route,
+        false,
+        &mut base_cache,
+        sink,
+    ))
+}
+
+/// Whether flattened `stages` contains any top-level comma union (#8672).
+fn yq_stages_have_union(stages: &[Expr]) -> bool {
+    stages.iter().any(|stage| match unwrap_paren(stage) {
+        Expr::Comma(_) => true,
+        Expr::Pipe(inner) => yq_stages_have_union(inner),
+        _ => false,
+    })
+}
+
+/// Run a multi-input yq pipe declined by [`yq_list_stage_over`] whose stages contain a union and
+/// are supported on the owned-identity route (#8672): converts every input to `(OwnedValue,
+/// OwnedIdentity)` preserving per-entry document origin and runs [`eval_owned_identity_over_list`]
+/// branch-major across the full list.
+#[cold]
+#[inline(never)]
+fn eval_yq_context_owned_union<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    inputs: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+    let mut entries: Vec<(OwnedValue, OwnedIdentity<V>)> = vec_with_capacity(inputs.len());
+    for item in inputs {
+        let val = match generic_item_into_owned::<_, S>(item.to_generic_item()) {
+            Ok(v) => v,
+            Err(control) => return Flow::Escaped(control),
+        };
+        let mut id = match item.owned_identity::<S>(true, &mut base_cache) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                let mut unplaced = OwnedIdentity::unplaced();
+                unplaced.origin_detached = item.tag.detached;
+                unplaced.origin_at_root = item.tag.at_doc_root;
+                unplaced
+            }
+            Err(e) => return Flow::Escaped(Control::Error(e)),
+        };
+        if item.tag.detached {
+            id.origin_detached = true;
+        }
+        if id.origin_src.is_none() && !id.origin_detached {
+            if let Some(origin) = item.tag.origin {
+                if let (Ok(file_index), Ok(doc_index)) = (
+                    u32::try_from(origin.file),
+                    u32::try_from(origin.document.or(origin.document_fallback).unwrap_or(0)),
+                ) {
+                    id.origin_src = Some(Rc::new(NodeSource::origin(doc_index, file_index)));
+                }
+            }
+        }
+        entries.push((val, id));
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(stages, &mut flat);
+    let saved_tag = cur.get();
+    let saved_id = if cur.track_pos {
+        cur.clone_item_id()
+    } else {
+        None
+    };
+    let mut produced = false;
+    let flow = eval_owned_identity_over_list::<S, V>(
+        &flat,
+        &entries,
+        optional,
+        OwnedIdentityTail::Pairs(&mut |v, vid| {
+            let detached = vid.origin_detached;
+            let origin = if detached {
+                None
+            } else if let Some(src) = vid.origin_src.as_deref() {
+                let base = node_origin::current();
+                Some(NodeOrigin {
+                    file: src.file_index as usize,
+                    document: Some(src.doc_index as usize),
+                    document_fallback: Some(src.doc_index as usize),
+                    json_sourced: base.is_some_and(|o| o.json_sourced),
+                    detached: false,
+                    synthetic: false,
+                })
+            } else {
+                saved_tag.origin
+            };
+            cur.set(YqContextTag {
+                together: false,
+                origin,
+                detached,
+                at_doc_root: vid.origin_at_root,
+            });
+            if cur.track_pos {
+                cur.set_item_id(Some(vid));
+            }
+            produced = true;
+            match sink.push(GenericItem::Owned(v.into_owned())) {
+                Demand::Continue => Flow::Exhausted,
+                Demand::Stop => Flow::Stopped { pending: None },
+            }
+        }),
+    );
+    cur.set(saved_tag);
+    if cur.track_pos {
+        cur.set_item_id(saved_id);
+    }
+    if !produced && matches!(flow, Flow::Exhausted) {
+        return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, cur, sink);
+    }
+    flow
+}
+
+/// Step navigational `head` from `root_pos` and evaluate `rest` via the absent / owned-identity
+/// route (shared between [`try_path_context_absent_sink`] and [`run_yq_stages_positioned`]).
+///
+/// In yq mode, when `rest` contains a top-level union supported on the owned-identity route
+/// (#8672), collects every position `head` produces and runs `rest` once over the whole list via
+/// [`eval_absent_head_and_rest_union_yq`] so union branches stay branch-major.
+fn eval_absent_head_and_rest<S: EvalSemantics, V: DocumentValue>(
+    head: &[Expr],
+    root_pos: &PathContextPos<V>,
+    rest: &[Expr],
+    route: AbsentRestRoute,
+    optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if S::TAG == EvalTag::Yq
+        && yq_stages_have_union(rest)
+        && owned_identity_pipe_supported(rest)
+        && !rest.iter().any(update_order_is_seen)
+        && !rest.iter().any(yq_pipe_generates_unbounded)
+    {
+        return eval_absent_head_and_rest_union_yq::<S, V>(
+            head, root_pos, rest, optional, base_cache, sink,
+        );
+    }
     // A complex stage may still collect before delivery so that yq can
     // discard positions produced by a failing component. The pipe itself
     // does not retain all positions while evaluating `rest`.
@@ -57679,18 +57838,14 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     // materialize the node instead of re-rooting the document eagerly.
     let rest_is_cursor_native = !path_context_needs_owned_position(rest);
     let mut downstream_flow = None;
-    // #8439: the deepest live ancestor of the positions a fan-out reaches is mostly one node (`.a`
-    // under `.a[1:][]`), so its owned value is decoded once and shared, not once per position:
-    // that decode is the size of the node, and per position it made the route quadratic.
-    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
-    let stepped = path_context_step_pipe_each::<S, V>(head, &root_pos, &mut |pos| {
+    let stepped = path_context_step_pipe_each::<S, V>(head, root_pos, &mut |pos| {
         let flow = eval_pos_absent_rest::<S, V>(
             &pos,
             rest,
             route,
             rest_is_cursor_native,
-            false,
-            &mut base_cache,
+            optional,
+            base_cache,
             sink,
         );
         match flow {
@@ -57701,14 +57856,188 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
             }
         }
     });
-    if let Some(flow) = downstream_flow {
-        return Some(flow);
+    finish_positioned_step(stepped, downstream_flow, optional)
+}
+
+/// Evaluate a yq-mode navigational `head` followed by a union-bearing `rest` over the
+/// owned-identity route in branch-major order (#8672).
+#[cold]
+#[inline(never)]
+fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
+    head: &[Expr],
+    root_pos: &PathContextPos<V>,
+    rest: &[Expr],
+    optional: bool,
+    base_cache: &mut Option<(V::Cursor, Rc<OwnedValue>)>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut positions: Vec<PathContextPos<V>> = Vec::new();
+    let stepped = path_context_step_pipe_each::<S, V>(head, root_pos, &mut |pos| {
+        positions.push(pos);
+        Demand::Continue
+    });
+    if let Err(control) = stepped {
+        return if optional {
+            match path_context_caught_payload(control) {
+                Ok(_) => Flow::Exhausted,
+                Err(escaped) => Flow::Escaped(escaped),
+            }
+        } else {
+            Flow::Escaped(control)
+        };
     }
-    Some(match stepped {
-        Ok(Demand::Continue) => Flow::Exhausted,
-        Ok(Demand::Stop) => Flow::Stopped { pending: None }, // patchcov: coverage tolerate-line reason="unreachable: the callback records downstream_flow before every Demand::Stop, and that flow is returned above (#3022)"
-        Err(control) => Flow::Escaped(control),
-    })
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(rest, &mut flat);
+    if positions.is_empty() {
+        let root_tag = YqContextTag {
+            together: false,
+            origin: node_origin::current(),
+            detached: ambient_origin_detached(),
+            at_doc_root: false,
+        };
+        let cur =
+            YqContextCursor::new(root_tag, &[], flat.iter().any(expr_reads_any_node_metadata));
+        return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, &cur, sink);
+    }
+    let mut entries: Vec<(OwnedValue, OwnedIdentity<V>)> = vec_with_capacity(positions.len());
+    for pos in &positions {
+        let (val, mut id) = match &pos.node {
+            PathNode::At(c)
+                if !path_context_at_slice_member::<S, V>(pos)
+                    && !pos.trail_overrides_cursor_path =>
+            {
+                match to_owned_cursor::<S, _>(c) {
+                    Ok(v) => (v, OwnedIdentity::kept(*c)),
+                    Err(e) => return Flow::Escaped(Control::Error(e)),
+                }
+            }
+            PathNode::At(c) => match (
+                to_owned_cursor::<S, _>(c),
+                path_context_absent_identity::<V, S>(pos, base_cache),
+            ) {
+                (Ok(v), Ok(id)) => (v, id),
+                (Err(e), _) | (_, Err(e)) => return Flow::Escaped(Control::Error(e)),
+            },
+            PathNode::Absent => match path_context_absent_identity::<V, S>(pos, base_cache) {
+                Ok(id) => (OwnedValue::Null, id.without_meta()),
+                Err(e) => return Flow::Escaped(Control::Error(e)),
+            },
+            PathNode::Owned(v, _) => match path_context_absent_identity::<V, S>(pos, base_cache) {
+                Ok(id) => ((**v).clone(), id.without_meta()),
+                Err(e) => return Flow::Escaped(Control::Error(e)),
+            },
+        };
+        if pos.detached_origin {
+            id.origin_detached = true;
+        }
+        entries.push((val, id));
+    }
+    let mut produced = false;
+    let flow = {
+        let budget = sink.budget();
+        let mut counting = forward_budget(budget, |item: GenericItem<V>| -> Demand {
+            produced = true;
+            sink.push(item)
+        });
+        eval_owned_identity_over_list::<S, V>(
+            &flat,
+            &entries,
+            optional,
+            OwnedIdentityTail::Sink(&mut counting),
+        )
+    };
+    if !produced && matches!(flow, Flow::Exhausted) {
+        let root_tag = YqContextTag {
+            together: false,
+            origin: node_origin::current(),
+            detached: ambient_origin_detached(),
+            at_doc_root: false,
+        };
+        let cur =
+            YqContextCursor::new(root_tag, &[], flat.iter().any(expr_reads_any_node_metadata));
+        return reemit_over_empty_context_list::<S, V>(&flat, &[], optional, &cur, sink);
+    }
+    flow
+}
+
+/// Evaluate `[inner] | after` starting from a yq slice position holding [`SliceMembers`] (#8672),
+/// preserving each slice element's live node cursor and slice trail through [`eval_yq_context_pipe`].
+#[cold]
+#[inline(never)]
+fn eval_slice_array_rest<S: EvalSemantics, V: DocumentValue>(
+    pos: &PathContextPos<V>,
+    inner: &Expr,
+    after: &[Expr],
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let detached = pos.detached_origin || ambient_origin_detached();
+    let root_tag = YqContextTag {
+        together: false,
+        origin: node_origin::current().map(|o| NodeOrigin { detached, ..o }),
+        detached,
+        at_doc_root: matches!(pos.trail, PathContextTrail::Root),
+    };
+    let anchor_cursor = pos.trail.links().find_map(|link| match link.from {
+        PathNode::At(c) => Some(c),
+        PathNode::Absent | PathNode::Owned(..) => None,
+    });
+    let anchor = anchor_cursor.map(|c| (c, root_tag.origin));
+    let anchors = match &anchor {
+        Some(a) => core::slice::from_ref(a),
+        None => &[],
+    };
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(inner), &mut flat);
+    let track_pos = flat.iter().any(expr_reads_any_node_metadata);
+    let cur = YqContextCursor::new(root_tag, anchors, track_pos);
+    let start = YqContextItem::new(YqContextNode::Positioned(Box::new(pos.clone())), root_tag);
+    let mut items: Vec<OwnedValue> = Vec::new();
+    let mut stray: Option<Control> = None;
+    let scopes = ScopesDeclined::lift::<S>();
+    let flow = eval_yq_context_pipe::<S, V>(
+        &flat,
+        core::slice::from_ref(&start),
+        optional,
+        &cur,
+        &mut |produced| match generic_item_into_owned::<_, S>(produced) {
+            Ok(val) => {
+                items.push(val);
+                Demand::Continue
+            }
+            Err(control) => stop_with_escape(&mut stray, control),
+        },
+    );
+    drop(scopes);
+    if let Some(control) = stray {
+        return Flow::Escaped(control);
+    }
+    match flow {
+        Flow::Escaped(control)
+        | Flow::Stopped {
+            pending: Some(control),
+        } => return Flow::Escaped(control),
+        Flow::Exhausted | Flow::Stopped { pending: None } => {}
+    }
+    let arr = OwnedValue::array_from(items);
+    if after.is_empty() {
+        return push_one_generic(GenericItem::Owned(arr), sink);
+    }
+    if !after.iter().any(needs_path_context) {
+        let mut after_pipe = RestPipe::new(after);
+        return continue_pipe_element_generic::<S, V>(
+            GenericItem::Owned(arr),
+            &mut after_pipe,
+            Some(false),
+            optional,
+            sink,
+        );
+    }
+    let mut id = OwnedIdentity::detached();
+    if detached {
+        id.origin_detached = true;
+    }
+    eval_owned_identity_pipe::<S, V>(after, Cow::Owned(arr), id, optional, sink)
 }
 
 /// Evaluate `rest` at one walked [`PathContextPos`] via the absent / owned-identity route
@@ -57807,6 +58136,19 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
         // instead of `null` -- its position is the same shape, the
         // deepest live ancestor plus the components taken past it.
         PathNode::Absent | PathNode::Owned(..) => {
+            if S::TAG == EvalTag::Yq && matches!(pos.node, PathNode::Owned(_, Some(_))) {
+                if let Some((first, after)) = rest.split_first() {
+                    if let Expr::Array(inner) = unwrap_paren(first) {
+                        if !after.iter().any(needs_path_context)
+                            || owned_identity_pipe_supported(after)
+                        {
+                            return eval_slice_array_rest::<S, V>(
+                                pos, inner, after, optional, sink,
+                            );
+                        }
+                    }
+                }
+            }
             let owned: OwnedValue = match &pos.node {
                 PathNode::Owned(v, _) => (**v).clone(),
                 _ => OwnedValue::Null,
