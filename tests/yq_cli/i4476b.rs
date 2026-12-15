@@ -255,6 +255,74 @@ fn test_4476_recurse_derived_del_targets() -> Result<()> {
             r#"del(... | select(. == "a") | . == "a")"#,
             "{\"b\":2}\n",
         ),
+        // Retargeting on merged mappings (`<<: *m`), aliases, and nested update scopes:
+        // never corrupts a merged anchor key, deletes an own override key or chained own key,
+        // updates through an anchor, stops at an untouched alias, and works inside `|=`/`with`.
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
+            r#"del(.derived | ... | select(. == "a") | . + "x")"#,
+            "{\"base\":{\"ax\":2,\"p\":1},\"derived\":{\"ax\":2,\"p\":1,\"a\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
+            r#"del(.derived | ... | select(. == "a") | . + "x" | tostring)"#,
+            "{\"base\":{\"ax\":2,\"p\":1},\"derived\":{\"ax\":2,\"p\":1,\"a\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
+            r#"del(.derived | ... | select(. == "a") | . + "x" | parent)"#,
+            "{\"base\":{\"ax\":2,\"p\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
+            r#"del(.base.p, (.derived | ... | select(. == "a") | . + "x"))"#,
+            "{\"base\":{\"ax\":2},\"derived\":{\"ax\":2,\"a\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n  ax: 20\n",
+            r#"del(.derived | ... | select(. == "a") | . + "x")"#,
+            "{\"base\":{\"ax\":2,\"p\":1},\"derived\":{\"ax\":2,\"p\":1,\"a\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n  axy: 9\n",
+            r#"del(.derived | ... | select(. == "a") | (. + "x") | (. + "y"))"#,
+            "{\"base\":{\"ax\":2,\"p\":1},\"derived\":{\"ax\":2,\"p\":1,\"a\":1}}\n",
+        ),
+        (
+            "base: &m\n  a: 1\n  ax: 2\nref: *m\n",
+            r#"del(.base | ... | select(. == "a") | . + "x")"#,
+            "{\"base\":{\"a\":1},\"ref\":{\"a\":1}}\n",
+        ),
+        (
+            "base: &m\n  a: 1\n  ax: 2\nref: *m\n",
+            r#"del(.ref | ... | select(. == "a") | . + "x")"#,
+            "{\"base\":{\"a\":1,\"ax\":2},\"ref\":{\"a\":1,\"ax\":2}}\n",
+        ),
+        (
+            "base: &m\n  a: 1\n  ax: 2\nref: *m\n",
+            r#"del(... | select(. == "a") | . + "x")"#,
+            "{\"base\":{\"a\":1},\"ref\":{\"a\":1}}\n",
+        ),
+        (
+            r#"{"o":{"a":1,"ax":2},"x":3}"#,
+            r#".o |= del(... | select(. == "a") | . + "x")"#,
+            "{\"o\":{\"a\":1},\"x\":3}\n",
+        ),
+        (
+            r#"{"o":{"a":1,"ax":2},"x":3}"#,
+            r#"with(.o; del(... | select(. == "a") | . + "x"))"#,
+            "{\"o\":{\"a\":1},\"x\":3}\n",
+        ),
+        (
+            r#"{"o":{"a":1,"b":2},"x":3}"#,
+            r#".o |= del(... | select(. == "a") | . + "x")"#,
+            "{\"o\":{\"a\":1,\"b\":2},\"x\":3}\n",
+        ),
+        (
+            r#"{"o":{"a":1,"b":2},"x":3}"#,
+            r#"with(.o; del(... | select(. == "a") | . + "x"))"#,
+            "{\"o\":{\"a\":1,\"b\":2},\"x\":3}\n",
+        ),
         (
             DOC2,
             ".o |= del(.. | tostring)",

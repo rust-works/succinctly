@@ -121312,6 +121312,35 @@ impl YqDelWalkMode {
     }
 }
 
+/// Key-node provenance for a live slot in yq's `del()` walker (#4476).
+#[derive(Clone, Copy, Debug)]
+enum YqDelKeyState {
+    /// Regular document value or non-retargeted slot.
+    Normal,
+    /// Mapping-key scalar emitted by `...` (`IsMapKey` in yq). Arithmetic operators retarget the
+    /// last mapping key step and set `own_only: true` so deletion never redirects through `<<: *m`
+    /// to a merged anchor's key.
+    MapKey { own_only: bool },
+    /// Slot derived from a retargeted `...` key node through a non-arithmetic `CreateReplacement`
+    /// stage (`tostring`, `upcase`, etc.): no longer a map key for downstream arithmetic, still
+    /// restricted to own keys of its parent mapping.
+    OwnKeyOnly,
+}
+
+impl YqDelKeyState {
+    const fn is_own_only(self) -> bool {
+        matches!(self, Self::MapKey { own_only: true } | Self::OwnKeyOnly)
+    }
+
+    const fn after_replace(self) -> Self {
+        if self.is_own_only() {
+            Self::OwnKeyOnly
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 /// One node in yq's `del()` walk context (#8728), mirroring yq's `CandidateNode`:
 /// - `Live` sits at a concrete slot in `doc` (empty `path` = document root `.`). A
 ///   `CreateReplacement` stage (`[]`, `.[s:e]`, `tostring`, `length`, `not`, `@json`, etc.)
@@ -121329,10 +121358,8 @@ enum YqDelNode {
         /// sequence (or a slice of a slice), records `(base_path, range_start)` so an indexed
         /// child that crosses an alias or merged member upgrades back to its anchor (#8139).
         slice_source: Option<(Vec<YqDelPathStep>, usize)>,
-        /// Whether this node is a mapping-key scalar emitted by `...` (`IsMapKey` in yq, #4476).
-        /// Arithmetic operators preserve `is_key` and retarget the last mapping key step to the
-        /// computed scalar, whereas other `CreateReplacement` stages clear it.
-        is_key: bool,
+        /// Whether this node is a `...` mapping-key scalar or was retargeted from one (#4476).
+        key_state: YqDelKeyState,
     },
     Parentless {
         value: OwnedValue,
@@ -121375,13 +121402,13 @@ impl YqDelNode {
             Self::Live {
                 path,
                 slice_source,
-                is_key,
+                key_state,
                 ..
             } => Self::Live {
                 path,
                 value_override: Some(new_val),
                 slice_source,
-                is_key,
+                key_state,
             },
             Self::Parentless { slice_source, .. } => Self::Parentless {
                 value: new_val,
@@ -121426,14 +121453,14 @@ impl YqDelNode {
         slice_source: Option<(Vec<YqDelPathStep>, usize)>,
     ) -> Self {
         match self {
-            Self::Live { path, .. } if !path.is_empty() || yq_update_self_delete::is_armed() => {
-                Self::Live {
-                    path,
-                    value_override: Some(new_val),
-                    slice_source,
-                    is_key: false,
-                }
-            }
+            Self::Live {
+                path, key_state, ..
+            } if !path.is_empty() || yq_update_self_delete::is_armed() => Self::Live {
+                path,
+                value_override: Some(new_val),
+                slice_source,
+                key_state: key_state.after_replace(),
+            },
             Self::Live { .. } | Self::Parentless { .. } => Self::Parentless {
                 value: new_val,
                 slice_source,
@@ -121448,15 +121475,21 @@ impl YqDelNode {
 
     /// Like [`Self::replace`], except yq's arithmetic operators (`+`, `-`, `*`, `/`, `%`) preserve
     /// `IsMapKey` on a mapping-key node produced by `...`, mutating its key text so downstream
-    /// deletion targets the sibling key matching the computed scalar (#4476).
+    /// deletion targets the own sibling key matching the computed scalar (#4476).
     fn replace_arith(self, new_val: OwnedValue) -> Self {
         match self {
             Self::Live {
                 mut path,
-                is_key: true,
+                key_state: YqDelKeyState::MapKey { .. },
                 ..
             } if !path.is_empty() || yq_update_self_delete::is_armed() => {
-                if let Some(text) = yq_mapping_index_text::<YqSemantics>(&new_val) {
+                let canonical = new_val.canonical();
+                let key_text = match &*canonical {
+                    OwnedValue::String(s) => Some(String::from(s.as_str())),
+                    OwnedValue::Array(_) | OwnedValue::Object(_) => None,
+                    other => yq_mapping_index_text::<YqSemantics>(other),
+                };
+                if let Some(text) = key_text {
                     if let Some(
                         YqDelPathStep::Field(key_name) | YqDelPathStep::ObjectIntKey(key_name),
                     ) = path.last_mut()
@@ -121466,7 +121499,7 @@ impl YqDelNode {
                             path,
                             value_override: Some(new_val),
                             slice_source: None,
-                            is_key: true,
+                            key_state: YqDelKeyState::MapKey { own_only: true },
                         };
                     }
                 }
@@ -121477,7 +121510,7 @@ impl YqDelNode {
                         path,
                         value_override: None,
                         slice_source: None,
-                        is_key: false,
+                        key_state: YqDelKeyState::Normal,
                     },
                 )
             }
@@ -122333,7 +122366,7 @@ fn yq_del_node_from_tracked(tv: &Tracked) -> YqDelNode {
                     .collect(),
                 value_override: Some(tv.value.clone()),
                 slice_source: None,
-                is_key: false,
+                key_state: YqDelKeyState::Normal,
             }
         }
         Some(YqBindSlot::Detached) => {
@@ -122412,7 +122445,7 @@ fn yq_del_upgrade_detached_container(node: YqDelNode, doc: &OwnedValue) -> YqDel
                         path: anchor,
                         value_override: None,
                         slice_source: None,
-                        is_key: false,
+                        key_state: YqDelKeyState::Normal,
                     };
                 }
             }
@@ -122449,7 +122482,7 @@ fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Option<YqDelNode> {
                 path,
                 value_override: None,
                 slice_source: None,
-                is_key: false,
+                key_state: YqDelKeyState::Normal,
             })
         }
     }
@@ -122504,7 +122537,7 @@ fn yq_del_step_index(
                             path,
                             value_override: None,
                             slice_source: None,
-                            is_key: false,
+                            key_state: YqDelKeyState::Normal,
                         }));
                     }
                     return Ok(None);
@@ -122523,7 +122556,7 @@ fn yq_del_step_index(
                     path,
                     value_override: None,
                     slice_source: None,
-                    is_key: false,
+                    key_state: YqDelKeyState::Normal,
                 }));
             }
             let slot = usize::try_from(idx).map_err(|_| array_too_large(idx as u64, true))?;
@@ -122535,7 +122568,7 @@ fn yq_del_step_index(
                 path,
                 value_override: None,
                 slice_source: None,
-                is_key: false,
+                key_state: YqDelKeyState::Normal,
             }))
         }
         other => {
@@ -122544,7 +122577,7 @@ fn yq_del_step_index(
                     path,
                     value_override: Some(v),
                     slice_source,
-                    is_key,
+                    key_state,
                 } => (
                     v,
                     slice_source.clone(),
@@ -122553,7 +122586,7 @@ fn yq_del_step_index(
                         path,
                         value_override: Some(OwnedValue::Null),
                         slice_source,
-                        is_key,
+                        key_state,
                     },
                 ),
                 YqDelNode::Parentless {
@@ -122586,7 +122619,7 @@ fn yq_del_step_index(
                     path,
                     value_override: None,
                     slice_source,
-                    is_key,
+                    key_state,
                 } => (
                     OwnedValue::Null,
                     None,
@@ -122595,7 +122628,7 @@ fn yq_del_step_index(
                         path,
                         value_override: None,
                         slice_source,
-                        is_key,
+                        key_state,
                     },
                 ),
             };
@@ -122637,7 +122670,7 @@ fn yq_del_step_index(
                                     path: anchor,
                                     value_override: None,
                                     slice_source: None,
-                                    is_key: false,
+                                    key_state: YqDelKeyState::Normal,
                                 }));
                             }
                             return Ok(Some(YqDelNode::Detached {
@@ -122672,7 +122705,7 @@ fn yq_del_step_index(
                                     path: anchor,
                                     value_override: None,
                                     slice_source: None,
-                                    is_key: false,
+                                    key_state: YqDelKeyState::Normal,
                                 }));
                             }
                             return Ok(Some(YqDelNode::Detached {
@@ -122744,7 +122777,7 @@ fn yq_del_step_field(
                     path,
                     value_override: None,
                     slice_source: None,
-                    is_key: false,
+                    key_state: YqDelKeyState::Normal,
                 }))
             }
             YqDelNode::Detached {
@@ -122766,7 +122799,7 @@ fn yq_del_step_field(
                         path: anchor,
                         value_override: None,
                         slice_source: None,
-                        is_key: false,
+                        key_state: YqDelKeyState::Normal,
                     }));
                 }
                 let parent_node = YqDelNode::Detached {
@@ -123038,6 +123071,26 @@ fn yq_del_number_key_to_i64(key: &OwnedValue) -> Option<i64> {
     }
 }
 
+/// Non-own merged keys (`<<: *m`) at `path` in `doc` when `alias_identity::active()`, used so
+/// `...` recursive descent and retargeted key-node deletions never corrupt a merged anchor (#4476).
+fn yq_del_merged_keys_at(doc: &OwnedValue, path: &[YqDelPathStep]) -> Vec<String> {
+    if !alias_identity::active() {
+        return Vec::new();
+    }
+    let redirected = yq_del_redirect_container_path(doc, path);
+    let check_path = redirected.as_deref().unwrap_or(path);
+    let owned_path: Vec<OwnedValue> = check_path
+        .iter()
+        .map(|step| match step {
+            YqDelPathStep::Field(k) | YqDelPathStep::ObjectIntKey(k) => {
+                OwnedValue::String(k.clone().into())
+            }
+            YqDelPathStep::Index(i) => OwnedValue::Int(*i as i64),
+        })
+        .collect();
+    alias_identity::merge_key_delete_targets(doc, &owned_path).unwrap_or_default()
+}
+
 /// Preorder recursive descent (`..` and `...`) over live/detached `del()` walk nodes (#4476).
 ///
 /// Mirrors yq's `..` / `...`: yields each node before its children, emits mapping key nodes as
@@ -123074,30 +123127,14 @@ fn yq_del_walk_recursive_descent(
                                     path: p,
                                     value_override: None,
                                     slice_source: None,
-                                    is_key: false,
+                                    key_state: YqDelKeyState::Normal,
                                 },
                                 false,
                             ));
                         }
                     }
                     Some(OwnedValue::Object(map)) => {
-                        let merged_keys: Vec<String> = if alias_identity::active() {
-                            let redirected = yq_del_redirect_container_path(doc, path);
-                            let check_path = redirected.as_deref().unwrap_or(path);
-                            let owned_path: Vec<OwnedValue> = check_path
-                                .iter()
-                                .map(|step| match step {
-                                    YqDelPathStep::Field(k) | YqDelPathStep::ObjectIntKey(k) => {
-                                        OwnedValue::String(k.clone().into())
-                                    }
-                                    YqDelPathStep::Index(i) => OwnedValue::Int(*i as i64),
-                                })
-                                .collect();
-                            alias_identity::merge_key_delete_targets(doc, &owned_path)
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
+                        let merged_keys = yq_del_merged_keys_at(doc, path);
                         let keys: Vec<String> = map
                             .keys()
                             .filter(|k| !merged_keys.iter().any(|mk| mk == k.as_str()))
@@ -123111,7 +123148,7 @@ fn yq_del_walk_recursive_descent(
                                     path: p.clone(),
                                     value_override: None,
                                     slice_source: None,
-                                    is_key: false,
+                                    key_state: YqDelKeyState::Normal,
                                 },
                                 false,
                             ));
@@ -123121,7 +123158,7 @@ fn yq_del_walk_recursive_descent(
                                         path: p,
                                         value_override: Some(OwnedValue::String(k.into())),
                                         slice_source: None,
-                                        is_key: true,
+                                        key_state: YqDelKeyState::MapKey { own_only: false },
                                     },
                                     true,
                                 ));
@@ -123148,7 +123185,7 @@ fn yq_del_walk_recursive_descent(
                                         path: anchor,
                                         value_override: None,
                                         slice_source: None,
-                                        is_key: false,
+                                        key_state: YqDelKeyState::Normal,
                                     }
                                 } else {
                                     YqDelNode::Detached {
@@ -123172,7 +123209,7 @@ fn yq_del_walk_recursive_descent(
                                         path: anchor_path.clone(),
                                         value_override: None,
                                         slice_source: None,
-                                        is_key: false,
+                                        key_state: YqDelKeyState::Normal,
                                     }
                                 } else {
                                     YqDelNode::Detached {
@@ -123188,7 +123225,7 @@ fn yq_del_walk_recursive_descent(
                                             path: anchor_path,
                                             value_override: Some(OwnedValue::String(k.into())),
                                             slice_source: None,
-                                            is_key: true,
+                                            key_state: YqDelKeyState::MapKey { own_only: false },
                                         }
                                     } else {
                                         YqDelNode::Detached {
@@ -123225,7 +123262,7 @@ fn yq_del_walk_recursive_descent(
                                             path: anchor,
                                             value_override: None,
                                             slice_source: None,
-                                            is_key: false,
+                                            key_state: YqDelKeyState::Normal,
                                         }
                                     } else {
                                         YqDelNode::Detached {
@@ -123671,7 +123708,7 @@ fn yq_del_walk_expr_inner(
                                         path: p,
                                         value_override: None,
                                         slice_source: None,
-                                        is_key: false,
+                                        key_state: YqDelKeyState::Normal,
                                     });
                                 }
                             }
@@ -123683,7 +123720,7 @@ fn yq_del_walk_expr_inner(
                                         path: p,
                                         value_override: None,
                                         slice_source: None,
-                                        is_key: false,
+                                        key_state: YqDelKeyState::Normal,
                                     });
                                 }
                             }
@@ -123713,7 +123750,7 @@ fn yq_del_walk_expr_inner(
                                             path: anchor,
                                             value_override: None,
                                             slice_source: None,
-                                            is_key: false,
+                                            key_state: YqDelKeyState::Normal,
                                         });
                                     } else {
                                         out.push(YqDelNode::Detached {
@@ -123735,7 +123772,7 @@ fn yq_del_walk_expr_inner(
                                             path: anchor,
                                             value_override: None,
                                             slice_source: None,
-                                            is_key: false,
+                                            key_state: YqDelKeyState::Normal,
                                         });
                                     } else {
                                         out.push(YqDelNode::Detached {
@@ -123771,7 +123808,7 @@ fn yq_del_walk_expr_inner(
                                                 path: anchor,
                                                 value_override: None,
                                                 slice_source: None,
-                                                is_key: false,
+                                                key_state: YqDelKeyState::Normal,
                                             });
                                             continue;
                                         }
@@ -124416,7 +124453,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         path: Vec::new(),
         value_override: None,
         slice_source: None,
-        is_key: false,
+        key_state: YqDelKeyState::Normal,
     }];
     let targets = {
         let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
@@ -124425,6 +124462,19 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
             Err(EvalEscape::Error(e)) => return suppress_or_raise(e, optional),
             Err(escape) => return escape.into(),
         }
+    };
+    let keep_live_path = |path: &[YqDelPathStep], key_state: YqDelKeyState| -> bool {
+        if !key_state.is_own_only() || !alias_identity::active() {
+            return true;
+        }
+        let Some((YqDelPathStep::Field(key_name) | YqDelPathStep::ObjectIntKey(key_name), parent)) =
+            path.split_last()
+        else {
+            return true;
+        };
+        !yq_del_merged_keys_at(&result, parent)
+            .iter()
+            .any(|mk| mk == key_name)
     };
     // Back-to-front deletion (#1865): stop at the last parentless node or root.
     let live_paths: Vec<Vec<YqDelPathStep>> = match targets.iter().rposition(|n| {
@@ -124441,14 +124491,18 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         Some(at) => targets[at + 1..]
             .iter()
             .filter_map(|n| match n {
-                YqDelNode::Live { path, .. } => Some(path.clone()),
+                YqDelNode::Live {
+                    path, key_state, ..
+                } if keep_live_path(path, *key_state) => Some(path.clone()),
                 _ => None,
             })
             .collect(),
         None => targets
             .into_iter()
             .filter_map(|n| match n {
-                YqDelNode::Live { path, .. } => Some(path),
+                YqDelNode::Live {
+                    path, key_state, ..
+                } if keep_live_path(&path, key_state) => Some(path),
                 _ => None,
             })
             .collect(),

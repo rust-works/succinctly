@@ -204,10 +204,11 @@ fn test_del_lists_left_with_the_error_8265() -> Result<()> {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{filter}");
     }
-    for (filter, input) in [(r#"del(.a, (.zz.y[] | "x\(.)"))"#, MAP)] {
-        let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
-        assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
-    }
+    let (stdout, code) = run(
+        &["yq", "-o=json", "-I0", r#"del(.a, (.zz.y[] | "x\(.)"))"#],
+        MAP,
+    )?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
     Ok(())
 }
 
