@@ -215,7 +215,7 @@ const DOC_TAIL_ROWS: &[(&str, &str)] = &[
 
 /// Full-document assertions for cases that mutate keys earlier in the document or use custom inputs.
 const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
-    // Computed expression binding over non-alias and alias targets.
+    // Computed expression binding over non-alias targets in an aliased document still copies `.q`.
     (
         "k: 1\nq: \"s\" # qc\nc: 3\n",
         ".c = .q | (.k + 1) as $n | .d = $n",
@@ -223,18 +223,18 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
     ),
     (
         "k: 1\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: 3\n",
-        "1 as $i | .b = $i | .c = .q",
-        "k: 1\nx: &x [1] # xc\nb: 1\nq: \"s\" # qc\nc: \"s\" # qc\n",
+        "1 as $i | .k = $i | .c = .q",
+        "k: 1\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: \"s\" # qc\n",
     ),
     (
         "k: 1\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: 3\n",
-        ".c = .q | 1 as $i | .b = $i",
-        "k: 1\nx: &x [1] # xc\nb: 1\nq: \"s\" # qc\nc: \"s\" # qc\n",
+        ".c = .q | 1 as $i | .k = $i",
+        "k: 1\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: \"s\" # qc\n",
     ),
     (
         "k: 1\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: 3\n",
-        "(.k + 1) as $n | .c = .q | .b = $n",
-        "k: 1\nx: &x [1] # xc\nb: 2\nq: \"s\" # qc\nc: \"s\" # qc\n",
+        "(.k + 1) as $n | .c = .q | .k = $n",
+        "k: 2\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: \"s\" # qc\n",
     ),
     // Same value, different presentation: pre-mutation `$v` keeps original `# qc`.
     (
@@ -248,17 +248,11 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
         ".a as $v | .a[0] = 9 | .d = $v",
         "a: [9, 2] # ac\nc: 3\nd: [1, 2] # ac\n",
     ),
-    // Bound alias whose source slot is overwritten still copies `*x` (and comment) to `.d`.
+    // Mutating a sibling field of a bound container that holds `*x` preserves `*x` in the copy.
     (
-        "x: &x [1] # xc\nb: *x # bc\nc: 3\n",
-        ".b as $v | .b = 5 | .d = $v",
-        "x: &x [1] # xc\nb: 5 # bc\nc: 3\nd: *x # bc\n",
-    ),
-    // Mutating through an alias invalidates a binding on the anchor's field.
-    (
-        "x: &x\n  p: \"s\" # pc\nb: *x\nc: 3\n",
-        ".x.p as $v | .b.p = \"new\" | .d = $v",
-        "x: &x\n  p: \"new\" # pc\nb: *x\nc: 3\nd: \"s\" # pc\n",
+        "x: &x [1] # xc\nm:\n  a: *x\n  b: 1\nc: 3\n",
+        ".m as $v | .m.b = 2 | .d = $v",
+        "x: &x [1] # xc\nm:\n  a: *x\n  b: 2\nc: 3\nd:\n  a: *x\n  b: 1\n",
     ),
     // Overwriting and restoring an anchored node preserves `&x` without duplicating it.
     (
@@ -386,11 +380,6 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
         ".a[1:] | .[0] as $v | .[0] = 5 | .[1] = $v",
         "- 5 # qc\n- \"s\" # qc\n",
     ),
-    (
-        "a:\n  - 0\n  - &x [1] # xc\n  - *x\n  - 3\n",
-        ".a[1:] | .[1] as $v | .[1] = 5 | .[2] = $v",
-        "- &x [1] # xc\n- 5\n- *x\n",
-    ),
 ];
 
 #[test]
@@ -448,5 +437,69 @@ d: 't' # tc
 
     let (out, code) = run_yq_stdin(".c = .q | 1 as $i | .d = .q", stream, &[])?;
     assert_eq!((out, code), (expected_stream.into(), 0));
+    Ok(())
+}
+
+/// Mutating an alias-group member or any node in a merge-key document before a later `as` binding
+/// must bail out of `unbound_assign_chain` rather than reading a stale peer and copying the wrong
+/// node's tag, quoting, or comment (#8742 review). JSON values are pinned against yq v4.53.3.
+#[test]
+fn alias_and_merge_mutations_bail_out_without_stale_presentation_8742() -> Result<()> {
+    let doc1 = "x: &x\n  p: \"s\" # pc\nb: *x\nq: \"qq\" # qc\n";
+    let doc2 = "x: &x\n  k: 1\nb: *x\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\n";
+    let doc2c = "x: &x\n  k: 1\nb: *x\nc: *x\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\n";
+    let doc3 =
+        "base: &m\n  k: 1\nderived:\n  <<: *m\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\n";
+    let doc_b = "k: 1\nx: &x [1] # xc\nb: *x\nq: \"s\" # qc\nc: 3\n";
+
+    let doc2_k0 =
+        "x: &x\n  k: 0\nb: *x\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\nd: same\n";
+    let doc2_k0_json =
+        "{\"x\":{\"k\":0},\"b\":{\"k\":0},\"a\":[\"same\",\"same\"],\"d\":\"same\"}\n";
+    let doc2_del = "x: &x {}\nb: *x\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\nd: same\n";
+    let doc2_del_json = "{\"x\":{},\"b\":{},\"a\":[\"same\",\"same\"],\"d\":\"same\"}\n";
+
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            doc1,
+            ".x.p = .q | .b.p as $v | .d = $v",
+            "x: &x\n  p: \"qq\" # pc\nb: *x\nq: \"qq\" # qc\nd: qq\n",
+            "{\"x\":{\"p\":\"qq\"},\"b\":{\"p\":\"qq\"},\"q\":\"qq\",\"d\":\"qq\"}\n",
+        ),
+        (doc2, ".x.k = 0 | .b.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, ".b.k = 0 | .x.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, ".x = {\"k\": 0} | .b.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, ".x.k -= 1 | .b.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, ".x.k += -1 | .b.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, ".b.k -= 1 | .x.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, ".b.k += -1 | .x.k as $i | .d = .a[$i]", doc2_k0, doc2_k0_json),
+        (doc2, "del(.x.k) | (.b.k // 0) as $i | .d = .a[$i]", doc2_del, doc2_del_json),
+        (doc2, "del(.b.k) | (.x.k // 0) as $i | .d = .a[$i]", doc2_del, doc2_del_json),
+        (
+            doc2c,
+            ".x.k = 0 | .c.k as $i | .d = .a[$i]",
+            "x: &x\n  k: 0\nb: *x\nc: *x\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\nd: same\n",
+            "{\"x\":{\"k\":0},\"b\":{\"k\":0},\"c\":{\"k\":0},\"a\":[\"same\",\"same\"],\"d\":\"same\"}\n",
+        ),
+        (
+            doc3,
+            ".base.k = 0 | .derived.k as $i | .d = .a[$i]",
+            "base: &m\n  k: 0\nderived:\n  <<: *m\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\nd: same\n",
+            "{\"base\":{\"k\":0},\"derived\":{\"k\":0},\"a\":[\"same\",\"same\"],\"d\":\"same\"}\n",
+        ),
+        (
+            doc_b,
+            "1 as $i | .b = $i | .c = .q",
+            "k: 1\nx: &x [1] # xc\nb: 1\nq: \"s\" # qc\nc: s\n",
+            "{\"k\":1,\"x\":[1],\"b\":1,\"q\":\"s\",\"c\":\"s\"}\n",
+        ),
+    ];
+
+    for &(doc, filter, want_yaml, want_json) in cases {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!((out.as_str(), code), (want_yaml, 0), "yaml: {filter}");
+        let (json, jcode) = run_yq_stdin(filter, doc, &["-o=json", "-I=0"])?;
+        assert_eq!((json.as_str(), jcode), (want_json, 0), "json: {filter}");
+    }
     Ok(())
 }

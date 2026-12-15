@@ -12976,9 +12976,10 @@ fn resolve_computed_assign_value(
     tree: &CommentTree,
     alias_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     int_keys: &[Vec<OwnedValue>],
+    bail_on_mutation: bool,
 ) -> Option<ResolvedAssignChain> {
     if has_top_level_as(expr) {
-        return unbound_assign_chain(expr, root, tree, alias_groups, int_keys);
+        return unbound_assign_chain(expr, root, tree, alias_groups, int_keys, bail_on_mutation);
     }
     resolve_first_computed_assign_value(expr, root, tree).map(|expr| ResolvedAssignChain {
         expr,
@@ -13205,6 +13206,7 @@ struct UnbindState<'a, 'e> {
     tree: &'a CommentTree,
     cur_doc: OwnedValue,
     alias_groups: Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)>,
+    bail_on_mutation: bool,
     live_int_keys: Vec<Vec<OwnedValue>>,
     mutated_paths: Vec<Vec<MetaPathStep>>,
     bindings: Vec<BoundVar<'e>>,
@@ -13242,45 +13244,33 @@ impl<'e> UnbindState<'_, 'e> {
         })
     }
 
-    fn note_mutation_path(&mut self, written: &[MetaPathStep]) {
-        self.mutated_paths.push(written.to_vec());
-        self.pristine_copies
-            .retain(|copy| !meta_paths_overlap(&copy.target, written));
+    fn touches_alias_group(&self, written: &[MetaPathStep]) -> bool {
+        self.alias_groups.iter().any(|(anchor, aliases)| {
+            meta_paths_overlap(written, anchor)
+                || aliases
+                    .iter()
+                    .any(|alias| meta_paths_overlap(written, alias))
+        })
+    }
+
+    /// `UnbindState` runs before `alias_identity::enter` and does not mirror writes onto
+    /// alias-group peers or `<<` merge targets, so any mutation on a merge-key document or
+    /// overlapping an alias-group member bails out cleanly (#8742).
+    fn ensure_can_mutate(&self, targets: &[Vec<MetaPathStep>]) -> Option<()> {
+        if self.bail_on_mutation
+            || targets
+                .iter()
+                .any(|written| self.touches_alias_group(written))
+        {
+            return None;
+        }
+        Some(())
     }
 
     fn note_mutation(&mut self, written: &[MetaPathStep]) {
-        self.note_mutation_path(written);
-        if self.alias_groups.is_empty() {
-            return;
-        }
-        let mut mirrored: Vec<Vec<MetaPathStep>> = Vec::new();
-        for (anchor, aliases) in &self.alias_groups {
-            if let Some(rest) = written.strip_prefix(anchor.as_slice()) {
-                for alias in aliases {
-                    let mut path = alias.clone();
-                    path.extend_from_slice(rest);
-                    mirrored.push(path);
-                }
-            } else if let Some(rest) = aliases.iter().find_map(|alias| {
-                (written.len() > alias.len())
-                    .then(|| written.strip_prefix(alias.as_slice()))
-                    .flatten()
-            }) {
-                let mut anchor_path = anchor.clone();
-                anchor_path.extend_from_slice(rest);
-                mirrored.push(anchor_path);
-                for alias in aliases {
-                    let mut path = alias.clone();
-                    path.extend_from_slice(rest);
-                    if path.as_slice() != written {
-                        mirrored.push(path);
-                    }
-                }
-            }
-        }
-        for path in mirrored {
-            self.note_mutation_path(&path);
-        }
+        self.mutated_paths.push(written.to_vec());
+        self.pristine_copies
+            .retain(|copy| !meta_paths_overlap(&copy.target, written));
     }
 
     fn lookup(&self, name: &str) -> Option<&BoundVar<'e>> {
@@ -13752,6 +13742,7 @@ impl<'e> UnbindState<'_, 'e> {
             ResolvedRhs::Absent => {
                 for target in &target_meta_paths {
                     if owned_value_at(&self.cur_doc, target).is_none() {
+                        self.ensure_can_mutate(std::slice::from_ref(target))?;
                         let path_steps = meta_path_to_path_steps(target);
                         set_owned_at(&mut self.cur_doc, &path_steps, OwnedValue::Null)?;
                         self.note_mutation(target);
@@ -13760,6 +13751,7 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             ResolvedRhs::Expr(rhs_expr) => {
+                self.ensure_can_mutate(&target_meta_paths)?;
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
                         path: Box::new(resolved_path),
@@ -13782,6 +13774,7 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             ResolvedRhs::PristineCopy { literal, source } => {
+                self.ensure_can_mutate(&target_meta_paths)?;
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
                         path: Box::new(resolved_path),
@@ -13868,6 +13861,7 @@ impl<'e> UnbindState<'_, 'e> {
                 {
                     return Some(());
                 }
+                self.ensure_can_mutate(std::slice::from_ref(&meta))?;
                 del_owned_at(&mut self.cur_doc, &steps)?;
                 if !self.live_int_keys.is_empty() {
                     advance_live_int_keys(
@@ -13897,25 +13891,29 @@ fn unbound_assign_chain(
     tree: &CommentTree,
     alias_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     int_keys: &[Vec<OwnedValue>],
+    bail_on_mutation: bool,
 ) -> Option<ResolvedAssignChain> {
     if !has_unbindable_shape(expr) {
         return None;
     }
-    let meta_alias_groups: Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)> = alias_groups
+    let converted_groups: Option<Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)>> = alias_groups
         .iter()
-        .filter_map(|(anchor, aliases)| {
+        .map(|(anchor, aliases)| {
             let anchor = owned_path_to_meta_path(anchor)?;
             let aliases = aliases
                 .iter()
-                .filter_map(|p| owned_path_to_meta_path(p))
-                .collect::<Vec<_>>();
-            (!aliases.is_empty()).then_some((anchor, aliases))
+                .map(|p| owned_path_to_meta_path(p))
+                .collect::<Option<Vec<_>>>()?;
+            Some((anchor, aliases))
         })
         .collect();
+    let (meta_alias_groups, bail_on_mutation) =
+        converted_groups.map_or_else(|| (Vec::new(), true), |groups| (groups, bail_on_mutation));
     let mut state = UnbindState {
         tree,
         cur_doc: root.clone(),
         alias_groups: meta_alias_groups,
+        bail_on_mutation,
         live_int_keys: int_keys.to_vec(),
         mutated_paths: Vec::new(),
         bindings: Vec::new(),
@@ -21020,8 +21018,18 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 )
             })
             .unwrap_or_default();
-    let resolved_chain =
-        resolve_computed_assign_value(analysis_tail, &seq_val, &seq_tree, &[], &[]);
+    let resolved_chain = if flags.need_comments {
+        resolve_computed_assign_value(
+            analysis_tail,
+            &seq_val,
+            &seq_tree,
+            &[],
+            &[],
+            seq_has_aliases || succinctly::yaml::may_hold_merge_keys(cursor),
+        )
+    } else {
+        None
+    };
     let pass_expr = resolved_chain.as_ref().map_or(analysis_tail, |r| &r.expr);
     let pristine_var_copies = resolved_chain
         .as_ref()
@@ -21127,15 +21135,6 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &[],
                 &mut comments,
             );
-            if !pristine_var_copies.is_empty() {
-                apply_pristine_var_copy_aliases(
-                    pristine_var_copies,
-                    &value,
-                    &seq_val,
-                    &seq_tree,
-                    &mut comments,
-                );
-            }
         }
         drop_replaced_tagged_text(pass_expr, &mut comments);
         propagate_assign_spellings(pass_expr, &value, &seq_val, &mut comments);
@@ -22488,18 +22487,24 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // A value operand that is computed but still names one node (`.b // 0`, `select(true)`) or
     // runs under `as` bindings (#5249, #8516, #8742) is resolved into static reads for staged
     // reconciliation and the three presentation passes below. Resolved before `alias_identity` is
-    // entered so probes run without mutating alias-sync state.
-    let resolved_chain = presentation_sync_ctx
-        .as_ref()
-        .and_then(|(pristine_value, pristine)| {
-            resolve_computed_assign_value(
-                expr,
-                pristine_value,
-                pristine,
-                alias_groups,
-                int_keys_slice,
-            )
-        });
+    // entered so probes run without mutating alias-sync state; skipped when `!need_comments`
+    // (e.g. `-o=json`) because no presentation is emitted.
+    let resolved_chain = if need_comments {
+        presentation_sync_ctx
+            .as_ref()
+            .and_then(|(pristine_value, pristine)| {
+                resolve_computed_assign_value(
+                    expr,
+                    pristine_value,
+                    pristine,
+                    alias_groups,
+                    int_keys_slice,
+                    succinctly::yaml::may_hold_merge_keys(cursor),
+                )
+            })
+    } else {
+        None
+    };
     let pass_expr = resolved_chain.as_ref().map_or(expr, |r| &r.expr);
     let pristine_var_copies = resolved_chain
         .as_ref()
