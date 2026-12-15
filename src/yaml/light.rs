@@ -11525,6 +11525,11 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     }
 
     #[inline]
+    fn may_hold_presentation(&self) -> bool {
+        self.index.may_hold_presentation(self.text)
+    }
+
+    #[inline]
     fn line(&self) -> usize {
         self.key_wrapper_parent().unwrap_or(*self).yq_line()
     }

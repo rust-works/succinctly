@@ -99,6 +99,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// Only needed by `to_line_column()` and `to_offset()` (used by the
     /// `yq-locate` CLI and the `at_position` jq builtin).
     lines: OnceCell<crate::text::LineIndex>,
+    /// Whether the text may hold presentation a copied node carries (ADR-0030 P2, #5429), read
+    /// once on the first ask: see [`Self::may_hold_presentation`].
+    presentation_marks: OnceCell<bool>,
     /// Set via [`Self::mark_json_sourced`] when this index's text is
     /// JSON, not genuine YAML, run through this parser only because JSON
     /// is a syntactic subset of YAML's flow grammar (#996).
@@ -561,6 +564,7 @@ impl YamlIndex<Vec<u64>> {
             comments: semi.comments,
             first_doc_head_glue: semi.first_doc_head_glue,
             lines: OnceCell::new(),
+            presentation_marks: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
             header_doc_markers: true,
@@ -649,6 +653,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             has_standalone_comments: false,
             has_line_comments: false,
             lines: OnceCell::new(),
+            presentation_marks: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
             header_doc_markers: true,
@@ -1429,6 +1434,15 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// assert_eq!(index.to_line_column(12, yaml), (2, 1));
     /// ```
     #[inline]
+    /// Whether `text`, this index's own, may hold presentation that a copied node carries and its
+    /// value does not ([`crate::jq::presentation_src::may_hold_presentation`]), read on the first
+    /// ask and kept with the index, so every document of a `---` stream shares one reading.
+    pub fn may_hold_presentation(&self, text: &[u8]) -> bool {
+        *self
+            .presentation_marks
+            .get_or_init(|| crate::jq::presentation_src::may_hold_presentation(text))
+    }
+
     pub fn to_line_column(&self, offset: usize, text: &[u8]) -> (usize, usize) {
         self.ensure_lines(text).to_line_column(offset)
     }

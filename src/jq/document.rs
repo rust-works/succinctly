@@ -499,6 +499,14 @@ pub trait DocumentCursor: Sized + Copy + Clone {
     /// classification through a single site.
     fn doc_text(&self) -> &[u8];
 
+    /// Whether this cursor's document may hold presentation that a copied node carries and its
+    /// value does not (ADR-0030 P2, #5429). `true` unless the format can tell: a false answer
+    /// keeps the node's handle off a built value, so it must never be wrong.
+    #[inline]
+    fn may_hold_presentation(&self) -> bool {
+        true
+    }
+
     /// Whether this format has delimiter checks to run at all (#2640).
     ///
     /// `true` for a format that overrides any of

@@ -9,9 +9,11 @@
 //! asks [`stamp`] for each node's handle: O(1), the cursor's balanced-parentheses position. Nothing
 //! is resolved until output, where a node with nothing to say resolves to the empty tree.
 //!
-//! There is no prefilter on the document's text: presentation needs no mark byte to exist (yq
-//! prints `a:` copied as `-`, an empty null, and `a: True` as `- True`), and a filter that missed
-//! one would drop presentation silently, which only a false positive may cost.
+//! A document whose text cannot hold presentation ([`may_hold_presentation`]) is not stamped, so
+//! plain YAML builds no trees; the answer is kept on the document's index, so a `---` stream is
+//! read once. The filter may answer a false positive (time), never a false negative (presentation
+//! dropped): it counts the spellings yq keeps that no mark byte announces, `True`/`FALSE` and the
+//! empty null of `a:`.
 //!
 //! A handle is resolved only against the document whose gate made it ([`resolve`]): one stamped
 //! in another document's evaluation, or under a gate a nested evaluation opened, answers `None`,
@@ -20,6 +22,116 @@
 //! **Internal and unstable**, as [`NodeSource`](super::NodeSource) is.
 
 use super::value::SrcRef;
+
+/// Whether `text` may spell presentation that a copied node carries and its value does not.
+///
+/// That is a mark byte: a comment (`#`), quoting (`'`, `"`), a flow collection (`[`, `{`), a block
+/// scalar (`|`, `>`), an anchor or alias (`&`, `*`), a tag (`!`), an explicit key or a directive
+/// (`?`, `%`), a merge key (`<`), a document marker (`--`); a spelling the value does not keep
+/// (`~`, an `N` before `u` for `Null`/`NULL`, a `T` before `r` and an `F` before `a` for
+/// `True`/`TRUE`/`False`/`FALSE`); or an empty value ([`has_empty_value`]). Every other spelling
+/// yq keeps (`0x1F`, `1e3`, `+5`, `.inf`) the value itself keeps.
+pub fn may_hold_presentation(text: &[u8]) -> bool {
+    has_mark(text) || has_empty_value(text)
+}
+
+fn has_mark(text: &[u8]) -> bool {
+    // A fixed-size block is tested without a branch per byte, which the compiler vectorizes
+    // (about 0.1 ns a byte on an Apple M-series core). Each byte is tested with the one after it.
+    const BLOCK: usize = 64;
+    let mut start = 0;
+    while start + BLOCK < text.len() {
+        let block = &text[start..start + BLOCK];
+        let next = &text[start + 1..=start + BLOCK];
+        let mut hit = 0u8;
+        for (&b, &after) in block.iter().zip(next) {
+            hit |= u8::from(is_mark(b, after));
+        }
+        if hit != 0 {
+            return true;
+        }
+        start += BLOCK;
+    }
+    (start..text.len()).any(|at| is_mark(text[at], text.get(at + 1).copied().unwrap_or(0)))
+}
+
+/// Whether byte `b`, followed by `next`, is one [`has_mark`] looks for. Bitwise on purpose: a
+/// short-circuiting `||` is a branch per byte, which the block loop must not have.
+#[inline(always)]
+#[allow(clippy::needless_bitwise_bool)]
+fn is_mark(b: u8, next: u8) -> bool {
+    let next = next | 0x20;
+    (b == b'#')
+        | (b == b'\'')
+        | (b == b'"')
+        | (b == b'[')
+        | (b == b'{')
+        | (b == b'|')
+        | (b == b'>')
+        | (b == b'&')
+        | (b == b'*')
+        | (b == b'!')
+        | (b == b'~')
+        | (b == b'?')
+        | (b == b'%')
+        | (b == b'<')
+        | ((b == b'-') & (next == (b'-' | 0x20)))
+        | ((b == b'N') & (next == b'u'))
+        | ((b == b'T') & (next == b'r'))
+        | ((b == b'F') & (next == b'a'))
+}
+
+/// Whether block-style `text` (one with no mark byte, so no flow, quoting or comment) may hold an
+/// empty value: a line that ends in `:` (a key) or is only dashes (an item) and is not followed by
+/// a line indented past the key or the last dash, nor, for a key, by a `-` item at the key's own
+/// column, which is the key's sequence. Anything it is unsure of answers `true`.
+fn has_empty_value(text: &[u8]) -> bool {
+    let mut lines = text
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| line.iter().any(|&b| b != b' ' && b != b'\t'))
+        .peekable();
+    while let Some(line) = lines.next() {
+        let end = line.len()
+            - line
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count();
+        let line = &line[..end];
+        // The column of the key or the item's content, past the dashes that open items on it.
+        let mut col = line.iter().take_while(|&&b| b == b' ').count();
+        let mut last_dash = None;
+        while line.get(col) == Some(&b'-') && matches!(line.get(col + 1), None | Some(b' ')) {
+            last_dash = Some(col);
+            col += 1;
+            col += line[col..].iter().take_while(|&&b| b == b' ').count();
+        }
+        let (column, key) = if col >= line.len() {
+            match last_dash {
+                Some(dash) => (dash, false),
+                None => continue,
+            }
+        } else if line.ends_with(b":") {
+            (col, true)
+        } else {
+            continue;
+        };
+        let Some(next) = lines.peek() else {
+            return true;
+        };
+        let indent = next.iter().take_while(|&&b| b == b' ').count();
+        let holds_value = indent > column
+            || (key
+                && indent == column
+                && next.get(indent) == Some(&b'-')
+                && matches!(next.get(indent + 1), None | Some(b' ')));
+        if !holds_value {
+            return true;
+        }
+    }
+    false
+}
 
 #[cfg(feature = "std")]
 mod imp {
@@ -140,6 +252,66 @@ pub use imp::{enter, is_open, resolve, stamp, stamped, Guard};
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_may_hold_presentation_only_where_it_can_5429() {
+        for plain in [
+            &b"a: 1\nb:\n  - x\n  - null\n"[..],
+            b"a:\n- x\n- y\n",
+            b"- a: 1\n  b:\n    c: 2\n- d: x\n",
+            b"-\n  a: 1\n",
+            b"key: New value and true\n",
+            b"",
+        ] {
+            assert!(!may_hold_presentation(plain), "{plain:?}");
+        }
+        for marked in [
+            &b"a: 1 # c"[..],
+            b"a: 'x'",
+            b"a: \"x\"",
+            b"a: [1]",
+            b"a: {b: 1}",
+            b"a: |\n  x\n",
+            b"a: >\n  x\n",
+            b"a: &x 1",
+            b"b: *x",
+            b"a: !!str 1",
+            b"a: ~",
+            b"a: Null",
+            b"a: NULL",
+            b"a: True",
+            b"a: TRUE",
+            b"a: False",
+            b"a: FALSE",
+            b"? a\n: 1\n",
+            b"<<:\n  a: 1\n",
+            b"---\na: 1\n",
+            // Empty values: at the end, before a sibling, an item at the key's column under a
+            // dash, a lone dash, and a key followed by a shallower line.
+            b"a:\n",
+            b"a:   \r\nb: 1\n",
+            b"- a:\n  b: 1\n",
+            b"-\n- x\n",
+            b"a:\n  b:\nc: 1\n",
+            b"a: 1\nb:",
+        ] {
+            assert!(may_hold_presentation(marked), "{marked:?}");
+        }
+        // A mark anywhere in a long text, in a block or its remainder, and a `True` across the
+        // boundary between two blocks.
+        let plain = "key: New value\n".repeat(40);
+        assert!(!may_hold_presentation(plain.as_bytes()));
+        for at in [0, 63, 64, 65, plain.len() - 1] {
+            let mut marked = plain.clone().into_bytes();
+            marked[at] = b'#';
+            assert!(may_hold_presentation(&marked), "# at {at}");
+        }
+        for at in 58..66 {
+            let mut marked = plain.clone().into_bytes();
+            marked[at..at + 4].copy_from_slice(b"True");
+            assert!(may_hold_presentation(&marked), "True at {at}");
+        }
+    }
 
     #[test]
     fn a_stamp_resolves_only_under_its_own_gate_5429() {

@@ -6991,6 +6991,9 @@ impl<V: DocumentValue> LazySeq<V> {
 /// The handle of the document node `cursor` stands on, under the open presentation gate
 /// (ADR-0030 P2, #5429); `None` where the gate is closed or the node is of another document.
 fn stamp_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    if !cursor.may_hold_presentation() {
+        return None;
+    }
     crate::jq::presentation_src::stamp(cursor.document_token(), cursor.node_id())
 }
 

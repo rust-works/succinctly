@@ -28673,9 +28673,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // `--eval-all`, where an array collects every document's results into one (#4380).
     if !args.eval_all {
         // #5429: `X | .` is `X`, and taking it as `X` takes `X`'s route: `[.[]] | .` streams its
-        // nodes with their presentation as `[.[]]` does, instead of building each one's tree.
-        if let Some(stripped) = without_identity_tail(&program.expr) {
-            program.expr = stripped;
+        // nodes with their presentation as `[.[]]` does, instead of building each one's tree. Only
+        // for YAML output, the one that prints presentation: JSON is printed faster from the
+        // built value.
+        if matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto) {
+            if let Some(stripped) = without_identity_tail(&program.expr) {
+                program.expr = stripped;
+            }
         }
         if let Some(folded) = fold_nav_into_key_array(&program.expr) {
             program.expr = folded;
