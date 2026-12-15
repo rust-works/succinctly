@@ -330,9 +330,10 @@ fn recorded_differences_hold_8076() -> Result<()> {
         );
     }
     for (filter, here) in [
+        // #8672: now branch-major, matching yq v4.53.3.
         (
             "[.x[0] | with_dtf(\"2006\"; ., . + 1) | (., 7) | path]",
-            "[[\"x\",0],[],[\"x\",0],[]]\n",
+            "[[\"x\",0],[\"x\",0],[],[]]\n",
         ),
         (
             "[.x[0] | (with_dtf(\"2006\"; ., . + 1), 5) | path]",

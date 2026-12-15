@@ -23797,6 +23797,11 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                 return result;
             }
         }
+        if let Some(root) = cursor {
+            if let Some(result) = try_yq_nav_owned_union_walk::<S, V>(exprs, root) {
+                return result;
+            }
+        }
         if S::TAG == EvalTag::Jq && (cursor.is_none() || jq_owned_identity_enters_at_first(exprs)) {
             return collect_each_generic::<S, V>(whole.get(exprs), value, optional, cursor);
         }
@@ -32544,6 +32549,11 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 return flow;
             }
         }
+        if let Some(root) = cursor {
+            if let Some(flow) = try_yq_nav_owned_union_sink::<S, V>(exprs, root, optional, sink) {
+                return flow;
+            }
+        }
         // spine 2416 (the exit): a leading stage the owned identity *pipe*
         // can run at a position but no single `owned_identity_rule` can
         // *place* -- an `as` binding, whose body is spliced rather than
@@ -33937,29 +33947,7 @@ fn run_yq_stages_positioned<S: EvalSemantics, V: DocumentValue>(
     }
     if !optional {
         if let Some((walked, tail)) = path_context_walk_split(stages) {
-            let mut downstream: Option<Flow> = None;
-            let mut tail_pipe = RestPipe::new(tail);
-            let walked_result = path_context_walk_pipe::<S, V>(walked, pos, &mut |item| {
-                if tail.is_empty() {
-                    return sink.push(item);
-                }
-                match continue_pipe_element_generic::<S, V>(
-                    item,
-                    &mut tail_pipe,
-                    Some(false),
-                    false,
-                    sink,
-                ) {
-                    Flow::Exhausted => Demand::Continue,
-                    other => stop_with_downstream(&mut downstream, other),
-                }
-            });
-            return match (walked_result, downstream) {
-                (_, Some(flow)) => flow,
-                (Ok(Demand::Stop), None) => Flow::Stopped { pending: None },
-                (Ok(Demand::Continue), None) => Flow::Exhausted,
-                (Err(control), None) => Flow::Escaped(control),
-            };
+            return eval_path_context_walk_and_rest::<S, V>(walked, tail, pos, sink);
         }
     }
     let head_len = stages
@@ -55858,9 +55846,28 @@ fn try_path_context_walk_sink<S: EvalSemantics, V: DocumentValue>(
         Ok(pos) => pos,
         Err(control) => return Some(Flow::Escaped(control)),
     };
+    Some(eval_path_context_walk_and_rest::<S, V>(
+        walked, rest, &root_pos, sink,
+    ))
+}
+
+/// Drive `walked` from `pos` and continue each output through `rest` (shared between
+/// [`try_path_context_walk_sink`] and [`run_yq_stages_positioned`]).
+///
+/// In yq mode, when `rest` is non-empty and contains a union (#8672), collects `walked`'s outputs
+/// and runs `rest` once over the whole list via [`eval_path_context_walk_rest_union_yq`].
+fn eval_path_context_walk_and_rest<S: EvalSemantics, V: DocumentValue>(
+    walked: &[Expr],
+    rest: &[Expr],
+    pos: &PathContextPos<V>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    if S::TAG == EvalTag::Yq && !rest.is_empty() && yq_stages_have_union(rest) {
+        return eval_path_context_walk_rest_union_yq::<S, V>(walked, rest, pos, sink);
+    }
     let mut downstream: Option<Flow> = None;
     let mut rest_pipe = RestPipe::new(rest);
-    let walked_result = path_context_walk_pipe::<S, V>(walked, &root_pos, &mut |item| {
+    let walked_result = path_context_walk_pipe::<S, V>(walked, pos, &mut |item| {
         if rest.is_empty() {
             return sink.push(item);
         }
@@ -55872,12 +55879,80 @@ fn try_path_context_walk_sink<S: EvalSemantics, V: DocumentValue>(
             other => stop_with_downstream(&mut downstream, other),
         }
     });
-    Some(match (walked_result, downstream) {
+    match (walked_result, downstream) {
         (_, Some(flow)) => flow,
         (Ok(Demand::Stop), None) => Flow::Stopped { pending: None },
         (Ok(Demand::Continue), None) => Flow::Exhausted,
         (Err(control), None) => Flow::Escaped(control),
-    })
+    }
+}
+
+/// Collect `walked` outputs in yq mode and evaluate a union-bearing `rest` once over the full
+/// context list via [`eval_yq_context_pipe`] (#8672), keeping live cursors (such as key nodes)
+/// across downstream metadata-reading unions like `.b | .[] | key | . + "!" | (line, .)`.
+#[cold]
+#[inline(never)]
+fn eval_path_context_walk_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
+    walked: &[Expr],
+    rest: &[Expr],
+    pos: &PathContextPos<V>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let base_origin = node_origin::current();
+    let mut collected: Vec<YqContextItem<V>> = Vec::new();
+    let mut stray: Option<Control> = None;
+    let walked_result = path_context_walk_pipe::<S, V>(walked, pos, &mut |item: GenericItem<V>| {
+        let detached = ambient_origin_detached();
+        let at_doc_root = matches!(
+            &item,
+            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+                if c.document_parent().is_none()
+        );
+        let tag = YqContextTag {
+            together: false,
+            origin: base_origin.map(|o| NodeOrigin { detached, ..o }),
+            detached,
+            at_doc_root,
+        };
+        match yq_context_item::<_, S>(item, tag) {
+            Ok(entry) => {
+                collected.push(entry);
+                Demand::Continue
+            }
+            Err(control) => stop_with_escape(&mut stray, control),
+        }
+    });
+    if let Some(control) = stray {
+        return Flow::Escaped(control);
+    }
+    if let Err(control) = walked_result {
+        return Flow::Escaped(control);
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(rest, &mut flat);
+    let root_tag = YqContextTag {
+        together: false,
+        origin: base_origin,
+        detached: ambient_origin_detached(),
+        at_doc_root: false,
+    };
+    let anchor_cursor = match &pos.node {
+        PathNode::At(c) => Some(*c),
+        PathNode::Absent | PathNode::Owned(..) => {
+            pos.trail.links().find_map(|link| match link.from {
+                PathNode::At(c) => Some(c),
+                PathNode::Absent | PathNode::Owned(..) => None,
+            })
+        }
+    };
+    let anchor = anchor_cursor.map(|c| (c, root_tag.origin));
+    let anchors = match &anchor {
+        Some(a) => core::slice::from_ref(a),
+        None => &[],
+    };
+    let track_pos = flat.iter().any(expr_reads_any_node_metadata);
+    let cur = YqContextCursor::new(root_tag, anchors, track_pos);
+    eval_yq_context_pipe::<S, V>(&flat, &collected, false, &cur, sink)
 }
 
 /// The non-sink route: `eval_single`'s `Expr::Pipe` arm, reached by the
@@ -57697,6 +57772,72 @@ fn try_path_context_absent_sink<S: EvalSemantics, V: DocumentValue>(
     ))
 }
 
+/// Split a yq-mode pipe whose leading navigational stages cannot miss (`head_passes_through_absent`
+/// is `false`, so [`path_context_absent_split`] declined it) when followed by a union-bearing tail
+/// supported on the owned-identity route (#8672), e.g. `.[] | . + 1 | (key, .)` inside `[...]`.
+fn yq_nav_owned_union_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
+    let head_len = exprs
+        .iter()
+        .take_while(|stage| path_context_is_navigational(stage))
+        .count();
+    if head_len == 0 || head_len >= exprs.len() {
+        return None;
+    }
+    let (head, rest) = exprs.split_at(head_len);
+    if yq_stages_have_union(rest)
+        && owned_identity_pipe_supported(rest)
+        && !rest.iter().any(update_order_is_seen)
+        && !rest.iter().any(yq_pipe_generates_unbounded)
+    {
+        Some((head, rest))
+    } else {
+        None
+    }
+}
+
+/// Sink entry for [`yq_nav_owned_union_split`] (#8672).
+fn try_yq_nav_owned_union_sink<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+    optional: bool,
+    sink: &mut dyn Sink<V>,
+) -> Option<Flow> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    let (head, rest) = yq_nav_owned_union_split(exprs)?;
+    let root_pos = match path_context_root_for::<S, V>(root) {
+        Ok(pos) => pos,
+        Err(control) => return Some(Flow::Escaped(control)),
+    };
+    let mut base_cache: Option<(V::Cursor, Rc<OwnedValue>)> = None;
+    Some(eval_absent_head_and_rest_union_yq::<S, V>(
+        head,
+        &root_pos,
+        rest,
+        optional,
+        &mut base_cache,
+        sink,
+    ))
+}
+
+/// Non-sink (`eval_single`) twin of [`try_yq_nav_owned_union_sink`] (#8672).
+fn try_yq_nav_owned_union_walk<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    root: V::Cursor,
+) -> Option<GenericResult<V>> {
+    if S::TAG != EvalTag::Yq {
+        return None;
+    }
+    yq_nav_owned_union_split(exprs)?;
+    let mut items: Vec<GenericItem<V>> = Vec::new();
+    let flow = try_yq_nav_owned_union_sink::<S, V>(exprs, root, false, &mut |item| {
+        items.push(item);
+        Demand::Continue
+    })?;
+    Some(collected_items_result::<_, S>(items, flow))
+}
+
 /// Whether flattened `stages` contains any top-level comma union (#8672).
 fn yq_stages_have_union(stages: &[Expr]) -> bool {
     stages.iter().any(|stage| match unwrap_paren(stage) {
@@ -57935,12 +58076,16 @@ fn eval_absent_head_and_rest_union_yq<S: EvalSemantics, V: DocumentValue>(
                 if !path_context_at_slice_member::<S, V>(pos)
                     && !pos.trail_overrides_cursor_path =>
             {
+                // STYLE-0012: decoding a live document cursor raises decode failures
+                // regardless of `optional` (#1755), matching `eval_pos_absent_rest`.
                 match to_owned_cursor::<S, _>(c) {
                     Ok(v) => (v, OwnedIdentity::kept(*c)),
                     Err(e) => return Flow::Escaped(Control::Error(e)),
                 }
             }
             PathNode::At(c) => match (
+                // STYLE-0012: decoding a live document cursor raises decode failures
+                // regardless of `optional` (#1755), matching `eval_pos_absent_rest`.
                 to_owned_cursor::<S, _>(c),
                 path_context_absent_identity::<V, S>(pos, base_cache),
             ) {
