@@ -53492,6 +53492,22 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
 
+    // yq's slice-assignment no-op (#1101, generalized to any chain depth by
+    // #1116) — `update_path` itself now no-ops the *write* whenever it
+    // reaches a slice step targeting a scalar, binding the filter's `.` to
+    // `[]` there instead (matching real yq's actual discarded-write model,
+    // #1119's follow-up), while still running the filter normally so its
+    // own errors/`halt`/`break` propagate exactly as they would for any
+    // other `|=` — see `through_slice`'s doc comment for the full
+    // rationale, including why this can't be a blanket check before the
+    // filter runs at all. No `optional`-gating here beyond what
+    // `update_path` already threads: per #693, `Expr::Optional`/
+    // `Expr::Try`'s dispatch never forces `optional = true` into the
+    // expression it wraps, so an outer `(.a |= f)?` still swallows the
+    // discarded filter's error correctly via its own catch, not through
+    // this flag.
+    let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
+
     // #8935: a yq `//` update target that fell through to a variable-rooted operand already
     // auto-created its left path(s) while evaluating the LHS. Redirect them through aliases
     // against the pre-write document, snapshot `result` for `run_yq_noop_target_update_filter`
@@ -53526,14 +53542,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 vivify_cursor += 1;
             }
             if vivify_cursor < alt_vivify_paths.len() {
-                if let Err(esc) = update_path::<S>(
-                    &mut result,
-                    path,
-                    &Expr::Identity,
-                    false,
-                    ScalarNoop::On,
-                    None,
-                ) {
+                if let Err(esc) =
+                    update_path::<S>(&mut result, path, &Expr::Identity, false, scalar_noop, None)
+                {
                     return match esc {
                         EvalEscape::Error(_) if optional => QueryResult::None,
                         other => other.into(),
@@ -53560,22 +53571,6 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     } else {
         None
     };
-
-    // yq's slice-assignment no-op (#1101, generalized to any chain depth by
-    // #1116) — `update_path` itself now no-ops the *write* whenever it
-    // reaches a slice step targeting a scalar, binding the filter's `.` to
-    // `[]` there instead (matching real yq's actual discarded-write model,
-    // #1119's follow-up), while still running the filter normally so its
-    // own errors/`halt`/`break` propagate exactly as they would for any
-    // other `|=` — see `through_slice`'s doc comment for the full
-    // rationale, including why this can't be a blanket check before the
-    // filter runs at all. No `optional`-gating here beyond what
-    // `update_path` already threads: per #693, `Expr::Optional`/
-    // `Expr::Try`'s dispatch never forces `optional = true` into the
-    // expression it wraps, so an outer `(.a |= f)?` still swallows the
-    // discarded filter's error correctly via its own catch, not through
-    // this flag.
-    let scalar_noop = ScalarNoop::from(scalar_slice_noop).for_mode::<S>();
 
     // #2522: the position every target of this update stands at, assembled
     // from the ambient prefix the routes above named (`eval_generic::
@@ -54435,6 +54430,10 @@ struct YqAssignTargets {
     /// under another and [`yq_detach_safe`] admits the path, for the write loop's
     /// [`detached_targets::DetachedTargets`] plan.
     original: Option<OwnedValue>,
+    /// #8935: the input before `//` left-side paths were vivified, kept only when
+    /// `alt_vivify_paths` is non-empty so compound-assignment no-op checks bind inner `$v` against
+    /// the pre-vivify document rather than seeing newly created `[]`/`{...}` subtrees.
+    pre_vivify: Option<OwnedValue>,
 }
 
 impl YqAssignTargets {
@@ -54622,6 +54621,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
         }
     }
     let original = (keep_original && detached_targets::may_nest(&paths)).then(|| pristine.clone());
+    let pre_vivify = (!alt_vivify_paths.is_empty()).then(|| pristine.clone());
     let mut doc = pristine;
     let mut vivify_cursor = 0usize;
     for (idx, path) in paths.iter().enumerate() {
@@ -54666,6 +54666,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
         paths,
         created,
         original,
+        pre_vivify,
     })
 }
 
@@ -55966,9 +55967,12 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // propagates any error it raises.
     if S::TAG == EvalTag::Yq && yq_may_have_noop_write_target(path_expr) {
         if let (Some(targets), Some(rhs_value)) = (yq_targets.as_ref(), rhs_values.last()) {
-            if let Err(esc) =
-                check_yq_noop_target_compound_assign(arith_op, path_expr, rhs_value, &targets.doc)
-            {
+            if let Err(esc) = check_yq_noop_target_compound_assign(
+                arith_op,
+                path_expr,
+                rhs_value,
+                targets.pre_vivify.as_ref().unwrap_or(&targets.doc),
+            ) {
                 return match esc {
                     EvalEscape::Error(_) if optional => QueryResult::None,
                     other => other.into(),
@@ -71449,11 +71453,14 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     // #8935: in a yq write target, navigating `left` of `L // R` auto-creates missing keys/indices
-    // in yq before `//` falls through to a variable-rooted `R` (a no-op write target).
-    let track_vivify =
-        S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() && frame.yq_alt_vivify.is_some();
+    // in yq before `//` falls through to a variable-rooted `R` (a no-op write target). Keep
+    // `in_var_alt` decoupled from `frame.yq_alt_vivify.is_some()` so non-vivifying passes
+    // (`collect_yq_var_noop_targets`, `sort_keys`) still let `.missing[]` yield zero outputs
+    // instead of raising `Cannot iterate over null`.
+    let is_yq_write = S::TAG == EvalTag::Yq && frame.yq_write_target.is_write();
+    let track_vivify = is_yq_write && frame.yq_alt_vivify.is_some();
     let in_var_alt =
-        track_vivify && (frame.yq_in_alt_var_left || yq_may_have_var_write_target(right));
+        is_yq_write && (frame.yq_in_alt_var_left || yq_may_have_var_write_target(right));
     let left_frame_owned = (in_var_alt && !frame.yq_in_alt_var_left).then(|| {
         let mut f = frame.clone();
         f.yq_in_alt_var_left = true;
@@ -100840,7 +100847,7 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
         input,
         defer_trailing_iterate,
         yq_write_target,
-        yq_alt_vivify.as_mut().map(|v| &mut **v),
+        yq_alt_vivify.as_deref_mut(),
         &mut |e| {
             out.push(e);
             Demand::Continue

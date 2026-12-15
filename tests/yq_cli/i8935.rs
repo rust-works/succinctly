@@ -621,10 +621,23 @@ fn alt_var_combinators_key_order_and_non_vivifying_forms_8935() -> Result<()> {
             MAP,
             MAP_MISSING,
         ),
-        // `del(...)` and `sort_keys(...)` must NOT vivify
+        // Compound assignment binds `$y` against the pre-vivify document, so vivifying
+        // `.a.missing[]` / `.a.missing.sub` does not turn `$y.missing` into `[]` / `{sub: null}`.
+        (
+            "(.a as $y | (.a.missing[] // $y.missing)) += 5",
+            MAP,
+            "{\"a\":{\"b\":1,\"missing\":[]},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "(.a as $y | (.a.missing.sub // $y.missing)) += 5",
+            MAP,
+            "{\"a\":{\"b\":1,\"missing\":{\"sub\":null}},\"c\":{\"b\":1}}\n",
+        ),
+        // `del(...)` and `sort_keys(...)` must NOT vivify (including `.missing[]` on left)
         ("del(.a as $y | (.missing // $y.b))", MAP, MAP_JSON),
         (".a as $y | del(.missing // $y.b)", MAP, MAP_JSON),
         ("sort_keys(.a as $y | (.missing // $y.b))", MAP, MAP_JSON),
+        ("sort_keys(.a as $y | (.missing[] // $y.b))", MAP, MAP_JSON),
     ] {
         let (out, err, code) = run(filter, doc)?;
         assert_eq!(
@@ -717,6 +730,22 @@ fn alt_var_vivify_errors_8935() -> Result<()> {
             MAP,
             "Error: 1\n",
         ),
+        // Missing iteration on the left still reaches `$y` and propagates update-filter errors.
+        (
+            "(.a as $y | (.missing[] // $y.b)) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ((.missing[] | .sub) // $y.b)) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | (.missing[] // $y.missing)) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
     ];
     for (filter, doc, expected_err) in exact_errors {
         let (out, err, code) = run(filter, doc)?;
@@ -727,11 +756,16 @@ fn alt_var_vivify_errors_8935() -> Result<()> {
         );
     }
 
-    // Compound assignment type error still propagates.
-    let (out, err, code) = run("(.a as $y | (.missing // $y.b)) -= \"bad\"", MAP)?;
-    assert_eq!(code, 1);
-    assert_eq!(out, "");
-    assert_ne!(err, "");
+    // Compound assignment type errors still propagate, including with `.missing[]` on the left.
+    for filter in [
+        "(.a as $y | (.missing // $y.b)) -= \"bad\"",
+        "(.a as $y | (.missing[] // $y.b)) -= \"bad\"",
+    ] {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(code, 1, "{filter}");
+        assert_eq!(out, "", "{filter}");
+        assert_ne!(err, "", "{filter}");
+    }
     Ok(())
 }
 
@@ -795,6 +829,30 @@ fn alt_var_vivify_multidoc_comments_aliases_and_jq_mode_8935() -> Result<()> {
             (rt_code, rt.as_str(), rt_err.as_str()),
             (0, expected_anc_json, ""),
             "round-trip {filter}: {yaml_out:?}"
+        );
+    }
+
+    // Numeric index on a mapping vivifies an unquoted integer key (`0: null`), whereas a string
+    // key vivifies a quoted key (`"0": null`) in YAML output.
+    for (filter, expected_yaml) in [
+        (
+            "(.a as $y | (.[0] // $y.b)) = 5",
+            "a: {b: 1}\nc: {b: 1}\n0: null\n",
+        ),
+        (
+            "(.a as $y | (.[0] // $y.b)) |= 5",
+            "a: {b: 1}\nc: {b: 1}\n0: null\n",
+        ),
+        (
+            "(.a as $y | (.[\"0\"] // $y.b)) = 5",
+            "a: {b: 1}\nc: {b: 1}\n\"0\": null\n",
+        ),
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, MAP, &[])?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected_yaml, ""),
+            "{filter}"
         );
     }
 
