@@ -110716,7 +110716,7 @@ pub(crate) fn fold_env_lookup(name: &str) -> Option<OwnedValue> {
 }
 
 #[inline]
-fn fold_env_materialize(expr: &Expr) -> Cow<'_, Expr> {
+pub(crate) fn fold_env_materialize(expr: &Expr) -> Cow<'_, Expr> {
     fold_env::materialize(expr)
 }
 

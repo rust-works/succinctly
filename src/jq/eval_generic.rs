@@ -6548,8 +6548,14 @@ impl<V: DocumentValue> LazySeq<V> {
     /// its `Box` (freeing the allocation) only to immediately `Box::new` a
     /// same-size replacement.
     fn push_map_in_place<S: EvalSemantics>(&mut self, f: &Expr) {
+        // #8943: a `LazySeq` stage may be drained after the enclosing `fold_env` binding has been
+        // suspended across a continuation sink or exited (or under a downstream scope that shadows
+        // the same variable name). Snapshot active `fold_env` bindings into `f` once per stage so
+        // deferred evaluation sees the lexical environment at `map(f)` creation time (`DEPTH == 0`
+        // stays a single `Cell::get` check).
+        let f = super::eval::fold_env_materialize(f).into_owned();
         let instr = Instruction {
-            f: Rc::new(f.clone()),
+            f: Rc::new(f),
             run: run_stage::<S, V>,
         };
         match &mut self.instructions {

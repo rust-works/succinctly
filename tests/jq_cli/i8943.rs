@@ -65,6 +65,16 @@ fn fold_env_as_generic_suspends_across_continuation_sink_8943() -> Result<()> {
             ". as $x | [(($x.a) + ((1) as $x | $x))]",
             "[100]\n",
         ),
+        (
+            "[[1,2,3],[4,5,6]]",
+            "0 as $i | map(.[$i:][0]) | 2 as $i | [., $i]",
+            "[[1,4],2]\n",
+        ),
+        (
+            "[[1,2,3],[4,5,6]]",
+            "0 as $i | (1 as $i | map(.[$i:][0])) | [., $i]",
+            "[[2,5],0]\n",
+        ),
     ];
     for (input, program, expected) in rows {
         let (out, err, code) = run_jq_full(&["-c", program], Some(input))?;
