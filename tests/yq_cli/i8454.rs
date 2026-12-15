@@ -397,9 +397,13 @@ fn var_del_errors_preserved_8454() -> Result<()> {
     assert_eq!(code, 1);
     assert_eq!(out, "");
     assert_ne!(err, "");
-    // Non-allowlisted transforms ahead of a metadata reader refuse rather than silently dropping
-    // the delete.
+    // #4476: `reverse` is now admitted as a slot-keeping transform ahead of `tag`, matching yq
+    // v4.53.3 (deletes `.a`).
     let (out, err, code) = run(".a as $v | del($v | reverse | tag)", DOC)?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "{\"k\":1}\n", ""));
+    // Non-allowlisted transforms ahead of a metadata reader still refuse rather than silently
+    // dropping the delete.
+    let (out, err, code) = run(".a as $v | del($v | flatten | tag)", DOC)?;
     assert_eq!(code, 1);
     assert_eq!(out, "");
     assert_ne!(err, "");

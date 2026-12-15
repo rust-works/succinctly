@@ -155,8 +155,8 @@ fn test_del_missing_key_with_a_raising_tail_keeps_the_error_8265() -> Result<()>
     Ok(())
 }
 
-/// Lists closed by #8728 (now matching yq v4.53.3) and the two tails still left with the error
-/// (`"x\(.)"` and `1 + 1`, which are outside `yq_del_walk_admitted`).
+/// Lists closed by #8728 and #4476 (now matching yq v4.53.3) and the tail still left with the
+/// error (`"x\(.)"`, which is outside `yq_del_walk_admitted`).
 #[test]
 fn test_del_lists_left_with_the_error_8265() -> Result<()> {
     for (filter, input, want) in [
@@ -195,14 +195,16 @@ fn test_del_lists_left_with_the_error_8265() -> Result<()> {
             MAP,
             "{\"a\":1,\"e\":[],\"l\":[1,2],\"m\":{}}\n",
         ),
+        (
+            "del(.a, (.zz[] | 1 + 1))",
+            MAP,
+            "{\"a\":1,\"e\":[],\"l\":[1,2],\"m\":{},\"b\":2}\n",
+        ),
     ] {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{filter}");
     }
-    for (filter, input) in [
-        (r#"del(.a, (.zz.y[] | "x\(.)"))"#, MAP),
-        ("del(.a, (.zz[] | 1 + 1))", MAP),
-    ] {
+    for (filter, input) in [(r#"del(.a, (.zz.y[] | "x\(.)"))"#, MAP)] {
         let (stdout, code) = run(&["yq", "-o=json", "-I0", filter], input)?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter}");
     }

@@ -177,6 +177,84 @@ fn test_4476_recurse_derived_del_targets() -> Result<()> {
             r#"del(.derived | ... | select(. == "r") | tostring)"#,
             "{\"base\":{\"p\":1,\"q\":2},\"derived\":{\"p\":1,\"q\":20}}\n",
         ),
+        // `...` mapping-key node + arithmetic: yq keeps `IsMapKey` and retargets the sibling key
+        // matching the computed scalar, whereas non-arithmetic deriving stages (`tostring`, `upcase`,
+        // `==`, `and`/`or`) clear `IsMapKey` and delete the original key.
+        (
+            r#"{"a":1,"b":2}"#,
+            r#"del(... | select(. == "a") | . + "x")"#,
+            "{\"a\":1,\"b\":2}\n",
+        ),
+        (
+            r#"{"a":1,"ax":2}"#,
+            r#"del(... | select(. == "a") | . + "x")"#,
+            "{\"a\":1}\n",
+        ),
+        (
+            r#"{"a":1,"b":2}"#,
+            r#"del(.a, (... | select(. == "a") | . + "x"))"#,
+            "{\"b\":2}\n",
+        ),
+        (
+            r#"{"a":1,"ax":2}"#,
+            r#"del(.a, (... | select(. == "a") | . + "x"))"#,
+            "{}\n",
+        ),
+        (
+            r#"{"a":1,"aa":2,"b":2}"#,
+            r#"del(... | select(. == "a") | . * 2)"#,
+            "{\"a\":1,\"b\":2}\n",
+        ),
+        (
+            r#"{"a":1,"b":2}"#,
+            r#"del(... | select(. == "a") | . * 2)"#,
+            "{\"a\":1,\"b\":2}\n",
+        ),
+        (
+            r#"{"a":1,"a1":2}"#,
+            r#"del(... | select(. == "a") | . + 1)"#,
+            "{\"a\":1}\n",
+        ),
+        (
+            r#"{"a":1,"b":2}"#,
+            r#"del(... | select(. == "a") | . + 1)"#,
+            "{\"a\":1,\"b\":2}\n",
+        ),
+        (
+            r#"{"a":1,"xa":2}"#,
+            r#"del(... | select(. == "a") | "x" + .)"#,
+            "{\"a\":1,\"xa\":2}\n",
+        ),
+        (
+            r#"{"a":1,"ax":2}"#,
+            r#"del(... | select(. == "a") | . + "x" | tostring)"#,
+            "{\"a\":1}\n",
+        ),
+        (
+            r#"{"a":1,"ax":2}"#,
+            r#"del(... | select(. == "a") | tostring | . + "x")"#,
+            "{\"ax\":2}\n",
+        ),
+        (
+            r#"{"a":1,"axy":2}"#,
+            r#"del(... | select(. == "a") | (. + "x") | (. + "y"))"#,
+            "{\"a\":1}\n",
+        ),
+        (
+            r#"{"a":1,"ax":2,"AX":3}"#,
+            r#"del(... | select(. == "a") | (. + "x") | upcase)"#,
+            "{\"a\":1,\"AX\":3}\n",
+        ),
+        (
+            r#"{"a":1,"b":2}"#,
+            r#"del(... | select(. == "a") | . + "x" | parent)"#,
+            "",
+        ),
+        (
+            r#"{"a":1,"b":2}"#,
+            r#"del(... | select(. == "a") | . == "a")"#,
+            "{\"b\":2}\n",
+        ),
         (
             DOC2,
             ".o |= del(.. | tostring)",
@@ -481,12 +559,20 @@ fn test_4476_map_filter_and_other_deriving_stages() -> Result<()> {
             ),
             ("del(.arr | map(.) | parent)", &unchanged),
             ("del(.empty_arr | map(.) | parent)", ""),
-            // `filter(...)`: always Parentless, vivifies null.
+            // `filter(...)`: always Parentless, vivifies null, unwraps `[.[] | select(cond)]`.
             ("del(.arr | filter(. > 1))", &unchanged),
             ("del(.empty_arr | filter(. > 1))", &unchanged),
             ("del(.b | filter(. > 1))", &unchanged),
             ("del(.a, (.arr | filter(. > 1)))", &unchanged),
             ("del((.arr | filter(. > 1)), .a)", no_a),
+            (
+                "del(.a, (.arr | filter(. > 1) | select(length == 3)))",
+                no_a,
+            ),
+            (
+                "del(.a, (.arr | filter(. > 1) | select(length == 2)))",
+                &unchanged,
+            ),
             (
                 "del(.a, (.z | filter(. > 1)))",
                 "{\"a\":1,\"b\":2,\"c\":3,\"s\":\"x\",\"arr\":[1,2,3],\"empty_arr\":[],\"o\":{\"p\":5,\"q\":6},\"empty_o\":{},\"t\":true,\"f\":false,\"z\":[],\"nested\":[[1],[],[2,3]],\"nested2\":[[1],[2,3],[]]}\n",
@@ -515,6 +601,14 @@ fn test_4476_map_filter_and_other_deriving_stages() -> Result<()> {
             ("del((.o | with_entries(.)), .a)", no_a),
             (r#"del(.o | pick(["p"]))"#, no_o),
             (r#"del(.o | omit(["p"]))"#, no_o),
+            (r#"del(.o | pick(["p"]) | select(has("p")))"#, no_o),
+            (r#"del(.o | pick(["p"]) | select(has("q")))"#, &unchanged),
+            (r#"del(.o | omit(["p"]) | select(has("q")))"#, no_o),
+            (r#"del(.o | omit(["p"]) | select(has("p")))"#, &unchanged),
+            ("del(.arr | pick([0]))", no_arr),
+            ("del(.arr | omit([0]))", no_arr),
+            ("del(.arr | contains([1]))", no_arr),
+            (r#"del(.o | contains({"p": 5}))"#, no_o),
             ("del(.o | keys)", &unchanged),
             ("del(.arr | any)", no_arr),
             ("del(.arr | all)", no_arr),
@@ -531,11 +625,22 @@ fn test_4476_map_filter_and_other_deriving_stages() -> Result<()> {
         ],
     )?;
 
-    // Padding inside `map(...)` body persists on `doc`, and `from_yaml` / `from_json` keep slot.
+    // Padding inside `map(...)` / `filter(...)` persists on `doc`, and `from_yaml` / `from_json`
+    // keep slot.
     for (doc, filter, want) in [
         (
             r#"{"arr":[[1],[2]]}"#,
             "del(.arr | map(.[3]) | select(false))",
+            "{\"arr\":[[1,null,null,null],[2,null,null,null]]}\n",
+        ),
+        (
+            r#"{"arr":[[1],[2]]}"#,
+            "del(.arr | filter(.[3]) | select(false))",
+            "{\"arr\":[[1,null,null,null],[2,null,null,null]]}\n",
+        ),
+        (
+            r#"{"arr":[[1],[2]]}"#,
+            "del(.arr | filter(.[3] == null) | select(false))",
             "{\"arr\":[[1,null,null,null],[2,null,null,null]]}\n",
         ),
         (r#"{"s":"a: 1"}"#, "del(.s | from_yaml)", "{}\n"),
@@ -598,14 +703,14 @@ fn test_4476_deriving_stage_errors_still_raise() -> Result<()> {
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
         assert_eq!((out.as_str(), code), ("", 1), "{filter} over {doc}");
-        assert!(!err.is_empty(), "expected error stderr for {filter}");
+        assert_ne!(err, "", "expected error stderr for {filter}");
     }
 
     // Metadata selection matching the root map followed by `. + 1` still raises, as in yq.
     let (out, err, code) =
         run_yq_stdin_with_stderr(r#"del(.. | select(style == "") | . + 1)"#, DOC_STYLED, &[])?;
     assert_eq!((out.as_str(), code), ("", 1), "stderr={err}");
-    assert!(!err.is_empty());
+    assert_ne!(err, "");
     Ok(())
 }
 

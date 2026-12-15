@@ -32425,13 +32425,9 @@ fn test_yq_untracked_comma_branch_del_stops_the_loop_1764() -> Result<()> {
         &["-o=json", "-I=0"],
     )?;
     assert_eq!((out.as_str(), code), ("{}\n", 0));
-    let (_out, err, code) =
-        run_yq_stdin_with_stderr("del(.a, .b + 1)", "a: 1\nb: 2\n", &["-o", "json"])?;
-    assert_ne!(code, 0, "del(.a, .b + 1)");
-    assert!(
-        err.contains("Invalid path expression"),
-        "del(.a, .b + 1): err={err}"
-    );
+    // #4476: arithmetic keeps its left operand's live slot in yq and deletes `.b`, so both keys go.
+    let (out, code) = run_yq_stdin("del(.a, .b + 1)", "a: 1\nb: 2\n", &["-o=json", "-I=0"])?;
+    assert_eq!((out.as_str(), code), ("{}\n", 0));
     Ok(())
 }
 
@@ -32597,9 +32593,9 @@ fn test_yq_del_identical_null_bool_literal_is_noop_3207() -> Result<()> {
     Ok(())
 }
 
-/// #3207: a `del()` target that is neither plain navigation nor a parentless value still refuses
-/// (`del(. == false)`), while `del(.a as $y | $y)` deletes `.a` as in yq since #8454 (`del(.a |
-/// tojson)` deletes `.a` since #4476; a literal deletes nothing since #1865).
+/// #3207: `del(.a as $y | $y)` deletes `.a` as in yq since #8454, and `del(. == false)` leaves the
+/// root scalar unchanged as in yq since #4476 (`del(.a | tojson)` deletes `.a`; a literal deletes
+/// nothing since #1865). Unadmitted targets (`del(.a | flatten)`) still refuse.
 #[test]
 fn test_yq_del_other_untracked_targets_still_refuse_3207() -> Result<()> {
     let (out, err, code) =
@@ -32607,10 +32603,13 @@ fn test_yq_del_other_untracked_targets_still_refuse_3207() -> Result<()> {
     assert_eq!((code, out.as_str(), err.as_str()), (0, "c: 2\n", ""));
 
     let (out, err, code) = run_yq_stdin_with_stderr("del(. == false)", "true\n", &[])?;
-    assert_eq!((out.as_str(), code), ("", 1), "del(. == false)");
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "true\n", ""));
+
+    let (out, err, code) = run_yq_stdin_with_stderr("del(.a | flatten)", "a: [1]\nc: 2\n", &[])?;
+    assert_eq!((out.as_str(), code), ("", 1), "del(.a | flatten)");
     assert!(
         err.contains("Invalid path expression"),
-        "del(. == false): err={err}"
+        "del(.a | flatten): err={err}"
     );
     Ok(())
 }
@@ -64582,16 +64581,21 @@ fn test_yq_by_value_stages_keep_no_path_register_3456() -> Result<()> {
             &["--jq-extensions", "-o", "json"][..],
             Some(unchanged),
         ),
-        // The refused one: a `$x` frozen from the root is not re-established
-        // after a stage in yq, and `del` raises rather than writing.
-        (r#"del(. as $x | has("a") | $x)"#, &["-o", "json"][..], None),
-        // #3361: `to_entries` and `map(f)` leave the register in place in jq
-        // 1.7.1 and are admitted in jq mode only; yq keeps refusing each.
+        // #4476: a `$x` frozen from the root is still parentless after `has`/`to_entries`, so
+        // `del(...)` leaves the document unchanged as in live yq v4.53.3 (never deleting `.` or
+        // `.a` as jq's path register would).
+        (
+            r#"del(. as $x | has("a") | $x)"#,
+            &["-o", "json"][..],
+            Some(unchanged),
+        ),
         (
             "del(. as $x | to_entries | $x.a)",
             &["-o", "json"][..],
-            None,
+            Some(unchanged),
         ),
+        // #3361: `to_entries` and `map(f)` leave the register in place in jq
+        // 1.7.1 and are admitted in jq mode only; yq keeps refusing writes through them.
         (
             "(. as $x | to_entries | $x.a) = 5",
             &["-o", "json"][..],
@@ -64710,7 +64714,9 @@ fn test_yq_any_all_stage_keeps_no_path_register_3758() -> Result<()> {
     for (filter, expected) in [
         ("(. as $x | any | $x) = 5", Some("[false,false]\n")),
         ("(. as $x | all | $x) = 5", Some("[false,false]\n")),
-        ("del(. as $x | any | $x)", None),
+        // #4476: `any` does not re-establish a root path in yq, so `del` leaves the document
+        // unchanged as in live yq v4.53.3.
+        ("del(. as $x | any | $x)", Some("[false,false]\n")),
         // The other spellings the jq-mode stage rule names, behind
         // `--jq-extensions` where yq's own lexer rejects them.
         (
