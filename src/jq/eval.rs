@@ -55200,9 +55200,8 @@ fn yq_reread_path_reachable<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> 
                 OwnedValue::Array(items) => key.is_none() && step_array::<S>(items, *idx, rest),
                 v if v.is_null() => key.is_none() && *idx >= 0 && walk::<S>(NULL_VALUE, rest),
                 OwnedValue::Object(map) => {
-                    let Some(text) =
-                        yq_scalar_text::<S>(&index_component_value(*idx, key.as_ref()))
-                    else {
+                    let component = index_component_value(*idx, key.as_ref());
+                    let Some(text) = yq_scalar_text::<S>(&component) else {
                         return false;
                     };
                     let key_str: &str = &text;
