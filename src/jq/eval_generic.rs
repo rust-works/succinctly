@@ -57136,18 +57136,25 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         // `key`/`path`/`file_index` keep the ambient position (#2427, #1409).
         Expr::Try { expr, catch } => {
             let catch_at = PathContextAt {
+                key: at.key,
+                path: at.path,
+                at_key: at.at_key,
+                parent_of: at.parent_of,
+                prefetch: at.prefetch,
+                prefetch_escaped: at.prefetch_escaped,
+                prefetch_catch_break: at.prefetch_catch_break,
                 jq_meta: if S::TAG == EvalTag::Yq {
                     None
                 } else {
                     at.jq_meta
                 },
-                ..*at
+                resolving: at.resolving,
             };
             Expr::Try {
                 expr: boxed(expr)?,
                 catch: catch
                     .as_deref()
-                    .map(|c| Ok(Box::new(path_context_resolve_constants::<S>(c, &catch_at)?)))
+                    .map(|c| path_context_resolve_constants::<S>(c, &catch_at).map(Box::new))
                     .transpose()?,
             }
         }
