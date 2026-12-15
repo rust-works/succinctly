@@ -99949,14 +99949,70 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     input: &'a OwnedValue,
     missing_iterated: bool,
 ) -> Result<Option<Vec<PathBranch<'a>>>, EvalEscape> {
-    fn members<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    const MAX_DISTRIBUTED_TARGETS: usize = 64;
+    fn members<'e>(expr: &'e Expr, out: &mut Vec<Cow<'e, Expr>>) -> bool {
+        if out.len() >= MAX_DISTRIBUTED_TARGETS {
+            return false;
+        }
         match unwrap_paren(expr) {
-            Expr::Comma(branches) => branches.iter().for_each(|branch| members(branch, out)),
-            _ => out.push(expr),
+            Expr::Comma(branches) => branches.iter().all(|branch| members(branch, out)),
+            // #8267: distribute a comma inside a navigation pipe (`P | (B1, B2) | Q` ->
+            // `(P | B1 | Q), (P | B2 | Q)`) so a once-answered branch after an empty stage
+            // inside another pipe still yields its parentless stop.
+            Expr::Pipe(stages) => {
+                let flat = flatten_pipe_stages(stages);
+                let comma = flat
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, s)| match unwrap_paren(*s) {
+                        Expr::Comma(bs) if !bs.is_empty() => Some((i, bs)),
+                        _ => None,
+                    });
+                let Some((at, branches)) = comma else {
+                    out.push(Cow::Borrowed(expr));
+                    return true;
+                };
+                let prefix = &flat[..at];
+                let suffix = &flat[at + 1..];
+                let prefix_safe = prefix.iter().all(|s| {
+                    del_target_shape(s) == DelTargetShape::Navigation
+                        && !yq_del_target_has_side_effect(s)
+                });
+                let suffix_safe = suffix.iter().all(|s| {
+                    !yq_stage_can_reemit(s) && !super::eval_generic::yq_stage_built_once(s)
+                });
+                if !prefix_safe || !suffix_safe {
+                    out.push(Cow::Borrowed(expr));
+                    return true;
+                }
+                for branch in branches {
+                    let mut parts = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+                    parts.extend(prefix.iter().map(|s| (*s).clone()));
+                    parts.push(branch.clone());
+                    parts.extend(suffix.iter().map(|s| (*s).clone()));
+                    let rebuilt = Expr::pipe(parts);
+                    let mut sub = Vec::new();
+                    if !members(&rebuilt, &mut sub)
+                        || out.len() + sub.len() > MAX_DISTRIBUTED_TARGETS
+                    {
+                        return false;
+                    }
+                    for item in sub {
+                        out.push(Cow::Owned(item.into_owned()));
+                    }
+                }
+                true
+            }
+            _ => {
+                out.push(Cow::Borrowed(expr));
+                true
+            }
         }
     }
     let mut targets = Vec::new();
-    members(expr, &mut targets);
+    if !members(expr, &mut targets) {
+        return Ok(None);
+    }
     let missing_iterated = missing_iterated
         && !super::eval_generic::update_order_is_seen(expr)
         && targets
@@ -99973,12 +100029,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     }
     let mut branches = Vec::new();
     let mut stopped = false;
-    // A list with a target that is not navigation or a parentless value refuses an untracked branch
-    // (below in `resolve_del_path_branches`), and keeps doing so: only a list whose untracked
-    // branches are all stops this adds skips that refusal.
-    let mut any_other = false;
-    let mut any_untracked = false;
-    for target in targets {
+    let mut known_empty_other = false;
+    for target in &targets {
+        let target: &Expr = target.as_ref();
         let resolved = match resolve_terminal::<S>(target, input, false, Untracked::KeepInOrder) {
             // The other targets of #8265's list must leave the document as yq's walk does.
             Ok(_) if missing_iterated && yq_del_target_may_vivify(target, input) => {
@@ -99995,12 +100048,10 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             Err(_) => return Ok(None),
         };
         let other = del_target_shape(target) == DelTargetShape::Other;
-        any_other |= other;
         if !resolved.is_empty() {
             if other {
                 return Ok(None);
             }
-            any_untracked |= resolved.iter().any(|b| !b.trackable);
             branches.extend(resolved);
             continue;
         }
@@ -100010,6 +100061,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             let Some(answered) = yq_del_target_answers::<S>(target, input)? else {
                 return Ok(None);
             };
+            if other && !answered {
+                known_empty_other = true;
+            }
             answered
         } else {
             if other || yq_del_target_may_reemit_after_empty(target) {
@@ -100018,6 +100072,9 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
                 };
                 if other && answered {
                     return Ok(None);
+                }
+                if other {
+                    known_empty_other = true;
                 }
             }
             false
@@ -100031,10 +100088,7 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
             ));
         }
     }
-    if any_other && any_untracked {
-        return Ok(None);
-    }
-    Ok((stopped || missing_iterated).then_some(branches))
+    Ok((stopped || missing_iterated || known_empty_other).then_some(branches))
 }
 
 /// Whether `target` iterates a key the `del()` input does not have, before anything else (#8265):
@@ -100249,24 +100303,54 @@ fn yq_del_target_ends_in_constant(target: &Expr) -> bool {
 
 /// Whether `target` is a pipe whose nodes, wherever it answers any after an empty stage, are new
 /// ones with no parent in yq (#8267), so [`yq_del_branches_with_empty_context_stops`] may stop at
-/// it once it has checked that it answers. Its last stage, after any trailing `select`,
-/// `to_number`, or metadata reader ([`is_yq_metadata_reader`], which hand a parentless node on
-/// without a parent; a metadata reader after a step into a temporary container like `{"a": 1} |
-/// .a | line` keeps that container as its parent and is not a stop, #8278), is a constant
-/// ([`yq_del_target_ends_in_constant`]'s or any re-emitting/built-once parentless stage such as an
-/// object constructor or `env(NAME)` that may raise, #8278), an `error(...)`, a string
-/// interpolation, an arithmetic operator over such operands (`1 + 1`), a comparison or boolean
-/// operator with such a left operand (`3 == key`, `true or key`, `true and error("x")`, #8286),
-/// a binding whose body is one (`. as $x | 1`) or is its variable bound to one (`1 as $x | $x`),
-/// or a comma of them and navigation (`(1, .x)`: navigation answers nothing over an empty context,
-/// and over a non-empty one the target yields a path and is not asked). A variable is not one:
-/// `.b as $v | del(.a, (.e[] | $v))` deletes `.b` in yq.
+/// it once it has checked that it answers. Its last stage, after any trailing parentless-preserving
+/// stages (`select`, `.`, `not`, formats, slices, `map`/`filter`, slot-keeping/detaching builtins
+/// such as `tostring`/`upcase`/`length`/`to_number`, metadata readers, and left-parentless binary
+/// ops like `. + 1` / `. == 1`; container steps like `.a`, `.[0]`, `.[]` give a temporary parent
+/// and are not skipped, #8278), is a constant ([`yq_del_target_ends_in_constant`]'s or any
+/// re-emitting/built-once parentless stage such as an object constructor or `env(NAME)` that may
+/// raise, #8278), an `error(...)`, a string interpolation, an unplaced parentless `$var`, an
+/// arithmetic operator over such operands (`1 + 1`), a comparison or boolean operator with such a
+/// left operand (`3 == key`, `true or key`, `true and error("x")`, #8286), an alternative `//`
+/// whose left operand is one and whose right operand either is one or yields nothing over an empty
+/// context (`"x\(.)" // .b`, `false // .b`), a binding whose body is one (`. as $x | 1`) or is its
+/// variable bound to one (`1 as $x | $x`), or a comma of them and navigation (`(1, .x)`:
+/// navigation answers nothing over an empty context, and over a non-empty one the target yields a
+/// path and is not asked). A live document variable is not one: `.b as $v | del(.a, (.e[] | $v))`
+/// deletes `.b` in yq.
 fn yq_del_target_ends_once(target: &Expr) -> bool {
-    fn operand(expr: &Expr) -> bool {
+    fn is_parentless_var(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::TrackedVar(tv)
+                if tv.yq_bind_slot.is_none()
+                    && matches!(
+                        &tv.node,
+                        Some(BindOrigin::Owned {
+                            unplaced: true,
+                            chain,
+                            ..
+                        }) if chain.is_empty()
+                    )
+        )
+    }
+    fn operand(expr: &Expr, empty_input: bool) -> bool {
         match unwrap_paren(expr) {
-            Expr::Arithmetic { left, right, .. } => operand(left) && operand(right),
-            Expr::Compare { left, .. } | Expr::And(left, _) | Expr::Or(left, _) => operand(left),
+            Expr::Arithmetic { left, right, .. } => {
+                operand(left, empty_input) && operand(right, empty_input)
+            }
+            Expr::Compare { left, .. } | Expr::And(left, _) | Expr::Or(left, _) => {
+                operand(left, empty_input)
+            }
+            Expr::Alternative(left, right) => {
+                operand(left, empty_input)
+                    && (operand(right, empty_input)
+                        || (empty_input
+                            && !yq_stage_can_reemit(right)
+                            && !super::eval_generic::yq_stage_built_once(right)))
+            }
             Expr::StringInterpolation(_) | Expr::Error(Some(_)) => true,
+            other if is_parentless_var(other) => true,
             other => {
                 del_target_shape(other) == DelTargetShape::Parentless
                     && (yq_stage_can_reemit(other)
@@ -100274,33 +100358,70 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
             }
         }
     }
-    fn tail(expr: &Expr) -> bool {
+    fn preserves_parentless_stage(stage: &Expr) -> bool {
+        match unwrap_paren(stage) {
+            Expr::Identity
+            | Expr::Not
+            | Expr::Format(_)
+            | Expr::Slice { .. }
+            | Expr::Builtin(Builtin::Select(_) | Builtin::Map(_) | Builtin::Filter(_)) => true,
+            Expr::SliceExpr { target, .. } => preserves_parentless_expr(target),
+            Expr::Negate(inner) => preserves_parentless_expr(inner),
+            Expr::Arithmetic { left, .. }
+            | Expr::Compare { left, .. }
+            | Expr::And(left, _)
+            | Expr::Or(left, _) => preserves_parentless_expr(left),
+            Expr::Alternative(left, right) => {
+                preserves_parentless_expr(left) && preserves_parentless_expr(right)
+            }
+            Expr::Builtin(b)
+                if yq_del_keeps_builtin(b, None) || yq_del_detaches_builtin(b, None) =>
+            {
+                true
+            }
+            other => is_yq_metadata_reader(other),
+        }
+    }
+    fn preserves_parentless_expr(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::Identity => true,
+            Expr::Pipe(stages) => stages.iter().all(preserves_parentless_stage),
+            other => operand(other, false) || preserves_parentless_stage(other),
+        }
+    }
+    fn tail(expr: &Expr, empty_input: bool, skip_head: bool) -> bool {
         match unwrap_paren(expr) {
             Expr::Pipe(stages) => {
-                let judged = stages.iter().rposition(|s| {
-                    !matches!(
-                        unwrap_paren(s),
-                        Expr::Builtin(Builtin::Select(_) | Builtin::ToNumber)
-                    ) && !is_yq_metadata_reader(s)
-                });
-                judged.is_some_and(|at| tail(&stages[at]))
+                let flat = flatten_pipe_stages(stages);
+                let judged = flat.iter().rposition(|s| !preserves_parentless_stage(s));
+                judged.is_some_and(|at| {
+                    let start = usize::from(skip_head).min(at);
+                    let prior = &flat[start..at];
+                    let stage_empty = empty_input
+                        && !prior.iter().any(|s| {
+                            yq_stage_can_reemit(s) || super::eval_generic::yq_stage_built_once(s)
+                        });
+                    tail(flat[at], stage_empty, false)
+                })
             }
             Expr::Comma(branches) => {
-                branches.iter().any(tail)
-                    && branches
-                        .iter()
-                        .all(|b| tail(b) || del_target_shape(b) == DelTargetShape::Navigation)
+                branches.iter().any(|b| tail(b, empty_input, false))
+                    && branches.iter().all(|b| {
+                        tail(b, empty_input, false)
+                            || del_target_shape(b) == DelTargetShape::Navigation
+                    })
             }
             // `1 as $x | $x` is the literal's own node.
             Expr::As { expr, var, body } => {
-                tail(body)
+                tail(body, empty_input, false)
                     || (matches!(unwrap_paren(body), Expr::Var(name) if name == var)
-                        && operand(expr))
+                        && operand(expr, empty_input))
             }
-            other => operand(other),
+            other => operand(other, empty_input),
         }
     }
-    matches!(unwrap_paren(target), Expr::Pipe(stages) if stages.len() > 1) && tail(target)
+    matches!(unwrap_paren(target), Expr::Pipe(stages) if stages.len() > 1)
+        && tail(target, true, true)
 }
 
 /// The navigation a `del()` target derives its value from, when yq deletes that node (#4476).
@@ -100903,7 +101024,22 @@ fn del_target_shape(expr: &Expr) -> DelTargetShape {
         | Expr::RecursiveDescentWithKeys => Navigation,
         // `select(cond)` hands its input on, with its path: it only filters (#4476).
         Expr::Builtin(Builtin::Select(_)) => Navigation,
-        Expr::Literal(_) | Expr::Array(_) | Expr::Object(_) => Parentless,
+        Expr::Literal(_) | Expr::Array(_) | Expr::Object(_) | Expr::StringInterpolation(_) => {
+            Parentless
+        }
+        Expr::TrackedVar(tv)
+            if tv.yq_bind_slot.is_none()
+                && matches!(
+                    &tv.node,
+                    Some(BindOrigin::Owned {
+                        unplaced: true,
+                        chain,
+                        ..
+                    }) if chain.is_empty()
+                ) =>
+        {
+            Parentless
+        }
         // yq's `env(NAME)`, `strenv(NAME)`, `now` and `array_to_map` build a node of their own
         // whatever their input, as a literal does (#8008, #8287): `del(.[] | env(X))` deletes
         // nothing and `del(env(X), .a)` deletes `.a`.
@@ -125050,6 +125186,7 @@ fn yq_del_subexpr_preserves_parent(expr: &Expr) -> bool {
         )
         | Expr::Array(_)
         | Expr::Object(_)
+        | Expr::StringInterpolation(_)
         | Expr::And(..)
         | Expr::Or(..) => true,
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => {
@@ -125204,6 +125341,10 @@ fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
                     ObjectKey::Literal(_) | ObjectKey::Bare => true,
                 }
         }),
+        Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+            StringPart::Literal(_) => true,
+            StringPart::Expr(e) => yq_del_subexpr_admitted_in(e, true),
+        }),
         Expr::As {
             expr: rhs, body, ..
         } => yq_del_subexpr_admitted_in(rhs, true) && yq_del_subexpr_admitted_in(body, true),
@@ -125356,11 +125497,11 @@ fn yq_del_detaches_builtin(builtin: &Builtin, check_args: Option<&[&str]>) -> bo
     }
 }
 
-/// Whether `expr` can be walked faithfully by [`yq_del_walk_expr`] (#8728, #8454, #4476). Declined
-/// shapes (unbound variables at the spine, `DefCall`/`FuncDef`, metadata readers,
-/// `reduce`/`foreach`, `try`/`catch`, `if`, fractional literal indices/slices, path-context
-/// conditions like `key`, and `select(...)`/`filter(...)` conditions that read differently on
-/// expanded `OwnedValue` under `#8020`) fall back to the general resolver.
+/// Whether `expr` can be walked faithfully by [`yq_del_walk_expr`] (#8728, #8454, #4476, #8267).
+/// Declined shapes (`DefCall`/`FuncDef`, metadata readers, `reduce`/`foreach`, `try`/`catch`, `if`,
+/// fractional literal indices/slices, path-context conditions like `key`, and
+/// `select(...)`/`filter(...)` conditions that read differently on expanded `OwnedValue` under
+/// `#8020`) fall back to the general resolver.
 fn yq_del_walk_admitted(expr: &Expr) -> bool {
     yq_del_walk_admitted_in(expr, &[], false)
 }
@@ -125384,6 +125525,7 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         | Expr::RecursiveDescentWithKeys
         | Expr::Literal(_)
         | Expr::TrackedVar(_)
+        | Expr::Var(_)
         | Expr::Error(_)
         | Expr::Not
         | Expr::Format(_)
@@ -125394,7 +125536,6 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         {
             true
         }
-        Expr::Var(name) => bound_vars.contains(&name.as_str()),
         Expr::Builtin(Builtin::ParentN(n)) => yq_del_subexpr_admitted(n),
         Expr::Builtin(Builtin::Select(cond)) => {
             yq_del_subexpr_admitted(cond)
@@ -125413,6 +125554,14 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
                     ObjectKey::Expr(k) => yq_del_subexpr_admitted(k),
                     ObjectKey::Literal(_) | ObjectKey::Bare => true,
                 }
+        }),
+        Expr::StringInterpolation(parts) => parts.iter().all(|part| match part {
+            StringPart::Literal(_) => true,
+            StringPart::Expr(e) => {
+                yq_del_subexpr_admitted(e)
+                    && !yq_del_target_has_side_effect(e)
+                    && !any_subexpr(e, &mut is_yq_metadata_reader)
+            }
         }),
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => {
             yq_del_walk_admitted_in(inner, bound_vars, in_subexpr)
@@ -125438,7 +125587,7 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
                 let stage = &stages[i];
                 let ok = if let Some(input) = stages[..prefix_len]
                     .get(i + 1)
-                    .filter(|next| yq_stage_starts_with_once_target(next, bound_vars))
+                    .filter(|next| yq_stage_starts_with_once_target(next))
                     .and_then(|_| is_yq_var_stage_once_prefix(stage))
                 {
                     yq_del_walk_admitted_in(input, bound_vars, in_subexpr)
@@ -125595,20 +125744,18 @@ fn is_yq_var_stage_once_prefix(expr: &Expr) -> Option<&Expr> {
 }
 
 /// Whether `stage` begins with a yq once-stage (`$v`, `env(X)`, `strenv(X)`, `now`), allowing
-/// `yq_del_walk_admitted_in` to admit the preceding synthetic `#6821` drain `reduce` (#8454).
-fn yq_stage_starts_with_once_target(stage: &Expr, bound_vars: &[&str]) -> bool {
+/// `yq_del_walk_admitted_in` to admit the preceding synthetic `#6821` drain `reduce` (#8454, #8267).
+fn yq_stage_starts_with_once_target(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::TrackedVar(_)
+        | Expr::Var(_)
         | Expr::Literal(_)
         | Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_) | Builtin::Now) => true,
-        Expr::Var(name) => bound_vars.contains(&name.as_str()),
-        Expr::Optional(inner) => yq_stage_starts_with_once_target(inner, bound_vars),
+        Expr::Optional(inner) => yq_stage_starts_with_once_target(inner),
         Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
-            yq_stage_starts_with_once_target(target, bound_vars)
+            yq_stage_starts_with_once_target(target)
         }
-        Expr::Pipe(stages) => stages
-            .first()
-            .is_some_and(|first| yq_stage_starts_with_once_target(first, bound_vars)),
+        Expr::Pipe(stages) => stages.first().is_some_and(yq_stage_starts_with_once_target),
         _ => false,
     }
 }
@@ -125727,12 +125874,226 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
     }
 }
 
+#[inline(never)]
 fn yq_del_walk_empty_context(
     expr: &Expr,
     doc: &mut OwnedValue,
     optional: bool,
     mode: YqDelWalkMode,
 ) -> Result<Vec<YqDelNode>, EvalEscape> {
+    if native_stack_exhausted() {
+        return Err(shared_arg_depth_refusal().into());
+    }
+    // #8267: walk compound expressions natively over the empty context so `Live`, `Detached`, and
+    // `Parentless` provenance survives `as`, `//`, comparisons, booleans, arithmetic, commas, and
+    // pipes without flattening through `eval_owned_multi_keep_partial`.
+    match expr {
+        Expr::Paren(inner) => return yq_del_walk_empty_context(inner, doc, optional, mode),
+        Expr::Comma(branches) => {
+            let mut out = Vec::new();
+            for branch in branches {
+                out.extend(yq_del_walk_empty_context(branch, doc, optional, mode)?);
+            }
+            return Ok(out);
+        }
+        Expr::As {
+            expr: rhs,
+            var,
+            body,
+        } => {
+            let rhs_mode = YqDelWalkMode::Subexpr {
+                absent_field_is_null: false,
+            };
+            let bound_nodes = match yq_del_walk_empty_context(rhs, doc, false, rhs_mode) {
+                Ok(ns) => ns,
+                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
+                Err(other) => return Err(other),
+            };
+            if bound_nodes.is_empty() {
+                return yq_del_walk_empty_context(body, doc, optional, mode);
+            }
+            let mut out = Vec::new();
+            for bn in bound_nodes {
+                let slot = yq_bind_slot_from_del_node(&bn);
+                let v = bn.value(doc).clone();
+                let bound = substitute_bound_var_from_with_yq_slot::<YqSemantics>(
+                    rhs, body, var, &v, None, slot,
+                );
+                out.extend(yq_del_walk_empty_context(&bound, doc, optional, mode)?);
+            }
+            return Ok(out);
+        }
+        Expr::Alternative(left, right) => {
+            let left_nodes = yq_del_walk_empty_context(left, doc, optional, mode)?;
+            if left_nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for ln in left_nodes {
+                if ln.value(doc).is_truthy() {
+                    out.push(ln);
+                } else {
+                    let replacement = yq_del_walk_empty_context(right, doc, optional, mode)?;
+                    if replacement.is_empty() {
+                        out.push(ln);
+                    } else {
+                        out.extend(replacement);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Expr::Compare { op, left, right } => {
+            let left_nodes = match yq_del_walk_empty_context(left, doc, false, mode) {
+                Ok(ns) => ns,
+                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
+                Err(other) => return Err(other),
+            };
+            if left_nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for ln in left_nodes {
+                let lval = ln.value(doc).clone();
+                let right_nodes = match yq_del_walk_empty_context(right, doc, false, mode) {
+                    Ok(ns) => ns,
+                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                    Err(other) => return Err(other),
+                };
+                if right_nodes.is_empty() {
+                    if let Some(v) =
+                        yq_empty_operand_output(EmptyOperandOp::Compare(*op), Some(&lval))
+                    {
+                        out.push(ln.clone().replace(v));
+                    }
+                } else {
+                    for rn in right_nodes {
+                        match try_compare_op::<YqSemantics>(*op, &lval, rn.value(doc)) {
+                            Ok(b) => out.push(ln.clone().replace(OwnedValue::Bool(b))),
+                            Err(e) if suppresses(&e, optional) => break,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            let short_circuit = matches!(expr, Expr::Or(..));
+            let left_nodes = match yq_del_walk_empty_context(left, doc, false, mode) {
+                Ok(ns) => ns,
+                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
+                Err(other) => return Err(other),
+            };
+            if left_nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for ln in left_nodes {
+                let lt = ln.value(doc).is_truthy();
+                if lt == short_circuit {
+                    out.push(ln.replace(OwnedValue::Bool(lt)));
+                    continue;
+                }
+                let right_nodes = match yq_del_walk_empty_context(right, doc, false, mode) {
+                    Ok(ns) => ns,
+                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                    Err(other) => return Err(other),
+                };
+                if right_nodes.is_empty() {
+                    out.push(ln.replace(OwnedValue::Bool(false)));
+                } else {
+                    for rn in right_nodes {
+                        let rt = rn.value(doc).is_truthy();
+                        out.push(ln.clone().replace(OwnedValue::Bool(rt)));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => {
+            let left_nodes = match yq_del_walk_empty_context(left, doc, false, mode) {
+                Ok(ns) => ns,
+                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
+                Err(other) => return Err(other),
+            };
+            if left_nodes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for ln in left_nodes {
+                let lval = ln.value(doc).clone();
+                let right_nodes = match yq_del_walk_empty_context(right, doc, false, mode) {
+                    Ok(ns) => ns,
+                    Err(EvalEscape::Error(e)) if suppresses(&e, optional) => continue,
+                    Err(other) => return Err(other),
+                };
+                for rn in right_nodes {
+                    let rval = rn.value(doc).clone();
+                    match arith_combine::<YqSemantics>(*op, lval.clone(), rval) {
+                        Ok(v) => out.push(ln.clone().replace_arith(v)),
+                        Err(e) if suppresses(&e, optional) => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        Expr::Pipe(stages)
+            if expr.yq_dotless_index_expr().is_none()
+                && !stages.iter().any(|s| s.yq_dotless_bracket().is_some()) =>
+        {
+            let mut current = Vec::new();
+            let mut i = 0;
+            while i < stages.len() && current.is_empty() {
+                if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..]) {
+                    let prefix_nodes =
+                        yq_del_walk_empty_context(branch.prefix, doc, optional, mode)?;
+                    let (chosen, seed) = if prefix_nodes.is_empty() {
+                        (
+                            branch.else_branch,
+                            vec![YqDelNode::parentless(OwnedValue::Null)],
+                        )
+                    } else if branch.needs_first_node {
+                        let first_val = prefix_nodes[0].value(doc).clone();
+                        (
+                            branch.then_branch,
+                            vec![YqDelNode::parentless(OwnedValue::Array(
+                                vec![first_val].into(),
+                            ))],
+                        )
+                    } else {
+                        (
+                            branch.then_branch,
+                            vec![YqDelNode::parentless(OwnedValue::Null)],
+                        )
+                    };
+                    current = yq_del_walk_expr_inner(chosen, seed, doc, optional, mode)?;
+                    i += 2;
+                    continue;
+                }
+                if let Some(input) = stages
+                    .get(i + 1)
+                    .and_then(|_| is_yq_var_stage_once_prefix(&stages[i]))
+                {
+                    let _ = yq_del_walk_empty_context(input, doc, optional, mode)?;
+                    current = vec![YqDelNode::parentless(OwnedValue::Null)];
+                    i += 1;
+                    continue;
+                }
+                current = yq_del_walk_empty_context(&stages[i], doc, optional, mode)?;
+                i += 1;
+            }
+            if current.is_empty() || i == stages.len() {
+                return Ok(current);
+            }
+            let tail = Expr::Pipe(stages[i..].to_vec().into());
+            return yq_del_walk_expr_inner(&tail, current, doc, optional, mode);
+        }
+        _ => {}
+    }
     let Some(reemitted) = yq_empty_input_reemit_with_once(expr) else {
         return Ok(Vec::new());
     };
@@ -126236,6 +126597,7 @@ fn yq_del_subexpr_needs_walker(expr: &Expr) -> bool {
         | Expr::Iterate
         | Expr::Array(_)
         | Expr::Object(_)
+        | Expr::StringInterpolation(_)
         | Expr::As { .. }
         | Expr::Builtin(
             Builtin::Parent | Builtin::ParentN(_) | Builtin::Map(_) | Builtin::Filter(_),
@@ -127605,6 +127967,37 @@ fn yq_del_walk_expr_inner(
                     }
                 }
                 out.extend(values.into_iter().map(YqDelNode::parentless));
+            }
+            Ok(out)
+        }
+        Expr::StringInterpolation(parts) => {
+            let mut out = Vec::new();
+            let absent_null = mode.absent_field_is_null();
+            'nodes: for node in nodes {
+                let mut s = String::new();
+                for part in parts {
+                    match part {
+                        StringPart::Literal(lit) => s.push_str(lit),
+                        StringPart::Expr(part_expr) => {
+                            let vals = match yq_del_eval_subexpr_with(
+                                part_expr,
+                                &node,
+                                doc,
+                                absent_null,
+                            ) {
+                                Ok(vals) => vals,
+                                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => {
+                                    continue 'nodes;
+                                }
+                                Err(other) => return Err(other),
+                            };
+                            if let Some(first) = vals.first() {
+                                s.push_str(&owned_to_string::<YqSemantics>(first));
+                            }
+                        }
+                    }
+                }
+                out.push(YqDelNode::parentless(OwnedValue::String(s.into())));
             }
             Ok(out)
         }
