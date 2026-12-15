@@ -91,6 +91,10 @@ pub(crate) enum YqBindSlot {
     /// has a parent in yq, so it deletes nothing in this subtree and does not stop earlier
     /// deletions in a comma.
     Detached,
+    /// Bound *inside* a yq plain-assignment (`=`) LHS (`(.a as $y | ...) = 5`, #2643): yq's
+    /// Pass 2 (`DontAutoCreate: true`) re-binds `$y` fresh from the document, so stepping into a
+    /// missing mapping key on `$y` yields zero results instead of `null`.
+    PlainAssignInner,
 }
 
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and

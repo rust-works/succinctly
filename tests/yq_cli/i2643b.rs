@@ -396,6 +396,78 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
             "(.a as $y | (.a.b // $y.b)) = 5",
             "{\"a\":{\"b\":5},\"c\":{\"b\":1}}\n",
         ),
+        // Plain `=` Pass 2 (`DontAutoCreate: true`) re-binds variables bound *inside* the LHS
+        // fresh from the document, so missing mapping keys on `$y` yield 0 results instead of
+        // `null` (#2643): paired with a truthy sibling in `,`, `//` never falls back to `.c.b`;
+        // when all left branches miss (or under `|=` / `+=` / outer-bound `$y`), `//` does fall
+        // back to `.c.b`.
+        ("(.a as $y | (($y.missing, $y.b) // .c.b)) = 5", MAP_JSON),
+        ("(.a as $y | (($y.b, $y.missing) // .c.b)) = 5", MAP_JSON),
+        (
+            "(.a as $y | (($y.missing, .a.b) // .c.b)) = 5",
+            "{\"a\":{\"b\":5},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "(((.a as $y | $y.missing), (.a as $y | $y.b)) // .c.b) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing.deep, $y.b) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y[\"missing\"], $y.b) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | (($y.missing | .x), $y.b) // .c.b) = 5",
+            MAP_JSON,
+        ),
+        ("(.a as $y | (($y.missing, 0) // .c.b)) = 5", MAP_JSON),
+        ("(null as $y | (($y.missing, 1) // .c.b)) = 5", MAP_JSON),
+        (
+            "(null as $y | (($y[\"missing\"], 1) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            "(null as $y | (($y, 1) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(null as $y | (($y[0], 1) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        ("(.a as $y | (($y[0], $y.b) // .c.b)) = 5", MAP_JSON),
+        (
+            "(.a as $y | (($y.missing, $y.other) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing, $y.b) // .c.b)) |= 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.missing, $y.b) // .c.b)) += 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":6}}\n",
+        ),
+        (
+            ".a as $y | ((($y.missing, $y.b) // .c.b) = 5)",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            ".a as $x | (.a as $y | (($y.missing, $y.b) // .c.b)) = 5",
+            MAP_JSON,
+        ),
+        (
+            ".a as $x | (.a as $y | (($x.missing, $y.b) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        // Live absent `.a.missing` falls back to `.c.b = 5` (yq also vivifies `a.missing: null`,
+        // while succinctly leaves `.a` without vivifying absent `//` left keys).
+        (
+            "(.a as $y | ((.a.missing, $y.b) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
     ];
     for (filter, expected) in alt_cases {
         let (out, err, code) = run(filter, MAP)?;
@@ -417,6 +489,45 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         assert_eq!(
             (code, out.as_str(), err.as_str()),
             (0, map_with_null_json, ""),
+            "{filter}"
+        );
+    }
+
+    // Present falsy keys on `$y` (`f: null`, `f: false`) still emit under Pass 2 and trigger `//`
+    // fallback, whereas stepping further into `f: null` (`.f.sub`) misses; out-of-bounds positive
+    // array indices (`$y[5]`) still yield `null` and trigger `//` fallback; dynamic string key
+    // lookup `$y[.k]` with missing key omits under Pass 2 (#2643).
+    for (filter, doc, expected) in [
+        (
+            "(.a as $y | (($y.f, $y.b) // .c.b)) = 5",
+            "a: {b: 1, f: null}\nc: {b: 1}\n",
+            "{\"a\":{\"b\":1,\"f\":null},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.f, $y.b) // .c.b)) = 5",
+            "a: {b: 1, f: false}\nc: {b: 1}\n",
+            "{\"a\":{\"b\":1,\"f\":false},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y.f.sub, $y.b) // .c.b)) = 5",
+            "a: {b: 1, f: null}\nc: {b: 1}\n",
+            "{\"a\":{\"b\":1,\"f\":null},\"c\":{\"b\":1}}\n",
+        ),
+        (
+            "(.a as $y | (($y[5], $y[0]) // .c.b)) = 5",
+            "a: [1, 2]\nc: {b: 1}\n",
+            "{\"a\":[1,2],\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (($y[.k], $y.b) // .c.b)) = 5",
+            "a: {b: 1}\nc: {b: 1}\nk: missing\n",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"k\":\"missing\"}\n",
+        ),
+    ] {
+        let (out, err, code) = run(filter, doc)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected, ""),
             "{filter}"
         );
     }
@@ -583,6 +694,16 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
         ),
         (
             "(.a as $y | ($y.b // .c.b)) = error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y.missing | error(\"boom\"))) = 5",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | (($y.missing, $y.b) // .c.b)) = error(\"boom\")",
             MAP,
             "Error: boom\n",
         ),
