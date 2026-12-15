@@ -13896,7 +13896,7 @@ fn unbound_assign_chain(
     if !has_unbindable_shape(expr) {
         return None;
     }
-    let converted_groups: Option<Vec<(Vec<MetaPathStep>, Vec<Vec<MetaPathStep>>)>> = alias_groups
+    let converted_groups = alias_groups
         .iter()
         .map(|(anchor, aliases)| {
             let anchor = owned_path_to_meta_path(anchor)?;
@@ -13906,7 +13906,7 @@ fn unbound_assign_chain(
                 .collect::<Option<Vec<_>>>()?;
             Some((anchor, aliases))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>();
     let (meta_alias_groups, bail_on_mutation) =
         converted_groups.map_or_else(|| (Vec::new(), true), |groups| (groups, bail_on_mutation));
     let mut state = UnbindState {

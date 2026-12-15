@@ -484,7 +484,7 @@ fn alias_and_merge_mutations_bail_out_without_stale_presentation_8742() -> Resul
         (
             doc3,
             ".base.k = 0 | .derived.k as $i | .d = .a[$i]",
-            "base: &m\n  k: 0\nderived:\n  <<: *m\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\nd: same\n",
+            "base: &m\n  k: 0\nderived:\n  !!merge <<: *m\na:\n  - \"same\" # c0\n  - !Danger \"same\" # c1\nd: same\n",
             "{\"base\":{\"k\":0},\"derived\":{\"k\":0},\"a\":[\"same\",\"same\"],\"d\":\"same\"}\n",
         ),
         (
