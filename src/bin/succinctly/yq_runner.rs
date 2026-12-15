@@ -20368,9 +20368,9 @@ fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<
         return Some(LeadingSeqReshapeSplit {
             binds,
             prefix,
-            reshape_stages: rest[..reshape_end].iter().map(|s| (*s).clone()).collect(),
+            reshape_stages: rest[..reshape_end].iter().copied().cloned().collect(),
             iterate_tail,
-            nav_tail: nav_slice.iter().map(|s| (*s).clone()).collect(),
+            nav_tail: nav_slice.iter().copied().cloned().collect(),
         });
     }
     None
@@ -20393,10 +20393,10 @@ fn replay_seq_reshape_stage(
         Expr::Identity => Some(Some((val, tree))),
         Expr::Builtin(Builtin::Select(cond)) => {
             let cond_vals = evaluate_input_quiet(&val, cond)?;
-            if cond_vals.len() != 1 {
+            let [cond_val] = cond_vals.as_slice() else {
                 return None;
-            }
-            if matches!(cond_vals[0], OwnedValue::Null | OwnedValue::Bool(false)) {
+            };
+            if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
                 Some(None)
             } else {
                 Some(Some((val, tree)))
@@ -20406,7 +20406,7 @@ fn replay_seq_reshape_stage(
             let OwnedValue::Array(items) = val else {
                 return None;
             };
-            let mut vals: Vec<OwnedValue> = items.to_vec();
+            let mut vals: Vec<OwnedValue> = items.into_vec();
             let mut trees: Vec<CommentTree> =
                 (0..vals.len()).map(|i| tree.at_index(i).clone()).collect();
             vals.reverse();
@@ -20416,23 +20416,15 @@ fn replay_seq_reshape_stage(
                 CommentTree::array(NodeMeta::empty(), trees),
             )))
         }
-        Expr::Builtin(Builtin::Sort) => {
+        Expr::Builtin(Builtin::Sort | Builtin::SortBy(_)) => {
             let OwnedValue::Array(items) = val else {
                 return None;
             };
-            let perm = jq::yq_sort_permutation(&items, None)?;
-            let vals: Vec<OwnedValue> = perm.iter().map(|&i| items[i].clone()).collect();
-            let trees: Vec<CommentTree> = perm.iter().map(|&i| tree.at_index(i).clone()).collect();
-            Some(Some((
-                OwnedValue::array_from(vals),
-                CommentTree::array(NodeMeta::empty(), trees),
-            )))
-        }
-        Expr::Builtin(Builtin::SortBy(f)) => {
-            let OwnedValue::Array(items) = val else {
-                return None;
+            let key_expr = match s {
+                Expr::Builtin(Builtin::SortBy(f)) => Some(f.as_ref()),
+                _ => None,
             };
-            let perm = jq::yq_sort_permutation(&items, Some(f))?;
+            let perm = jq::yq_sort_permutation(&items, key_expr)?;
             let vals: Vec<OwnedValue> = perm.iter().map(|&i| items[i].clone()).collect();
             let trees: Vec<CommentTree> = perm.iter().map(|&i| tree.at_index(i).clone()).collect();
             Some(Some((
@@ -20529,10 +20521,10 @@ fn step_seq_reshape_nav(
         Expr::Identity => Some(Some((val, tree))),
         Expr::Builtin(Builtin::Select(cond)) => {
             let cond_vals = evaluate_input_quiet(&val, cond)?;
-            if cond_vals.len() != 1 {
+            let [cond_val] = cond_vals.as_slice() else {
                 return None;
-            }
-            if matches!(cond_vals[0], OwnedValue::Null | OwnedValue::Bool(false)) {
+            };
+            if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
                 Some(None)
             } else {
                 Some(Some((val, tree)))
@@ -20552,10 +20544,10 @@ fn step_seq_reshape_nav(
                 };
             }
             let key_vals = evaluate_input_quiet(&val, key)?;
-            if key_vals.len() != 1 {
+            let [key_val] = key_vals.as_slice() else {
                 return None;
-            }
-            match &key_vals[0] {
+            };
+            match key_val {
                 OwnedValue::String(name) => step_field(name, val, tree),
                 OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _) => {
                     if matches!(val, OwnedValue::Object(_)) {
@@ -20658,6 +20650,12 @@ fn evaluate_leading_seq_then_reshape<W: AsRef<[u64]> + Clone>(
         GenericResult::Halt(code) => {
             sink.request_halt(code);
             return Ok(Some(Vec::new()));
+        }
+        GenericResult::Partial(vs, jq::Control::Halt(code)) => {
+            sink.request_halt(code);
+            return Ok(Some(
+                vs.into_iter().map(|v| (v, CommentTree::empty())).collect(),
+            ));
         }
         _ => return Ok(None),
     };

@@ -30315,18 +30315,17 @@ pub fn yq_sort_permutation(items: &[OwnedValue], key_expr: Option<&Expr>) -> Opt
     if n <= 1 {
         return Some((0..n).collect());
     }
-    if key_expr.map_or(true, is_bare_identity) {
+    let Some(f) = key_expr.filter(|f| !is_bare_identity(f)) else {
         let mut indices: Vec<usize> = (0..n).collect();
         yq_sort_by(&mut indices, |&i| core::slice::from_ref(&items[i]));
         return Some(indices);
-    }
-    let f = key_expr?;
+    };
     let _scope = by_key_scope::<YqSemantics>();
     let mut keyed: Vec<(Vec<OwnedValue>, usize)> = vec_with_capacity(n);
     for (i, item) in items.iter().enumerate() {
         let doc = Rc::new(item.reindexed_without_provenance::<JqSemantics>().ok()?);
         let key = super::eval_generic::with_reindexed_document(&doc, || {
-            collect_array_items::<Vec<u64>, YqSemantics>(f, doc.root(), false).ok()
+            collect_array_items::<Vec<u64>, YqSemantics>(f, doc.root().value(), false).ok()
         })?;
         keyed.push((key, i));
     }
@@ -30354,12 +30353,12 @@ pub fn yq_resolve_slice_expr_range(
             return Some(Ok(None));
         };
         let values = super::eval_generic::with_reindexed_document(&doc, || {
-            collect_array_items::<Vec<u64>, YqSemantics>(expr, doc.root(), false).ok()
+            collect_array_items::<Vec<u64>, YqSemantics>(expr, doc.root().value(), false).ok()
         })?;
-        if values.len() != 1 {
+        let [bound_val] = values.as_slice() else {
             return None;
-        }
-        Some(owned_bound_to_i64_for::<YqSemantics>(&values[0], round))
+        };
+        Some(owned_bound_to_i64_for::<YqSemantics>(bound_val, round))
     };
     let s = eval_bound(start, math::floor)?;
     let e = eval_bound(end, math::ceil)?;
