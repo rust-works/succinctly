@@ -27,6 +27,9 @@ const DASH_ALIAS: &str = "a:\n  - &one {p: 1} # line of one\n  - # d2\n    *one\
 /// Rich scalar quoting, custom tags, and number/null spellings.
 const RICH_SCALARS: &str = "a:\n  - 'single' # sc\n  - \"double\" # dc\n  - !Ref Bucket # ref\n  - 0x1F # hex\n  - ~ # tilde\n  - {k: 1} # flow map\n  # foot of map\n";
 
+/// Sequence whose second element merges an anchor declared in the first element.
+const MERGE_SEQ: &str = "a:\n  - &m {r: 3}\n  - <<: *m\n    s: 4\n";
+
 fn assert_yaml_and_roundtrip(
     doc: &str,
     filter: &str,
@@ -96,14 +99,54 @@ fn reverse_over_slice_or_collected_seq_keeps_presentation_and_soundness_8485() -
     assert_yaml_and_roundtrip(SEQ, ".a[1:] | reverse | .[3]", "two\n", "\"two\"\n")?;
     assert_yaml_and_roundtrip(SEQ, ".a[1:] | reverse | .[-1]", "two\n", "\"two\"\n")?;
     assert_yaml_and_roundtrip(SEQ, ".a[1:] | reverse | .[0] | .[0]", "3\n", "3\n")?;
-    assert_yaml_and_roundtrip(SEQ, ".k as $i | .a[1:] | reverse | .[$i]", "3\n", "\"3\"\n")?;
     assert_yaml_and_roundtrip(
         SEQ,
         ".a[1:] | reverse | reverse | .[0]",
         "two\n",
         "\"two\"\n",
     )?;
-    assert_yaml_and_roundtrip(SEQ, ".a[1:] | reverse | .[1:3] | .[0]", "3\n", "\"3\"\n")?;
+    // Under default `--unwrapScalar=true`, bare `!!str 3` unwraps to `3` (matching live yq
+    // v4.53.3; plain `3` reads back as an integer, so assert YAML and JSON directly).
+    for filter in [
+        ".k as $i | .a[1:] | reverse | .[$i]",
+        ".a[1:] | reverse | .[1:3] | .[0]",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, SEQ, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("3\n", "", 0),
+            "{filter}"
+        );
+        let (json, stderr, code) = run_yq_stdin_with_stderr(filter, SEQ, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (json.as_str(), stderr.as_str(), code),
+            ("\"3\"\n", "", 0),
+            "{filter} -o=json"
+        );
+    }
+    // Under `--unwrapScalar=false`, `!!str 3 # tagged` keeps its tag and comment and round-trips
+    // cleanly back to JSON `"3"` (verified live against yq v4.53.3).
+    let (wrapped_yaml, stderr, code) = run_yq_stdin_with_stderr(
+        ".a[1:] | reverse | .[1:3] | .[0]",
+        SEQ,
+        &["--unwrapScalar=false"],
+    )?;
+    assert_eq!(
+        (wrapped_yaml.as_str(), stderr.as_str(), code),
+        ("!!str 3 # tagged\n", "", 0)
+    );
+    let (read_back, stderr, code) =
+        run_yq_stdin_with_stderr(".", &wrapped_yaml, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (read_back.as_str(), stderr.as_str(), code),
+        ("\"3\"\n", "", 0)
+    );
+    let (wrapped_two, stderr, code) =
+        run_yq_stdin_with_stderr(".a[1:] | reverse | .[3]", SEQ, &["--unwrapScalar=false"])?;
+    assert_eq!(
+        (wrapped_two.as_str(), stderr.as_str(), code),
+        ("# head of two\ntwo # line of two\n", "", 0)
+    );
 
     // Whole reversed sequences: rule 4(a) expands `*one` whenever `&one` is absent or appears
     // later in the reversed output, while keeping every comment, tag, anchor, and flow style.
@@ -126,6 +169,15 @@ fn reverse_over_slice_or_collected_seq_keeps_presentation_and_soundness_8485() -
         ".a[0:] | reverse",
         "- 3\n# d2\n- p: 1\n- &one {p: 1} # line of one\n",
         "[3,{\"p\":1},{\"p\":1}]\n",
+    )?;
+
+    // Merge key `<<: *m` reordered before `&m` by `reverse` expands its merged members soundly
+    // (rule 4(a)), where live yq v4.53.3 emits unreadable `- !!merge <<: *m` ahead of `- &m`.
+    assert_yaml_and_roundtrip(
+        MERGE_SEQ,
+        ".a[0:] | reverse",
+        "- r: 3\n  s: 4\n- &m {r: 3}\n",
+        "[{\"r\":3,\"s\":4},{\"r\":3}]\n",
     )?;
 
     // Flow sequence sliced and reversed prints as block sequence (matching yq v4.53.3).
@@ -314,6 +366,12 @@ fn edge_cases_empty_bounds_iterate_flags_and_multidoc_8485() -> Result<()> {
     assert!(
         code != 0 && stdout.is_empty() && stderr.contains("out of range"),
         "negative oob: code={code} stdout={stdout:?} stderr={stderr:?}"
+    );
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] | sort_by(error("boom"))"#, SEQ, &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("", "Error: boom\n", 1)
     );
 
     // `select(false)` in pipe yields empty output.
