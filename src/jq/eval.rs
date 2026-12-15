@@ -15073,8 +15073,13 @@ fn eval_as_body_in_env<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #6832: promote strings >= 4096 bytes behind an `Rc` once at bind time so repeated lexical
     // lookups in loops do an O(1) refcount bump instead of cloning the buffer.
     share_large_bound_string(bound_val);
-    let _env_guard = fold_env::enter_single(var, bound_val);
-    eval_each::<W, S>(body, value, optional, sink)
+    let env_guard = fold_env::enter_single(var, bound_val);
+    // #8943: the continuation `sink` executes in the caller's outer lexical scope, not inside
+    // `body`, so suspend this binding frame across every yield to `sink`.
+    eval_each::<W, S>(body, value, optional, &mut |item| {
+        let _suspended = env_guard.suspend();
+        sink(item)
+    })
 }
 
 /// What [`each_as`] does when yq's `as` source bound nothing: the source still
@@ -109427,7 +109432,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                 let update_uses_env = !update_inert && update_can_use_env && env_eligible;
                 let extract_uses_env =
                     extract.is_some_and(|ext| !ext.inert && ext.uses_env && env_eligible);
-                let _env_guard = (update_uses_env || extract_uses_env)
+                let env_guard = (update_uses_env || extract_uses_env)
                     .then(|| fold_env::enter(bindings, all_var_names));
                 // #5745: an operand that reads no loop variable runs as it stands.
                 let update_rebuilt;
@@ -109509,6 +109514,13 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                 let mut last_update: Option<OwnedValue> = None;
                 // #5292: EXTRACT runs this UPDATE run has made, for the budget.
                 let mut extract_evals = 0usize;
+
+                // #8943: `sink` runs in the caller's outer lexical scope, not inside `foreach`'s
+                // UPDATE/EXTRACT bindings, so suspend `env_guard` around every yield to `sink`.
+                let mut emit = |value: OwnedValue| -> Demand {
+                    let _suspended = env_guard.as_ref().map(fold_env::Guard::suspend);
+                    sink(value)
+                };
 
                 let on_update = &mut |update_val: OwnedValue| -> Demand {
                     step_outcome.begin();
@@ -109615,7 +109627,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                                 None
                             };
                             match by_value {
-                                Some(Ok(OwnedStep::Handled(Ok(value)))) => match sink(value) {
+                                Some(Ok(OwnedStep::Handled(Ok(value)))) => match emit(value) {
                                     Demand::Continue => Flow::Exhausted,
                                     Demand::Stop => Flow::Stopped { pending: None },
                                 },
@@ -109632,7 +109644,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                                     &update_val,
                                     optional,
                                     reentry,
-                                    sink,
+                                    &mut emit,
                                 ),
                             }
                         }
@@ -109644,7 +109656,7 @@ fn try_foreach_step_alternatives<S: EvalSemantics>(
                         // spelling gives. The clone is the one this loop cannot
                         // remove: the value is simultaneously this step's output and
                         // its next accumulator.
-                        None => match sink(update_val.clone()) {
+                        None => match emit(update_val.clone()) {
                             Demand::Continue => Flow::Exhausted,
                             Demand::Stop => Flow::Stopped { pending: None },
                         },
@@ -110390,8 +110402,27 @@ mod fold_env {
     use core::cell::{Cell, RefCell};
     use core::marker::PhantomData;
 
-    use super::{substitute_var, Expr, OwnedValue};
+    use super::{
+        any_subexpr, reads_var, substitute_var, substitute_var_impl, Expr, LazyMarker, Origin,
+        OwnedValue,
+    };
 
+    /// Substitute `$var` with `value` during [`materialize`], preserving `Rc` container identity
+    /// (#3069/#3943) and `#6832` refcounted shared strings via an untracked [`LazyMarker`]
+    /// instead of rebuilding containers as literal AST (#8943).
+    #[inline]
+    fn substitute_for_materialize(expr: &Expr, var: &str, value: &OwnedValue) -> Expr {
+        if matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+            || matches!(value, OwnedValue::String(s) if s.is_shared())
+        {
+            let marker = LazyMarker::new(value, Origin::Untracked, None);
+            substitute_var_impl(expr, var, value, Some(&marker))
+        } else {
+            substitute_var(expr, var, value)
+        }
+    }
+
+    #[derive(Clone, Copy)]
     enum Frame {
         Slice {
             bindings: *const [(String, OwnedValue)],
@@ -110409,6 +110440,8 @@ mod fold_env {
     }
 
     pub(crate) struct Guard<'a> {
+        #[cfg(debug_assertions)]
+        base_depth: usize,
         _lifetime: PhantomData<&'a ()>,
     }
 
@@ -110419,6 +110452,41 @@ mod fold_env {
             STACK.with(|stack| {
                 stack.borrow_mut().pop();
             });
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(DEPTH.with(Cell::get), self.base_depth);
+        }
+    }
+
+    /// RAII guard that temporarily removes the top `fold_env` frame while invoking a caller-owned
+    /// continuation sink, then pushes it back on drop (including unwind) (#8943).
+    pub(crate) struct SuspendGuard<'g> {
+        frame: Frame,
+        _guard: PhantomData<&'g ()>,
+    }
+
+    impl Drop for SuspendGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            STACK.with(|stack| {
+                stack.borrow_mut().push(self.frame);
+            });
+            DEPTH.with(|d| d.set(d.get() + 1));
+        }
+    }
+
+    impl Guard<'_> {
+        /// Temporarily pop this guard's frame for a caller-owned continuation sink call (#8943).
+        #[inline]
+        pub(crate) fn suspend(&self) -> SuspendGuard<'_> {
+            DEPTH.with(|d| d.set(d.get() - 1));
+            let frame =
+                STACK.with(|stack| stack.borrow_mut().pop().expect("active fold_env Guard"));
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(DEPTH.with(Cell::get), self.base_depth);
+            SuspendGuard {
+                frame,
+                _guard: PhantomData,
+            }
         }
     }
 
@@ -110427,6 +110495,8 @@ mod fold_env {
         bindings: &'a [(String, OwnedValue)],
         all_names: &'a [String],
     ) -> Guard<'a> {
+        #[cfg(debug_assertions)]
+        let base_depth = DEPTH.with(Cell::get);
         STACK.with(|stack| {
             stack.borrow_mut().push(Frame::Slice {
                 bindings: bindings as *const [(String, OwnedValue)],
@@ -110435,12 +110505,16 @@ mod fold_env {
         });
         DEPTH.with(|d| d.set(d.get() + 1));
         Guard {
+            #[cfg(debug_assertions)]
+            base_depth,
             _lifetime: PhantomData,
         }
     }
 
     #[inline]
     pub(crate) fn enter_single<'a>(name: &'a str, value: &'a OwnedValue) -> Guard<'a> {
+        #[cfg(debug_assertions)]
+        let base_depth = DEPTH.with(Cell::get);
         STACK.with(|stack| {
             stack.borrow_mut().push(Frame::Single {
                 name: name as *const str,
@@ -110449,6 +110523,8 @@ mod fold_env {
         });
         DEPTH.with(|d| d.set(d.get() + 1));
         Guard {
+            #[cfg(debug_assertions)]
+            base_depth,
             _lifetime: PhantomData,
         }
     }
@@ -110546,13 +110622,15 @@ mod fold_env {
         })
     }
 
-    /// Cold helper for `shared_value_ask`: materializes any active `fold_env` variables into
-    /// `expr` so bytecode compilation (`shared_value_code`) sees a self-contained expression.
+    /// Cold helper for `shared_value_ask` and `LazySeq::push_map_in_place`: materializes any
+    /// active `fold_env` variables read by `expr` so bytecode compilation (`shared_value_code`)
+    /// and deferred `map(f)` stages see a self-contained expression with container identity
+    /// (#3069/#3943) and `#6832` shared strings preserved (#8943).
     #[cold]
     #[inline(never)]
     #[allow(unsafe_code)] // reads borrowed pointers guaranteed live by their active `Guard`
     pub(super) fn materialize(expr: &Expr) -> Cow<'_, Expr> {
-        if DEPTH.with(Cell::get) == 0 {
+        if DEPTH.with(Cell::get) == 0 || !any_subexpr(expr, &mut |e| matches!(e, Expr::Var(_))) {
             return Cow::Borrowed(expr);
         }
         STACK.with(|stack| {
@@ -110570,9 +110648,11 @@ mod fold_env {
                         let k = unsafe { &*frame_name };
                         if !seen.contains(&k) {
                             seen.push(k);
-                            let v = unsafe { &*value };
                             let cur = rebuilt.as_ref().unwrap_or(expr);
-                            rebuilt = Some(substitute_var(cur, k, v));
+                            if reads_var(cur, k) {
+                                let v = unsafe { &*value };
+                                rebuilt = Some(substitute_for_materialize(cur, k, v));
+                            }
                         }
                     }
                     Frame::Slice {
@@ -110585,7 +110665,9 @@ mod fold_env {
                             if !seen.contains(&k.as_str()) {
                                 seen.push(k.as_str());
                                 let cur = rebuilt.as_ref().unwrap_or(expr);
-                                rebuilt = Some(substitute_var(cur, k, v));
+                                if reads_var(cur, k) {
+                                    rebuilt = Some(substitute_for_materialize(cur, k, v));
+                                }
                             }
                         }
                         // SAFETY: Active `Guard` guarantees validity for the duration of this borrow.
@@ -110594,7 +110676,9 @@ mod fold_env {
                             if !seen.contains(&k.as_str()) {
                                 seen.push(k.as_str());
                                 let cur = rebuilt.as_ref().unwrap_or(expr);
-                                rebuilt = Some(substitute_var(cur, k, &null_val));
+                                if reads_var(cur, k) {
+                                    rebuilt = Some(substitute_var(cur, k, &null_val));
+                                }
                             }
                         }
                     }
@@ -110616,6 +110700,15 @@ mod fold_env {
     use super::{Expr, OwnedValue};
 
     pub(crate) struct Guard<'a>(core::marker::PhantomData<&'a ()>);
+
+    pub(crate) struct SuspendGuard<'g>(core::marker::PhantomData<&'g ()>);
+
+    impl Guard<'_> {
+        #[inline]
+        pub(crate) fn suspend(&self) -> SuspendGuard<'_> {
+            SuspendGuard(core::marker::PhantomData)
+        }
+    }
 
     #[inline]
     pub(super) fn enter<'a>(
@@ -110646,6 +110739,10 @@ mod fold_env {
     }
 }
 
+/// Guard returned by [`fold_env_enter_single`]; pops the binding frame on drop and can
+/// temporarily suspend it across continuation-sink callbacks (#8943).
+pub(crate) type FoldEnvGuard<'a> = fold_env::Guard<'a>;
+
 /// Bind a single variable in the active jq-mode lexical environment until the returned guard drops.
 #[inline]
 pub(crate) fn fold_env_enter_single<'a>(
@@ -110668,7 +110765,7 @@ pub(crate) fn fold_env_lookup(name: &str) -> Option<OwnedValue> {
 }
 
 #[inline]
-fn fold_env_materialize(expr: &Expr) -> Cow<'_, Expr> {
+pub(crate) fn fold_env_materialize(expr: &Expr) -> Cow<'_, Expr> {
     fold_env::materialize(expr)
 }
 

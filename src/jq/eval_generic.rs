@@ -6548,8 +6548,14 @@ impl<V: DocumentValue> LazySeq<V> {
     /// its `Box` (freeing the allocation) only to immediately `Box::new` a
     /// same-size replacement.
     fn push_map_in_place<S: EvalSemantics>(&mut self, f: &Expr) {
+        // #8943: a `LazySeq` stage may be drained after the enclosing `fold_env` binding has been
+        // suspended across a continuation sink or exited (or under a downstream scope that shadows
+        // the same variable name). Snapshot active `fold_env` bindings into `f` once per stage so
+        // deferred evaluation sees the lexical environment at `map(f)` creation time (`DEPTH == 0`
+        // stays a single `Cell::get` check).
+        let f = super::eval::fold_env_materialize(f).into_owned();
         let instr = Instruction {
-            f: Rc::new(f.clone()),
+            f: Rc::new(f),
             run: run_stage::<S, V>,
         };
         match &mut self.instructions {
@@ -29566,8 +29572,30 @@ fn eval_as_body_in_env_generic<S: EvalSemantics, V: DocumentValue>(
     // #6832: promote strings >= 4096 bytes behind an `Rc` once at bind time so repeated lexical
     // lookups in loops do an O(1) refcount bump instead of cloning the buffer.
     super::eval::share_large_bound_string(bound_val);
-    let _env_guard = super::eval::fold_env_enter_single(var, bound_val);
-    eval_each_generic::<S, V>(body, value, optional, cursor, sink)
+    let env_guard = super::eval::fold_env_enter_single(var, bound_val);
+    // #8943: the continuation `sink` executes in the caller's outer lexical scope, not inside
+    // `body`, so suspend this binding frame across every yield to `sink` while preserving
+    // `sink.budget()`.
+    struct SuspendedSink<'s, 'g, 'b, V: DocumentValue> {
+        guard: &'g super::eval::FoldEnvGuard<'b>,
+        inner: &'s mut dyn Sink<V>,
+    }
+    impl<V: DocumentValue> Sink<V> for SuspendedSink<'_, '_, '_, V> {
+        #[inline]
+        fn push(&mut self, item: GenericItem<V>) -> Demand {
+            let _suspended = self.guard.suspend();
+            self.inner.push(item)
+        }
+        #[inline]
+        fn budget(&self) -> Budget {
+            self.inner.budget()
+        }
+    }
+    let mut wrapped = SuspendedSink {
+        guard: &env_guard,
+        inner: sink,
+    };
+    eval_each_generic::<S, V>(body, value, optional, cursor, &mut wrapped)
 }
 
 #[allow(clippy::too_many_arguments)]
