@@ -98481,7 +98481,7 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
         ResolveFlow::Escaped(e) => Err(e),
         ResolveFlow::Exhausted | ResolveFlow::Stopped => {
             if let (Some(out), Some(vivify)) = (yq_alt_vivify, alt_vivify_rc) {
-                out.extend(vivify.borrow_mut().committed.drain(..));
+                out.append(&mut vivify.borrow_mut().committed);
             }
             Ok(())
         }

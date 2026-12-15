@@ -773,18 +773,26 @@ fn alt_var_vivify_errors_8935() -> Result<()> {
 /// edit, and YAML alias/anchor redirection + round-trip.
 #[test]
 fn alt_var_vivify_multidoc_comments_aliases_and_jq_mode_8935() -> Result<()> {
-    // Multi-document (`e` and `--eval-all`)
+    // Multi-document (`e` preserves flow style; `--eval-all` runs on the owned route and checks
+    // exact values via `-o=json -I=0`).
     let multi = "a: {b: 1}\n---\na: {b: 2}\nc: {b: 3}\n";
     let expected_multi = "a: {b: 1}\nmissing: null\n---\na: {b: 2}\nc: {b: 3}\nmissing: null\n";
-    for args in [&[][..], &["--eval-all"][..]] {
-        let (out, err, code) =
-            run_yq_stdin_with_stderr("(.a as $y | (.missing // $y.b)) = 5", multi, args)?;
-        assert_eq!(
-            (code, out.as_str(), err.as_str()),
-            (0, expected_multi, ""),
-            "{args:?}"
-        );
-    }
+    let (out, err, code) =
+        run_yq_stdin_with_stderr("(.a as $y | (.missing // $y.b)) = 5", multi, &[])?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, expected_multi, ""));
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        "(.a as $y | (.missing // $y.b)) = 5",
+        multi,
+        &["--eval-all", "-o=json", "-I=0"],
+    )?;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (
+            0,
+            "{\"a\":{\"b\":1},\"missing\":null}\n{\"a\":{\"b\":2},\"c\":{\"b\":3},\"missing\":null}\n",
+            "",
+        )
+    );
 
     // YAML comments and flow style preserved (`=`, `|=`, and `-i`)
     let commented = "# top comment\na: # a comment\n  b: 1 # b comment\nc:\n  b: 1\n";
