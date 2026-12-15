@@ -69797,7 +69797,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                 |_, _| {},
                             )
                         } else {
-                            substitute_vars_for::<S>(
+                            substitute_vars_for::<S, _>(
                                 body,
                                 as_var_refs(bindings).chain(
                                     names
