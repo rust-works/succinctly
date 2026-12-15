@@ -343,7 +343,7 @@ impl<W: Write> core::fmt::Write for ColorSink<'_, W> {
         match self {
             ColorSink::Colored(writer, colorizer, pending) => {
                 if pending.is_some() && !s.is_empty() {
-                    settle_pending(*writer, pending)?;
+                    settle_pending_colored(*writer, colorizer, pending)?;
                 }
                 colorizer.write(*writer, s)
             }
@@ -388,6 +388,44 @@ struct PendingSeparator<'a> {
     /// already succeeded earlier.
     doc_streamed: &'a mut bool,
     no_doc: bool,
+    /// #2427: [`separate_every_result`] when the render began. The separator then stays in its
+    /// slot, `spent` once written, and [`rearm_pending`] makes it ready again after each result's
+    /// terminator, so every result the render writes gets one.
+    every_result: bool,
+    spent: bool,
+}
+
+thread_local! {
+    /// #2427: whether every result written from here on gets a `---` before it, not only a
+    /// document's first. yq compares each result's file index with the *first printed* result's
+    /// (`printer.go` never updates `previousFileIndex`), so once a filter whose results are all
+    /// their documents' own nodes (`yq_result_document::results_are_input_documents`) has printed
+    /// from one file, every result of a later file is separated. Set per file by the plain
+    /// multi-file loops ([`SeparateEveryResult`]); off everywhere else.
+    static SEPARATE_EVERY_RESULT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`SEPARATE_EVERY_RESULT`] is set.
+fn separate_every_result() -> bool {
+    SEPARATE_EVERY_RESULT.with(Cell::get)
+}
+
+/// Sets [`SEPARATE_EVERY_RESULT`] for one file of a plain multi-file run, and clears it when
+/// dropped, so a `return` or `break` out of the loop leaves it off.
+#[must_use]
+struct SeparateEveryResult;
+
+impl SeparateEveryResult {
+    fn enter(on: bool) -> Self {
+        SEPARATE_EVERY_RESULT.with(|cell| cell.set(on));
+        Self
+    }
+}
+
+impl Drop for SeparateEveryResult {
+    fn drop(&mut self) {
+        SEPARATE_EVERY_RESULT.with(|cell| cell.set(false));
+    }
 }
 
 /// Emits a taken [`PendingSeparator`] to `writer` (#8522). Kept `#[cold]` and
@@ -407,10 +445,59 @@ fn settle_pending<W: Write>(
     writer: &mut W,
     pending: &mut Option<PendingSeparator<'_>>,
 ) -> core::fmt::Result {
+    if let Some(sep) = pending.as_mut().filter(|sep| sep.every_result) {
+        if sep.spent {
+            return Ok(());
+        }
+        return settle_every_result(writer, sep);
+    }
     if let Some(sep) = pending.take() {
         emit_pending(writer, sep)?;
     }
     Ok(())
+}
+
+/// [`settle_pending`] for a separator written before every result (#2427): once per result,
+/// until [`rearm_pending`] readies it again.
+#[cold]
+#[inline(never)]
+fn settle_every_result<W: Write>(
+    writer: &mut W,
+    sep: &mut PendingSeparator<'_>,
+) -> core::fmt::Result {
+    if !sep.spent {
+        sep.spent = true;
+        emit_yaml_doc_separator(writer, sep.doc_streamed, true, sep.no_doc)
+            .map_err(|_| core::fmt::Error)?;
+    }
+    Ok(())
+}
+
+/// [`settle_pending`] for a sink whose colorizer may still hold the earlier results' text (#2427):
+/// a separator written before every result goes after that text, so the colorizer is drained
+/// first. A separator settled once per document is written before anything is buffered.
+#[inline]
+fn settle_pending_colored<W: Write>(
+    writer: &mut W,
+    colorizer: &mut Colorizer,
+    pending: &mut Option<PendingSeparator<'_>>,
+) -> core::fmt::Result {
+    if pending
+        .as_ref()
+        .is_some_and(|sep| sep.every_result && !sep.spent)
+    {
+        colorizer.drain(writer)?;
+    }
+    settle_pending(writer, pending)
+}
+
+/// Readies a separator written before every result for the next one, once a result's terminator
+/// is written (#2427). A separator settled once per document is gone from its slot by then.
+#[inline]
+fn rearm_pending(pending: &mut Option<PendingSeparator<'_>>) {
+    if let Some(sep) = pending.as_mut() {
+        sep.spent = false;
+    }
 }
 
 /// Whether `-0` leaves the line break a header-only document ends in, where `header` is that
@@ -542,7 +629,10 @@ impl<W: Write> NulCheckedSink<'_, W> {
     /// Writes this document's pending `---`, once: before its first result
     /// that survives the NUL check.
     fn settle_separator(&mut self) -> core::fmt::Result {
-        settle_pending(self.writer, &mut self.separator)
+        match &mut self.colorizer {
+            Some(colorizer) => settle_pending_colored(self.writer, colorizer, &mut self.separator),
+            None => settle_pending(self.writer, &mut self.separator),
+        }
     }
 
     /// The end of a `--colors -0` render: drains any colored text buffered
@@ -582,11 +672,13 @@ impl<W: Write> NulCheckedSink<'_, W> {
     fn flush_result(&mut self, terminator: Terminator) -> core::fmt::Result {
         self.flush_body()?;
         match &mut self.colorizer {
-            Some(colorizer) => colorizer.end_result(self.writer, terminator),
+            Some(colorizer) => colorizer.end_result(self.writer, terminator)?,
             None => terminator
                 .write_io(self.writer)
-                .map_err(|_| core::fmt::Error),
+                .map_err(|_| core::fmt::Error)?,
         }
+        rearm_pending(&mut self.separator);
+        Ok(())
     }
 }
 
@@ -602,12 +694,16 @@ impl<W: Write> ColorSink<'_, W> {
     fn write_result_terminator(&mut self, terminator: Terminator) -> core::fmt::Result {
         match self {
             ColorSink::Colored(writer, colorizer, pending) => {
-                settle_pending(*writer, pending)?;
-                colorizer.end_result(*writer, terminator)
+                settle_pending_colored(*writer, colorizer, pending)?;
+                colorizer.end_result(*writer, terminator)?;
+                rearm_pending(pending);
+                Ok(())
             }
             ColorSink::Direct(w, pending) => {
                 settle_pending(w.0, pending)?;
-                terminator.write_fmt(w)
+                terminator.write_fmt(w)?;
+                rearm_pending(pending);
+                Ok(())
             }
             ColorSink::NulChecked(sink) => sink.flush_result(terminator),
         }
@@ -619,7 +715,9 @@ impl<W: Write> ColorSink<'_, W> {
     /// (#1709, #8522).
     fn settle_separator(&mut self) -> core::fmt::Result {
         match self {
-            ColorSink::Colored(writer, _, pending) => settle_pending(*writer, pending),
+            ColorSink::Colored(writer, colorizer, pending) => {
+                settle_pending_colored(*writer, colorizer, pending)
+            }
             ColorSink::Direct(w, pending) => settle_pending(w.0, pending),
             ColorSink::NulChecked(sink) => sink.flush_body(),
         }
@@ -800,6 +898,8 @@ fn stream_maybe_colored<W: Write, T>(
     let pending = separator.map(|s| PendingSeparator {
         doc_streamed: s.doc_streamed,
         no_doc: s.no_doc,
+        every_result: separate_every_result(),
+        spent: false,
     });
     if use_color && !(terminator == Terminator::Nul && pending.is_some()) {
         let mut sink = ColorSink::Colored(writer, Colorizer::new(syntax), pending);
@@ -4035,10 +4135,12 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
             // #8181: yq's rule reads the node's tag and spelling, which the tree holds.
             // A YAML route: it prints an alias as one.
             *any_truthy |= !jq::yq_result_no_match(&result, comments.meta(), true);
-            let separator = first_result_in_doc.then_some(DocSeparatorArgs {
-                doc_streamed: &mut *doc_streamed,
-                no_doc: output_config.no_doc,
-            });
+            // #2427: or every result, in a file after the first printed result's.
+            let separator =
+                (first_result_in_doc || separate_every_result()).then_some(DocSeparatorArgs {
+                    doc_streamed: &mut *doc_streamed,
+                    no_doc: output_config.no_doc,
+                });
             first_result_in_doc = false;
             output_value(writer, &result, &comments, output_config, separator)?;
         }
@@ -24697,6 +24799,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // the `-o` encoder is piped on.
     let results_have_no_document =
         crate::cli::yq_result_document::results_have_no_document(&program.expr);
+    // #2427: yq separates every result of a file after the first printed result's when each is a
+    // node of its own document; a plain run over several files only (`--eval-all` reads them as
+    // one list, and `-i` writes each file on its own).
+    let results_are_input_documents = !args.eval_all
+        && !args.inplace
+        && input_files.len() > 1
+        && crate::cli::yq_result_document::results_are_input_documents(&program.expr);
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
     // `--eval-all`, where an array collects every document's results into one (#4380).
     if !args.eval_all {
@@ -25429,8 +25538,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         stream_branch_results(&stream_branches, $cursor, streams_nodes);
                     for result in branch_results {
                         // A throwaway flag once the document has output: `emit_yaml_doc_separator` sets it.
+                        // Not when every result is separated (#2427): each branch writes its own.
                         let mut comma_dummy = false;
-                        let doc_streamed_ref: &mut bool = if doc_has_output {
+                        let doc_streamed_ref: &mut bool = if doc_has_output
+                            && !separate_every_result()
+                        {
                             &mut comma_dummy
                         } else {
                             $doc_streamed
@@ -25932,6 +26044,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // #5721: entered once the file is read, which is when the run learns whether
                 // its document is the synthesized empty one (that has no file to name).
                 let _file_index_scope = file_index_scope_for(file_index);
+                // #2427: a file after the first printed result's separates every result.
+                let _every_result =
+                    SeparateEveryResult::enter(results_are_input_documents && yaml_doc_streamed);
                 // #1616: see the stdin block above.
                 let yaml_bytes = substitute_json_utf8(yaml_bytes, fmt, args.output_format);
                 if let Some(code) =
@@ -27532,6 +27647,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let mut split_doc_state = SplitDocState::new(has_split_doc);
         let mut any_yaml_doc_output = false;
         for (file_idx, doc_results) in all_results.into_iter().enumerate() {
+            // #2427: a file after the first printed result's separates every result, not only a
+            // document's first.
+            let every_result = results_are_input_documents && any_yaml_doc_output;
             let front_matter_body = input_sources
                 .get(file_idx)
                 .and_then(|(_, _, body, ..)| body.as_ref());
@@ -27617,11 +27735,19 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                         comments.meta(),
                         args.output_format == OutputFormat::Yaml,
                     );
+                    // #2427: every result of a file after the first printed result's.
+                    let next_in_document =
+                        wants_doc_separator && every_result && !first_result_in_doc;
+                    if next_in_document && !defer_to_nul_check && split_separator.is_none() {
+                        writeln!(writer, "---")?;
+                    }
                     let separator = split_separator.or_else(|| {
-                        (defer_to_nul_check && first_result_in_doc).then_some(DocSeparatorArgs {
-                            doc_streamed: &mut any_yaml_doc_output,
-                            no_doc: output_config.no_doc,
-                        })
+                        (defer_to_nul_check && (first_result_in_doc || next_in_document)).then_some(
+                            DocSeparatorArgs {
+                                doc_streamed: &mut any_yaml_doc_output,
+                                no_doc: output_config.no_doc,
+                            },
+                        )
                     });
                     output_value(
                         &mut writer,

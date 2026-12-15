@@ -52,8 +52,28 @@ const FRESH: Node = Node {
 pub(crate) fn results_have_no_document(expr: &Expr) -> bool {
     !jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::SplitDoc))
         && matches!(
-            result_node(expr, ROOT, Cx { scope: None, budget: &core::cell::Cell::new(BUDGET) }),
+            result_node(expr, ROOT, Cx::new(&core::cell::Cell::new(BUDGET), false)),
             Some(node) if !node.document
+        )
+}
+
+/// Whether every result `expr` yields over a document is a node of that document, so that yq's
+/// printer reads the document's own index and file index for each of them (#2427).
+///
+/// yq writes `---` before a result whose document index differs from the previous result's, or
+/// whose file index differs from the *first printed* result's (`printer.go` sets
+/// `previousFileIndex` once). For such a filter the runner knows both numbers without the
+/// evaluator: every result of a file other than the first printed result's is separated, not
+/// only a document's first one (`.x, .x` over two files is `1`, `1`, `---`, `2`, `---`, `2`).
+///
+/// Unlike [`results_have_no_document`], a stage that returns the node it is given (an assignment,
+/// `del`, `sort_keys`, `map_values`, ... -- ADR-0030 P3a's `KeepNode` stages) counts here when that
+/// node is a document's. Every filter this answers `false` for keeps its separators as before.
+pub(crate) fn results_are_input_documents(expr: &Expr) -> bool {
+    !jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::SplitDoc))
+        && matches!(
+            result_node(expr, ROOT, Cx::new(&core::cell::Cell::new(BUDGET), true)),
+            Some(node) if node.document
         )
 }
 
@@ -126,9 +146,20 @@ fn lookup(scope: Option<&Scope<'_>>, name: &str) -> Option<Node> {
 struct Cx<'a> {
     scope: Option<&'a Scope<'a>>,
     budget: &'a core::cell::Cell<u32>,
+    /// Whether a stage that returns a document's node it is given ([`keeps_node`]) keeps it. Off for
+    /// [`results_have_no_document`], whose answers stay as #7019 pinned them.
+    keep_nodes: bool,
 }
 
 impl<'a> Cx<'a> {
+    fn new(budget: &'a core::cell::Cell<u32>, keep_nodes: bool) -> Self {
+        Cx {
+            scope: None,
+            budget,
+            keep_nodes,
+        }
+    }
+
     /// Takes one step from the budget, or answers `false` when it is spent.
     fn step(self) -> bool {
         let left = self.budget.get();
@@ -140,6 +171,7 @@ impl<'a> Cx<'a> {
         Cx {
             scope: Some(scope),
             budget: self.budget,
+            keep_nodes: self.keep_nodes,
         }
     }
 }
@@ -299,9 +331,50 @@ fn result_node(expr: &Expr, input: Node, cx: Cx<'_>) -> Option<Node> {
             | FormatType::YqJson(_)
             | FormatType::YqYaml(_),
         ) => Some(replacement(input)),
+        Expr::Builtin(builtin) if cx.keep_nodes && input.document && keeps_node(builtin) => {
+            Some(input)
+        }
         Expr::Builtin(builtin) => builtin_node(builtin, input),
+        // A write returns the node it wrote into (`assignUpdateOperator` and its kin).
+        Expr::Assign { .. }
+        | Expr::Update { .. }
+        | Expr::CompoundAssign { .. }
+        | Expr::AlternativeAssign { .. }
+        | Expr::MetaAssign { .. }
+            if cx.keep_nodes && input.document =>
+        {
+            Some(input)
+        }
         _ => None,
     }
+}
+
+/// A builtin that returns the node it is given, or a copy of it that keeps its document and file
+/// (ADR-0030 P3a's `KeepNode` stages, `yq_origin_effect`): `del`, the sorts, `map_values`,
+/// `flatten`, `shuffle`, `pick`, `omit`, `explode`, and `min`/`max`/`first`/`last`, which return a
+/// member. `split_doc` is one too, but its own separators are `SplitDocState`'s.
+fn keeps_node(builtin: &Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::Del(_)
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::SortKeys(_)
+            | Builtin::SortKeysOneLevel
+            | Builtin::MapValues(_)
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_)
+            | Builtin::Shuffle
+            | Builtin::Pick(_)
+            | Builtin::Omit(_)
+            | Builtin::Explode
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::MinBy(_)
+            | Builtin::MaxBy(_)
+            | Builtin::First
+            | Builtin::Last
+    )
 }
 
 fn builtin_node(builtin: &Builtin, input: Node) -> Option<Node> {
@@ -478,6 +551,79 @@ mod tests {
         }
     }
 
+    fn input_documents(filter: &str) -> bool {
+        let mut program =
+            jq::parse_program_with_mode_and_extensions(filter, jq::ParserMode::Yq, false)
+                .expect("filter parses");
+        jq::resolve_func_calls(&mut program.expr).expect("calls resolve");
+        results_are_input_documents(&program.expr)
+    }
+
+    #[test]
+    fn results_that_are_nodes_of_the_input_document_2427() {
+        for filter in [
+            ".",
+            ".a",
+            ".a, .a",
+            ".a, .b",
+            ".[]",
+            ".[] | .[]",
+            ".a | (., .)",
+            ".[] | select(true)",
+            "select(.a == 1) | .b",
+            ". as $v | $v",
+            ".[] as $v | $v",
+            "{\"k\": .a}",
+            ".k = 1",
+            ".k |= 1",
+            ".k += 1",
+            "(., .) | .k = 1",
+            "del(.a)",
+            "(., .) | del(.a)",
+            "sort_keys(.)",
+            ".[] | sort_keys(.)",
+            "map_values(.)",
+        ] {
+            assert!(input_documents(filter), "{filter}");
+        }
+    }
+
+    #[test]
+    fn results_that_may_be_built_are_not_known_to_be_input_nodes_2427() {
+        for filter in [
+            "\"x\"",
+            "length",
+            ".a, \"x\"",
+            ".z // \"x\"",
+            ".a + 1",
+            "map(.)",
+            "..",
+            ".. | select(tag == \"!!int\")",
+            "[.a] | .[]",
+            "keys | .[]",
+            "split_doc",
+            ".[] | split_doc",
+            "[.a] | sort",
+            "\"x\" | .k = 1",
+            "load(\"f\") | .a",
+        ] {
+            assert!(!input_documents(filter), "{filter}");
+        }
+    }
+
+    /// The `KeepNode` stages count only for [`results_are_input_documents`]: a replacement built
+    /// after one is still not known to have no document, as #7019 left it.
+    #[test]
+    fn a_node_keeping_stage_does_not_change_the_fresh_answer_2427() {
+        for filter in [
+            "del(.a) | length",
+            ".k = 1 | length",
+            "sort_keys(.) | length",
+        ] {
+            assert!(!fresh(filter), "{filter}");
+        }
+    }
+
     /// Nested pipes each ask whether a stage is fresh before classifying it; the budget keeps a
     /// deep filter (up to the parser's nesting limit of 256) from taking time exponential in its
     /// depth, and only gives up (keeping the separators) once spent. On a thread of its own because
@@ -528,17 +674,11 @@ mod tests {
             jq::parse_program_with_mode_and_extensions("\"x\"", jq::ParserMode::Yq, false)
                 .expect("filter parses");
         let spent = core::cell::Cell::new(0);
-        let cx = Cx {
-            scope: None,
-            budget: &spent,
-        };
+        let cx = Cx::new(&spent, false);
         assert_eq!(result_node(&program.expr, ROOT, cx), None);
         assert!(!fresh_regardless(&program.expr, cx));
         let ample = core::cell::Cell::new(BUDGET);
-        let cx = Cx {
-            scope: None,
-            budget: &ample,
-        };
+        let cx = Cx::new(&ample, false);
         assert_eq!(result_node(&program.expr, ROOT, cx), Some(FRESH));
         assert!(fresh_regardless(&program.expr, cx));
     }
