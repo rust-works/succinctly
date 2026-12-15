@@ -36494,7 +36494,7 @@ fn yq_reread_list_assign_keys<S: EvalSemantics, V: DocumentValue>(
         let mut out = collect_yq_context::<S, V>(
             core::slice::from_ref(&creating),
             core::slice::from_ref(&alone),
-            optional,
+            false,
             cur,
         )
         .ok()?;
@@ -36517,6 +36517,7 @@ fn yq_reread_list_assign_keys<S: EvalSemantics, V: DocumentValue>(
     let mode = YqKeyResolveMode {
         together: true,
         create_missing_field: true,
+        vivify_branches: true,
         in_del: false,
         optional,
     };
@@ -36638,11 +36639,12 @@ fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
     eval_yq_context_pipe::<S, V>(&new_stages, run_ctx, optional, cur, sink)
 }
 
-/// Resolution flags for [`resolve_yq_list_keys`] (#8497).
+/// Resolution flags for [`resolve_yq_list_keys`] (#8497, #8973).
 #[derive(Clone, Copy)]
 struct YqKeyResolveMode {
     together: bool,
     create_missing_field: bool,
+    vivify_branches: bool,
     in_del: bool,
     optional: bool,
 }
@@ -36915,131 +36917,242 @@ fn eval_yq_first_key_context<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
+/// Auto-create `branch` (`branch |= .`) across every document in `context` so a later comma sibling
+/// in a write target observes fields created or arrays padded by `branch` (#8973).
+fn vivify_yq_list_branch<S: EvalSemantics, V: DocumentValue>(
+    branch: &Expr,
+    context: &mut Cow<'_, [YqContextItem<V>]>,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) {
+    if has_an_effect(branch) {
+        return;
+    }
+    let creating = Expr::Update {
+        path: Box::new(branch.clone()),
+        filter: Box::new(Expr::Identity),
+    };
+    let mut updated: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    for item in &**context {
+        let alone = YqContextItem::new(
+            item.node.clone(),
+            YqContextTag {
+                together: false,
+                origin: item.tag.origin,
+                detached: item.tag.detached,
+                at_doc_root: item.tag.at_doc_root,
+            },
+        );
+        // STYLE-0012: any failure leaves `context` unchanged so the write stage raises the exact
+        // error per document rather than swallowing it during key pre-resolution. Pass `false` for
+        // `optional` because `eval_single` enforces that `optional == true` never reaches
+        // `Expr::Update` (#2368).
+        let Ok(mut out) = collect_yq_context::<S, V>(
+            core::slice::from_ref(&creating),
+            core::slice::from_ref(&alone),
+            false,
+            cur,
+        ) else {
+            return;
+        };
+        if out.len() != 1 {
+            return;
+        }
+        updated.push(YqContextItem::new(out.remove(0).node, item.tag));
+    }
+    *context = Cow::Owned(updated);
+}
+
 /// Resolve all list-receiving computed index keys and synthetic `%key context` binds inside `expr`
-/// against `context` (#8497).
+/// against `context` (#8497), carrying each comma branch's vivifications into `context` when
+/// `mode.vivify_branches` is set (#8973).
 fn resolve_yq_list_keys<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     context: &[YqContextItem<V>],
     mode: YqKeyResolveMode,
     cur: &YqContextCursor<'_, V::Cursor>,
 ) -> Result<Expr, Flow> {
+    let mut ctx = Cow::Borrowed(context);
+    resolve_yq_list_keys_mut::<S, V>(expr, &mut ctx, mode, false, cur)
+}
+
+fn resolve_yq_list_keys_mut<S: EvalSemantics, V: DocumentValue>(
+    expr: &Expr,
+    context: &mut Cow<'_, [YqContextItem<V>]>,
+    mode: YqKeyResolveMode,
+    vivify_leaf: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Result<Expr, Flow> {
     if context.is_empty() {
         return Ok(expr.clone());
     }
     match expr {
-        Expr::IndexExpr { target, key } => {
-            let resolved_target = resolve_yq_list_keys::<S, V>(target, context, mode, cur)?;
-            if key.is_yq_wildcard_key()
-                || yq_key_reads_cursor_metadata(key)
-                || yq_key_reads_no_input(key)
-            {
-                return Ok(Expr::index_by(resolved_target, (**key).clone()));
-            }
-            let keys = eval_yq_list_index_keys::<S, V>(&resolved_target, key, context, mode, cur)?;
-            let resolved_key = match keys.len() {
-                0 => Expr::Builtin(Builtin::Empty),
-                1 => resolved_key_expr(keys.into_iter().next().expect("len checked")),
-                _ => Expr::Comma(keys.into_iter().map(resolved_key_expr).collect()),
-            };
-            let resolved_key = if mode.in_del && mode.together && yq_del_key_may_pad_array(key) {
-                let pad = Expr::pipe(vec![(**key).clone(), Expr::Builtin(Builtin::Empty)]);
-                if matches!(resolved_key, Expr::Builtin(Builtin::Empty)) {
-                    pad
-                } else {
-                    Expr::Comma(vec![pad, resolved_key])
+        Expr::Paren(inner) => Ok(Expr::Paren(Box::new(resolve_yq_list_keys_mut::<S, V>(
+            inner,
+            context,
+            mode,
+            vivify_leaf,
+            cur,
+        )?))),
+        Expr::Comma(branches) => {
+            if !mode.vivify_branches || !super::eval::yq_path_needs_sequential_carry(expr) {
+                let mut out = vec_with_capacity(branches.len());
+                for branch in branches {
+                    out.push(resolve_yq_list_keys::<S, V>(
+                        branch,
+                        context.as_ref(),
+                        mode,
+                        cur,
+                    )?);
                 }
-            } else {
-                resolved_key
-            };
-            Ok(Expr::index_by(resolved_target, resolved_key))
+                let resolved = Expr::Comma(out);
+                if vivify_leaf {
+                    vivify_yq_list_branch::<S, V>(&resolved, context, cur);
+                }
+                return Ok(resolved);
+            }
+            let mut out = vec_with_capacity(branches.len());
+            let last = branches.len().saturating_sub(1);
+            for (idx, branch) in branches.iter().enumerate() {
+                let branch_vivify = vivify_leaf || idx < last;
+                out.push(resolve_yq_list_keys_mut::<S, V>(
+                    branch,
+                    context,
+                    mode,
+                    branch_vivify,
+                    cur,
+                )?);
+            }
+            Ok(Expr::Comma(out))
         }
         Expr::As {
             expr: bind_expr,
             var,
             body,
         } if crate::jq::parser::is_yq_key_context_var(var) => {
-            let substituted = match eval_yq_first_key_context::<S, V>(bind_expr, context, cur)? {
-                Some(first_val) => Cow::Owned(substitute_bound_var_from::<S>(
-                    bind_expr,
-                    body,
-                    var,
-                    &first_val,
-                    Some(unplaced_bind_origin()),
-                )),
-                None => Cow::Borrowed(&**body),
-            };
-            resolve_yq_list_keys::<S, V>(&substituted, context, mode, cur)
-        }
-        Expr::Paren(inner) => Ok(Expr::Paren(Box::new(resolve_yq_list_keys::<S, V>(
-            inner, context, mode, cur,
-        )?))),
-        Expr::Optional(inner) => Ok(Expr::Optional(Box::new(resolve_yq_list_keys::<S, V>(
-            inner,
-            context,
-            YqKeyResolveMode {
-                optional: true,
-                ..mode
-            },
-            cur,
-        )?))),
-        Expr::Comma(branches) => {
-            let mut out = vec_with_capacity(branches.len());
-            for branch in branches {
-                out.push(resolve_yq_list_keys::<S, V>(branch, context, mode, cur)?);
-            }
-            Ok(Expr::Comma(out))
-        }
-        Expr::Pipe(stages) => {
-            let mut cur_ctx = Cow::Borrowed(context);
-            let mut cur_mode = mode;
-            let mut out = vec_with_capacity(stages.len());
-            for (idx, stage) in stages.iter().enumerate() {
-                let resolved = if yq_expr_has_unresolved_list_key(stage) {
-                    resolve_yq_list_keys::<S, V>(stage, &cur_ctx, cur_mode, cur)?
-                } else {
-                    stage.clone()
+            let substituted =
+                match eval_yq_first_key_context::<S, V>(bind_expr, context.as_ref(), cur)? {
+                    Some(first_val) => Cow::Owned(substitute_bound_var_from::<S>(
+                        bind_expr,
+                        body,
+                        var,
+                        &first_val,
+                        Some(unplaced_bind_origin()),
+                    )),
+                    None => Cow::Borrowed(&**body),
                 };
-                let more_keys_ahead = stages[idx + 1..]
-                    .iter()
-                    .any(yq_expr_has_unresolved_list_key);
-                if more_keys_ahead {
-                    let mut flat: Vec<Expr> = Vec::new();
-                    yq_flatten_pipe_stages(core::slice::from_ref(&resolved), &mut flat);
-                    let next_ctx = collect_yq_context::<S, V>(&flat, &cur_ctx, false, cur)
-                        .map_err(Flow::Escaped)?;
-                    cur_mode.together =
-                        !next_ctx.is_empty() && next_ctx.iter().all(|item| item.tag.together);
-                    cur_ctx = Cow::Owned(next_ctx);
+            resolve_yq_list_keys_mut::<S, V>(&substituted, context, mode, vivify_leaf, cur)
+        }
+        other => {
+            let resolved = match other {
+                Expr::IndexExpr { target, key } => {
+                    let key_reads_ctx = !key.is_yq_wildcard_key()
+                        && !yq_key_reads_cursor_metadata(key)
+                        && !yq_key_reads_no_input(key);
+                    let target_vivify = key_reads_ctx
+                        && mode.vivify_branches
+                        && super::eval::yq_path_needs_sequential_carry(target);
+                    let resolved_target = resolve_yq_list_keys_mut::<S, V>(
+                        target,
+                        context,
+                        mode,
+                        target_vivify,
+                        cur,
+                    )?;
+                    if !key_reads_ctx {
+                        Expr::index_by(resolved_target, (**key).clone())
+                    } else {
+                        let keys = eval_yq_list_index_keys::<S, V>(
+                            &resolved_target,
+                            key,
+                            context.as_ref(),
+                            mode,
+                            cur,
+                        )?;
+                        let resolved_key = match keys.len() {
+                            0 => Expr::Builtin(Builtin::Empty),
+                            1 => resolved_key_expr(keys.into_iter().next().expect("len checked")),
+                            _ => Expr::Comma(keys.into_iter().map(resolved_key_expr).collect()),
+                        };
+                        let resolved_key = if mode.in_del
+                            && mode.together
+                            && yq_del_key_may_pad_array(key)
+                        {
+                            let pad =
+                                Expr::pipe(vec![(**key).clone(), Expr::Builtin(Builtin::Empty)]);
+                            if matches!(resolved_key, Expr::Builtin(Builtin::Empty)) {
+                                pad
+                            } else {
+                                Expr::Comma(vec![pad, resolved_key])
+                            }
+                        } else {
+                            resolved_key
+                        };
+                        Expr::index_by(resolved_target, resolved_key)
+                    }
                 }
-                out.push(resolved);
+                Expr::Optional(inner) => Expr::Optional(Box::new(resolve_yq_list_keys::<S, V>(
+                    inner,
+                    context.as_ref(),
+                    YqKeyResolveMode {
+                        optional: true,
+                        ..mode
+                    },
+                    cur,
+                )?)),
+                Expr::Pipe(stages) => {
+                    let mut cur_ctx = Cow::Borrowed(context.as_ref());
+                    let mut cur_mode = mode;
+                    let mut out = vec_with_capacity(stages.len());
+                    for (idx, stage) in stages.iter().enumerate() {
+                        let resolved = if yq_expr_has_unresolved_list_key(stage) {
+                            resolve_yq_list_keys::<S, V>(stage, &cur_ctx, cur_mode, cur)?
+                        } else {
+                            stage.clone()
+                        };
+                        let more_keys_ahead = stages[idx + 1..]
+                            .iter()
+                            .any(yq_expr_has_unresolved_list_key);
+                        if more_keys_ahead {
+                            let mut flat: Vec<Expr> = Vec::new();
+                            yq_flatten_pipe_stages(core::slice::from_ref(&resolved), &mut flat);
+                            let next_ctx = collect_yq_context::<S, V>(&flat, &cur_ctx, false, cur)
+                                .map_err(Flow::Escaped)?;
+                            cur_mode.together = !next_ctx.is_empty()
+                                && next_ctx.iter().all(|item| item.tag.together);
+                            cur_ctx = Cow::Owned(next_ctx);
+                        }
+                        out.push(resolved);
+                    }
+                    // Preserve 1-stage `Expr::Pipe` sentinels such as `yq_dotless_bracket_of` (#8053).
+                    Expr::Pipe(out.into())
+                }
+                Expr::Builtin(Builtin::WithDtf(layout, body)) => {
+                    let ctx_slice = context.as_ref();
+                    #[cfg(feature = "std")]
+                    let resolved_body = if yq_layout_reads_no_node(layout) {
+                        let fmt = scope_layout::<S, V>(layout, false)?;
+                        super::yq_datetime::with_layout(fmt, || {
+                            resolve_yq_list_keys::<S, V>(body, ctx_slice, mode, cur)
+                        })?
+                    } else {
+                        resolve_yq_list_keys::<S, V>(body, ctx_slice, mode, cur)?
+                    };
+                    #[cfg(not(feature = "std"))]
+                    let resolved_body = resolve_yq_list_keys::<S, V>(body, ctx_slice, mode, cur)?;
+                    Expr::Builtin(Builtin::WithDtf(layout.clone(), Box::new(resolved_body)))
+                }
+                leaf => leaf.clone(),
+            };
+            if vivify_leaf {
+                vivify_yq_list_branch::<S, V>(&resolved, context, cur);
             }
-            // Preserve 1-stage `Expr::Pipe` sentinels such as `yq_dotless_bracket_of` (#8053).
-            Ok(Expr::Pipe(out.into()))
+            Ok(resolved)
         }
-        Expr::Builtin(Builtin::WithDtf(layout, body)) => {
-            #[cfg(feature = "std")]
-            if yq_layout_reads_no_node(layout) {
-                let fmt = scope_layout::<S, V>(layout, false)?;
-                let resolved_body = super::yq_datetime::with_layout(fmt, || {
-                    resolve_yq_list_keys::<S, V>(body, context, mode, cur)
-                })?;
-                return Ok(Expr::Builtin(Builtin::WithDtf(
-                    layout.clone(),
-                    Box::new(resolved_body),
-                )));
-            }
-            let resolved_body = resolve_yq_list_keys::<S, V>(body, context, mode, cur)?;
-            Ok(Expr::Builtin(Builtin::WithDtf(
-                layout.clone(),
-                Box::new(resolved_body),
-            )))
-        }
-        other => Ok(other.clone()),
     }
 }
 
 /// Resolve computed index keys in the target of a read, write, `del`, or metadata-write stage
-/// against `context` (#8497).
+/// against `context` (#8497, #8973).
 fn resolve_yq_list_stage_keys<S: EvalSemantics, V: DocumentValue>(
     stage: &Expr,
     context: &[YqContextItem<V>],
@@ -37050,29 +37163,34 @@ fn resolve_yq_list_stage_keys<S: EvalSemantics, V: DocumentValue>(
     let mode = YqKeyResolveMode {
         together,
         create_missing_field: true,
+        vivify_branches: false,
         in_del: false,
         optional,
+    };
+    let write_mode = YqKeyResolveMode {
+        vivify_branches: true,
+        ..mode
     };
     match stage {
         Expr::Paren(inner) => Ok(Expr::Paren(Box::new(resolve_yq_list_stage_keys::<S, V>(
             inner, context, together, optional, cur,
         )?))),
         Expr::Assign { path, value } if together => {
-            let path = resolve_yq_list_keys::<S, V>(path, context, mode, cur)?;
+            let path = resolve_yq_list_keys::<S, V>(path, context, write_mode, cur)?;
             Ok(Expr::Assign {
                 path: Box::new(path),
                 value: value.clone(),
             })
         }
         Expr::Update { path, filter } => {
-            let path = resolve_yq_list_keys::<S, V>(path, context, mode, cur)?;
+            let path = resolve_yq_list_keys::<S, V>(path, context, write_mode, cur)?;
             Ok(Expr::Update {
                 path: Box::new(path),
                 filter: filter.clone(),
             })
         }
         Expr::CompoundAssign { op, path, value } => {
-            let path = resolve_yq_list_keys::<S, V>(path, context, mode, cur)?;
+            let path = resolve_yq_list_keys::<S, V>(path, context, write_mode, cur)?;
             Ok(Expr::CompoundAssign {
                 op: *op,
                 path: Box::new(path),
@@ -37094,7 +37212,7 @@ fn resolve_yq_list_stage_keys<S: EvalSemantics, V: DocumentValue>(
             value,
             is_update,
         } if together || *slot != MetaSlot::KeyName || *is_update => {
-            let target = resolve_yq_list_keys::<S, V>(target, context, mode, cur)?;
+            let target = resolve_yq_list_keys::<S, V>(target, context, write_mode, cur)?;
             Ok(Expr::MetaAssign {
                 target: Box::new(target),
                 slot: *slot,

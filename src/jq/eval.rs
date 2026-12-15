@@ -52952,19 +52952,25 @@ fn yq_resolve_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     scalar_slice_noop: ScalarNoop,
     plain_assign: bool,
 ) -> Result<Option<YqAssignTargets>, QueryResult<'a, W>> {
-    let resolved = match yq_assign_noop_check::<W, S>(path_expr, input, plain_assign) {
-        Ok(YqAssignNoopCheck::Skip(unchanged)) => return Err(QueryResult::Owned(unchanged)),
-        Ok(YqAssignNoopCheck::Continue { pristine, paths }) => Some((pristine, paths)),
-        Ok(YqAssignNoopCheck::NotChecked) => None,
-        // The same policy `yq_prepare_assign_targets` applies when it
-        // resolves the path itself: an outer `?` swallows the error, a halt
-        // never is.
-        Ok(YqAssignNoopCheck::Failed(EvalEscape::Error(_))) if optional => {
-            return Err(QueryResult::None)
-        }
-        Ok(YqAssignNoopCheck::Failed(escape)) => return Err(escape.into()),
-        Err(e) => return Err(suppress_or_raise(e, optional)),
-    };
+    let resolved =
+        match yq_assign_noop_check::<W, S>(path_expr, input, scalar_slice_noop, plain_assign) {
+            Ok(YqAssignNoopCheck::Skip(unchanged)) => return Err(QueryResult::Owned(unchanged)),
+            Ok(YqAssignNoopCheck::Continue { pristine, paths }) => {
+                Some(YqNoopResolved::Paths(pristine, paths))
+            }
+            Ok(YqAssignNoopCheck::ContinuePrepared { pristine, seq }) => {
+                Some(YqNoopResolved::Prepared { pristine, seq })
+            }
+            Ok(YqAssignNoopCheck::NotChecked) => None,
+            // The same policy `yq_prepare_assign_targets` applies when it
+            // resolves the path itself: an outer `?` swallows the error, a halt
+            // never is.
+            Ok(YqAssignNoopCheck::Failed(EvalEscape::Error(_))) if optional => {
+                return Err(QueryResult::None)
+            }
+            Ok(YqAssignNoopCheck::Failed(escape)) => return Err(escape.into()),
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        };
     yq_prepare_assign_targets::<W, S>(
         path_expr,
         value_expr,
@@ -53280,6 +53286,12 @@ enum YqAssignNoopCheck {
         pristine: OwnedValue,
         paths: Vec<Expr>,
     },
+    /// Not a no-op, and sequential comma/`//` target resolution already ran
+    /// Pass 1 (and Pass 2 for plain `=`) over a working copy (#8973).
+    ContinuePrepared {
+        pristine: OwnedValue,
+        seq: YqSeqResolved,
+    },
     /// Doesn't apply at all (jq mode, or a static path that failed to
     /// resolve) -- nothing was resolved; the caller must do so itself.
     NotChecked,
@@ -53288,9 +53300,18 @@ enum YqAssignNoopCheck {
     Failed(EvalEscape),
 }
 
+enum YqNoopResolved {
+    Paths(OwnedValue, Vec<Expr>),
+    Prepared {
+        pristine: OwnedValue,
+        seq: YqSeqResolved,
+    },
+}
+
 fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     path_expr: &Expr,
     input: &StandardJson<'_, W>,
+    scalar_slice_noop: ScalarNoop,
     plain_assign: bool,
 ) -> Result<YqAssignNoopCheck, EvalError> {
     // A dynamic path is only resolved ahead of the right side when yq tracks
@@ -53300,7 +53321,7 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return Ok(YqAssignNoopCheck::NotChecked);
     }
     let pristine = to_owned::<S, _>(input)?;
-    yq_assign_noop_check_owned::<S>(path_expr, pristine, plain_assign)
+    yq_assign_noop_check_owned::<S>(path_expr, pristine, scalar_slice_noop, plain_assign)
 }
 
 /// [`yq_assign_noop_check`] over an owned input, once it applies (#8199: the owned identity pipe
@@ -53308,8 +53329,28 @@ fn yq_assign_noop_check<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 fn yq_assign_noop_check_owned<S: EvalSemantics>(
     path_expr: &Expr,
     pristine: OwnedValue,
+    scalar_slice_noop: ScalarNoop,
     plain_assign: bool,
 ) -> Result<YqAssignNoopCheck, EvalError> {
+    if S::TAG == EvalTag::Yq && yq_path_needs_sequential_carry(path_expr) {
+        let seq = match yq_resolve_sequential_assign::<S>(
+            path_expr,
+            &pristine,
+            scalar_slice_noop,
+            plain_assign,
+        ) {
+            Ok(seq) => seq,
+            Err(escape) => return Ok(YqAssignNoopCheck::Failed(escape)),
+        };
+        if seq
+            .paths
+            .iter()
+            .all(|p| yq_assign_classify(p, &seq.doc).rhs_unused())
+        {
+            return Ok(YqAssignNoopCheck::Skip(seq.doc));
+        }
+        return Ok(YqAssignNoopCheck::ContinuePrepared { pristine, seq });
+    }
     // A static path never actually evaluates `path_expr` --
     // `resolve_dynamic_indexes`'s own fast path is an unconditional
     // `Ok(vec![path_expr.clone()])` -- so it cannot fail; falling back to
@@ -53963,28 +54004,55 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #6902: `sort_keys(f)` (`skip_absent_paths`) never creates what it walks.
     let noop = yq_pathless_noop::enter(false);
     let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
-    let (resolved, created) = resolve_write_target::<S>(
-        path_expr,
-        &result,
-        !skip_absent_paths,
-        false,
-        (!skip_absent_paths).then_some(&mut alt_vivify_paths),
-    );
-    drop(noop);
-    if let Some(FilteredCreation::Created(doc)) = created {
-        return QueryResult::Owned(doc);
-    }
-    let mut paths = match resolved {
-        Ok(paths) => paths,
-        // `?` swallows only a genuine error; a halt always escapes — see the
-        // matching comment in `eval_assign` (#791).
-        Err((_, EvalEscape::Error(_))) if optional => return QueryResult::None,
-        Err((_, escape)) => return escape.into(),
+    let mut pre_seq_noop_snapshot: Option<OwnedValue> = None;
+    let used_sequential =
+        S::TAG == EvalTag::Yq && !skip_absent_paths && yq_path_needs_sequential_carry(path_expr);
+    let mut paths = if used_sequential {
+        pre_seq_noop_snapshot = yq_may_have_noop_write_target(path_expr).then(|| result.clone());
+        let seq = match yq_resolve_sequential_assign::<S>(
+            path_expr,
+            &result,
+            ScalarNoop::from(scalar_slice_noop),
+            false,
+        ) {
+            Ok(seq) => seq,
+            Err(EvalEscape::Error(_)) if optional => {
+                drop(noop);
+                return QueryResult::None;
+            }
+            Err(escape) => {
+                drop(noop);
+                return escape.into();
+            }
+        };
+        drop(noop);
+        result = seq.doc;
+        seq.paths
+    } else {
+        let (resolved, created) = resolve_write_target::<S>(
+            path_expr,
+            &result,
+            !skip_absent_paths,
+            false,
+            (!skip_absent_paths).then_some(&mut alt_vivify_paths),
+        );
+        drop(noop);
+        if let Some(FilteredCreation::Created(doc)) = created {
+            return QueryResult::Owned(doc);
+        }
+        match resolved {
+            Ok(paths) => paths,
+            // `?` swallows only a genuine error; a halt always escapes — see the
+            // matching comment in `eval_assign` (#791).
+            Err((_, EvalEscape::Error(_))) if optional => return QueryResult::None,
+            Err((_, escape)) => return escape.into(),
+        }
     };
     // #8934: when a `|=` path navigated through a missing step before a `select(...)` dropped
     // every target (e.g. `(.c.missing | parent | select(length == 2)) |= 5`), yq still vivifies
     // the missing steps it walked.
     if S::TAG == EvalTag::Yq
+        && !used_sequential
         && !skip_absent_paths
         && paths.is_empty()
         && !yq_may_have_noop_write_target(path_expr)
@@ -54112,7 +54180,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // document, snapshot `result` for `run_yq_noop_target_update_filter` so inner `$v` bindings
     // still see the pre-vivify document, and vivify them in source order alongside any live
     // targets so key insertion order and out-of-range errors match yq.
-    let pre_noop_doc = if S::TAG == EvalTag::Yq && !alt_vivify_paths.is_empty() {
+    let pre_noop_doc = if let Some(snapshot) = pre_seq_noop_snapshot {
+        Some(snapshot)
+    } else if S::TAG == EvalTag::Yq && !alt_vivify_paths.is_empty() {
         redirect_yq_vivify_paths(&mut alt_vivify_paths, &result);
         if int_mapping_keys::has_scope() {
             for vp in &alt_vivify_paths {
@@ -55125,13 +55195,78 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     path_expr: &Expr,
     value_expr: &Expr,
     input: &StandardJson<'a, W>,
-    resolved: Option<(OwnedValue, Vec<Expr>)>,
+    resolved: Option<YqNoopResolved>,
     optional: bool,
     scalar_slice_noop: ScalarNoop,
     plain_assign: bool,
 ) -> Result<Option<YqAssignTargets>, QueryResult<'a, W>> {
     if S::TAG != EvalTag::Yq {
         return Ok(None);
+    }
+    let resolved = match resolved {
+        Some(YqNoopResolved::Prepared { pristine, seq }) => {
+            let rhs_reads_doc = !matches!(
+                super::eval_generic::strip_parens(value_expr),
+                Expr::Literal(_)
+            );
+            let original = (yq_detach_safe(path_expr) && detached_targets::may_nest(&seq.paths))
+                .then_some(pristine);
+            return Ok(Some(YqAssignTargets {
+                doc: seq.doc,
+                paths: seq.paths,
+                created: rhs_reads_doc && seq.changed,
+                original,
+                pre_vivify: None,
+            }));
+        }
+        Some(YqNoopResolved::Paths(pristine, paths)) => Some((pristine, paths)),
+        None => None,
+    };
+    if resolved.is_none() && yq_path_needs_sequential_carry(path_expr) {
+        let pristine = match to_owned::<S, _>(input) {
+            Ok(pristine) => pristine,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        };
+        let seq = match yq_resolve_sequential_assign::<S>(
+            path_expr,
+            &pristine,
+            scalar_slice_noop,
+            plain_assign,
+        ) {
+            Ok(seq) => seq,
+            Err(EvalEscape::Error(_)) if optional => return Err(QueryResult::None),
+            Err(escape) => return Err(escape.into()),
+        };
+        let write_target = if plain_assign {
+            YqWriteTarget::PlainAssign
+        } else {
+            YqWriteTarget::Update
+        };
+        if seq.paths.is_empty()
+            && !seq.changed
+            && yq_var_write_has_no_targets(path_expr, &pristine, write_target)
+        {
+            return Err(QueryResult::Owned(pristine));
+        }
+        let rhs_reads_doc = !matches!(
+            super::eval_generic::strip_parens(value_expr),
+            Expr::Literal(_)
+        );
+        let need_original = yq_detach_safe(path_expr) && detached_targets::may_nest(&seq.paths);
+        let need_pre_vivify = seq.changed && yq_may_have_noop_write_target(path_expr);
+        let (original, pre_vivify) = match (need_original, need_pre_vivify) {
+            (true, true) => (Some(pristine.clone()), Some(pristine)),
+            (true, false) => (Some(pristine), None),
+            (false, true) => (None, Some(pristine)),
+            (false, false) => (None, None),
+        };
+        return Ok(Some(YqAssignTargets {
+            doc: seq.doc,
+            paths: seq.paths,
+            created: rhs_reads_doc && seq.changed,
+            original,
+            pre_vivify,
+        }));
     }
     // Same `optional` policy, in the same order, as `eval_assign`'s own
     // jq-mode arm: a non-decode-failure `to_owned` error and a path
@@ -55290,26 +55425,875 @@ fn yq_reread_path_reachable<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> 
     walk::<S>(doc, &steps)
 }
 
+/// Whether `expr` contains a comma or `//` whose later branch can observe auto-creations or array
+/// paddings performed by an earlier branch in yq write-target mode (#8973).
+/// Purely static commas (`(.a, .b)`, `(.a.b, .c[0])`, `(.a[], .b[])`) and single-branch paths
+/// return `false` so the hot path pays zero extra cost.
+pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
+    fn has_dynamic(expr: &Expr) -> bool {
+        if is_yq_built_collection_head_member(expr) {
+            return false;
+        }
+        match expr {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::Slice { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_)
+            | Expr::TrackedVar(_)
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Error(_)
+            | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::Empty) => false,
+            Expr::As { expr, var, body }
+                if var_reaches_path_position(body, var)
+                    && !has_dynamic(expr)
+                    && !has_dynamic(body) =>
+            {
+                false
+            }
+            Expr::Paren(inner) | Expr::Optional(inner) => has_dynamic(inner),
+            Expr::Pipe(stages) => stages.iter().any(has_dynamic),
+            Expr::Comma(branches) => branches.iter().any(has_dynamic),
+            _ => true,
+        }
+    }
+    fn walk(expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner),
+            Expr::Pipe(stages) => stages.iter().any(walk),
+            Expr::Comma(branches) => {
+                (branches.len() > 1 && branches[1..].iter().any(has_dynamic))
+                    || branches.iter().any(walk)
+            }
+            Expr::Alternative(left, right) => has_dynamic(right) || walk(left) || walk(right),
+            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => walk(target),
+            Expr::As { var, body, .. } => {
+                (crate::jq::parser::is_yq_key_context_var(var)
+                    || !var_reaches_path_position(body, var))
+                    && walk(body)
+            }
+            _ => false,
+        }
+    }
+    walk(expr)
+}
+
+#[derive(Clone, Copy)]
+enum YqSeqReread {
+    /// Pass 1 of `=` or single pass of `|=` / compound assignment: auto-create everything.
+    Create,
+    /// Pass 2 of `=` (#8466, #8973): require every resolved target and `//` vivify path to stay
+    /// reachable in yq's read-only second pass before vivifying it into the Pass 2 scratch copy.
+    ReadOnlyCheck,
+}
+
+#[derive(Clone, Copy)]
+struct YqSeqResolveCfg {
+    write_target: YqWriteTarget,
+    scalar_slice_noop: ScalarNoop,
+    mode: YqSeqReread,
+}
+
+enum YqSeqError {
+    Escape(EvalEscape),
+    Unreachable,
+}
+
+struct YqSeqResolved {
+    doc: OwnedValue,
+    paths: Vec<Expr>,
+    changed: bool,
+}
+
+fn prepend_prefix_path(prefix: &[Expr], rel: Expr) -> Expr {
+    if prefix.is_empty() {
+        return rel;
+    }
+    let mut steps = vec_with_capacity(prefix.len() + 2);
+    steps.extend(prefix.iter().cloned());
+    push_path_components(&mut steps, &rel);
+    flatten_components(steps)
+}
+
+fn navigate_prefix_value<'v, S: EvalSemantics>(
+    doc: &'v OwnedValue,
+    prefix: &[Expr],
+) -> Option<&'v OwnedValue> {
+    let mut cur = doc;
+    for step in prefix {
+        match unwrap_path_component(step).0 {
+            Expr::Identity => {}
+            Expr::Field(name) => match cur {
+                OwnedValue::Object(map) => cur = map.get(name.as_str())?,
+                OwnedValue::Array(items) => {
+                    let idx = yq_field_name_as_index::<S>(name)?;
+                    let at = array_slot(items.len(), idx)?;
+                    cur = items.get(at)?;
+                }
+                _ => return None,
+            },
+            Expr::Index { idx, key } => match cur {
+                OwnedValue::Array(items) if key.is_none() => {
+                    let at = array_slot(items.len(), *idx)?;
+                    cur = items.get(at)?;
+                }
+                OwnedValue::Object(map) => {
+                    let component = index_component_value(*idx, key.as_ref());
+                    let text = yq_scalar_text::<S>(&component)?;
+                    let key_str: &str = &text;
+                    cur = map.get(key_str)?;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn yq_path_value_is_truthy<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> bool {
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    if let Some(val) = navigate_prefix_value::<S>(doc, &steps) {
+        return val.is_truthy();
+    }
+    // STYLE-0012: fallback only when `path` contains a non-static step (`Iterate`/`Slice`) that
+    // `navigate_prefix_value` cannot walk directly; a non-indexable scalar yields no truthy node.
+    eval_owned_multi::<S>(path, doc).is_ok_and(|vals| vals.iter().any(OwnedValue::is_truthy))
+}
+
+fn yq_pre_select_prefix(expr: &Expr) -> Option<Expr> {
+    fn flatten<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match e {
+            Expr::Paren(inner) => flatten(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|s| flatten(s, out)),
+            other => out.push(other),
+        }
+    }
+    let mut stages = Vec::new();
+    flatten(expr, &mut stages);
+    let split = stages
+        .iter()
+        .position(|s| matches!(**s, Expr::Builtin(Builtin::Select(_))))?;
+    if split == 0 {
+        return None;
+    }
+    let prefix_stages: Vec<Expr> = stages[..split].iter().copied().cloned().collect();
+    Some(flatten_components(prefix_stages))
+}
+
+fn yq_is_simple_nav_or_index(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_is_simple_nav_or_index(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_is_simple_nav_or_index),
+        Expr::IndexExpr { target, .. } => yq_is_simple_nav_or_index(target),
+        _ => false,
+    }
+}
+
+/// Whether `expr` reads ancestor/position metadata (`parent`, `parent(n)`, `path`, `key`) that
+/// cannot be evaluated on a detached subtree sliced out from under a non-empty pipe prefix (#8973).
+fn yq_expr_reads_ancestors_or_position(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Parent | Builtin::ParentN(_) | Builtin::PathNoArg | Builtin::Key
+            )
+        )
+    })
+}
+
+/// Expand a resolved path into concrete static step sequences (`Field`/`Index`) over `doc`,
+/// expanding any `Expr::Iterate` step into concrete array indices or object keys (#8973).
+/// Returns `false` if `path` contains an unexpandable step (such as `Slice`).
+fn expand_static_prefixes<S: EvalSemantics>(
+    doc: &OwnedValue,
+    path: &Expr,
+    out: &mut Vec<Vec<Expr>>,
+) -> bool {
+    fn walk<S: EvalSemantics>(
+        cur: &OwnedValue,
+        steps: &[Expr],
+        acc: &mut Vec<Expr>,
+        out: &mut Vec<Vec<Expr>>,
+    ) -> bool {
+        let Some((step, rest)) = steps.split_first() else {
+            out.push(acc.clone());
+            return true;
+        };
+        match unwrap_path_component(step).0 {
+            Expr::Identity => walk::<S>(cur, rest, acc, out),
+            Expr::Field(name) => {
+                let next = match cur {
+                    OwnedValue::Object(map) => map.get(name.as_str()).unwrap_or(NULL_VALUE),
+                    OwnedValue::Array(items) => yq_field_name_as_index::<S>(name)
+                        .and_then(|idx| array_slot(items.len(), idx))
+                        .and_then(|at| items.get(at))
+                        .unwrap_or(NULL_VALUE),
+                    _ => NULL_VALUE,
+                };
+                acc.push(step.clone());
+                let ok = walk::<S>(next, rest, acc, out);
+                acc.pop();
+                ok
+            }
+            Expr::Index { idx, key } => {
+                let next = match cur {
+                    OwnedValue::Array(items) if key.is_none() => array_slot(items.len(), *idx)
+                        .and_then(|at| items.get(at))
+                        .unwrap_or(NULL_VALUE),
+                    OwnedValue::Object(map) => {
+                        let component = index_component_value(*idx, key.as_ref());
+                        yq_scalar_text::<S>(&component)
+                            .and_then(|t| map.get(&*t))
+                            .unwrap_or(NULL_VALUE)
+                    }
+                    _ => NULL_VALUE,
+                };
+                acc.push(step.clone());
+                let ok = walk::<S>(next, rest, acc, out);
+                acc.pop();
+                ok
+            }
+            Expr::Iterate => match cur {
+                OwnedValue::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        let Ok(idx) = i64::try_from(i) else {
+                            return false;
+                        };
+                        acc.push(Expr::index(idx));
+                        if !walk::<S>(item, rest, acc, out) {
+                            acc.pop();
+                            return false;
+                        }
+                        acc.pop();
+                    }
+                    true
+                }
+                OwnedValue::Object(map) => {
+                    for (k, v) in map {
+                        acc.push(Expr::Field(k.to_owned()));
+                        if !walk::<S>(v, rest, acc, out) {
+                            acc.pop();
+                            return false;
+                        }
+                        acc.pop();
+                    }
+                    true
+                }
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    let mut acc = vec_with_capacity(steps.len());
+    walk::<S>(doc, &steps, &mut acc, out)
+}
+
+fn yq_vivify_sequential_paths<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    paths: &mut Vec<Expr>,
+    alt_vivify_paths: &mut Vec<YqVivifyPath>,
+    cfg: YqSeqResolveCfg,
+) -> Result<(), YqSeqError> {
+    alias_identity::redirect_paths(paths, doc, alias_identity::Redirect::THROUGH);
+    redirect_yq_vivify_paths(alt_vivify_paths, doc);
+    if matches!(cfg.mode, YqSeqReread::ReadOnlyCheck)
+        && (!paths
+            .iter()
+            .all(|path| yq_reread_path_reachable::<S>(doc, path))
+            || !alt_vivify_paths
+                .iter()
+                .all(|vp| yq_reread_path_reachable::<S>(doc, &vp.path)))
+    {
+        return Err(YqSeqError::Unreachable);
+    }
+    if S::TAG == EvalTag::Yq
+        && matches!(cfg.mode, YqSeqReread::Create)
+        && int_mapping_keys::has_scope()
+    {
+        for vp in &*alt_vivify_paths {
+            int_mapping_keys::note_created_int_keys(doc, &vp.path);
+        }
+        for path in &*paths {
+            int_mapping_keys::note_created_int_keys(doc, path);
+        }
+    }
+    if !paths.is_empty() || !alt_vivify_paths.is_empty() {
+        let pre = alias_identity::active().then(|| doc.clone());
+        vivify_yq_assign_paths::<S>(doc, paths, alt_vivify_paths, cfg.scalar_slice_noop)
+            .map_err(YqSeqError::Escape)?;
+        if let Some(pre) = &pre {
+            alias_identity::mirror_after_write(pre, doc);
+        }
+    }
+    Ok(())
+}
+
+fn yq_resolve_sequential_leaf<S: EvalSemantics>(
+    expr: &Expr,
+    doc: &mut OwnedValue,
+    prefixes: &[Vec<Expr>],
+    cfg: YqSeqResolveCfg,
+    out_paths: &mut Vec<Expr>,
+) -> Result<(), YqSeqError> {
+    if prefixes.len() > 1 && yq_is_simple_nav_or_index(expr) {
+        let sub_doc = if prefixes[0].is_empty() {
+            &*doc
+        } else {
+            navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+        };
+        let mut rel_alt: Vec<YqVivifyPath> = Vec::new();
+        let rel_paths = resolve_dynamic_indexes_with::<S>(
+            expr,
+            sub_doc,
+            false,
+            cfg.write_target,
+            Some(&mut rel_alt),
+        )
+        .map_err(|(_, esc)| YqSeqError::Escape(esc))?;
+        for pfx in prefixes {
+            let mut paths: Vec<Expr> = rel_paths
+                .iter()
+                .map(|p| prepend_prefix_path(pfx, p.clone()))
+                .collect();
+            let mut alt_vivify: Vec<YqVivifyPath> = rel_alt
+                .iter()
+                .map(|vp| YqVivifyPath {
+                    before_path_idx: vp.before_path_idx,
+                    path: prepend_prefix_path(pfx, vp.path.clone()),
+                })
+                .collect();
+            yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut alt_vivify, cfg)?;
+            out_paths.extend(paths);
+        }
+        return Ok(());
+    }
+    let reads_ancestors = yq_expr_reads_ancestors_or_position(expr);
+    for pfx in prefixes {
+        let resolve_at_root = !pfx.is_empty() && reads_ancestors;
+        let full_expr_owned;
+        let (target_expr, sub_doc, prepend_pfx): (&Expr, &OwnedValue, &[Expr]) = if resolve_at_root
+        {
+            full_expr_owned =
+                Expr::Pipe(vec![flatten_components(pfx.clone()), expr.clone()].into());
+            (&full_expr_owned, &*doc, &[])
+        } else if pfx.is_empty() {
+            (expr, &*doc, &[])
+        } else {
+            (
+                expr,
+                navigate_prefix_value::<S>(doc, pfx).unwrap_or(NULL_VALUE),
+                pfx.as_slice(),
+            )
+        };
+        let mut rel_alt: Vec<YqVivifyPath> = Vec::new();
+        let rel_paths = resolve_dynamic_indexes_with::<S>(
+            target_expr,
+            sub_doc,
+            false,
+            cfg.write_target,
+            Some(&mut rel_alt),
+        )
+        .map_err(|(_, esc)| YqSeqError::Escape(esc))?;
+        if rel_paths.is_empty()
+            && rel_alt.is_empty()
+            && !super::eval_generic::has_an_effect(target_expr)
+        {
+            if let Some(pre_select) = yq_pre_select_prefix(target_expr) {
+                let mut pre_alt: Vec<YqVivifyPath> = Vec::new();
+                // STYLE-0012: pre-select vivification is best-effort for a dropped branch; if
+                // resolving the prefix fails, the branch already resolved cleanly to zero targets.
+                if let Ok(pre_rel) = resolve_dynamic_indexes_with::<S>(
+                    &pre_select,
+                    sub_doc,
+                    false,
+                    cfg.write_target,
+                    Some(&mut pre_alt),
+                ) {
+                    let mut pre_paths: Vec<Expr> = pre_rel
+                        .into_iter()
+                        .map(|p| prepend_prefix_path(prepend_pfx, p))
+                        .collect();
+                    let mut pre_vivify: Vec<YqVivifyPath> = pre_alt
+                        .into_iter()
+                        .map(|mut vp| {
+                            vp.path = prepend_prefix_path(prepend_pfx, vp.path);
+                            vp
+                        })
+                        .collect();
+                    alias_identity::redirect_paths(
+                        &mut pre_paths,
+                        doc,
+                        alias_identity::Redirect::THROUGH,
+                    );
+                    redirect_yq_vivify_paths(&mut pre_vivify, doc);
+                    if matches!(cfg.mode, YqSeqReread::ReadOnlyCheck) {
+                        pre_paths.retain(|p| yq_reread_path_reachable::<S>(doc, p));
+                        pre_vivify.retain(|vp| yq_reread_path_reachable::<S>(doc, &vp.path));
+                    }
+                    if S::TAG == EvalTag::Yq
+                        && matches!(cfg.mode, YqSeqReread::Create)
+                        && int_mapping_keys::has_scope()
+                    {
+                        for vp in &pre_vivify {
+                            int_mapping_keys::note_created_int_keys(doc, &vp.path);
+                        }
+                        for path in &pre_paths {
+                            int_mapping_keys::note_created_int_keys(doc, path);
+                        }
+                    }
+                    if !pre_paths.is_empty() || !pre_vivify.is_empty() {
+                        let pre = alias_identity::active().then(|| doc.clone());
+                        vivify_yq_assign_paths::<S>(
+                            doc,
+                            &pre_paths,
+                            &pre_vivify,
+                            cfg.scalar_slice_noop,
+                        )
+                        .map_err(YqSeqError::Escape)?;
+                        if let Some(pre) = &pre {
+                            alias_identity::mirror_after_write(pre, doc);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut paths: Vec<Expr> = rel_paths
+            .into_iter()
+            .map(|p| prepend_prefix_path(prepend_pfx, p))
+            .collect();
+        let mut alt_vivify: Vec<YqVivifyPath> = rel_alt
+            .into_iter()
+            .map(|mut vp| {
+                vp.path = prepend_prefix_path(prepend_pfx, vp.path);
+                vp
+            })
+            .collect();
+        yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut alt_vivify, cfg)?;
+        out_paths.extend(paths);
+    }
+    Ok(())
+}
+
+/// Reverse [`crate::jq::parser::yq_first_node_key`]'s synthetic `%key context` wrapper
+/// (`$var | K` -> `K`) when sequential pipe-comma resolution already evaluates each branch's key
+/// directly against `prefixes[0]` (#8973).
+fn yq_strip_key_context_var(expr: &Expr, var: &str) -> Expr {
+    match expr {
+        Expr::Pipe(stages) if matches!(stages.first(), Some(Expr::Var(name)) if name == var) => {
+            let rest: Vec<Expr> = stages[1..]
+                .iter()
+                .map(|s| yq_strip_key_context_var(s, var))
+                .collect();
+            flatten_components(rest)
+        }
+        other => map_subexprs(other, &mut |e| yq_strip_key_context_var(e, var)),
+    }
+}
+
+/// Resolve `target[key]` (or `target[key]?` when `optional` is `true`) sequentially when `target`
+/// carries mutations across comma / `//` branches (#8973). `target` and `key` are evaluated
+/// without optional error suppression so explicit `error(...)` in `key` and out-of-range negative
+/// index errors still propagate as in yq v4.53.3.
+fn yq_resolve_sequential_index_expr<S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    optional: bool,
+    doc: &mut OwnedValue,
+    prefixes: &[Vec<Expr>],
+    cfg: YqSeqResolveCfg,
+    out_paths: &mut Vec<Expr>,
+) -> Result<(), YqSeqError> {
+    let mut mid_paths = Vec::new();
+    yq_resolve_sequential_expr::<S>(target, doc, prefixes, cfg, &mut mid_paths)?;
+    if mid_paths.is_empty() {
+        return Ok(());
+    }
+    let closed_key = if key.is_yq_wildcard_key() {
+        key.clone()
+    } else {
+        let key_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+            &*doc
+        } else {
+            navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+        };
+        let (key_vals, escape) = {
+            let _ro = yq_read_only_context::enter();
+            eval_owned_multi_keep_partial::<S>(key, key_input)
+        };
+        if let Some(esc) = escape {
+            return Err(YqSeqError::Escape(esc));
+        }
+        match key_vals.len() {
+            0 => Expr::Builtin(Builtin::Empty),
+            1 => owned_to_expr(&key_vals[0]),
+            _ => Expr::Comma(key_vals.iter().map(owned_to_expr).collect()),
+        }
+    };
+    let root_prefix = [Vec::new()];
+    for mp in mid_paths {
+        let indexed = Expr::IndexExpr {
+            target: Box::new(mp),
+            key: Box::new(closed_key.clone()),
+        };
+        let indexed = if optional {
+            Expr::Optional(Box::new(indexed))
+        } else {
+            indexed
+        };
+        yq_resolve_sequential_leaf::<S>(&indexed, doc, &root_prefix, cfg, out_paths)?;
+    }
+    Ok(())
+}
+
+/// Resolve `expr` sequentially in yq write-target mode (#8973), carrying each comma / `//`
+/// branch's auto-creations and array paddings into `doc` before evaluating the next branch.
+fn yq_resolve_sequential_expr<S: EvalSemantics>(
+    expr: &Expr,
+    doc: &mut OwnedValue,
+    prefixes: &[Vec<Expr>],
+    cfg: YqSeqResolveCfg,
+    out_paths: &mut Vec<Expr>,
+) -> Result<(), YqSeqError> {
+    if !yq_path_needs_sequential_carry(expr) {
+        return yq_resolve_sequential_leaf::<S>(expr, doc, prefixes, cfg, out_paths);
+    }
+    match expr {
+        Expr::Paren(inner) => yq_resolve_sequential_expr::<S>(inner, doc, prefixes, cfg, out_paths),
+        Expr::Optional(inner) => match inner.as_ref() {
+            Expr::IndexExpr { target, key } => yq_resolve_sequential_index_expr::<S>(
+                target, key, true, doc, prefixes, cfg, out_paths,
+            ),
+            _ => match yq_resolve_sequential_expr::<S>(inner, doc, prefixes, cfg, out_paths) {
+                Ok(()) => Ok(()),
+                Err(YqSeqError::Escape(EvalEscape::Error(e))) if !e.is_uncatchable() => Ok(()),
+                Err(other) => Err(other),
+            },
+        },
+        Expr::Comma(branches) => {
+            for branch in branches {
+                yq_resolve_sequential_expr::<S>(branch, doc, prefixes, cfg, out_paths)?;
+            }
+            Ok(())
+        }
+        Expr::Alternative(left, right) => {
+            if is_yq_built_collection_head_member(left) {
+                return yq_resolve_sequential_leaf::<S>(expr, doc, prefixes, cfg, out_paths);
+            }
+            let mut left_paths = Vec::new();
+            yq_resolve_sequential_expr::<S>(left, doc, prefixes, cfg, &mut left_paths)?;
+            if left_paths.is_empty() {
+                // Distinguish zero-output `left` (`select(false)`) from a non-path/untracked
+                // value (`1`, `$y.x`): a truthy non-path value suppresses `right` as in yq.
+                let falsy_runs = if super::eval_generic::has_an_effect(left) {
+                    1
+                } else {
+                    let left_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+                        &*doc
+                    } else {
+                        navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+                    };
+                    let (vals, _) = {
+                        let _ro = matches!(cfg.mode, YqSeqReread::ReadOnlyCheck)
+                            .then(yq_read_only_context::enter);
+                        eval_owned_multi_keep_partial::<S>(left, left_input)
+                    };
+                    if vals.is_empty() {
+                        1
+                    } else {
+                        vals.iter().filter(|v| !v.is_truthy()).count()
+                    }
+                };
+                for _ in 0..falsy_runs {
+                    yq_resolve_sequential_expr::<S>(right, doc, prefixes, cfg, out_paths)?;
+                }
+                return Ok(());
+            }
+            for lpath in left_paths {
+                if yq_path_value_is_truthy::<S>(doc, &lpath) {
+                    out_paths.push(lpath);
+                } else {
+                    let mut right_paths = Vec::new();
+                    yq_resolve_sequential_expr::<S>(right, doc, prefixes, cfg, &mut right_paths)?;
+                    if right_paths.is_empty() {
+                        // Keep `lpath` only when `right` yielded zero nodes (`select(false)`),
+                        // never when `right` yielded an untracked/`yq_var_noop` value (`1`, `$y.b`).
+                        let right_yielded = if super::eval_generic::has_an_effect(right) {
+                            false
+                        } else {
+                            let right_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+                                &*doc
+                            } else {
+                                navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+                            };
+                            let (vals, _) = eval_owned_multi_keep_partial::<S>(right, right_input);
+                            !vals.is_empty()
+                        };
+                        if !right_yielded {
+                            out_paths.push(lpath);
+                        }
+                    } else {
+                        out_paths.extend(right_paths);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Pipe(stages) => {
+            fn push_pipe_stages<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+                match e {
+                    Expr::Paren(inner) => push_pipe_stages(inner, out),
+                    Expr::Pipe(inner) => inner.iter().for_each(|s| push_pipe_stages(s, out)),
+                    other => out.push(other),
+                }
+            }
+            let mut flat: Vec<&Expr> = Vec::new();
+            for s in stages {
+                push_pipe_stages(s, &mut flat);
+            }
+            let Some(split) = flat.iter().position(|s| yq_path_needs_sequential_carry(s)) else {
+                return yq_resolve_sequential_leaf::<S>(expr, doc, prefixes, cfg, out_paths);
+            };
+            if split > 0 {
+                let head_expr =
+                    flatten_components(flat[..split].iter().copied().cloned().collect());
+                let mut head_paths = Vec::new();
+                yq_resolve_sequential_leaf::<S>(&head_expr, doc, prefixes, cfg, &mut head_paths)?;
+                if head_paths.is_empty() {
+                    return Ok(());
+                }
+                let tail_expr =
+                    flatten_components(flat[split..].iter().copied().cloned().collect());
+                let mut next_prefixes: Vec<Vec<Expr>> = vec_with_capacity(head_paths.len());
+                let mut all_expanded = true;
+                for hp in &head_paths {
+                    if !expand_static_prefixes::<S>(doc, hp, &mut next_prefixes) {
+                        all_expanded = false;
+                        break;
+                    }
+                }
+                if all_expanded
+                    && (!next_prefixes.is_empty() || yq_assign_path_is_tracked(&tail_expr))
+                {
+                    if next_prefixes.is_empty() {
+                        return Ok(());
+                    }
+                    yq_resolve_sequential_expr::<S>(&tail_expr, doc, &next_prefixes, cfg, out_paths)
+                } else {
+                    let root_prefix = [Vec::new()];
+                    for hp in head_paths {
+                        let combined = Expr::Pipe(vec![hp, tail_expr.clone()].into());
+                        yq_resolve_sequential_leaf::<S>(
+                            &combined,
+                            doc,
+                            &root_prefix,
+                            cfg,
+                            out_paths,
+                        )?;
+                    }
+                    Ok(())
+                }
+            } else if flat.len() == 1 {
+                yq_resolve_sequential_expr::<S>(flat[0], doc, prefixes, cfg, out_paths)
+            } else {
+                let mut mid_paths = Vec::new();
+                yq_resolve_sequential_expr::<S>(flat[0], doc, prefixes, cfg, &mut mid_paths)?;
+                if mid_paths.is_empty() {
+                    return Ok(());
+                }
+                let tail_expr = flatten_components(flat[1..].iter().copied().cloned().collect());
+                let root_prefix = [Vec::new()];
+                for mp in mid_paths {
+                    let mut expanded: Vec<Vec<Expr>> = Vec::new();
+                    if expand_static_prefixes::<S>(doc, &mp, &mut expanded) {
+                        if !expanded.is_empty() {
+                            yq_resolve_sequential_expr::<S>(
+                                &tail_expr, doc, &expanded, cfg, out_paths,
+                            )?;
+                        }
+                    } else {
+                        let combined = Expr::Pipe(vec![mp, tail_expr.clone()].into());
+                        yq_resolve_sequential_leaf::<S>(
+                            &combined,
+                            doc,
+                            &root_prefix,
+                            cfg,
+                            out_paths,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        Expr::IndexExpr { target, key } => {
+            yq_resolve_sequential_index_expr::<S>(target, key, false, doc, prefixes, cfg, out_paths)
+        }
+        Expr::As { var, body, .. } if crate::jq::parser::is_yq_key_context_var(var) => {
+            let stripped = yq_strip_key_context_var(body, var);
+            yq_resolve_sequential_expr::<S>(&stripped, doc, prefixes, cfg, out_paths)
+        }
+        Expr::As {
+            expr: bind_expr,
+            var,
+            body,
+        } if !var_reaches_path_position(body, var) => {
+            let bind_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+                &*doc
+            } else {
+                navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+            };
+            let (bound_vals, escape) = {
+                let _ro = yq_as_source_scope::<S>();
+                eval_owned_multi_keep_partial::<S>(bind_expr, bind_input)
+            };
+            if let Some(esc) = escape {
+                return Err(YqSeqError::Escape(esc));
+            }
+            if bound_vals.is_empty() {
+                return yq_resolve_sequential_expr::<S>(body, doc, prefixes, cfg, out_paths);
+            }
+            for bound in &bound_vals {
+                let substituted = substitute_var(body, var, bound);
+                yq_resolve_sequential_expr::<S>(&substituted, doc, prefixes, cfg, out_paths)?;
+            }
+            Ok(())
+        }
+        _ => yq_resolve_sequential_leaf::<S>(expr, doc, prefixes, cfg, out_paths),
+    }
+}
+
+/// Run Pass 1 (and Pass 2 for plain `=` when Pass 1 mutated `doc` and Pass 2 stays reachable)
+/// sequentially across comma / `//` branches (#8973), preserving ADR-0018 rule 4(b) whenever
+/// Pass 2 would miss a mapping key, drop a branch, or raise.
+fn yq_resolve_sequential_assign<S: EvalSemantics>(
+    path_expr: &Expr,
+    pristine: &OwnedValue,
+    scalar_slice_noop: ScalarNoop,
+    plain_assign: bool,
+) -> Result<YqSeqResolved, EvalEscape> {
+    let write_target = if plain_assign {
+        YqWriteTarget::PlainAssign
+    } else {
+        YqWriteTarget::Update
+    };
+    let mut doc = pristine.clone();
+    let mut paths = Vec::new();
+    let root_prefix = [Vec::new()];
+    let pass1_cfg = YqSeqResolveCfg {
+        write_target,
+        scalar_slice_noop,
+        mode: YqSeqReread::Create,
+    };
+    if let Err(err) =
+        yq_resolve_sequential_expr::<S>(path_expr, &mut doc, &root_prefix, pass1_cfg, &mut paths)
+    {
+        return match err {
+            YqSeqError::Escape(esc) => Err(esc),
+            YqSeqError::Unreachable => unreachable!("Create mode never returns Unreachable"), // patchcov: coverage tolerate-line reason="unreachable: YqSeqReread::Create never produces YqSeqError::Unreachable (#8973)"
+        };
+    }
+    let mut changed = doc != *pristine;
+    if plain_assign
+        && changed
+        && !yq_assign_reread_done::active()
+        && !super::eval_generic::has_an_effect(path_expr)
+    {
+        let mut doc2 = doc.clone();
+        let mut paths2 = Vec::new();
+        let pass2_cfg = YqSeqResolveCfg {
+            write_target: YqWriteTarget::PlainAssign,
+            scalar_slice_noop,
+            mode: YqSeqReread::ReadOnlyCheck,
+        };
+        if yq_resolve_sequential_expr::<S>(
+            path_expr,
+            &mut doc2,
+            &root_prefix,
+            pass2_cfg,
+            &mut paths2,
+        )
+        .is_ok()
+            && paths2.len() >= paths.len()
+        {
+            doc = doc2;
+            paths = paths2;
+            changed = doc != *pristine;
+        }
+    }
+    Ok(YqSeqResolved {
+        doc,
+        paths,
+        changed,
+    })
+}
+
 /// Number of concrete write targets `path_expr` resolves to on `doc` during Pass 1 of a top-level
-/// `--eval-all` plain assignment (#8466), so Pass 2 can reject a shrinking target set that would
-/// silently discard part of the write (ADR-0018 rule 4(b)).
+/// `--eval-all` plain assignment (#8466, #8973), so Pass 2 can reject a shrinking target set that
+/// would silently discard part of the write (ADR-0018 rule 4(b)).
 pub(crate) fn yq_reread_pass1_path_count<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
 ) -> Option<usize> {
+    if yq_path_needs_sequential_carry(path_expr) {
+        let mut scratch = doc.clone();
+        let mut paths = Vec::new();
+        let root_prefix = [Vec::new()];
+        let cfg = YqSeqResolveCfg {
+            write_target: YqWriteTarget::PlainAssign,
+            scalar_slice_noop: ScalarNoop::On,
+            mode: YqSeqReread::Create,
+        };
+        return yq_resolve_sequential_expr::<S>(
+            path_expr,
+            &mut scratch,
+            &root_prefix,
+            cfg,
+            &mut paths,
+        )
+        .ok()
+        .map(|()| paths.len());
+    }
     resolve_dynamic_indexes_with::<S>(path_expr, doc, false, YqWriteTarget::PlainAssign, None)
         .ok()
         .map(|paths| paths.len())
 }
 
 /// Whether `path_expr` (a Pass-2 `--eval-all` plain-assign target whose computed keys are already
-/// resolved) resolves on `doc` to at least `min_paths` non-empty targets (and any `//` left-side
-/// vivification paths) that all stay reachable in yq's read-only second LHS pass (#8466).
+/// resolved) resolves on `doc` to at least `min_paths` targets (and any `//` left-side
+/// vivification paths) that all stay reachable in yq's read-only second LHS pass (#8466, #8973).
 pub(crate) fn yq_reread_resolved_path_reachable<S: EvalSemantics>(
     path_expr: &Expr,
     doc: &OwnedValue,
     min_paths: usize,
 ) -> bool {
+    if yq_path_needs_sequential_carry(path_expr) {
+        let mut scratch = doc.clone();
+        let mut paths = Vec::new();
+        let root_prefix = [Vec::new()];
+        let cfg = YqSeqResolveCfg {
+            write_target: YqWriteTarget::PlainAssign,
+            scalar_slice_noop: ScalarNoop::On,
+            mode: YqSeqReread::ReadOnlyCheck,
+        };
+        return yq_resolve_sequential_expr::<S>(
+            path_expr,
+            &mut scratch,
+            &root_prefix,
+            cfg,
+            &mut paths,
+        )
+        .is_ok()
+            && paths.len() >= min_paths;
+    }
     let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
     let Ok(paths) = resolve_dynamic_indexes_with::<S>(
         path_expr,
@@ -55320,8 +56304,7 @@ pub(crate) fn yq_reread_resolved_path_reachable<S: EvalSemantics>(
     ) else {
         return false;
     };
-    !paths.is_empty()
-        && paths.len() >= min_paths
+    paths.len() >= min_paths
         && paths
             .iter()
             .all(|path| yq_reread_path_reachable::<S>(doc, path))
@@ -55408,7 +56391,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
                     alias_identity::Redirect::THROUGH,
                 );
                 redirect_yq_vivify_paths(&mut alt_vivify_paths2, &doc);
-                if !paths2.is_empty()
+                if (!paths2.is_empty() || !alt_vivify_paths2.is_empty())
                     && paths2.len() >= paths.len()
                     && paths2
                         .iter()
@@ -55464,6 +56447,19 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
 ) -> Result<Option<OwnedValue>, EvalEscape> {
     if S::TAG != EvalTag::Yq {
         return Ok(None);
+    }
+    if yq_path_needs_sequential_carry(path_expr) {
+        let seq = yq_resolve_sequential_assign::<S>(
+            path_expr,
+            input,
+            ScalarNoop::from(scalar_slice_noop),
+            plain_assign,
+        )?;
+        let rhs_reads_doc = !matches!(
+            super::eval_generic::strip_parens(value_expr),
+            Expr::Literal(_)
+        );
+        return Ok((rhs_reads_doc && seq.changed).then_some(seq.doc));
     }
     let write_target = if plain_assign {
         YqWriteTarget::PlainAssign
@@ -55579,7 +56575,7 @@ pub(crate) fn yq_assign_rhs_skipped<S: EvalSemantics>(
         && !super::eval_generic::has_an_effect(path_expr)
         && selects_on_values_only(path_expr)
         && matches!(
-            yq_assign_noop_check_owned::<S>(path_expr, input.clone(), true),
+            yq_assign_noop_check_owned::<S>(path_expr, input.clone(), ScalarNoop::On, true),
             Ok(YqAssignNoopCheck::Skip(_))
         )
 }
