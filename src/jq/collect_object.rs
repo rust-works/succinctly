@@ -23,7 +23,6 @@
 //! operand that may be empty here once its cross product has come out empty (#4193,
 //! #4240).
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::error::EvalError;
@@ -48,7 +47,7 @@ fn content(node: &OwnedValue) -> Vec<OwnedValue> {
         OwnedValue::Object(map) => {
             let mut flat = vec_with_capacity(map.len() * 2);
             for (key, value) in map {
-                flat.push(OwnedValue::String(String::clone(key).into()));
+                flat.push(OwnedValue::String(key.into()));
                 flat.push(value.clone());
             }
             flat

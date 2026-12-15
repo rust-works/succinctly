@@ -11,7 +11,7 @@
 //! - Mixed lazy/materialized arrays and objects
 
 #[cfg(not(test))]
-use alloc::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
 #[cfg(not(test))]
 use alloc::boxed::Box;
 #[cfg(not(test))]
@@ -560,7 +560,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
             ),
             JqValue::Object(obj) => OwnedValue::Object(
                 obj.iter()
-                    .map(|(k, v)| Ok((k.clone(), v.materialize_at_depth(depth + 1)?)))
+                    .map(|(k, v)| Ok((k.to_owned(), v.materialize_at_depth(depth + 1)?)))
                     .collect::<Result<_, EvalError>>()?,
             ),
             JqValue::LazyKeysArray { fields, collapse } => {
@@ -624,7 +624,7 @@ impl<'a, W: Clone + AsRef<[u64]>> JqValue<'a, W> {
             ),
             JqValue::Object(obj) => OwnedValue::Object(
                 obj.iter()
-                    .map(|(k, v)| Ok((k.clone(), v.try_materialize_at_depth(depth + 1)?)))
+                    .map(|(k, v)| Ok((k.to_owned(), v.try_materialize_at_depth(depth + 1)?)))
                     .collect::<Result<_, EvalError>>()?,
             ),
             JqValue::LazyKeysArray { fields, collapse } => {
@@ -888,7 +888,7 @@ fn lazy_keys_array_to_owned<W: Clone + AsRef<[u64]>>(
         let Some(s) = key_display_string(&key) else {
             return Err(fields.malformed_member_error());
         };
-        keys.push(OwnedValue::String(s.into_owned().into()));
+        keys.push(OwnedValue::String(s.into()));
     }
     // #1956: matches `eval_generic.rs`'s own `distinct_key_cursors_checked`/
     // `keys_are_well_formed`, which both check this via `is_malformed()`.

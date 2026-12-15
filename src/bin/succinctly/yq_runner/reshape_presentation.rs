@@ -2327,7 +2327,7 @@ fn trace_at_depth(
             let mut fields = IndexMap::new();
             let mut keys = IndexMap::new();
             for key in sorted.keys() {
-                fields.insert(key.clone(), tree.field(key).clone());
+                fields.insert(key.to_owned(), tree.field(key).clone());
                 if let Some(meta) = KeyMeta::with_shadows(
                     None,
                     false,
@@ -2339,7 +2339,7 @@ fn trace_at_depth(
                     tree.key_meta(key)
                         .map_or_else(Vec::new, |meta| meta.shadows().to_vec()),
                 ) {
-                    keys.insert(key.clone(), meta);
+                    keys.insert(key.to_owned(), meta);
                 }
             }
             Some((
@@ -2373,10 +2373,10 @@ fn trace_at_depth(
                 let mut keys = IndexMap::new();
                 for (key, item) in members {
                     let (v, t) = next(f, &(item.clone(), tree.field(key).clone()))?;
-                    values.insert(key.clone(), v);
-                    fields.insert(key.clone(), t);
+                    values.insert(key.to_owned(), v);
+                    fields.insert(key.to_owned(), t);
                     if let Some(meta) = tree.key_meta(key) {
-                        keys.insert(key.clone(), meta.clone());
+                        keys.insert(key.to_owned(), meta.clone());
                     }
                 }
                 Some((
@@ -2637,7 +2637,7 @@ fn pivot_pair(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComme
             for key in columns.keys() {
                 // The key is a new string node, so one that reads as another type stays quoted.
                 if let Some(meta) = KeyMeta::new(None, false, KEY_STYLE_STRING) {
-                    keys.insert(key.clone(), meta);
+                    keys.insert(key.to_owned(), meta);
                 }
                 let cells = rows
                     .iter()
@@ -2647,7 +2647,7 @@ fn pivot_pair(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComme
                         cell(row, &|t| t.field(key).clone(), present)
                     })
                     .collect();
-                fields.insert(key.clone(), column(cells));
+                fields.insert(key.to_owned(), column(cells));
             }
             Some((result, CommentTree::object(NodeMeta::empty(), fields, keys)))
         }
@@ -2684,7 +2684,7 @@ fn renamed_tree(
                     is_string,
                     depth + 1,
                 )?;
-                fields.insert(new_key.clone(), child);
+                fields.insert(new_key.to_owned(), child);
                 let meta = if old_key == new_key {
                     tree.key_meta(old_key).cloned()
                 } else {
@@ -2707,7 +2707,7 @@ fn renamed_tree(
                     )
                 };
                 if let Some(meta) = meta {
-                    keys.insert(new_key.clone(), meta);
+                    keys.insert(new_key.to_owned(), meta);
                 }
             }
             Some(CommentTree::object(tree.meta().clone(), fields, keys))
@@ -2910,12 +2910,12 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
                     continue;
                 };
                 // A member picked twice is printed twice, which a mapping cannot hold.
-                if picked.insert(key.clone(), member.clone()).is_some() {
+                if picked.insert(key.to_owned(), member.clone()).is_some() {
                     return None;
                 }
-                fields.insert(key.clone(), tree.field(key).clone());
+                fields.insert(key.to_owned(), tree.field(key).clone());
                 if let Some(meta) = tree.key_meta(key) {
-                    key_metas.insert(key.clone(), meta.clone());
+                    key_metas.insert(key.to_owned(), meta.clone());
                 }
             }
             Some((
@@ -2984,10 +2984,10 @@ fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
                 if tree_key_node(tree, key).is_some_and(|k| listed.iter().any(|l| l.matches(&k))) {
                     continue;
                 }
-                kept.insert(key.clone(), member.clone());
-                fields.insert(key.clone(), tree.field(key).clone());
+                kept.insert(key.to_owned(), member.clone());
+                fields.insert(key.to_owned(), tree.field(key).clone());
                 if let Some(meta) = tree.key_meta(key) {
-                    key_metas.insert(key.clone(), meta.clone());
+                    key_metas.insert(key.to_owned(), meta.clone());
                 }
             }
             Some((
@@ -3269,7 +3269,7 @@ fn merge_tree(
             } else {
                 child
             };
-            fields.insert(key.clone(), child);
+            fields.insert(key.to_owned(), child);
             let key_tree = if lvalue.is_some() { lt } else { rt };
             // The key's own line comment: the right one's replaces the left's in a `*`, and the left
             // key stays in a `+`.
@@ -3290,7 +3290,7 @@ fn merge_tree(
                     .key_meta(key)
                     .map_or_else(Vec::new, |meta| meta.shadows().to_vec()),
             ) {
-                keys.insert(key.clone(), meta);
+                keys.insert(key.to_owned(), meta);
             }
         }
         let mut own = if deep && !flags.only_new {

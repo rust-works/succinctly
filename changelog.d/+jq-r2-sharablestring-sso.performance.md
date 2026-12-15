@@ -1,0 +1,1 @@
+- Store short `OwnedValue::String` and object-map keys (`<= 23` bytes on 64-bit, `<= 11` bytes on 32-bit) inline inside `SharableString` without heap allocation, and preserve inline/shared keys through `OwnedValue::string`, `OwnedValue::entry`, object construction, `LazyObject`, object merge, `to_owned_cursor`, and `keys`.

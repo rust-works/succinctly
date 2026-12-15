@@ -334,7 +334,7 @@ fn of_value(value: &OwnedValue, depth: usize) -> Result<ResultWithComments, Eval
             info.kind = "MappingNode";
             info.tag = "!!map".to_string();
             for (key, field) in fields {
-                let key = OwnedValue::string(key.clone());
+                let key = OwnedValue::string(key);
                 info.content.push(of_value(&key, depth + 1)?);
                 info.content.push(of_value(field, depth + 1)?);
             }

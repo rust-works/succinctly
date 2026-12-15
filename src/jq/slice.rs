@@ -596,10 +596,7 @@ mod tests {
         assert_eq!(obj.get("start"), Some(&OwnedValue::Int(-2)));
         assert_eq!(obj.get("end"), Some(&OwnedValue::Null));
         // `start` before `end`, as jq prints it.
-        assert_eq!(
-            obj.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["start", "end"]
-        );
+        assert_eq!(obj.keys().collect::<Vec<_>>(), ["start", "end"]);
     }
 
     #[test]

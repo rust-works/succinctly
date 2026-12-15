@@ -42,25 +42,14 @@ pub use object_map::{
     Occurrences, VacantMapEntry,
 };
 
-/// The keys of a [`OwnedValue::entry`], shared: one refcounted `"key"` and `"value"` per thread.
-#[cfg(feature = "std")]
-fn entry_keys() -> (SharableString, SharableString) {
-    std::thread_local! {
-        static KEYS: (SharableString, SharableString) = {
-            let mut key = SharableString::from("key");
-            key.promote();
-            let mut value = SharableString::from("value");
-            value.promote();
-            (key, value)
-        };
-    }
-    KEYS.with(|(key, value)| (key.clone(), value.clone()))
-}
-
-/// The keys of a [`OwnedValue::entry`]; without `std` there is no thread-local to share them in.
-#[cfg(not(feature = "std"))]
-fn entry_keys() -> (SharableString, SharableString) {
-    (SharableString::from("key"), SharableString::from("value"))
+/// The keys of a [`OwnedValue::entry`]: inline SSO strings with zero heap allocation or refcount
+/// traffic.
+#[inline]
+const fn entry_keys() -> (SharableString, SharableString) {
+    (
+        SharableString::from_inline_const("key"),
+        SharableString::from_inline_const("value"),
+    )
 }
 
 /// Recursion-depth ceiling for tree-walkers over an already-materialized
@@ -4040,21 +4029,253 @@ macro_rules! note_scalar_copy {
 /// directions. Only *construction* from a bare `String` needs `.into()`
 /// (or [`OwnedValue::string`]), and moving the `String` back out is
 /// [`into_string`](Self::into_string).
-#[derive(Clone)]
-pub struct SharableString(SharableStringInner);
+/// Maximum byte length stored inline inside [`SharableString`] without heap allocation.
+///
+/// 23 bytes on 64-bit platforms (11 bytes on 32-bit) fits inside `String`'s 24-byte footprint
+/// alongside a 1-byte discriminant, keeping `size_of::<SharableString>() == size_of::<String>()`
+/// and `size_of::<OwnedValue>() == 32`.
+const INLINE_STRING_CAP: usize = core::mem::size_of::<usize>() * 3 - 1;
 
-/// [`SharableString`]'s two states.
-#[derive(Clone)]
-enum SharableStringInner {
-    Owned(String),
-    Shared(alloc::rc::Rc<String>),
+/// Discriminant byte for promoted refcounted storage (`Rc<String>`).
+const TAG_SHARED: u8 = 0x80;
+
+/// Base discriminant byte for inline SSO storage; the inline length is `tag - TAG_INLINE_BASE`.
+const TAG_INLINE_BASE: u8 = 0xC0;
+
+/// Word value placing [`TAG_SHARED`] in the discriminant byte (the MSB of the `cap` word).
+const TAG_SHARED_WORD: usize = (TAG_SHARED as usize) << (usize::BITS - 8);
+
+#[cfg(target_endian = "little")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeapStringParts {
+    ptr: core::ptr::NonNull<u8>,
+    len: usize,
+    /// Allocation capacity (`0 < cap <= isize::MAX`), so its MSB (the last byte on little-endian)
+    /// is strictly `< TAG_SHARED` (`0x80`).
+    cap: usize,
+}
+
+#[cfg(target_endian = "big")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeapStringParts {
+    /// Allocation capacity (`0 < cap <= isize::MAX`), so its MSB (byte 0 on big-endian) is
+    /// strictly `< TAG_SHARED` (`0x80`).
+    cap: usize,
+    ptr: core::ptr::NonNull<u8>,
+    len: usize,
+}
+
+#[cfg(target_endian = "little")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SharedStringParts {
+    /// Raw pointer obtained from `Rc::into_raw`.
+    rc: *const String,
+    _pad: usize,
+    tag_word: usize,
+}
+
+#[cfg(target_endian = "big")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SharedStringParts {
+    tag_word: usize,
+    /// Raw pointer obtained from `Rc::into_raw`.
+    rc: *const String,
+    _pad: usize,
+}
+
+#[cfg(target_endian = "little")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InlineStringParts {
+    buf: [u8; INLINE_STRING_CAP],
+    tag: u8,
+}
+
+#[cfg(target_endian = "big")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InlineStringParts {
+    tag: u8,
+    buf: [u8; INLINE_STRING_CAP],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union SharableStringRepr {
+    heap: HeapStringParts,
+    shared: SharedStringParts,
+    inline: InlineStringParts,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SharableStringRepr>() == core::mem::size_of::<String>());
+    assert!(core::mem::size_of::<HeapStringParts>() == core::mem::size_of::<InlineStringParts>());
+    assert!(core::mem::size_of::<SharedStringParts>() == core::mem::size_of::<InlineStringParts>());
+    assert!((TAG_INLINE_BASE as usize) + INLINE_STRING_CAP <= u8::MAX as usize);
+};
+
+/// The backing store for [`OwnedValue::String`]: 23-byte inline SSO, growable heap `String`, or
+/// refcounted `Rc<String>` once a bind has promoted it (#3191).
+///
+/// Short strings (`<= 23` bytes on 64-bit) live inline with zero heap allocation, zero drop cost,
+/// and trivial 24-byte clones. Longer strings stay in a growable heap buffer (`Owned`) with O(1)
+/// zero-copy conversion to/from `String`. Promotion (`promote`) moves into `Rc<String>` so later
+/// clones share storage and [`ptr_eq`](Self::ptr_eq) reports `jv_identical` identity.
+pub struct SharableString {
+    repr: SharableStringRepr,
 }
 
 impl SharableString {
-    /// An empty string.
+    /// An empty string (inline, zero allocation).
     #[inline]
     pub const fn new() -> Self {
-        Self(SharableStringInner::Owned(String::new()))
+        Self {
+            repr: SharableStringRepr {
+                inline: InlineStringParts {
+                    buf: [0; INLINE_STRING_CAP],
+                    tag: TAG_INLINE_BASE,
+                },
+            },
+        }
+    }
+
+    /// Construct an inline string at compile time. Panics at compile time if `s.len()` exceeds
+    /// [`INLINE_STRING_CAP`].
+    #[inline]
+    pub(crate) const fn from_inline_const(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        assert!(bytes.len() <= INLINE_STRING_CAP);
+        let mut buf = [0u8; INLINE_STRING_CAP];
+        let mut i = 0;
+        while i < bytes.len() {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        Self {
+            repr: SharableStringRepr {
+                inline: InlineStringParts {
+                    buf,
+                    tag: TAG_INLINE_BASE + bytes.len() as u8,
+                },
+            },
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)] // `inline.tag` overlaps the always-initialized discriminant byte in every union arm
+    fn tag(&self) -> u8 {
+        // SAFETY: Every union variant initializes the discriminant byte (`cap`'s MSB < 0x80,
+        // `tag_word`'s MSB == 0x80, or `inline.tag` >= 0xC0).
+        unsafe { self.repr.inline.tag }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)] // tiered fixed-width copies within `INLINE_STRING_CAP` avoid out-of-line libc memcpy
+    fn from_inline_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        debug_assert!(len <= INLINE_STRING_CAP);
+        let mut buf = [0u8; INLINE_STRING_CAP];
+        let src = bytes.as_ptr();
+        let dst = buf.as_mut_ptr();
+        // SAFETY: `len <= INLINE_STRING_CAP` guarantees all offsets stay within `bytes` and `buf`,
+        // and overlapping fixed-width copies cover `[0..len)` without invoking libc `memcpy`.
+        unsafe {
+            if len >= 8 {
+                if INLINE_STRING_CAP >= 16 && len >= 16 {
+                    core::ptr::copy_nonoverlapping(src, dst, 8);
+                    core::ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
+                    core::ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
+                } else {
+                    core::ptr::copy_nonoverlapping(src, dst, 8);
+                    core::ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
+                }
+            } else if len >= 4 {
+                core::ptr::copy_nonoverlapping(src, dst, 4);
+                core::ptr::copy_nonoverlapping(src.add(len - 4), dst.add(len - 4), 4);
+            } else if len >= 2 {
+                core::ptr::copy_nonoverlapping(src, dst, 2);
+                core::ptr::copy_nonoverlapping(src.add(len - 2), dst.add(len - 2), 2);
+            } else if len == 1 {
+                *dst = *src;
+            }
+        }
+        Self {
+            repr: SharableStringRepr {
+                inline: InlineStringParts {
+                    buf,
+                    tag: TAG_INLINE_BASE + len as u8,
+                },
+            },
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)] // steals ownership of a non-empty `String`'s allocation into `HeapStringParts`
+    fn from_heap_string(s: String) -> Self {
+        if s.capacity() == 0 {
+            return Self::new();
+        }
+        let mut md = core::mem::ManuallyDrop::new(s);
+        let len = md.len();
+        let cap = md.capacity();
+        // Read `len` and `cap` before `as_mut_ptr` so the mutable pointer remains valid under
+        // Stacked Borrows when reclaimed by `String::from_raw_parts`.
+        let ptr = md.as_mut_ptr();
+        debug_assert!((cap >> (usize::BITS - 8)) < TAG_SHARED as usize);
+        // SAFETY: `cap > 0` guarantees `ptr` is non-null, and `cap <= isize::MAX` guarantees its
+        // MSB is `< TAG_SHARED`.
+        Self {
+            repr: SharableStringRepr {
+                heap: HeapStringParts {
+                    ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr) },
+                    len,
+                    cap,
+                },
+            },
+        }
+    }
+
+    #[inline(never)]
+    fn from_str_heap(s: &str) -> Self {
+        Self::from_heap_string(String::from(s))
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)] // clones a heap-backed (`Owned` or `Shared`) `SharableString`
+    fn clone_heap(&self) -> Self {
+        if self.tag() < TAG_SHARED {
+            Self::from(self.as_str())
+        } else {
+            // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared.rc` came from `Rc::into_raw`
+            // and has strong count >= 1 while `self` is live.
+            unsafe {
+                alloc::rc::Rc::increment_strong_count(self.repr.shared.rc);
+            }
+            Self { repr: self.repr }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(unsafe_code)] // releases the heap allocation owned by `HeapStringParts` or `SharedStringParts`
+    fn drop_heap(&mut self) {
+        if self.tag() < TAG_SHARED {
+            // SAFETY: `tag < TAG_SHARED` guarantees `self.repr.heap` holds live `String` raw
+            // parts uniquely owned by `self`.
+            unsafe {
+                let h = self.repr.heap;
+                drop(String::from_raw_parts(h.ptr.as_ptr(), h.len, h.cap));
+            }
+        } else {
+            // SAFETY: `tag == TAG_SHARED` guarantees `self.repr.shared.rc` came from `Rc::into_raw`.
+            unsafe {
+                drop(alloc::rc::Rc::from_raw(self.repr.shared.rc));
+            }
+        }
     }
 
     /// Move the string behind a refcount, so every later clone shares it
@@ -4062,63 +4283,235 @@ impl SharableString {
     /// no-op when it is already shared.
     #[inline]
     pub fn promote(&mut self) {
-        if let SharableStringInner::Owned(s) = &mut self.0 {
-            self.0 = SharableStringInner::Shared(alloc::rc::Rc::new(core::mem::take(s)));
+        if self.tag() == TAG_SHARED {
+            return;
         }
+        let s = core::mem::take(self).into_string();
+        let rc = alloc::rc::Rc::new(s);
+        self.repr = SharableStringRepr {
+            shared: SharedStringParts {
+                rc: alloc::rc::Rc::into_raw(rc),
+                _pad: 0,
+                tag_word: TAG_SHARED_WORD,
+            },
+        };
     }
 
     /// Whether `self` and `other` are two handles on the *same* promoted
     /// storage -- jq's `jv_identical` for strings (#3191). `false` whenever
-    /// either side is inline: an unpromoted string was never bound, so no
+    /// either side is unpromoted: an unpromoted string was never bound, so no
     /// `$x` can be asking about it. Sound as an identity test for the reason
     /// [`ArrayOf::ptr_eq`] gives: a write through either handle copies
     /// first and un-shares it, so while this is `true` neither has been
     /// written through since they were split.
     #[inline]
+    #[allow(unsafe_code)] // reads `repr.shared.rc` after verifying both arms are `TAG_SHARED`
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (SharableStringInner::Shared(a), SharableStringInner::Shared(b)) => {
-                alloc::rc::Rc::ptr_eq(a, b)
-            }
-            _ => false,
+        if self.tag() == TAG_SHARED && other.tag() == TAG_SHARED {
+            // SAFETY: Both values have `tag == TAG_SHARED`, so `repr.shared.rc` is valid.
+            unsafe { core::ptr::eq(self.repr.shared.rc, other.repr.shared.rc) }
+        } else {
+            false
         }
     }
 
     /// Whether this handle is on promoted, refcounted storage.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        matches!(self.0, SharableStringInner::Shared(_))
+        self.tag() == TAG_SHARED
     }
 
     /// Whether another handle currently shares this storage, i.e. whether
     /// the next write through this handle will copy the string. `false` for
-    /// an inline string and for the last handle on promoted storage.
+    /// an inline/owned string and for the last handle on promoted storage.
     #[inline]
+    #[allow(unsafe_code)] // inspects `Rc::strong_count` without consuming the `Rc`
     pub fn is_aliased(&self) -> bool {
-        match &self.0 {
-            SharableStringInner::Owned(_) => false,
-            SharableStringInner::Shared(rc) => alloc::rc::Rc::strong_count(rc) > 1,
+        if self.tag() != TAG_SHARED {
+            return false;
         }
+        // SAFETY: `tag == TAG_SHARED` guarantees `repr.shared.rc` came from `Rc::into_raw`;
+        // wrapping in `ManuallyDrop` ensures the refcount is not decremented.
+        let rc =
+            core::mem::ManuallyDrop::new(unsafe { alloc::rc::Rc::from_raw(self.repr.shared.rc) });
+        alloc::rc::Rc::strong_count(&rc) > 1
     }
 
     /// Consume the wrapper, yielding the `String` it wraps -- by move when
-    /// it is inline or this handle was the last one, by copy otherwise.
+    /// it is heap-owned or this handle was the last one, by copy otherwise.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    #[allow(unsafe_code)] // takes ownership of heap or shared `String` parts while suppressing `Drop`
     pub fn into_string(self) -> String {
-        match self.0 {
-            SharableStringInner::Owned(s) => s,
-            SharableStringInner::Shared(rc) => alloc::rc::Rc::try_unwrap(rc).unwrap_or_else(|rc| {
+        let this = core::mem::ManuallyDrop::new(self);
+        let tag = this.tag();
+        if tag >= TAG_INLINE_BASE {
+            String::from(this.as_str())
+        } else if tag < TAG_SHARED {
+            // SAFETY: `tag < TAG_SHARED` guarantees `this.repr.heap` holds valid `String` parts
+            // and `ManuallyDrop` suppresses `Drop` on `self`.
+            unsafe {
+                let h = this.repr.heap;
+                String::from_raw_parts(h.ptr.as_ptr(), h.len, h.cap)
+            }
+        } else {
+            // SAFETY: `tag == TAG_SHARED` guarantees `this.repr.shared.rc` came from `Rc::into_raw`
+            // and `ManuallyDrop` suppresses `Drop` on `self`.
+            let rc = unsafe { alloc::rc::Rc::from_raw(this.repr.shared.rc) };
+            alloc::rc::Rc::try_unwrap(rc).unwrap_or_else(|rc| {
                 note_scalar_copy!(StringCopy);
                 (*rc).clone()
-            }),
+            })
         }
     }
 
     /// The string as a `&str`.
     #[inline]
+    #[allow(unsafe_code)] // reads the active union arm selected by `self.tag()`
     pub fn as_str(&self) -> &str {
-        self
+        let tag = self.tag();
+        // SAFETY: `tag` uniquely identifies the initialized union variant, and all constructors
+        // preserve valid UTF-8.
+        unsafe {
+            if tag >= TAG_INLINE_BASE {
+                let len = (tag - TAG_INLINE_BASE) as usize;
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(
+                    self.repr.inline.buf.as_ptr(),
+                    len,
+                ))
+            } else if tag < TAG_SHARED {
+                let h = self.repr.heap;
+                core::str::from_utf8_unchecked(core::slice::from_raw_parts(h.ptr.as_ptr(), h.len))
+            } else {
+                self.as_str_shared()
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(unsafe_code)] // reads `repr.shared.rc` after `as_str` verified `tag == TAG_SHARED`
+    fn as_str_shared(&self) -> &str {
+        // SAFETY: Called only when `self.tag() == TAG_SHARED`.
+        unsafe { (*self.repr.shared.rc).as_str() }
+    }
+
+    /// Mutate the string in place via a temporary `&mut String`, un-sharing first if promoted
+    /// (recording a `StringCopy` only when aliased) and preserving amortized heap growth.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn with_mut_string<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
+        let mut s = core::mem::take(self).into_string();
+        let out = f(&mut s);
+        *self = Self::from_heap_string(s);
+        out
+    }
+
+    /// Append a `char`, staying inline with zero allocation whenever the result fits in
+    /// [`INLINE_STRING_CAP`] bytes.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
+    pub fn push(&mut self, ch: char) {
+        let tag = self.tag();
+        if tag >= TAG_INLINE_BASE {
+            let len = (tag - TAG_INLINE_BASE) as usize;
+            let add = ch.len_utf8();
+            if len + add <= INLINE_STRING_CAP {
+                // SAFETY: `tag >= TAG_INLINE_BASE` guarantees `repr.inline` is active and
+                // `len + add <= INLINE_STRING_CAP` keeps the write in bounds.
+                unsafe {
+                    ch.encode_utf8(&mut self.repr.inline.buf[len..len + add]);
+                    self.repr.inline.tag = TAG_INLINE_BASE + (len + add) as u8;
+                }
+                return;
+            }
+        }
+        self.with_mut_string(|s| s.push(ch));
+    }
+
+    /// Append a `&str`, staying inline with zero allocation whenever the result fits in
+    /// [`INLINE_STRING_CAP`] bytes.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
+    pub fn push_str(&mut self, other: &str) {
+        let tag = self.tag();
+        if tag >= TAG_INLINE_BASE {
+            let len = (tag - TAG_INLINE_BASE) as usize;
+            let add = other.len();
+            if len + add <= INLINE_STRING_CAP {
+                // SAFETY: `tag >= TAG_INLINE_BASE` guarantees `repr.inline` is active and
+                // `len + add <= INLINE_STRING_CAP` keeps the copy in bounds.
+                unsafe {
+                    self.repr.inline.buf[len..len + add].copy_from_slice(other.as_bytes());
+                    self.repr.inline.tag = TAG_INLINE_BASE + (len + add) as u8;
+                }
+                return;
+            }
+        }
+        self.with_mut_string(|s| s.push_str(other));
+    }
+
+    /// Truncate to length 0, un-sharing if promoted.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn clear(&mut self) {
+        if self.tag() >= TAG_INLINE_BASE {
+            *self = Self::new();
+        } else {
+            self.with_mut_string(String::clear);
+        }
+    }
+
+    /// Reserve capacity for at least `additional` more bytes.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn reserve(&mut self, additional: usize) {
+        let tag = self.tag();
+        if tag >= TAG_INLINE_BASE {
+            let len = (tag - TAG_INLINE_BASE) as usize;
+            if len.saturating_add(additional) <= INLINE_STRING_CAP {
+                return;
+            }
+        }
+        self.with_mut_string(|s| s.reserve(additional));
+    }
+
+    /// Shorten the string to `new_len` bytes.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn truncate(&mut self, new_len: usize) {
+        let tag = self.tag();
+        if tag >= TAG_INLINE_BASE {
+            let len = (tag - TAG_INLINE_BASE) as usize;
+            if new_len < len {
+                assert!(self.as_str().is_char_boundary(new_len));
+                self.repr.inline.tag = TAG_INLINE_BASE + new_len as u8;
+            }
+            return;
+        }
+        self.with_mut_string(|s| s.truncate(new_len));
+    }
+}
+
+impl Clone for SharableString {
+    #[inline]
+    fn clone(&self) -> Self {
+        if self.tag() >= TAG_INLINE_BASE {
+            Self { repr: self.repr }
+        } else {
+            self.clone_heap()
+        }
+    }
+}
+
+impl Drop for SharableString {
+    #[inline]
+    fn drop(&mut self) {
+        if self.tag() < TAG_INLINE_BASE {
+            self.drop_heap();
+        }
     }
 }
 
@@ -4132,7 +4525,7 @@ impl Default for SharableString {
 impl PartialEq for SharableString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.as_str() == other.as_str()
     }
 }
 
@@ -4148,14 +4541,14 @@ impl PartialOrd for SharableString {
 impl Ord for SharableString {
     #[inline]
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        (**self).cmp(&**other)
+        self.as_str().cmp(other.as_str())
     }
 }
 
 impl core::hash::Hash for SharableString {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        (**self).hash(state);
+        self.as_str().hash(state);
     }
 }
 
@@ -4164,113 +4557,99 @@ impl core::hash::Hash for SharableString {
 impl core::fmt::Debug for SharableString {
     #[inline]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&**self, f)
+        core::fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
 impl core::fmt::Display for SharableString {
     #[inline]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&**self, f)
+        core::fmt::Display::fmt(self.as_str(), f)
     }
 }
 
 impl Deref for SharableString {
-    type Target = String;
+    type Target = str;
 
     #[inline]
-    fn deref(&self) -> &String {
-        match &self.0 {
-            SharableStringInner::Owned(s) => s,
-            SharableStringInner::Shared(rc) => rc,
-        }
-    }
-}
-
-/// The copy-on-write point: a shared string is copied here, once, and the
-/// handle becomes inline again; a unique shared handle gives its `String`
-/// back without copying.
-impl DerefMut for SharableString {
-    #[inline]
-    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    fn deref_mut(&mut self) -> &mut String {
-        if let SharableStringInner::Shared(rc) = &mut self.0 {
-            // A unique handle gives its `String` back without a copy; a shared one
-            // clones the `String` itself, not through `Rc::make_mut`, which would build
-            // a second `Rc` box only to take the `String` back out of it (#5713: every
-            // named string is shared for the whole run, so an append to one paid that
-            // extra allocation).
-            let s = match alloc::rc::Rc::get_mut(rc) {
-                Some(unique) => core::mem::take(unique),
-                None => {
-                    note_scalar_copy!(StringCopy);
-                    String::clone(rc)
-                }
-            };
-            self.0 = SharableStringInner::Owned(s);
-        }
-        // Inline by construction now: the block above leaves no `Shared`
-        // behind, so no `&mut` into shared storage is ever handed out.
-        let SharableStringInner::Owned(s) = &mut self.0 else {
-            unreachable!("un-shared just above") // patchcov: coverage tolerate-line reason="unreachable by construction -- the block above replaces every `Shared` with `Owned` before this line (#3191)"
-        };
-        s
+    fn deref(&self) -> &str {
+        self.as_str()
     }
 }
 
 impl AsRef<str> for SharableString {
     #[inline]
     fn as_ref(&self) -> &str {
-        self
+        self.as_str()
     }
 }
 
 impl core::borrow::Borrow<str> for SharableString {
     #[inline]
     fn borrow(&self) -> &str {
-        self
+        self.as_str()
     }
 }
 
 impl From<String> for SharableString {
     #[inline]
     fn from(inner: String) -> Self {
-        Self(SharableStringInner::Owned(inner))
+        Self::from_heap_string(inner)
     }
 }
 
 impl From<&str> for SharableString {
     #[inline]
     fn from(s: &str) -> Self {
-        Self::from(String::from(s))
+        if s.len() <= INLINE_STRING_CAP {
+            Self::from_inline_str(s)
+        } else {
+            Self::from_str_heap(s)
+        }
     }
 }
 
 impl From<&String> for SharableString {
     #[inline]
     fn from(s: &String) -> Self {
-        Self::from(s.clone())
+        Self::from(s.as_str())
     }
 }
 
 impl From<Cow<'_, str>> for SharableString {
     #[inline]
     fn from(s: Cow<'_, str>) -> Self {
-        Self::from(s.into_owned())
+        match s {
+            Cow::Borrowed(b) => Self::from(b),
+            Cow::Owned(o) => Self::from(o),
+        }
     }
 }
 
 impl From<Box<str>> for SharableString {
     #[inline]
     fn from(s: Box<str>) -> Self {
-        Self::from(String::from(s))
+        if s.len() <= INLINE_STRING_CAP {
+            Self::from_inline_str(&s)
+        } else {
+            Self::from(String::from(s))
+        }
     }
 }
 
 impl From<char> for SharableString {
     #[inline]
     fn from(c: char) -> Self {
-        Self::from(String::from(c))
+        let mut buf = [0u8; INLINE_STRING_CAP];
+        let len = c.encode_utf8(&mut buf).len();
+        Self {
+            repr: SharableStringRepr {
+                inline: InlineStringParts {
+                    buf,
+                    tag: TAG_INLINE_BASE + len as u8,
+                },
+            },
+        }
     }
 }
 
@@ -5441,8 +5820,9 @@ impl OwnedValue {
     }
 
     /// Create a string value.
-    pub fn string(s: impl Into<String>) -> Self {
-        Self::String(s.into().into())
+    #[inline]
+    pub fn string(s: impl Into<SharableString>) -> Self {
+        Self::String(s.into())
     }
 
     /// Create an empty array.
@@ -5560,10 +5940,7 @@ impl OwnedValue {
     /// its two values, not two more 3- and 5-byte strings each.
     pub(crate) fn entry(key: Self, value: Self) -> Self {
         let (key_key, value_key) = entry_keys();
-        let mut entry = FieldMap::with_capacity(2);
-        entry.insert_shared(key_key, key);
-        entry.insert_shared(value_key, value);
-        Self::Object(entry.into())
+        Self::Object(FieldMap::from_two_distinct(key_key, key, value_key, value).into())
     }
 
     /// Check if this value is null.
@@ -9561,7 +9938,7 @@ mod tests {
         }
 
         // IntoIterator for &ObjectMap and &mut ObjectMap.
-        let keys: Vec<&str> = (&map).into_iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = (&map).into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["a", "b", "c", "d"]);
         for (_, v) in &mut map {
             *v = OwnedValue::Int(0);
@@ -9600,18 +9977,73 @@ mod tests {
     /// so the shadow-aware mutators are reachable, and an `&mut FieldMap`
     /// annotation still compiles by deref coercion -- which is what the `let`
     /// below exercises.
-    /// #7260: every `to_entries` entry holds the same `"key"` and `"value"` strings, as jq's do
-    /// (with `std`, which has the thread-local they are kept in).
+    /// #7260 + inline SSO: every `to_entries` entry holds inline `"key"` and `"value"` strings
+    /// with zero heap allocation and zero refcount traffic.
     #[test]
-    #[cfg(feature = "std")]
     fn entries_share_their_two_keys_7260() {
         let a = OwnedValue::entry(OwnedValue::Int(0), OwnedValue::Null);
         let b = OwnedValue::entry(OwnedValue::string("k"), OwnedValue::Bool(true));
         assert_eq!(b.to_json(), r#"{"key":"k","value":true}"#);
         let (a, b) = (a.as_object().unwrap(), b.as_object().unwrap());
+        assert_eq!(a.key_at(0).unwrap().as_str(), "key");
+        assert_eq!(a.key_at(1).unwrap().as_str(), "value");
+        assert_eq!(b.key_at(0).unwrap().as_str(), "key");
+        assert_eq!(b.key_at(1).unwrap().as_str(), "value");
         for pos in 0..2 {
-            assert!(a.key_at(pos).unwrap().ptr_eq(b.key_at(pos).unwrap()));
+            assert!(a.key_at(pos).unwrap().tag() >= TAG_INLINE_BASE);
+            assert!(b.key_at(pos).unwrap().tag() >= TAG_INLINE_BASE);
         }
+    }
+
+    #[test]
+    fn sharable_string_inline_sso_boundaries_and_mutations() {
+        // Inline boundary: 0..=INLINE_STRING_CAP live inline; INLINE_STRING_CAP+1 spills to heap.
+        for len in [0, 1, 7, 11, 15, 22, 23, 24, 25, 64] {
+            let text = "a".repeat(len);
+            let s = SharableString::from(text.as_str());
+            assert_eq!(s.as_str(), text.as_str());
+            assert_eq!(s.tag() >= TAG_INLINE_BASE, len <= INLINE_STRING_CAP);
+            assert!(!s.is_shared());
+            assert!(!s.is_aliased());
+            let cloned = s.clone();
+            assert_eq!(cloned.as_str(), text.as_str());
+            assert_eq!(cloned.tag() >= TAG_INLINE_BASE, len <= INLINE_STRING_CAP);
+            assert_eq!(s.into_string(), text);
+        }
+
+        // Inline push / push_str / truncate / clear / reserve transitions.
+        let mut s = SharableString::new();
+        assert!(s.tag() >= TAG_INLINE_BASE);
+        s.push_str("hello");
+        s.push(' ');
+        s.push_str("world");
+        assert_eq!(s.as_str(), "hello world");
+        assert_eq!(s.tag() >= TAG_INLINE_BASE, 11 <= INLINE_STRING_CAP);
+        s.truncate(5);
+        assert_eq!(s.as_str(), "hello");
+        s.push_str(&"x".repeat(INLINE_STRING_CAP));
+        assert!(s.tag() < TAG_SHARED);
+        assert_eq!(s.len(), 5 + INLINE_STRING_CAP);
+        s.clear();
+        assert_eq!(s.as_str(), "");
+
+        // Multibyte UTF-8 inline & From<char>.
+        let ch_s = SharableString::from('🦀');
+        assert!(ch_s.tag() >= TAG_INLINE_BASE);
+        assert_eq!(ch_s.as_str(), "🦀");
+
+        // Promote from inline and from heap, then mutate unique vs aliased.
+        let mut short_p = SharableString::from("short");
+        short_p.promote();
+        assert!(short_p.is_shared());
+        let short_c = short_p.clone();
+        assert!(short_p.ptr_eq(&short_c));
+        assert!(short_p.is_aliased());
+        short_p.push_str("!");
+        assert!(!short_p.is_shared());
+        assert_eq!(short_p.as_str(), "short!");
+        assert_eq!(short_c.as_str(), "short");
+        assert!(!short_c.is_aliased());
     }
 
     #[test]
@@ -10088,7 +10520,7 @@ mod tests {
     fn test_to_json_round_trips_through_a_parser() {
         for cp in (0u32..=0xFF).chain([0x2028, 0x1F600]) {
             let c = char::from_u32(cp).unwrap();
-            let value = OwnedValue::String(String::from(c).into());
+            let value = OwnedValue::String(SharableString::from(c));
             let json = value.to_json();
             let parsed: serde_json::Value =
                 serde_json::from_str(&json).unwrap_or_else(|e| panic!("U+{cp:04X}: {json:?}: {e}"));
