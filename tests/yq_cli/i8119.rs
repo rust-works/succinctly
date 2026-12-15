@@ -136,11 +136,11 @@ fn reader_of_the_scope_still_declines_8119() -> Result<()> {
             "[.x[0] | ((.[] | with_dtf(\"2006\"; . + 1, 0)) as $v | [$v], 5) | select(path | length >= 0)]",
             "[[2],[0],[3],[0],[4],[0],5]\n",
         ),
-        // A collect in a union branch has no position here, before and after #8119 (yq:
-        // `[["x",0],[]]`); its members are the scope's, branch-major.
+        // #8959: a collect in a union branch keeps its node position, matching yq v4.53.3; its
+        // members are the scope's, branch-major.
         (
             "[.x[] | ([.[] | with_dtf(\"2006\"; . + 1, 0)], 5) | path]",
-            "[[],[]]\n",
+            "[[\"x\",0],[]]\n",
         ),
     ] {
         let got = run("yq", &["-o", "json", "-I0"], filter, XS)?;
