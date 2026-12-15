@@ -1984,6 +1984,17 @@ pub trait DocumentFields: Sized + Clone {
         false
     }
 
+    /// Whether these fields hold a single copied YAML merge key (`<<`) naming an alias source (or a
+    /// sequence with at least one alias source) that must be spliced into its members when printed
+    /// as YAML without a surviving alias mark (#8766).
+    ///
+    /// Also returns `true` for a re-indexed JSON bridge object whose original `ObjectMap` carried
+    /// `copied_merge == true`.
+    #[inline]
+    fn has_resolvable_merge_key(&self) -> bool {
+        false
+    }
+
     /// Get the first field and remaining fields.
     #[allow(clippy::type_complexity)] // STYLE-0004: uncons returns the cons-list contract (field, rest); the nested tuple is intentional
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)>;

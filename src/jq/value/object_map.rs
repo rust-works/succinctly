@@ -165,16 +165,31 @@ type ShadowsInnerOf<V> = Rc<Shadows<V>>;
 type ExtraInnerOf<V> = Rc<ObjectExtra<V>>;
 
 /// Optional yq-only side data carried beside [`ObjectMapOf`]'s collapsed
-/// [`FieldMap`]: repeated-key shadows (ADR-0027) and/or a source-document
-/// handle (ADR-0030, #7243).
+/// [`FieldMap`]: repeated-key shadows (ADR-0027) and/or per-object metadata
+/// (a source-document handle per ADR-0030 #7243, or a copied YAML merge key
+/// flag per #8766).
 ///
 /// Storing `shadows` behind its own `Rc` keeps `ObjectExtra::clone` O(1)
 /// without a `V: Clone` bound, lets `ptr_eq`/`storage_key` compare shadow
-/// storage identity independently of `src`, and ensures clearing `src` on a
+/// storage identity independently of `meta`, keeps `size_of::<ObjectExtra<V>>()`
+/// at two pointers (16 B on 64-bit), and ensures clearing `src` on a
 /// live-value write never deep-copies a shared side list.
 struct ObjectExtra<V> {
     shadows: Option<ShadowsInnerOf<V>>,
+    meta: Option<Rc<ObjectMeta>>,
+}
+
+/// Optional per-object yq metadata stored behind [`ObjectExtra::meta`].
+///
+/// Invariant: an `ObjectMeta` is only present when `src.is_some() || copied_merge`.
+#[derive(Clone)]
+struct ObjectMeta {
     src: Option<Rc<NodeSource>>,
+    /// Whether this mapping's `"<<"` entry came from a merged source's own
+    /// aliased YAML merge key (`<<: *anchor` / `<<: [*a, *b]`) and must be
+    /// spliced into its members when printed as YAML without a surviving alias
+    /// mark (#8766).
+    copied_merge: bool,
 }
 
 impl<V> Clone for ObjectExtra<V> {
@@ -182,7 +197,7 @@ impl<V> Clone for ObjectExtra<V> {
     fn clone(&self) -> Self {
         Self {
             shadows: self.shadows.clone(),
-            src: self.src.clone(),
+            meta: self.meta.clone(),
         }
     }
 }
@@ -291,23 +306,74 @@ fn live_shadows_mut<V: Clone>(extra: &mut Option<ExtraInnerOf<V>>) -> Option<&mu
 }
 
 /// Drops any source handle in `extra` while preserving repeated-key shadows
-/// (and maintaining invariant I2 by collapsing an empty `ObjectExtra` back to
-/// `None`). Out of line so `jq` mode's hot paths check one pointer and never
-/// inline `Rc` drop/make_mut bookkeeping.
+/// and any `copied_merge` flag (maintaining invariant I2 by collapsing an empty
+/// `ObjectExtra`/`ObjectMeta` back to `None`). Out of line so `jq` mode's hot
+/// paths check one pointer and never inline `Rc` drop/make_mut bookkeeping.
 #[cold]
 #[inline(never)]
 fn clear_source_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
     let Some(rc) = extra.as_mut() else {
         return;
     };
-    if rc.src.is_none() {
+    let Some(meta) = rc.meta.as_deref() else {
+        return;
+    };
+    if meta.src.is_none() {
         return;
     }
-    if rc.shadows.is_none() {
+    if !meta.copied_merge {
+        if rc.shadows.is_none() {
+            *extra = None;
+            return;
+        }
+        Rc::make_mut(rc).meta = None;
+        return;
+    }
+    if let Some(meta_rc) = Rc::make_mut(rc).meta.as_mut() {
+        Rc::make_mut(meta_rc).src = None;
+    }
+}
+
+/// Drops any `copied_merge` flag in `extra` while preserving repeated-key
+/// shadows and any source handle (maintaining invariant I2).
+#[cold]
+#[inline(never)]
+fn clear_copied_merge_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
+    let Some(rc) = extra.as_mut() else {
+        return;
+    };
+    let Some(meta) = rc.meta.as_deref() else {
+        return;
+    };
+    if !meta.copied_merge {
+        return;
+    }
+    if meta.src.is_none() {
+        if rc.shadows.is_none() {
+            *extra = None;
+            return;
+        }
+        Rc::make_mut(rc).meta = None;
+        return;
+    }
+    if let Some(meta_rc) = Rc::make_mut(rc).meta.as_mut() {
+        Rc::make_mut(meta_rc).copied_merge = false;
+    }
+}
+
+/// Drops `shadows` from `extra` while preserving any `ObjectMeta` (maintaining
+/// invariant I2).
+#[cold]
+#[inline(never)]
+fn clear_shadows_extra_cold<V>(extra: &mut Option<ExtraInnerOf<V>>) {
+    let Some(rc) = extra.as_mut() else {
+        return;
+    };
+    if rc.meta.is_none() {
         *extra = None;
         return;
     }
-    Rc::make_mut(rc).src = None;
+    Rc::make_mut(rc).shadows = None;
 }
 
 impl<V: Teardown> ObjectMapOf<V> {
@@ -338,14 +404,20 @@ impl<V: Teardown> ObjectMapOf<V> {
     #[doc(hidden)]
     #[inline]
     pub fn source(&self) -> Option<&NodeSource> {
-        self.extra.as_deref().and_then(|e| e.src.as_deref())
+        self.extra
+            .as_deref()
+            .and_then(|e| e.meta.as_deref())
+            .and_then(|m| m.src.as_deref())
     }
 
     /// Returns the shared `Rc` to this object's source handle, if any.
     #[doc(hidden)]
     #[inline]
     pub fn source_rc(&self) -> Option<&Rc<NodeSource>> {
-        self.extra.as_deref().and_then(|e| e.src.as_ref())
+        self.extra
+            .as_deref()
+            .and_then(|e| e.meta.as_deref())
+            .and_then(|m| m.src.as_ref())
     }
 
     /// Attaches `src` to this object, replacing any previous source handle.
@@ -354,12 +426,24 @@ impl<V: Teardown> ObjectMapOf<V> {
     pub fn set_source(&mut self, src: Rc<NodeSource>) {
         match self.extra.as_mut() {
             Some(extra) => {
-                Rc::make_mut(extra).src = Some(src);
+                let extra = Rc::make_mut(extra);
+                match extra.meta.as_mut() {
+                    Some(meta) => Rc::make_mut(meta).src = Some(src),
+                    None => {
+                        extra.meta = Some(Rc::new(ObjectMeta {
+                            src: Some(src),
+                            copied_merge: false,
+                        }));
+                    }
+                }
             }
             None => {
                 self.extra = Some(Rc::new(ObjectExtra {
                     shadows: None,
-                    src: Some(src),
+                    meta: Some(Rc::new(ObjectMeta {
+                        src: Some(src),
+                        copied_merge: false,
+                    })),
                 }));
             }
         }
@@ -374,12 +458,70 @@ impl<V: Teardown> ObjectMapOf<V> {
     }
 
     /// Drops any source handle attached to this object while keeping
-    /// repeated-key shadows intact.
+    /// repeated-key shadows and any `copied_merge` flag intact.
     #[doc(hidden)]
     #[inline]
     pub fn clear_source(&mut self) {
         if self.extra.is_some() {
             clear_source_extra_cold(&mut self.extra);
+        }
+    }
+
+    /// Whether this object's `"<<"` entry came from a merged source's own
+    /// aliased YAML merge key (`<<: *anchor`, #8766).
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_copied_merge(&self) -> bool {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.meta.as_deref())
+            .is_some_and(|m| m.copied_merge)
+    }
+
+    /// Marks or clears whether this object holds a copied YAML merge key
+    /// (`<<`, #8766).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_copied_merge(&mut self, on: bool) {
+        if on {
+            match self.extra.as_mut() {
+                Some(extra) => {
+                    if extra.meta.as_deref().is_some_and(|m| m.copied_merge) {
+                        return;
+                    }
+                    let extra = Rc::make_mut(extra);
+                    match extra.meta.as_mut() {
+                        Some(meta) => Rc::make_mut(meta).copied_merge = true,
+                        None => {
+                            extra.meta = Some(Rc::new(ObjectMeta {
+                                src: None,
+                                copied_merge: true,
+                            }));
+                        }
+                    }
+                }
+                None => {
+                    self.extra = Some(Rc::new(ObjectExtra {
+                        shadows: None,
+                        meta: Some(Rc::new(ObjectMeta {
+                            src: None,
+                            copied_merge: true,
+                        })),
+                    }));
+                }
+            }
+        } else {
+            self.clear_copied_merge();
+        }
+    }
+
+    /// Clears any `copied_merge` flag attached to this object while keeping
+    /// repeated-key shadows and any source handle intact.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_copied_merge(&mut self) {
+        if self.extra.is_some() {
+            clear_copied_merge_extra_cold(&mut self.extra);
         }
     }
 
@@ -833,7 +975,8 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[inline]
     pub fn collapse(&mut self) {
         if self.has_shadows() {
-            self.extra = None;
+            clear_source_extra_cold(&mut self.extra);
+            clear_shadows_extra_cold(&mut self.extra);
         }
     }
 
@@ -847,7 +990,12 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// order.
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn push_occurrence(&mut self, key: String, value: V) {
-        self.clear_source();
+        if self.extra.is_some() {
+            clear_source_extra_cold(&mut self.extra);
+            if key == "<<" {
+                clear_copied_merge_extra_cold(&mut self.extra);
+            }
+        }
         let map = map_mut(&mut self.map);
         let (slot, old) = map.insert_full(key, value);
         let Some(old_value) = old else {
@@ -879,7 +1027,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         let extra = Rc::make_mut(self.extra.get_or_insert_with(|| {
             Rc::new(ObjectExtra {
                 shadows: None,
-                src: None,
+                meta: None,
             })
         }));
         let shadows = shadows_mut(
@@ -1059,6 +1207,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             return map.insert_shared(key, value);
         }
         clear_source_extra_cold(&mut self.extra);
+        if key.as_str() == "<<" {
+            clear_copied_merge_extra_cold(&mut self.extra);
+        }
         if self.extra.is_none() {
             return map.insert_shared(key, value);
         }
@@ -1125,7 +1276,12 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
-        self.clear_source();
+        if self.extra.is_some() {
+            clear_source_extra_cold(&mut self.extra);
+            if key.as_ref() == "<<" {
+                clear_copied_merge_extra_cold(&mut self.extra);
+            }
+        }
         let map = map_mut(&mut self.map);
         let (slot, value) = map.shift_remove_slot_value(key)?;
         if let Some(shadows) = live_shadows_mut(&mut self.extra) {
@@ -1141,7 +1297,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             });
             shadows.rebuild_live_pos(map.len());
             if shadows.has_no_shadow(map.len()) {
-                self.extra = None;
+                clear_shadows_extra_cold(&mut self.extra);
             }
         }
         Some(value)
@@ -1159,7 +1315,12 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     where
         Q: ?Sized + AsRef<str>,
     {
-        self.clear_source();
+        if self.extra.is_some() {
+            clear_source_extra_cold(&mut self.extra);
+            if key.as_ref() == "<<" {
+                clear_copied_merge_extra_cold(&mut self.extra);
+            }
+        }
         let map = map_mut(&mut self.map);
         let (slot, value) = map.swap_remove_slot_value(key)?;
         if let Some(shadows) = live_shadows_mut(&mut self.extra) {
@@ -1177,7 +1338,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
             });
             shadows.rebuild_live_pos(map.len());
             if shadows.has_no_shadow(map.len()) {
-                self.extra = None;
+                clear_shadows_extra_cold(&mut self.extra);
             }
         }
         Some(value)
@@ -1194,6 +1355,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         let map = map_mut(&mut self.map);
         let Some(shadows) = live_shadows_mut(&mut self.extra) else {
             map.retain(keep);
+            if self.has_copied_merge() && !self.map.contains_key("<<") {
+                self.clear_copied_merge();
+            }
             return;
         };
         let mut new_slot: Vec<Option<usize>> = Vec::with_capacity(map.len());
@@ -1221,7 +1385,10 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         });
         shadows.rebuild_live_pos(map.len());
         if shadows.has_no_shadow(map.len()) {
-            self.extra = None;
+            clear_shadows_extra_cold(&mut self.extra);
+        }
+        if self.has_copied_merge() && !self.map.contains_key("<<") {
+            self.clear_copied_merge();
         }
     }
 
@@ -1558,6 +1725,15 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         if other.is_empty() {
             return;
         }
+        let result_copied_merge = if self.extra.is_some() || other.extra.is_some() {
+            if other.contains_key("<<") {
+                other.has_copied_merge()
+            } else {
+                self.has_copied_merge()
+            }
+        } else {
+            false
+        };
         let target = &mut **self;
         let (other_map, _extra) = other.into_parts();
         match Rc::try_unwrap(other_map) {
@@ -1566,6 +1742,9 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 note_forced_copy!(ObjectUnwrap);
                 target.extend_from_field_map_ref(&shared_other);
             }
+        }
+        if result_copied_merge {
+            self.set_copied_merge(true);
         }
     }
 }
@@ -1746,9 +1925,15 @@ impl<V: Teardown> ObjectMapOf<V> {
             return;
         };
         assert!(
-            extra.shadows.is_some() || extra.src.is_some(),
+            extra.shadows.is_some() || extra.meta.is_some(),
             "I2: an empty ObjectExtra is kept"
         );
+        if let Some(meta) = extra.meta.as_deref() {
+            assert!(
+                meta.src.is_some() || meta.copied_merge,
+                "I2: an empty ObjectMeta is kept"
+            );
+        }
         let Some(shadows) = extra.shadows.as_deref() else {
             return;
         };
@@ -2679,5 +2864,69 @@ mod tests {
         shadowed.push_occurrence("a".into(), 2);
         assert!(shadowed.has_shadows());
         assert!(call(shadowed).is_err(), "shadows");
+    }
+
+    #[test]
+    fn copied_merge_flag_lifecycle_and_invariants_8766() {
+        let src = Rc::new(NodeSource::origin(1, 0));
+        let mut map = Map::new();
+        map.insert("<<".into(), 1);
+        map.insert("z".into(), 3);
+        assert!(!map.has_copied_merge());
+        map.set_copied_merge(true);
+        assert!(map.has_copied_merge());
+        assert!(map.extra.is_some());
+        map.assert_invariants();
+
+        // Attaching and clearing a source handle keeps `copied_merge` intact.
+        map.set_source(Rc::clone(&src));
+        assert_eq!(map.source(), Some(&*src));
+        assert!(map.has_copied_merge());
+        map.assert_invariants();
+
+        // Writing or deleting another key clears `src` but preserves `copied_merge`.
+        map.insert("z".into(), 9);
+        assert!(map.source().is_none());
+        assert!(map.has_copied_merge());
+        map.assert_invariants();
+
+        let mut del_other = map.clone();
+        del_other.shift_remove("z");
+        assert!(del_other.has_copied_merge());
+        del_other.assert_invariants();
+
+        // Replacing or deleting `"<<"` clears `copied_merge` and collapses `extra` back to `None`.
+        let mut replaced = map.clone();
+        replaced.insert("<<".into(), 99);
+        assert!(!replaced.has_copied_merge());
+        assert!(replaced.extra.is_none());
+        replaced.assert_invariants();
+
+        let mut deleted = map.clone();
+        deleted.shift_remove("<<");
+        assert!(!deleted.has_copied_merge());
+        assert!(deleted.extra.is_none());
+        deleted.assert_invariants();
+
+        // `extend_from_map` propagates `copied_merge` unless the right operand replaces `"<<"`.
+        let mut extra_key = Map::new();
+        extra_key.insert("k".into(), 4);
+        let mut sum_left = map.clone();
+        sum_left.extend_from_map(extra_key.clone());
+        assert!(sum_left.has_copied_merge());
+        sum_left.assert_invariants();
+
+        let mut sum_right = extra_key;
+        sum_right.extend_from_map(map.clone());
+        assert!(sum_right.has_copied_merge());
+        sum_right.assert_invariants();
+
+        let mut literal_merge = Map::new();
+        literal_merge.insert("<<".into(), 7);
+        let mut overwritten = map;
+        overwritten.extend_from_map(literal_merge);
+        assert!(!overwritten.has_copied_merge());
+        assert!(overwritten.extra.is_none());
+        overwritten.assert_invariants();
     }
 }

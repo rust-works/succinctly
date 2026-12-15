@@ -7403,6 +7403,9 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         }
         StandardJson::Object(fields) => {
             let mut map = super::eval_generic::ObjectBuilder::new();
+            if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+                map.set_copied_merge();
+            }
             for field in *fields {
                 // Get the key as a string
                 if let StandardJson::String(key_str_val) = field.key() {
@@ -7824,6 +7827,9 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         }
         StandardJson::Object(fields) => {
             let mut map = super::eval_generic::ObjectBuilder::new();
+            if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+                map.set_copied_merge();
+            }
             let mut guard = DisplayKeyGuard::default();
             // `uncons`/`rest`, not `for field in *fields`: a `for` loop
             // consumes the `Iterator` impl, whose `next()` reports `None`
@@ -28384,7 +28390,11 @@ pub(crate) fn arith_add<S: EvalSemantics>(
             if S::TAG == EvalTag::Yq && a.has_shadows() {
                 // yq overwrites the *first* entry of a repeated key (`{a: 1, a: 2} + {a: 9}` is
                 // `{a: 9, a: 2}`) and appends a key the left lacks (ADR-0027, #1344).
+                let b_copied_merge = b.has_copied_merge();
                 for (key, value) in b {
+                    if key == "<<" && !b_copied_merge {
+                        a.clear_copied_merge();
+                    }
                     match a.first_occurrence_mut(key.as_str()) {
                         Some(slot) => *slot = value,
                         None => {
@@ -29133,6 +29143,45 @@ fn merge_object_fields(
     flags: MergeFlags,
     depth: usize,
 ) -> ObjectMap {
+    let copied_merge = if left.has_copied_merge() || right.has_copied_merge() {
+        match (left.get("<<"), right.get("<<")) {
+            (Some(OwnedValue::Object(_)), Some(OwnedValue::Object(_))) => {
+                // Deep-merging two `"<<"` mappings mixes both sides' keys; only keep
+                // `copied_merge` when both sides came from copied YAML merges (#8766).
+                left.has_copied_merge() && right.has_copied_merge()
+            }
+            (Some(OwnedValue::Array(_)), Some(OwnedValue::Array(_)))
+                if flags.deep_merge_arrays || flags.append_arrays =>
+            {
+                left.has_copied_merge() && right.has_copied_merge()
+            }
+            (Some(existing), Some(incoming)) => {
+                if flags.only_new && !matches!(existing, OwnedValue::Null) {
+                    left.has_copied_merge()
+                } else if flags.only_existing
+                    && (matches!(incoming, OwnedValue::Object(_))
+                        || (matches!(incoming, OwnedValue::Array(_))
+                            && flags.deep_merge_arrays
+                            && !flags.append_arrays))
+                {
+                    false
+                } else {
+                    right.has_copied_merge()
+                }
+            }
+            (None, Some(_)) => {
+                if flags.only_existing {
+                    false
+                } else {
+                    right.has_copied_merge()
+                }
+            }
+            (Some(_), None) => left.has_copied_merge(),
+            (None, None) => false,
+        }
+    } else {
+        false
+    };
     if !flags.only_existing && !right.is_empty() {
         left.reserve(right.len());
     }
@@ -29148,6 +29197,11 @@ fn merge_object_fields(
                 }
             }
         }
+    }
+    if copied_merge && left.contains_key("<<") {
+        left.set_copied_merge(true);
+    } else if left.has_copied_merge() && !copied_merge {
+        left.clear_copied_merge();
     }
     left
 }
@@ -31826,6 +31880,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             };
             match owned {
                 OwnedValue::Object(obj) => {
+                    let copied_merge = obj.has_copied_merge();
                     // #5426 (ADR-0027 P4): every entry of a repeated key is kept, stable-sorted
                     // (`a:1, a:2, b:3`); yq copies the last value over the earlier entries.
                     let mut sorted: Vec<(String, OwnedValue)> = obj.into_occurrences();
@@ -31833,6 +31888,9 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     let mut sorted_map = ObjectMap::new();
                     for (key, value) in sorted {
                         sorted_map.push_occurrence(key, value);
+                    }
+                    if copied_merge && sorted_map.contains_key("<<") && !sorted_map.has_shadows() {
+                        sorted_map.set_copied_merge(true);
                     }
                     QueryResult::Owned(OwnedValue::Object(sorted_map))
                 }
@@ -32970,6 +33028,7 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 return QueryResult::Owned(OwnedValue::Object(result_map.into()));
             }
 
+            let copied_merge = S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key();
             let checked = match effective_fields_checked(&fields, false) {
                 Ok(list) => list,
                 Err(e) => return QueryResult::Error(e),
@@ -33053,6 +33112,9 @@ fn builtin_map_values<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                     }
                 }
+            }
+            if copied_merge && f.is_pure_identity() && result_map.map().contains_key("<<") {
+                result_map.set_copied_merge();
             }
             QueryResult::Owned(OwnedValue::Object(result_map.finish()))
         }
@@ -57919,6 +57981,18 @@ fn rest_is_yq_slice_or_identity_run(rest: &[Expr]) -> bool {
     !rest.is_empty() && rest.iter().all(is_yq_slice_or_identity_step)
 }
 
+fn is_identity_step(expr: &Expr) -> bool {
+    match unwrap_path_component(expr).0 {
+        Expr::Identity => true,
+        Expr::Pipe(stages) => stages.iter().all(is_identity_step),
+        _ => false,
+    }
+}
+
+fn rest_is_identity_only(rest: &[Expr]) -> bool {
+    rest.iter().all(is_identity_step)
+}
+
 /// Rebase remaining paths in a multi-path yq update past array removals performed by an earlier
 /// sibling path (`with((.[0], .[1]); del(.[1:]))`, #8462).
 fn rebase_remaining_update_paths(remaining: &mut [Expr], ops: &[RemovalOp]) {
@@ -58205,6 +58279,11 @@ fn set_path<S: EvalSemantics>(
             // the arms above.
             if scalar_noop.field() {
                 autovivify_array(root);
+            }
+            if S::TAG == EvalTag::Yq {
+                if let OwnedValue::Object(map) = root {
+                    map.clear_copied_merge();
+                }
             }
             let fanned = for_each_container_slot(root, |slot| {
                 *slot = new_value.clone();
@@ -58592,6 +58671,9 @@ fn set_path_steps<S: EvalSemantics>(
             Expr::Field(name) => {
                 autovivify_object(root);
                 if let OwnedValue::Object(map) = root {
+                    if S::TAG == EvalTag::Yq && name == "<<" && rest_is_identity_only(rest) {
+                        map.clear_copied_merge();
+                    }
                     map.entry(name.clone()).or_insert(OwnedValue::Null)
                 } else if optional || noop_here {
                     return Ok(());
@@ -58676,6 +58758,9 @@ fn set_path_steps<S: EvalSemantics>(
             let root_was_null = matches!(root, OwnedValue::Null);
             autovivify_object(root);
             if let OwnedValue::Object(map) = root {
+                if S::TAG == EvalTag::Yq && name == "<<" && rest_is_identity_only(rest) {
+                    map.clear_copied_merge();
+                }
                 let created = !map.contains_key(name);
                 let (result, stranded) = {
                     let current = map.entry(name.clone()).or_insert(OwnedValue::Null);
@@ -58786,6 +58871,11 @@ fn set_path_steps<S: EvalSemantics>(
             // run up front.
             if scalar_noop.field() {
                 autovivify_array(root);
+            }
+            if S::TAG == EvalTag::Yq && rest_is_identity_only(rest) {
+                if let OwnedValue::Object(map) = root {
+                    map.clear_copied_merge();
+                }
             }
             let fanned = for_each_container_slot(root, |slot| {
                 set_path_steps::<S>(
@@ -60603,6 +60693,10 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                     return Ok(UpdateStep::RemovedChild);
                 }
                 let wrote = step.wrote();
+                if S::TAG == EvalTag::Yq && wrote && name == "<<" && !filter_expr.is_pure_identity()
+                {
+                    map.clear_copied_merge();
+                }
                 // #1916 is jq-mode only. An update filter that produced no
                 // output at all (`.a |= empty`) deletes the key instead of
                 // leaving it `null` -- jq's `_modify` falls back to
@@ -60915,6 +61009,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                         }
                     } else if S::TAG == EvalTag::Yq {
                         let mut removed: Option<Vec<String>> = None;
+                        let mut replaced_merge = false;
                         for (key, value) in map.iter_mut() {
                             let child = pos.map(|pos| pos.child(OwnedValue::String(key.into())));
                             let step = update_root_with_filter_step::<S>(
@@ -60927,7 +61022,13 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                             )?;
                             if step == UpdateStep::SelfDeleted {
                                 removed.get_or_insert_with(Vec::new).push(key.to_owned());
+                            } else if step.wrote() && key == "<<" && !filter_expr.is_pure_identity()
+                            {
+                                replaced_merge = true;
                             }
+                        }
+                        if replaced_merge {
+                            map.clear_copied_merge();
                         }
                         if let Some(removed) = removed {
                             for key in &removed {
@@ -61326,6 +61427,13 @@ fn update_path_steps_impl<S: EvalSemantics>(
                             }
                             return Ok(UpdateStep::RemovedChild);
                         }
+                        if step.wrote()
+                            && name == "<<"
+                            && rest_is_identity_only(rest)
+                            && !filter_expr.is_pure_identity()
+                        {
+                            map.clear_copied_merge();
+                        }
                         if let Some(deletes) = deletes.as_mut() {
                             deletes.truncate(entry_depth);
                         }
@@ -61636,6 +61744,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                         }
                         OwnedValue::Object(map) => {
                             let mut removed: Option<Vec<String>> = None;
+                            let mut replaced_merge = false;
                             for (key, value) in map.iter_mut() {
                                 let child = outer
                                     .as_ref()
@@ -61654,7 +61763,16 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                 };
                                 if step == UpdateStep::SelfDeleted {
                                     removed.get_or_insert_with(Vec::new).push(key.to_owned());
+                                } else if step.wrote()
+                                    && key == "<<"
+                                    && rest_is_identity_only(rest)
+                                    && !filter_expr.is_pure_identity()
+                                {
+                                    replaced_merge = true;
                                 }
+                            }
+                            if replaced_merge {
+                                map.clear_copied_merge();
                             }
                             if let Some(removed) = removed {
                                 for key in &removed {
@@ -119434,6 +119552,9 @@ fn set_value_at_path_impl<S: EvalSemantics, const YQ_SETPATH: bool>(
     match key {
         OwnedValue::String(name) => match value {
             OwnedValue::Object(mut entries) => {
+                if S::TAG == EvalTag::Yq && rest.is_empty() && name.as_str() == "<<" {
+                    entries.clear_copied_merge();
+                }
                 if let Some(slot) = entries.get_mut(name.as_str()) {
                     // Replace through the slot rather than remove-and-reinsert:
                     // jq leaves an existing key where it was, and `IndexMap`
@@ -138734,6 +138855,7 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     match &value {
         StandardJson::Object(fields) => {
+            let copied_merge = S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key();
             // #1829: route through `effective_fields_checked` (matching
             // `map_values`/`to_entries`'s established Object-arm pattern)
             // instead of a raw `for field in *fields` scan -- the raw scan
@@ -138826,7 +138948,11 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     // If key not found, yq silently skips it
                 }
             }
-            QueryResult::Owned(OwnedValue::Object(result.into()))
+            let mut result_map: ObjectMap = result.into();
+            if copied_merge && result_map.contains_key("<<") {
+                result_map.set_copied_merge(true);
+            }
+            QueryResult::Owned(OwnedValue::Object(result_map))
         }
         StandardJson::Array(elements) => {
             // For arrays, pick specified indices
@@ -139098,6 +139224,7 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     match &value {
         StandardJson::Object(fields) => {
+            let copied_merge = S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key();
             // For objects, keep all keys except those in the omit list
             let omit_keys: BTreeSet<&str> = keys
                 .iter()
@@ -139149,6 +139276,9 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     let owned = to_owned_or_suppress!(&field.value, optional);
                     result.push::<S>(key.into_owned(), owned);
                 }
+            }
+            if copied_merge && !omit_keys.contains("<<") && result.map().contains_key("<<") {
+                result.set_copied_merge();
             }
             QueryResult::Owned(OwnedValue::Object(result.finish()))
         }

@@ -8868,8 +8868,17 @@ fn enforce_anchor_soundness_printed(
     origin: Option<&ReplayOrigin>,
 ) {
     let merges = enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
-    if !merges.is_empty() {
+    let spliced_unresolved = !merges.is_empty();
+    if spliced_unresolved {
         splice_unresolved_merges(value, comments, &merges);
+    }
+    // #8766: a write or reshape after a navigation (`.a[0] | .z = 9`, `.a[0] | del(.z)`,
+    // `.a[0] | sort_keys(.)`) returns an `OwnedValue` whose `CommentTree` is empty, so
+    // `enforce_anchor_soundness_aliases` saw no alias mark on `<<` to drop; splice any copied
+    // source `<<` marked on `ObjectMap` that has no surviving `*alias` mark here.
+    let spliced_copied =
+        has_unspliced_copied_merge(value, comments) && splice_copied_merges(value, comments);
+    if spliced_unresolved || spliced_copied {
         // The splice moves members, so an alias inside one may now come before its anchor.
         enforce_anchor_soundness_aliases(value, comments, sort_keys, origin);
     }
@@ -9458,6 +9467,217 @@ fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
     let rebuilt = CommentTree::object(meta, spliced_fields, spliced_keys);
     *map = spliced;
     *tree = rebuilt;
+}
+
+/// Whether `tree`'s `"<<"` entry (or any element of a sequence `"<<"`) still holds a surviving
+/// `*alias` mark, in which case `<<` is emitted as that alias rather than spliced (#8502, #8766).
+fn copied_merge_has_surviving_alias(map: &ObjectMap, tree: &CommentTree) -> bool {
+    let merge_tree = tree.field("<<");
+    if merge_tree.alias_name().is_some() {
+        return true;
+    }
+    matches!(map.get("<<"), Some(OwnedValue::Array(items))
+        if (0..items.len()).any(|i| merge_tree.at_index(i).alias_name().is_some()))
+}
+
+/// Whether `(value, comments)` contains any mapping carrying a copied source `<<` merge entry
+/// (`ObjectMap::has_copied_merge`) that has no surviving `*alias` mark and can be spliced (#8766).
+fn has_unspliced_copied_merge(value: &OwnedValue, comments: &CommentTree) -> bool {
+    has_unspliced_copied_merge_at_depth(value, comments, 0)
+}
+
+fn has_unspliced_copied_merge_at_depth(
+    value: &OwnedValue,
+    comments: &CommentTree,
+    depth: usize,
+) -> bool {
+    if depth >= succinctly::jq::MAX_VALUE_TREE_DEPTH || comments.alias_name().is_some() {
+        return false;
+    }
+    match value {
+        OwnedValue::Array(items) => items.iter().enumerate().any(|(i, item)| {
+            has_unspliced_copied_merge_at_depth(item, comments.at_index(i), depth + 1)
+        }),
+        OwnedValue::Object(map) => {
+            if map.has_copied_merge()
+                && !map.has_shadows()
+                && !copied_merge_has_surviving_alias(map, comments)
+                && match map.get("<<") {
+                    Some(OwnedValue::Object(_)) => true,
+                    Some(OwnedValue::Array(items)) => items
+                        .iter()
+                        .all(|item| matches!(item, OwnedValue::Object(_))),
+                    _ => false,
+                }
+            {
+                return true;
+            }
+            let skip_merge_field =
+                map.has_copied_merge() && copied_merge_has_surviving_alias(map, comments);
+            map.iter().any(|(k, v)| {
+                !(skip_merge_field && k == "<<")
+                    && has_unspliced_copied_merge_at_depth(v, comments.field(k), depth + 1)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Splice every mapping in `(value, comments)` whose `"<<"` entry came from a merged source's own
+/// aliased `<<` (`ObjectMap::has_copied_merge`) and has no surviving `*alias` mark (#8766).
+///
+/// Walks deepest-first so multi-level nested sources expand before the enclosing mapping splices
+/// them, and never descends into a node printed as `*alias`.
+fn splice_copied_merges(value: &mut OwnedValue, comments: &mut CommentTree) -> bool {
+    splice_copied_merges_at_depth(value, comments, 0)
+}
+
+fn splice_copied_merges_at_depth(
+    value: &mut OwnedValue,
+    comments: &mut CommentTree,
+    depth: usize,
+) -> bool {
+    if depth >= succinctly::jq::MAX_VALUE_TREE_DEPTH || comments.alias_name().is_some() {
+        return false;
+    }
+    match value {
+        OwnedValue::Array(items) => {
+            let has_child = items.iter().enumerate().any(|(i, item)| {
+                has_unspliced_copied_merge_at_depth(item, comments.at_index(i), depth + 1)
+            });
+            if !has_child {
+                return false;
+            }
+            let mut spliced = false;
+            if let CommentTree::Array(_, child_trees) = comments {
+                for (i, item) in items.iter_mut().enumerate() {
+                    if let Some(child_tree) = child_trees.get_mut(i) {
+                        spliced |= splice_copied_merges_at_depth(item, child_tree, depth + 1);
+                    } else {
+                        let mut empty = CommentTree::empty();
+                        spliced |= splice_copied_merges_at_depth(item, &mut empty, depth + 1);
+                    }
+                }
+            } else {
+                let mut empty = CommentTree::empty();
+                for item in items.iter_mut() {
+                    spliced |= splice_copied_merges_at_depth(item, &mut empty, depth + 1);
+                }
+            }
+            spliced
+        }
+        OwnedValue::Object(map) => {
+            let skip_merge_field =
+                map.has_copied_merge() && copied_merge_has_surviving_alias(map, comments);
+            let has_child = map.iter().any(|(k, v)| {
+                !(skip_merge_field && k == "<<")
+                    && has_unspliced_copied_merge_at_depth(v, comments.field(k), depth + 1)
+            });
+            let mut spliced = false;
+            if has_child {
+                if let CommentTree::Object(_, child_fields, _) = comments {
+                    for (k, v) in map.iter_mut() {
+                        if skip_merge_field && k == "<<" {
+                            continue;
+                        }
+                        if let Some(child_tree) = child_fields.get_mut(k) {
+                            spliced |= splice_copied_merges_at_depth(v, child_tree, depth + 1);
+                        } else {
+                            let mut empty = CommentTree::empty();
+                            spliced |= splice_copied_merges_at_depth(v, &mut empty, depth + 1);
+                        }
+                    }
+                } else {
+                    let mut empty = CommentTree::empty();
+                    for (k, v) in map.iter_mut() {
+                        if skip_merge_field && k == "<<" {
+                            continue;
+                        }
+                        spliced |= splice_copied_merges_at_depth(v, &mut empty, depth + 1);
+                    }
+                }
+            }
+            if !map.has_copied_merge() || map.has_shadows() {
+                return spliced;
+            }
+            if splice_copied_merge_one(map, comments) {
+                spliced = true;
+            }
+            spliced
+        }
+        _ => false,
+    }
+}
+
+/// [`splice_copied_merges`] for one mapping and its presentation (#8766), matching [`splice_merge`]
+/// while also handling an empty or non-object `CommentTree`.
+fn splice_copied_merge_one(map: &mut ObjectMap, tree: &mut CommentTree) -> bool {
+    let Some(merge) = map.get("<<").cloned() else {
+        map.clear_copied_merge();
+        return false;
+    };
+    if copied_merge_has_surviving_alias(map, tree) {
+        return false;
+    }
+    let merge_tree = tree.field("<<");
+    let sources: Vec<(&ObjectMap, &CommentTree)> = match &merge {
+        OwnedValue::Object(source) => vec![(source, merge_tree)],
+        OwnedValue::Array(items) => {
+            let sources: Option<Vec<_>> = items
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, item)| match item {
+                    OwnedValue::Object(source) => Some((source, merge_tree.at_index(i))),
+                    _ => None,
+                })
+                .collect();
+            let Some(sources) = sources else {
+                return false;
+            };
+            sources
+        }
+        _ => return false,
+    };
+    let mut spliced = ObjectMap::with_capacity(map.len());
+    let rebuilt_meta = match &*tree {
+        CommentTree::Object(meta, ..) => Some((**meta).clone()),
+        _ => None,
+    };
+    let has_tree_obj = rebuilt_meta.is_some();
+    let mut spliced_fields = IndexMap::new();
+    let mut spliced_keys = IndexMap::new();
+    let mut put = |key: &str, value: &OwnedValue, from: &CommentTree| {
+        spliced.insert(key.to_owned(), value.clone());
+        if has_tree_obj {
+            spliced_fields.insert(key.to_owned(), from.field(key).clone());
+            spliced_keys.shift_remove(key);
+            if let CommentTree::Object(_, _, from_keys) = from {
+                if let Some(key_meta) = from_keys.get(key) {
+                    spliced_keys.insert(key.to_owned(), key_meta.clone());
+                }
+            }
+        }
+    };
+    for (key, value) in map.iter() {
+        if key != "<<" {
+            put(key, value, tree);
+            continue;
+        }
+        for (source, source_tree) in &sources {
+            for (key, value) in *source {
+                // A key the mapping holds beside the `<<` keeps its value.
+                if key == "<<" || !map.contains_key(key) {
+                    put(key, value, source_tree);
+                }
+            }
+        }
+    }
+    if let Some(meta) = rebuilt_meta {
+        *tree = CommentTree::object(meta, spliced_fields, spliced_keys);
+    }
+    *map = spliced;
+    true
 }
 
 /// [`enforce_anchor_soundness`], where an alias of the trees in `origin` is held to what it stood
@@ -24715,6 +24935,20 @@ fn write_result<W: Write>(
 
     // For YAML output format (default)
     if config.output_format == OutputFormat::Yaml {
+        // #8766: backstop for YAML routes that did not pass through
+        // `enforce_anchor_soundness_printed` (e.g. `--eval-all`, `load`, owned evaluation).
+        let spliced_owned = has_unspliced_copied_merge(value, comments).then(|| {
+            let mut val = value.clone();
+            let mut tree = comments.clone();
+            if splice_copied_merges(&mut val, &mut tree) && holds_alias_mark(&tree) {
+                enforce_anchor_soundness_aliases(&val, &mut tree, config.sort_keys, None);
+            }
+            (val, tree)
+        });
+        let (value, comments) = match &spliced_owned {
+            Some((val, tree)) => (val, tree),
+            None => (value, comments),
+        };
         // For YAML, scalars are printed without quotes by default (like -r in yq)
         // A bare top-level result drops all of its own styling (#852,
         // mirroring `YamlCursor::stream_yaml_as_document`'s and

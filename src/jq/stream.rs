@@ -946,6 +946,21 @@ fn stream_owned_value_yaml<W: core::fmt::Write>(
     unit: char,
     sort_keys: bool,
 ) -> core::fmt::Result {
+    // #8766: expand any copied source `<<` merge entries when writing YAML without a `CommentTree`
+    // so the output reads back whole (rule 4(a) in `docs/compliance/yq/limitations.md`).
+    if value.has_any_copied_merge() {
+        let mut spliced = value.clone();
+        spliced.splice_copied_merges();
+        return stream_owned_value_yaml_at_depth(
+            &spliced,
+            out,
+            indent,
+            indent_spaces,
+            unit,
+            sort_keys,
+            0,
+        );
+    }
     stream_owned_value_yaml_at_depth(value, out, indent, indent_spaces, unit, sort_keys, 0)
 }
 

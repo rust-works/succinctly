@@ -816,6 +816,9 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
     if let Some(fields) = value.as_object_rendered() {
         check_nesting_depth(depth)?;
         let mut map = ObjectBuilder::new();
+        if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+            map.set_copied_merge();
+        }
         let mut guard = DisplayKeyGuard::default();
         let mut f = fields;
         let mut is_first = true;
@@ -1064,6 +1067,9 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
             return Err(too_deep());
         }
         let mut map = ObjectBuilder::new();
+        if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+            map.set_copied_merge();
+        }
         let mut guard = DisplayKeyGuard::default();
         let mut f = fields;
         let mut is_first = true;
@@ -1900,6 +1906,7 @@ fn streamed_depth_check(depth: usize) -> Result<(), EvalError> {
 pub struct ObjectBuilder<V: Teardown> {
     plain: FieldMap<V>,
     shadowed: Option<ObjectMapOf<V>>,
+    copied_merge: bool,
 }
 
 impl<V: Clone + Teardown> Default for ObjectBuilder<V> {
@@ -1920,7 +1927,14 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
         Self {
             plain: FieldMap::with_capacity(capacity),
             shadowed: None,
+            copied_merge: false,
         }
+    }
+
+    /// Mark that this object holds a copied YAML merge key (`<<`, #8766).
+    #[inline]
+    pub fn set_copied_merge(&mut self) {
+        self.copied_merge = true;
     }
 
     /// The collapsed view so far, for the key-collision checks.
@@ -1968,10 +1982,14 @@ impl<V: Clone + Teardown> ObjectBuilder<V> {
 
     #[inline]
     pub fn finish(self) -> ObjectMapOf<V> {
-        match self.shadowed {
+        let mut out = match self.shadowed {
             Some(shadowed) => shadowed,
             None => ObjectMapOf::from(self.plain),
+        };
+        if self.copied_merge {
+            out.set_copied_merge(true);
         }
+        out
     }
 }
 
@@ -2388,6 +2406,9 @@ fn to_owned_cursor_at_depth_holed<
     if let Some(fields) = value.as_object_rendered() {
         check_depth(depth)?;
         let mut map = ObjectBuilder::with_capacity(capacity);
+        if B::KEEPS_MEMBERS && S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+            map.set_copied_merge();
+        }
         let mut guard = DisplayKeyGuard::default();
         // #3478: the collision bookkeeping of a walk that keeps no members
         // (`CheckOnly`), lazy until an undecodable key appears; `map` and
@@ -4620,6 +4641,32 @@ impl KeyMeta {
         )
     }
 
+    /// This entry with `KEY_STYLE_PLAIN_MERGE` and any explicit `!!merge` tag dropped (when a
+    /// copied YAML merge `"<<"` entry is replaced or mixed with a non-merge literal, #8766).
+    /// `None` once nothing is left.
+    #[must_use]
+    pub fn without_plain_merge(&self) -> Option<Self> {
+        let style = if self.style == KEY_STYLE_PLAIN_MERGE {
+            ""
+        } else {
+            self.style
+        };
+        let tag = self
+            .tag
+            .as_deref()
+            .filter(|t| *t != "!!merge" && *t != "tag:yaml.org,2002:merge")
+            .map(str::to_string);
+        Self::with_shadows(
+            self.comment.clone(),
+            self.value_absent,
+            style,
+            self.anchor.clone(),
+            tag,
+            self.alias.clone(),
+            self.shadows.clone(),
+        )
+    }
+
     /// Whether the source quoted this key ([`is_quoted_string_style`]).
     pub fn is_quoted(&self) -> bool {
         is_quoted_string_style(self.style)
@@ -5424,6 +5471,9 @@ fn to_owned_with_comments_at_depth<V: DocumentValue, S: EvalSemantics>(
             }
         }
         let mut map = ObjectBuilder::new();
+        if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+            map.set_copied_merge();
+        }
         let mut comment_map = IndexMap::new();
         let mut key_comment_map = IndexMap::new();
         // #6335: per repeated key, one leaf per earlier entry. `IndexMap::new` does not allocate.
@@ -7197,6 +7247,9 @@ fn owned_from_standard_json_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         }
         StandardJson::Object(fields) => {
             let mut map = ObjectBuilder::new();
+            if S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key() {
+                map.set_copied_merge();
+            }
             let mut remaining = *fields;
             while let Some((field, rest)) = remaining.uncons() {
                 // A key that isn't `StandardJson::String` at all (e.g.
@@ -60182,6 +60235,7 @@ fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
     if let Err(e) = validate_cursor::<S, _>(cursor) {
         return GenericResult::Error(e);
     }
+    let copied_merge = S::TAG == EvalTag::Yq && fields.has_resolvable_merge_key();
     let walk = match effective_fields_checked_iter(fields, true) {
         Ok(walk) => walk,
         Err(e) => return GenericResult::Error(e),
@@ -60236,7 +60290,11 @@ fn map_values_of_fields<S: EvalSemantics, V: DocumentValue>(
         }
         result_map.insert(key, first);
     }
-    GenericResult::Owned(OwnedValue::Object(result_map.into()))
+    let mut obj: ObjectMapOf<OwnedValue> = result_map.into();
+    if copied_merge && f.is_pure_identity() && obj.contains_key("<<") {
+        obj.set_copied_merge(true);
+    }
+    GenericResult::Owned(OwnedValue::Object(obj))
 }
 
 /// #8585: yq's `map_values(f)` when `f` mentions bare `first`, evaluated on each member's live
@@ -98345,5 +98403,97 @@ mod direct_select_and_object_fastpath_tests {
             run_yaml("a: ~\nb: True\nc: 0x10\n", r#""\(.a)-\(.b)-\(.c)""#).unwrap(),
             vec![OwnedValue::String("null-true-16".into())]
         );
+    }
+
+    /// #8766: `copied_merge` survives a `ReindexedDoc` crossing (`(.a[0] | .z = 9) | select(.z == 9)`)
+    /// under both `std` and `no_std`, and any non-identity write to `"<<"` (even with an equal
+    /// literal value) clears it.
+    #[test]
+    fn copied_merge_survives_reindexed_doc_without_std_and_clears_on_equal_write_8766() {
+        use crate::jq::{parse_with_mode, ParserMode};
+        use crate::yaml::YamlIndex;
+
+        let yaml =
+            b"base: &base {p: 1, q: 2}\nmid: &mid\n  <<: *base\n  r: 3\na:\n  - <<: *mid\n    z: 3\n";
+        let index = YamlIndex::build_yq(yaml).unwrap();
+        let top = index.root(yaml).first_child().expect("document root");
+
+        // Post-write stage crossing `ReindexedDoc` keeps `copied_merge` without `std` TLS.
+        let expr = parse_with_mode("(.a[0] | .z = 9) | select(.z == 9)", ParserMode::Yq).unwrap();
+        let mut owned = eval_with_cursor_using::<YqSemantics, _>(&expr, top)
+            .into_owned::<YqSemantics>()
+            .unwrap()
+            .expect("one result");
+        assert!(
+            owned.has_any_copied_merge(),
+            "copied_merge must survive ReindexedDoc round-trip: {owned:?}"
+        );
+        owned.splice_copied_merges();
+        assert!(!owned.has_any_copied_merge());
+        match &owned {
+            OwnedValue::Object(map) => {
+                assert!(
+                    !map.contains_key("<<"),
+                    "spliced map still has `<<`: {map:?}"
+                );
+                assert_eq!(map.get("p"), Some(&OwnedValue::Int(1)));
+                assert_eq!(map.get("q"), Some(&OwnedValue::Int(2)));
+                assert_eq!(map.get("r"), Some(&OwnedValue::Int(3)));
+                assert_eq!(map.get("z"), Some(&OwnedValue::Int(9)));
+            }
+            other => panic!("expected object, got {other:?}"),
+        }
+
+        // Direct `ReindexedDoc::reindexed::<YqSemantics>` round-trip also preserves `copied_merge`.
+        let expr_nav = parse_with_mode(".a[0] | .z = 9", ParserMode::Yq).unwrap();
+        let written = eval_with_cursor_using::<YqSemantics, _>(&expr_nav, top)
+            .into_owned::<YqSemantics>()
+            .unwrap()
+            .expect("one result");
+        assert!(written.has_any_copied_merge());
+        let doc = written.reindexed::<YqSemantics>().unwrap();
+        let round_tripped = to_owned_cursor::<YqSemantics, _>(&doc.root()).unwrap();
+        assert!(
+            round_tripped.has_any_copied_merge(),
+            "ReindexedDoc cursor must preserve copied_merge under no_std"
+        );
+
+        // Any non-identity write to `"<<"` clears `copied_merge` even when the written literal
+        // equals the existing `{"p": 1, "q": 2}` value.
+        for filter in [
+            r#".a[0] | .["<<"] |= {"p": 1, "q": 2}"#,
+            r#".a[0] | .["<<"] = {"p": 1, "q": 2}"#,
+            r#".a[0] | (.["<<"] | .) |= {"p": 1, "q": 2}"#,
+            r#".a[0] | .["<<"] += {}"#,
+            r#".a[0] | map_values({"p": 1, "q": 2})"#,
+            r#".a[0] | .[] |= {"p": 1, "q": 2}"#,
+        ] {
+            let expr = parse_with_mode(filter, ParserMode::Yq).unwrap();
+            let val = eval_with_cursor_using::<YqSemantics, _>(&expr, top)
+                .into_owned::<YqSemantics>()
+                .unwrap()
+                .expect("one result");
+            assert!(
+                !val.has_any_copied_merge(),
+                "{filter} must clear copied_merge even for an equal literal: {val:?}"
+            );
+        }
+
+        // Pure identity updates preserve `copied_merge`.
+        for filter in [
+            r#".a[0] | .["<<"] |= ."#,
+            ".a[0] | .[] |= .",
+            ".a[0] | map_values(.)",
+        ] {
+            let expr = parse_with_mode(filter, ParserMode::Yq).unwrap();
+            let val = eval_with_cursor_using::<YqSemantics, _>(&expr, top)
+                .into_owned::<YqSemantics>()
+                .unwrap()
+                .expect("one result");
+            assert!(
+                val.has_any_copied_merge(),
+                "{filter} must preserve copied_merge: {val:?}"
+            );
+        }
     }
 }

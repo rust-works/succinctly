@@ -4918,6 +4918,18 @@ impl Expr {
         matches!(self, Self::Slice { .. })
     }
 
+    /// Whether this expression is a pure identity (`.`, `(.)`, `. | .`, ...), with no
+    /// value-replacing step (#8766).
+    #[must_use]
+    pub fn is_pure_identity(&self) -> bool {
+        match self {
+            Self::Identity => true,
+            Self::Paren(inner) => inner.is_pure_identity(),
+            Self::Pipe(stages) => !stages.is_empty() && stages.iter().all(Self::is_pure_identity),
+            _ => false,
+        }
+    }
+
     /// Create an identity expression.
     pub fn identity() -> Self {
         Self::Identity
