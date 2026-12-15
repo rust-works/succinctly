@@ -9,7 +9,8 @@ use super::{
     KeyCounts, NodeMeta, NumberRepr, OwnedValue, ResultWithComments,
 };
 use succinctly::jq::document::{
-    DistinctKeyCursors, DocumentCursor, DocumentElements, DocumentFields, DocumentValue,
+    empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
+    DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
     to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE,
@@ -402,9 +403,55 @@ fn keys_pipe_parts(expr: &Expr) -> Option<(Vec<&Expr>, bool)> {
         .then_some((stages, flow))
 }
 
+/// A pure post-construction stage that [`trace_at_depth`] can replay over the constructed value
+/// without reading files or the environment (`[.c | keys] | .[0]`, `{"x": (.c | keys)} | .x`,
+/// `[.c | keys] | .[0] | map(.)`, #5469).
+fn pure_tail_stage(expr: &Expr) -> bool {
+    supported(expr)
+        && !mentions_env(expr)
+        && !succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Load(..)))
+}
+
+/// Index `k` where a pipe `parts` splits into a `keys`-bearing navigation construction
+/// (`parts[..=k]`) followed by one or more pure supported stages (`parts[k + 1..]`, #5469),
+/// without allocating or cloning. Non-`keys` staged constructions (`[.] | .[0]`,
+/// `{"a": .a} | .b = 1`) stay on their existing routes (#7081, #865).
+fn staged_navigation_construction_split(parts: &[Expr]) -> Option<usize> {
+    if parts.len() < 2 {
+        return None;
+    }
+    let k = parts.iter().position(|part| !static_path(part))?;
+    if k + 1 >= parts.len()
+        || !navigation_construction(&parts[k])
+        || !succinctly::jq::walk::contains_builtin(&parts[k], |b| {
+            matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
+        })
+    {
+        return None;
+    }
+    parts[k + 1..].iter().all(pure_tail_stage).then_some(k)
+}
+
+/// Split a pipe whose leading part is a navigation construction (optionally preceded by static
+/// navigation steps) and whose remaining stages are pure supported reshapes (#5469):
+/// `[.c | keys] | .[0]`, `{"x": (.c | keys)} | .x`, `.c | [keys] | .[0]`.
+fn split_staged_navigation_construction(expr: &Expr) -> Option<(Expr, &[Expr])> {
+    let Expr::Pipe(parts) = expr else {
+        return None;
+    };
+    let k = staged_navigation_construction_split(parts)?;
+    let prefix = if k == 0 {
+        parts[0].clone()
+    } else {
+        Expr::Pipe(parts[..=k].to_vec().into())
+    };
+    Some((prefix, &parts[k + 1..]))
+}
+
 /// Whether `expr` is a construction whose every entry is a static read of the document, a literal,
-/// the length of a static read, arithmetic on such entries or a construction of those (#865). Such
-/// a construction is replayed from the nodes it names ([`trace_navigation_construction`]), not
+/// the length of a static read, arithmetic on such entries or a construction of those (#865),
+/// optionally followed by pure supported stages (`[.c | keys] | .[0]`, #5469). Such a
+/// construction is replayed from the nodes it names ([`trace_navigation_construction`]), not
 /// from a presentation tree of the whole document: the cost is that of the nodes it reads.
 pub(super) fn navigation_construction(expr: &Expr) -> bool {
     fn entry(expr: &Expr) -> bool {
@@ -417,7 +464,7 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                 } else if let Some((Expr::Builtin(Builtin::Length), path)) = parts.split_last() {
                     path.iter().all(static_path)
                 } else {
-                    static_path(expr)
+                    static_path(expr) || navigation_construction(expr)
                 }
             }
             // `[keys]`: the keys of the node the construction reads (#5469).
@@ -426,13 +473,19 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
         }
     }
     match expr {
-        // `.c | [.]`: the construction reads the node the path lands on.
-        Expr::Pipe(parts) => match parts.split_last() {
-            Some((last, path)) => {
-                !path.is_empty() && path.iter().all(static_path) && navigation_construction(last)
-            }
-            None => false,
-        },
+        // `.c | [.]`: the construction reads the node the path lands on; `[.c | keys] | .[0]`
+        // replays pure stages over the constructed result (#5469).
+        Expr::Pipe(parts) => {
+            staged_navigation_construction_split(parts).is_some()
+                || match parts.split_last() {
+                    Some((last, path)) => {
+                        !path.is_empty()
+                            && path.iter().all(static_path)
+                            && navigation_construction(last)
+                    }
+                    None => false,
+                }
+        }
         Expr::Paren(inner) => navigation_construction(inner),
         // `.a[1:]`: the elements of a sequence a slice keeps are its own nodes (#5429).
         Expr::Slice { .. } => true,
@@ -585,17 +638,658 @@ fn keys_pair<F: DocumentFields>(fields: &F, collapse: bool) -> Option<ResultWith
 }
 
 /// `keys` of a document node: a mapping's key nodes ([`keys_pair`]), or a sequence's indices,
-/// which carry no presentation.
+/// which carry no presentation. An unexploded alias node has no keys in yq (#7111).
 pub(super) fn node_keys_pair<C: DocumentCursor>(node: &C) -> Option<ResultWithComments> {
+    if node.is_alias() {
+        return None;
+    }
     let value = node.value();
     if let Some(fields) = value.as_object_listed() {
+        empty_fields_tail_gap_ok(&fields, Some(node)).ok()?;
         return keys_pair(&fields, COLLAPSE);
     }
-    let len = value.as_array()?.len();
+    let elements = value.as_array()?;
+    empty_elements_tail_gap_ok(&elements, Some(node)).ok()?;
+    let len = elements.len_checked().ok()?;
     Some((
         OwnedValue::Array((0..len).map(|i| OwnedValue::Int(i as i64)).collect()),
         CommentTree::array(NodeMeta::empty(), vec![CommentTree::empty(); len]),
     ))
+}
+
+/// One `keys` write resolved from the live document cursor (#5469): the target path where the
+/// write lands (`[]` for the root `. |= keys` / `. = ...`), the value written there, the
+/// presentation tree built from the mapping's key nodes (or a construction over them), and
+/// whether the RHS explicitly asked for flow style (`keys | . style = "flow"`).
+pub(super) struct KeysWriteOverlay {
+    pub target: Vec<super::MetaPathStep>,
+    pub value: OwnedValue,
+    pub tree: CommentTree,
+    pub explicit_flow: bool,
+}
+
+fn has_complex_key(value: &OwnedValue) -> bool {
+    matches!(
+        value,
+        OwnedValue::Array(items)
+            if items
+                .iter()
+                .any(|item| matches!(item, OwnedValue::Array(_) | OwnedValue::Object(_)))
+    )
+}
+
+/// Static target path for a `keys` write (`[]` for root `.`, `[Key("c")]` for `.c`,
+/// `[Key("arr"), Index(0)]` for `.arr[0]`), or `None` for any dynamic/negative/non-static path.
+fn static_target_steps(expr: &Expr) -> Option<Vec<super::MetaPathStep>> {
+    fn push(expr: &Expr, out: &mut Vec<super::MetaPathStep>) -> bool {
+        match expr {
+            Expr::Identity => true,
+            Expr::Paren(inner) => push(inner, out),
+            Expr::Field(name) => {
+                out.push(super::MetaPathStep::Key(name.clone()));
+                true
+            }
+            Expr::Index { idx, .. } if *idx >= 0 => {
+                let Ok(index) = usize::try_from(*idx) else {
+                    return false;
+                };
+                out.push(super::MetaPathStep::Index(index));
+                true
+            }
+            Expr::IndexExpr { target, .. } => {
+                if let Some((_, name)) = expr.literal_bracket_key() {
+                    if !matches!(**target, Expr::Identity) && !push(target, out) {
+                        return false;
+                    }
+                    out.push(super::MetaPathStep::Key(name.to_string()));
+                    true
+                } else {
+                    false
+                }
+            }
+            Expr::Pipe(parts) => parts.iter().all(|part| push(part, out)),
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    push(expr, &mut out).then_some(out)
+}
+
+fn paths_overlap(a: &[super::MetaPathStep], b: &[super::MetaPathStep]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn land_meta_path<C: DocumentCursor>(root: &C, steps: &[super::MetaPathStep]) -> Option<C> {
+    let mut at = *root;
+    if at.is_alias() {
+        return None;
+    }
+    for step in steps {
+        at = match step {
+            super::MetaPathStep::Key(name) => at.value().as_object()?.find_cursor(name).ok()??,
+            super::MetaPathStep::Index(idx) => at.value().as_array()?.get_cursor(*idx)?,
+        };
+        if at.is_alias() {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// Whether an `Expr::Assign` target can be written on `root`: `Some(true)` if the target already
+/// exists (with no alias on any intermediate step), `Some(false)` if it will be vivified purely
+/// as mapping keys, or `None` if it steps through a scalar, an out-of-bounds index, or an
+/// intermediate alias.
+fn target_write_status<C: DocumentCursor>(
+    root: &C,
+    target: &[super::MetaPathStep],
+) -> Option<bool> {
+    let mut at = *root;
+    if at.is_alias() {
+        return None;
+    }
+    for (i, step) in target.iter().enumerate() {
+        let is_last = i + 1 == target.len();
+        match step {
+            super::MetaPathStep::Key(name) => {
+                let fields = at.value().as_object()?;
+                match fields.find_cursor(name).ok()? {
+                    Some(child) => {
+                        if !is_last && child.is_alias() {
+                            return None;
+                        }
+                        at = child;
+                    }
+                    None => {
+                        return target[i + 1..]
+                            .iter()
+                            .all(|s| matches!(s, super::MetaPathStep::Key(_)))
+                            .then_some(false);
+                    }
+                }
+            }
+            super::MetaPathStep::Index(idx) => {
+                let elements = at.value().as_array()?;
+                let child = elements.get_cursor(*idx)?;
+                if !is_last && child.is_alias() {
+                    return None;
+                }
+                at = child;
+            }
+        }
+    }
+    Some(true)
+}
+
+/// Collect every document path read by a `navigation_construction` `expr` rooted at `base`, plus
+/// the subset of paths on which `keys` runs, so [`resolve_keys_writes`] can verify disjointness
+/// from prior writes/vivifications and decline complex keys.
+fn collect_construction_reads(
+    expr: &Expr,
+    base: &[super::MetaPathStep],
+    reads: &mut Vec<Vec<super::MetaPathStep>>,
+    keys_sources: &mut Vec<Vec<super::MetaPathStep>>,
+) -> bool {
+    let extend_path = |rel: &[super::MetaPathStep]| {
+        let mut full = Vec::with_capacity(base.len() + rel.len());
+        full.extend_from_slice(base);
+        full.extend_from_slice(rel);
+        full
+    };
+    match expr {
+        Expr::Paren(inner) => collect_construction_reads(inner, base, reads, keys_sources),
+        _ if is_closed_literal(expr) => true,
+        Expr::Builtin(Builtin::KeysUnsorted) => {
+            let full = base.to_vec();
+            reads.push(full.clone());
+            keys_sources.push(full);
+            true
+        }
+        Expr::Slice { .. } => {
+            reads.push(base.to_vec());
+            true
+        }
+        Expr::Arithmetic { left, right, .. } => {
+            collect_construction_reads(left, base, reads, keys_sources)
+                && collect_construction_reads(right, base, reads, keys_sources)
+        }
+        Expr::Array(inner) => array_operands(inner)
+            .into_iter()
+            .all(|op| collect_construction_reads(op, base, reads, keys_sources)),
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|e| collect_construction_reads(&e.value, base, reads, keys_sources)),
+        Expr::Pipe(parts) => {
+            if let Some((path, _)) = keys_pipe_parts(expr) {
+                let mut rel = Vec::new();
+                for stage in path {
+                    let Some(steps) = static_target_steps(stage) else {
+                        return false;
+                    };
+                    rel.extend(steps);
+                }
+                let full = extend_path(&rel);
+                reads.push(full.clone());
+                keys_sources.push(full);
+                true
+            } else if let Some((Expr::Builtin(Builtin::Length), path)) = parts.split_last() {
+                let mut rel = Vec::new();
+                for stage in path {
+                    let Some(steps) = static_target_steps(stage) else {
+                        return false;
+                    };
+                    rel.extend(steps);
+                }
+                reads.push(extend_path(&rel));
+                true
+            } else if static_path(expr) {
+                let Some(rel) = static_target_steps(expr) else {
+                    return false;
+                };
+                reads.push(extend_path(&rel));
+                true
+            } else if let Some((prefix, _)) = split_staged_navigation_construction(expr) {
+                collect_construction_reads(&prefix, base, reads, keys_sources)
+            } else if let Some((last, path)) = parts.split_last() {
+                let mut rel = Vec::new();
+                for stage in path {
+                    let Some(steps) = static_target_steps(stage) else {
+                        return false;
+                    };
+                    rel.extend(steps);
+                }
+                let nested_base = extend_path(&rel);
+                collect_construction_reads(last, &nested_base, reads, keys_sources)
+            } else {
+                false
+            }
+        }
+        _ if static_path(expr) => {
+            let Some(rel) = static_target_steps(expr) else {
+                return false;
+            };
+            reads.push(extend_path(&rel));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Standalone foot comments attached to the last key of a mapping (`# doc foot` directly under
+/// the final entry of a root mapping replaced by `. |= keys` / `. = keys`, #5469).
+fn last_mapping_key_foot<C: DocumentCursor>(node: &C) -> Vec<String> {
+    if !node.document_has_standalone_comments() {
+        return Vec::new();
+    }
+    let Some(fields) = node.value().as_object_listed() else {
+        return Vec::new();
+    };
+    DistinctKeyCursors::new(&fields, COLLAPSE)
+        .last()
+        .map_or_else(Vec::new, |(_, cursor)| cursor.foot_comment_raw())
+}
+
+/// Evaluate a `keys`-bearing write RHS against the live document cursor `root` (starting at
+/// `base_steps` — the target path for `|=`, or `[]` for `=`), returning `(value, tree,
+/// explicit_flow)` when safe to substitute.
+fn keys_rhs_pair<C: DocumentCursor>(
+    rhs: &Expr,
+    root: &C,
+    base_steps: &[super::MetaPathStep],
+    target_steps: &[super::MetaPathStep],
+    target_exists: bool,
+    prior_modified: &[Vec<super::MetaPathStep>],
+) -> Option<(OwnedValue, CommentTree, bool)> {
+    if let Some((path, flow)) = keys_pipe_parts(rhs) {
+        let mut source_steps = base_steps.to_vec();
+        for stage in path {
+            source_steps.extend(static_target_steps(stage)?);
+        }
+        if prior_modified
+            .iter()
+            .any(|p| paths_overlap(p, &source_steps))
+        {
+            return None;
+        }
+        if !target_exists && target_steps.starts_with(&source_steps) {
+            return None;
+        }
+        let source = land_meta_path(root, &source_steps)?;
+        let (value, mut tree) = node_keys_pair(&source)?;
+        if has_complex_key(&value) {
+            return None;
+        }
+        if target_steps.is_empty() && source_steps.is_empty() {
+            let foot = last_mapping_key_foot(&source);
+            if !foot.is_empty() {
+                *tree.meta_mut() = tree.meta().with_head_foot(Vec::new(), foot);
+            }
+        }
+        if flow {
+            tree.meta_mut().style = "flow";
+        }
+        return Some((value, tree, flow));
+    }
+    if navigation_construction(rhs)
+        && succinctly::jq::walk::contains_builtin(rhs, |b| {
+            matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
+        })
+    {
+        let mut reads = Vec::new();
+        let mut keys_sources = Vec::new();
+        if !collect_construction_reads(rhs, base_steps, &mut reads, &mut keys_sources)
+            || keys_sources.is_empty()
+        {
+            return None;
+        }
+        if reads
+            .iter()
+            .any(|r| prior_modified.iter().any(|p| paths_overlap(p, r)))
+        {
+            return None;
+        }
+        if !target_exists && reads.iter().any(|r| target_steps.starts_with(r)) {
+            return None;
+        }
+        for ks in &keys_sources {
+            let source = land_meta_path(root, ks)?;
+            let (kv, _) = node_keys_pair(&source)?;
+            if has_complex_key(&kv) {
+                return None;
+            }
+        }
+        let base_cursor = land_meta_path(root, base_steps)?;
+        let (value, tree) = trace_navigation_construction(rhs, &base_cursor)?;
+        return Some((value, tree, false));
+    }
+    None
+}
+
+/// Whether `expr` contains any assignment, deletion, or in-place reordering builtin.
+fn expr_mutates(expr: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+                | Expr::MetaAssign { .. }
+                | Expr::Builtin(
+                    Builtin::Del(_)
+                        | Builtin::SetPath(..)
+                        | Builtin::DelPaths(_)
+                        | Builtin::SortKeys(_)
+                )
+        )
+    })
+}
+
+/// Collect static target paths (allowing both key and index steps) from a single path or a
+/// comma-grouped path expression.
+fn collect_comma_target_paths(expr: &Expr, out: &mut Vec<Vec<super::MetaPathStep>>) -> bool {
+    match expr {
+        Expr::Paren(inner) => collect_comma_target_paths(inner, out),
+        Expr::Comma(parts) => parts.iter().all(|p| collect_comma_target_paths(p, out)),
+        _ => {
+            let Some(steps) = static_target_steps(expr) else {
+                return false;
+            };
+            out.push(steps);
+            true
+        }
+    }
+}
+
+/// Static pure-key paths modified by a pipe stage ahead of a `keys` write, or `None` if the stage
+/// may shift array indices, mutate aliased containers, or touch unknown paths.
+fn prior_stage_modifications(
+    stage: &Expr,
+    has_aliases: bool,
+) -> Option<Vec<Vec<super::MetaPathStep>>> {
+    fn collect_comma_key_paths(expr: &Expr, out: &mut Vec<Vec<super::MetaPathStep>>) -> bool {
+        let before = out.len();
+        if !collect_comma_target_paths(expr, out) {
+            return false;
+        }
+        out[before..].iter().all(|steps| {
+            !steps.is_empty()
+                && steps
+                    .iter()
+                    .all(|s| matches!(s, super::MetaPathStep::Key(_)))
+        })
+    }
+    match stage {
+        Expr::Paren(inner) => prior_stage_modifications(inner, has_aliases),
+        Expr::Identity | Expr::Builtin(Builtin::Debug | Builtin::DebugMsg(_)) => Some(Vec::new()),
+        Expr::Builtin(Builtin::Select(cond)) => (!expr_mutates(cond)).then(Vec::new),
+        Expr::Builtin(Builtin::Del(arg)) => {
+            let mut paths = Vec::new();
+            if !collect_comma_key_paths(arg, &mut paths) {
+                return None;
+            }
+            if has_aliases && paths.iter().any(|p| p.len() != 1) {
+                return None;
+            }
+            Some(paths)
+        }
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => {
+            if has_aliases {
+                return None;
+            }
+            let mut paths = Vec::new();
+            collect_comma_key_paths(path, &mut paths).then_some(paths)
+        }
+        _ => None,
+    }
+}
+
+/// Drop any earlier `KeysWriteOverlay` whose target is overwritten, deleted, or potentially
+/// mutated by a later non-`keys` stage in the same pipe (#5469). Non-`KeyName` metadata writes
+/// (e.g. `.c style = "flow"`) and pure pass-through stages leave overlays intact.
+fn invalidate_overlays_for_stage(
+    stage: &Expr,
+    has_aliases: bool,
+    overlays: &mut Vec<KeysWriteOverlay>,
+) {
+    if overlays.is_empty() {
+        return;
+    }
+    match stage {
+        Expr::Paren(inner) => invalidate_overlays_for_stage(inner, has_aliases, overlays),
+        Expr::Identity | Expr::Builtin(Builtin::Debug | Builtin::DebugMsg(_)) => {}
+        Expr::Builtin(Builtin::Select(cond)) if !expr_mutates(cond) => {}
+        Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName => {}
+        Expr::Builtin(Builtin::Del(path))
+        | Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => {
+            let mut paths = Vec::new();
+            if collect_comma_target_paths(path, &mut paths)
+                && (!has_aliases || paths.iter().all(|p| p.len() == 1))
+            {
+                overlays.retain(|ov| !paths.iter().any(|p| paths_overlap(&ov.target, p)));
+            } else {
+                overlays.clear();
+            }
+        }
+        _ => overlays.clear(),
+    }
+}
+
+/// Whether `expr` may yield zero outputs (so an enclosing `. |= (expr)` would keep the original
+/// document untouched, making any inner `KeysWriteOverlay` unsafe to apply by value match, #5469).
+fn may_yield_empty(expr: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Select(_) | Builtin::Empty)
+                | Expr::If { .. }
+                | Expr::Try { .. }
+                | Expr::Optional(_)
+                | Expr::Iterate
+                | Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::FuncCall { .. }
+                | Expr::DefCall { .. }
+        )
+    })
+}
+
+/// Resolve a single write stage (`Expr::Update` or `Expr::Assign`) whose RHS computes `keys` of
+/// an untouched document node (#5469), returning the rewritten stage and its overlay(s).
+fn resolve_single_keys_write<C: DocumentCursor>(
+    stage: &Expr,
+    root: &C,
+    has_aliases: bool,
+    prior_modified: &[Vec<super::MetaPathStep>],
+) -> Option<(Expr, Vec<KeysWriteOverlay>)> {
+    match stage {
+        Expr::Paren(inner) => resolve_single_keys_write(inner, root, has_aliases, prior_modified),
+        Expr::Update { path, filter } => {
+            let bare_path = super::strip_parens(path);
+            if matches!(bare_path, Expr::Identity) {
+                if let Some((value, tree, explicit_flow)) =
+                    keys_rhs_pair(filter, root, &[], &[], true, prior_modified)
+                {
+                    let rewritten = Expr::Update {
+                        path: path.clone(),
+                        filter: Box::new(Expr::tracked_value(value.clone())),
+                    };
+                    return Some((
+                        rewritten,
+                        vec![KeysWriteOverlay {
+                            target: Vec::new(),
+                            value,
+                            tree,
+                            explicit_flow,
+                        }],
+                    ));
+                }
+                if prior_modified.is_empty() && !may_yield_empty(filter) {
+                    let (rewritten, overlays) = resolve_keys_writes(filter, root, has_aliases)?;
+                    return Some((
+                        Expr::Update {
+                            path: path.clone(),
+                            filter: Box::new(rewritten),
+                        },
+                        overlays,
+                    ));
+                }
+                return None;
+            }
+            if let Expr::Comma(branches) = bare_path {
+                if branches.is_empty() {
+                    return None;
+                }
+                let mut branch_steps = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    let steps = static_target_steps(branch)?;
+                    if steps.is_empty()
+                        || prior_modified.iter().any(|p| paths_overlap(p, &steps))
+                        || branch_steps
+                            .iter()
+                            .any(|prev: &Vec<super::MetaPathStep>| paths_overlap(prev, &steps))
+                        || land_meta_path(root, &steps).is_none()
+                    {
+                        return None;
+                    }
+                    branch_steps.push(steps);
+                }
+                let mut rewritten_stages = Vec::with_capacity(branches.len());
+                let mut overlays = Vec::with_capacity(branches.len());
+                for (branch, steps) in branches.iter().zip(branch_steps) {
+                    let (value, tree, explicit_flow) =
+                        keys_rhs_pair(filter, root, &steps, &steps, true, prior_modified)?;
+                    rewritten_stages.push(Expr::Update {
+                        path: Box::new(branch.clone()),
+                        filter: Box::new(Expr::tracked_value(value.clone())),
+                    });
+                    overlays.push(KeysWriteOverlay {
+                        target: steps,
+                        value,
+                        tree,
+                        explicit_flow,
+                    });
+                }
+                return Some((Expr::Pipe(rewritten_stages.into()), overlays));
+            }
+            let target_steps = static_target_steps(path)?;
+            if prior_modified
+                .iter()
+                .any(|p| paths_overlap(p, &target_steps))
+                || land_meta_path(root, &target_steps).is_none()
+            {
+                return None;
+            }
+            let (value, tree, explicit_flow) = keys_rhs_pair(
+                filter,
+                root,
+                &target_steps,
+                &target_steps,
+                true,
+                prior_modified,
+            )?;
+            let rewritten = Expr::Update {
+                path: path.clone(),
+                filter: Box::new(Expr::tracked_value(value.clone())),
+            };
+            Some((
+                rewritten,
+                vec![KeysWriteOverlay {
+                    target: target_steps,
+                    value,
+                    tree,
+                    explicit_flow,
+                }],
+            ))
+        }
+        Expr::Assign { path, value: rhs } => {
+            let target_steps = static_target_steps(path)?;
+            let raw_exists = target_write_status(root, &target_steps)?;
+            let target_exists = raw_exists
+                && !prior_modified
+                    .iter()
+                    .any(|p| paths_overlap(p, &target_steps));
+            let (value, tree, explicit_flow) =
+                keys_rhs_pair(rhs, root, &[], &target_steps, target_exists, prior_modified)?;
+            let rewritten = Expr::Assign {
+                path: path.clone(),
+                value: Box::new(Expr::tracked_value(value.clone())),
+            };
+            Some((
+                rewritten,
+                vec![KeysWriteOverlay {
+                    target: target_steps,
+                    value,
+                    tree,
+                    explicit_flow,
+                }],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve `keys` writes (`.c |= keys`, `. |= keys`, `.c = (.c | keys)`, `.d = (.c | keys)`,
+/// `del(.b) | .c |= keys`, etc.) directly against the live YAML cursor `root` (#5469), so that:
+/// 1. `<<` merge keys and non-string YAML keys stay intact instead of being expanded or
+///    stringified by the owned-value write bridge, and
+/// 2. each key keeps its node presentation (anchor `&k`, alias `*a`, tag `!!str`/`!foo`,
+///    quoting, `!!merge` on plain `<<`) when written back into the document tree.
+pub(super) fn resolve_keys_writes<C: DocumentCursor>(
+    expr: &Expr,
+    root: &C,
+    has_aliases: bool,
+) -> Option<(Expr, Vec<KeysWriteOverlay>)> {
+    if !succinctly::jq::walk::contains_builtin(expr, |b| {
+        matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
+    }) {
+        return None;
+    }
+    match expr {
+        Expr::Paren(inner) => resolve_keys_writes(inner, root, has_aliases),
+        Expr::Pipe(stages) => {
+            let mut prior_modified: Vec<Vec<super::MetaPathStep>> = Vec::new();
+            let mut out_stages: Vec<Expr> = Vec::with_capacity(stages.len());
+            let mut overlays: Vec<KeysWriteOverlay> = Vec::new();
+            let mut any_rewritten = false;
+            let mut track_prior = true;
+            for stage in stages {
+                if track_prior {
+                    if let Some((rewritten, stage_overlays)) =
+                        resolve_single_keys_write(stage, root, has_aliases, &prior_modified)
+                    {
+                        for ov in &stage_overlays {
+                            overlays.retain(|earlier| !paths_overlap(&earlier.target, &ov.target));
+                            prior_modified.push(ov.target.clone());
+                        }
+                        if has_aliases {
+                            // After a write on an aliased document, do not resolve further
+                            // `keys` stages against the pristine cursor.
+                            track_prior = false;
+                        }
+                        out_stages.push(rewritten);
+                        overlays.extend(stage_overlays);
+                        any_rewritten = true;
+                        continue;
+                    }
+                    match prior_stage_modifications(stage, has_aliases) {
+                        Some(paths) => prior_modified.extend(paths),
+                        None => track_prior = false,
+                    }
+                }
+                invalidate_overlays_for_stage(stage, has_aliases, &mut overlays);
+                out_stages.push(stage.clone());
+            }
+            any_rewritten.then(|| (Expr::Pipe(out_stages.into()), overlays))
+        }
+        _ => resolve_single_keys_write(expr, root, has_aliases, &[]),
+    }
 }
 
 fn key_list<F: DocumentFields>(
@@ -604,7 +1298,8 @@ fn key_list<F: DocumentFields>(
 ) -> Option<(Vec<OwnedValue>, Vec<CommentTree>)> {
     let mut values = Vec::new();
     let mut trees = Vec::new();
-    for (key, cursor) in DistinctKeyCursors::new(fields, collapse) {
+    let mut cursors = DistinctKeyCursors::new(fields, collapse);
+    for (key, cursor) in cursors.by_ref() {
         let (key_value, tree) = node_pair_as(&cursor, false).ok()?;
         let text = key.as_str();
         let merge = tree.meta().tag().is_none()
@@ -632,6 +1327,9 @@ fn key_list<F: DocumentFields>(
         // as yq lists it. The caller checks the result against the evaluated one.
         values.push(key_value);
         trees.push(CommentTree::leaf(meta));
+    }
+    if cursors.is_malformed() || !cursors.trailing_gap_ok(b'}') {
+        return None;
     }
     Some((values, trees))
 }
@@ -664,8 +1362,26 @@ pub(super) fn trace_navigation_construction<C: DocumentCursor>(
     expr: &Expr,
     root: &C,
 ) -> Option<ResultWithComments> {
+    trace_navigation_construction_at_depth(expr, root, 0)
+}
+
+fn trace_navigation_construction_at_depth<C: DocumentCursor>(
+    expr: &Expr,
+    root: &C,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    if depth >= MAX_VALUE_TREE_DEPTH {
+        return None;
+    }
+    if let Some((prefix, tail)) = split_staged_navigation_construction(expr) {
+        let mut pair = trace_navigation_construction_at_depth(&prefix, root, depth + 1)?;
+        for stage in tail {
+            pair = trace_at_depth(stage, &pair, depth + 1)?;
+        }
+        return Some(pair);
+    }
     match expr {
-        Expr::Paren(inner) => trace_navigation_construction(inner, root),
+        Expr::Paren(inner) => trace_navigation_construction_at_depth(inner, root, depth + 1),
         Expr::Pipe(parts) => {
             let (last, path) = parts.split_last()?;
             let at = land(
@@ -677,10 +1393,10 @@ pub(super) fn trace_navigation_construction<C: DocumentCursor>(
             )?;
             // An absent node is for the plain route to answer.
             // `.c | keys + [.b]`: an entry of any kind, read from the node.
-            entry_pair(last, &at.node?, 0)
+            entry_pair(last, &at.node?, depth + 1)
         }
-        Expr::Arithmetic { .. } => entry_pair(expr, root, 0),
-        _ => construct(expr, root, 0),
+        Expr::Arithmetic { .. } => entry_pair(expr, root, depth),
+        _ => construct(expr, root, depth),
     }
 }
 
@@ -752,6 +1468,8 @@ fn entry_pair<C: DocumentCursor>(e: &Expr, root: &C, depth: usize) -> Option<Res
                 Some((value, tree))
             } else if static_path(e) {
                 landed_pair(&land(e, start())?)
+            } else if navigation_construction(e) {
+                trace_navigation_construction_at_depth(e, root, depth + 1)
             } else {
                 None
             }
