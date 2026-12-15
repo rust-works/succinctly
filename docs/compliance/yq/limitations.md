@@ -1294,8 +1294,8 @@ A key a filter creates from a string it spells ([#8137](https://github.com/rust-
 A key such a write's static path creates (`.m["1"] = 5`, `|=`, `+=`, `.m."1"`, `setpath(["m", "1"]; v)`, `-i`, a single path write under `ea`, and each key a deeper path creates on its way down) is marked as a string in the tree, as `-P` marks a quoted key it strips, so it is quoted as yq quotes it (`"1": 5`, `"true": 5`, `"": 5`).
 A write whose right side yq never reads, because its path only creates empty containers past a `[]` ([#8234](https://github.com/rust-works/succinctly/issues/8234)), marks the keys its path creates as the same write with a `null` right side does (`.r["0"][] = error("m")` over `b: 2` prints `"0": []`), for `=`, `|=`, the compound operators and `//=`.
 Under `ea` such a write is answered a document at a time, keeping each document's style, where no document reads its right side and no source has an `&` or `*`; with an alias, under `ea -i`, or where any document reads the right side it stays on the owned-value route, which writes such a key bare.
-A key such a write creates below a mapping key its path names with an integer index is marked too (`.m[1]["1"] = 5` is `1: {"1": 5}`), while the integer key itself stays as it was, and so is one in a sequence slot the path names with a plain decimal string (`.a["0"] = {"1": 5}`, `.a["-1"]["1"] = 5`) ([#8161](https://github.com/rust-works/succinctly/issues/8161)).
-A sequence slot spelled any other way (`.a["01"] = {"1": 5}`, `.a["0x1"]`, `.a["+1"]`) stays bare, where yq quotes it, and so does a key `setpath` creates with an integer index (`setpath(["m", 1]; 5)` over `m: {}` prints `1: 5`, where yq prints `"1": 5`).
+A key such a write creates below a mapping key its path names with an integer index is marked too (`.m[1]["1"] = 5` is `1: {"1": 5}`), while the integer key itself stays as it was, and so is one in a sequence slot the path names with an integer-spelled string (`.a["0"] = {"1": 5}`, `.a["01"] = {"1": 5}`, `.a["0x1"]`, `.a["+1"]`, `.a["-1"]["1"] = 5`) ([#8161](https://github.com/rust-works/succinctly/issues/8161), [#8726](https://github.com/rust-works/succinctly/issues/8726)).
+A key `setpath` creates with an integer index (`setpath(["m", 1]; 5)` over `m: {}`) still prints bare (`1: 5`, where yq prints `"1": 5`).
 So is a string-literal key of a construction such a write stores or merges (`.n = {"1": 5}`, `.m += {"1": 9}`, `.m *= {"1": 9}`, `.m[] = {"1": 1}`) or a filter outputs (`{"1": 5}`, `{"true": {"0x1": 1}}`, `-n`), when every key of that mapping construction is a distinct string literal and every value is a literal scalar or such a construction in turn, so that it is certain to yield exactly one value.
 A construction with any other value marks nothing: one that can yield nothing (`.a = {"1": .e[]}`, `{"1": select(false)}`) leaves the document as it was, keys and all, and one that reads the document can yield nothing or several, so `{"1": .a}` and `.m = {"1": .m.a}` still print `1:` bare, where yq prints `"1":`.
 A construction that writes a literal key twice marks nothing (`{"a": {"1": 5}, "a": .x}` keeps the last value, where yq writes `.x`'s integer key bare), and nor does a sequence construction or anything under one, whose elements a generator or `empty` puts out of step with the values it makes (`[.l[], {"1": 5}, select(false)]`): `[{"1": 5}]` still prints `- 1: 5`, where yq prints `- "1": 5`.
@@ -3683,9 +3683,9 @@ JSON and YAML input alike; a string that is no integer keeps the ordinary error.
   `Cannot index array with number` for a fractional key.
   The constructors are shared with jq mode, so a key of 30 bytes or more loses its text here too
   (`Cannot index array with string`, #5817), as it does in jq; neither wording is yq's.
-- **A mapping indexed by a number**, `{"0":"z"} | del(.[0])` (and `a: {"1": x}` | `del(.a[1])`), which yq
-  deletes when the key is a string and this build leaves: a `1:` key is an `!!int`, which yq's delete leaves
-  alone (#2353), and the value tree does not keep which spelling a key had.
+- **A mapping indexed by a number**, `{"0":"z"} | del(.[0])` and `a: {"1": x}` | `del(.a[1])`.
+  Resolved by [#8726](https://github.com/rust-works/succinctly/issues/8726): `del()` and `delpaths()` now follow the document key's YAML tag through `int_mapping_keys`, so a key whose tag is not `!!str` and whose text parses as an `i64` (`0:`, `!!int "0":`, `!custom 0:`) is left untouched by every deletion shape (`del(.m[0])`, `del(.m["0"])`, `del(.m[])`, `delpaths`), while a `!!str` key (`"0":`, `'0':`, `!!str 0:`, or any JSON key) is deleted by all of them.
+  Non-root pipes (`.m | .k = 2 | del(.[0])`), constructed literals (`{"0": 1} | del(.[0])`, `{0: 1} | del(.[0])`), update bodies (`.m |= (.[0] = 1) | del(.m[0])`), and compound merges (`.m += {0: 1} | del(.m[0])`, `.m *= {"0": 2} | del(.m[0])`) all track key tags; only a mapping that mixes distinct-tag duplicates (`m: {"0": 1}` with `.m += {0: 2}`) collapses to one entry per display string, matching `OwnedValue::Object`'s general key representation.
 
 ### A mid-chain `Field`/`Index` step hitting the wrong container type or an out-of-range array index
 
@@ -3751,20 +3751,11 @@ A mapping a filter built keeps no key types, so the same index into `(.a | . + {
 The same holds for a mapping read inside `map(...)` (`[.a] | map(.[5] | key)`) and one bound after a pipe (`.a | .[5] as $v | $v | key`).
 
 **Grouped and multi-target writes follow the same rule
-([#4085](https://github.com/rust-works/succinctly/issues/4085)).** The eager path walker
-(`navigate_static_component_ref`) reads a numeric index on a mapping by its key text, so
-`(.a[1], .a[2]) = 7`, `(.a[1], .a.x) |= "q"`, `(.a[1] // .z) = 3`, `(.a | select(.[1] == "y") | .[1]) = 1`
-and `(.a[1], .l[0]) = 3` update the members as in yq, and `del()` follows yq's two-sided rule: a
-*terminal* index on a mapping deletes nothing (`del(.a[1], .l[0])` leaves `1:` and deletes `.l[0]`,
-#2353), while a continuation walks into the member (`del(.a[1].b)` and `del(.a[1].b, .l[0])` delete
-`b` from the `1:` member), through `delete_path_steps` for one path and `delete_trie_array` for a
-comma-grouped set. A grouped `del()` carrying a float-spelled index keeps raising
-(`del(.a[1.0].b, .a[1].c)`): the trie's edge keeps the truncated index, not its spelling, so it
-cannot tell the `1.0:` member from `1:`, and refusing beats deleting from the wrong one. Two
-residues are shared with string keys and not specific to this issue: `(.a[9] // .z) = 3` does not
-create the `9:` key that yq's `//` leaves behind as `null`, and a grouped `del()` continuing past a
-scalar (`del(.a[1].b[0], .l[0])`, `del(.a.x.y[0], .l[0])`) raises `Cannot index number with number`
-where the single-path form and yq no-op.
+([#4085](https://github.com/rust-works/succinctly/issues/4085)).**
+The eager path walker (`navigate_static_component_ref`) reads a numeric index on a mapping by its key text, so `(.a[1], .a[2]) = 7`, `(.a[1], .a.x) |= "q"`, `(.a[1] // .z) = 3`, `(.a | select(.[1] == "y") | .[1]) = 1` and `(.a[1], .l[0]) = 3` update the members as in yq.
+`del()` follows yq's key-tag rule ([#2353](https://github.com/rust-works/succinctly/issues/2353), [#8726](https://github.com/rust-works/succinctly/issues/8726)): a *terminal* deletion of an int-keyed mapping entry (`1:`) leaves it alone (`del(.a[1], .l[0])` leaves `1:` and deletes `.l[0]`), a terminal deletion of a string-keyed entry (`"1":`) removes it, and a continuation walks into the member (`del(.a[1].b)` and `del(.a[1].b, .l[0])` delete `b` from the `1:` member), through `delete_path_steps` for one path and `delete_trie_array` for a comma-grouped set.
+A grouped `del()` carrying a float-spelled index keeps raising (`del(.a[1.0].b, .a[1].c)`): the trie's edge keeps the truncated index, not its spelling, so it cannot tell the `1.0:` member from `1:`, and refusing beats deleting from the wrong one.
+Two residues are shared with string keys and not specific to this issue: `(.a[9] // .z) = 3` does not create the `9:` key that yq's `//` leaves behind as `null`, and a grouped `del()` continuing past a scalar (`del(.a[1].b[0], .l[0])`, `del(.a.x.y[0], .l[0])`) raises `Cannot index number with number` where the single-path form and yq no-op.
 
 **A boolean, `null`, or collection index into a mapping or absent container ([#4087](https://github.com/rust-works/succinctly/issues/4087), [#8490](https://github.com/rust-works/succinctly/issues/8490)).**
 yq's `matchKey` compares mapping keys by `node.Value` — `"true"`, `"false"`, `"null"` for booleans and `null`, and `""` for sequence or mapping nodes (such as `first(.[])` over a mapping whose first matching member is a sequence or mapping).

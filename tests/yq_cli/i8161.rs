@@ -252,6 +252,12 @@ const SEQUENCE_ROWS: &[(&str, &str, &str)] = &[
         "a: null\n",
         "a:\n  \"0\":\n    \"1\": 5\n",
     ),
+    // #8726: `resolve_spelled_steps` parses any yq integer spelling on a sequence (`"01"` -> 1).
+    (
+        ".a[\"01\"] = {\"1\": 5}",
+        "a: [1, 2]\n",
+        "a: [1, {\"1\": 5}]\n",
+    ),
 ];
 
 /// `(filter, input, yq's output)`: keys yq prints bare, which stay bare: held keys a write does
@@ -369,8 +375,7 @@ const ALIAS_ROWS: &[(&str, &str, &str)] = &[
 /// `(filter, input, output here)`: rows still left as before, where yq differs (the gap
 /// `limitations.md` records): a key beside which yq adds a second one of the same text, an anchored,
 /// tagged held key (an anchor is also kept, where only the new key is at issue), a document that
-/// writes a key twice, a sequence construction, a sequence slot spelled other than in plain
-/// decimal, and an integer key `setpath` creates.
+/// writes a key twice, a sequence construction, and an integer key `setpath` creates.
 const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (
         ".m *= {\"a\": {\"1\": 9}}",
@@ -391,7 +396,6 @@ const LEFT_ROWS: &[(&str, &str, &str)] = &[
     (".m *= {\"1\": 9}", "m: {&k 1: a}\n", "m: {&k 1: 9}\n"),
     (".m *= {\"1\": 9}", "m: {!!int 1: a}\n", "m: {!!int 1: 9}\n"),
     (".m += [{\"1\": 5}]", "m: [1]\n", "m: [1, {1: 5}]\n"),
-    (".a[\"01\"] = {\"1\": 5}", "a: [1, 2]\n", "a: [1, {1: 5}]\n"),
     (
         ".m += {\"1\": {\"2\": 9}}",
         "m: {1: {x: 1}}\n",
