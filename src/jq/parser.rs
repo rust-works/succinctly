@@ -4743,20 +4743,30 @@ fn del_tail_targets_var_copy(tail: &Expr) -> bool {
         }
     }
     fn climbs_out_via_parent(expr: &Expr) -> bool {
-        match expr {
-            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
-            Expr::Paren(inner) | Expr::Optional(inner) => climbs_out_via_parent(inner),
-            Expr::Pipe(stages) => stages.iter().any(climbs_out_via_parent),
-            Expr::Comma(items) => items.iter().any(climbs_out_via_parent),
-            Expr::Alternative(left, right) => {
-                climbs_out_via_parent(left) || climbs_out_via_parent(right)
-            }
-            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
-                climbs_out_via_parent(target)
-            }
-            Expr::As { body, .. } | Expr::AsPattern { body, .. } => climbs_out_via_parent(body),
-            _ => false,
+        use super::walk::{search_subexpr, Visit};
+        fn has_parent_or_call(e: &Expr) -> bool {
+            matches!(
+                e,
+                Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
+                    | Expr::FuncCall { .. }
+            )
         }
+        search_subexpr(expr, &mut |e| match e {
+            // In yq mode `first(f)` desugars to `first(.[]? | select(f))`, so inspect inside
+            // `FirstExpr` without skipping its synthetic `select(...)` (#8962).
+            Expr::FirstExpr(inner) => {
+                if any_subexpr(inner, &mut has_parent_or_call) {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            // Standalone `select(...)` predicates inspect `$v`'s copy without changing the
+            // deletion target (`del($v[] | select(parent | length == 4)) | $v`, #8454).
+            Expr::Builtin(Builtin::Select(_)) => Visit::Skip,
+            other if has_parent_or_call(other) => Visit::Found,
+            _ => Visit::Descend,
+        })
     }
     steps_into_child(tail) && !climbs_out_via_parent(tail)
 }

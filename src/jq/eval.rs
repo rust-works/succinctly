@@ -59474,16 +59474,63 @@ pub(crate) fn reads_parent(expr: &Expr) -> bool {
     })
 }
 
-/// Whether a `select(...)` or `if` condition may read `parent` / `parent(n)` directly or through
-/// dynamic `eval(...)` or user-defined `def` calls (#8951).
-fn cond_may_read_parent(expr: &Expr) -> bool {
+/// Whether a `select(...)` or `if` condition may read `parent` / `parent(n)` or node position
+/// (`key`, `is_key`, `path`) directly or through dynamic `eval(...)` or user-defined `def` calls
+/// (#8951, #8962).
+fn cond_may_read_parent_or_pos(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Parent
+                    | Builtin::ParentN(_)
+                    | Builtin::Key
+                    | Builtin::IsKey
+                    | Builtin::PathNoArg
+                    | Builtin::EvalExpr(..)
+            ) | Expr::DefCall { .. }
+        )
+    })
+}
+
+/// Whether `expr` reads `parent` / `parent(n)` or dynamic `eval(...)`, either directly or inside
+/// a `def` body (descending through `Expr::DefCall` via `any_subexpr` with cycle/DAG dedup,
+/// #8962).
+fn reads_parent_or_eval(expr: &Expr) -> bool {
     any_subexpr(expr, &mut |e| {
         matches!(
             e,
             Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
-                | Expr::DefCall { .. }
         )
     })
+}
+
+/// Whether a pipe stage may evaluate `key` as its output (rather than reading `key` inside a
+/// `select`/`if` condition), including through `?`, `with_dtf`, `,`, `//`, or a `def` body
+/// (#8962).
+fn stage_may_emit_key_node(expr: &Expr) -> bool {
+    fn inner(expr: &Expr, depth: usize) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        search_subexpr(expr, &mut |e| match e {
+            Expr::Builtin(Builtin::Select(_)) => Visit::Skip,
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if inner(then_branch, depth + 1) || inner(else_branch, depth + 1) {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            Expr::Builtin(Builtin::Key) => Visit::Found,
+            _ => Visit::Descend,
+        })
+    }
+    inner(expr, 0)
 }
 
 /// [`UpdatePos`] rewritten into the filter it positions, or the filter
@@ -64529,10 +64576,16 @@ pub(crate) struct Frame {
     /// Document root for resolving `parent`/`parent(n)` in a yq write target (#8934).
     yq_write_root: Option<Rc<OwnedValue>>,
     /// Whether the current resolver position was reached from a yq variable-rooted write branch
-    /// (`PathBranch::yq_var_noop`, #8951), so any `parent` / `parent(n)` reached downstream
-    /// (including through `select(true)`, `.`, `with_dtf`, `eval`, `,`, `//`, `def`) refuses
-    /// loudly instead of returning empty and letting `//` write a fallback target.
+    /// (`PathBranch::yq_var_noop`, #8951) or `del()` fallback branch (#8962), so any `parent` /
+    /// `parent(n)` reached downstream (including through `select(true)`, `.`, `with_dtf`, `eval`,
+    /// `,`, `//`, `def`) refuses loudly instead of returning empty and letting `//` write or
+    /// delete a fallback target.
     yq_var_rooted: bool,
+    /// Whether the path resolver is running in yq `del()` fallback mode (`resolve_del_path_branches`,
+    /// #8962), where reaching `parent` / `parent(n)` (outside a fold `init`, #8036) cannot see the
+    /// live ancestor node and must refuse loudly instead of returning empty and letting `//`
+    /// silently delete a fallback target.
+    yq_del_refuse_parent: bool,
 }
 
 /// Whether, and where, a branch's path register was lost (#3267) -- see
@@ -64593,6 +64646,7 @@ impl Frame {
             yq_in_alt_left: false,
             yq_write_root: None,
             yq_var_rooted: false,
+            yq_del_refuse_parent: false,
         }
     }
 
@@ -64611,7 +64665,13 @@ impl Frame {
             yq_in_alt_left: false,
             yq_write_root: None,
             yq_var_rooted: false,
+            yq_del_refuse_parent: false,
         }
+    }
+
+    /// Whether this frame is resolving a yq write target or yq `del()` fallback target (#8962).
+    fn yq_write_or_del(&self) -> bool {
+        self.yq_write_target.is_write() || self.yq_del_refuse_parent
     }
 
     /// The same invocation at a position this caller cannot prove.
@@ -64628,6 +64688,7 @@ impl Frame {
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
+            yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
     }
 
@@ -64663,6 +64724,7 @@ impl Frame {
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
+            yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
     }
 
@@ -64723,6 +64785,7 @@ impl Frame {
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
+            yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
     }
 
@@ -64741,6 +64804,7 @@ impl Frame {
             yq_in_alt_left: self.yq_in_alt_left,
             yq_write_root: self.yq_write_root.clone(),
             yq_var_rooted: self.yq_var_rooted,
+            yq_del_refuse_parent: self.yq_del_refuse_parent,
         }
     }
 
@@ -70382,10 +70446,11 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 )
                 .into(),
             ),
-            // #8951: on a variable-rooted write branch, bare `first` on a scalar or empty array
-            // must not silently return empty and let `//` write a fallback target.
-            _ if frame.yq_write_target.is_write() && frame.yq_var_rooted => {
-                ResolveFlow::Escaped(EvalError::invalid_path_expression(value).into())
+            // #8951 / #8962: on a variable-rooted write or `del()` fallback branch, bare `first`
+            // on a scalar or empty array must not silently return empty and let `//` write or
+            // delete a fallback target.
+            _ if frame.yq_write_or_del() && frame.yq_var_rooted => {
+                ResolveFlow::Escaped(EvalError::invalid_path_expression_guessed(value).into())
             }
             _ => ResolveFlow::Exhausted,
         },
@@ -70415,15 +70480,26 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 sink,
             )
         }
-        // #8951 (yq mode): `parent` / `parent(n)` reached from a variable-rooted write branch
-        // (directly or through intervening stages such as `select(true)`, `.`, `with_dtf`,
-        // `eval`, `,`, `//`, `def`) can climb back to the live document in yq; refuse loudly
-        // rather than returning empty and letting `//` write a fallback target. Checked before
+        // #8951 / #8962 (yq mode): `parent` / `parent(n)` reached from a variable-rooted write
+        // branch (directly or through intervening stages such as `select(true)`, `.`, `with_dtf`,
+        // `eval`, `,`, `//`, `def`) or anywhere in the `del()` fallback resolver (outside a fold
+        // `init`, #8036) cannot see the live ancestor node and must refuse loudly rather than
+        // returning empty and letting `//` write or delete a fallback target. Checked before
         // `frame.yq_write_root.is_some()` so dynamic `eval("parent")` is caught too.
         Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
-            if S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() && frame.yq_var_rooted =>
+            if S::TAG == EvalTag::Yq
+                && (frame.yq_del_refuse_parent
+                    || (frame.yq_write_target.is_write() && frame.yq_var_rooted)) =>
         {
-            ResolveFlow::Escaped(EvalError::invalid_path_expression(value).into())
+            ResolveFlow::Escaped(EvalError::invalid_path_expression_guessed(value).into())
+        }
+        // #8962 (yq mode): `key` on a variable-rooted `del()` fallback branch cannot observe
+        // `$v`'s live key in value mode and would return empty, letting `//` silently delete a
+        // fallback target; refuse loudly instead.
+        Expr::Builtin(Builtin::Key)
+            if S::TAG == EvalTag::Yq && frame.yq_del_refuse_parent && frame.yq_var_rooted =>
+        {
+            ResolveFlow::Escaped(EvalError::invalid_path_expression_guessed(value).into())
         }
         // #8934 (yq mode): `parent` / `parent(n)` in a write target climbs to the ancestor node
         // in the document (or yields nothing when past the root).
@@ -70590,15 +70666,19 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // `eval_fanout`. `cond` is still walked to completion, so a later
         // error/break still escapes with the correct (now-capped) prefix.
         Expr::Builtin(Builtin::Select(cond)) => {
-            // #8951: `select(parent ...)` on a variable-rooted write branch cannot observe `$v`'s
-            // live parent in value mode, so evaluating it would drop `$v` and let `//` write a
-            // fallback target; refuse loudly instead.
+            // #8951 / #8962: `select(parent ...)` / `select(key ...)` on a variable-rooted write
+            // or `del()` fallback branch (or `select(parent ...)` anywhere in `del()` fallback)
+            // cannot observe the live node's parent/key in value mode, so evaluating it would drop
+            // the branch and let `//` write or delete a fallback target; refuse loudly instead.
             if S::TAG == EvalTag::Yq
-                && frame.yq_write_target.is_write()
-                && frame.yq_var_rooted
-                && cond_may_read_parent(cond)
+                && ((frame.yq_write_or_del()
+                    && frame.yq_var_rooted
+                    && cond_may_read_parent_or_pos(cond))
+                    || (frame.yq_del_refuse_parent && reads_parent_or_eval(cond)))
             {
-                return ResolveFlow::Escaped(EvalError::invalid_path_expression(value).into());
+                return ResolveFlow::Escaped(
+                    EvalError::invalid_path_expression_guessed(value).into(),
+                );
             }
             let mut already_emitted = false;
             // #6206: a `key` in the condition reads the key of the node the select stands at, which
@@ -70680,13 +70760,18 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             then_branch,
             else_branch,
         } => {
-            // #8951: same guard as `Select` for `if parent ...` on a variable-rooted write branch.
+            // #8951 / #8962: same guard as `Select` for `if parent ...` / `if key ...` on a
+            // variable-rooted write or `del()` fallback branch (or `if parent ...` in `del()`
+            // fallback).
             if S::TAG == EvalTag::Yq
-                && frame.yq_write_target.is_write()
-                && frame.yq_var_rooted
-                && cond_may_read_parent(cond)
+                && ((frame.yq_write_or_del()
+                    && frame.yq_var_rooted
+                    && cond_may_read_parent_or_pos(cond))
+                    || (frame.yq_del_refuse_parent && reads_parent_or_eval(cond)))
             {
-                return ResolveFlow::Escaped(EvalError::invalid_path_expression(value).into());
+                return ResolveFlow::Escaped(
+                    EvalError::invalid_path_expression_guessed(value).into(),
+                );
             }
             let is_key_bound = (S::TAG == EvalTag::Yq)
                 .then(|| bind_select_is_key(cond, frame))
@@ -70812,7 +70897,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
             // path-mode interpreter, #5233), so the handler below is yq's: the
             // payload is untracked and no register is in hand.
             let var_rooted_yq_write =
-                S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() && frame.yq_var_rooted;
+                S::TAG == EvalTag::Yq && frame.yq_write_or_del() && frame.yq_var_rooted;
             match resolve_node_sink::<S>(expr, value, trackable, snapshot, frame, keep, sink) {
                 ResolveFlow::Escaped(EvalEscape::Error(e))
                     if !(e.is_uncatchable()
@@ -71494,7 +71579,12 @@ fn resolve_node_eager<'a, S: EvalSemantics>(
                     YqVarNoop::AllowAutoCreate
                 };
                 Ok(vec![PathBranch::yq_var_noop(marker.value.clone(), mode)])
-            } else if trackable && marker_identical::<S>(marker, value, frame) {
+            } else if trackable
+                && !(S::TAG == EvalTag::Yq
+                    && frame.yq_del_refuse_parent
+                    && matches!(marker.origin, Origin::Untracked))
+                && marker_identical::<S>(marker, value, frame)
+            {
                 Ok(vec![PathBranch::new(
                     PathPrefix::root(),
                     Cow::Borrowed(value),
@@ -71527,7 +71617,7 @@ fn resolve_node_eager<'a, S: EvalSemantics>(
                 } else {
                     &marker.origin
                 };
-                let yq_var_rooted = S::TAG == EvalTag::Yq && frame.yq_write_target.is_write();
+                let yq_var_rooted = S::TAG == EvalTag::Yq && frame.yq_write_or_del();
                 resolve_leaf::<S>(expr, value, trackable, snapshot, frame, keep).map(|branches| {
                     branches
                         .into_iter()
@@ -71901,7 +71991,7 @@ fn resolve_optional_sink<'a, S: EvalSemantics>(
                     if !(e.is_uncatchable()
                         || ((bare_navigation_primitive
                             || (S::TAG == EvalTag::Yq
-                                && frame.yq_write_target.is_write()
+                                && frame.yq_write_or_del()
                                 && frame.yq_var_rooted))
                             && e.is_untracked_navigation_error())) =>
                 {
@@ -86457,11 +86547,12 @@ fn resolve_as_source_sink<'a, S: EvalSemantics>(
             identity_at.clone(),
             if ambiguous {
                 Some(Origin::Unproven)
-            } else if S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() {
-                // #2643: in yq write-target resolution, wrap every `as`-bound value in
-                // `Expr::TrackedVar` (even non-identity sources like `.a as $y`) so downstream
-                // stages can distinguish a variable-rooted target (`$y.b`) from a plain literal or
-                // constructed value, without certifying it as a live document path.
+            } else if S::TAG == EvalTag::Yq && frame.yq_write_or_del() {
+                // #2643 / #8962: in yq write-target and `del()` fallback resolution, wrap every
+                // `as`-bound value in `Expr::TrackedVar` (even non-identity sources like
+                // `.a as $y`) so downstream stages can distinguish a variable-rooted target
+                // (`$y.b`, `$y | parent`) from a plain literal or constructed value, without
+                // certifying it as a live document path.
                 origin.or(Some(Origin::Untracked))
             } else {
                 origin
@@ -91296,13 +91387,16 @@ fn resolve_reduce<'a, S: EvalSemantics>(
         }
         Demand::Continue
     };
-    // #8036 / #8934: in yq mode, the fold path resolver uses jq's register model where a navigating
-    // INIT moves the register off the root and causes SOURCE's own navigation to fail with an
-    // invalid path error; keep `parent`/`parent(n)` inside `init` on the `#8036` path.
-    let init_frame = (S::TAG == EvalTag::Yq && frame.yq_write_root.is_some()).then(|| Frame {
-        yq_write_root: None,
-        ..frame.clone()
-    });
+    // #8036 / #8934 / #8962: in yq mode, the fold path resolver uses jq's register model where a
+    // navigating INIT moves the register off the root and causes SOURCE's own navigation to fail
+    // with an invalid path error; keep `parent`/`parent(n)` inside `init` on the `#8036` path.
+    let init_frame = (S::TAG == EvalTag::Yq
+        && (frame.yq_write_root.is_some() || frame.yq_del_refuse_parent))
+        .then(|| Frame {
+            yq_write_root: None,
+            yq_del_refuse_parent: false,
+            ..frame.clone()
+        });
     let init_flow = resolve_node_sink::<S>(
         init,
         value,
@@ -93040,13 +93134,16 @@ fn resolve_foreach<'a, S: EvalSemantics>(
         }
         Demand::Continue
     };
-    // #8036 / #8934: in yq mode, the fold path resolver uses jq's register model where a navigating
-    // INIT moves the register off the root and causes SOURCE's own navigation to fail with an
-    // invalid path error; keep `parent`/`parent(n)` inside `init` on the `#8036` path.
-    let init_frame = (S::TAG == EvalTag::Yq && frame.yq_write_root.is_some()).then(|| Frame {
-        yq_write_root: None,
-        ..frame.clone()
-    });
+    // #8036 / #8934 / #8962: in yq mode, the fold path resolver uses jq's register model where a
+    // navigating INIT moves the register off the root and causes SOURCE's own navigation to fail
+    // with an invalid path error; keep `parent`/`parent(n)` inside `init` on the `#8036` path.
+    let init_frame = (S::TAG == EvalTag::Yq
+        && (frame.yq_write_root.is_some() || frame.yq_del_refuse_parent))
+        .then(|| Frame {
+            yq_write_root: None,
+            yq_del_refuse_parent: false,
+            ..frame.clone()
+        });
     let init_flow = resolve_node_sink::<S>(
         init,
         value,
@@ -98361,6 +98458,23 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     }
 
     let element = &flat[stage_index];
+    // #8962 (yq mode): in `resolve_node_sink`, `Builtin::Key` falls through to value evaluation
+    // and returns empty. When a yq `del()` fallback pipe or variable-rooted write pipe evaluates
+    // `key` before a later stage that may read `parent` / `parent(n)` / `eval(...)` (including
+    // through a `def` body), refuse loudly instead of silently dropping the branch at `key` and
+    // letting `//` write or delete a fallback target. Terminal `key`
+    // (`(.a as $y | .c | $y | key) = 5`, `del(.a | key | key)`) has no `parent` stage after it,
+    // and non-variable `=` (`(.b | key | parent) = error("x")`, #8149) keeps its existing path.
+    if S::TAG == EvalTag::Yq
+        && (frame.yq_del_refuse_parent
+            || (frame.yq_write_target.is_write() && (branch.yq_var_rooted || frame.yq_var_rooted)))
+        && stage_may_emit_key_node(element)
+        && flat[stage_index + 1..].iter().any(reads_parent_or_eval)
+    {
+        return ResolveFlow::Escaped(
+            EvalError::invalid_path_expression_guessed(&branch.value).into(),
+        );
+    }
     // #2050: `keep` is this whole call's *terminal* demand (typically
     // `Keep::First`, #987's "stop a generator after its first output"
     // rule) — correct only for the position nothing else in this pipe
@@ -99132,6 +99246,8 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     let mut frame = Frame::enter(expr);
     if S::TAG == EvalTag::Yq {
         frame.yq_write_target = yq_write_target;
+        frame.yq_del_refuse_parent =
+            matches!(untracked, Untracked::KeepInOrder) && !yq_write_target.is_write();
     }
     // #8718: in yq mode with active aliases, track the resolver's position from the document root
     // so `..`/`...` stop at untouched alias nodes and `select`/`if` conditions read alias-node
@@ -124067,6 +124183,17 @@ impl YqDelParent {
         Self(Some(Rc::new(node)))
     }
 
+    /// A detached variable binding whose original parent chain was discarded at bind time
+    /// (`YqBindSlot::Detached`, #8962). Stepping `parent` / `parent(n)` across it refuses loudly
+    /// instead of fabricating a falsy `Parentless(Null)` that lets `//` delete a fallback target.
+    fn unknown() -> Self {
+        Self(None)
+    }
+
+    fn is_unknown(&self) -> bool {
+        self.0.is_none()
+    }
+
     fn as_deref(&self) -> Option<&YqDelNode> {
         self.0.as_deref()
     }
@@ -124658,11 +124785,6 @@ fn yq_del_subexpr_preserves_parent(expr: &Expr) -> bool {
     }
 }
 
-fn yq_del_as_body_reads_parent_on_var(var: &str, body: &Expr) -> bool {
-    needs_path_context_outside_errors(body)
-        && any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var))
-}
-
 /// Whether `expr` contains a `--jq-extensions`-only builtin that has no yq oracle, so
 /// `yq_del_walk_admitted_in` declines it and preserves ADR-0018 refusal guards (#3653, #3767).
 #[inline(never)]
@@ -124700,7 +124822,11 @@ fn contains_jq_only_del_subexpr_builtin(expr: &Expr) -> bool {
 /// bypassing `#8020` on nested `select(...)` conditions, and without letting `parent`/`parent(n)`
 /// run downstream of an unhandled `_ if mode.is_subexpr()` stage (#8824).
 fn yq_del_subexpr_admitted(expr: &Expr) -> bool {
-    if contains_jq_only_del_subexpr_builtin(expr) {
+    if contains_jq_only_del_subexpr_builtin(expr)
+        || any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::EvalExpr(..)))
+        })
+    {
         return false;
     }
     let shape = yq_owned_document::current();
@@ -124785,14 +124911,8 @@ fn yq_del_subexpr_admitted_in(expr: &Expr, parent_intact: bool) -> bool {
                 }
         }),
         Expr::As {
-            expr: rhs,
-            var,
-            body,
-        } => {
-            !yq_del_as_body_reads_parent_on_var(var, body)
-                && yq_del_subexpr_admitted_in(rhs, true)
-                && yq_del_subexpr_admitted_in(body, true)
-        }
+            expr: rhs, body, ..
+        } => yq_del_subexpr_admitted_in(rhs, true) && yq_del_subexpr_admitted_in(body, true),
         _ => false,
     }
 }
@@ -125063,7 +125183,7 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             var,
             body,
         } => {
-            if yq_del_as_body_reads_parent_on_var(var, body) || !yq_del_subexpr_admitted(rhs) {
+            if !yq_del_subexpr_admitted(rhs) {
                 return false;
             }
             let mut next_bound = bound_vars.to_vec();
@@ -125280,9 +125400,11 @@ fn yq_del_node_from_tracked(tv: &Tracked) -> YqDelNode {
                 key_state: YqDelKeyState::Normal,
             }
         }
-        Some(YqBindSlot::Detached) => {
-            YqDelNode::detached(tv.value.clone(), YqDelNode::parentless(OwnedValue::Null))
-        }
+        Some(YqBindSlot::Detached) => YqDelNode::Detached {
+            value: tv.value.clone(),
+            slice_origin: None,
+            parent: YqDelParent::unknown(),
+        },
         _ => YqDelNode::parentless(tv.value.clone()),
     }
 }
@@ -125304,7 +125426,7 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                     YqDelPathStep::ObjectIntKey(_) => None,
                 })
                 .collect();
-            steps.map(YqBindSlot::Live)
+            Some(steps.map_or(YqBindSlot::Detached, YqBindSlot::Live))
         }
         YqDelNode::Detached { .. } => Some(YqBindSlot::Detached),
         YqDelNode::Parentless { .. } => None,
@@ -125370,23 +125492,31 @@ fn yq_del_upgrade_detached_container(node: YqDelNode, doc: &OwnedValue) -> YqDel
     }
 }
 
-fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Option<YqDelNode> {
+fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Result<Option<YqDelNode>, EvalError> {
     match node {
-        YqDelNode::Detached { parent, .. } => parent.into_node(),
-        YqDelNode::Parentless { .. } => None,
+        YqDelNode::Detached { value, parent, .. } => {
+            if parent.is_unknown() {
+                Err(EvalError::invalid_path_expression_guessed(&value))
+            } else {
+                Ok(parent.into_node())
+            }
+        }
+        YqDelNode::Parentless { .. } => Ok(None),
         YqDelNode::Live {
             mut path,
             key_state,
             ..
         } => {
             if path.is_empty() {
-                return None;
+                return Ok(None);
             }
             if key_state.is_own_only() {
                 // Retargeted `...` key nodes belong to the parent mapping's own key table, so
                 // pop the retargeted key first instead of letting `<<: *m` redirect the child
                 // path to a merged anchor (#4476).
-                path.pop()?;
+                if path.pop().is_none() {
+                    return Ok(None);
+                }
                 if alias_identity::active() && !path.is_empty() {
                     if let Some(redirected) = yq_del_redirect_container_path(doc, &path) {
                         path = redirected;
@@ -125403,30 +125533,30 @@ fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Option<YqDelNode> {
                         path = redirected;
                     }
                 }
-                path.pop()?;
+                if path.pop().is_none() {
+                    return Ok(None);
+                }
             }
-            Some(YqDelNode::Live {
+            Ok(Some(YqDelNode::Live {
                 path,
                 value_override: None,
                 slice_source: None,
                 key_state: YqDelKeyState::Normal,
-            })
+            }))
         }
     }
 }
 
-fn yq_del_node_depth(mut node: &YqDelNode, doc: &OwnedValue) -> usize {
+fn yq_del_node_depth(mut node: &YqDelNode, doc: &OwnedValue) -> Option<usize> {
     let mut detached_hops = 0usize;
     loop {
         match node {
             YqDelNode::Detached { parent, .. } => {
-                let Some(next) = parent.as_deref() else {
-                    return detached_hops;
-                };
+                let next = parent.as_deref()?;
                 detached_hops += 1;
                 node = next;
             }
-            YqDelNode::Parentless { .. } => return detached_hops,
+            YqDelNode::Parentless { .. } => return Some(detached_hops),
             YqDelNode::Live {
                 path, key_state, ..
             } => {
@@ -125448,7 +125578,7 @@ fn yq_del_node_depth(mut node: &YqDelNode, doc: &OwnedValue) -> usize {
                 } else {
                     path.len()
                 };
-                return detached_hops + live_depth;
+                return Some(detached_hops + live_depth);
             }
         }
     }
@@ -127083,7 +127213,7 @@ fn yq_del_walk_expr_inner(
         Expr::Builtin(Builtin::Parent) => {
             let mut out = Vec::new();
             for node in nodes {
-                if let Some(parent) = yq_del_step_parent(node, doc) {
+                if let Some(parent) = yq_del_step_parent(node, doc).map_err(EvalEscape::from)? {
                     out.push(parent);
                 }
             }
@@ -127099,17 +127229,35 @@ fn yq_del_walk_expr_inner(
                 };
                 let depth = yq_del_node_depth(&node, doc);
                 for n_val in counts {
-                    let hops = match classify_parent_n::<YqSemantics>(&n_val, depth) {
-                        Ok(n) => n,
-                        Err(e) if suppresses(&e, optional) => continue,
-                        Err(e) => return Err(e.into()),
+                    let hops = match depth {
+                        Some(d) => match classify_parent_n::<YqSemantics>(&n_val, d) {
+                            Ok(n) => n,
+                            Err(e) if suppresses(&e, optional) => continue,
+                            Err(e) => return Err(e.into()),
+                        },
+                        None => {
+                            if n_val
+                                .as_f64()
+                                .is_some_and(|r| r < 0.0 && (r.fract() == 0.0 || r.is_infinite()))
+                            {
+                                return Err(EvalError::invalid_path_expression_guessed(
+                                    node.value(doc),
+                                )
+                                .into());
+                            }
+                            match classify_parent_n::<YqSemantics>(&n_val, 0) {
+                                Ok(n) => n,
+                                Err(e) if suppresses(&e, optional) => continue,
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
                     };
                     let mut cur = Some(node.clone());
                     for _ in 0..hops {
-                        cur = cur.and_then(|c| yq_del_step_parent(c, doc));
-                        if cur.is_none() {
+                        let Some(c) = cur else {
                             break;
-                        }
+                        };
+                        cur = yq_del_step_parent(c, doc).map_err(EvalEscape::from)?;
                     }
                     if let Some(target) = cur {
                         out.push(target);

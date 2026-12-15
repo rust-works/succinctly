@@ -800,7 +800,7 @@ fn yq_del_walk_subexpr_binary_parent_and_errors_8825() -> Result<()> {
             "del(.a | select(.[(parent | .s):(parent | .e)] | length == 1))",
             r#"{"s":0,"e":1,"b":2}"#,
         ),
-        // `yq_del_as_body_reads_parent_on_var` declines walker cleanly into fallback
+        // `key` inside `select` declines walker cleanly into fallback
         (
             ab,
             r#"del(.a | select(1 as $v | $v == 1 and key == "a"))"#,
