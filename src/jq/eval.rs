@@ -30346,6 +30346,85 @@ pub(crate) fn yq_sort_by<T>(items: &mut [T], keys: impl Fn(&T) -> &[OwnedValue])
     crate::util::sort::apply_permutation(items, &mut order);
 }
 
+/// Permutation of `0..items.len()` produced by yq's `sort` (`key_expr == None`) or
+/// `sort_by(key_expr)` over `items`, preserving exact input-element identity even across
+/// duplicate values (#8485).
+///
+/// Returns `None` if evaluating `key_expr` fails or reindexing an element fails.
+#[doc(hidden)]
+pub fn yq_sort_permutation(items: &[OwnedValue], key_expr: Option<&Expr>) -> Option<Vec<usize>> {
+    fn is_bare_identity(mut expr: &Expr) -> bool {
+        while let Expr::Paren(inner) = expr {
+            expr = inner;
+        }
+        matches!(expr, Expr::Identity)
+    }
+
+    let n = items.len();
+    if n <= 1 {
+        return Some((0..n).collect());
+    }
+    let Some(f) = key_expr.filter(|f| !is_bare_identity(f)) else {
+        let mut keyed: Vec<(OwnedValue, usize)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.clone(), i))
+            .collect();
+        yq_sort_by(&mut keyed, |(item, _)| core::slice::from_ref(item));
+        return Some(keyed.into_iter().map(|(_, i)| i).collect());
+    };
+    let _scope = by_key_scope::<YqSemantics>();
+    let mut keyed: Vec<(Vec<OwnedValue>, usize)> = vec_with_capacity(n);
+    for (i, item) in items.iter().enumerate() {
+        let doc = Rc::new(item.reindexed_without_provenance::<JqSemantics>().ok()?);
+        let key = super::eval_generic::with_reindexed_document(&doc, || {
+            collect_array_items::<Vec<u64>, YqSemantics>(f, doc.root().value(), false).ok()
+        })?;
+        keyed.push((key, i));
+    }
+    yq_sort_by(&mut keyed, |(key, _)| key.as_slice());
+    Some(keyed.into_iter().map(|(_, i)| i).collect())
+}
+
+/// Resolve a yq computed slice `.[start:end]` over an `OwnedValue::Array` to its element
+/// `Range<usize>` (#8485).
+///
+/// Returns `None` if `input` is not an array, if either bound produces other than one value, or
+/// if bound classification or resolution fails.
+#[doc(hidden)]
+pub fn yq_resolve_slice_expr_range(
+    input: &OwnedValue,
+    start: Option<&Expr>,
+    end: Option<&Expr>,
+) -> Option<core::ops::Range<usize>> {
+    let OwnedValue::Array(items) = input else {
+        return None;
+    };
+    let doc = Rc::new(input.reindexed_without_provenance::<JqSemantics>().ok()?);
+    let eval_bound = |bound: Option<&Expr>, round: fn(f64) -> f64| -> Option<ComputedSliceBound> {
+        let Some(expr) = bound else {
+            return Some(Ok(None));
+        };
+        let values = super::eval_generic::with_reindexed_document(&doc, || {
+            collect_array_items::<Vec<u64>, YqSemantics>(expr, doc.root().value(), false).ok()
+        })?;
+        let [bound_val] = values.as_slice() else {
+            return None;
+        };
+        Some(owned_bound_to_i64_for::<YqSemantics>(bound_val, round))
+    };
+    let s = eval_bound(start, math::floor)?;
+    let e = eval_bound(end, math::ceil)?;
+    let (s, e) = resolve_computed_slice_bounds_for::<YqSemantics>(
+        SliceTargetKind::Sliceable,
+        &s,
+        &e,
+        || Some(items.len()),
+    )
+    .ok()?;
+    Some(slice::literal_slice_range(s, e, items.len()))
+}
+
 /// [`yq_compare_values`] over two `[f]` sort keys, lexicographically and then by length -- the
 /// yq-mode twin of [`compare_key_arrays`]. `a_times` and `b_times` are the keys' instants where
 /// the sort read them (empty for a sort with no timestamp).
