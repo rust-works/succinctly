@@ -2168,6 +2168,7 @@ impl PipeFlags {
     const REST_STREAMS_BEFORE_LAST: u32 = 7;
     const REST_STREAMS: u32 = 8;
     const JQ_POSITION_EXT: u32 = 9;
+    const READS_NODE_METADATA: u32 = 10;
 
     /// Known-bit mask of every flag whose settled `false` holds for any contiguous sub-slice
     /// (and for [`PipeStages::split_state_tail`]'s `[Shared(prefix), ...]` split).
@@ -2180,7 +2181,8 @@ impl PipeFlags {
         | Self::known_bit(Self::HOLDS_RETRYING_PATTERN_BIND)
         | Self::known_bit(Self::REST_STREAMS_BEFORE_LAST)
         | Self::known_bit(Self::REST_STREAMS)
-        | Self::known_bit(Self::JQ_POSITION_EXT);
+        | Self::known_bit(Self::JQ_POSITION_EXT)
+        | Self::known_bit(Self::READS_NODE_METADATA);
 
     #[inline(always)]
     const fn known_bit(slot: u32) -> u32 {
@@ -3132,6 +3134,17 @@ impl PipeStages {
     ) -> bool {
         self.flags
             .get_or_init(PipeFlags::JQ_POSITION_EXT, || classify(self))
+    }
+
+    /// Whether any stage of this pipe reads a kept-node metadata getter (`line`, `column`,
+    /// `style`, `anchor`, `alias`, `line_comment`, `head_comment`, `foot_comment`) anywhere in its
+    /// tree (#4712), computing it with `classify` on the first call.
+    pub(crate) fn reads_node_metadata_or_init(
+        &self,
+        classify: impl FnOnce(&[Expr]) -> bool,
+    ) -> bool {
+        self.flags
+            .get_or_init(PipeFlags::READS_NODE_METADATA, || classify(self))
     }
 
     /// Whether a stage before the last may have an effect, computing it with
