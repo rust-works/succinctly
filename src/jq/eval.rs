@@ -5102,9 +5102,9 @@ pub mod int_mapping_keys {
 
     use super::alias_identity;
     use super::{
-        eval_owned_pure, get_value_at_path, push_path_components, unwrap_paren,
-        unwrap_path_component, vec_with_capacity, ArithOp, AssignOp, Builtin, Expr, Literal,
-        NumberRepr, ObjectKey, OwnedValue, RemovalOp, ResultPosition, YqSemantics,
+        arith_combine, get_value_at_path, literal_to_owned, push_path_components, unwrap_paren,
+        unwrap_path_component, vec_with_capacity, ArithOp, AssignOp, Builtin, Expr, NumberRepr,
+        ObjectKey, OwnedValue, RemovalOp, YqSemantics,
     };
 
     #[derive(Clone, Default)]
@@ -5379,33 +5379,45 @@ pub mod int_mapping_keys {
         }
     }
 
+    /// Best-effort pure evaluation of an object-literal key expression (`0 + 1`, `"0" + ""`,
+    /// `-1`, `$k`, `.k`) in yq mode without side effects (#8726).
+    fn eval_pure_object_key(expr: &Expr, doc: Option<&OwnedValue>) -> Option<OwnedValue> {
+        match last_branch_expr(expr) {
+            Expr::Literal(lit) => Some(literal_to_owned(lit)),
+            Expr::TrackedVar(var) => Some(var.value.clone()),
+            Expr::Negate(inner) => match eval_pure_object_key(inner, doc)? {
+                OwnedValue::Int(n) => n.checked_neg().map(OwnedValue::Int),
+                OwnedValue::NumberLiteral(NumberRepr::Int(n), _) => {
+                    n.checked_neg().map(OwnedValue::Int)
+                }
+                OwnedValue::Float(f) => Some(OwnedValue::Float(-f)),
+                OwnedValue::NumberLiteral(NumberRepr::Float(f), _) => Some(OwnedValue::Float(-f)),
+                _ => None,
+            },
+            Expr::Arithmetic {
+                op, left, right, ..
+            } => {
+                let l = eval_pure_object_key(left, doc)?;
+                let r = eval_pure_object_key(right, doc)?;
+                // STYLE-0012: best-effort pure key evaluation for int_mapping_keys; errors fall back to None.
+                arith_combine::<YqSemantics>(*op, l, r).ok()
+            }
+            other => {
+                let d = doc?;
+                let steps = alias_identity::concrete_steps(other, d)?;
+                get_value_at_path(d, &steps)
+            }
+        }
+    }
+
     /// Resolve a computed object-literal key expression (`{0: 1}`, `{0x1: 5}`, `{(0 + 1): 5}`,
     /// `{($k): 5}`) to `(key_text, is_int)` without side effects (#8726).
     fn resolve_object_key_expr(k: &Expr, doc: Option<&OwnedValue>) -> Option<(String, bool)> {
-        match last_branch_expr(k) {
-            Expr::Literal(Literal::Int(n)) => Some((n.to_string(), true)),
-            Expr::Literal(Literal::NumberLiteral(NumberRepr::Int(_), raw)) => {
-                Some((raw.clone(), true))
-            }
-            Expr::Literal(Literal::String(s)) => Some((s.to_string(), false)),
-            Expr::TrackedVar(var) => match &var.value {
-                OwnedValue::Int(n) => Some((n.to_string(), true)),
-                OwnedValue::NumberLiteral(NumberRepr::Int(_), raw) => Some((raw.to_string(), true)),
-                OwnedValue::String(s) => Some((s.to_string(), false)),
-                _ => None,
-            },
-            other => match eval_owned_pure::<YqSemantics>(
-                other,
-                doc.unwrap_or(&OwnedValue::Null),
-                ResultPosition::Fresh,
-            ) {
-                Some(Ok(OwnedValue::Int(n))) => Some((n.to_string(), true)),
-                Some(Ok(OwnedValue::NumberLiteral(NumberRepr::Int(_), raw))) => {
-                    Some((raw.to_string(), true))
-                }
-                Some(Ok(OwnedValue::String(s))) => Some((s.to_string(), false)),
-                _ => None,
-            },
+        match eval_pure_object_key(k, doc)? {
+            OwnedValue::Int(n) => Some((n.to_string(), true)),
+            OwnedValue::NumberLiteral(NumberRepr::Int(_), raw) => Some((raw.to_string(), true)),
+            OwnedValue::String(s) => Some((s.to_string(), false)),
+            _ => None,
         }
     }
 
