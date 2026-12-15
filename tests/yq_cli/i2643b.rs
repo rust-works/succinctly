@@ -223,6 +223,12 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         "(.a as $y | .c | $y[1:]) = 5",
         "(.a as $y | .c | $y[]) = 5",
         "(.a as $y | .c | $y[] | select(. == 99)) |= error(\"boom\")",
+        // Empty prefixes before a variable-rooted target must short-circuit without running the
+        // variable target's own index/key checks (#2643).
+        "(.a as $y | select(false) | $y[-5]) = 5",
+        "(.a as $y | select(false) | $y[-5]) |= 5",
+        "(.a as $y | select(false) | $y[\"x\"]) = 5",
+        "(.a as $y | .a[] | select(. > 99) | $y[-5]) = 5",
     ] {
         let (out, err, code) = run(filter, ARR2)?;
         assert_eq!(
@@ -282,6 +288,117 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         (
             "(. as $y | ($y, .c.b)) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        // Bare `$y` inside a comma before a trailing stage steps `$y`'s copy as a no-op while
+        // the live sibling still writes through the trailing stage (#2643).
+        (
+            "(.a as $y | ($y, .c) | .b) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (.c, $y) | .b) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | ($y, .c) | .b) |= . + 10",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":11}}\n",
+        ),
+        (
+            "(.a as $y | ($y, .c) | .b) += 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":6}}\n",
+        ),
+        (
+            "(.a as $y | ($y, .c) | .[-5]) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":1,\"-5\":5}}\n",
+        ),
+    ] {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected, ""),
+            "{filter}"
+        );
+    }
+
+    // `//` sees the variable-rooted operand's actual truthiness and presence rather than dropping
+    // it to zero branches (#2643): a truthy var operand suppresses fallback to a live sibling,
+    // while a falsy/empty var operand falls through to the live sibling.
+    let alt_cases: &[(&str, &str)] = &[
+        ("(.a as $y | ($y.b // .c.b)) = 5", MAP_JSON),
+        ("(.a as $y | ($y.b // .c.b)) |= 5", MAP_JSON),
+        ("(.a as $y | ($y.b // .c.b)) += 5", MAP_JSON),
+        ("(.a as $y | ($y.b // .c[error(\"rhs\")])) = 5", MAP_JSON),
+        ("(. as $y | ($y.a // .c.b)) = 5", MAP_JSON),
+        ("(.a as $y | ($y // .c.b)) = 5", MAP_JSON),
+        ("(.a as $y | ($y.missing // $y.b // .c.b)) = 5", MAP_JSON),
+        // Absent left replaced by a var-rooted right does not write `missing: 5` (yq vivifies
+        // `missing: null`, while succinctly leaves the document unchanged, matching
+        // `(.missing // 1) = 5`).
+        ("(.a as $y | (.missing // $y.b)) = 5", MAP_JSON),
+        (
+            "(.a as $y | ($y.missing // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | ($y.missing // .c.b)) |= . + 10",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":11}}\n",
+        ),
+        (
+            "(.a as $y | ($y.missing // .c.b)) += 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":6}}\n",
+        ),
+        (
+            "(.a as $y | (($y | select(false)) // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (.missing // ($y | select(false)))) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"missing\":5}\n",
+        ),
+        (
+            "(.a as $y | ($y.missing // $y.other // .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | (.a.b // $y.b)) = 5",
+            "{\"a\":{\"b\":5},\"c\":{\"b\":1}}\n",
+        ),
+    ];
+    for (filter, expected) in alt_cases {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, *expected, ""),
+            "{filter}"
+        );
+    }
+
+    // Present falsy key on the left of `//` with a truthy variable-rooted right stays unchanged.
+    let map_with_null = "a: {b: 1}\nc: {b: 1}\nf: null\n";
+    let map_with_null_json = "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"f\":null}\n";
+    for filter in [
+        "(.a as $y | (.f // $y.b)) = 5",
+        "(.a as $y | (.f // $y.b)) |= 5",
+    ] {
+        let (out, err, code) = run(filter, map_with_null)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, map_with_null_json, ""),
+            "{filter}"
+        );
+    }
+
+    // `parent` in an unrelated sibling does not disable var-noop across the whole LHS (#2643).
+    // `(.c.b | parent) = 5` itself still leaves the document unchanged per yq limitations
+    // (`docs/compliance/yq/limitations.md`), so these exit 0 without `Invalid path expression`
+    // while a disjoint live sibling (`.a.b`) still writes.
+    for (filter, expected) in [
+        ("((.a as $y | .c | $y.b), (.c.b | parent)) = 5", MAP_JSON),
+        ("((.a as $y | .c | $y.b), (.c.b | parent)) |= 5", MAP_JSON),
+        ("(.a as $y | ($y.b, (.c.b | parent))) = 5", MAP_JSON),
+        (
+            "((.a as $y | .c | $y.b), (.c.b | parent), .a.b) = 5",
+            "{\"a\":{\"b\":5},\"c\":{\"b\":1}}\n",
         ),
     ] {
         let (out, err, code) = run(filter, MAP)?;
@@ -343,10 +460,58 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
             ARR2,
             "Error: index [-5] out of range, array size is 2\n",
         ),
+        // Note: yq v4.53.3 prints `cannot index array with 'x'`; succinctly uses its standard
+        // wording (`Cannot index array with string "x"`, matching `tests/yq_cli/i8454.rs`), both
+        // exiting 1.
         (
             "(.a as $y | .c | $y[\"x\"]) = 5",
             ARR2,
             "Error: Cannot index array with string \"x\"\n",
+        ),
+        (
+            "(.a as $y | select(false) | $y[-5]) = error(\"boom\")",
+            ARR2,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | .a[] | select(. == 1) | $y[-5]) = 5",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | ($y.b // .c.b)) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y.b // .c.b)) = error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y // .c.b)) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | (.f // $y.b)) |= error(\"boom\")",
+            "a: {b: 1}\nc: {b: 1}\nf: null\n",
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y, .c) | .b) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y, (.c | select(false))) | .b) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "((.a as $y | .c | $y.b), (.c.b | parent)) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
         ),
         (
             "(.a as $y | .c | $y[] | select(. == 2)) |= error(\"boom\")",
@@ -377,6 +542,8 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
             "a: {b: 1}\nc: {b: [1]}\n",
         ),
         ("(.a as $y | .c | ($y, .b)) += 1", MAP),
+        ("(.a as $y | ($y.b // .c.b)) -= \"bad\"", MAP),
+        ("(.a as $y | ($y, .c) | .b) -= \"bad\"", MAP),
     ] {
         let (out, err, code) = run(filter, doc)?;
         assert_eq!(code, 1, "{filter}");

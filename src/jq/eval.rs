@@ -55807,7 +55807,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // (`([.a[]] | .[0]) -= "bad"`, `(. as $y | $y.a.b) -= "bad"`) has no document target in
     // `yq_targets.paths`, but yq still evaluates the compound arithmetic against each target and
     // propagates any error it raises.
-    if S::TAG == EvalTag::Yq && yq_has_noop_write_member(path_expr) {
+    if S::TAG == EvalTag::Yq && yq_may_have_noop_write_target(path_expr) {
         if let (Some(targets), Some(rhs_value)) = (yq_targets.as_ref(), rhs_values.last()) {
             if let Err(esc) =
                 check_yq_noop_target_compound_assign(arith_op, path_expr, rhs_value, &targets.doc)
@@ -63743,10 +63743,6 @@ pub(crate) struct Frame {
     /// In yq, `X as $y` binds a copy, so `Expr::TrackedVar` never certifies as a live document
     /// path when resolving a write target.
     yq_write_target: bool,
-    /// Whether this yq write target may treat a `TrackedVar`-headed path as a validated no-op
-    /// (#2643): `yq_write_target` with no `parent`/`parent(n)` anywhere in the target expression
-    /// (since `$y | parent` / `$y[1:] | parent` climb back to the live document in yq).
-    yq_write_target_var_noop: bool,
 }
 
 /// Whether, and where, a branch's path register was lost (#3267) -- see
@@ -63803,7 +63799,6 @@ impl Frame {
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
             yq_write_target: false,
-            yq_write_target_var_noop: false,
         }
     }
 
@@ -63818,7 +63813,6 @@ impl Frame {
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
             yq_write_target: false,
-            yq_write_target_var_noop: false,
         }
     }
 
@@ -63832,7 +63826,6 @@ impl Frame {
             register_loss: self.register_loss.clone(),
             live_non_null: false,
             yq_write_target: self.yq_write_target,
-            yq_write_target_var_noop: self.yq_write_target_var_noop,
         }
     }
 
@@ -63864,7 +63857,6 @@ impl Frame {
             register_loss: self.register_loss.clone(),
             live_non_null: false,
             yq_write_target: self.yq_write_target,
-            yq_write_target_var_noop: self.yq_write_target_var_noop,
         }
     }
 
@@ -63921,7 +63913,6 @@ impl Frame {
             register_loss: self.register_loss.clone(),
             live_non_null: path.depth() == 0 && self.live_non_null,
             yq_write_target: self.yq_write_target,
-            yq_write_target_var_noop: self.yq_write_target_var_noop,
         }
     }
 
@@ -66719,6 +66710,12 @@ struct PathBranch<'a> {
     /// Whether this branch stands on a mapping key node emitted by yq's `...` (#8718),
     /// rather than on the value at `path` (which may be an alias).
     key_node: bool,
+    /// Whether this untracked branch came from a yq variable-rooted write target (#2643).
+    /// Carries the evaluated value so intermediate combinators (`//`, trailing pipe stages) see
+    /// truthiness and can keep stepping through `$v`'s copy without raising `Invalid path
+    /// expression`, while `resolve_terminal_sink` skips it under `Untracked::Skip` and update /
+    /// compound-assignment error checks collect its value.
+    yq_var_noop: bool,
     /// Whether this branch's value is a *frozen variable snapshot* rather
     /// than something freshly constructed (#1466).
     ///
@@ -66798,6 +66795,7 @@ impl<'a> PathBranch<'a> {
             trackable,
             vivify_empty: false,
             key_node: false,
+            yq_var_noop: false,
             snapshot: Snapshot::No,
             // A navigation step's own value is the register (or it is
             // untracked with no register knowledge to pass on) — either
@@ -66821,6 +66819,21 @@ impl<'a> PathBranch<'a> {
             trackable: true,
             vivify_empty: true,
             key_node: false,
+            yq_var_noop: false,
+            snapshot: Snapshot::No,
+            register: BranchRegister::None,
+        }
+    }
+
+    /// Build an untracked branch produced by a yq variable-rooted write target (#2643).
+    fn yq_var_noop(value: OwnedValue) -> Self {
+        Self {
+            path: PathPrefix::root(),
+            value: Cow::Owned(value),
+            trackable: false,
+            vivify_empty: false,
+            key_node: false,
+            yq_var_noop: true,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
         }
@@ -66858,6 +66871,7 @@ impl<'a> PathBranch<'a> {
             trackable,
             vivify_empty: false,
             key_node: false,
+            yq_var_noop: false,
             snapshot: if trackable { Snapshot::No } else { snapshot },
             // #1573: `passthrough` hands a value straight through without
             // navigating, so a live register would survive it — but every
@@ -66882,6 +66896,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            yq_var_noop: false,
             snapshot: Snapshot::No,
             register: BranchRegister::None,
         }
@@ -66897,6 +66912,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            yq_var_noop: false,
             snapshot: Snapshot::Marked(origin),
             register: BranchRegister::None,
         }
@@ -66919,6 +66935,7 @@ impl<'a> PathBranch<'a> {
             trackable: false,
             vivify_empty: false,
             key_node: false,
+            yq_var_noop: false,
             snapshot: Snapshot::At(origin),
             register: BranchRegister::None,
         }
@@ -67006,6 +67023,7 @@ impl<'a> PathBranch<'a> {
             trackable: self.trackable,
             vivify_empty: self.vivify_empty,
             key_node: self.key_node,
+            yq_var_noop: self.yq_var_noop,
             snapshot: self.snapshot,
             // Same reason as `value`: a borrowed register would cap this
             // branch at the borrow it is escaping (#1573/#668).
@@ -69391,7 +69409,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
     // #2643: in yq mode, an index/slice expression headed by a substituted bound variable
     // (`$y[0]`, `$y[error("boom")]`, `$y[1:]`) writes only to `$y`'s copy, never the document.
     if S::TAG == EvalTag::Yq
-        && frame.yq_write_target_var_noop
+        && frame.yq_write_target
         && trackable
         && matches!(
             unwrap_paren(expr),
@@ -69399,10 +69417,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         )
         && is_yq_tracked_var_headed_write(expr)
     {
-        return match yq_var_write_target_check(expr, value) {
-            Ok(()) => ResolveFlow::Exhausted,
-            Err(esc) => ResolveFlow::Escaped(esc),
-        };
+        return emit_yq_var_noop_values(expr, value, sink);
     }
     match expr {
         // `None`: an ordinary pipe has no externally-known register to
@@ -70503,10 +70518,20 @@ fn resolve_node_eager<'a, S: EvalSemantics>(
         // shared with `resolves_to_register`'s identical arm so the two
         // can't silently diverge.
         Expr::TrackedVar(marker) => {
-            if trackable
-                && !(S::TAG == EvalTag::Yq && frame.yq_write_target)
-                && marker_identical::<S>(marker, value, frame)
-            {
+            if S::TAG == EvalTag::Yq && frame.yq_write_target {
+                if trackable {
+                    Ok(vec![PathBranch::yq_var_noop(marker.value.clone())])
+                } else {
+                    resolve_leaf::<S>(expr, value, trackable, snapshot, frame, keep).map(
+                        |branches| {
+                            branches
+                                .into_iter()
+                                .map(|b| b.into_marked(&marker.origin))
+                                .collect()
+                        },
+                    )
+                }
+            } else if trackable && marker_identical::<S>(marker, value, frame) {
                 Ok(vec![PathBranch::new(
                     PathPrefix::root(),
                     Cow::Borrowed(value),
@@ -71582,6 +71607,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         trackable,
         vivify_empty,
         key_node,
+        yq_var_noop,
         snapshot,
         register,
     } = branch;
@@ -71593,6 +71619,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
             trackable,
             vivify_empty,
             key_node,
+            yq_var_noop,
             snapshot,
         };
     }
@@ -71627,6 +71654,7 @@ fn wrap_optional_branch(branch: PathBranch<'_>) -> PathBranch<'_> {
         trackable,
         vivify_empty,
         key_node,
+        yq_var_noop,
         snapshot,
     }
 }
@@ -74454,6 +74482,7 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
             trackable: node_trackable,
             vivify_empty: _,
             key_node: node_key_node,
+            yq_var_noop: _,
             snapshot: node_snapshot,
             // #3580: the seed's own statement (`AtEntry`); every child is
             // built by `DescentFrame::next_child`, which states nothing.
@@ -74466,6 +74495,7 @@ fn resolve_recursive_descent_sink<'a, S: EvalSemantics>(
             trackable: node_trackable,
             vivify_empty: false,
             key_node: node_key_node,
+            yq_var_noop: false,
             snapshot: node_snapshot,
             register,
         }) == Demand::Stop
@@ -93643,6 +93673,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: node_trackable,
             vivify_empty: _,
             key_node: _,
+            yq_var_noop: _,
             snapshot: node_snapshot,
             register: _,
         } = node;
@@ -93670,6 +93701,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                     trackable: node_trackable && child.trackable,
                     vivify_empty: child.vivify_empty && node_trackable && child.trackable,
                     key_node: child.key_node,
+                    yq_var_noop: false,
                     snapshot: child.snapshot,
                 };
                 let end = match cond {
@@ -93759,6 +93791,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: node.trackable,
             vivify_empty: node.vivify_empty,
             key_node: node.key_node,
+            yq_var_noop: node.yq_var_noop,
             // Carried, not assumed `false` (#1591): this is the value the
             // caller actually observes, so it is the one whose provenance a
             // downstream `FoldRegister` reads.
@@ -93820,6 +93853,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: node_trackable,
             vivify_empty: _,
             key_node: _,
+            yq_var_noop: _,
             snapshot: node_snapshot,
             // #1573: the recurse family walks *into* the document, so every
             // node it visits is reached by navigation and carries no
@@ -93888,6 +93922,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
             trackable: child_trackable,
             vivify_empty: child_vivify_empty,
             key_node: child_key_node,
+            yq_var_noop: _,
             snapshot: child_snapshot,
             register: _,
         } in children
@@ -93915,6 +93950,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             trackable: node_trackable && child_trackable,
                             vivify_empty: child_vivify_empty && node_trackable && child_trackable,
                             key_node: child_key_node,
+                            yq_var_noop: false,
                             // `f`'s own mark, propagated (#1591). Unlike
                             // `trackable` this is not `&&`-ed with the
                             // parent's: `snapshot` says "this value came
@@ -93954,6 +93990,7 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
                             trackable: node_trackable && child_trackable,
                             vivify_empty: child_vivify_empty && node_trackable && child_trackable,
                             key_node: child_key_node,
+                            yq_var_noop: false,
                             // Same propagation as the `None` arm above
                             // (#1591); `cond` gates whether the child is
                             // queued, not where its value came from.
@@ -96279,6 +96316,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         trackable,
         vivify_empty: _,
         key_node,
+        yq_var_noop,
         snapshot,
         register,
     } = branch;
@@ -96333,6 +96371,7 @@ fn apply_static_tail_one<'a, S: EvalSemantics>(
         trackable,
         vivify_empty: false,
         key_node: tail.is_empty() && key_node,
+        yq_var_noop: tail.is_empty() && yq_var_noop,
         // An empty tail hands `current` straight back, so a frozen
         // variable snapshot survives it unchanged; a non-empty one
         // navigated *into* the value and so produced a different one,
@@ -96905,15 +96944,37 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             Demand::Stop => ResolveFlow::Stopped,
         };
     }
+    // #2643: in yq mode, a branch already carrying a variable-rooted write target (`($y, .c) |
+    // .b`) continues stepping through `$v`'s copy without raising `Invalid path expression` and
+    // emits `PathBranch::yq_var_noop` values for downstream combinators (`//`, terminal skip).
+    if S::TAG == EvalTag::Yq && frame.yq_write_target && branch.yq_var_noop {
+        let tail = &flat[stage_index..];
+        if tail.is_empty() {
+            return match sink(branch) {
+                Demand::Continue => ResolveFlow::Exhausted,
+                Demand::Stop => ResolveFlow::Stopped,
+            };
+        }
+        if tail.iter().all(is_yq_var_write_subexpr) {
+            let tail_expr: Cow<'_, Expr> = if tail.len() == 1 {
+                Cow::Borrowed(&tail[0])
+            } else {
+                Cow::Owned(Expr::Pipe(tail.to_vec().into()))
+            };
+            return emit_yq_var_noop_values(&tail_expr, &branch.value, sink);
+        }
+    }
     // #2643: in yq mode, a write target headed by a bound variable (`TrackedVar`) addresses `$v`'s
-    // detached copy rather than the document. Validate the remaining stages for errors and emit no
-    // document target.
+    // detached copy rather than the document. Validate the remaining stages for errors and emit
+    // `PathBranch::yq_var_noop` values carrying the evaluated result(s) for `//` and updates.
     if S::TAG == EvalTag::Yq
-        && frame.yq_write_target_var_noop
+        && frame.yq_write_target
         && branch.trackable
         && stage_index < flat.len()
     {
-        if let Some(flow) = try_resolve_yq_var_write_stages(&flat[stage_index..], &branch.value) {
+        if let Some(flow) =
+            try_resolve_yq_var_write_stages(&flat[stage_index..], &branch.value, sink)
+        {
             return flow;
         }
     }
@@ -97070,6 +97131,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
         trackable: branch_trackable,
         vivify_empty: _,
         key_node: branch_key_node,
+        yq_var_noop: _,
         snapshot: branch_snapshot,
         // The path register as it stands *entering* this stage (#1573).
         //
@@ -97242,6 +97304,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             trackable: step_trackable,
             vivify_empty: step_vivify_empty,
             key_node: step_key_node,
+            yq_var_noop: step_yq_var_noop,
             snapshot: step_snapshot,
             register: step_register,
         } = step;
@@ -97470,6 +97533,7 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             } else {
                 branch_key_node || step_key_node
             },
+            yq_var_noop: step_yq_var_noop && !trackable,
             // Unlike `trackable`, this comes from the *step* alone:
             // the value leaving this stage is the step's own output,
             // so `.a | $x` still hands back the frozen snapshot
@@ -97767,9 +97831,6 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     let mut frame = Frame::enter(expr);
     if S::TAG == EvalTag::Yq && yq_write_target {
         frame.yq_write_target = true;
-        frame.yq_write_target_var_noop = !any_subexpr(expr, &mut |e| {
-            matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
-        });
     }
     // #8718: in yq mode with active aliases, track the resolver's position from the document root
     // so `..`/`...` stop at untouched alias nodes and `select`/`if` conditions read alias-node
@@ -99491,37 +99552,49 @@ fn is_yq_tracked_var_headed_write_stages(stages: &[Expr]) -> bool {
     is_yq_tracked_var_headed_write(first) && stages[1..].iter().all(is_yq_var_write_subexpr)
 }
 
-/// Validate a yq variable-rooted write target for read/index/slice/explicit errors without emitting
-/// any document path (#2643).
+/// Evaluate a yq variable-rooted write target for read/index/slice/explicit errors and deliver
+/// each produced value as a [`PathBranch::yq_var_noop`] so intermediate combinators (`//`,
+/// downstream pipe stages) see its truthiness and value while `resolve_terminal_sink` skips it
+/// under `Untracked::Skip` (#2643).
 #[cold]
 #[inline(never)]
-fn yq_var_write_target_check(expr: &Expr, input: &OwnedValue) -> Result<(), EvalEscape> {
+fn emit_yq_var_noop_values<'a>(
+    expr: &Expr,
+    input: &OwnedValue,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> ResolveFlow {
     if let Err(Pathless::Raises(e)) = yq_pathless_walk::<YqSemantics>(expr, input, false) {
-        return Err(e.into());
+        return ResolveFlow::Escaped(e.into());
     }
-    let (_, escape) = eval_owned_multi_keep_partial::<YqSemantics>(expr, input);
+    let (values, escape) = eval_owned_multi_keep_partial::<YqSemantics>(expr, input);
+    for val in values {
+        if sink(PathBranch::yq_var_noop(val)) == Demand::Stop {
+            return ResolveFlow::Stopped;
+        }
+    }
     match escape {
-        Some(esc) => Err(esc),
-        None => Ok(()),
+        Some(esc) => ResolveFlow::Escaped(esc),
+        None => ResolveFlow::Exhausted,
     }
 }
 
 /// If `tail` (the remaining pipe stages in [`resolve_seq_stage`]) is a yq variable-rooted write
 /// target (either directly `$v...` or preceded by `#6821`'s synthetic drain prefix), validate it
-/// for errors and return `Some(ResolveFlow)` with zero emitted document targets (#2643).
+/// for errors and emit [`PathBranch::yq_var_noop`] branches for its evaluated values (#2643).
 #[cold]
 #[inline(never)]
-fn try_resolve_yq_var_write_stages(tail: &[Expr], value: &OwnedValue) -> Option<ResolveFlow> {
+fn try_resolve_yq_var_write_stages<'a>(
+    tail: &[Expr],
+    value: &OwnedValue,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> Option<ResolveFlow> {
     if is_yq_tracked_var_headed_write_stages(tail) {
         let tail_expr: Cow<'_, Expr> = if tail.len() == 1 {
             Cow::Borrowed(&tail[0])
         } else {
             Cow::Owned(Expr::Pipe(tail.to_vec().into()))
         };
-        return Some(match yq_var_write_target_check(&tail_expr, value) {
-            Ok(()) => ResolveFlow::Exhausted,
-            Err(esc) => ResolveFlow::Escaped(esc),
-        });
+        return Some(emit_yq_var_noop_values(&tail_expr, value, sink));
     }
     if let Some(prefix) = (tail.len() >= 2)
         .then(|| is_yq_var_stage_once_prefix(&tail[0]))
@@ -99529,161 +99602,64 @@ fn try_resolve_yq_var_write_stages(tail: &[Expr], value: &OwnedValue) -> Option<
     {
         let after = &tail[1..];
         if is_yq_var_write_subexpr(prefix) && is_yq_tracked_var_headed_write_stages(after) {
-            let (_, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, value);
+            let (prefix_vals, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, value);
             if let Some(esc) = esc {
                 return Some(ResolveFlow::Escaped(esc));
+            }
+            if prefix_vals.is_empty() {
+                return Some(ResolveFlow::Exhausted);
             }
             let after_expr: Cow<'_, Expr> = if after.len() == 1 {
                 Cow::Borrowed(&after[0])
             } else {
                 Cow::Owned(Expr::Pipe(after.to_vec().into()))
             };
-            return Some(
-                match yq_var_write_target_check(&after_expr, &OwnedValue::Null) {
-                    Ok(()) => ResolveFlow::Exhausted,
-                    Err(esc) => ResolveFlow::Escaped(esc),
-                },
-            );
+            for val in &prefix_vals {
+                let flow = emit_yq_var_noop_values(&after_expr, val, sink);
+                if !matches!(flow, ResolveFlow::Exhausted) {
+                    return Some(flow);
+                }
+            }
+            return Some(ResolveFlow::Exhausted);
         }
     }
     None
 }
 
-/// Whether `expr` is a single yq write target rooted at a bound variable (either an outer
-/// substituted [`Expr::TrackedVar`] or an inner `as` binding in `bound_vars`) whose steps all stay
-/// inside the variable's copy (#2643).
-#[inline(never)]
-fn is_yq_var_rooted_write_member_in(expr: &Expr, bound_vars: &[&str]) -> bool {
-    fn is_var_rooted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
-        match unwrap_paren(expr) {
-            Expr::TrackedVar(_) => true,
-            Expr::Var(name) => bound_vars.contains(&name.as_str()),
-            Expr::Optional(inner) => is_var_rooted_in(inner, bound_vars),
-            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
-                is_var_rooted_in(target, bound_vars)
-            }
-            Expr::As { var, body, .. } => {
-                let mut next = bound_vars.to_vec();
-                next.push(var.as_str());
-                is_var_rooted_in(body, &next)
-            }
-            Expr::Pipe(stages) => stages
-                .iter()
-                .any(|stage| is_var_rooted_in(stage, bound_vars)),
-            Expr::Comma(items) => {
-                !items.is_empty() && items.iter().all(|item| is_var_rooted_in(item, bound_vars))
-            }
-            _ => false,
-        }
-    }
-    is_var_rooted_in(expr, bound_vars) && is_yq_var_write_subexpr(expr)
+/// Fast syntactic precheck for whether `expr` may produce a yq variable-rooted write target
+/// (#2643).
+fn yq_may_have_var_write_target(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::TrackedVar(_) | Expr::As { .. })
+    })
 }
 
-/// Whether `expr` is a single yq write target that leaves the document unchanged because its head
-/// is either a built collection (#8454) or a bound variable (#2643).
-fn is_yq_noop_write_member_in(expr: &Expr, bound_vars: &[&str]) -> bool {
-    is_yq_built_collection_head_member(expr) || is_yq_var_rooted_write_member_in(expr, bound_vars)
+/// Whether `path_expr` may produce built-collection-headed (#8454) or variable-rooted (#2643)
+/// no-op write targets that still need `|=` / compound-assignment error checks.
+fn yq_may_have_noop_write_target(path_expr: &Expr) -> bool {
+    yq_has_built_collection_head_member(path_expr) || yq_may_have_var_write_target(path_expr)
 }
 
-/// Whether `path_expr` is or contains (including inside nested `as` / pipe / comma wrappers) a
-/// built-collection-headed (#8454) or variable-rooted (#2643) write member.
-#[inline(never)]
-fn yq_has_noop_write_member(path_expr: &Expr) -> bool {
-    fn has_in(expr: &Expr, bound_vars: &[&str]) -> bool {
-        if is_yq_noop_write_member_in(expr, bound_vars) {
-            return true;
-        }
-        match unwrap_paren(expr) {
-            Expr::Comma(members) => members.iter().any(|m| has_in(m, bound_vars)),
-            Expr::As {
-                expr: rhs,
-                var,
-                body,
-            } if is_yq_var_write_subexpr(rhs) => {
-                let mut next = bound_vars.to_vec();
-                next.push(var.as_str());
-                has_in(body, &next)
-            }
-            Expr::Pipe(stages) if stages.iter().all(is_yq_var_write_subexpr) => {
-                stages.iter().any(|stage| has_in(stage, bound_vars))
-            }
-            _ => false,
-        }
-    }
-    has_in(path_expr, &[])
-}
-
-/// Project `path_expr` down to only its built-collection-headed (#8454) and variable-rooted
-/// (#2643) write targets, preserving enclosing `as` bindings and pipe prefixes while pruning live
-/// document siblings from top-level and nested commas. Returns `None` when `path_expr` contains no
-/// such no-op target.
+/// Run `filter_expr` against every target produced by built-collection-headed member(s) of
+/// `path_expr`, discarding outputs and propagating the first escape (#8454).
 #[cold]
 #[inline(never)]
-fn yq_extract_noop_write_expr(path_expr: &Expr, bound_vars: &[&str]) -> Option<Expr> {
-    if is_yq_noop_write_member_in(path_expr, bound_vars) {
-        return Some(path_expr.clone());
-    }
-    match unwrap_paren(path_expr) {
-        Expr::Comma(members) => {
-            let mut kept: Vec<Expr> = Vec::new();
-            for member in members {
-                if let Some(noop) = yq_extract_noop_write_expr(member, bound_vars) {
-                    kept.push(noop);
-                }
-            }
-            match kept.len() {
-                0 => None,
-                1 => kept.into_iter().next(),
-                _ => Some(Expr::Comma(kept)),
-            }
-        }
-        Expr::As {
-            expr: rhs,
-            var,
-            body,
-        } if is_yq_var_write_subexpr(rhs) => {
-            let mut next = bound_vars.to_vec();
-            next.push(var.as_str());
-            let noop_body = yq_extract_noop_write_expr(body, &next)?;
-            Some(Expr::As {
-                expr: rhs.clone(),
-                var: var.clone(),
-                body: Box::new(noop_body),
-            })
-        }
-        Expr::Pipe(stages) if stages.iter().all(is_yq_var_write_subexpr) => {
-            for (i, stage) in stages.iter().enumerate() {
-                if let Some(noop_stage) = yq_extract_noop_write_expr(stage, bound_vars) {
-                    let mut rebuilt = vec_with_capacity(stages.len());
-                    rebuilt.extend(stages[..i].iter().cloned());
-                    rebuilt.push(noop_stage);
-                    rebuilt.extend(stages[i + 1..].iter().cloned());
-                    return Some(Expr::Pipe(rebuilt.into()));
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Run `filter_expr` against every target produced by built-collection-headed (#8454) or
-/// variable-rooted (#2643) member(s) of `path_expr` (including inside nested `as` / pipe / comma
-/// wrappers), discarding outputs and propagating the first escape.
-#[cold]
-#[inline(never)]
-fn run_yq_noop_target_update_filter(
+fn run_yq_built_collection_update_filter(
     path_expr: &Expr,
     filter_expr: &Expr,
     doc: &OwnedValue,
 ) -> Result<(), EvalEscape> {
-    if !yq_has_noop_write_member(path_expr) {
-        return Ok(());
+    match unwrap_paren(path_expr) {
+        Expr::Comma(members) => {
+            for member in members {
+                run_yq_built_collection_update_filter(member, filter_expr, doc)?;
+            }
+            return Ok(());
+        }
+        _ if !is_yq_built_collection_head_member(path_expr) => return Ok(()),
+        _ => {}
     }
-    let Some(noop_expr) = yq_extract_noop_write_expr(path_expr, &[]) else {
-        return Ok(());
-    };
-    let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(&noop_expr, doc);
+    let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(path_expr, doc);
     if let Some(esc) = escape {
         return Err(esc);
     }
@@ -99691,6 +99667,73 @@ fn run_yq_noop_target_update_filter(
         let (_, escape) = eval_owned_multi_keep_partial::<YqSemantics>(filter_expr, target);
         if let Some(esc) = escape {
             return Err(esc);
+        }
+    }
+    Ok(())
+}
+
+/// Collect every winning [`PathBranch::yq_var_noop`] target value produced by `path_expr` under
+/// yq write-target resolution (honoring `//`, `,`, `as`, `select`, and trailing pipe stages)
+/// (#2643). Splits top-level commas so an unrelated built-collection or `#4360` computed sibling
+/// cannot abort resolution ahead of a variable-rooted sibling.
+#[cold]
+#[inline(never)]
+fn collect_yq_var_noop_targets(path_expr: &Expr, doc: &OwnedValue, out: &mut Vec<OwnedValue>) {
+    match unwrap_paren(path_expr) {
+        Expr::Comma(members) => {
+            for member in members {
+                collect_yq_var_noop_targets(member, doc, out);
+            }
+            return;
+        }
+        _ if is_yq_built_collection_head_member(path_expr)
+            || !yq_may_have_var_write_target(path_expr) =>
+        {
+            return;
+        }
+        _ => {}
+    }
+    let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+    if let Err(_recovered_upstream) = resolve_terminal_sink::<YqSemantics>(
+        path_expr,
+        doc,
+        false,
+        Untracked::KeepInOrder,
+        true,
+        &mut |branch| {
+            if branch.yq_var_noop {
+                out.push(branch.value.into_owned());
+            }
+            Demand::Continue
+        },
+    ) {
+        // `resolve_write_target` / `yq_resolve_assign_targets` already resolved `path_expr` and
+        // propagated any genuine error; any remaining refusal here belongs to a non-var target
+        // recovered upstream (e.g. a `#4360` computed member).
+    }
+}
+
+/// Run `filter_expr` against every target produced by built-collection-headed (#8454) or
+/// variable-rooted (#2643) member(s) of `path_expr` (including through `//`, `as`, pipes, and
+/// nested commas), discarding outputs and propagating the first escape.
+#[cold]
+#[inline(never)]
+fn run_yq_noop_target_update_filter(
+    path_expr: &Expr,
+    filter_expr: &Expr,
+    doc: &OwnedValue,
+) -> Result<(), EvalEscape> {
+    if yq_has_built_collection_head_member(path_expr) {
+        run_yq_built_collection_update_filter(path_expr, filter_expr, doc)?;
+    }
+    if yq_may_have_var_write_target(path_expr) {
+        let mut var_targets: Vec<OwnedValue> = Vec::new();
+        collect_yq_var_noop_targets(path_expr, doc, &mut var_targets);
+        for target in &var_targets {
+            let (_, escape) = eval_owned_multi_keep_partial::<YqSemantics>(filter_expr, target);
+            if let Some(esc) = escape {
+                return Err(esc);
+            }
         }
     }
     Ok(())

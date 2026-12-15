@@ -6284,12 +6284,12 @@ The parser does it in yq mode (`yq_var_write_rebind` in [src/jq/parser.rs](../..
 `succinctly jq` matches jq 1.7.1 (`Invalid path expression ...`, exit 5) and is not affected.
 
 Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), `del($x)`, `del($x | length)`, `del($x | tag)`, `del($x | kind)`, `del($x | key)`, `del($x[1:])`, `del($x[$i:])`, `del($x[0] | parent)`, `del(.a as $x | $x)`, `del(.a as $x | .c | $x)`, `.a as $y | del($y) | .a = 3 | del($y)`, `.a[1] as $y | del(.a[0]) | del($y)`, and relative subtree forms (`.a.b as $y | .a | del($y)`, `.a.b as $y | .c | del($y)`) also match yq: `$x` carries the bound node's live slot so `del($x)` and parent-preserving stages delete it from the document while stepping into `$x`'s copy (`del($x[0])`, `del($x[])`) still mutates only the copy.
-Variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`, `(.a as $y | .a | $y.b) = 5`, `(. as $y | $y.a) = 5`, `(. as $y | $y.a.b) = 5`, `(.a as $y | $y) = 5`, `|=`, `+=`, `-=`, `*=`, `//=` under `--jq-extensions`, mixed commas with live siblings, and writes inside constructions such as `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}`) also leave the document unchanged in yq mode while propagating LHS, RHS, update-filter, and compound-arithmetic errors (pinned in `tests/yq_cli/i2643b.rs`).
+Variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`, `(.a as $y | .a | $y.b) = 5`, `(. as $y | $y.a) = 5`, `(. as $y | $y.a.b) = 5`, `(.a as $y | $y) = 5`, `|=`, `+=`, `-=`, `*=`, `//=` under `--jq-extensions`, `//` alternatives such as `(.a as $y | ($y.b // .c.b)) = 5`, mixed commas with live siblings including `(.a as $y | ($y, .c) | .b) = 5`, and writes inside constructions such as `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}`) also leave the document unchanged in yq mode while propagating LHS, RHS, update-filter, and compound-arithmetic errors (pinned in `tests/yq_cli/i2643b.rs`).
 
 Still different, each in yq v4.53.3 against `succinctly yq`:
 
-- **Vivifying an absent prefix before a variable-rooted write target.**
-  `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and leaves the document unchanged here.
+- **Vivifying an absent prefix or absent `//` left before a variable-rooted write target.**
+  `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and `(.a as $y | (.missing // $y.b)) = 5` creates `missing: null` in yq; both leave the document unchanged here.
 - **Climbing back to the live document via `parent` in a variable-rooted write target.**
   `(.a as $y | .c | $y | parent) = 5` replaces the document with `5` in yq, and leaves the document unchanged here.
 - **Mutating a sibling subtree through `with(...)` or `|=`.**
