@@ -20376,104 +20376,106 @@ fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<
     None
 }
 
+/// Outcome of replaying one sequence-reshaping or trailing-navigation stage (#8485).
+enum SeqReshapeStep {
+    /// Stage produced a single value with its preserved comment tree.
+    Next(ResultWithComments),
+    /// A `select` stage filtered the value out (zero outputs).
+    FilteredOut,
+    /// Stage cannot be replayed safely; fall back to plain authoritative output.
+    Decline,
+}
+
 /// Replay one sequence-reshaping stage (`reverse`, `sort`, `sort_by`, slice, `Identity`, or pure
 /// `select`) on `(val, tree)` by exact element index (#8485).
-///
-/// Returns `None` to decline replay or `Some(None)` when `select` filters the sequence out.
-fn replay_seq_reshape_stage(
-    stage: &Expr,
-    val: OwnedValue,
-    tree: CommentTree,
-) -> Option<Option<ResultWithComments>> {
+fn replay_seq_reshape_stage(stage: &Expr, val: OwnedValue, tree: CommentTree) -> SeqReshapeStep {
     let s = match strip_parens(stage) {
         Expr::Optional(inner) => strip_parens(inner),
         other => other,
     };
     match s {
-        Expr::Identity => Some(Some((val, tree))),
+        Expr::Identity => SeqReshapeStep::Next((val, tree)),
         Expr::Builtin(Builtin::Select(cond)) => {
-            let cond_vals = evaluate_input_quiet(&val, cond)?;
+            let Some(cond_vals) = evaluate_input_quiet(&val, cond) else {
+                return SeqReshapeStep::Decline;
+            };
             let [cond_val] = cond_vals.as_slice() else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
-                Some(None)
+                SeqReshapeStep::FilteredOut
             } else {
-                Some(Some((val, tree)))
+                SeqReshapeStep::Next((val, tree))
             }
         }
         Expr::Builtin(Builtin::Reverse) => {
             let OwnedValue::Array(items) = val else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             let mut vals: Vec<OwnedValue> = items.into_vec();
             let mut trees: Vec<CommentTree> =
                 (0..vals.len()).map(|i| tree.at_index(i).clone()).collect();
             vals.reverse();
             trees.reverse();
-            Some(Some((
+            SeqReshapeStep::Next((
                 OwnedValue::array_from(vals),
                 CommentTree::array(NodeMeta::empty(), trees),
-            )))
+            ))
         }
         Expr::Builtin(Builtin::Sort | Builtin::SortBy(_)) => {
             let OwnedValue::Array(items) = val else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             let key_expr = match s {
                 Expr::Builtin(Builtin::SortBy(f)) => Some(f.as_ref()),
                 _ => None,
             };
-            let perm = jq::yq_sort_permutation(&items, key_expr)?;
+            let Some(perm) = jq::yq_sort_permutation(&items, key_expr) else {
+                return SeqReshapeStep::Decline;
+            };
             let vals: Vec<OwnedValue> = perm.iter().map(|&i| items[i].clone()).collect();
             let trees: Vec<CommentTree> = perm.iter().map(|&i| tree.at_index(i).clone()).collect();
-            Some(Some((
+            SeqReshapeStep::Next((
                 OwnedValue::array_from(vals),
                 CommentTree::array(NodeMeta::empty(), trees),
-            )))
+            ))
         }
         Expr::Slice { start, end, .. } => {
             let OwnedValue::Array(items) = val else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             let range = jq::literal_slice_range(*start, *end, items.len());
             let vals: Vec<OwnedValue> = items[range.clone()].to_vec();
             let trees: Vec<CommentTree> = range.map(|i| tree.at_index(i).clone()).collect();
-            Some(Some((
+            SeqReshapeStep::Next((
                 OwnedValue::array_from(vals),
                 CommentTree::array(NodeMeta::empty(), trees),
-            )))
+            ))
         }
         Expr::SliceExpr { start, end, .. } => {
-            let range = jq::yq_resolve_slice_expr_range(&val, start.as_deref(), end.as_deref())?;
+            let Some(range) =
+                jq::yq_resolve_slice_expr_range(&val, start.as_deref(), end.as_deref())
+            else {
+                return SeqReshapeStep::Decline;
+            };
             let OwnedValue::Array(items) = val else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             let vals: Vec<OwnedValue> = items[range.clone()].to_vec();
             let trees: Vec<CommentTree> = range.map(|i| tree.at_index(i).clone()).collect();
-            Some(Some((
+            SeqReshapeStep::Next((
                 OwnedValue::array_from(vals),
                 CommentTree::array(NodeMeta::empty(), trees),
-            )))
+            ))
         }
-        _ => None,
+        _ => SeqReshapeStep::Decline,
     }
 }
 
 /// Apply one pure trailing navigation stage (`Field`, `Index`, pure `IndexExpr`, `Identity`, or
 /// pure `select`) to `(val, tree)` (#8485).
-///
-/// Returns `None` to decline replay or `Some(None)` when `select` filters the item out.
-fn step_seq_reshape_nav(
-    stage: &Expr,
-    val: OwnedValue,
-    tree: CommentTree,
-) -> Option<Option<ResultWithComments>> {
-    fn step_field(
-        name: &str,
-        val: OwnedValue,
-        tree: CommentTree,
-    ) -> Option<Option<ResultWithComments>> {
+fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> SeqReshapeStep {
+    fn step_field(name: &str, val: OwnedValue, tree: CommentTree) -> SeqReshapeStep {
         match val {
             OwnedValue::Object(map) => match map.get(name) {
                 Some(child) => {
@@ -20482,34 +20484,32 @@ fn step_seq_reshape_nav(
                     // its own.
                     *child_tree.meta_mut() =
                         child_tree.meta().with_head_foot(Vec::new(), Vec::new());
-                    Some(Some((child.clone(), child_tree)))
+                    SeqReshapeStep::Next((child.clone(), child_tree))
                 }
-                None => Some(Some((OwnedValue::Null, CommentTree::empty()))),
+                None => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
             },
-            OwnedValue::Null => Some(Some((OwnedValue::Null, CommentTree::empty()))),
-            _ => None,
+            OwnedValue::Null => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
+            _ => SeqReshapeStep::Decline,
         }
     }
 
-    fn step_index(
-        idx: i64,
-        val: OwnedValue,
-        tree: CommentTree,
-    ) -> Option<Option<ResultWithComments>> {
+    fn step_index(idx: i64, val: OwnedValue, tree: CommentTree) -> SeqReshapeStep {
         match val {
             OwnedValue::Array(items) => {
-                let len = i64::try_from(items.len()).ok()?;
+                let Ok(len) = i64::try_from(items.len()) else {
+                    return SeqReshapeStep::Decline;
+                };
                 let resolved = if idx < 0 { len + idx } else { idx };
                 if resolved < 0 {
-                    return None;
+                    return SeqReshapeStep::Decline;
                 }
                 match usize::try_from(resolved).ok().filter(|&i| i < items.len()) {
-                    Some(i) => Some(Some((items[i].clone(), tree.at_index(i).clone()))),
-                    None => Some(Some((OwnedValue::Null, CommentTree::empty()))),
+                    Some(i) => SeqReshapeStep::Next((items[i].clone(), tree.at_index(i).clone())),
+                    None => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
                 }
             }
-            OwnedValue::Null => Some(Some((OwnedValue::Null, CommentTree::empty()))),
-            _ => None,
+            OwnedValue::Null => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
+            _ => SeqReshapeStep::Decline,
         }
     }
 
@@ -20518,16 +20518,18 @@ fn step_seq_reshape_nav(
         other => other,
     };
     match s {
-        Expr::Identity => Some(Some((val, tree))),
+        Expr::Identity => SeqReshapeStep::Next((val, tree)),
         Expr::Builtin(Builtin::Select(cond)) => {
-            let cond_vals = evaluate_input_quiet(&val, cond)?;
+            let Some(cond_vals) = evaluate_input_quiet(&val, cond) else {
+                return SeqReshapeStep::Decline;
+            };
             let [cond_val] = cond_vals.as_slice() else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
-                Some(None)
+                SeqReshapeStep::FilteredOut
             } else {
-                Some(Some((val, tree)))
+                SeqReshapeStep::Next((val, tree))
             }
         }
         Expr::Field(name) => step_field(name, val, tree),
@@ -20543,9 +20545,11 @@ fn step_seq_reshape_nav(
                     step_index(idx, val, tree)
                 };
             }
-            let key_vals = evaluate_input_quiet(&val, key)?;
+            let Some(key_vals) = evaluate_input_quiet(&val, key) else {
+                return SeqReshapeStep::Decline;
+            };
             let [key_val] = key_vals.as_slice() else {
-                return None;
+                return SeqReshapeStep::Decline;
             };
             match key_val {
                 OwnedValue::String(name) => step_field(name, val, tree),
@@ -20556,10 +20560,10 @@ fn step_seq_reshape_nav(
                         step_index(*idx, val, tree)
                     }
                 }
-                _ => None,
+                _ => SeqReshapeStep::Decline,
             }
         }
-        _ => None,
+        _ => SeqReshapeStep::Decline,
     }
 }
 
@@ -20671,17 +20675,17 @@ fn evaluate_leading_seq_then_reshape<W: AsRef<[u64]> + Clone>(
 
     for stage in &reshape_stages {
         match replay_seq_reshape_stage(stage, cur_val, cur_tree) {
-            Some(Some((next_val, next_tree))) => {
+            SeqReshapeStep::Next((next_val, next_tree)) => {
                 cur_val = next_val;
                 cur_tree = next_tree;
             }
-            Some(None) => {
+            SeqReshapeStep::FilteredOut => {
                 if auth_values.is_empty() {
                     return Ok(Some(Vec::new()));
                 }
                 return plain_fallback(auth_values);
             }
-            None => return plain_fallback(auth_values),
+            SeqReshapeStep::Decline => return plain_fallback(auth_values),
         }
     }
 
@@ -20701,9 +20705,9 @@ fn evaluate_leading_seq_then_reshape<W: AsRef<[u64]> + Clone>(
         let mut next_docs = Vec::with_capacity(docs.len());
         for (val, tree) in docs {
             match step_seq_reshape_nav(stage, val, tree) {
-                Some(Some(pair)) => next_docs.push(pair),
-                Some(None) => {}
-                None => return plain_fallback(auth_values),
+                SeqReshapeStep::Next(pair) => next_docs.push(pair),
+                SeqReshapeStep::FilteredOut => {}
+                SeqReshapeStep::Decline => return plain_fallback(auth_values),
             }
         }
         docs = next_docs;
