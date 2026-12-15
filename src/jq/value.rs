@@ -4166,9 +4166,15 @@ const _: () = {
 /// and trivial 24-byte clones; promoting one moves it into a single-allocation `Rc<str>` whose
 /// `(ptr, len)` sits at the same offsets as `HeapStringParts`. Longer strings stay in a growable
 /// heap buffer (`Heap`) with O(1) zero-copy conversion to/from `String`; promoting one moves the
-/// `String` into `Rc<String>` in O(1) without copying its bytes, so unsharing a uniquely-owned
-/// promoted string via `into_string` / `with_mut_string` (`push_str`) reclaims its buffer and
-/// spare capacity in O(1) amortized time. [`ptr_eq`](Self::ptr_eq) reports `jv_identical` identity.
+/// `String` into `Rc<String>` in O(1) without copying its bytes, so mutating a uniquely-owned
+/// promoted string via `with_mut_string` / `push_str` appends in place via `Rc::get_mut` (keeping
+/// `TAG_SHARED_BUF` so repeated `push_str` + `promote`/`Dup` cycles do zero `Rc` allocations) and
+/// `into_string` reclaims its buffer and spare capacity in O(1). [`ptr_eq`](Self::ptr_eq) reports
+/// `jv_identical` identity.
+///
+/// Verify unsafe provenance invariants under Miri (both Stacked Borrows and Tree Borrows):
+/// `cargo +nightly miri test --lib sharable_string` and
+/// `MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test --lib sharable_string`.
 pub struct SharableString {
     repr: SharableStringRepr,
 }
@@ -4510,11 +4516,84 @@ impl SharableString {
         }
     }
 
-    /// Mutate the string in place via a temporary `&mut String`, un-sharing first if promoted
-    /// (recording a `StringCopy` only when aliased) and preserving amortized heap growth.
+    /// Mutate the string in place via a temporary `&mut String`, copying out (and recording a
+    /// `StringCopy`) only when aliased, and preserving amortized heap growth.
+    ///
+    /// A uniquely-owned `TAG_SHARED_BUF` (`Rc<String>`) is mutated in place via `Rc::get_mut`
+    /// while staying `TAG_SHARED_BUF`: no other handle references it, so `ptr_eq` identity cannot
+    /// alias any pre-mutation handle, and keeping the `Rc<String>` box avoids freeing and
+    /// reallocating it on every `push_str` + `promote` / `Dup` iteration (#8917).
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    #[allow(unsafe_code)] // in-place mutation of unique `TAG_SHARED_BUF` / `Heap` with unwind-safe restore
     pub fn with_mut_string<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
+        let tag = self.tag();
+        if tag == TAG_SHARED_BUF {
+            struct PutBackRc<'a> {
+                slot: &'a mut SharableString,
+                rc: ManuallyDrop<alloc::rc::Rc<String>>,
+            }
+            impl Drop for PutBackRc<'_> {
+                #[inline]
+                #[allow(unsafe_code)] // restores fresh `Rc::into_raw` provenance into `slot`
+                fn drop(&mut self) {
+                    // SAFETY: `self.slot` keeps `TAG_SHARED_BUF` set and `self.rc` owns the
+                    // `Rc<String>` taken from `self.slot.repr.shared_buf.ptr`; storing
+                    // `Rc::into_raw` refreshes pointer provenance after `Rc::get_mut`.
+                    unsafe {
+                        let rc = ManuallyDrop::take(&mut self.rc);
+                        self.slot.repr.shared_buf.ptr = alloc::rc::Rc::into_raw(rc);
+                    }
+                }
+            }
+            // SAFETY: `tag == TAG_SHARED_BUF` guarantees `self.repr.shared_buf.ptr` came from
+            // `Rc::<String>::into_raw`. `PutBackRc` restores it on both normal return and unwind.
+            let rc = unsafe { alloc::rc::Rc::from_raw(self.repr.shared_buf.ptr) };
+            let mut guard = PutBackRc {
+                slot: self,
+                rc: ManuallyDrop::new(rc),
+            };
+            if let Some(unique) = alloc::rc::Rc::get_mut(&mut guard.rc) {
+                return f(unique);
+            }
+            drop(guard);
+        } else if tag < TAG_SHARED {
+            struct PutBackHeap<'a> {
+                slot: &'a mut SharableString,
+                buf: ManuallyDrop<String>,
+            }
+            impl Drop for PutBackHeap<'_> {
+                #[inline]
+                #[allow(unsafe_code)] // writes updated `HeapStringParts` back without dropping old copy
+                fn drop(&mut self) {
+                    // SAFETY: Ownership of the original `HeapStringParts` was moved into `self.buf`;
+                    // `core::ptr::write` overwrites the moved-out slot without running `Drop` on it.
+                    unsafe {
+                        let s = ManuallyDrop::take(&mut self.buf);
+                        core::ptr::write(self.slot, SharableString::from_heap_string(s));
+                    }
+                }
+            }
+            // SAFETY: `tag < TAG_SHARED` guarantees `self.repr.heap` holds live `String` raw
+            // parts uniquely owned by `self`. `PutBackHeap` writes the updated `String` back on
+            // both normal return and unwind.
+            let s = unsafe {
+                let h = self.repr.heap;
+                String::from_raw_parts(h.ptr, h.len, h.cap)
+            };
+            let mut guard = PutBackHeap {
+                slot: self,
+                buf: ManuallyDrop::new(s),
+            };
+            return f(&mut guard.buf);
+        }
+        self.with_mut_string_slow(f)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    fn with_mut_string_slow<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
         let mut s = core::mem::take(self).into_string();
         let out = f(&mut s);
         *self = Self::from_heap_string(s);
@@ -4551,6 +4630,10 @@ impl SharableString {
     #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
     pub fn push_str(&mut self, other: &str) {
         let tag = self.tag();
+        if tag == TAG_SHARED_BUF || tag < TAG_SHARED {
+            self.with_mut_string(|s| s.push_str(other));
+            return;
+        }
         if tag >= TAG_INLINE_BASE {
             let len = (tag - TAG_INLINE_BASE) as usize;
             let add = other.len();
@@ -4564,7 +4647,7 @@ impl SharableString {
                 return;
             }
         }
-        self.with_mut_string(|s| s.push_str(other));
+        self.with_mut_string_slow(|s| s.push_str(other));
     }
 
     /// Truncate to length 0, un-sharing if promoted.
@@ -9719,21 +9802,151 @@ mod tests {
         drop(alias);
         assert!(!s.is_aliased());
 
-        // Unique push_str + promote reclaims the original 256-byte buffer in place.
+        // Unique push_str mutates the Rc<String> in place (keeping TAG_SHARED_BUF so repeated
+        // push_str + promote / Dup cycles do zero Rc allocations), preserving the 256-byte buffer.
         let ((), recorded) = share_stats::measure(|| {
             s.push_str("!");
+        });
+        assert!(recorded.is_empty(), "{recorded:?}");
+        assert!(s.is_shared());
+        assert!(!s.is_aliased());
+        assert_eq!(s.as_ptr(), orig_ptr);
+        assert_eq!(s.as_str(), "0123456789abcdefghijklmnopqrstuvwxyz!");
+
+        // Aliased push_str copies (recording StringCopy), unshares, and leaves the alias intact.
+        let alias = s.clone();
+        assert!(s.is_aliased());
+        let ((), recorded) = share_stats::measure(|| s.push_str("?"));
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0.kind, Kind::StringCopy);
+        assert!(!s.is_shared());
+        assert!(!s.ptr_eq(&alias));
+        assert_eq!(s.as_str(), "0123456789abcdefghijklmnopqrstuvwxyz!?");
+        assert_eq!(alias.as_str(), "0123456789abcdefghijklmnopqrstuvwxyz!");
+
+        // Dropping `s` leaves `alias` uniquely owning the original 256-byte Rc<String>; another
+        // push_str + promote reuses it in place and into_string reclaims its full capacity.
+        let mut s = alias;
+        assert!(!s.is_aliased());
+        let ((), recorded) = share_stats::measure(|| {
+            s.push_str("#");
             s.promote();
         });
         assert!(recorded.is_empty(), "{recorded:?}");
         assert!(s.is_shared());
         assert_eq!(s.as_ptr(), orig_ptr);
-        assert_eq!(s.as_str(), "0123456789abcdefghijklmnopqrstuvwxyz!");
+        assert_eq!(s.as_str(), "0123456789abcdefghijklmnopqrstuvwxyz!#");
 
         // Unique into_string moves the exact buffer and preserves its capacity.
         let (reclaimed, recorded) = share_stats::measure(|| s.into_string());
         assert!(recorded.is_empty(), "{recorded:?}");
         assert_eq!(reclaimed.as_ptr(), orig_ptr);
         assert!(reclaimed.capacity() >= 256);
+    }
+
+    /// Exercises `TAG_SHARED_BUF` (`0x81`) and `Heap` across every mutating operation,
+    /// reallocation past initial capacity, `FieldMap`/`ObjectMapOf` storage, and panic unwind
+    /// inside `with_mut_string` so Miri (Stacked Borrows and Tree Borrows) covers every path
+    /// (#8917).
+    #[test]
+    fn sharable_string_shared_buf_full_lifecycle_and_panic_safety_8917() {
+        let mut s = SharableString::from("012345678901234567890123456789");
+        s.promote();
+        assert!(s.is_shared());
+        assert!(!s.is_aliased());
+
+        // Grow past initial capacity (forces Vec/String reallocation inside Rc<String>).
+        for _ in 0..8 {
+            s.push_str("abcdefghij0123456789");
+        }
+        s.push('!');
+        assert!(s.is_shared());
+        assert_eq!(s.len(), 30 + 160 + 1);
+
+        // reserve, truncate, clear, and re-populate on unique 0x81.
+        s.reserve(512);
+        s.truncate(40);
+        assert_eq!(s.len(), 40);
+        assert!(s.is_shared());
+        s.clear();
+        assert_eq!(s.as_str(), "");
+        assert!(s.is_shared());
+        s.push_str("repopulated_beyond_inline_sso_capacity_24_bytes");
+        assert!(s.is_shared());
+        assert_eq!(
+            s.as_str(),
+            "repopulated_beyond_inline_sso_capacity_24_bytes"
+        );
+
+        // Aliased clear / truncate / reserve copy-on-write without touching the alias.
+        let alias = s.clone();
+        assert!(s.ptr_eq(&alias));
+        s.truncate(11);
+        assert!(!s.is_shared());
+        assert!(!s.ptr_eq(&alias));
+        assert_eq!(s.as_str(), "repopulated");
+        assert_eq!(
+            alias.as_str(),
+            "repopulated_beyond_inline_sso_capacity_24_bytes"
+        );
+        drop(s);
+
+        // Panic inside `with_mut_string` on unique `TAG_SHARED_BUF` restores the `Rc<String>`
+        // cleanly with no leak or double-free.
+        let mut panic_shared = alias;
+        assert!(panic_shared.is_shared() && !panic_shared.is_aliased());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic_shared.with_mut_string(|buf| {
+                buf.push_str("_before_panic");
+                panic!("intentional unwind on TAG_SHARED_BUF");
+            });
+        }));
+        assert!(res.is_err());
+        assert!(panic_shared.is_shared());
+        assert_eq!(
+            panic_shared.as_str(),
+            "repopulated_beyond_inline_sso_capacity_24_bytes_before_panic"
+        );
+
+        // Panic inside `with_mut_string` on `Heap` restores `HeapStringParts` cleanly.
+        let mut panic_heap = SharableString::from("heap_string_exceeding_23_byte_inline_limit");
+        assert!(!panic_heap.is_shared());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic_heap.with_mut_string(|buf| {
+                buf.push_str("_reallocated_payload_01234567890123456789");
+                panic!("intentional unwind on Heap");
+            });
+        }));
+        assert!(res.is_err());
+        assert!(!panic_heap.is_shared());
+        assert_eq!(
+            panic_heap.as_str(),
+            "heap_string_exceeding_23_byte_inline_limit_reallocated_payload_01234567890123456789"
+        );
+
+        // FieldMap / ObjectMapOf holding promoted `0x81` keys (`> 23B`) and values.
+        let mut k1 = SharableString::from("long_object_key_one_exceeding_23_bytes");
+        k1.promote();
+        let mut k2 = SharableString::from("long_object_key_two_exceeding_23_bytes");
+        k2.promote();
+        let mut obj = ObjectMapOf::new();
+        obj.insert_shared(k1.clone(), OwnedValue::String(panic_shared.clone()));
+        obj.insert_shared(k2.clone(), OwnedValue::String(panic_heap));
+        let mut obj2 = obj.clone();
+        obj2.own_keys();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj2.len(), 2);
+        assert_eq!(
+            obj.get(k1.as_str()),
+            Some(&OwnedValue::String(panic_shared.clone()))
+        );
+        assert!(obj2.shift_remove(k1.as_str()).is_some());
+        drop(obj2);
+        drop(obj);
+        assert_eq!(
+            panic_shared.into_string(),
+            "repopulated_beyond_inline_sso_capacity_24_bytes_before_panic"
+        );
     }
 
     /// `SharableString` stands in for `String` wherever one was, so its
