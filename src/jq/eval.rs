@@ -28466,6 +28466,11 @@ pub(crate) fn arith_add<S: EvalSemantics>(
         // must keep falling through to the copy.
         (OwnedValue::Array(mut a), OwnedValue::Array(b)) => {
             if !b.is_empty() {
+                // ADR-0030 P2 (#5429): each element keeps the handle of the node it was copied
+                // from, as yq's concatenation keeps the operands' nodes.
+                if S::TAG == EvalTag::Yq && (a.source().is_some() || b.source().is_some()) {
+                    return Ok(super::eval_generic::concat_with_elem_sources(a, b));
+                }
                 a.extend(b);
             }
             Ok(OwnedValue::Array(a))

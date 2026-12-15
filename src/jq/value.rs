@@ -2659,7 +2659,44 @@ pub trait Teardown: Sized {
 /// [`OwnedValue::Object`]'s backing store: [`ObjectMapOf`] over `OwnedValue`.
 pub type ObjectMap = ObjectMapOf<OwnedValue>;
 
-/// Source-document origin and optional presentation node handle carried beside
+/// A handle on one node of a source YAML document (ADR-0030 P2, #5429): which document
+/// ([`doc`](Self::doc), a slot the presentation gate hands out per evaluated document) and which
+/// node of it ([`node`](Self::node), the node's balanced-parentheses position plus one, so that
+/// `Option<SrcRef>` stays eight bytes). Stamping one is O(1) and reads nothing but the cursor;
+/// what the node carries (tag, comment, anchor, quoting) is resolved only at output, and only for
+/// nodes that reach it.
+///
+/// **Internal and unstable**, as [`NodeSource`] is.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SrcRef {
+    /// The presentation gate's slot for the document the node belongs to.
+    pub doc: u32,
+    /// The node's balanced-parentheses position, plus one.
+    pub node: core::num::NonZeroU32,
+}
+
+impl SrcRef {
+    /// The handle of the node at balanced-parentheses position `bp_position` of document slot
+    /// `doc`, or `None` for a position past `u32::MAX - 1` (a multi-GiB document), whose node
+    /// then keeps no presentation rather than a wrong one.
+    #[inline]
+    pub fn at(doc: u32, bp_position: usize) -> Option<Self> {
+        let node = u32::try_from(bp_position).ok()?.checked_add(1)?;
+        Some(Self {
+            doc,
+            node: core::num::NonZeroU32::new(node)?,
+        })
+    }
+
+    /// The balanced-parentheses position of the node this names.
+    #[inline]
+    pub fn bp_position(self) -> usize {
+        self.node.get() as usize - 1
+    }
+}
+
+/// Source-document origin and optional presentation handles carried beside
 /// an owned container ([`ArrayOf`] or [`ObjectMapOf`]) in yq mode (ADR-0030,
 /// #7243).
 ///
@@ -2670,8 +2707,7 @@ pub type ObjectMap = ObjectMapOf<OwnedValue>;
 ///
 /// **Internal and unstable.** `pub` only so the `succinctly` binary crate can
 /// attach and read it; hidden from the docs, outside any semver promise, and
-/// expected to change shape (P2 may widen it to a per-element `ArraySource`
-/// behind the same 8-byte slot, ADR-0030).
+/// expected to change shape as further ADR-0030 P2 slices land.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSource {
@@ -2679,10 +2715,14 @@ pub struct NodeSource {
     pub doc_index: u32,
     /// Zero-based file index across input files (`fi`).
     pub file_index: u32,
-    /// Optional node index inside the source document's presentation arena
-    /// (populated by presentation propagation; `None` for origin-only
-    /// metadata).
-    pub node: Option<core::num::NonZeroU32>,
+    /// The source node the container itself is a copy of, when it is one
+    /// (`None` for origin-only metadata).
+    pub node: Option<SrcRef>,
+    /// A built array's per-element handles (ADR-0030 P2, #5429): element `i`
+    /// is a copy of node `elems[i]`, or of no node. One entry per element of
+    /// the window the handle sits beside; every mutation clears the handle with
+    /// the table, so a table never outlives the elements it describes.
+    pub elems: Option<alloc::rc::Rc<[Option<SrcRef>]>>,
 }
 
 impl NodeSource {
@@ -2694,14 +2734,23 @@ impl NodeSource {
             doc_index,
             file_index,
             node: None,
+            elems: None,
         }
     }
 
-    /// Attaches a presentation arena `node` handle and returns the updated
+    /// Attaches a presentation `node` handle and returns the updated
     /// source metadata.
     #[inline]
-    pub const fn with_node(mut self, node: core::num::NonZeroU32) -> Self {
+    pub const fn with_node(mut self, node: SrcRef) -> Self {
         self.node = Some(node);
+        self
+    }
+
+    /// Attaches a built array's per-element handles and returns the updated
+    /// source metadata.
+    #[inline]
+    pub fn with_elems(mut self, elems: alloc::rc::Rc<[Option<SrcRef>]>) -> Self {
+        self.elems = Some(elems);
         self
     }
 }
@@ -5090,7 +5139,8 @@ const _: () = {
     assert!(core::mem::size_of::<ArrayVec>() == 24);
     assert!(core::mem::size_of::<ObjectMap>() == 16);
     assert!(core::mem::size_of::<OwnedValue>() == 32);
-    assert!(core::mem::size_of::<NodeSource>() == 12);
+    // `NodeSource` sits behind an `Rc`, so its own width costs only containers that carry one.
+    assert!(core::mem::size_of::<Option<SrcRef>>() == 8);
 };
 
 impl SharableLiteral {
@@ -16881,13 +16931,14 @@ mod carrier_2a_tests_7243 {
         assert_eq!(core::mem::size_of::<ArrayOf<OwnedValue>>(), 24);
         assert_eq!(core::mem::size_of::<ObjectMapOf<OwnedValue>>(), 16);
         assert_eq!(core::mem::size_of::<OwnedValue>(), 32);
-        assert_eq!(core::mem::size_of::<NodeSource>(), 12);
+        assert_eq!(core::mem::size_of::<Option<SrcRef>>(), 8);
         assert_eq!(core::mem::size_of::<Option<Rc<NodeSource>>>(), 8);
     }
 
     #[test]
     fn array_source_clone_equality_identity_and_debug() {
-        let node = NonZeroU32::new(7).expect("7 is non-zero");
+        let node = SrcRef::at(0, 6).expect("6 fits a handle");
+        assert_eq!(node.bp_position(), 6);
         let src_a = Rc::new(NodeSource::origin(1, 0).with_node(node));
         let src_b = Rc::new(NodeSource::origin(3, 2));
 

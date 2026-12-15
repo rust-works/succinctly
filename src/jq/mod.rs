@@ -126,6 +126,8 @@ mod parser;
 #[doc(hidden)]
 pub mod path_mode;
 mod prepared;
+#[doc(hidden)]
+pub mod presentation_src;
 pub mod resolve;
 mod shell_nfkd;
 mod slice;
@@ -316,10 +318,6 @@ pub use resolve::{
     UnresolvedCall, UnresolvedLabel,
 };
 pub use stream::{StreamError, StreamStats, StreamableValue};
-/// ADR-0030's container source handle (#7243): internal and unstable, `pub`
-/// only for the `succinctly` binary crate, so hidden from the docs.
-#[doc(hidden)]
-pub use value::NodeSource;
 pub use value::{
     assert_value_tree_depth, field_map, format_i64_bytes, format_jq_bare_float_bytes,
     format_number_jq_compat, format_u64_bytes, jq_bare_float_display, jq_float_is_scientific,
@@ -329,6 +327,10 @@ pub use value::{
     ScalarKind, SharableLiteral, SharableString, Teardown, VacantMapEntry, JQ_MAX_PRINT_DEPTH,
     MAX_VALUE_TREE_DEPTH, SKIPPED_TOO_DEEP, STACK_FLOOR_NESTING_MESSAGE,
 };
+/// ADR-0030's container source handle (#7243): internal and unstable, `pub`
+/// only for the `succinctly` binary crate, so hidden from the docs.
+#[doc(hidden)]
+pub use value::{NodeSource, SrcRef};
 // `pub(crate)`, not `pub`: only `yaml::light`'s alias-chain resolvers (#1191
 // code review, #1193/PR #1314) need this from outside `jq::value` --
 // re-exporting it as a real public API item would put a crate-internal
