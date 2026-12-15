@@ -99964,7 +99964,7 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
                 let comma = flat
                     .iter()
                     .enumerate()
-                    .find_map(|(i, s)| match unwrap_paren(*s) {
+                    .find_map(|(i, s)| match unwrap_paren(s) {
                         Expr::Comma(bs) if !bs.is_empty() => Some((i, bs)),
                         _ => None,
                     });
@@ -99984,7 +99984,7 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
                     return true;
                 }
                 for branch in branches {
-                    let mut parts = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+                    let mut parts = vec_with_capacity(prefix.len() + 1 + suffix.len());
                     parts.extend(prefix.iter().map(|s| (*s).clone()));
                     parts.push(branch.clone());
                     parts.extend(suffix.iter().map(|s| (*s).clone()));
@@ -100446,14 +100446,19 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
         match unwrap_paren(expr) {
             Expr::Pipe(stages) => {
                 let flat = flatten_pipe_stages(stages);
-                let judged = flat.iter().rposition(|s| !preserves_parentless_stage(s));
-                judged.is_some_and(|at| {
-                    let start = usize::from(skip_head).min(at);
-                    let prior = &flat[start..at];
+                let min_at = usize::from(skip_head);
+                for at in (min_at..flat.len()).rev() {
+                    let prior = &flat[min_at..at];
                     let stage_empty =
                         empty_input && !prior.iter().any(|s| yq_stage_may_reemit_over_empty(s));
-                    tail(flat[at], stage_empty, false)
-                })
+                    if tail(flat[at], stage_empty, false) {
+                        return true;
+                    }
+                    if !preserves_parentless_stage(flat[at]) {
+                        return false;
+                    }
+                }
+                false
             }
             Expr::Comma(branches) => {
                 branches.iter().any(|b| tail(b, empty_input, false))
@@ -101113,7 +101118,7 @@ fn del_target_shape(expr: &Expr) -> DelTargetShape {
             let flat = flatten_pipe_stages(stages);
             let judged = flat
                 .iter()
-                .rposition(|s| !matches!(unwrap_paren(*s), Expr::Builtin(Builtin::Select(_))))
+                .rposition(|s| !matches!(unwrap_paren(s), Expr::Builtin(Builtin::Select(_))))
                 .map_or(flat.len(), |at| at + 1);
             let judged_last = flat[..judged].last().copied();
             // #8454: a metadata reader after a live bound variable (`$v | ... | tag`) keeps
