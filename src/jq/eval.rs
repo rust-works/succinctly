@@ -97871,13 +97871,16 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     let mut flat = Vec::new();
-    for e in exprs {
+    for (i, e) in exprs.iter().enumerate() {
         // #8933: keep `TrackedVar`-headed yq write stages intact so `push_path_components` does
         // not flatten stage boundaries or strip dotless-bracket sentinels (`$y.missing |
-        // $y["missing"]`, `.c | $y.missing | $y["missing"]`) before Pass 2 (`DontAutoCreate`).
+        // $y["missing"]`, `.c | $y.missing | $y["missing"]`) before Pass 2 (`DontAutoCreate`),
+        // unless a later stage is outside `is_yq_var_write_subexpr` (e.g. `$v.missing | parent`,
+        // #8934) which must stay flattened and refuse loudly.
         if S::TAG == EvalTag::Yq
             && frame.yq_write_target.is_write()
             && is_yq_tracked_var_headed_write(e)
+            && exprs[i + 1..].iter().all(is_yq_var_write_subexpr)
         {
             flat.push(e.clone());
         } else {
