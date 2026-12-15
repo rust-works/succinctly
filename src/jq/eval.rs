@@ -100453,6 +100453,11 @@ fn yq_stage_may_reemit_over_empty(expr: &Expr) -> bool {
         | Expr::As {
             expr: a, body: b, ..
         } => yq_stage_may_reemit_over_empty(a) || yq_stage_may_reemit_over_empty(b),
+        Expr::YqAsWithOuter(b) => {
+            yq_stage_may_reemit_over_empty(&b.expr)
+                || yq_stage_may_reemit_over_empty(&b.body)
+                || yq_stage_may_reemit_over_empty(&b.outer)
+        }
         _ => false,
     }
 }
@@ -126433,6 +126438,42 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
 }
 
 #[inline(never)]
+fn yq_del_walk_empty_context_as(
+    rhs: &Expr,
+    var: &str,
+    body: &Expr,
+    outer: Option<&Expr>,
+    doc: &mut OwnedValue,
+    optional: bool,
+    mode: YqDelWalkMode,
+) -> Result<Vec<YqDelNode>, EvalEscape> {
+    let rhs_mode = YqDelWalkMode::Subexpr {
+        absent_field_is_null: false,
+    };
+    let bound_nodes = match yq_del_walk_empty_context(rhs, doc, false, rhs_mode) {
+        Ok(ns) => ns,
+        Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
+        Err(other) => return Err(other),
+    };
+    if bound_nodes.is_empty() {
+        let resolved: Cow<'_, Expr> = match outer {
+            Some(outer_expr) => Cow::Owned(substitute_var_expr_yq(body, var, outer_expr)),
+            None => Cow::Borrowed(body),
+        };
+        return yq_del_walk_empty_context(&resolved, doc, optional, mode);
+    }
+    let mut out = Vec::new();
+    for bn in bound_nodes {
+        let slot = yq_bind_slot_from_del_node(&bn);
+        let v = bn.value(doc).clone();
+        let bound =
+            substitute_bound_var_from_with_yq_slot::<YqSemantics>(rhs, body, var, &v, None, slot);
+        out.extend(yq_del_walk_empty_context(&bound, doc, optional, mode)?);
+    }
+    Ok(out)
+}
+
+#[inline(never)]
 fn yq_del_walk_empty_context(
     expr: &Expr,
     doc: &mut OwnedValue,
@@ -126460,27 +126501,18 @@ fn yq_del_walk_empty_context(
             var,
             body,
         } => {
-            let rhs_mode = YqDelWalkMode::Subexpr {
-                absent_field_is_null: false,
-            };
-            let bound_nodes = match yq_del_walk_empty_context(rhs, doc, false, rhs_mode) {
-                Ok(ns) => ns,
-                Err(EvalEscape::Error(e)) if suppresses(&e, optional) => return Ok(Vec::new()),
-                Err(other) => return Err(other),
-            };
-            if bound_nodes.is_empty() {
-                return yq_del_walk_empty_context(body, doc, optional, mode);
-            }
-            let mut out = Vec::new();
-            for bn in bound_nodes {
-                let slot = yq_bind_slot_from_del_node(&bn);
-                let v = bn.value(doc).clone();
-                let bound = substitute_bound_var_from_with_yq_slot::<YqSemantics>(
-                    rhs, body, var, &v, None, slot,
-                );
-                out.extend(yq_del_walk_empty_context(&bound, doc, optional, mode)?);
-            }
-            return Ok(out);
+            return yq_del_walk_empty_context_as(rhs, var, body, None, doc, optional, mode);
+        }
+        Expr::YqAsWithOuter(b) => {
+            return yq_del_walk_empty_context_as(
+                &b.expr,
+                &b.var,
+                &b.body,
+                Some(&b.outer),
+                doc,
+                optional,
+                mode,
+            );
         }
         Expr::Alternative(left, right) => {
             let left_nodes = yq_del_walk_empty_context(left, doc, optional, mode)?;
