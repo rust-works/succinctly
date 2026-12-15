@@ -922,7 +922,10 @@ impl<'a> Reader<'a> {
             // Its value's own sibling is the previous record's value for the same key.
             let value = match prev.as_deref_mut() {
                 Some(prev) if repeats => {
-                    let sibling = prev.get_index_mut(count).map(|(_, v)| v);
+                    // `prev` is a record this reader built in jq mode, so its `extra` is `None`:
+                    // `push_shared::<JqSemantics>` never makes a shadow and nothing here attaches
+                    // a source handle (I4), so there is nothing to clear (#8913).
+                    let sibling = prev.get_index_mut_unsourced(count).map(|(_, v)| v);
                     self.value_sized(depth + 1, 0, sibling)?
                 }
                 _ => self.value(depth + 1)?,
@@ -1709,6 +1712,80 @@ mod tests {
             let k0 = keys_of(&arr[0])[0];
             for i in 1..4 {
                 assert!(k0.ptr_eq(keys_of(&arr[i])[0]), "element {i} shares key");
+            }
+        }
+    }
+
+    /// Every object in `value` carries neither shadows nor a source handle, i.e. its `extra` is
+    /// `None` (I2), which is what [`ObjectMapOf::get_index_mut_unsourced`] needs of a previous
+    /// record (#8913).
+    fn all_unsourced(value: &OwnedValue) -> bool {
+        match value {
+            OwnedValue::Object(map) => {
+                map.source().is_none() && !map.has_shadows() && map.values().all(all_unsourced)
+            }
+            OwnedValue::Array(items) => items.iter().all(all_unsourced),
+            _ => true,
+        }
+    }
+
+    /// A record of `keys` (indices into a small key set, so a record may repeat one) whose values
+    /// are numbers or a nested record of the same shape one level down.
+    fn record_text(keys: &[(u8, bool)], depth: usize) -> String {
+        let fields: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &(k, nest))| {
+                let value = if nest && depth < 2 {
+                    record_text(keys, depth + 1)
+                } else {
+                    i.to_string()
+                };
+                format!("\"k{k}\":{value}")
+            })
+            .collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    proptest::proptest! {
+        /// #8913: records the reader builds -- in an array, a stream and a transposed matrix, the
+        /// three routes that hand a previous record to [`Reader::object`] -- never carry a source
+        /// handle or shadows, so the per-field sibling lookup has nothing to clear; a record that
+        /// repeats a key is declined rather than built with shadows. In a debug build the lookup's
+        /// own `debug_assert!` checks every previous record too.
+        #[test]
+        fn reader_records_carry_no_extra_8913(
+            shapes in proptest::collection::vec(
+                proptest::collection::vec((0u8..6, proptest::bool::ANY), 0..6),
+                1..5,
+            ),
+            rows in 1usize..6,
+        ) {
+            let records: Vec<String> = (0..rows)
+                .map(|r| record_text(&shapes[r % shapes.len()], 0))
+                .collect();
+            let repeats = |keys: &[(u8, bool)]| {
+                let mut seen = [false; 6];
+                keys.iter().any(|&(k, _)| core::mem::replace(&mut seen[k as usize], true))
+            };
+            let any_repeat = (0..rows).any(|r| repeats(&shapes[r % shapes.len()]));
+            let array = format!("[{}]", records.join(","));
+            proptest::prop_assert!(agrees(&array));
+            match parse_plain(&array) {
+                Some(value) => proptest::prop_assert!(all_unsourced(&value)),
+                None => proptest::prop_assert!(any_repeat, "declined {array}"),
+            }
+            if let Some(stream) = parse_plain_stream(&records.join("\n")) {
+                proptest::prop_assert!(stream.iter().all(all_unsourced));
+            }
+            let matrix = format!("[{}]", records.iter().map(|r| format!("[{r},{r}]"))
+                .collect::<Vec<_>>().join(","));
+            let subtree = crate::json::JsonIndex::build(matrix.as_bytes())
+                .bp()
+                .subtree_size(0)
+                .unwrap_or(0);
+            if let Some((value, _)) = parse_plain_transpose_at(matrix.as_bytes(), 0, subtree) {
+                proptest::prop_assert!(all_unsourced(&value));
             }
         }
     }
