@@ -2110,11 +2110,6 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // `.value()` check, no chain walk) when `self_` isn't an alias.
         // Already resolved above (`resolved`/`value`) to decide whether to
         // print the head comment; reused here rather than resolved twice.
-        //
-        // Known gap, not a new regression (confirmed against pre-#1350
-        // `main`, which dropped it too): the alias's *own* trailing comment
-        // (e.g. `b: *x # kept`) is not carried over here, only the target's.
-        // Same family as #1085 (a node can carry only one comment slot).
         let orig_self = self_;
         let self_ = resolved;
         if let YamlValue::String(s) = &value {
@@ -2173,7 +2168,24 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
             self_.stream_yaml_value(out, "", indent.width, indent.unit, sort_keys, false)?;
         }
         if is_collection_root {
-            write_line_comment(out, self_.line_comment_raw())?;
+            let alias_comment = (orig_self.bp_pos != self_.bp_pos)
+                .then(|| orig_self.line_comment_raw())
+                .flatten();
+            if let Some(alias_comment) = alias_comment {
+                // #8483: an expanded root alias keeps its own line comment (agreeing with
+                // `NodeMeta::drop_alias(true)` on the DOM route): inline on a flow collection
+                // (`{p: 1} # line of alias`), and on its own line below a block collection so it
+                // does not collide with the last child's line. Without a comment of its own, it
+                // falls back to the target's line comment as before (#8521).
+                if self_.style() == "flow" {
+                    write_line_comment(out, Some(alias_comment))?;
+                } else {
+                    out.write_char('\n')?;
+                    out.write_str(alias_comment)?;
+                }
+            } else {
+                write_line_comment(out, self_.line_comment_raw())?;
+            }
             // The document's own foot comment (#2795): a block at the end
             // of the document that a blank line detached from its last
             // key/item. Real yq prints it after a collection root only --
