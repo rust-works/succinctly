@@ -55408,7 +55408,11 @@ pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
             }
             Expr::Alternative(left, right) => has_dynamic(right) || walk(left) || walk(right),
             Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => walk(target),
-            Expr::As { var, body, .. } => !var_reaches_path_position(body, var) && walk(body),
+            Expr::As { var, body, .. } => {
+                (crate::jq::parser::is_yq_key_context_var(var)
+                    || !var_reaches_path_position(body, var))
+                    && walk(body)
+            }
             _ => false,
         }
     }

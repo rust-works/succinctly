@@ -598,6 +598,14 @@ fn comma_cross_field_pipe_select_alt_and_as_8973() -> Result<()> {
                 "(.p | (.zz[(.zz|length)], .zz[(.zz|length)])) |= 9",
                 "{\"p\":{\"zz\":[10,9,9]}}\n",
             ),
+            (
+                "((.p, .p) | (.zz[(.zz|length)], .zz[(.zz|length)])) = 9",
+                "{\"p\":{\"zz\":[10,null,null,9,9]}}\n",
+            ),
+            (
+                "((.p, .p) | (.zz[(.zz|length)], .zz[(.zz|length)])) |= 9",
+                "{\"p\":{\"zz\":[10,9,9]}}\n",
+            ),
         ],
     )?;
     check(
