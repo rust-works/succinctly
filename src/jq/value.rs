@@ -4415,7 +4415,7 @@ impl SharableString {
     }
 
     /// Append a `char`, staying inline with zero allocation whenever the result fits in
-    /// [`INLINE_STRING_CAP`] bytes.
+    /// inline capacity (`<= 23` bytes on 64-bit).
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds
@@ -4438,7 +4438,7 @@ impl SharableString {
     }
 
     /// Append a `&str`, staying inline with zero allocation whenever the result fits in
-    /// [`INLINE_STRING_CAP`] bytes.
+    /// inline capacity (`<= 23` bytes on 64-bit).
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     #[allow(unsafe_code)] // writes UTF-8 bytes into `repr.inline.buf` when active and in bounds

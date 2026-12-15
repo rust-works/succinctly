@@ -5964,8 +5964,8 @@ where
     resolve_display_key::<S, _, _>(key, map, guard)?.ok_or_else(|| fields.malformed_member_error())
 }
 
-/// [`checked_member_key`] returning a [`SharableString`] so short keys (`<= 23` bytes) stay
-/// inline without heap allocation.
+/// [`checked_member_key`] returning a [`super::value::SharableString`] so short keys (`<= 23`
+/// bytes) stay inline without heap allocation.
 #[inline]
 pub fn checked_member_key_shared<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
     key: &F::Value,

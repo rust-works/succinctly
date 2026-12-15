@@ -283,10 +283,11 @@ fn a_swallowed_iteration_over_a_scalar_allocates_no_more_than_its_twin_on_the_va
     {
         let (twin, answered) = allocations_value_route("[.[]] | length", &json);
         assert_eq!(answered, N as i64, "{name}: the twin's answer");
-        // The twin may make next to nothing here; `tostring` builds a string per
-        // member, so the counter is shown to count on this route.
-        let (live, _) = allocations_value_route("[.[] | tostring] | length", &json);
-        assert_counting(name, ("[.[] | tostring] | length", live));
+        // The twin may make next to nothing here; building a 5-element array per
+        // member allocates on the heap regardless of inline SSO/small-array
+        // storage, so the counter is shown to count on this route.
+        let (live, _) = allocations_value_route("[.[] | [., ., ., ., .]] | length", &json);
+        assert_counting(name, ("[.[] | [., ., ., ., .]] | length", live));
 
         for query in [
             "[.[] | .[]?] | length",
