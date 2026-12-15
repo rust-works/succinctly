@@ -23375,6 +23375,7 @@ struct PipeWhole<'a> {
     rebuilt: core::cell::OnceCell<Expr>,
     needs_path_context: core::cell::OnceCell<bool>,
     uses_jq_position_ext: core::cell::OnceCell<bool>,
+    reads_node_metadata: core::cell::OnceCell<bool>,
     effect_before_last: core::cell::OnceCell<bool>,
     /// The declines carried onto the nested pipes of [`Self::rebuilt`]'s copy (#8101).
     carried: core::cell::OnceCell<Option<ReemitDeclined>>,
@@ -23387,6 +23388,7 @@ impl<'a> PipeWhole<'a> {
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
             uses_jq_position_ext: core::cell::OnceCell::new(),
+            reads_node_metadata: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
             carried: core::cell::OnceCell::new(),
         }
@@ -23398,6 +23400,7 @@ impl<'a> PipeWhole<'a> {
             rebuilt: core::cell::OnceCell::new(),
             needs_path_context: core::cell::OnceCell::new(),
             uses_jq_position_ext: core::cell::OnceCell::new(),
+            reads_node_metadata: core::cell::OnceCell::new(),
             effect_before_last: core::cell::OnceCell::new(),
             carried: core::cell::OnceCell::new(),
         }
@@ -23429,6 +23432,19 @@ impl<'a> PipeWhole<'a> {
             _ => *self
                 .uses_jq_position_ext
                 .get_or_init(|| exprs.iter().any(expr_uses_jq_position_ext)),
+        }
+    }
+
+    /// Whether any stage of `exprs` reads a kept-node metadata getter anywhere in its tree
+    /// (#4712), using `PipeStages`'s cached `PipeFlags::READS_NODE_METADATA` bit when available.
+    fn reads_node_metadata(&self, exprs: &[Expr]) -> bool {
+        match self.given {
+            Some(Expr::Pipe(stages)) if core::ptr::eq(stages.as_slice(), exprs) => {
+                stages.reads_node_metadata_or_init(|s| s.iter().any(expr_reads_any_node_metadata))
+            }
+            _ => *self
+                .reads_node_metadata
+                .get_or_init(|| exprs.iter().any(expr_reads_any_node_metadata)),
         }
     }
 
@@ -23721,9 +23737,10 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     // that breaks the premise fails the whole test suite, not just the
     // hand-picked corpus of `owned_identity_pipe_applies_is_false_without_path_context_3822`.
     //
-    // #4696: a top-level `line`/`column` after a stage that keeps the node's position is the other
-    // reader the route answers (a kept value's own node), so it admits the pipe too.
-    let reads_position = reads_node_position(exprs, || needs_path);
+    // #4696, #4712: a node-metadata getter (top-level or nested) after a stage that keeps the
+    // node's metadata is the other reader the route answers (a kept value's own node), so it
+    // admits the pipe too.
+    let reads_position = whole.reads_node_metadata(exprs) || needs_path;
     debug_assert!(
         reads_position || !owned_identity_pipe_applies(exprs),
         "owned_identity_pipe_applies is true for a pipe with no path-context stage (#3822)"
@@ -28719,7 +28736,10 @@ fn tail_step_generic<'e, S: EvalSemantics, V: DocumentValue>(
             Expr::Pipe(stages)
                 if pipe_settles_before_last(stages, jq)
                     && !yq_context_pipe_applies::<S>(stages)
-                    && !(S::TAG == EvalTag::Yq && reads_any_node_metadata(stages)) =>
+                    && !(S::TAG == EvalTag::Yq
+                        && stages.reads_node_metadata_or_init(|s| {
+                            s.iter().any(expr_reads_any_node_metadata)
+                        })) =>
             {
                 let Some((last, before)) = stages.split_last() else {
                     return Tail::Rest(expr);
@@ -32557,7 +32577,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                 && owned_identity_rule(first).is_some()
                 && owned_identity_pipe_supported_in::<S>(rest)
         } else {
-            (leaves_node_metadata_to_owned(first, rest)
+            ((tail_reads_any_node_metadata(&tail) && leaves_node_metadata_to_owned(first, rest))
                 || (needs_path && rest.iter().any(needs_path_context)))
                 && !path_context_is_navigational(first)
                 && !path_context_stage_preserves_node(first)
@@ -33383,8 +33403,7 @@ fn run_yq_stages_owned_with_id<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let stages = rest.stages();
-    if (reads_node_position(stages, || stages.iter().any(needs_path_context))
-        || stages.iter().any(crate::jq::walk::uses_position_builtins))
+    if reads_node_position(stages, || stages.iter().any(needs_path_context))
         && owned_identity_pipe_supported(stages)
     {
         return eval_owned_identity_pipe::<S, V>(
@@ -34031,24 +34050,47 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
             _ => {}
         }
     }
-    if cur.track_pos
-        && S::TAG == EvalTag::Yq
-        && !stages.is_empty()
-        && inputs
-            .iter()
-            .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)))
-        && owned_identity_pipe_supported(stages)
-    {
+    if cur.track_pos && S::TAG == EvalTag::Yq && !stages.is_empty() {
         let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
         let documents = inputs.iter().any(|item| item.tag.origin.is_some());
         if yq_list_stage_over(stages, together, inputs.len(), documents).is_none() {
-            return collect_yq_context_owned_with_id::<S, V>(
-                stages,
-                inputs,
-                optional,
-                cur,
-                keep_positions,
-            );
+            if inputs
+                .iter()
+                .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)))
+                && owned_identity_pipe_supported(stages)
+            {
+                return collect_yq_context_owned_with_id::<S, V>(
+                    stages,
+                    inputs,
+                    optional,
+                    cur,
+                    keep_positions,
+                );
+            }
+            if let Some(leave_at) = inputs
+                .iter()
+                .any(|item| matches!(item.node, YqContextNode::Cursor(_)))
+                .then(|| {
+                    stages.iter().position(|stage| {
+                        !path_context_is_navigational(stage)
+                            && !path_context_stage_preserves_node(stage)
+                    })
+                })
+                .flatten()
+                .filter(|&at| {
+                    owned_identity_leaving_stage_supported(&stages[at])
+                        && owned_identity_pipe_supported(&stages[at + 1..])
+                })
+            {
+                return collect_yq_context_leaving_cursor::<S, V>(
+                    stages,
+                    leave_at,
+                    inputs,
+                    optional,
+                    cur,
+                    keep_positions,
+                );
+            }
         }
     }
     let mut out: Vec<YqContextItem<V>> = Vec::new();
@@ -34212,6 +34254,190 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
             ),
             None => with_origin_detached(item.tag.detached, run),
         });
+        if let Flow::Escaped(control)
+        | Flow::Stopped {
+            pending: Some(control),
+        } = flow
+        {
+            return Err(control);
+        }
+    }
+    if out.is_empty() {
+        let mut stray: Option<Control> = None;
+        let flow = reemit_over_empty_context_list::<S, V>(
+            stages,
+            inputs,
+            optional,
+            cur,
+            &mut |item: GenericItem<V>| {
+                let mut tag = cur.get();
+                tag.detached = true;
+                tag.origin = None;
+                tag.at_doc_root = true;
+                match generic_item_into_owned::<_, S>(item) {
+                    Ok(v) => {
+                        let mut id = OwnedIdentity::unplaced();
+                        id.origin_detached = true;
+                        id.origin_at_root = true;
+                        out.push(YqContextItem::new(
+                            YqContextNode::OwnedWithId(Box::new((v, id))),
+                            tag,
+                        ));
+                        Demand::Continue
+                    }
+                    Err(control) => stop_with_escape(&mut stray, control),
+                }
+            },
+        );
+        match (stray, flow) {
+            (Some(control), _) | (None, Flow::Escaped(control)) => return Err(control),
+            (None, Flow::Exhausted | Flow::Stopped { .. }) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate non-list `stages` over `inputs` containing live cursors when `stages[leave_at]` leaves
+/// the cursor domain and `stages[leave_at + 1..]` is supported by the owned identity pipe (#4712):
+/// runs leading cursor-preserving stages normally, transitions each cursor through
+/// [`owned_identity_leaving_cursor`], and continues via [`eval_owned_identity_stages`] so each
+/// output carries its [`OwnedIdentity`] across a downstream yq union (`(line, column)`).
+#[inline(never)]
+fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    leave_at: usize,
+    inputs: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    keep_positions: KeepPositions,
+) -> Result<Vec<YqContextItem<V>>, Control> {
+    let mid: Cow<'_, [YqContextItem<V>]> = if leave_at == 0 {
+        Cow::Borrowed(inputs)
+    } else {
+        Cow::Owned(collect_yq_context_with_positions::<S, V>(
+            &stages[..leave_at],
+            inputs,
+            optional,
+            cur,
+            keep_positions,
+        )?)
+    };
+    let leaving = &stages[leave_at];
+    let after = &stages[leave_at + 1..];
+    let preserves = stages[leave_at..].iter().all(yq_stage_preserves_node);
+    let key_stage = matches!(strip_parens(leaving), Expr::Builtin(Builtin::Key));
+    let mut out: Vec<YqContextItem<V>> = Vec::new();
+    for item in mid.iter() {
+        let YqContextNode::Cursor(c) = item.node else {
+            out.extend(collect_yq_context_with_positions::<S, V>(
+                &stages[leave_at..],
+                core::slice::from_ref(item),
+                optional,
+                cur,
+                keep_positions,
+            )?);
+            continue;
+        };
+        let at_doc_root = c.document_parent().is_none();
+        let detached = item.tag.detached;
+        cur.set(YqContextTag {
+            together: item.tag.together && preserves,
+            origin: item.tag.origin,
+            detached,
+            at_doc_root,
+        });
+        let mut stray: Option<Control> = None;
+        let flow = {
+            let run_leaving = || -> Flow {
+                let _item_int_keys = item
+                    .int_keys
+                    .as_ref()
+                    .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
+                eval_each_generic::<S, V>(leaving, c.value(), optional, Some(c), &mut |gen_item| {
+                    if key_stage && matches!(gen_item, GenericItem::OneCursor(_)) {
+                        let entry = match yq_context_item::<_, S>(gen_item, item.tag) {
+                            Ok(e) => e,
+                            Err(control) => return stop_with_escape(&mut stray, control),
+                        };
+                        if after.is_empty() {
+                            out.push(entry);
+                            return Demand::Continue;
+                        }
+                        return match collect_yq_context_with_positions::<S, V>(
+                            after,
+                            core::slice::from_ref(&entry),
+                            optional,
+                            cur,
+                            keep_positions,
+                        ) {
+                            Ok(more) => {
+                                out.extend(more);
+                                Demand::Continue
+                            }
+                            Err(control) => stop_with_escape(&mut stray, control),
+                        };
+                    }
+                    let owned = match owned_identity_materialize::<V, S>(gen_item) {
+                        Ok(o) => o,
+                        Err(control) => return stop_with_escape(&mut stray, control),
+                    };
+                    let id =
+                        match owned_identity_leaving_cursor::<S, V>(leaving, c, &owned, optional) {
+                            Ok(id) => id.unwrap_or_else(OwnedIdentity::detached),
+                            Err(e) => return stop_with_escape(&mut stray, Control::Error(e)),
+                        };
+                    let flow = eval_owned_identity_stages::<S, V>(
+                        after,
+                        Cow::Owned(owned),
+                        id,
+                        optional,
+                        OwnedIdentityTail::Pairs(&mut |v, vid| {
+                            let detached = vid.origin_detached;
+                            let origin = if detached {
+                                None
+                            } else if let Some(src) = vid.origin_src.as_deref() {
+                                let base = node_origin::current();
+                                Some(NodeOrigin {
+                                    file: src.file_index as usize,
+                                    document: Some(src.doc_index as usize),
+                                    document_fallback: Some(src.doc_index as usize),
+                                    json_sourced: base.is_some_and(|o| o.json_sourced),
+                                    detached: false,
+                                    synthetic: false,
+                                })
+                            } else {
+                                item.tag.origin
+                            };
+                            let tag = YqContextTag {
+                                together: item.tag.together && preserves && !detached,
+                                origin,
+                                detached,
+                                at_doc_root: vid.origin_at_root,
+                            };
+                            out.push(YqContextItem::new(
+                                YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
+                                tag,
+                            ));
+                            Flow::Exhausted
+                        }),
+                    );
+                    match flow {
+                        Flow::Exhausted | Flow::Stopped { pending: None } => Demand::Continue,
+                        Flow::Escaped(control)
+                        | Flow::Stopped {
+                            pending: Some(control),
+                        } => stop_with_escape(&mut stray, control),
+                    }
+                })
+            };
+            crate::jq::eval::yq_owned_at_doc_root::with(at_doc_root, || match item.tag.origin {
+                Some(origin) => with_node_origin(NodeOrigin { detached, ..origin }, run_leaving),
+                None => with_origin_detached(detached, run_leaving),
+            })
+        };
+        if let Some(control) = stray {
+            return Err(control);
+        }
         if let Flow::Escaped(control)
         | Flow::Stopped {
             pending: Some(control),
@@ -37929,7 +38155,10 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         Some(a) => core::slice::from_ref(a),
         None => &[],
     };
-    let cur = YqContextCursor::new(root_tag, anchors, false);
+    let track_pos = flat
+        .iter()
+        .any(|s| needs_path_context(s) || expr_reads_any_node_metadata(s));
+    let cur = YqContextCursor::new(root_tag, anchors, track_pos);
     Some(eval_yq_context_pipe::<S, V>(
         &flat,
         core::slice::from_ref(&root),
@@ -37991,7 +38220,7 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
         .iter()
         .filter_map(|doc| doc.cursor.map(|c| (c, Some(doc.origin))))
         .collect();
-    let track_pos = needs_path_context(expr) || crate::jq::walk::uses_position_builtins(expr);
+    let track_pos = needs_path_context(expr) || expr_reads_any_node_metadata(expr);
     let cur = YqContextCursor::new(YqContextTag::default(), &anchors, track_pos);
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
     let _list = document_list::enter(inputs.as_ptr().cast());
@@ -56127,7 +56356,17 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
     // An absent position always has at least one component -- it took a
     // `.a`/`[i]` step to become absent -- so its key is the trail's last
     // component. The full path is flattened only if the rewrite reads it.
-    let zero_pos = |_: &Builtin| Ok(OwnedValue::Int(0));
+    let absent_meta = |b: &Builtin| -> Result<Option<OwnedValue>, EvalError> {
+        Ok(match b {
+            Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
+            Builtin::Style
+            | Builtin::Anchor
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment => Some(OwnedValue::String(String::new().into())),
+            _ => None,
+        })
+    };
     path_context_resolve_constants::<S>(
         expr,
         &PathContextAt {
@@ -56139,7 +56378,7 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
             prefetch_escaped: None,
             prefetch_catch_break: None,
             jq_meta: if S::TAG == EvalTag::Yq && !matches!(pos.node, PathNode::At(_)) {
-                Some(&zero_pos)
+                Some(&absent_meta)
             } else {
                 None
             },
@@ -56159,9 +56398,11 @@ fn path_context_resolve_absent<S: EvalSemantics, V: DocumentValue>(
 /// the other's route can build. The constant-only route leaves it `None`,
 /// and [`path_context_absent_resolvable`] refuses `parent` there, so the
 /// rewriter's `Parent` arms are unreachable with it unset.
-/// Resolver for jq-mode zero-arg cursor metadata builtins (`line`, `column`, `document_index`,
-/// YAML metadata) at a fixed position (#8611 Decision D2-b).
-type JqMetaFn<'a> = dyn Fn(&Builtin) -> Result<OwnedValue, EvalError> + 'a;
+/// Resolver for zero-arg cursor metadata builtins (`line`, `column`, `document_index`, YAML
+/// metadata) at a fixed position (#8611 Decision D2-b, #4712). Returning `Ok(None)` leaves the
+/// builtin unrewritten so the owned evaluator answers it from the runtime value (e.g. `alias` on a
+/// rebuilt non-alias scalar).
+type JqMetaFn<'a> = dyn Fn(&Builtin) -> Result<Option<OwnedValue>, EvalError> + 'a;
 
 struct PathContextAt<'a> {
     key: Option<&'a OwnedValue>,
@@ -56211,6 +56452,21 @@ fn tail_uses_jq_position_ext(tail: &RestTail<'_>) -> bool {
         }
     }
     tail.stages().iter().any(expr_uses_jq_position_ext)
+}
+
+/// Memoized kept-node metadata check over a [`RestTail`] (#4712): reads
+/// `PipeFlags::READS_NODE_METADATA` in O(1) on the owning pipe so pipes with no node-metadata
+/// getter never walk their stages per dispatch.
+fn tail_reads_any_node_metadata(tail: &RestTail<'_>) -> bool {
+    if let Some(owner) = tail.owner() {
+        if !owner.reads_node_metadata_or_init(|s| s.iter().any(expr_reads_any_node_metadata)) {
+            return false;
+        }
+        if tail.is_whole() {
+            return true;
+        }
+    }
+    tail.stages().iter().any(expr_reads_any_node_metadata)
 }
 
 /// Whether `expr` uses any jq-mode position or metadata extension (`key`, `path`, `parent`,
@@ -56359,22 +56615,44 @@ fn jq_eval_meta_at<S: EvalSemantics, V: DocumentValue>(
 /// the position out ([`prefetched_literal`] spells them as an expression).
 type PrefetchFn<'a> = dyn Fn(&Expr) -> Result<Vec<OwnedValue>, EvalError> + 'a;
 
-/// Evaluate `line` or `column` at `id` in yq mode: answers from the key node or live `META_POS`
-/// base cursor when kept, and `0` otherwise (#6973).
+/// Evaluate a kept-node metadata getter (`line`, `column`, `style`, `anchor`, `alias`,
+/// `line_comment`, `head_comment`, `foot_comment`) at `(value, id)` in yq mode (#6973, #4712):
+/// answers from the key node or live base cursor when the getter's bit is kept, returns the
+/// default `0`/`""` when not kept, and returns `None` for `alias` on a rebuilt non-alias value so
+/// `eval_each_owned` reads the runtime value's text as yq does (#8560).
 #[cold]
 #[inline(never)]
-fn yq_eval_pos_at<S: EvalSemantics, V: DocumentValue>(
+fn yq_eval_node_meta_at<S: EvalSemantics, V: DocumentValue>(
     builtin: &Builtin,
+    value: &OwnedValue,
     id: &OwnedIdentity<V>,
-) -> OwnedValue {
-    let node = owned_identity_live_key_node(id).or_else(|| owned_identity_live_node(id, META_POS));
-    let Some(c) = node else {
-        return OwnedValue::Int(0);
+) -> Result<Option<OwnedValue>, EvalError> {
+    let bit = node_getter_meta_bit(builtin);
+    let kept_node = || {
+        owned_identity_live_node(id, bit).filter(|node| {
+            !matches!(builtin, Builtin::Alias)
+                || id.exact
+                || node.alias().is_some()
+                || matches!(value, OwnedValue::Null)
+        })
     };
-    match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
-        GenericResult::Owned(v) => v,
-        _ => OwnedValue::Int(0), // patchcov: coverage tolerate-line reason="unreachable: eval_builtin for Line and Column always returns GenericResult::Owned (#6973)"
+    if let Some(c) = owned_identity_live_key_node(id).or_else(kept_node) {
+        return match eval_builtin::<S, V>(builtin, c.value(), false, Some(c)) {
+            GenericResult::Owned(v) => Ok(Some(v)),
+            GenericResult::Error(e) => Err(e),
+            // patchcov: coverage tolerate-line reason="unreachable: eval_builtin for the eight node-metadata getters only returns GenericResult::Owned or GenericResult::Error (#4712)"
+            _ => Ok(None),
+        };
     }
+    Ok(match builtin {
+        Builtin::Line | Builtin::Column => Some(OwnedValue::Int(0)),
+        Builtin::Style
+        | Builtin::Anchor
+        | Builtin::LineComment
+        | Builtin::HeadComment
+        | Builtin::FootComment => Some(OwnedValue::String(String::new().into())),
+        _ => None,
+    })
 }
 
 /// [`path_context_resolve_absent`]'s worker, over the constants themselves:
@@ -56390,7 +56668,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         if S::TAG == EvalTag::Jq {
             expr_uses_jq_position_ext(expr)
         } else {
-            needs_path_context(expr) || crate::jq::walk::uses_position_builtins(expr)
+            needs_path_context(expr) || expr_reads_any_node_metadata(expr)
         }
     } else {
         needs_path_context(expr)
@@ -56408,11 +56686,14 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 && if S::TAG == EvalTag::Jq {
                     is_jq_zero_arg_meta(b)
                 } else {
-                    matches!(b, Builtin::Line | Builtin::Column)
+                    node_getter_meta_bit(b) != 0
                 } =>
         {
             let eval_meta = at.jq_meta.expect("checked");
-            Expr::tracked_value(eval_meta(b)?)
+            match eval_meta(b)? {
+                Some(val) => Expr::tracked_value(val),
+                None => expr.clone(),
+            }
         }
         Expr::Builtin(Builtin::AtOffset(_) | Builtin::AtPosition(..))
             if S::TAG == EvalTag::Jq && at.prefetch.is_some() =>
@@ -56569,9 +56850,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                     && at.jq_meta.is_some()
                     && at.prefetch.is_some()
                     && exprs.len() > 1
-                    && exprs[1..]
-                        .iter()
-                        .any(crate::jq::walk::uses_position_builtins)
+                    && exprs[1..].iter().any(expr_reads_any_node_metadata)
                     && !exprs.iter().any(|e| {
                         crate::jq::walk::any_subexpr(e, &mut |n| matches!(n, Expr::Var(_)))
                     })
@@ -56723,14 +57002,15 @@ fn path_context_resolve_constants<S: EvalSemantics>(
                 }
             }
         }
-        // #6973: in yq mode, `line`/`column` inside `cond` under a navigating `gen` stands at each
-        // `gen` output, not at the container; prefetch when the owned identity pipe admits the
-        // stage, else leave `line`/`column` in `cond` unresolved rather than binding the container.
+        // #6973, #4712: in yq mode, a node-metadata getter inside `cond` under a navigating `gen`
+        // stands at each `gen` output, not at the container; prefetch when the owned identity pipe
+        // admits the stage, else leave the getter in `cond` unresolved rather than binding the
+        // container.
         Expr::Builtin(Builtin::AnyCond(gen, cond) | Builtin::AllCond(gen, cond))
             if S::TAG == EvalTag::Yq
                 && at.jq_meta.is_some()
                 && !gen_hands_stage_input_on(gen)
-                && crate::jq::walk::uses_position_builtins(cond) =>
+                && expr_reads_any_node_metadata(cond) =>
         {
             if let Some(prefetch) = at.prefetch {
                 if owned_identity_pipe_supported(core::slice::from_ref(expr)) {
@@ -56780,7 +57060,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             if S::TAG == EvalTag::Yq
                 && at.jq_meta.is_some()
                 && at.prefetch.is_some()
-                && crate::jq::walk::uses_position_builtins(cond)
+                && expr_reads_any_node_metadata(cond)
                 && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
@@ -56959,14 +57239,14 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
-        // #6973: in yq mode, an `as` binding whose body reads `line`/`column` must bind its
+        // #6973, #4712: in yq mode, an `as` binding whose body reads node metadata must bind its
         // variable through `eval_owned_identity_as` before a nested pipe in `body` is prefetched,
         // otherwise recursing into `body` without binding leaves `$var` unbound.
         Expr::As { body, .. } | Expr::AsPattern { body, .. }
             if S::TAG == EvalTag::Yq
                 && at.jq_meta.is_some()
                 && at.prefetch.is_some()
-                && crate::jq::walk::uses_position_builtins(body)
+                && expr_reads_any_node_metadata(body)
                 && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
@@ -62358,7 +62638,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             // bodies of this pipe. A `cond` that reads nothing keeps the
             // ruled arm, whose rewrite resolves `gen`'s own reads.
             Expr::Builtin(Builtin::AnyCond(gen, cond) | Builtin::AllCond(gen, cond))
-                if needs_path_context(cond) || crate::jq::walk::uses_position_builtins(cond) =>
+                if needs_path_context(cond) || expr_reads_any_node_metadata(cond) =>
             {
                 if !body(gen) || !body(cond) {
                     return false;
@@ -62366,7 +62646,7 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
             }
             // #2658: `any(cond)` is the same stage over `.[]`.
             Expr::Builtin(Builtin::AnyF(cond) | Builtin::AllF(cond))
-                if needs_path_context(cond) || crate::jq::walk::uses_position_builtins(cond) =>
+                if needs_path_context(cond) || expr_reads_any_node_metadata(cond) =>
             {
                 if !body(cond) {
                     return false;
@@ -62939,7 +63219,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
     let uses_ext = if S::TAG == EvalTag::Jq {
         expr_uses_jq_position_ext(expr)
     } else {
-        needs_path_context(expr)
+        needs_path_context(expr) || expr_reads_any_node_metadata(expr)
     };
     if !uses_ext {
         return Ok(expr.clone());
@@ -62947,7 +63227,13 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
     let key = id.key::<S>()?;
     let path = id.path()?;
     let at_key = id.is_key_node()?;
-    let jq_meta_fn = |builtin: &Builtin| jq_eval_meta_at::<S, V>(builtin, value, id);
+    let node_meta = |builtin: &Builtin| -> Result<Option<OwnedValue>, EvalError> {
+        if S::TAG == EvalTag::Jq {
+            jq_eval_meta_at::<S, V>(builtin, value, id).map(Some)
+        } else {
+            yq_eval_node_meta_at::<S, V>(builtin, value, id)
+        }
+    };
     path_context_resolve_constants::<S>(
         expr,
         &PathContextAt {
@@ -62961,7 +63247,7 @@ fn owned_identity_resolve_component<S: EvalSemantics, V: DocumentValue>(
             prefetch: None,
             prefetch_escaped: None,
             prefetch_catch_break: None,
-            jq_meta: (S::TAG == EvalTag::Jq).then_some(&jq_meta_fn),
+            jq_meta: Some(&node_meta),
             resolving: None,
         },
     )
@@ -65771,7 +66057,7 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
     let needs = if S::TAG == EvalTag::Jq {
         expr_uses_jq_position_ext(stage)
     } else {
-        needs_path_context(stage) || crate::jq::walk::uses_position_builtins(stage)
+        needs_path_context(stage) || expr_reads_any_node_metadata(stage)
     };
     if !needs {
         return Ok(stage.clone());
@@ -65806,11 +66092,11 @@ fn owned_identity_resolve_at<S: EvalSemantics, V: DocumentValue>(
         caught
     };
     let at_key = id.is_key_node()?;
-    let node_meta = |builtin: &Builtin| -> Result<OwnedValue, EvalError> {
+    let node_meta = |builtin: &Builtin| -> Result<Option<OwnedValue>, EvalError> {
         if S::TAG == EvalTag::Jq {
-            jq_eval_meta_at::<S, V>(builtin, value, id)
+            jq_eval_meta_at::<S, V>(builtin, value, id).map(Some)
         } else {
-            Ok(yq_eval_pos_at::<S, V>(builtin, id))
+            yq_eval_node_meta_at::<S, V>(builtin, value, id)
         }
     };
     path_context_resolve_constants::<S>(
@@ -66158,36 +66444,125 @@ fn node_getter_meta_bit(builtin: &Builtin) -> u8 {
     }
 }
 
-/// The [`OwnedIdentity::meta`] bits the top-level stages of `stages` read (#4696, #4711): the
-/// readers of a node that are not path context ([`needs_path_context`]), yet whose answer after
-/// a stage that left the cursor domain is the kept identity's node, not the `0`/`""` an owned
-/// value defaults to. Shallow on purpose: a getter nested in an operand or a body is not seen
-/// (the same residual `key | <metadata>` has inside a bounded consumer), and the walk costs one
-/// match per stage.
-fn reads_node_metadata(stages: &[Expr]) -> u8 {
-    stages
-        .iter()
-        .fold(0, |bits, stage| match strip_parens(stage) {
-            Expr::Builtin(builtin) => bits | node_getter_meta_bit(builtin),
-            _ => bits,
-        })
+/// All five [`OwnedIdentity::meta`] bits that a node-metadata getter can read.
+const META_ALL_GETTERS: u8 =
+    META_POS | META_STYLE | META_ANCHOR | META_LINE_COMMENT | META_HEAD_FOOT;
+
+/// The [`OwnedIdentity::meta`] bits `expr` reads anywhere in its tree (#4712): the union of
+/// [`node_getter_meta_bit`] across every node-metadata getter in `expr`. Leaf expressions return
+/// `0` in O(1), and nested pipes reuse `PipeFlags::READS_NODE_METADATA` to skip subtrees that hold
+/// no metadata getter.
+fn expr_node_metadata_bits(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Var(_)
+        | Expr::TrackedVar(_)
+        | Expr::Not
+        | Expr::Break(_)
+        | Expr::Env
+        | Expr::Loc { .. } => 0,
+        Expr::Builtin(builtin) if node_getter_meta_bit(builtin) != 0 => {
+            node_getter_meta_bit(builtin)
+        }
+        Expr::Pipe(stages) => {
+            if !stages.reads_node_metadata_or_init(|s| s.iter().any(expr_reads_any_node_metadata)) {
+                return 0;
+            }
+            reads_node_metadata(stages)
+        }
+        _ => {
+            let mut bits = 0u8;
+            crate::jq::walk::search_subexpr(expr, &mut |node| match node {
+                Expr::Builtin(builtin) => {
+                    bits |= node_getter_meta_bit(builtin);
+                    if bits == META_ALL_GETTERS {
+                        crate::jq::walk::Visit::Found
+                    } else {
+                        crate::jq::walk::Visit::Descend
+                    }
+                }
+                Expr::Pipe(stages)
+                    if !stages.reads_node_metadata_or_init(|s| {
+                        s.iter().any(expr_reads_any_node_metadata)
+                    }) =>
+                {
+                    crate::jq::walk::Visit::Skip
+                }
+                _ => crate::jq::walk::Visit::Descend,
+            });
+            bits
+        }
+    }
 }
 
-/// Whether any top-level stage of `stages` is a node-metadata getter: [`reads_node_metadata`]
-/// without the fold, for the gate that only asks whether there is one.
+/// Whether `expr` reads any kept-node metadata getter anywhere in its tree (#4712).
+fn expr_reads_any_node_metadata(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Var(_)
+        | Expr::TrackedVar(_)
+        | Expr::Not
+        | Expr::Break(_)
+        | Expr::Env
+        | Expr::Loc { .. } => false,
+        Expr::Builtin(builtin) if node_getter_meta_bit(builtin) != 0 => true,
+        Expr::Pipe(stages) => {
+            stages.reads_node_metadata_or_init(|s| s.iter().any(expr_reads_any_node_metadata))
+        }
+        _ => crate::jq::walk::search_subexpr(expr, &mut |node| match node {
+            Expr::Builtin(builtin) if node_getter_meta_bit(builtin) != 0 => {
+                crate::jq::walk::Visit::Found
+            }
+            Expr::Pipe(stages) => {
+                if stages
+                    .reads_node_metadata_or_init(|s| s.iter().any(expr_reads_any_node_metadata))
+                {
+                    crate::jq::walk::Visit::Found
+                } else {
+                    crate::jq::walk::Visit::Skip
+                }
+            }
+            _ => crate::jq::walk::Visit::Descend,
+        }),
+    }
+}
+
+/// The [`OwnedIdentity::meta`] bits `stages` read anywhere in their trees (#4696, #4711, #4712):
+/// the readers of a node that are not path context ([`needs_path_context`]), yet whose answer
+/// after a stage that left the cursor domain is the kept identity's node, not the `0`/`""` an
+/// owned value defaults to.
+fn reads_node_metadata(stages: &[Expr]) -> u8 {
+    let mut bits = 0u8;
+    for stage in stages {
+        bits |= expr_node_metadata_bits(stage);
+        if bits == META_ALL_GETTERS {
+            break;
+        }
+    }
+    bits
+}
+
+/// Whether any stage of `stages` reads a node-metadata getter anywhere in its tree:
+/// [`reads_node_metadata`] without computing the full mask, for gates that only ask whether there
+/// is one.
 fn reads_any_node_metadata(stages: &[Expr]) -> bool {
-    stages.iter().any(|stage| match strip_parens(stage) {
-        Expr::Builtin(builtin) => node_getter_meta_bit(builtin) != 0,
-        _ => false,
-    })
+    stages.iter().any(expr_reads_any_node_metadata)
 }
 
 /// The one definition of "a stage of `stages` reads where a node stands": path context (`path`,
 /// `key`, `parent`, ...; `needs_path` answers it, so a caller that remembers that answer passes it
-/// on) or a top-level node-metadata getter ([`reads_any_node_metadata`]: `line`, `column`, `style`,
-/// a comment, an anchor). The owned identity route (#2416, #4696) and the `with_dtf` scope's
-/// decline (#8076, [`yq_reads_node_position`]) both ask it. A getter nested in an operand is not
-/// seen, and `document_index`, `tag` and `kind` are not readers of a position here.
+/// on) or a node-metadata getter ([`reads_any_node_metadata`]: `line`, `column`, `style`, a
+/// comment, an anchor, `alias`, top-level or nested). The owned identity route (#2416, #4696,
+/// #4712) and the `with_dtf` scope's decline (#8076, [`yq_reads_node_position`]) both ask it.
+/// `document_index`, `tag` and `kind` are not readers of a position here.
 fn reads_node_position(stages: &[Expr], needs_path: impl FnOnce() -> bool) -> bool {
     reads_any_node_metadata(stages) || needs_path()
 }
@@ -66776,7 +67151,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::AnyCond(gen, cond))
             if needs_path_context(cond)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
-                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(cond))
+                || (S::TAG == EvalTag::Yq && expr_reads_any_node_metadata(cond))
                 || (S::CONSUMERS_DRIVE_PREFETCHED_BODY && any_all_gen_prefetches(gen, cond)) =>
         {
             eval_owned_identity_any_all::<S, V>(gen, cond, true, rest, value, id, optional, tail)
@@ -66784,7 +67159,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::AllCond(gen, cond))
             if needs_path_context(cond)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
-                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(cond))
+                || (S::TAG == EvalTag::Yq && expr_reads_any_node_metadata(cond))
                 || (S::CONSUMERS_DRIVE_PREFETCHED_BODY && any_all_gen_prefetches(gen, cond)) =>
         {
             eval_owned_identity_any_all::<S, V>(gen, cond, false, rest, value, id, optional, tail)
@@ -66798,7 +67173,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Builtin(Builtin::AnyF(cond) | Builtin::AllF(cond))
             if needs_path_context(cond)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(cond))
-                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(cond)) =>
+                || (S::TAG == EvalTag::Yq && expr_reads_any_node_metadata(cond)) =>
         {
             let target_truthy = matches!(stage, Expr::Builtin(Builtin::AnyF(_)));
             if !matches!(&*value, OwnedValue::Array(_) | OwnedValue::Object(_)) {
@@ -66984,7 +67359,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         Expr::Error(Some(message))
             if needs_path_context(message)
                 || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(message))
-                || (S::TAG == EvalTag::Yq && crate::jq::walk::uses_position_builtins(message)) =>
+                || (S::TAG == EvalTag::Yq && expr_reads_any_node_metadata(message)) =>
         {
             let escaped = core::cell::RefCell::new(None);
             let resolved =
@@ -67035,7 +67410,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             let stage_needs_ext = if S::TAG == EvalTag::Jq {
                 expr_uses_jq_position_ext(stage)
             } else {
-                needs_path_context(stage) || crate::jq::walk::uses_position_builtins(stage)
+                needs_path_context(stage) || expr_reads_any_node_metadata(stage)
             };
             let stage_expr = if stage_needs_ext {
                 // An assignment's right side is evaluated the way

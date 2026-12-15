@@ -4813,11 +4813,8 @@ the write replaced the field's value (`c: &x 2 # t` with `.c = 3`: `.c | anchor`
 `.c | line_comment` is `t`), and a field the write created (`.d = 3 | .d`), a field `del`
 removed and a field of a sum (`. + {"c": 9} | .c`, the right operand's node) have none. `0` is
 still deliberate rather than the position in the re-indexed text (`1`), which would look right
-and be wrong; `test_dom_route_cursor_metadata_is_positionless_3479` pins it. What remains: the
-fields a `.[]` fans out to, a field of a field (`.d.e`, `.c[0]` after a write; yq answers `0` where
-a container was overwritten by a container, so it is not safe to read the document's), the
-untouched fields of a sum, and a getter nested in a comma, an operand or a body
-([#4712](https://github.com/rust-works/succinctly/issues/4712)).
+and be wrong; `test_dom_route_cursor_metadata_is_positionless_3479` pins it.
+What remains: the fields a `.[]` fans out to, a field of a field (`.d.e`, `.c[0]` after a write; yq answers `0` where a container was overwritten by a container, so it is not safe to read the document's), and the untouched fields of a sum ([#4712](https://github.com/rust-works/succinctly/issues/4712); nested getters on the kept value itself, such as `(line, column)` and `line + 1`, now answer from the kept node).
 
 ### An `and`/`or` operand's evaluation context -- resolved as precedence ([#2506](https://github.com/rust-works/succinctly/issues/2506)); a literal against an empty context remains a residual gap
 
@@ -7074,12 +7071,10 @@ Three narrower residuals of the same fix, each captured live from v4.53.3:
   comment; and a stage nobody has captured falls back to what an owned value always answered.
   yq also resets two things on the way, which are modelled: a write that fills an *empty* flow
   container makes it block (`.b = 3` on `{}`, `. + []` and `del(.[0])` on `[]`; `del(.b)` on
-  `{}`, `. * {}` and `-` keep it), and the merge `*`/`*=` drops the anchor. `succinctly jq` is
-  unchanged (`line` and the rest are not jq's). What is still `0`/`""` here and not in yq: the
-  style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), a
-  getter nested in a comma, an operand or a body (`(line, column)`), and the child of a written
-  value (`.a | (.b = 3 | .b) | line` is `4` in yq; tracked in
-  [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  `{}`, `. * {}` and `-` keep it), and the merge `*`/`*=` drops the anchor.
+  `succinctly jq` is unchanged (`line` and the rest are not jq's).
+  Nested reads of those getters on a kept value — in a comma (`(line, column)`), array/object literal, arithmetic, comparison, interpolation, `select`, `//`, `as` binding, or nested pipe — now answer from the kept node too (Part of [#4712](https://github.com/rust-works/succinctly/issues/4712)).
+  What is still `0`/`""` here and not in yq: the style of `tostring` (`double`) and of `map` over a non-empty flow container (yq keeps it), and the child of a written value (`.a | (.b = 3 | .b) | line` is `4` in yq; remaining under [#4712](https://github.com/rust-works/succinctly/issues/4712)).
 
 ### Standalone comments print on both routes now (#2795, #798)
 
