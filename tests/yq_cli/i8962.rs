@@ -163,7 +163,7 @@ fn var_rooted_parent_in_del_matches_yq_8962() -> Result<()> {
             "del((.c.b as $v | [$v] | .[0] | parent(2)) // .a)",
             DOC_NO_A,
         ),
-        // `with(...)` and fallback `select(false)` dropping before `with_dtf`.
+        // `with(...)` and fallback `select(false)` dropping before `with_dtf` / `key | parent`.
         (
             "with(.c; del((.b as $v | ($v | select(true) | parent)) // .d))",
             DOC_NO_C,
@@ -172,6 +172,7 @@ fn var_rooted_parent_in_del_matches_yq_8962() -> Result<()> {
             "del((.c.b as $v | ($v | select(false) | with_dtf(\"2006\"; parent))) // .a)",
             DOC_NO_A,
         ),
+        ("del((.c.b | select(false) | key | parent) // .a)", DOC_NO_A),
     ];
     for (filter, expected) in cases {
         let (out, err, code) = run(filter, DOC)?;
@@ -260,12 +261,21 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         ".c as $v | $v.b as $w | del(($w | select(true) | parent) // .a)",
         "del(((.c | [1] | .[0]) as $w | ($w | parent)) // .a)",
         "(.c | [1] | .[0]) as $w | del(($w | parent) // .a)",
-        // Unadmitted `del()` fallback stages reaching `parent` / `parent(n)` / `select(key ...)`.
+        // Unadmitted `del()` fallback stages reaching `parent` / `parent(n)` / `key | parent` /
+        // `select(key ...)` / `select(eval(...))`.
         "del((.c.b as $v | ($v | with_dtf(\"2006\"; parent))) // .a)",
         "del((.c.b as $v | ($v | with_dtf(\"2006\"; parent?))) // .a)",
+        "del((.c.b as $v | ($v | with_dtf(\"2006\"; key))) // .a)",
         "del((.c.b as $v | ($v | eval(\"parent\"))) // .a)",
+        "del((.c.b as $v | ($v | select(eval(\"parent\")))) // .a)",
         "del((.c.b as $v | ($v | select(key == \"b\") | parent)) // .a)",
-        "del((.c.b as $v | ($v | first | parent)) // .a)",
+        "del((.c.b as $v | ($v | key | parent)) // .a)",
+        "del((.c.b as $v | ($v | select(true) | key | parent)) // .a)",
+        "del((.c.b | key | parent) // .a)",
+        "del((.c.b | key | eval(\"parent\")) // .a)",
+        "del((.c.b | key | with_dtf(\"2006\"; parent)) // .a)",
+        "((.c.b as $v | ($v | key | parent)) // .a) = 9",
+        "((.c.b | key | parent) // .a) = 9",
         "del((.c.b as $v | ($v | with_dtf(\"2006\"; select(parent)))) // .a)",
         "del((.c.b as $v | (select(false) | $v | with_dtf(\"2006\"; parent))) // .a)",
         ".c.b as $v | del(($v | with_dtf(\"2006\"; parent)) // .a)",
@@ -276,13 +286,32 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         "del((.c.b | with_dtf(\"2006\"; parent)) // .a)",
         "del((.c.b | eval(\"parent\")) // .a)",
         "del((.c.b | with_dtf(\"2006\"; select(parent))) // .a)",
+        "del((.c.b | select(eval(\"parent\"))) // .a)",
+        "del((.c.b | with_dtf(\"2006\"; select(eval(\"parent\")))) // .a)",
     ];
     for filter in refuse_cases {
         let (out, err, code) = run(filter, DOC)?;
         assert_eq!(code, 1, "{filter}: out={out:?} err={err:?}");
         assert_eq!(out, "", "{filter}");
-        assert_ne!(err, "", "{filter}");
+        assert!(
+            err.contains("Invalid path expression"),
+            "{filter}: expected runtime path refusal, got err={err:?}"
+        );
     }
+
+    // Bare `first` (via a `def` since `$v | first` is a parse error in yq) on an empty-array
+    // variable target before `parent` also refuses at runtime.
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        "def f: first; del((.c as $v | ($v | f | parent)) // .a)",
+        "a: 1\nc: []\n",
+        JQ_EXT,
+    )?;
+    assert_eq!(code, 1, "empty-array bare first: out={out:?} err={err:?}");
+    assert_eq!(out, "");
+    assert!(
+        err.contains("Invalid path expression"),
+        "empty-array bare first: err={err:?}"
+    );
 
     // `ObjectIntKey` bound inside `del(...)` followed by `parent` refuses loudly rather than
     // falling through `// .a` to delete `.a`.
@@ -292,14 +321,34 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
     )?;
     assert_eq!(code, 1, "ObjectIntKey var parent: out={out:?} err={err:?}");
     assert_eq!(out, "");
-    assert_ne!(err, "");
+    assert!(
+        err.contains("Invalid path expression"),
+        "ObjectIntKey var parent: err={err:?}"
+    );
 
-    // `--jq-extensions` fallback shapes (`def`, `if`, `try`) also refuse loudly.
+    // `--jq-extensions` fallback shapes (`def`, `if`, `try`, `first(...)`, `limit`, `label`) also
+    // refuse loudly at runtime.
     for filter in [
         "def p: parent; del((.c.b as $v | ($v | select(true) | p)) // .a)",
         "def p: parent; .c.b as $v | del(($v | p) // .a)",
         "def p: parent; .c as $v | del($v.b | p)",
         "def p: parent; del((.c.b | p) // .a)",
+        "def p: parent; del((.c.b | select(p)) // .a)",
+        "def p: parent; del((.c.b | if p then . else empty end) // .a)",
+        "def p: parent; del((.c.b | key | p) // .a)",
+        "def k: key; del((.c.b | k | parent) // .a)",
+        "del((.c.b | if eval(\"parent\") then . else empty end) // .a)",
+        "del((.c.b as $v | ($v | first(parent))) // .a)",
+        "del((.c.b as $v | ($v | first(.) | parent)) // .a)",
+        "del((.c.b as $v | ($v | last(parent))) // .a)",
+        "def f: first; del((.c.b as $v | ($v | f | parent)) // .a)",
+        "def f: first; del((.c.d as $v | ($v | f | parent)) // .a)",
+        ".c as $v | del($v.b | first(parent))",
+        ".c as $v | del($v.d | first(parent))",
+        ".c as $v | del($v.b | last(parent))",
+        ".c as $v | del($v.b | limit(1; parent))",
+        ".c as $v | del($v.b | label $x | parent)",
+        ".c as $v | del($v.b | if parent(2) then . else empty end)",
         "del((.c.b as $v | ($v | try parent)) // .a)",
         "del((.c.b as $v | ($v | if true then parent else empty end)) // .a)",
         "del((.c.b as $v | ($v | if parent then . else empty end)) // .a)",
@@ -307,7 +356,10 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, DOC, JQ_EXT)?;
         assert_eq!(code, 1, "{filter}: out={out:?} err={err:?}");
         assert_eq!(out, "", "{filter}");
-        assert_ne!(err, "", "{filter}");
+        assert!(
+            err.contains("Invalid path expression"),
+            "{filter}: expected runtime path refusal, got err={err:?}"
+        );
     }
 
     // jq mode stays untouched: `parent` keeps its compile-time refusal.

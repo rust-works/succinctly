@@ -59493,6 +59493,46 @@ fn cond_may_read_parent_or_pos(expr: &Expr) -> bool {
     })
 }
 
+/// Whether `expr` reads `parent` / `parent(n)` or dynamic `eval(...)`, either directly or inside
+/// a `def` body (descending through `Expr::DefCall` via `any_subexpr` with cycle/DAG dedup,
+/// #8962).
+fn reads_parent_or_eval(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::EvalExpr(..))
+        )
+    })
+}
+
+/// Whether a pipe stage may evaluate `key` as its output (rather than reading `key` inside a
+/// `select`/`if` condition), including through `?`, `with_dtf`, `,`, `//`, or a `def` body
+/// (#8962).
+fn stage_may_emit_key_node(expr: &Expr) -> bool {
+    fn inner(expr: &Expr, depth: usize) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        search_subexpr(expr, &mut |e| match e {
+            Expr::Builtin(Builtin::Select(_)) => Visit::Skip,
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if inner(then_branch, depth + 1) || inner(else_branch, depth + 1) {
+                    Visit::Found
+                } else {
+                    Visit::Skip
+                }
+            }
+            Expr::Builtin(Builtin::Key) => Visit::Found,
+            _ => Visit::Descend,
+        })
+    }
+    inner(expr, 0)
+}
+
 /// [`UpdatePos`] rewritten into the filter it positions, or the filter
 /// unchanged where there is no position to rewrite against (#2522).
 ///
@@ -70453,6 +70493,14 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         {
             ResolveFlow::Escaped(EvalError::invalid_path_expression_guessed(value).into())
         }
+        // #8962 (yq mode): `key` on a variable-rooted `del()` fallback branch cannot observe
+        // `$v`'s live key in value mode and would return empty, letting `//` silently delete a
+        // fallback target; refuse loudly instead.
+        Expr::Builtin(Builtin::Key)
+            if S::TAG == EvalTag::Yq && frame.yq_del_refuse_parent && frame.yq_var_rooted =>
+        {
+            ResolveFlow::Escaped(EvalError::invalid_path_expression_guessed(value).into())
+        }
         // #8934 (yq mode): `parent` / `parent(n)` in a write target climbs to the ancestor node
         // in the document (or yields nothing when past the root).
         Expr::Builtin(Builtin::Parent)
@@ -70626,7 +70674,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 && ((frame.yq_write_or_del()
                     && frame.yq_var_rooted
                     && cond_may_read_parent_or_pos(cond))
-                    || (frame.yq_del_refuse_parent && reads_parent(cond)))
+                    || (frame.yq_del_refuse_parent && reads_parent_or_eval(cond)))
             {
                 return ResolveFlow::Escaped(
                     EvalError::invalid_path_expression_guessed(value).into(),
@@ -70719,7 +70767,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 && ((frame.yq_write_or_del()
                     && frame.yq_var_rooted
                     && cond_may_read_parent_or_pos(cond))
-                    || (frame.yq_del_refuse_parent && reads_parent(cond)))
+                    || (frame.yq_del_refuse_parent && reads_parent_or_eval(cond)))
             {
                 return ResolveFlow::Escaped(
                     EvalError::invalid_path_expression_guessed(value).into(),
@@ -98410,6 +98458,21 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
     }
 
     let element = &flat[stage_index];
+    // #8962 (yq mode): in `resolve_node_sink`, `Builtin::Key` falls through to value evaluation
+    // and returns empty. When a yq write or `del()` fallback pipe evaluates `key` before a later
+    // stage that may read `parent` / `parent(n)` / `eval(...)` (including through a `def` body),
+    // refuse loudly instead of silently dropping the branch at `key` and letting `//` write or
+    // delete a fallback target. Terminal `key` (`(.a as $y | .c | $y | key) = 5`,
+    // `del(.a | key | key)`) has no `parent` stage after it and stays unaffected.
+    if S::TAG == EvalTag::Yq
+        && frame.yq_write_or_del()
+        && stage_may_emit_key_node(element)
+        && flat[stage_index + 1..].iter().any(reads_parent_or_eval)
+    {
+        return ResolveFlow::Escaped(
+            EvalError::invalid_path_expression_guessed(&branch.value).into(),
+        );
+    }
     // #2050: `keep` is this whole call's *terminal* demand (typically
     // `Keep::First`, #987's "stop a generator after its first output"
     // rule) — correct only for the position nothing else in this pipe
@@ -124757,7 +124820,11 @@ fn contains_jq_only_del_subexpr_builtin(expr: &Expr) -> bool {
 /// bypassing `#8020` on nested `select(...)` conditions, and without letting `parent`/`parent(n)`
 /// run downstream of an unhandled `_ if mode.is_subexpr()` stage (#8824).
 fn yq_del_subexpr_admitted(expr: &Expr) -> bool {
-    if contains_jq_only_del_subexpr_builtin(expr) {
+    if contains_jq_only_del_subexpr_builtin(expr)
+        || any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::EvalExpr(..)))
+        })
+    {
         return false;
     }
     let shape = yq_owned_document::current();
