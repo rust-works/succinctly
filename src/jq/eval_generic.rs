@@ -35955,6 +35955,102 @@ fn eval_yq_key_context_bind<S: EvalSemantics, V: DocumentValue>(
     eval_yq_context_pipe::<S, V>(&new_stages, context, optional, cur, sink)
 }
 
+/// Re-resolve a top-level `--eval-all` plain `=` target's computed index keys over the
+/// Pass-1-vivified document list (#8466), matching yq v4.53.3's two-pass `assignUpdateOperator`
+/// while preserving ADR-0018 rule 4(b) when Pass 2 would miss a mapping key and discard a write.
+fn yq_reread_list_assign_keys<'a, S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    resolved_stage: Expr,
+    context: &'a [YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> (Cow<'a, [YqContextItem<V>]>, Expr) {
+    let Expr::Assign { path, value } = unwrap_paren(stage) else {
+        return (Cow::Borrowed(context), resolved_stage);
+    };
+    if has_an_effect(path) {
+        return (Cow::Borrowed(context), resolved_stage);
+    }
+    let pass1_path = match unwrap_paren(&resolved_stage) {
+        Expr::Assign { path, .. } => (**path).clone(),
+        _ => return (Cow::Borrowed(context), resolved_stage),
+    };
+    let creating = Expr::Update {
+        path: Box::new(pass1_path.clone()),
+        filter: Box::new(Expr::Identity),
+    };
+    let mut created_ctx: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    let mut created_docs: Vec<OwnedValue> = vec_with_capacity(context.len());
+    let mut any_changed = false;
+    for item in context {
+        // STYLE-0012: any decode failure falls back to `resolved_stage`, where `assign_together`
+        // raises it per document rather than silencing it under `?`.
+        let Ok(orig_owned) = generic_item_into_owned::<_, S>(item.to_generic_item()) else {
+            return (Cow::Borrowed(context), resolved_stage);
+        };
+        let alone = YqContextItem::new(
+            item.node.clone(),
+            YqContextTag {
+                together: false,
+                origin: item.tag.origin,
+                detached: item.tag.detached,
+                at_doc_root: item.tag.at_doc_root,
+            },
+        );
+        let Ok(mut out) = collect_yq_context::<S, V>(
+            core::slice::from_ref(&creating),
+            core::slice::from_ref(&alone),
+            optional,
+            cur,
+        ) else {
+            return (Cow::Borrowed(context), resolved_stage);
+        };
+        if out.len() != 1 {
+            return (Cow::Borrowed(context), resolved_stage);
+        }
+        let created_item = YqContextItem::new(out.remove(0).node, item.tag);
+        // STYLE-0012: same fallback as `orig_owned` above; decode failures surface in
+        // `assign_together` per document.
+        let Ok(created_owned) = generic_item_into_owned::<_, S>(created_item.to_generic_item())
+        else {
+            return (Cow::Borrowed(context), resolved_stage);
+        };
+        if created_owned != orig_owned {
+            any_changed = true;
+        }
+        created_ctx.push(created_item);
+        created_docs.push(created_owned);
+    }
+    if !any_changed {
+        return (Cow::Borrowed(context), resolved_stage);
+    }
+    let mode = YqKeyResolveMode {
+        together: true,
+        create_missing_field: true,
+        in_del: false,
+        optional,
+    };
+    let Ok(pass2_path) = resolve_yq_list_keys::<S, V>(path, &created_ctx, mode, cur) else {
+        return (Cow::Borrowed(context), resolved_stage);
+    };
+    if pass2_path == pass1_path {
+        return (Cow::Borrowed(context), resolved_stage);
+    }
+    if !created_docs
+        .iter()
+        .all(|doc| super::eval::yq_reread_resolved_path_reachable::<S>(&pass2_path, doc))
+    {
+        return (Cow::Borrowed(context), resolved_stage);
+    }
+    (
+        Cow::Owned(created_ctx),
+        Expr::Assign {
+            path: Box::new(pass2_path),
+            value: value.clone(),
+        },
+    )
+}
+
 /// Resolve computed index keys in `stages_from_at[0]` over `context` and continue the pipe (#8497).
 #[inline(never)]
 fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
@@ -35975,6 +36071,12 @@ fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
             Ok(resolved) => resolved,
             Err(flow) => return flow,
         };
+    let (context_cow, resolved_stage) = if ctx_together {
+        yq_reread_list_assign_keys::<S, V>(stage, resolved_stage, context, optional, cur)
+    } else {
+        (Cow::Borrowed(context), resolved_stage)
+    };
+    let context: &[YqContextItem<V>] = &context_cow;
     // `del(...)` may keep a `(key | empty)` padding branch, so execute it per item here rather
     // than re-entering `IndexKeys`.
     if matches!(
