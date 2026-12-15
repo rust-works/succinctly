@@ -335,9 +335,10 @@ fn recorded_differences_hold_8076() -> Result<()> {
             "[.x[0] | with_dtf(\"2006\"; ., . + 1) | (., 7) | path]",
             "[[\"x\",0],[\"x\",0],[],[]]\n",
         ),
+        // #8959: computed union branch preserves node position, matching yq v4.53.3.
         (
             "[.x[0] | (with_dtf(\"2006\"; ., . + 1), 5) | path]",
-            "[[],[],[]]\n",
+            "[[\"x\",0],[\"x\",0],[]]\n",
         ),
         (
             "[.x[] | with_dtf(\"2006\"; select(. > 5) | \"a\") | (., 7) | path]",
