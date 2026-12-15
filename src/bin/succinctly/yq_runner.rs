@@ -19100,18 +19100,13 @@ fn peel_yq_key_context_binds(mut expr: &Expr) -> (Vec<(&str, &Expr)>, &Expr) {
     }
 }
 
-/// Evaluate outer synthetic `%key context N` bindings against the document `cursor` and substitute
-/// them into `rest` so each navigated node runs the same write with the first node's key context
-/// (#8491). Returns `None` if any binding fails or does not yield one value.
-fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
-    binds: &[(&str, &Expr)],
+/// Evaluate outer pure `as` bindings sequentially against `cursor`, returning `None` if any
+/// binding fails or does not yield exactly one value (#8491, #8484).
+fn eval_pure_as_binds<'a, W: AsRef<[u64]> + Clone>(
+    binds: &[(&'a str, &Expr)],
     cursor: YamlCursor<'_, W>,
-    rest: &Expr,
-) -> Option<Expr> {
-    if binds.is_empty() {
-        return Some(rest.clone());
-    }
-    let mut values: Vec<(&str, OwnedValue)> = Vec::with_capacity(binds.len());
+) -> Option<Vec<(&'a str, OwnedValue)>> {
+    let mut values: Vec<(&'a str, OwnedValue)> = Vec::with_capacity(binds.len());
     for &(var, source) in binds {
         let source = if values.is_empty() {
             std::borrow::Cow::Borrowed(source)
@@ -19150,6 +19145,21 @@ fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
         }
         values.push((var, bound?));
     }
+    Some(values)
+}
+
+/// Evaluate outer synthetic `%key context N` bindings against the document `cursor` and substitute
+/// them into `rest` so each navigated node runs the same write with the first node's key context
+/// (#8491). Returns `None` if any binding fails or does not yield one value.
+fn eval_yq_key_context_binds<W: AsRef<[u64]> + Clone>(
+    binds: &[(&str, &Expr)],
+    cursor: YamlCursor<'_, W>,
+    rest: &Expr,
+) -> Option<Expr> {
+    if binds.is_empty() {
+        return Some(rest.clone());
+    }
+    let values = eval_pure_as_binds(binds, cursor)?;
     Some(jq::substitute_vars(
         rest,
         values.iter().map(|(k, v)| (*k, v)),
@@ -19231,6 +19241,466 @@ fn split_leading_nav_then_write<'e>(
         return None;
     }
     Some((nav.to_vec(), rest))
+}
+
+/// Leading slice or collected sequence split off from a presentation-preserving write pipeline
+/// (#8484), together with any outer pure `EXPR as $var` bindings and an optional trailing static
+/// navigation (`.a[1:] | .[0] = "w" | .[3]`).
+struct LeadingSeqWriteSplit<'e> {
+    binds: Vec<(&'e str, &'e Expr)>,
+    prefix: Expr,
+    write_tail: Expr,
+    nav_tail: Option<Expr>,
+}
+
+/// Peel outer `EXPR as $var | BODY` bindings whose source has no write, side effect, or `def`
+/// call, returning them in outermost-first order beside the inner body (#8484).
+fn peel_leading_pure_as_binds(mut expr: &Expr) -> (Vec<(&str, &Expr)>, &Expr) {
+    let mut binds = Vec::new();
+    loop {
+        match strip_parens(expr) {
+            Expr::As {
+                expr: source,
+                var,
+                body,
+            } if !holds_write(source) && !condition_has_effect(source) && !calls_a_def(source) => {
+                binds.push((var.as_str(), source.as_ref()));
+                expr = body;
+            }
+            _ => return (binds, expr),
+        }
+    }
+}
+
+/// Whether `expr` is a presentation-preserving write pipeline that reads no outer node context
+/// and places every metadata write at a reachable pipe stage (#8484).
+fn is_presentation_preserving_write_tail(expr: &Expr) -> bool {
+    if !holds_write(expr) || reads_node_context(expr) || !is_alias_sensitive_assign(expr) {
+        return false;
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    reachable_meta_assigns(&stages) == count_meta_assigns(expr)
+}
+
+/// Whether `stages` (flattened from a plain pipe, non-empty, packaged as `prefix`) produces a
+/// slice or collected sequence whose elements may carry source presentation (#8484).
+fn is_seq_presentation_prefix(stages: &[&Expr], prefix: &Expr) -> bool {
+    if holds_write(prefix) || condition_has_effect(prefix) || calls_a_def(prefix) {
+        return false;
+    }
+    let Some((&last, earlier)) = stages.split_last() else {
+        return false;
+    };
+    let last = match strip_parens(last) {
+        Expr::Optional(inner) => strip_parens(inner),
+        other => other,
+    };
+    match last {
+        // Slice (`.a[1:]`, `.[1:]`, `.a[(length - 2):]`, `.a[$i:]`, `.a[1:][1:]`, `.a | .[1:]`).
+        Expr::Slice { .. } | Expr::SliceExpr { .. } => true,
+        // Collected sequence (`[.a[]]`, `[.a[1:][]]`, `[.a[1], .a[2]]`, `[.a[] | select(...)]`,
+        // `.a | [.[]]`). Closed literal arrays hold no document nodes.
+        Expr::Array(_) => {
+            !is_closed_literal(last)
+                && earlier.iter().all(|stage| {
+                    let s = match strip_parens(stage) {
+                        Expr::Optional(inner) => strip_parens(inner),
+                        other => other,
+                    };
+                    matches!(
+                        s,
+                        Expr::Identity
+                            | Expr::Field(_)
+                            | Expr::Index { .. }
+                            | Expr::Slice { .. }
+                            | Expr::SliceExpr { .. }
+                    ) || s.spelled_int_bracket().is_some()
+                })
+        }
+        // Sum of array/slice constructions (`[.a[1]] + [.a[2]]`).
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+            ..
+        } => {
+            earlier.is_empty()
+                && reshape_presentation::navigation_construction(last)
+                && !is_closed_literal(last)
+                && (matches!(strip_parens(left), Expr::Array(_) | Expr::Slice { .. })
+                    || matches!(strip_parens(right), Expr::Array(_) | Expr::Slice { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// Split `expr` into a leading slice or collected sequence followed by a presentation-preserving
+/// write pipeline (and an optional trailing static navigation), optionally wrapped in outer pure
+/// `as` bindings (#8484).
+fn split_leading_seq_then_write(expr: &Expr) -> Option<LeadingSeqWriteSplit<'_>> {
+    let (binds, inner) = peel_leading_pure_as_binds(expr);
+    let mut stages = Vec::new();
+    flatten_plain_pipe(inner, &mut stages);
+    if stages.len() < 2 {
+        return None;
+    }
+    for split in 1..stages.len() {
+        let rest = pipe_of(&stages[split..]);
+        let (write_tail, nav_tail) = if is_presentation_preserving_write_tail(&rest) {
+            (rest, None)
+        } else if let Some((write_prefix, nav, _)) = split_trailing_static_nav(&rest) {
+            if !is_presentation_preserving_write_tail(&write_prefix) {
+                continue;
+            }
+            (write_prefix, Some(nav))
+        } else {
+            continue;
+        };
+        let prefix_stages = &stages[..split];
+        let prefix = pipe_of(prefix_stages);
+        if is_seq_presentation_prefix(prefix_stages, &prefix) {
+            return Some(LeadingSeqWriteSplit {
+                binds,
+                prefix,
+                write_tail,
+                nav_tail,
+            });
+        }
+    }
+    None
+}
+
+/// Evaluate a leading slice or collected-sequence prefix into `(OwnedValue::Array, CommentTree)`,
+/// preserving every element node's comments, tags, quoting, anchors, aliases, and flow style
+/// (#8484). Returns `None` if `prefix` is not a cursor-backed sequence (e.g. a slice of a string,
+/// number, or alias, a malformed sequence, or an error), so the caller falls back cleanly.
+fn eval_prefix_as_seq_with_tree<W: AsRef<[u64]> + Clone>(
+    prefix: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> Option<ResultWithComments> {
+    eval_prefix_as_seq_with_tree_at_depth(prefix, cursor, 0)
+}
+
+fn eval_prefix_as_seq_with_tree_at_depth<W: AsRef<[u64]> + Clone>(
+    prefix: &Expr,
+    cursor: YamlCursor<'_, W>,
+    depth: usize,
+) -> Option<ResultWithComments> {
+    if depth >= succinctly::jq::MAX_VALUE_TREE_DEPTH {
+        return None;
+    }
+    let prefix = strip_parens(prefix);
+    // 1. Direct fusable slice (`.a[1:]`, `.[1:]`, `.a[(length - 2):]`, `.a | .[1:]`, `.a[$i:]`
+    //    after `$i` substitution): `eval_yq_slice_of_nodes` resolves the exact element cursors.
+    if let Some(GenericResult::LazySeq(seq)) = eval_yq_slice_of_nodes(prefix, cursor) {
+        let items = seq.drain_atomic().ok()?;
+        let (val, tree) = reshape_presentation::sequence_of_nodes(items).ok()?;
+        return matches!(val, OwnedValue::Array(_)).then_some((val, tree));
+    }
+    // 2. Chained slices (`.a[1:][1:]`, `.a[1:] | .[1:]`, `[.a[]] | .[1:]`): peel the trailing
+    //    literal slice stage, resolve the inner sequence, and slice both values and trees in step.
+    if let Expr::Pipe(parts) = prefix {
+        if let Some((last, earlier)) = parts.split_last() {
+            if !earlier.is_empty() {
+                let last_unwrapped = match strip_parens(last) {
+                    Expr::Optional(inner) => strip_parens(inner),
+                    other => other,
+                };
+                if let Expr::Slice { start, end, .. } = last_unwrapped {
+                    let inner = match earlier {
+                        [only] => only.clone(),
+                        _ => Expr::Pipe(earlier.to_vec().into()),
+                    };
+                    if let Some((OwnedValue::Array(vals), CommentTree::Array(_, trees))) =
+                        eval_prefix_as_seq_with_tree_at_depth(&inner, cursor, depth + 1)
+                    {
+                        if vals.len() == trees.len() {
+                            let range =
+                                succinctly::jq::literal_slice_range(*start, *end, vals.len());
+                            let sliced_vals: Vec<OwnedValue> = vals[range.clone()].to_vec();
+                            let sliced_trees: Vec<CommentTree> = trees[range].to_vec();
+                            return Some((
+                                OwnedValue::array_from(sliced_vals),
+                                CommentTree::array(NodeMeta::empty(), sliced_trees),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Collected sequence (`[.a[]]`, `[.a[1:][]]`, `[.a[] | select(...)]`, `.a | [.[]]`,
+    //    `[.a[1], .a[2]]`, `[.a[1:], .a[3]]`, `[.a[1]] + [.a[2]]`):
+    //    Evaluate with the cursor evaluator. `LazySeq` carries each element cursor directly; for an
+    //    owned array (such as a comma construction), replay via `trace_navigation_construction`
+    //    and require exact value agreement before accepting its presentation tree.
+    match eval_with_cursor_using::<YqSemantics, _>(prefix, cursor) {
+        GenericResult::LazySeq(seq) => {
+            let items = seq.drain_atomic().ok()?;
+            let (val, tree) = reshape_presentation::sequence_of_nodes(items).ok()?;
+            matches!(val, OwnedValue::Array(_)).then_some((val, tree))
+        }
+        GenericResult::Owned(auth_val @ OwnedValue::Array(_))
+            if reshape_presentation::navigation_construction(prefix) =>
+        {
+            let (traced, tree) =
+                reshape_presentation::trace_navigation_construction(prefix, &cursor)?;
+            (traced == auth_val).then_some((auth_val, tree))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate a leading slice or collected sequence piped into a presentation-preserving write
+/// (#8484), returning `Ok(None)` to fall back to the standard route when `expr` does not match or
+/// its prefix does not produce a cursor-backed sequence.
+fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    flags: AliasEvalFlags,
+    places_held_comments: bool,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    let Some(split) = split_leading_seq_then_write(expr) else {
+        return Ok(None);
+    };
+    let (prefix, write_tail, nav_tail) = if split.binds.is_empty() {
+        (split.prefix, split.write_tail, split.nav_tail)
+    } else {
+        let Some(bound) = eval_pure_as_binds(&split.binds, cursor) else {
+            return Ok(None);
+        };
+        let sub = |e: &Expr| jq::substitute_vars(e, bound.iter().map(|(k, v)| (*k, v)));
+        (
+            sub(&split.prefix),
+            sub(&split.write_tail),
+            split.nav_tail.as_ref().map(sub),
+        )
+    };
+    let Some((seq_val, seq_tree)) = eval_prefix_as_seq_with_tree(&prefix, cursor) else {
+        return Ok(None);
+    };
+
+    let has_aliases = cursor.index().has_aliases();
+    let keep_merge_tree =
+        !succinctly::yaml::merge_anchor_to_spec() && succinctly::yaml::may_hold_merge_keys(cursor);
+    let seq_has_aliases = holds_alias_mark(&seq_tree);
+    let resolved_meta_writes =
+        if flags.need_comments || writes_tag(&write_tail) || writes_explode(&write_tail) {
+            match resolve_meta_assign_writes(
+                &write_tail,
+                &seq_val,
+                || {
+                    has_aliases
+                        || cursor.index().has_explicit_tags()
+                        || succinctly::yaml::may_hold_merge_keys(cursor)
+                },
+                sink,
+            ) {
+                Some(writes) => writes,
+                None => return Ok(Some(Vec::new())),
+            }
+        } else {
+            Vec::new()
+        };
+
+    // Authoritative evaluation of the original expression (without any trailing static nav, which
+    // is applied to both value and reconciled tree below) so number spellings, non-finite floats,
+    // `select(false)` filtering, errors, and self-delete logs match the generic evaluator exactly.
+    let eval_expr_owned = nav_tail
+        .as_ref()
+        .map(|_| Expr::Pipe(vec![prefix.clone(), write_tail.clone()].into()));
+    let eval_expr = eval_expr_owned.as_ref().unwrap_or(expr);
+    let self_del_guard = jq::yq_self_delete_log::enter();
+    let raw_result = eval_with_cursor_using::<YqSemantics, _>(eval_expr, cursor);
+    let self_del_batches = jq::yq_self_delete_log::take();
+    drop(self_del_guard);
+    let values = match raw_result {
+        GenericResult::Owned(v) => vec![v],
+        GenericResult::ManyOwned(vs) => vs,
+        GenericResult::None => return Ok(Some(Vec::new())),
+        GenericResult::Error(e) | GenericResult::Partial(_, jq::Control::Error(e)) => {
+            sink.report(DiagStyle::Yq, &e, &no_location());
+            return Ok(Some(Vec::new()));
+        }
+        _ => return Ok(None),
+    };
+
+    let write_targets =
+        collect_write_targets_with_aliases_and_int_keys(&write_tail, Some(&seq_val), &[], &[])
+            .or_else(|| {
+                let placeholder = jq::yq_unread_rhs_write(&write_tail, &seq_val)?;
+                collect_write_targets_with_aliases_and_int_keys(
+                    &placeholder,
+                    Some(&seq_val),
+                    &[],
+                    &[],
+                )
+            })
+            .unwrap_or_default();
+    let chained_stages = (!seq_has_aliases)
+        .then(|| chained_write_stages(&write_tail, &write_targets))
+        .flatten();
+    let lone_write = is_lone_write(&write_tail);
+    let has_unconditional_self_del = has_unconditional_self_deleting_update(&write_tail);
+    let resolved_value = resolve_computed_assign_value(&write_tail, &seq_val, &seq_tree);
+    let pass_expr = resolved_value.as_ref().unwrap_or(&write_tail);
+    let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
+    let check_anchors = flags.need_comments && (has_aliases || writes_alias(&write_tail));
+    let finalize_doc = |value: &mut OwnedValue, comments: &mut CommentTree| {
+        if flags.need_comments && places_held_comments {
+            defer_held_line_comments(value, comments, flags.strip_style);
+        }
+        if flags.strip_style {
+            *comments = strip_presentation_style(value, comments);
+        }
+        if check_anchors {
+            if places_held_comments {
+                enforce_anchor_soundness_printed(value, comments, flags.sort_keys, None);
+            } else {
+                enforce_anchor_soundness_from(value, comments, flags.sort_keys, None);
+            }
+        }
+    };
+
+    let mut docs = Vec::with_capacity(values.len());
+    for mut value in values {
+        let mut staged = false;
+        let mut comments = chained_stages
+            .as_deref()
+            .and_then(|stages| {
+                reconcile_presentation_by_stage(&seq_val, &seq_tree, &value, stages, &[])
+            })
+            .map_or_else(
+                || {
+                    if !self_del_batches.is_empty()
+                        && (write_targets.is_empty() || !has_unconditional_self_del)
+                    {
+                        if let Some((adj_val, adj_tree)) =
+                            apply_self_delete_batches(&seq_val, &seq_tree, &self_del_batches)
+                        {
+                            return reconcile_presentation(
+                                &adj_val,
+                                &adj_tree,
+                                &value,
+                                &write_targets,
+                            );
+                        }
+                    }
+                    reconcile_presentation(&seq_val, &seq_tree, &value, &write_targets)
+                },
+                |tree| {
+                    staged = true;
+                    tree
+                },
+            );
+        if lone_write {
+            mark_string_keys(&seq_val, &value, &mut comments, &write_targets, || {
+                has_aliases || succinctly::yaml::may_hold_merge_keys(cursor)
+            });
+        }
+        if !write_targets.is_empty() {
+            comments = with_deleted_trailing_empty_foot(&seq_val, &seq_tree, &value, comments);
+        }
+        if !staged {
+            propagate_assign_copied_presentation(
+                pass_expr,
+                &value,
+                &seq_val,
+                &seq_tree,
+                &mut comments,
+            );
+            propagate_appended_copy_presentation(
+                &write_tail,
+                &value,
+                &seq_val,
+                &seq_tree,
+                &mut comments,
+            );
+        }
+        if seq_has_aliases {
+            propagate_assign_alias_marks(
+                pass_expr,
+                &value,
+                Some((&seq_val, &seq_tree)),
+                &[],
+                &mut comments,
+            );
+        }
+        drop_replaced_tagged_text(pass_expr, &mut comments);
+        propagate_assign_spellings(pass_expr, &value, &seq_val, &mut comments);
+        if !resolved_meta_writes.is_empty() {
+            if let Err(refusal) = apply_meta_assign_writes(
+                &resolved_meta_writes,
+                &mut value,
+                &mut comments,
+                keep_merge_tree,
+            ) {
+                sink.report(DiagStyle::Yq, &refusal, &no_location());
+                return Ok(Some(Vec::new()));
+            }
+        }
+        if nav_tail.is_none() {
+            if unwrap_bare_scalars && !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_))
+            {
+                let head = comments.meta().head_comment().to_vec();
+                let source = comments.meta().clone();
+                let preamble = comments.meta().preamble().map(str::to_string);
+                let spelling = comments.meta().spelling().map(str::to_string);
+                comments = CommentTree::leaf(
+                    NodeMeta::from_comment_and_style(comments.own().map(str::to_string), "")
+                        .with_spelling(spelling)
+                        .with_head_foot_of(head, Vec::new(), &source)
+                        .with_preamble(preamble),
+                );
+            }
+            finalize_doc(&mut value, &mut comments);
+        }
+        docs.push((value, comments));
+    }
+
+    let Some(nav) = nav_tail else {
+        return Ok(Some(docs));
+    };
+
+    let mut out = Vec::with_capacity(docs.len());
+    for (value, tree) in docs {
+        let Some(steps) = static_nav_steps_in(&nav, Some(&value)) else {
+            for nv in evaluate_input(&value, &nav, sink)? {
+                out.push((nv, CommentTree::empty()));
+            }
+            continue;
+        };
+        let path = meta_path_of(&steps);
+        let navigated: Vec<ResultWithComments> = match owned_value_at(&value, &path) {
+            Some(node) => {
+                let sub = steps.iter().fold(&tree, |node, step| match step {
+                    TreeStep::Key(k) => node.field(k),
+                    TreeStep::Index(i) => node.at_index(*i),
+                });
+                vec![(node.clone(), sub.clone())]
+            }
+            None => evaluate_input(&value, &nav, sink)?
+                .into_iter()
+                .map(|nv| (nv, CommentTree::empty()))
+                .collect(),
+        };
+        for (mut nv, mut sub) in navigated {
+            if matches!(steps.last(), Some(TreeStep::Key(_))) {
+                *sub.meta_mut() = sub.meta().with_head_foot(Vec::new(), Vec::new());
+            }
+            if unwrap_bare_scalars && !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+                sub = CommentTree::leaf(NodeMeta::from_comment_and_style(
+                    sub.own().map(str::to_string),
+                    "",
+                ));
+            }
+            finalize_doc(&mut nv, &mut sub);
+            out.push((nv, sub));
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Whether `expr` is `key` (parentheses allowed).
@@ -19742,6 +20212,39 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         }
         return Ok(vec![(auth_value, CommentTree::empty())]);
     }
+    // #8484: `-o props`/`-o xml` appends a comment-aware encoder to the filter; when the inner
+    // expression is a leading slice or collected sequence followed by a write, evaluate it with
+    // comments and encode each result from its reconciled presentation tree (as
+    // `evaluate_yaml_cursor_core` does for whole-document writes, #7156).
+    if let Some((inner, encoder)) = split_comment_encoder(expr)
+        .filter(|(inner, _)| split_leading_seq_then_write(inner).is_some())
+    {
+        if let Some(results) = evaluate_leading_seq_then_write(
+            cursor,
+            &inner,
+            sink,
+            AliasEvalFlags {
+                need_comments: true,
+                strip_style,
+                sort_keys,
+            },
+            false,
+        )? {
+            let mut encoded = Vec::with_capacity(results.len());
+            for (value, tree) in results {
+                match jq::format_yq_encoder_from_tree(encoder, &value, &tree, &cursor) {
+                    Ok(text) => {
+                        encoded.push((OwnedValue::String(text.into()), CommentTree::empty()));
+                    }
+                    Err(e) => {
+                        sink.report(DiagStyle::Yq, &e, &no_location());
+                        break;
+                    }
+                }
+            }
+            return Ok(encoded);
+        }
+    }
     // A write behind a static navigation (#2679 for a metadata write, #5286 for any other) is the
     // write on the navigated node, run as the document it is: only when the node is there to be
     // navigated to. The presentation
@@ -19811,6 +20314,25 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
                     return Ok(out);
                 }
             }
+        }
+    }
+    // #8484: a slice (`.a[1:]`, `.a[$i:]`) or collected sequence (`[.a[]]`, `[.a[1:][]]`,
+    // `[.a[1], .a[2]]`) piped into a presentation-preserving write reconciles the write against
+    // the element nodes' presentation tree (with or without aliases in the document; anchor
+    // soundness drops any `*name` whose `&name` is absent or whose value diverged).
+    if need_comments || writes_tag(expr) {
+        if let Some(results) = evaluate_leading_seq_then_write(
+            cursor,
+            expr,
+            sink,
+            AliasEvalFlags {
+                need_comments,
+                strip_style,
+                sort_keys,
+            },
+            true,
+        )? {
+            return Ok(results);
         }
     }
     // Also for output with no comments on a document with aliases or default-mode `<<` keys: the

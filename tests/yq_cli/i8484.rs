@@ -1,0 +1,324 @@
+//! #8484: a write into a slice or a collected sequence (`.a[1:] | .[0] = "w"`,
+//! `[.a[1:][]] | .[0] = "w"`, `[.a[]] | .[0] = "w"`, `[.a[1], .a[3], .a[4]] | .[0] = "w"`,
+//! `.k as $i | .a[$i:] | .[0] = "w"`) preserves every element's comments, tags, quoting,
+//! anchors, and flow style, while enforcing anchor soundness (rule 4(a) in
+//! `docs/compliance/yq/limitations.md`) so no dangling or value-diverged `*alias` is emitted.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin_with_stderr;
+
+/// Same `SEQ` fixture as `tests/yq_cli/i8444_slice_member.rs`.
+const SEQ: &str = "k: 1\nj: 3\na: &arr\n  - &one {p: 1} # line of one\n  # head of two\n  - two # line of two\n  - *one # line of alias\n  - !!str 3 # tagged\n  - [3, 4]\n  # foot of a\nc: *arr\n";
+
+/// Scalar quoting and custom/core tag preservation across writes.
+const QUOTED: &str = "a:\n  - 'single' # sc\n  - \"double\" # dc\n  - !Ref Bucket # ref\n  - !!str 3 # tagged\n  - plain # pc\n";
+
+/// Scalar sequence items carrying foot comments.
+const SCALAR_FOOT: &str = "a:\n  - 1 # one\n  # foot 1\n\n  - 2 # two\n  # foot 2\n";
+
+/// Block sequence item with a comment directly after `-`.
+const BARE_DASH: &str = "a:\n  -\n    k: v # on k\n  - # dash comment\n    p: q\n  -\n  - 4\n";
+
+/// Root sequence with head and foot comments.
+const ROOT_SEQ: &str = "# doc head\n- 1 # one\n# h2\n- 2\n- 3\n# doc foot\n";
+
+fn assert_yaml_and_roundtrip(
+    doc: &str,
+    filter: &str,
+    want_yaml: &str,
+    want_json: &str,
+) -> Result<()> {
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (want_yaml, "", 0),
+        "{filter}"
+    );
+    let (json, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (json.as_str(), stderr.as_str(), code),
+        (want_json, "", 0),
+        "{filter} -o=json"
+    );
+    // Soundness check (rule 4(a)): emitted YAML must read back cleanly to the exact JSON value.
+    let (read_back, stderr, code) = run_yq_stdin_with_stderr(".", &stdout, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (read_back.as_str(), stderr.as_str(), code),
+        (want_json, "", 0),
+        "{filter} read back"
+    );
+    Ok(())
+}
+
+#[test]
+fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_8484() -> Result<()> {
+    // `.a[1:] | .[0] = "w"` and `[.a[1:][]] | .[0] = "w"`: `&one` is outside the slice, so `*one`
+    // expands soundly to its value while keeping `# line of alias`, `# head of two`,
+    // `# line of two`, `!!str 3 # tagged`, `[3, 4]`, and `# foot of a`.
+    let slice_write_yaml = "# head of two\n- w # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let slice_write_json = "[\"w\",{\"p\":1},\"3\",[3,4]]\n";
+    for filter in [
+        r#".a[1:] | .[0] = "w""#,
+        r#"[.a[1:][]] | .[0] = "w""#,
+        r#"[.a[1:] | .[]] | .[0] = "w""#,
+        r#".a | .[1:] | .[0] = "w""#,
+        r#".k as $i | .a[$i:] | .[0] = "w""#,
+        r#".a[1:] | with(.[0]; . = "w")"#,
+    ] {
+        assert_yaml_and_roundtrip(SEQ, filter, slice_write_yaml, slice_write_json)?;
+    }
+
+    // `[.a[]] | .[0] = "w"` and `.a[0:] | .[0] = "w"`: `.[0]` keeps `&one` and `# line of one`,
+    // while `.[2]` drops `*one` (its value is `{p: 1}`, whereas `&one` now holds `"w"`) so the
+    // YAML reads back to the exact same value as `-o=json`.
+    let full_overwrite_yaml = "- &one w # line of one\n# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let full_overwrite_json = "[\"w\",\"two\",{\"p\":1},\"3\",[3,4]]\n";
+    for filter in [r#"[.a[]] | .[0] = "w""#, r#".a[0:] | .[0] = "w""#] {
+        assert_yaml_and_roundtrip(SEQ, filter, full_overwrite_yaml, full_overwrite_json)?;
+    }
+
+    // Writing a sibling element while `&one` is untouched keeps `*one` intact (matches live yq).
+    let sibling_write_yaml = "- &one {p: 1} # line of one\n# head of two\n- w # line of two\n- *one # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let sibling_write_json = "[{\"p\":1},\"w\",{\"p\":1},\"3\",[3,4]]\n";
+    assert_yaml_and_roundtrip(
+        SEQ,
+        r#"[.a[]] | .[1] = "w""#,
+        sibling_write_yaml,
+        sibling_write_json,
+    )?;
+
+    // Nested write into `&one {p: 1}` updates `.[0]` in flow style while `.[2]` expands soundly.
+    let nested_anchor_yaml = "- &one {p: 2} # line of one\n# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n";
+    let nested_anchor_json = "[{\"p\":2},\"two\",{\"p\":1},\"3\",[3,4]]\n";
+    for filter in ["[.a[]] | .[0].p = 2", ".a[0:] | .[0].p = 2"] {
+        assert_yaml_and_roundtrip(SEQ, filter, nested_anchor_yaml, nested_anchor_json)?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
+    for (doc, filter, want) in [
+        // Update `|=` and compound `+=`
+        (
+            SEQ,
+            r#".a[1:] | .[0] |= . + "!""#,
+            "# head of two\n- two! # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:] | .[0] += "!""#,
+            "# head of two\n- two! # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // `del(...)` on a slice
+        (
+            SEQ,
+            ".a[1:] | del(.[1])",
+            "# head of two\n- two # line of two\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:] | del(.[1]) | .[0] = "w""#,
+            "# head of two\n- w # line of two\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // Nested write into a flow sequence element
+        (
+            SEQ,
+            ".a[1:] | .[3][0] = 9",
+            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [9, 4]\n# foot of a\n",
+        ),
+        // Chained writes and sub-slices
+        (
+            SEQ,
+            r#".a[1:] | .[0] = "w" | .[3] = "z""#,
+            "# head of two\n- w # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- z\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:3] | .[0] = "w""#,
+            "# head of two\n- w # line of two\n- p: 1\n  # line of alias\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:][1:] | .[0] = "w""#,
+            "- w # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:] | .[1:] | .[0] = "w""#,
+            "- w # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // Explicit collected sequence, array sum, and filtered collection
+        (
+            SEQ,
+            r#"[.a[1], .a[3], .a[4]] | .[0] = "w""#,
+            "# head of two\n- w # line of two\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#"[.a[1]] + [.a[3]] | .[0] = "w""#,
+            "# head of two\n- w # line of two\n- !!str 3 # tagged\n",
+        ),
+        (
+            SEQ,
+            r#"[.a[] | select(tag == "!!str")] | .[0] = "w""#,
+            "# head of two\n- w # line of two\n- !!str 3 # tagged\n",
+        ),
+        // Overlapping chained writes, self-deleting `with`, and copied/aliased RHS
+        (
+            SEQ,
+            r#".a[1:] | .[0] = "w" | .[0] = "z""#,
+            "# head of two\n- z # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            ".a[1:] | with(.[0]; del(.))",
+            "- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            ".a[1:] | .[0] = .[2]",
+            "# head of two\n- !!str 3 # tagged\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            "[.a[]] | .[1] = .[2]",
+            "- &one {p: 1} # line of one\n# head of two\n- *one # line of alias\n- *one # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // Root replacement to a bare scalar and missing trailing nav
+        (SEQ, ".a[1:] | . = 5", "5\n"),
+        (SEQ, r#".a[1:] | .[0] = "w" | .[99]"#, "null\n"),
+        // Overwriting tagged scalar keeps core tag for same type, drops for different type
+        (
+            SEQ,
+            r#".a[1:] | .[2] = "w""#,
+            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str w # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            ".a[1:] | .[2] = 99",
+            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- 99 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // Appending and out-of-bounds padding
+        (
+            SEQ,
+            r#".a[1:] | . += ["x"]"#,
+            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n\n- x\n",
+        ),
+        // Trailing static navigation after write
+        (SEQ, r#".a[1:] | .[0] = "w" | .[3]"#, "[3, 4]\n# foot of a\n"),
+        (SEQ, r#".a[1:] | .[0] = "w" | .[0]"#, "w\n"),
+        // Metadata writes on sliced/collected sequences
+        (
+            SEQ,
+            r#".a[1:] | .[0] line_comment = "new""#,
+            "# head of two\n- two # new\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:] | .[0] style = "double""#,
+            "# head of two\n- \"two\" # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // Quoting and custom tags
+        (
+            QUOTED,
+            r#".a[0:] | .[0] = "x" | .[1] = "y" | .[2] = "NewBucket""#,
+            "- 'x' # sc\n- \"y\" # dc\n- !Ref NewBucket # ref\n- !!str 3 # tagged\n- plain # pc\n",
+        ),
+        // Flow sequence slice writes as block (matching yq)
+        ("a: [1, 2, 3]\n", ".a[1:] | .[0] = 9", "- 9\n- 3\n"),
+        // Scalar foot comments, dash comments, and root sequence slices
+        (
+            SCALAR_FOOT,
+            ".a[0:] | .[0] = 9",
+            "- 9 # one\n# foot 1\n\n- 2 # two\n# foot 2\n",
+        ),
+        (
+            SCALAR_FOOT,
+            "[.a[]] | .[0] = 9",
+            "- 9 # one\n# foot 1\n\n- 2 # two\n# foot 2\n",
+        ),
+        (
+            BARE_DASH,
+            r#".a[1:] | .[0].p = "z""#,
+            "- # dash comment\n  p: z\n-\n- 4\n",
+        ),
+        (ROOT_SEQ, r#".[1:] | .[0] = "w""#, "# h2\n- w\n- 3\n# doc foot\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (want, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn edge_cases_empty_select_multidoc_and_flags_8484() -> Result<()> {
+    // Empty slice write
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(r#".a[99:] | .[0] = "w""#, SEQ, &[])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("- w\n", "", 0));
+
+    // `select(false)` in pipe must yield empty output (never overlay presentation on nothing)
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] | select(false) | .[0] = "w""#, SEQ, &[])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", 0));
+
+    // `-P` strips flow/tag/quote styles while keeping comments
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(r#".a[1:] | .[0] = "w""#, SEQ, &["-P"])?;
+    assert!(
+        code == 0
+            && stderr.is_empty()
+            && stdout.contains("# head of two\n- w # line of two\n")
+            && stdout.contains("\"3\" # tagged")
+            && stdout.contains("- - 3\n  - 4")
+            && stdout.contains("# foot of a"),
+        "-P output: {stdout}"
+    );
+
+    // `-o=json` with `tag =` updates the JSON value type
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] | .[2] tag = "!!int""#, SEQ, &["-o=json", "-I=0"])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[\"two\",{\"p\":1},3,[3,4]]\n", "", 0)
+    );
+
+    // Multi-document YAML stream preserves each document's presentation independently
+    let multidoc = "a: [1, 2, 3]\n---\na:\n  - \"x\" # cx\n  - [4, 5]\n";
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(r#".a[0:] | .[0] = "y""#, multidoc, &[])?;
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("- y\n- 2\n- 3\n---\n- \"y\" # cx\n- [4, 5]\n", "", 0)
+    );
+
+    // Slice of an alias node stays empty (`[]`) before write (matching yq)
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] | .[0] = "w""#, "x: &s [1, 2, 3]\na: *s\n", &[])?;
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("- w\n", "", 0));
+
+    // `-o=props` preserves comments across the slice write
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] | .[0] = "w""#, SEQ, &["-o=props"])?;
+    assert!(
+        code == 0
+            && stderr.is_empty()
+            && stdout.contains("# head of two line of two\n0 = w\n")
+            && stdout.contains("# tagged\n2 = 3\n"),
+        "-o=props output: {stdout}"
+    );
+
+    // Invalid metadata style write fails with no output (matching yq)
+    let (stdout, stderr, code) =
+        run_yq_stdin_with_stderr(r#".a[1:] | .[0] style = "bogus""#, SEQ, &[])?;
+    assert!(
+        code != 0 && stdout.is_empty() && stderr.contains("unknown style bogus"),
+        "invalid style: code={code} stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    Ok(())
+}

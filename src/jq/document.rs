@@ -1264,6 +1264,12 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         Vec::new()
     }
 
+    /// Comment written directly after a block-sequence item's `-` (`- # note` / `  k: v`), `#`
+    /// included (#4231, #8484). `None` for non-YAML cursors or items without a dash comment.
+    fn dash_wrapper_comment(&self) -> Option<String> {
+        None
+    }
+
     /// Create a cursor at the specified byte offset (0-indexed).
     ///
     /// Returns None if:

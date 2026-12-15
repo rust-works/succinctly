@@ -5177,7 +5177,11 @@ fn normalized_preamble(preamble: &str) -> String {
 /// sequence that is its first key or first element, which the writer renders on the dash's
 /// line; for a scalar, an empty or a flow container -- which has no line of its own to start
 /// on -- it is the item itself, rendered above the dash. `tree`/`value` are the item's own.
-fn attach_dash_comment(mut tree: CommentTree, value: &OwnedValue, comment: String) -> CommentTree {
+pub fn attach_dash_comment(
+    mut tree: CommentTree,
+    value: &OwnedValue,
+    comment: String,
+) -> CommentTree {
     fn with_head(meta: &NodeMeta, comment: String) -> NodeMeta {
         let mut head = vec![comment];
         head.extend(meta.head_comment().iter().cloned());
