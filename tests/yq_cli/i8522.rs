@@ -164,12 +164,14 @@ fn a_lazy_map_with_middle_empty_or_skipped_doc_before_error_8522() -> Result<()>
 
 /// Under `--on-error=continue`, a failing lazy document neither leaves a double `---` before a
 /// later surviving document nor emits a leading `---` when document 1 is the one that fails.
+/// The surviving `map` results are new sequences with no document, so yq's printer puts no `---`
+/// between them (#2427), as yq prints `- 1` / `- 3` for the two documents alone.
 #[test]
 fn a_lazy_map_under_on_error_continue_writes_no_stray_separator_8522() -> Result<()> {
     let middle_fails = "- a: {b: 1}\n---\n- a: [1, 2]\n---\n- a: {b: 3}\n";
     let (stdout, _, code) =
         run_yq_stdin_with_stderr("map(.a.b)", middle_fails, &["--on-error=continue"])?;
-    assert_eq!((stdout.as_str(), code), ("- 1\n---\n- 3\n", 1));
+    assert_eq!((stdout.as_str(), code), ("- 1\n- 3\n", 1));
 
     let first_fails = "- a: [1, 2]\n---\n- a: {b: 2}\n";
     let (stdout, _, code) =

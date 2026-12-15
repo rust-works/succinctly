@@ -14619,6 +14619,25 @@ pub(super) mod node_origin {
         CURRENT.with(Cell::get)
     }
 
+    /// Restores the tracking state [`force_tracking`] replaced when dropped.
+    #[must_use]
+    pub(crate) struct ForcedTracking(u8);
+
+    impl Drop for ForcedTracking {
+        fn drop(&mut self) {
+            TRACKING_STATE.with(|c| c.set(self.0));
+        }
+    }
+
+    /// Tracks per-node origin until the returned guard is dropped, whatever the run pinned
+    /// (ADR-0030 P3b, #2427): a reader of each result's origin needs it as `document_index` and
+    /// `file_index` would see it, which a program that never reads them leaves untracked.
+    pub(crate) fn force_tracking() -> ForcedTracking {
+        let previous = TRACKING_STATE.with(Cell::get);
+        TRACKING_STATE.with(|c| c.set(1));
+        ForcedTracking(previous)
+    }
+
     /// Restores the previous ambient origin when dropped -- including when
     /// the scope is left by an early `return`/`break`/`?`.
     pub struct Guard(Option<NodeOrigin>);
@@ -15057,6 +15076,12 @@ pub(super) mod node_origin {
         None
     }
 
+    pub(crate) struct ForcedTracking;
+
+    pub(crate) fn force_tracking() -> ForcedTracking {
+        ForcedTracking
+    }
+
     /// Same shape as the `std` guard, but there is nowhere to store the
     /// ambient origin without a `thread_local!`, so it restores nothing.
     pub struct Guard;
@@ -15300,15 +15325,24 @@ pub(super) fn enter_yq_stage_output_origin(
         }
         _ => match yq_origin_effect(expr) {
             Some(YqOriginEffect::Fresh) => node_origin::enter_state(Some(true), Some(true), None),
+            // An empty container is the input node's copy, at the root too (#2427).
+            Some(YqOriginEffect::FreshIfNonEmptyContainer) if non_empty_container => {
+                node_origin::enter_state(Some(true), Some(true), None)
+            }
+            // The copy is an owned value, so its rootness is the input's, said outright.
             Some(YqOriginEffect::FreshIfNonEmptyContainer) => {
-                let detach = non_empty_container || is_root || ambient_origin_detached();
-                node_origin::enter_state(detach.then_some(true), Some(detach), None)
+                node_origin::enter_state(None, Some(is_root), None)
             }
             Some(YqOriginEffect::ReplaceAtParent) => {
                 let detach = is_root || ambient_origin_detached();
                 node_origin::enter_state(detach.then_some(true), Some(detach), None)
             }
             Some(YqOriginEffect::KeepAsRoot) => node_origin::enter_state(None, Some(true), None),
+            // A kept document root is still the root when the stage answers it as an owned value
+            // (`.a = 1 | length` replaces the root, #2427).
+            Some(YqOriginEffect::KeepNode) if is_root => {
+                node_origin::enter_state(None, Some(true), None)
+            }
             Some(YqOriginEffect::KeepNode) | None => node_origin::OriginGuard::noop(),
         },
     }
@@ -15323,8 +15357,8 @@ pub(super) enum YqOriginEffect {
     /// evaluated on a child node (literals, `{}`, `keys`, `with_entries`, `env`, `strenv`, `now`,
     /// `load`, `pivot`, `array_to_map`, string interpolation).
     Fresh,
-    /// Detaches on a non-empty array/object; on an empty container or scalar behaves like
-    /// [`Self::ReplaceAtParent`] (`map`, `filter`).
+    /// Detaches on a non-empty array/object; on an empty container or scalar keeps the input node,
+    /// at the root too, as yq's `mapOperator` answers `candidate.Copy()` there (`map`, #2427).
     FreshIfNonEmptyContainer,
     /// Real yq's `CandidateNode.CreateReplacement`: detaches iff the input is at root
     /// (`Parent == nil`), otherwise keeps the input's origin and stays non-root (`[...]`, slices,
@@ -20670,6 +20704,79 @@ fn eval_each_owned_input_in(
             Flow::Exhausted => None,
             Flow::Stopped { pending } => pending,
             Flow::Escaped(c) => Some(c),
+        })
+    })
+}
+
+/// The document index and file index of one yq result, as yq's printer reads them
+/// (`GetDocument()`/`GetFileIndex()`, `printer.go` v4.53.3) and as `document_index` and
+/// `file_index` would answer on it (ADR-0030 P3b, #2427).
+///
+/// Not a supported entry point: the yq CLI reads it to decide its `---` separators.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResultOrigin {
+    pub document: usize,
+    pub file: usize,
+}
+
+/// The [`ResultOrigin`] of a result handed to a sink now, read from the ambient origin P3a keeps
+/// installed while each result is pushed, and from the result's own cursor where none says (#2427).
+/// The same reads, in the same order, as the `document_index` and `file_index` builtins.
+fn pushed_result_origin(cursor_document: Option<usize>) -> ResultOrigin {
+    let document = ambient_document_index()
+        .or_else(|| cursor_document.and_then(|d| i64::try_from(d).ok()))
+        .or_else(ambient_document_fallback)
+        .unwrap_or(0);
+    let file = ambient_file_index().unwrap_or(0);
+    ResultOrigin {
+        document: usize::try_from(document).unwrap_or(0),
+        file: usize::try_from(file).unwrap_or(0),
+    }
+}
+
+/// [`eval_each_with_cursor_using`] in yq mode that also hands over each result's
+/// [`ResultOrigin`] (ADR-0030 P3b, #2427).
+///
+/// Per-node origin exists only on this sink route, while each result is pushed (P3a), so no
+/// result type carries it: the eager route's `Many`/`LazySeq` have no slot for an element's
+/// origin. The items are the ones [`eval_each_with_cursor_using`] hands over (`OneCursor` stays a
+/// cursor, `LazySeq` stays lazy), so the yq CLI writes them with its usual writers. Origin
+/// tracking is forced on for the evaluation. The yq call machine (#7977), which gathers its
+/// outputs before it hands them on, is not taken.
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_each_with_cursor_and_origins<C: DocumentCursor>(
+    expr: &Expr,
+    cursor: C,
+    on_value: &mut dyn FnMut(GenericResult<C::Value>, ResultOrigin) -> bool,
+) -> Option<Control> {
+    let _tracking = node_origin::force_tracking();
+    // A result that is no cursor but still a node of the document (`del(.b)` in `.a, del(.b)`)
+    // reads the document's number from the origin, as `document_index` would on it.
+    let _document = cursor.document_index().map(|document| {
+        let origin = node_origin::current().unwrap_or(NodeOrigin {
+            file: 0,
+            document: None,
+            document_fallback: None,
+            json_sourced: false,
+            detached: false,
+            synthetic: false,
+        });
+        enter_node_origin(NodeOrigin {
+            document_fallback: Some(document),
+            ..origin
+        })
+    });
+    with_anchor_scope::<YqSemantics, _>(expr, || {
+        eval_each_with_cursor_shipped::<YqSemantics, C>(expr, cursor, &mut |result| {
+            let cursor_document = match &result {
+                GenericResult::OneCursor(c) => c.document_index(),
+                _ => None,
+            };
+            let origin = pushed_result_origin(cursor_document);
+            on_value(result, origin)
         })
     })
 }
@@ -37963,10 +38070,15 @@ pub(crate) struct YqDocument<C: DocumentCursor> {
 ///
 /// Not a slurp: the expression never sees a containing array, so `.name`,
 /// `keys`, `length` and `del(.name)` all apply per document.
+///
+/// `origins`, when given, records each result's [`ResultOrigin`] as it is pushed, in order
+/// (ADR-0030 P3b, #2427); origin tracking is then forced on.
 pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     expr: &Expr,
     documents: &[YqDocument<C>],
+    mut origins: Option<&mut Vec<ResultOrigin>>,
 ) -> GenericResult<C::Value> {
+    let _forced = origins.is_some().then(node_origin::force_tracking);
     let _origin_tracking = node_origin::enter_program_tracking_if::<S>(expr);
     let inputs: Vec<YqContextItem<C::Value>> = documents
         .iter()
@@ -37996,6 +38108,15 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     let mut items: Vec<GenericItem<C::Value>> = Vec::new();
     let _list = document_list::enter(inputs.as_ptr().cast());
     let flow = eval_yq_context_pipe::<S, C::Value>(&flat, &inputs, false, &cur, &mut |item| {
+        if let Some(origins) = origins.as_deref_mut() {
+            let cursor_document = match &item {
+                GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                    DocumentCursor::document_index(c)
+                }
+                _ => None,
+            };
+            origins.push(pushed_result_origin(cursor_document));
+        }
         items.push(item);
         Demand::Continue
     });
@@ -58576,6 +58697,12 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 if let Err(err) = empty_elements_tail_gap_ok(&elements, cursor.as_ref()) {
                     return GenericResult::Error(err);
                 }
+                // #2427: yq's `map(f)` over an empty sequence is a copy of that sequence, so its
+                // origin and rootness are the input's (`map(.) | document_index` over a later
+                // document's `[]` is that document's number), as for an empty mapping below.
+                if S::TAG == EvalTag::Yq && elements.is_empty() {
+                    return GenericResult::One(value);
+                }
                 GenericResult::LazySeq(Box::new(
                     LazySeq::new(LazySource::Elements(elements, None)).push_map::<S>(f),
                 ))
@@ -61506,10 +61633,10 @@ fn apply_yq_origin_transition_inner(
                 *out_at_root = true;
                 *out_src = None;
             } else {
+                // The input node's copy (#2427).
                 *out_detached = in_detached;
                 *out_at_root = in_at_root;
                 out_src.clone_from(in_src);
-                apply_yq_replace_at_parent_inner(out_detached, out_at_root, out_src);
             }
         }
         Some(YqOriginEffect::ReplaceAtParent) => {
@@ -68671,10 +68798,10 @@ fn owned_identity_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                 oid.origin_at_root = true;
                 oid.origin_src = None;
             } else {
+                // The input node's copy (#2427).
                 oid.origin_detached = id.origin_detached;
                 oid.origin_at_root = id.origin_at_root;
                 oid.origin_src.clone_from(&id.origin_src);
-                oid.apply_yq_replace_at_parent();
             }
         }
         Some(YqOriginEffect::ReplaceAtParent) => {

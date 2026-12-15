@@ -4601,6 +4601,16 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         (self.yq_line_at(at), self.yq_column_at(at))
     }
 
+    /// Whether this is the root node of one of the stream's documents.
+    fn is_document_start(&self) -> bool {
+        self.bp_pos != 0
+            && self
+                .index
+                .document_starts()
+                .binary_search(&self.bp_pos)
+                .is_ok()
+    }
+
     /// Get the 0-indexed document position in a multi-document stream.
     ///
     /// Returns the document index (0 for first document, 1 for second, etc.)
@@ -4628,6 +4638,11 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         // If we're at the root (bp_pos=0), there's no document index
         if self.bp_pos == 0 {
             return None;
+        }
+
+        // A document's root is found in the list without climbing to the stream's node (#2427).
+        if let Ok(document) = self.index.document_starts().binary_search(&self.bp_pos) {
+            return Some(document);
         }
 
         // Find the document-level ancestor (direct child of root)
@@ -11405,6 +11420,12 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
     /// not a parent a query can reach: `parent` from a document root emits
     /// nothing, matching real yq (#2421).
     fn document_parent(&self) -> Option<Self> {
+        // A document's root has none, and finding the stream's node above it costs a scan back to
+        // the stream's start, which grows with the stream (#2427: yq's origin tracking asks this
+        // of every document).
+        if self.is_document_start() {
+            return None;
+        }
         let mut parent = YamlCursor::parent(self)?;
         // A block sequence item's BP parent is its `-` wrapper node, which
         // never carries a TY bit and whose `value()` resolves to the item

@@ -70,13 +70,13 @@ const DOCUMENT_ROWS: &[(&str, &str)] = &[
     (".a | tag", "!!int\n---\n!!int\n---\n!!int\n"),
 ];
 
-/// Recorded divergences (`docs/compliance/yq/limitations.md`, "The `---` between results is
-/// per-run"): yq's answer is in the comment, the row pins succinctly's.
+/// Results whose document depends on the value or differs between the results of one filter,
+/// separated by each result's own document since ADR-0030 P3b (#2427): `map` copies an empty
+/// input, which keeps its document, and builds a new sequence from any other; yq compares every
+/// result's document. (filter, yq's stdout over [`INPUT`]).
 const RESIDUAL_ROWS: &[(&str, &str)] = &[
-    // yq: `[1, 2]\n[3]\n---\n[]\n` (`map` copies an empty input, which keeps its document).
-    (".l | map(.)", "[1, 2]\n---\n[3]\n---\n[]\n"),
-    // yq: `1\nx\n---\n2\n---\nx\n---\n3\n---\nx\n` (it compares every result's document).
-    (".a, \"x\"", "1\nx\n---\n2\nx\n---\n3\nx\n"),
+    (".l | map(.)", "[1, 2]\n[3]\n---\n[]\n"),
+    (".a, \"x\"", "1\nx\n---\n2\n---\nx\n---\n3\n---\nx\n"),
 ];
 
 const CHILD_INPUT: &str = "a: {x: 1, y: [1]}\nn: 2\ns: ab\n---\na: {x: 2, y: [2]}\nn: 3\ns: cd\n";

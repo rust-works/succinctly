@@ -121,12 +121,12 @@ fn a_map_over_the_list_elsewhere_is_unchanged_8100() -> Result<()> {
     )
 }
 
-/// Each document's result takes the style of its own node. yq prints no `---` between them, a
-/// difference every `map` over a document's node has here (recorded in limitations.md).
+/// Each document's result takes the style of its own node. Each is a new sequence with no
+/// document, so yq prints no `---` between them, and neither does succinctly since #2427.
 #[test]
 fn a_map_over_the_list_per_document_8100() -> Result<()> {
     let docs = "x: [1, 2]\n---\nx:\n  - 3\n  - 4\n---\nx: [5]\n";
-    let want = "[1, 1, 2, 2]\n---\n- 1\n- 1\n- 2\n- 2\n---\n[1, 2]\n";
+    let want = "[1, 1, 2, 2]\n- 1\n- 1\n- 2\n- 2\n[1, 2]\n";
     assert_rows(&[], docs, &[(".x | map(1, 2)", want)])
 }
 

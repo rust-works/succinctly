@@ -1372,13 +1372,13 @@ error, as in go-yaml. Pinned by the `json_surrogate_escape_*_3589` goldens, whic
 routes (`-P` and a write). `succinctly yaml validate` still accepts such an escape in a YAML
 document, where go-yaml rejects it.
 
-### The `---` between results is per-run, not per-node as real yq's printer makes it (#2427)
+### The `---` between results follows each result's document and file, with the exceptions below (#2427)
 
 Real yq's printer decides the `---` separator **per output node**, from two fields the node
 carries — `document` (its index within its own file) and `fileIndex`
 ([`printer.go`](https://github.com/mikefarah/yq/blob/v4.53.3/pkg/yqlib/printer.go), the
 `p.previousDocIndex != mappedDoc.GetDocument() || p.previousFileIndex != mappedDoc.GetFileIndex()`
-test). Two things follow that succinctly does not reproduce:
+test). Two things follow:
 
 1. **`previousFileIndex` is set once and never updated inside the loop** (only
    `p.previousDocIndex` is assigned at the bottom of the iteration), so every node whose
@@ -1393,18 +1393,16 @@ test). Two things follow that succinctly does not reproduce:
    `tostring`, `to_entries`, `map`, `[...]`, `has`, `path`, `key`, `parent`, `line`,
    `column`, `filename`, `file_index`, `document_index` and every literal do not.
 
-succinctly's values carry no such field.
-It writes `---` before each document's first result when the output is YAML, which agrees with real yq for every filter in group (2)'s first list and for one-document-per-file input.
-For a filter every one of whose results yq builds with no document it writes none (#7019): `yq_result_document.rs` reads that from the filter, stage by stage, from yq's rule for each operator (a navigation step keeps its input's document, a replacement of a document's root and a literal have none, `{...}` keeps its input's).
+succinctly applies the same rule, from one of three answers about the filter.
+For a filter every one of whose results yq builds with no document it writes no `---` (#7019): `yq_result_document.rs` reads that from the filter, stage by stage, from yq's rule for each operator (a navigation step keeps its input's document, a replacement of a document's root and a literal have none, `{...}` keeps its input's).
 That covers literals, `[...]`, `length`, `has`, `contains`, `tostring`, `to_json`, `to_yaml`, `@json`, `@yaml`, `@props`, `to_entries`, `not`, `key`, `anchor`, `tag`, `type`, `style`, `kind`, `line`, `column`, `path`, `file_index`, `document_index` and `filename` over a document's root; `keys`, `with_entries` and interpolation over any input, which build a new node; `{}`, which yq reads as a literal; a comparison, `and` or `or` whose left operand always yields one result of that kind (yq builds the boolean from the left operand); arithmetic whose left operand is a literal other than `null`; `//` whose left operand is a literal (the left one when it is truthy, else the right one); a `$name` bound to one of those; and any pipe whose last such stage builds one over whatever it is handed (`del(.a) | "x"`).
 `alias`, `head_comment`, `line_comment` and `foot_comment` over a document's root build a string that belongs to no document, so they print no separator either (#3986, `tests/yq_cli/i3986.rs`).
 `format_datetime`, `tz`, `to_unix` and `from_unix` build a replacement of the timestamp they read, so over `now`, a literal or a document's root they print no separator, and over a child (`.t | format_datetime("2006")`) they keep its document (#8077, `tests/yq_cli/i8077.rs`).
-`.a | head_comment` keeps `.a`'s document, as in yq.
-`.a | length` keeps `.a`'s document, as in yq.
-Over several files without `--eval-all`, a filter every one of whose results is a node of its own document (navigation, `select`, a `$name` bound to one, `{...}`, an assignment, `del`, the sorts, `map_values`, `first`, ...: `results_are_input_documents` in the same file) follows yq's file rule too (#2427): once a file has printed, every result of a later file is separated, not only each document's first, so `.name, .name` below agrees.
+For a filter every one of whose results is a node of its own document (navigation, `select`, a `$name` bound to one, `{...}`, an assignment, `del`, the sorts, `map_values`, `first`, ...: `results_are_input_documents` in the same file) each result's document is the one evaluated, so over several files once a file has printed every result of a later file is separated, not only each document's first (`.name, .name` below).
+For any other filter the evaluator hands over each result with the document and file index P3a's origin gives it, which are what `document_index` and `file_index` answer on it (ADR-0030 P3b): `.a, "x"` separates the literal from the second document's `5`, `.z // "x"` with no `.z` prints no `---`, and `map` over an empty sequence copies it, which keeps its document.
+`--eval-all` separates its one list of results the same way, so `.a | .[] | . + 1` over `a: [1, 2]` / `---` / `a: [5, 6]` is `2` / `3` / `---` / `6` / `7`, as in yq.
 The run's `---` lines go and a document's own leading `---` stays, as in yq.
-`-i` keeps the separators, a divergence (ADR-0018: matching would corrupt the file): without them yq rewrites a file of several documents as one, so `yq -i length` over three documents writes `3`, `3`, `3`, which reads back as the one string `3 3 3`, and `with_entries(.)` joins their keys into one mapping.
-Live-verified against v4.53.3 on `f1.yaml` (`a: 1`, `name: first`) and `f2.yaml` (`b: 2`, `name: second`):
+Live-verified against v4.53.3 on `f1.yaml` (`a: 1`, `name: first`) and `f2.yaml` (`b: 2`, `name: second`), and `tests/yq_cli/i2427.rs` holds the other rows:
 
 ```bash
 $ yq '.'      f1.yaml f2.yaml    # a: 1 / name: first / --- / b: 2 / name: second   (agrees)
@@ -1412,27 +1410,16 @@ $ yq 'length' f1.yaml f2.yaml    # 2 / 2                                        
 $ yq '.name, .name' f1.yaml f2.yaml   # first / first / --- / second / --- / second   (agrees since #2427)
 ```
 
-Every other filter keeps the separator before each document's first result.
-Where yq's index differs between the results of one filter, or depends on the values, that differs:
+What still differs:
 
-- `map` over a document's node copies an empty input (which keeps the document) and builds a fresh sequence from any other, so `.l | map(.)` over `l: [1, 2]` / `---` / `l: [3]` / `---` / `l: []` is `[1, 2]` / `[3]` / `---` / `[]` in yq, and here every result is separated.
-- A comma whose branches differ (`.a, "x"`) or `..` (whose first result is the root) separates within a document in yq (`2` / `---` / `x` in the second document), and here only before a document's first result.
-- `//` whose left operand is not a literal is that operand where it is truthy and its right one otherwise, so `.z // "x"` with no `.z` has no document in yq and is separated here; arithmetic whose left operand is null copies its right one (`.z + 1`), and a comparison whose left operand yields nothing builds from its right one, the same way.
-- A comment getter beside another result, or over a collection's members, separates at a place that depends on the values (#3986, v4.53.3).
-  `.a, head_comment` over `a: 1` / `b: 2` / `---` / `a: 3` / `b: 4` is `1`, an empty line, `---`, `3`, `---`, an empty line in yq, and without the second `---` here.
-  `map(head_comment)` over `- 1` / `- 2` / `---` / `- 3` is one sequence of three empty strings in yq, and here a `---` stands before the third.
-  `del(.a) | head_comment` prints no `---` in yq and one here.
-  `.. | alias` over `a: 1` / `---` / `a: 2` is an empty line, `1`, an empty line, `---`, `2` in yq, and puts the separator before the second document's empty line here.
-- Any stage outside the list above (`del`, `sort_keys`, `select` after a construction it cannot see through, `$x`, `reduce`, ...) keeps the separator, whatever yq builds there.
-- yq never updates the file index it compares against (point 1), so every result from a file other than the first printed result's is separated.
-  Here that holds only for the filters of #2427's file rule above; for any other filter only a document's first result is separated: `.a, "x"` over `x: 1` and the three-document `a: 1` / `a: 5` / `a: 7` is `null`, `x`, `---`, `1`, `---`, `x`, `---`, `5`, `---`, `x`, ... in yq and `null`, `x`, `---`, `1`, `x`, `---`, `5`, `x`, ... here.
-- Under `--eval-all` the results are one list and an owned result does not say which document it came from.
-  A run that read one document prints no `---` between its results, as yq does (#8506: `.a | .[] | . + 1` over `a: [1, 2]` is `2` / `3`).
-  A run over several documents separates every pair of results, where yq separates only where the document changes (`.a | .[] | . + 1` over `a: [1, 2]` / `---` / `a: [5, 6]` is `2` / `3` / `---` / `6` / `7` in yq, and `2` / `---` / `3` / `---` / `6` / `---` / `7` here).
-
-Closing those needs per-node document provenance threaded from the evaluator to the printer, tracked on [#2427](https://github.com/rust-works/succinctly/issues/2427) as ADR-0030 P3b.
-P3a's origin already gives each of them the document and file index yq prints by: `(F) | [document_index, file_index]` matches yq for every row above, so what P3b adds is a way to hand that pair to the printer for each result.
-The rows that wait on it: a filter whose results may be built nodes (`.a, "x"`, `.a, head_comment`, `.z // "x"`, `.zz // 9`, `.z + 1`, `del(.a) | head_comment`, `.l | map(.)`, `.. | alias`, `.. | select(...)`), over one file or several, and every multi-document `--eval-all` run (`.a + 1`, `.x, .x`, `.a | .[] | . + 1`).
+- `-i` keeps the separators, a divergence (ADR-0018: matching would corrupt the file): without them yq rewrites a file of several documents as one, so `yq -i length` over three documents writes `3`, `3`, `3`, which reads back as the one string `3 3 3`, and `with_entries(.)` joins their keys into one mapping.
+  A run with `-i` (and `--eval-all -i`) separates each document's first result, as before #2427.
+- Under `--eval-all`, which reads each document through a copy with its aliases expanded, `.. | alias` visits the nodes an alias stands for as well, and each of them is separated by its own document.
+- `document_index` read after a replacement of a written document's root answers that document, where yq answers `0`: `.a = 1 | length | document_index` over `a: 1` / `---` / `a: 2` is `0` / `1` here and `0` / `0` in yq.
+  The separators of `.a = 1 | length` agree: the evaluator hands the result over with yq's origin, and only the builtin's read of it differs.
+- `--doc N`, succinctly's own flag, prints the selected document as if it were the only one, so its results are separated as before #2427.
+- A value `eval` builds from a literal keeps the document it was evaluated in, where yq's is a fresh node of document 0: `.a, eval("\"x\"")` over `a: 1` / `---` / `a: 2` is `1`, `x`, `---`, `2`, `x` here and `1`, `x`, `---`, `2`, `---`, `x` in yq.
+  Before #2427 the second `x` was not separated either; `eval` alone already differs from yq in other ways.
 
 ### Unreadable top-level string results under `-i` are quoted (or refused) — ADR-0018 rule 4(a) (#8520)
 
@@ -1457,7 +1444,6 @@ What still differs:
 
 - A `load()`ed document detaches its origin (`load("f2.yaml") | document_index` is `0` as in yq), but does not stamp the loaded file's name on its nodes (`yq -n '[load("f1.yaml") | filename]'` is `f1.yaml`, and `yq '[load("f2.yaml") | filename]' f1.yaml` is `f2.yaml`, where succinctly answers `""`).
 - A metadata assignment (`.x line_comment = filename`) is still refused with the `document_index/file_index/filename` error rather than resolved once against the first document, so a multi-file run never stamps every file with the first one's name — yq answers each file's own name there.
-- Multi-output `---` separator decisions still follow the static emitter rules rather than per-node provenance ([#2427](https://github.com/rust-works/succinctly/issues/2427)).
 
 ### `. as $x | [$x]` under `--eval-all` collects one copy per document, not one per binding (#2427)
 

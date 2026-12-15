@@ -52299,6 +52299,29 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
 ) -> QueryResult<'a, W> {
+    eval_documents_together_recording::<W, S>(expr, documents, None)
+}
+
+/// [`eval_documents_together`] that also answers each result's document and file index, as yq's
+/// printer reads them to place its `---` separators (ADR-0030 P3b, #2427): one per result, in
+/// order, for the results the answer holds (a `Partial`'s prefix included).
+///
+/// Not a supported entry point.
+#[doc(hidden)]
+pub fn eval_documents_together_with_origins<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+) -> (QueryResult<'a, W>, Vec<super::eval_generic::ResultOrigin>) {
+    let mut origins = Vec::new();
+    let result = eval_documents_together_recording::<W, S>(expr, documents, Some(&mut origins));
+    (result, origins)
+}
+
+fn eval_documents_together_recording<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    documents: &[(OwnedValue, usize, usize, bool)],
+    origins: Option<&mut Vec<super::eval_generic::ResultOrigin>>,
+) -> QueryResult<'a, W> {
     use super::eval_generic::{reindex_bridge_is_identity, NodeOrigin, YqDocument};
     let _origin_tracking = super::eval_generic::node_origin::enter_program_tracking_if::<S>(expr);
 
@@ -52349,7 +52372,7 @@ pub fn eval_documents_together<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         })
         .collect();
 
-    let result = super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs);
+    let result = super::eval_generic::eval_yq_documents_together::<S, _>(expr, &inputs, origins);
     let result = detach_from_temp_document::<_, S>(generic_to_query_result::<_, S>(result));
     // The throwaway documents are dropped on return, and a later one could be allocated where
     // one stood (#4646).

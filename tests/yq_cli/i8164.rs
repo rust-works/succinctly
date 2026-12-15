@@ -251,7 +251,7 @@ const STILL_ANSWERS: &[(&str, &str, &str)] = &[
     ("select(.z) | .b line_comment = error(\"x\") + .b", "", ""),
     (
         "select(false) | (.b line_comment = error(\"x\"), 1)",
-        "1\n---\n1\n",
+        "1\n1\n",
         "1\n",
     ),
 ];
