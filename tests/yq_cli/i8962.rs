@@ -254,9 +254,7 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         "del((.c as $v | $v.b as $w | ($w | parent)) // .a)",
         "del((.c as $v | $v.b as $w | ($w | parent(2))) // .a)",
         "del((.c as $v | $v.b as $w | ($w | parent(-1))) // .a)",
-        "del((.c as $v | $v.b as $w | ($w | parent?)) // .a)",
         "del((.c as $v | $v.b as $w | ($w | select(parent))) // .a)",
-        "del((.c as $v | $v.b as $w | ($w | select(parent)?)) // .a)",
         ".c as $v | $v.b as $w | del(($w | parent) // .a)",
         ".c as $v | $v.b as $w | del(($w | select(true) | parent) // .a)",
         "del(((.c | [1] | .[0]) as $w | ($w | parent)) // .a)",
@@ -264,7 +262,6 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         // Unadmitted `del()` fallback stages reaching `parent` / `parent(n)` / `key | parent` /
         // `select(key ...)` / `select(eval(...))`.
         "del((.c.b as $v | ($v | with_dtf(\"2006\"; parent))) // .a)",
-        "del((.c.b as $v | ($v | with_dtf(\"2006\"; parent?))) // .a)",
         "del((.c.b as $v | ($v | with_dtf(\"2006\"; key))) // .a)",
         "del((.c.b as $v | ($v | eval(\"parent\"))) // .a)",
         "del((.c.b as $v | ($v | select(eval(\"parent\")))) // .a)",
@@ -275,7 +272,7 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         "del((.c.b | key | eval(\"parent\")) // .a)",
         "del((.c.b | key | with_dtf(\"2006\"; parent)) // .a)",
         "((.c.b as $v | ($v | key | parent)) // .a) = 9",
-        "((.c.b | key | parent) // .a) = 9",
+        "((.c.b as $v | ($v | select(true) | key | parent)) // .a) = 9",
         "del((.c.b as $v | ($v | with_dtf(\"2006\"; select(parent)))) // .a)",
         "del((.c.b as $v | (select(false) | $v | with_dtf(\"2006\"; parent))) // .a)",
         ".c.b as $v | del(($v | with_dtf(\"2006\"; parent)) // .a)",
@@ -326,9 +323,12 @@ fn detached_var_and_fallback_parent_in_del_refuse_loudly_8962() -> Result<()> {
         "ObjectIntKey var parent: err={err:?}"
     );
 
-    // `--jq-extensions` fallback shapes (`def`, `if`, `try`, `first(...)`, `limit`, `label`) also
-    // refuse loudly at runtime.
+    // `--jq-extensions` fallback shapes (`def`, `if`, `try`, postfix `?`, `first(...)`, `limit`,
+    // `label`) also refuse loudly at runtime.
     for filter in [
+        "del((.c as $v | $v.b as $w | ($w | parent?)) // .a)",
+        "del((.c as $v | $v.b as $w | ($w | select(parent)?)) // .a)",
+        "del((.c.b as $v | ($v | with_dtf(\"2006\"; parent?))) // .a)",
         "def p: parent; del((.c.b as $v | ($v | select(true) | p)) // .a)",
         "def p: parent; .c.b as $v | del(($v | p) // .a)",
         "def p: parent; .c as $v | del($v.b | p)",

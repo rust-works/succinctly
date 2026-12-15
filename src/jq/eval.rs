@@ -98459,13 +98459,15 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
 
     let element = &flat[stage_index];
     // #8962 (yq mode): in `resolve_node_sink`, `Builtin::Key` falls through to value evaluation
-    // and returns empty. When a yq write or `del()` fallback pipe evaluates `key` before a later
-    // stage that may read `parent` / `parent(n)` / `eval(...)` (including through a `def` body),
-    // refuse loudly instead of silently dropping the branch at `key` and letting `//` write or
-    // delete a fallback target. Terminal `key` (`(.a as $y | .c | $y | key) = 5`,
-    // `del(.a | key | key)`) has no `parent` stage after it and stays unaffected.
+    // and returns empty. When a yq `del()` fallback pipe or variable-rooted write pipe evaluates
+    // `key` before a later stage that may read `parent` / `parent(n)` / `eval(...)` (including
+    // through a `def` body), refuse loudly instead of silently dropping the branch at `key` and
+    // letting `//` write or delete a fallback target. Terminal `key`
+    // (`(.a as $y | .c | $y | key) = 5`, `del(.a | key | key)`) has no `parent` stage after it,
+    // and non-variable `=` (`(.b | key | parent) = error("x")`, #8149) keeps its existing path.
     if S::TAG == EvalTag::Yq
-        && frame.yq_write_or_del()
+        && (frame.yq_del_refuse_parent
+            || (frame.yq_write_target.is_write() && (branch.yq_var_rooted || frame.yq_var_rooted)))
         && stage_may_emit_key_node(element)
         && flat[stage_index + 1..].iter().any(reads_parent_or_eval)
     {
