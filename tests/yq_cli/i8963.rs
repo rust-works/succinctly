@@ -605,6 +605,16 @@ fn yq_absent_as_respects_def_and_shared_lexical_barriers_8963() -> Result<()> {
         ),
         ("q: 7\nc: 2\n", "def f($v): .nope as $v | $v; f(7)", "7\n"),
         (
+            "q: 7\nc: 2\n",
+            "def f($v; $w): .nope as $v | [$v, $w]; f(7; 8)",
+            "[7,8]\n",
+        ),
+        (
+            "q: 7\nc: 2\n",
+            "def f($v): def g: .nope as $v | $v; g; f(7)",
+            "7\n",
+        ),
+        (
             "arr: [10, 20]\n",
             "[foreach .arr[] as $v (0; . + (.nope as $v | $v))]",
             "[10,30]\n",
