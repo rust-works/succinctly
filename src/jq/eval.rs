@@ -52894,7 +52894,7 @@ fn yq_resolve_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         match yq_assign_noop_check::<W, S>(path_expr, input, scalar_slice_noop, plain_assign) {
             Ok(YqAssignNoopCheck::Skip(unchanged)) => return Err(QueryResult::Owned(unchanged)),
             Ok(YqAssignNoopCheck::Continue { pristine, paths }) => {
-                Some(YqNoopResolved::Paths((pristine, paths)))
+                Some(YqNoopResolved::Paths(pristine, paths))
             }
             Ok(YqAssignNoopCheck::ContinuePrepared { pristine, seq }) => {
                 Some(YqNoopResolved::Prepared { pristine, seq })
@@ -53239,7 +53239,7 @@ enum YqAssignNoopCheck {
 }
 
 enum YqNoopResolved {
-    Paths((OwnedValue, Vec<Expr>)),
+    Paths(OwnedValue, Vec<Expr>),
     Prepared {
         pristine: OwnedValue,
         seq: YqSeqResolved,
@@ -55157,7 +55157,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 pre_vivify: None,
             }));
         }
-        Some(YqNoopResolved::Paths(pair)) => Some(pair),
+        Some(YqNoopResolved::Paths(pristine, paths)) => Some((pristine, paths)),
         None => None,
     };
     if resolved.is_none() && yq_path_needs_sequential_carry(path_expr) {
@@ -55374,7 +55374,11 @@ pub(crate) fn yq_path_needs_sequential_carry(expr: &Expr) -> bool {
             | Expr::Field(_)
             | Expr::Index { .. }
             | Expr::Slice { .. }
-            | Expr::Iterate => false,
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_)
+            | Expr::TrackedVar(_)
+            | Expr::Builtin(Builtin::Parent | Builtin::ParentN(_) | Builtin::Empty) => false,
             Expr::Paren(inner) | Expr::Optional(inner) => has_dynamic(inner),
             Expr::Pipe(stages) => stages.iter().any(has_dynamic),
             Expr::Comma(branches) => branches.iter().any(has_dynamic),
@@ -55514,6 +55518,108 @@ fn yq_is_simple_nav_or_index(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` reads ancestor/position metadata (`parent`, `parent(n)`, `path`, `key`) that
+/// cannot be evaluated on a detached subtree sliced out from under a non-empty pipe prefix (#8973).
+fn yq_expr_reads_ancestors_or_position(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Parent | Builtin::ParentN(_) | Builtin::PathNoArg | Builtin::Key
+            )
+        )
+    })
+}
+
+/// Expand a resolved path into concrete static step sequences (`Field`/`Index`) over `doc`,
+/// expanding any `Expr::Iterate` step into concrete array indices or object keys (#8973).
+/// Returns `false` if `path` contains an unexpandable step (such as `Slice`).
+fn expand_static_prefixes<S: EvalSemantics>(
+    doc: &OwnedValue,
+    path: &Expr,
+    out: &mut Vec<Vec<Expr>>,
+) -> bool {
+    fn walk<S: EvalSemantics>(
+        cur: &OwnedValue,
+        steps: &[Expr],
+        acc: &mut Vec<Expr>,
+        out: &mut Vec<Vec<Expr>>,
+    ) -> bool {
+        let Some((step, rest)) = steps.split_first() else {
+            out.push(acc.clone());
+            return true;
+        };
+        match unwrap_path_component(step).0 {
+            Expr::Identity => walk::<S>(cur, rest, acc, out),
+            Expr::Field(name) => {
+                let next = match cur {
+                    OwnedValue::Object(map) => map.get(name.as_str()).unwrap_or(NULL_VALUE),
+                    OwnedValue::Array(items) => yq_field_name_as_index::<S>(name)
+                        .and_then(|idx| array_slot(items.len(), idx))
+                        .and_then(|at| items.get(at))
+                        .unwrap_or(NULL_VALUE),
+                    _ => NULL_VALUE,
+                };
+                acc.push(step.clone());
+                let ok = walk::<S>(next, rest, acc, out);
+                acc.pop();
+                ok
+            }
+            Expr::Index { idx, key } => {
+                let next = match cur {
+                    OwnedValue::Array(items) if key.is_none() => array_slot(items.len(), *idx)
+                        .and_then(|at| items.get(at))
+                        .unwrap_or(NULL_VALUE),
+                    OwnedValue::Object(map) => {
+                        let component = index_component_value(*idx, key.as_ref());
+                        yq_scalar_text::<S>(&component)
+                            .and_then(|t| map.get(&*t))
+                            .unwrap_or(NULL_VALUE)
+                    }
+                    _ => NULL_VALUE,
+                };
+                acc.push(step.clone());
+                let ok = walk::<S>(next, rest, acc, out);
+                acc.pop();
+                ok
+            }
+            Expr::Iterate => match cur {
+                OwnedValue::Array(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        let Ok(idx) = i64::try_from(i) else {
+                            return false;
+                        };
+                        acc.push(Expr::index(idx));
+                        if !walk::<S>(item, rest, acc, out) {
+                            acc.pop();
+                            return false;
+                        }
+                        acc.pop();
+                    }
+                    true
+                }
+                OwnedValue::Object(map) => {
+                    for (k, v) in map {
+                        acc.push(Expr::Field(k.clone()));
+                        if !walk::<S>(v, rest, acc, out) {
+                            acc.pop();
+                            return false;
+                        }
+                        acc.pop();
+                    }
+                    true
+                }
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+    let mut steps = Vec::new();
+    push_path_components(&mut steps, path);
+    let mut acc = vec_with_capacity(steps.len());
+    walk::<S>(doc, &steps, &mut acc, out)
+}
+
 fn yq_vivify_sequential_paths<S: EvalSemantics>(
     doc: &mut OwnedValue,
     paths: &mut Vec<Expr>,
@@ -55536,10 +55642,10 @@ fn yq_vivify_sequential_paths<S: EvalSemantics>(
         && matches!(cfg.mode, YqSeqReread::Create)
         && int_mapping_keys::has_scope()
     {
-        for vp in alt_vivify_paths.iter() {
+        for vp in &*alt_vivify_paths {
             int_mapping_keys::note_created_int_keys(doc, &vp.path);
         }
-        for path in paths.iter() {
+        for path in &*paths {
             int_mapping_keys::note_created_int_keys(doc, path);
         }
     }
@@ -55593,23 +55699,38 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
         }
         return Ok(());
     }
+    let reads_ancestors = yq_expr_reads_ancestors_or_position(expr);
     for pfx in prefixes {
-        let sub_doc = if pfx.is_empty() {
-            &*doc
+        let resolve_at_root = !pfx.is_empty() && reads_ancestors;
+        let full_expr_owned;
+        let (target_expr, sub_doc, prepend_pfx): (&Expr, &OwnedValue, &[Expr]) = if resolve_at_root
+        {
+            full_expr_owned =
+                Expr::Pipe(vec![flatten_components(pfx.clone()), expr.clone()].into());
+            (&full_expr_owned, &*doc, &[])
+        } else if pfx.is_empty() {
+            (expr, &*doc, &[])
         } else {
-            navigate_prefix_value::<S>(doc, pfx).unwrap_or(NULL_VALUE)
+            (
+                expr,
+                navigate_prefix_value::<S>(doc, pfx).unwrap_or(NULL_VALUE),
+                pfx.as_slice(),
+            )
         };
         let mut rel_alt: Vec<YqVivifyPath> = Vec::new();
         let rel_paths = resolve_dynamic_indexes_with::<S>(
-            expr,
+            target_expr,
             sub_doc,
             false,
             cfg.write_target,
             Some(&mut rel_alt),
         )
         .map_err(|(_, esc)| YqSeqError::Escape(esc))?;
-        if rel_paths.is_empty() && rel_alt.is_empty() && !super::eval_generic::has_an_effect(expr) {
-            if let Some(pre_select) = yq_pre_select_prefix(expr) {
+        if rel_paths.is_empty()
+            && rel_alt.is_empty()
+            && !super::eval_generic::has_an_effect(target_expr)
+        {
+            if let Some(pre_select) = yq_pre_select_prefix(target_expr) {
                 let mut pre_alt: Vec<YqVivifyPath> = Vec::new();
                 // STYLE-0012: pre-select vivification is best-effort for a dropped branch; if
                 // resolving the prefix fails, the branch already resolved cleanly to zero targets.
@@ -55622,12 +55743,12 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
                 ) {
                     let mut pre_paths: Vec<Expr> = pre_rel
                         .into_iter()
-                        .map(|p| prepend_prefix_path(pfx, p))
+                        .map(|p| prepend_prefix_path(prepend_pfx, p))
                         .collect();
                     let mut pre_vivify: Vec<YqVivifyPath> = pre_alt
                         .into_iter()
                         .map(|mut vp| {
-                            vp.path = prepend_prefix_path(pfx, vp.path);
+                            vp.path = prepend_prefix_path(prepend_pfx, vp.path);
                             vp
                         })
                         .collect();
@@ -55671,17 +55792,72 @@ fn yq_resolve_sequential_leaf<S: EvalSemantics>(
         }
         let mut paths: Vec<Expr> = rel_paths
             .into_iter()
-            .map(|p| prepend_prefix_path(pfx, p))
+            .map(|p| prepend_prefix_path(prepend_pfx, p))
             .collect();
         let mut alt_vivify: Vec<YqVivifyPath> = rel_alt
             .into_iter()
             .map(|mut vp| {
-                vp.path = prepend_prefix_path(pfx, vp.path);
+                vp.path = prepend_prefix_path(prepend_pfx, vp.path);
                 vp
             })
             .collect();
         yq_vivify_sequential_paths::<S>(doc, &mut paths, &mut alt_vivify, cfg)?;
         out_paths.extend(paths);
+    }
+    Ok(())
+}
+
+/// Resolve `target[key]` (or `target[key]?` when `optional` is `true`) sequentially when `target`
+/// carries mutations across comma / `//` branches (#8973). `target` and `key` are evaluated
+/// without optional error suppression so explicit `error(...)` in `key` and out-of-range negative
+/// index errors still propagate as in yq v4.53.3.
+fn yq_resolve_sequential_index_expr<S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    optional: bool,
+    doc: &mut OwnedValue,
+    prefixes: &[Vec<Expr>],
+    cfg: YqSeqResolveCfg,
+    out_paths: &mut Vec<Expr>,
+) -> Result<(), YqSeqError> {
+    let mut mid_paths = Vec::new();
+    yq_resolve_sequential_expr::<S>(target, doc, prefixes, cfg, &mut mid_paths)?;
+    if mid_paths.is_empty() {
+        return Ok(());
+    }
+    let closed_key = if key.is_yq_wildcard_key() {
+        key.clone()
+    } else {
+        let key_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+            &*doc
+        } else {
+            navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+        };
+        let (key_vals, escape) = {
+            let _ro = yq_read_only_context::enter();
+            eval_owned_multi_keep_partial::<S>(key, key_input)
+        };
+        if let Some(esc) = escape {
+            return Err(YqSeqError::Escape(esc));
+        }
+        match key_vals.len() {
+            0 => Expr::Builtin(Builtin::Empty),
+            1 => owned_to_expr(&key_vals[0]),
+            _ => Expr::Comma(key_vals.iter().map(owned_to_expr).collect()),
+        }
+    };
+    let root_prefix = [Vec::new()];
+    for mp in mid_paths {
+        let indexed = Expr::IndexExpr {
+            target: Box::new(mp),
+            key: Box::new(closed_key.clone()),
+        };
+        let indexed = if optional {
+            Expr::Optional(Box::new(indexed))
+        } else {
+            indexed
+        };
+        yq_resolve_sequential_leaf::<S>(&indexed, doc, &root_prefix, cfg, out_paths)?;
     }
     Ok(())
 }
@@ -55700,13 +55876,16 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
     }
     match expr {
         Expr::Paren(inner) => yq_resolve_sequential_expr::<S>(inner, doc, prefixes, cfg, out_paths),
-        Expr::Optional(inner) => {
-            match yq_resolve_sequential_expr::<S>(inner, doc, prefixes, cfg, out_paths) {
+        Expr::Optional(inner) => match inner.as_ref() {
+            Expr::IndexExpr { target, key } => yq_resolve_sequential_index_expr::<S>(
+                target, key, true, doc, prefixes, cfg, out_paths,
+            ),
+            _ => match yq_resolve_sequential_expr::<S>(inner, doc, prefixes, cfg, out_paths) {
                 Ok(()) => Ok(()),
-                Err(YqSeqError::Escape(EvalEscape::Error(_))) => Ok(()),
+                Err(YqSeqError::Escape(EvalEscape::Error(e))) if !e.is_uncatchable() => Ok(()),
                 Err(other) => Err(other),
-            }
-        }
+            },
+        },
         Expr::Comma(branches) => {
             for branch in branches {
                 yq_resolve_sequential_expr::<S>(branch, doc, prefixes, cfg, out_paths)?;
@@ -55720,7 +55899,27 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
             let mut left_paths = Vec::new();
             yq_resolve_sequential_expr::<S>(left, doc, prefixes, cfg, &mut left_paths)?;
             if left_paths.is_empty() {
-                return yq_resolve_sequential_expr::<S>(right, doc, prefixes, cfg, out_paths);
+                // Distinguish zero-output `left` (`select(false)`) from a non-path/untracked
+                // value (`1`, `$y.x`): a truthy non-path value suppresses `right` as in yq.
+                let falsy_runs = if super::eval_generic::has_an_effect(left) {
+                    1
+                } else {
+                    let left_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+                        &*doc
+                    } else {
+                        navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+                    };
+                    let (vals, _) = eval_owned_multi_keep_partial::<S>(left, left_input);
+                    if vals.is_empty() {
+                        1
+                    } else {
+                        vals.iter().filter(|v| !v.is_truthy()).count()
+                    }
+                };
+                for _ in 0..falsy_runs {
+                    yq_resolve_sequential_expr::<S>(right, doc, prefixes, cfg, out_paths)?;
+                }
+                return Ok(());
             }
             for lpath in left_paths {
                 if yq_path_value_is_truthy::<S>(doc, &lpath) {
@@ -55729,7 +55928,22 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
                     let mut right_paths = Vec::new();
                     yq_resolve_sequential_expr::<S>(right, doc, prefixes, cfg, &mut right_paths)?;
                     if right_paths.is_empty() {
-                        out_paths.push(lpath);
+                        // Keep `lpath` only when `right` yielded zero nodes (`select(false)`),
+                        // never when `right` yielded an untracked/`yq_var_noop` value (`1`, `$y.b`).
+                        let right_yielded = if super::eval_generic::has_an_effect(right) {
+                            false
+                        } else {
+                            let right_input = if prefixes.is_empty() || prefixes[0].is_empty() {
+                                &*doc
+                            } else {
+                                navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
+                            };
+                            let (vals, _) = eval_owned_multi_keep_partial::<S>(right, right_input);
+                            !vals.is_empty()
+                        };
+                        if !right_yielded {
+                            out_paths.push(lpath);
+                        }
                     } else {
                         out_paths.extend(right_paths);
                     }
@@ -55763,22 +55977,17 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
                 let tail_expr =
                     flatten_components(flat[split..].iter().copied().cloned().collect());
                 let mut next_prefixes: Vec<Vec<Expr>> = vec_with_capacity(head_paths.len());
-                let mut all_static = true;
+                let mut all_expanded = true;
                 for hp in &head_paths {
-                    let mut steps = Vec::new();
-                    push_path_components(&mut steps, hp);
-                    if !steps.iter().all(|s| {
-                        matches!(
-                            unwrap_path_component(s).0,
-                            Expr::Identity | Expr::Field(_) | Expr::Index { .. }
-                        )
-                    }) {
-                        all_static = false;
+                    if !expand_static_prefixes::<S>(doc, hp, &mut next_prefixes) {
+                        all_expanded = false;
                         break;
                     }
-                    next_prefixes.push(steps);
                 }
-                if all_static {
+                if all_expanded {
+                    if next_prefixes.is_empty() {
+                        return Ok(());
+                    }
                     yq_resolve_sequential_expr::<S>(&tail_expr, doc, &next_prefixes, cfg, out_paths)
                 } else {
                     let root_prefix = [Vec::new()];
@@ -55805,21 +56014,13 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
                 let tail_expr = flatten_components(flat[1..].iter().copied().cloned().collect());
                 let root_prefix = [Vec::new()];
                 for mp in mid_paths {
-                    let mut steps = Vec::new();
-                    push_path_components(&mut steps, &mp);
-                    if steps.iter().all(|s| {
-                        matches!(
-                            unwrap_path_component(s).0,
-                            Expr::Identity | Expr::Field(_) | Expr::Index { .. }
-                        )
-                    }) {
-                        yq_resolve_sequential_expr::<S>(
-                            &tail_expr,
-                            doc,
-                            core::slice::from_ref(&steps),
-                            cfg,
-                            out_paths,
-                        )?;
+                    let mut expanded: Vec<Vec<Expr>> = Vec::new();
+                    if expand_static_prefixes::<S>(doc, &mp, &mut expanded) {
+                        if !expanded.is_empty() {
+                            yq_resolve_sequential_expr::<S>(
+                                &tail_expr, doc, &expanded, cfg, out_paths,
+                            )?;
+                        }
                     } else {
                         let combined = Expr::Pipe(vec![mp, tail_expr.clone()].into());
                         yq_resolve_sequential_leaf::<S>(
@@ -55835,41 +56036,7 @@ fn yq_resolve_sequential_expr<S: EvalSemantics>(
             }
         }
         Expr::IndexExpr { target, key } => {
-            let mut mid_paths = Vec::new();
-            yq_resolve_sequential_expr::<S>(target, doc, prefixes, cfg, &mut mid_paths)?;
-            if mid_paths.is_empty() {
-                return Ok(());
-            }
-            let closed_key = if key.is_yq_wildcard_key() {
-                (**key).clone()
-            } else {
-                let key_input = if prefixes.is_empty() || prefixes[0].is_empty() {
-                    &*doc
-                } else {
-                    navigate_prefix_value::<S>(doc, &prefixes[0]).unwrap_or(NULL_VALUE)
-                };
-                let (key_vals, escape) = {
-                    let _ro = yq_read_only_context::enter();
-                    eval_owned_multi_keep_partial::<S>(key, key_input)
-                };
-                if let Some(esc) = escape {
-                    return Err(YqSeqError::Escape(esc));
-                }
-                match key_vals.len() {
-                    0 => Expr::Builtin(Builtin::Empty),
-                    1 => owned_to_expr(&key_vals[0]),
-                    _ => Expr::Comma(key_vals.iter().map(owned_to_expr).collect()),
-                }
-            };
-            let root_prefix = [Vec::new()];
-            for mp in mid_paths {
-                let indexed = Expr::IndexExpr {
-                    target: Box::new(mp),
-                    key: Box::new(closed_key.clone()),
-                };
-                yq_resolve_sequential_leaf::<S>(&indexed, doc, &root_prefix, cfg, out_paths)?;
-            }
-            Ok(())
+            yq_resolve_sequential_index_expr::<S>(target, key, false, doc, prefixes, cfg, out_paths)
         }
         Expr::As {
             expr: bind_expr,

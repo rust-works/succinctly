@@ -155,16 +155,38 @@ fn comma_assign_carries_branch_creations_8973() -> Result<()> {
         ],
     )?;
 
-    // LHS errors still run before RHS.
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        "(.zz[(.zz|length)], .zz[error(\"lhs2\")]) = error(\"rhs\")",
-        "a: 1\n",
-        &["-o=json", "-I=0"],
-    )?;
-    assert_eq!(
-        (stdout.as_str(), stderr.as_str(), code),
-        ("", "Error: lhs2\n", 1)
-    );
+    // LHS errors still run before RHS, and postfix `?` on an indexed comma never swallows
+    // explicit `error(...)` in the key or out-of-range negative indices.
+    for (filter, want_err) in [
+        (
+            "(.zz[(.zz|length)], .zz[error(\"lhs2\")]) = error(\"rhs\")",
+            "Error: lhs2\n",
+        ),
+        (
+            "(.zz[(.zz|length)], .zz[(.zz|length)])[error(\"e\")]? = 1",
+            "Error: e\n",
+        ),
+        (
+            "(.zz[(.zz|length)], .zz[(.zz|length)])[error(\"e\")]? |= 1",
+            "Error: e\n",
+        ),
+        (
+            "(.zz[(.zz|length)], .zz[(.zz|length)])[-5]? = 1",
+            "Error: index [-5] out of range, array size is 0\n",
+        ),
+        (
+            "(.zz[(.zz|length)], .zz[(.zz|length)])[-5]? |= 1",
+            "Error: index [-5] out of range, array size is 0\n",
+        ),
+    ] {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, "a: 1\n", &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("", want_err, 1),
+            "{filter}"
+        );
+    }
 
     // Existing sequences, empty sequences, root sequences, and `null` root.
     check(
@@ -500,6 +522,39 @@ fn comma_cross_field_pipe_select_alt_and_as_8973() -> Result<()> {
                 "((.a, .b) // .zz[(.zz|length)]) = 1",
                 "{\"a\":1,\"b\":null,\"zz\":[null,1]}\n",
             ),
+            // Non-path / literal `//` right-hand sides and `parent` across pipe-comma boundaries.
+            ("(.m1 // 1) = 5", "{\"a\":1,\"m1\":null}\n"),
+            ("(.m1 // \"x\") |= 5", "{\"a\":1,\"m1\":null}\n"),
+            (
+                "(.zz[(.zz|length)] // 1) = 5",
+                "{\"a\":1,\"zz\":[null,null]}\n",
+            ),
+            (
+                "(.zz[(.zz|length)] // 1) |= 5",
+                "{\"a\":1,\"zz\":[null]}\n",
+            ),
+            (
+                "(.zz[(.zz|length)] // select(false)) = 5",
+                "{\"a\":1,\"zz\":[null,5]}\n",
+            ),
+            (
+                "(.zz[(.zz|length)] // select(false)) |= 5",
+                "{\"a\":1,\"zz\":[5]}\n",
+            ),
+            (
+                "((.zz[(.zz|length)], .zz[(.zz|length)]) | parent) = 9",
+                "{\"a\":1,\"zz\":9}\n",
+            ),
+            (
+                "((.zz[(.zz|length)], .zz[(.zz|length)]) | parent) |= 9",
+                "{\"a\":1,\"zz\":9}\n",
+            ),
+            ("(.c | (.b, parent)) = 5", "5\n"),
+            ("(.c | (.zz[(.zz|length)], parent)) = 9", "9\n"),
+            (
+                "(.p[] | (.zz[(.zz|length)], .zz[(.zz|length)])) = 9",
+                "{\"a\":1,\"p\":[]}\n",
+            ),
             // Variable binding inside comma branches.
             (
                 "(((.zz|length) as $n | .zz[$n]), ((.zz|length) as $m | .zz[$m])) = 1",
@@ -542,6 +597,67 @@ fn comma_cross_field_pipe_select_alt_and_as_8973() -> Result<()> {
             (
                 "(.p | (.zz[(.zz|length)], .zz[(.zz|length)])) |= 9",
                 "{\"p\":{\"zz\":[10,9,9]}}\n",
+            ),
+        ],
+    )?;
+    check(
+        "a: {x: 1}\n",
+        &[
+            (
+                ".a as $y | ($y.x // .zz[(.zz|length)]) = 9",
+                "{\"a\":{\"x\":1}}\n",
+            ),
+            (
+                ".a as $y | ($y.x // .zz[(.zz|length)]) |= 9",
+                "{\"a\":{\"x\":1}}\n",
+            ),
+            (
+                ".a as $y | ($y.missing // .zz[(.zz|length)]) = 9",
+                "{\"a\":{\"x\":1},\"zz\":[null,9]}\n",
+            ),
+            (
+                ".a as $y | ($y.missing // .zz[(.zz|length)]) |= 9",
+                "{\"a\":{\"x\":1},\"zz\":[9]}\n",
+            ),
+            ("(1 // .zz[(.zz|length)]) = 9", "{\"a\":{\"x\":1}}\n"),
+            ("(1 // .zz[(.zz|length)]) |= 9", "{\"a\":{\"x\":1}}\n"),
+            (
+                "(false // .zz[(.zz|length)]) = 9",
+                "{\"a\":{\"x\":1},\"zz\":[null,9]}\n",
+            ),
+            (
+                "(null // .zz[(.zz|length)]) = 9",
+                "{\"a\":{\"x\":1},\"zz\":[null,9]}\n",
+            ),
+            (
+                ".a as $y | ((.missing // $y.b) = 5)",
+                "{\"a\":{\"x\":1},\"missing\":null}\n",
+            ),
+        ],
+    )?;
+    check(
+        "p: [{zz: [1]}, {zz: [1, 2]}]\n",
+        &[
+            (
+                "(.p[] | (.zz[(.zz|length)], .zz[(.zz|length)])) = 9",
+                "{\"p\":[{\"zz\":[1,null,null,9,9]},{\"zz\":[1,2,null,9,9]}]}\n",
+            ),
+            (
+                "(.p[] | (.zz[(.zz|length)], .zz[(.zz|length)])) |= 9",
+                "{\"p\":[{\"zz\":[1,9,9]},{\"zz\":[1,9,9]}]}\n",
+            ),
+        ],
+    )?;
+    check(
+        "p: {a: {zz: [1]}, b: {zz: [1, 2]}}\n",
+        &[
+            (
+                "(.p[] | (.zz[(.zz|length)], .zz[(.zz|length)])) = 9",
+                "{\"p\":{\"a\":{\"zz\":[1,null,null,9,9]},\"b\":{\"zz\":[1,2,null,9,9]}}}\n",
+            ),
+            (
+                "(.p[] | (.zz[(.zz|length)], .zz[(.zz|length)])) |= 9",
+                "{\"p\":{\"a\":{\"zz\":[1,9,9]},\"b\":{\"zz\":[1,9,9]}}}\n",
             ),
         ],
     )?;
@@ -711,6 +827,16 @@ fn comma_assign_eval_all_8973() -> Result<()> {
             "a: 1\n---\na: 2\n",
             "(.zz[(.zz|length)], (.zz[(.zz|length)] // .other)) |= 1",
             "{\"a\":1,\"zz\":[1,null],\"other\":1}\n{\"a\":2,\"zz\":[1,null],\"other\":1}\n",
+        ),
+        (
+            "a: 1\n---\na: 2\n",
+            "(.zz[(.zz|length)]?, .zz[(.zz|length)]) = 1",
+            "{\"a\":1,\"zz\":[null,null,1,1]}\n{\"a\":2,\"zz\":[null,null,1,1]}\n",
+        ),
+        (
+            "a: 1\n---\na: 2\n",
+            "((.zz[(.zz|length)]?, .zz[(.zz|length)]), .zz[(.zz|length)]) = 1",
+            "{\"a\":1,\"zz\":[null,null,null,1,1,1]}\n{\"a\":2,\"zz\":[null,null,null,1,1,1]}\n",
         ),
     ] {
         let mut file = NamedTempFile::new()?;

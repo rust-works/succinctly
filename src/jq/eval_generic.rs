@@ -36432,7 +36432,7 @@ fn yq_reread_list_assign_keys<S: EvalSemantics, V: DocumentValue>(
         let mut out = collect_yq_context::<S, V>(
             core::slice::from_ref(&creating),
             core::slice::from_ref(&alone),
-            optional,
+            false,
             cur,
         )
         .ok()?;
@@ -36860,7 +36860,6 @@ fn eval_yq_first_key_context<S: EvalSemantics, V: DocumentValue>(
 fn vivify_yq_list_branch<S: EvalSemantics, V: DocumentValue>(
     branch: &Expr,
     context: &mut Cow<'_, [YqContextItem<V>]>,
-    optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
 ) {
     if has_an_effect(branch) {
@@ -36871,7 +36870,7 @@ fn vivify_yq_list_branch<S: EvalSemantics, V: DocumentValue>(
         filter: Box::new(Expr::Identity),
     };
     let mut updated: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
-    for item in context.iter() {
+    for item in &**context {
         let alone = YqContextItem::new(
             item.node.clone(),
             YqContextTag {
@@ -36882,11 +36881,13 @@ fn vivify_yq_list_branch<S: EvalSemantics, V: DocumentValue>(
             },
         );
         // STYLE-0012: any failure leaves `context` unchanged so the write stage raises the exact
-        // error per document rather than swallowing it during key pre-resolution.
+        // error per document rather than swallowing it during key pre-resolution. Pass `false` for
+        // `optional` because `eval_single` enforces that `optional == true` never reaches
+        // `Expr::Update` (#2368).
         let Ok(mut out) = collect_yq_context::<S, V>(
             core::slice::from_ref(&creating),
             core::slice::from_ref(&alone),
-            optional,
+            false,
             cur,
         ) else {
             return;
@@ -36943,7 +36944,7 @@ fn resolve_yq_list_keys_mut<S: EvalSemantics, V: DocumentValue>(
                 }
                 let resolved = Expr::Comma(out);
                 if vivify_leaf {
-                    vivify_yq_list_branch::<S, V>(&resolved, context, mode.optional, cur);
+                    vivify_yq_list_branch::<S, V>(&resolved, context, cur);
                 }
                 return Ok(resolved);
             }
@@ -37081,7 +37082,7 @@ fn resolve_yq_list_keys_mut<S: EvalSemantics, V: DocumentValue>(
                 leaf => leaf.clone(),
             };
             if vivify_leaf {
-                vivify_yq_list_branch::<S, V>(&resolved, context, mode.optional, cur);
+                vivify_yq_list_branch::<S, V>(&resolved, context, cur);
             }
             Ok(resolved)
         }
