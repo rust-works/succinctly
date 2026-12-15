@@ -11948,7 +11948,8 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         } else {
             0
         };
-        let ranges = &ranges[ranges.partition_point(|&(start, _)| (start as usize) < head_start)..];
+        let skip = ranges.partition_point(|&(start, _)| (start as usize) < head_start);
+        let ranges = &ranges[skip..];
         if in_header {
             if let Some(lines) = header_head_lines(
                 &self.text[head_start..header_end],
@@ -11962,7 +11963,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
             self.text,
             ranges,
             self.index.after_bom(),
-            self.index.head_comment_glue_at(self.bp_pos),
+            self.index
+                .head_comment_glue_at(self.bp_pos)
+                .and_then(|g| g.checked_sub(skip)),
         );
         // #4093: the blank lines between the block and a node at column 0 are kept by
         // yq (an indented node drops them, and so does a block that itself follows a
@@ -14291,7 +14294,7 @@ fn head_comment_lines_with_blanks(
     cut_at_marker: bool,
     glue_at: Option<usize>,
 ) -> Vec<String> {
-    let mut out = Vec::with_capacity(ranges.len());
+    let mut out: Vec<String> = Vec::with_capacity(ranges.len());
     let mut prev_end: Option<usize> = None;
     for (idx, &(start, end)) in ranges.iter().enumerate() {
         let (start, end) = (start as usize, end as usize);

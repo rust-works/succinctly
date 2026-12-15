@@ -1708,7 +1708,6 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     && self.documents_started == 1
                     && !self.saw_head_foot_node
                     && bp == root
-                    && !self.pending_head_lines.is_empty()
                     && !self.first_document_marker_leads();
                 let head = &mut self.comments.entry(bp).or_default().head;
                 if glue_root_head && !head.is_empty() {
