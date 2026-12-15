@@ -32919,7 +32919,7 @@ fn yq_scope_stage(stage: &Expr, together: bool, several: bool) -> Option<(&Expr,
     let owned = if together || several {
         let mut flat: Vec<Expr> = Vec::new();
         yq_flatten_pipe_stages(core::slice::from_ref(&**body), &mut flat);
-        yq_list_stage_over(&flat, together, if several { 2 } else { 1 }, false, false).is_some()
+        yq_list_stage_over(&flat, together, if several { 2 } else { 1 }, false).is_some()
     } else {
         yq_pipe_has_list_stage(core::slice::from_ref(&**body), true)
     };
@@ -33121,11 +33121,33 @@ fn run_yq_stages_owned_with_id<S: EvalSemantics, V: DocumentValue>(
     )
 }
 
+/// Whether `expr` can be evaluated as an operand of a yq `//` stage inside
+/// [`collect_yq_context_positioned`] without losing node positions (#4931): every path-bearing
+/// output comes from position-stepped stages (navigation, `select`, `//`, pipes, commas), and
+/// any non-navigational output is a fresh literal that stands at no position in yq.
+fn yq_alt_operand_steps_position(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Literal(_) => true,
+        Expr::Pipe(stages) => stages.iter().all(yq_alt_operand_steps_position),
+        Expr::Comma(branches) => branches.iter().all(yq_alt_operand_steps_position),
+        Expr::Alternative(left, right) => {
+            yq_alt_operand_steps_position(left) && yq_alt_operand_steps_position(right)
+        }
+        other => yq_stage_steps_position(other),
+    }
+}
+
 /// Whether `stage` can be stepped directly on [`PathContextPos`] entries inside the yq
-/// context-list walk (#8460): any navigational stage or a `select(cond)` filter.
+/// context-list walk (#8460, #4931): any navigational stage, a `select(cond)` filter, or an
+/// `Alternative` (`//`) stage whose operands satisfy [`yq_alt_operand_steps_position`].
 fn yq_stage_steps_position(stage: &Expr) -> bool {
     path_context_is_navigational(stage)
         || matches!(unwrap_paren(stage), Expr::Builtin(Builtin::Select(_)))
+        || matches!(
+            unwrap_paren(stage),
+            Expr::Alternative(left, right)
+                if yq_alt_operand_steps_position(left) && yq_alt_operand_steps_position(right)
+        )
 }
 
 /// Convert a [`YqContextItem`] into a [`PathContextPos`] for positional stepping inside the yq
@@ -33178,12 +33200,82 @@ fn yq_context_item_to_pos<S: EvalSemantics, V: DocumentValue>(
     }
 }
 
-/// Step `inputs` through position-preserving `stages` (navigation and `select(...)`) while
-/// retaining each output's [`PathContextPos`] in [`YqContextNode::Positioned`] (#8460).
+/// Step a per-item yq `left // right` stage over `current` while preserving each output's walked
+/// [`PathContextPos`] (#4931): truthy left outputs keep their position, falsy ones (including
+/// absent positions) fall back to `right` evaluated over the input item (or stay when `right`
+/// yields nothing), and an empty left evaluates `right` once.
+fn step_yq_alternative_positioned<S: EvalSemantics, V: DocumentValue>(
+    left: &Expr,
+    right: &Expr,
+    current: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    keep_positions: KeepPositions,
+) -> Result<Vec<YqContextItem<V>>, Control> {
+    let mut flat_left: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(left), &mut flat_left);
+    let mut flat_right: Vec<Expr> = Vec::new();
+    super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(right), &mut flat_right);
+    let mut next: Vec<YqContextItem<V>> = Vec::new();
+    for item in current {
+        let single = core::slice::from_ref(item);
+        let lefts = collect_yq_context_with_positions::<S, V>(
+            &flat_left,
+            single,
+            optional,
+            cur,
+            keep_positions,
+        )?;
+        if lefts.is_empty() {
+            let rights = collect_yq_context_with_positions::<S, V>(
+                &flat_right,
+                single,
+                optional,
+                cur,
+                keep_positions,
+            )?;
+            for mut r in rights {
+                r.tag.together = false;
+                next.push(r);
+            }
+            continue;
+        }
+        for mut left_item in lefts {
+            if generic_item_is_truthy::<V>(&left_item.to_generic_item()) {
+                left_item.tag.together = false;
+                next.push(left_item);
+                continue;
+            }
+            let rights = collect_yq_context_with_positions::<S, V>(
+                &flat_right,
+                single,
+                optional,
+                cur,
+                keep_positions,
+            )?;
+            if rights.is_empty() {
+                left_item.tag.together = false;
+                next.push(left_item);
+            } else {
+                for mut r in rights {
+                    r.tag.together = false;
+                    next.push(r);
+                }
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// Step `inputs` through position-preserving `stages` (navigation, `select(...)`, and
+/// position-preserving `//`) while retaining each output's [`PathContextPos`] in
+/// [`YqContextNode::Positioned`] (#8460, #4931).
 fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
     stages: &[Expr],
     inputs: &[YqContextItem<V>],
     optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+    keep_positions: KeepPositions,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
     let mut current = inputs.to_vec();
     let mut i = 0;
@@ -33240,9 +33332,21 @@ fn collect_yq_context_positioned<S: EvalSemantics, V: DocumentValue>(
             i = nav_end;
             continue;
         }
+        if let Expr::Alternative(left, right) = unwrap_paren(&stages[i]) {
+            current = step_yq_alternative_positioned::<S, V>(
+                left,
+                right,
+                &current,
+                optional,
+                cur,
+                keep_positions,
+            )?;
+            i += 1;
+            continue;
+        }
         let Expr::Builtin(Builtin::Select(cond)) = unwrap_paren(&stages[i]) else {
             unreachable!("collect_yq_context_positioned runs only yq_stage_steps_position stages")
-            // patchcov: coverage tolerate-line reason="unreachable: collect_yq_context_positioned is only called when every stage satisfies yq_stage_steps_position (navigational or select) (#8460)"
+            // patchcov: coverage tolerate-line reason="unreachable: collect_yq_context_positioned is only called when every stage satisfies yq_stage_steps_position (navigational, select, or position-preserving alternative) (#8460, #4931)"
         };
         let mut flat_cond: Vec<Expr> = Vec::new();
         super::eval::yq_flatten_keeping_dotless(core::slice::from_ref(&**cond), &mut flat_cond);
@@ -33481,13 +33585,7 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
         let has_owned_with_id = inputs
             .iter()
             .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)));
-        match yq_list_stage_over(
-            stages,
-            together,
-            inputs.len(),
-            documents,
-            has_positioned || has_owned_with_id,
-        ) {
+        match yq_list_stage_over(stages, together, inputs.len(), documents) {
             None => {
                 // Find the longest trailing run of position-steppable stages; a built-value
                 // prefix before a slice (e.g. `[1, 2, 3] | .[1:][] | (., parent)`) runs
@@ -33508,11 +33606,23 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                                 && owned_identity_pipe_supported(tail))))
                 {
                     if tail_start == 0 {
-                        return collect_yq_context_positioned::<S, V>(tail, inputs, optional);
+                        return collect_yq_context_positioned::<S, V>(
+                            tail,
+                            inputs,
+                            optional,
+                            cur,
+                            keep_positions,
+                        );
                     }
                     let mid =
                         collect_yq_context::<S, V>(&stages[..tail_start], inputs, optional, cur)?;
-                    return collect_yq_context_positioned::<S, V>(tail, &mid, optional);
+                    return collect_yq_context_positioned::<S, V>(
+                        tail,
+                        &mid,
+                        optional,
+                        cur,
+                        keep_positions,
+                    );
                 }
             }
             Some((at, YqListStage::Union)) => {
@@ -33551,11 +33661,16 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     keep_positions,
                 );
             }
-            Some((at, _)) if stages[at + 1..].iter().any(stage_builds_a_slice) => {
+            Some((at, _))
+                if stages[at + 1..].iter().any(stage_builds_a_slice)
+                    || (keep_positions == KeepPositions::SlicesAndAbsent
+                        && head_can_yield_absent(&stages[at + 1..])) =>
+            {
                 // Non-union list stage (`Collect`, `Binary`, `Alternative`, `Boolean`, `Fold`,
-                // `Scope`, ...) followed by a slice-bearing suffix (e.g. `([1, 2, 3] | .[1:][],
-                // .b[2:][]) | parent` under `--eval-all`): run up through `at` via the context
-                // list walk, then continue collecting with `keep_positions` (#8460).
+                // `Scope`, ...) followed by a slice-bearing or absent-capable suffix (e.g.
+                // `([1, 2, 3] | .[1:][], .b[2:][]) | parent` or `((.a, .b) // .d) | .c | (key,
+                // path)` under `--eval-all`): run up through `at` via the context list walk, then
+                // continue collecting with `keep_positions` (#8460, #4931).
                 let mid = collect_yq_context::<S, V>(&stages[..=at], inputs, optional, cur)?;
                 return collect_yq_context_with_positions::<S, V>(
                     &stages[at + 1..],
@@ -33578,7 +33693,7 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     {
         let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
         let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-        if yq_list_stage_over(stages, together, inputs.len(), documents, true).is_none() {
+        if yq_list_stage_over(stages, together, inputs.len(), documents).is_none() {
             return collect_yq_context_owned_with_id::<S, V>(
                 stages,
                 inputs,
@@ -34064,34 +34179,24 @@ fn assign_rhs_ignores_the_list(value: &Expr) -> bool {
 /// way in; it is dropped at the first stage that builds a new node, so
 /// `.a | [.]` is per document where `[.]` is one array.
 ///
-/// The one declining case is an **absent** position: a navigational prefix
-/// that can land on a missing key (`.a.x`) followed by something that reads
-/// path context. Spine 2416's cursor walk and its absent sibling answer those
-/// exactly -- `.a.x | (key, path)` is `"x"`, `["a","x"]` on yq v4.53.3, and
-/// `"x"` is a key no node in the document has -- and a [`YqContextItem`] has
-/// no way to carry an absent position, only a cursor or a value. So the walk
-/// keeps them, and the answer is unchanged from before #2451.
-///
-/// That costs branch-major ordering only where a *missing-key-capable* stage
-/// sits between the multiplicity and the union, since the declining shapes
-/// are otherwise single-position: `head_can_yield_absent` is already `false`
-/// for `.a[]`/`.d[]` (iterating an absent node yields nothing) and for an
-/// empty prefix, which is every multi-element shape the sweep exercises.
+/// The one declining case is a non-position-steppable prefix that can land on an **absent**
+/// position followed by a stage that reads path context: navigational, `select`, and
+/// position-preserving `//` prefixes before a union or `with_dtf` scope are carried as
+/// [`YqContextNode::Positioned`] entries (#8460, #4931), while other absent-capable prefixes stay
+/// on the owned-identity / absent routes.
 fn yq_list_stage(stages: &[Expr], together: bool) -> Option<(usize, YqListStage<'_>)> {
-    yq_list_stage_over(stages, together, 1, false, false)
+    yq_list_stage_over(stages, together, 1, false)
 }
 
 /// [`yq_list_stage`] over a list that may be empty: `entries` is how many entries the list holds (a
 /// list that holds a node is the one an [`YqListStage::Error`] is picked over, and one that holds
-/// several the one an [`YqListStage::Update`] is), `documents` whether it holds a document
-/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over, and
-/// `has_positioned` whether `inputs` already holds [`YqContextNode::Positioned`] entries (#8460).
+/// several the one an [`YqListStage::Update`] is), and `documents` whether it holds a document
+/// `--eval-all` read, the one list a [`YqListStage::MetaEmpty`] is picked over.
 fn yq_list_stage_over(
     stages: &[Expr],
     together: bool,
     entries: usize,
     documents: bool,
-    has_positioned: bool,
 ) -> Option<(usize, YqListStage<'_>)> {
     let errors = entries > 0;
     let several = entries > 1;
@@ -34266,7 +34371,6 @@ fn yq_list_stage_over(
             YqListStage::BoundVar | YqListStage::AsTogether | YqListStage::IndexKeys
         )
         && !(matches!(kind, YqListStage::Union | YqListStage::Scope(..))
-            && (has_positioned || stages[..at].iter().any(stage_builds_a_slice))
             && stages[..at].iter().all(yq_stage_steps_position))
     {
         return None;
@@ -34334,16 +34438,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
     let together = !inputs.is_empty() && inputs.iter().all(|item| item.tag.together);
     // #8164: `--eval-all`'s documents carry where they were read from; nothing else here does.
     let documents = inputs.iter().any(|item| item.tag.origin.is_some());
-    let has_owned_with_id = inputs
-        .iter()
-        .any(|item| matches!(item.node, YqContextNode::OwnedWithId(_)));
-    let has_positioned = has_owned_with_id
-        || inputs
-            .iter()
-            .any(|item| matches!(item.node, YqContextNode::Positioned(_)));
-    let Some((at, kind)) =
-        yq_list_stage_over(stages, together, inputs.len(), documents, has_positioned)
-    else {
+    let Some((at, kind)) = yq_list_stage_over(stages, together, inputs.len(), documents) else {
         // No stage left for the walk -- or one it declines (see
         // [`yq_list_stage`]) -- so back to the ordinary per-value pipe, which
         // is both lazy and identical to yq for every other operator: they all
@@ -34482,7 +34577,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         let keep_prefix_positions = if stages[at..].iter().any(needs_path_context)
             || matches!(kind, YqListStage::Scope(_, body) if needs_path_context(body))
         {
-            if has_owned_with_id && head_can_yield_absent(&stages[..at]) {
+            if head_can_yield_absent(&stages[..at]) {
                 KeepPositions::SlicesAndAbsent
             } else {
                 KeepPositions::Slices
@@ -34565,7 +34660,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             // #8245: which branches' values stand at the node they were made from.
             let placed = yq_union_placed_leaves(stages, at);
             let keep_branch_positions = if rest.iter().any(needs_path_context) {
-                KeepPositions::Slices
+                KeepPositions::SlicesAndAbsent
             } else {
                 KeepPositions::None
             };
@@ -34631,7 +34726,18 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             Err(flow) => return flow,
         },
         YqListStage::Alternative => {
-            match alternative_together::<S, V>(&stages[at], &context, optional, cur) {
+            let keep_alt_positions = if rest.iter().any(needs_path_context) {
+                KeepPositions::SlicesAndAbsent
+            } else {
+                KeepPositions::None
+            };
+            match alternative_together::<S, V>(
+                &stages[at],
+                &context,
+                optional,
+                cur,
+                keep_alt_positions,
+            ) {
                 Ok(items) => items,
                 Err(flow) => return flow,
             }
@@ -35942,6 +36048,7 @@ fn alternative_together<S: EvalSemantics, V: DocumentValue>(
     context: &[YqContextItem<V>],
     optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
+    keep_positions: KeepPositions,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let Expr::Alternative(left, right) = unwrap_paren(stage) else {
         // `yq_list_stage` matched exactly this to pick `at`.
@@ -35949,7 +36056,12 @@ fn alternative_together<S: EvalSemantics, V: DocumentValue>(
         unreachable!("yq_list_stage selects only an Alternative as an alternative stage")
         // patchcov: coverage end
     };
-    let over = |operand: &Expr| read_operand_over_list::<S, V>(operand, context, optional, cur);
+    let over = |operand: &Expr| {
+        let mut flat: Vec<Expr> = Vec::new();
+        yq_flatten_pipe_stages(core::slice::from_ref(operand), &mut flat);
+        collect_yq_context_with_positions::<S, V>(&flat, context, optional, cur, keep_positions)
+            .map_err(Flow::Escaped)
+    };
     let lefts = over(left)?;
     if lefts.is_empty() {
         return over(right);
