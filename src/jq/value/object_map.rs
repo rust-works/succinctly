@@ -84,6 +84,8 @@
 //! [`SMALL_FIELDS`](super::field_map::SMALL_FIELDS) fields.)
 
 #[cfg(not(test))]
+use alloc::borrow::ToOwned;
+#[cfg(not(test))]
 use alloc::string::String;
 #[cfg(not(test))]
 use alloc::vec::Vec;
@@ -871,7 +873,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         let key = self
             .map
             .get_index(slot)
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k)
             .expect("the replaced slot is live");
         let len = self.map.len();
         let extra = Rc::make_mut(self.extra.get_or_insert_with(|| {
@@ -886,7 +888,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 .get_or_insert_with(|| Rc::new(Shadows::with_live_slots(len))),
         );
         let pos = shadows.live_pos[slot];
-        shadows.order[pos] = Occurrence::Shadow(key, old);
+        shadows.order[pos] = Occurrence::Shadow(key.to_owned(), old);
         shadows.live_pos[slot] = shadows.order.len();
         shadows.order.push(Occurrence::Live(slot));
     }
@@ -941,7 +943,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// A mutable reference to the entry at `index` of the collapsed view.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn get_index_mut(&mut self, index: usize) -> Option<(&String, &mut V)> {
+    pub fn get_index_mut(&mut self, index: usize) -> Option<(&str, &mut V)> {
         self.clear_source();
         map_mut(&mut self.map).get_index_mut(index)
     }
@@ -958,7 +960,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// caller must establish it the same way.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub(crate) fn get_index_mut_unsourced(&mut self, index: usize) -> Option<(&String, &mut V)> {
+    pub(crate) fn get_index_mut_unsourced(&mut self, index: usize) -> Option<(&str, &mut V)> {
         debug_assert!(
             self.extra.is_none(),
             "get_index_mut_unsourced on an object with shadows or a source handle"
@@ -1000,7 +1002,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// live (last) entry when the key repeats.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &String, &mut V)>
+    pub fn get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &str, &mut V)>
     where
         Q: ?Sized + AsRef<str>,
     {
@@ -1011,7 +1013,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// The key and a mutable reference to the value for `key`.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn get_key_value_mut<Q>(&mut self, key: &Q) -> Option<(&String, &mut V)>
+    pub fn get_key_value_mut<Q>(&mut self, key: &Q) -> Option<(&str, &mut V)>
     where
         Q: ?Sized + AsRef<str>,
     {
@@ -1022,7 +1024,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// The collapsed view's first entry, mutably.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn first_mut(&mut self) -> Option<(&String, &mut V)> {
+    pub fn first_mut(&mut self) -> Option<(&str, &mut V)> {
         self.clear_source();
         map_mut(&mut self.map).first_mut()
     }
@@ -1030,7 +1032,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// The collapsed view's last entry, mutably.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn last_mut(&mut self) -> Option<(&String, &mut V)> {
+    pub fn last_mut(&mut self) -> Option<(&str, &mut V)> {
         self.clear_source();
         map_mut(&mut self.map).last_mut()
     }
@@ -1079,14 +1081,40 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// [`collapse`](Self::collapse).
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn entry(&mut self, key: String) -> ObjectMapEntry<'_, V> {
+        self.entry_shared(SharableString::from(key))
+    }
+
+    /// [`entry`](Self::entry) taking a [`SharableString`] key without heap conversion.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn entry_shared(&mut self, key: SharableString) -> ObjectMapEntry<'_, V> {
         self.clear_source();
         let map = map_mut(&mut self.map);
-        match map.entry(key) {
+        match map.entry_shared(key) {
             field_map::Entry::Occupied(entry) => ObjectMapEntry::Occupied(OccupiedMapEntry(entry)),
             field_map::Entry::Vacant(entry) => ObjectMapEntry::Vacant(VacantMapEntry {
                 entry,
                 extra: &mut self.extra,
             }),
+        }
+    }
+
+    /// Consume `self` into `(SharableString, V)` pairs without allocating heap `String`s for
+    /// inline or shared keys.
+    #[inline]
+    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
+    pub fn into_shared_iter(self) -> ObjectMapSharedIntoIter<V> {
+        match Rc::try_unwrap(self.into_parts().0) {
+            Ok(map) => ObjectMapSharedIntoIter::Owned(map.into_fields().into_iter()),
+            Err(shared) => {
+                note_forced_copy!(ObjectUnwrap);
+                let end = shared.len();
+                ObjectMapSharedIntoIter::Shared {
+                    map: shared,
+                    next: 0,
+                    end,
+                }
+            }
         }
     }
 
@@ -1160,7 +1188,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
     pub fn retain<F>(&mut self, mut keep: F)
     where
-        F: FnMut(&String, &mut V) -> bool,
+        F: FnMut(&str, &mut V) -> bool,
     {
         self.clear_source();
         let map = map_mut(&mut self.map);
@@ -1226,7 +1254,7 @@ pub struct VacantMapEntry<'a, V> {
 impl<'a, V> OccupiedMapEntry<'a, V> {
     /// The key.
     #[inline]
-    pub fn key(&self) -> &String {
+    pub fn key(&self) -> &str {
         self.0.key()
     }
 
@@ -1258,7 +1286,7 @@ impl<'a, V> OccupiedMapEntry<'a, V> {
 impl<V> VacantMapEntry<'_, V> {
     /// The key that would be inserted.
     #[inline]
-    pub fn key(&self) -> &String {
+    pub fn key(&self) -> &str {
         self.entry.key()
     }
 }
@@ -1278,7 +1306,7 @@ impl<'a, V: Clone> VacantMapEntry<'a, V> {
 impl<V> ObjectMapEntry<'_, V> {
     /// The key this entry is for.
     #[inline]
-    pub fn key(&self) -> &String {
+    pub fn key(&self) -> &str {
         match self {
             Self::Occupied(entry) => entry.key(),
             Self::Vacant(entry) => entry.key(),
@@ -1347,7 +1375,7 @@ impl<'a, V> Occurrences<'a, V> {
     }
 
     #[inline]
-    fn next_flagged(&mut self) -> Option<(&'a String, &'a V, bool)> {
+    fn next_flagged(&mut self) -> Option<(&'a str, &'a V, bool)> {
         match &mut self.0 {
             OccurrencesInner::Plain(iter) => iter.next().map(|(k, v)| (k, v, true)),
             OccurrencesInner::Ordered { map, entries } => {
@@ -1358,9 +1386,9 @@ impl<'a, V> Occurrences<'a, V> {
     }
 
     #[inline]
-    fn resolve(map: &'a FieldMap<V>, entry: &'a Occurrence<V>) -> Option<(&'a String, &'a V)> {
+    fn resolve(map: &'a FieldMap<V>, entry: &'a Occurrence<V>) -> Option<(&'a str, &'a V)> {
         match entry {
-            Occurrence::Shadow(key, value) => Some((key, value)),
+            Occurrence::Shadow(key, value) => Some((key.as_str(), value)),
             Occurrence::Live(slot) => map.get_index(*slot),
         }
     }
@@ -1370,7 +1398,7 @@ impl<'a, V> Occurrences<'a, V> {
 pub struct FlaggedOccurrences<'a, V>(Occurrences<'a, V>);
 
 impl<'a, V> Iterator for FlaggedOccurrences<'a, V> {
-    type Item = (&'a String, &'a V, bool);
+    type Item = (&'a str, &'a V, bool);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -1384,7 +1412,7 @@ impl<'a, V> Iterator for FlaggedOccurrences<'a, V> {
 }
 
 impl<'a, V> Iterator for Occurrences<'a, V> {
-    type Item = (&'a String, &'a V);
+    type Item = (&'a str, &'a V);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -1534,7 +1562,10 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         let (other_map, _extra) = other.into_parts();
         match Rc::try_unwrap(other_map) {
             Ok(owned_other) => target.extend_from_field_map(owned_other),
-            Err(shared_other) => target.extend_from_field_map_ref(&shared_other),
+            Err(shared_other) => {
+                note_forced_copy!(ObjectUnwrap);
+                target.extend_from_field_map_ref(&shared_other);
+            }
         }
     }
 }
@@ -1546,6 +1577,51 @@ impl<V: Teardown + Clone> Extend<(String, V)> for ObjectMapOf<V> {
         (**self).extend(iter);
     }
 }
+
+/// By-value iteration over an [`ObjectMapOf`]'s collapsed view preserving [`SharableString`] keys.
+pub enum ObjectMapSharedIntoIter<V> {
+    /// This handle owned the map outright.
+    Owned(alloc::vec::IntoIter<(SharableString, V)>),
+    /// Another handle still shares the map; entries in `next..end` are cloned on demand.
+    Shared {
+        map: Rc<FieldMap<V>>,
+        next: usize,
+        end: usize,
+    },
+}
+
+impl<V: Clone> Iterator for ObjectMapSharedIntoIter<V> {
+    type Item = (SharableString, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(iter) => iter.next(),
+            Self::Shared { map, next, end } => {
+                if *next >= *end {
+                    return None;
+                }
+                let k = map.key_at(*next)?.clone();
+                let (_, v) = map.get_index(*next)?;
+                *next += 1;
+                Some((k, v.clone()))
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Owned(iter) => iter.size_hint(),
+            Self::Shared { next, end, .. } => {
+                let n = end - next;
+                (n, Some(n))
+            }
+        }
+    }
+}
+
+impl<V: Clone> ExactSizeIterator for ObjectMapSharedIntoIter<V> {}
 
 /// By-value iteration over an [`ObjectMapOf`]'s collapsed view.
 ///
@@ -1581,7 +1657,7 @@ impl<V: Clone> Iterator for ObjectMapIntoIter<V> {
                 }
                 let (k, v) = map.get_index(*next)?;
                 *next += 1;
-                Some((k.clone(), v.clone()))
+                Some((k.to_owned(), v.clone()))
             }
         }
     }
@@ -1609,7 +1685,7 @@ impl<V: Clone> DoubleEndedIterator for ObjectMapIntoIter<V> {
                 }
                 *end -= 1;
                 let (k, v) = map.get_index(*end)?;
-                Some((k.clone(), v.clone()))
+                Some((k.to_owned(), v.clone()))
             }
         }
     }
@@ -1640,7 +1716,7 @@ impl<V: Teardown + Clone> IntoIterator for ObjectMapOf<V> {
 }
 
 impl<'a, V: Teardown> IntoIterator for &'a ObjectMapOf<V> {
-    type Item = (&'a String, &'a V);
+    type Item = (&'a str, &'a V);
     type IntoIter = field_map::Iter<'a, V>;
 
     #[inline]
@@ -1650,7 +1726,7 @@ impl<'a, V: Teardown> IntoIterator for &'a ObjectMapOf<V> {
 }
 
 impl<'a, V: Teardown + Clone> IntoIterator for &'a mut ObjectMapOf<V> {
-    type Item = (&'a String, &'a mut V);
+    type Item = (&'a str, &'a mut V);
     type IntoIter = field_map::IterMut<'a, V>;
 
     #[inline]
@@ -1791,7 +1867,7 @@ mod tests {
     }
 
     fn owned(map: &Map) -> Vec<(String, u32)> {
-        map.occurrences().map(|(k, v)| (k.clone(), *v)).collect()
+        map.occurrences().map(|(k, v)| (k.to_owned(), *v)).collect()
     }
 
     fn pairs(entries: &[(&str, u32)]) -> Vec<(String, u32)> {
@@ -1824,7 +1900,7 @@ mod tests {
         assert!(map.has_shadows());
         assert_eq!(map.occurrence_len(), 3);
         assert_eq!(owned(&map), pairs(&[("a", 1), ("a", 2), ("b", 3)]));
-        let collapsed: Vec<_> = map.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let collapsed: Vec<_> = map.iter().map(|(k, v)| (k, *v)).collect();
         assert_eq!(collapsed, [("a", 2), ("b", 3)]);
         assert_eq!(map.len(), 2);
         assert_eq!(map.get("a"), Some(&2));
@@ -1884,7 +1960,7 @@ mod tests {
     fn swap_remove_moves_the_last_key_into_the_hole_and_keeps_document_order() {
         let mut map = with_repeats(&[("a", 1), ("b", 2), ("c", 3), ("a", 4)]);
         assert_eq!(map.swap_remove("a"), Some(4));
-        let slots: Vec<_> = map.keys().map(String::as_str).collect();
+        let slots: Vec<_> = map.keys().collect();
         assert_eq!(slots, ["c", "b"]);
         // No shadow is left, so the full view is the collapsed view's own
         // (permuted) order.
@@ -2052,7 +2128,7 @@ mod tests {
         assert!(!map.has_shadows());
         assert_eq!(owned(&map), pairs(&[("b", 2)]));
         assert_eq!(map.occurrences().len(), 1);
-        assert_eq!(map.occurrences().next_back(), Some((&"b".to_string(), &2)));
+        assert_eq!(map.occurrences().next_back(), Some(("b", &2)));
     }
 
     /// One step of the model-based test.
@@ -2134,7 +2210,8 @@ mod tests {
         map.assert_invariants();
         // I1: the collapsed view is the reference IndexMap, slot for slot.
         assert!(
-            map.iter().eq(reference.collapsed.iter()),
+            map.iter()
+                .eq(reference.collapsed.iter().map(|(k, v)| (k.as_str(), v))),
             "collapsed view {:?} != {:?}",
             map.iter().collect::<Vec<_>>(),
             reference.collapsed
@@ -2344,8 +2421,10 @@ mod tests {
                     _ => {}
                 }
                 prop_assert!(!map.has_shadows());
-                prop_assert!(map.iter().eq(plain.iter()));
-                prop_assert!(map.occurrences().eq(plain.iter()));
+                prop_assert!(map.iter().eq(plain.iter().map(|(k, v)| (k.as_str(), v))));
+                prop_assert!(map
+                    .occurrences()
+                    .eq(plain.iter().map(|(k, v)| (k.as_str(), v))));
             }
         }
     }
@@ -2575,7 +2654,7 @@ mod tests {
         *map.get_index_mut_unsourced(1).expect("in bounds").1 = 20;
         assert_eq!(map.get_index_mut_unsourced(2), None);
         let (key, value) = map.get_index_mut(1).expect("in bounds");
-        assert_eq!((key.as_str(), *value), ("b", 20));
+        assert_eq!((key, *value), ("b", 20));
         assert!(map.extra.is_none());
         map.assert_invariants();
     }

@@ -430,24 +430,24 @@ impl<V> FieldMap<V> {
 
     /// The stored key and the value for `key`.
     #[inline]
-    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&String, &V)>
+    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&str, &V)>
     where
         Q: ?Sized + AsRef<str>,
     {
         let pos = self.get_index_of(key)?;
         let (k, v) = &self.entries()[pos];
-        Some((&**k, v))
+        Some((k.as_str(), v))
     }
 
     /// The position, stored key and value for `key`.
     #[inline]
-    pub fn get_full<Q>(&self, key: &Q) -> Option<(usize, &String, &V)>
+    pub fn get_full<Q>(&self, key: &Q) -> Option<(usize, &str, &V)>
     where
         Q: ?Sized + AsRef<str>,
     {
         let pos = self.get_index_of(key)?;
         let (k, v) = &self.entries()[pos];
-        Some((pos, &**k, v))
+        Some((pos, k.as_str(), v))
     }
 
     /// The value for `key`, mutably.
@@ -462,60 +462,62 @@ impl<V> FieldMap<V> {
 
     /// The stored key and the value for `key`, mutably.
     #[inline]
-    pub fn get_key_value_mut<Q>(&mut self, key: &Q) -> Option<(&String, &mut V)>
+    pub fn get_key_value_mut<Q>(&mut self, key: &Q) -> Option<(&str, &mut V)>
     where
         Q: ?Sized + AsRef<str>,
     {
         let pos = self.get_index_of(key)?;
         let (k, v) = &mut self.entries_mut()[pos];
-        Some((&**k, v))
+        Some((k.as_str(), v))
     }
 
     /// The position, stored key and value for `key`, mutably.
     #[inline]
-    pub fn get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &String, &mut V)>
+    pub fn get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &str, &mut V)>
     where
         Q: ?Sized + AsRef<str>,
     {
         let pos = self.get_index_of(key)?;
         let (k, v) = &mut self.entries_mut()[pos];
-        Some((pos, &**k, v))
+        Some((pos, k.as_str(), v))
     }
 
     /// The field at position `pos`.
     #[inline]
-    pub fn get_index(&self, pos: usize) -> Option<(&String, &V)> {
-        self.entries().get(pos).map(|(k, v)| (&**k, v))
+    pub fn get_index(&self, pos: usize) -> Option<(&str, &V)> {
+        self.entries().get(pos).map(|(k, v)| (k.as_str(), v))
     }
 
     /// The field at position `pos`, its value mutably.
     #[inline]
-    pub fn get_index_mut(&mut self, pos: usize) -> Option<(&String, &mut V)> {
-        self.entries_mut().get_mut(pos).map(|(k, v)| (&**k, v))
+    pub fn get_index_mut(&mut self, pos: usize) -> Option<(&str, &mut V)> {
+        self.entries_mut()
+            .get_mut(pos)
+            .map(|(k, v)| (k.as_str(), v))
     }
 
     /// The first field.
     #[inline]
-    pub fn first(&self) -> Option<(&String, &V)> {
-        self.entries().first().map(|(k, v)| (&**k, v))
+    pub fn first(&self) -> Option<(&str, &V)> {
+        self.entries().first().map(|(k, v)| (k.as_str(), v))
     }
 
     /// The first field, its value mutably.
     #[inline]
-    pub fn first_mut(&mut self) -> Option<(&String, &mut V)> {
-        self.entries_mut().first_mut().map(|(k, v)| (&**k, v))
+    pub fn first_mut(&mut self) -> Option<(&str, &mut V)> {
+        self.entries_mut().first_mut().map(|(k, v)| (k.as_str(), v))
     }
 
     /// The last field.
     #[inline]
-    pub fn last(&self) -> Option<(&String, &V)> {
-        self.entries().last().map(|(k, v)| (&**k, v))
+    pub fn last(&self) -> Option<(&str, &V)> {
+        self.entries().last().map(|(k, v)| (k.as_str(), v))
     }
 
     /// The last field, its value mutably.
     #[inline]
-    pub fn last_mut(&mut self) -> Option<(&String, &mut V)> {
-        self.entries_mut().last_mut().map(|(k, v)| (&**k, v))
+    pub fn last_mut(&mut self) -> Option<(&str, &mut V)> {
+        self.entries_mut().last_mut().map(|(k, v)| (k.as_str(), v))
     }
 
     /// Appends a field whose key is known to be absent; `hash` is the key's
@@ -635,6 +637,12 @@ impl<V> FieldMap<V> {
     /// The entry for `key`, for in-place insertion or update.
     #[inline]
     pub fn entry(&mut self, key: String) -> Entry<'_, V> {
+        self.entry_shared(SharableString::from(key))
+    }
+
+    /// [`entry`](Self::entry) with a [`SharableString`] key.
+    #[inline]
+    pub fn entry_shared(&mut self, key: SharableString) -> Entry<'_, V> {
         match self.probe(key.as_str()) {
             Probe::Found(pos) => Entry::Occupied(OccupiedEntry { map: self, pos }),
             Probe::Absent(hash) => Entry::Vacant(VacantEntry {
@@ -643,6 +651,14 @@ impl<V> FieldMap<V> {
                 hash,
             }),
         }
+    }
+
+    /// Build a 2-field small map directly from two known-distinct keys (e.g. `{"key": k, "value": v}`),
+    /// skipping the duplicate-key probe on the second insert.
+    #[inline]
+    pub(crate) fn from_two_distinct(k1: SharableString, v1: V, k2: SharableString, v2: V) -> Self {
+        debug_assert_ne!(k1.as_str(), k2.as_str());
+        Self(Repr::Small(alloc::vec![(k1, v1), (k2, v2)]))
     }
 
     /// The key at `pos`, with its storage.
@@ -917,11 +933,11 @@ impl<V> FieldMap<V> {
     /// Keeps the fields `keep` accepts, in order.
     pub fn retain<F>(&mut self, mut keep: F)
     where
-        F: FnMut(&String, &mut V) -> bool,
+        F: FnMut(&str, &mut V) -> bool,
     {
         let entries = self.entries_mut();
         let before = entries.len();
-        entries.retain_mut(|(k, v)| keep(k, v));
+        entries.retain_mut(|(k, v)| keep(k.as_str(), v));
         if entries.len() != before {
             self.reindex_after_bulk_change();
         }
@@ -1027,20 +1043,20 @@ impl<V> FieldMap<V> {
     /// Sorts the fields with `cmp` over `(key, value, key, value)`, stably.
     pub fn sort_by<F>(&mut self, mut cmp: F)
     where
-        F: FnMut(&String, &V, &String, &V) -> core::cmp::Ordering,
+        F: FnMut(&str, &V, &str, &V) -> core::cmp::Ordering,
     {
         self.entries_mut()
-            .sort_by(|a, b| cmp(&a.0, &a.1, &b.0, &b.1));
+            .sort_by(|a, b| cmp(a.0.as_str(), &a.1, b.0.as_str(), &b.1));
         self.reindex_after_reorder();
     }
 
     /// Sorts the fields with `cmp`, not keeping equal fields' order.
     pub fn sort_unstable_by<F>(&mut self, mut cmp: F)
     where
-        F: FnMut(&String, &V, &String, &V) -> core::cmp::Ordering,
+        F: FnMut(&str, &V, &str, &V) -> core::cmp::Ordering,
     {
         self.entries_mut()
-            .sort_unstable_by(|a, b| cmp(&a.0, &a.1, &b.0, &b.1));
+            .sort_unstable_by(|a, b| cmp(a.0.as_str(), &a.1, b.0.as_str(), &b.1));
         self.reindex_after_reorder();
     }
 
@@ -1048,9 +1064,10 @@ impl<V> FieldMap<V> {
     pub fn sort_by_cached_key<T, F>(&mut self, mut f: F)
     where
         T: Ord,
-        F: FnMut(&String, &V) -> T,
+        F: FnMut(&str, &V) -> T,
     {
-        self.entries_mut().sort_by_cached_key(|(k, v)| f(k, v));
+        self.entries_mut()
+            .sort_by_cached_key(|(k, v)| f(k.as_str(), v));
         self.reindex_after_reorder();
     }
 
@@ -1138,7 +1155,7 @@ impl<V> FieldMap<V> {
 
     /// The fields, keys as stored.
     #[inline]
-    fn into_fields(self) -> Vec<Field<V>> {
+    pub(super) fn into_fields(self) -> Vec<Field<V>> {
         match self.0 {
             Repr::Small(entries) => entries,
             Repr::Large(large) => large.entries,
@@ -1153,9 +1170,15 @@ impl<V> FieldMap<V> {
             .into_iter()
             .map(|(k, v)| (SharableString::from(k), v))
             .collect();
+        Self::from_unique_shared_entries(entries)
+    }
+
+    /// [`from_unique_entries`](Self::from_unique_entries) taking already-built [`SharableString`] keys.
+    #[inline]
+    pub fn from_unique_shared_entries(entries: Vec<(SharableString, V)>) -> Self {
         debug_assert!(
             keys_are_unique(&entries),
-            "from_unique_entries given a repeated key"
+            "from_unique_shared_entries given a repeated key"
         );
         let mut map = Self(Repr::Small(entries));
         if map.len() > SMALL_FIELDS {
@@ -1192,7 +1215,7 @@ impl<V: PartialEq> PartialEq for FieldMap<V> {
         self.len() == other.len()
             && self
                 .iter()
-                .all(|(key, value)| other.get(key.as_str()).is_some_and(|v| *value == *v))
+                .all(|(key, value)| other.get(key).is_some_and(|v| *value == *v))
     }
 }
 
@@ -1221,6 +1244,27 @@ impl<V> Extend<(String, V)> for FieldMap<V> {
         self.reserve(iter.size_hint().0);
         for (key, value) in iter {
             self.insert(key, value);
+        }
+    }
+}
+
+impl<V> FromIterator<(SharableString, V)> for FieldMap<V> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = (SharableString, V)>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let mut map = Self::with_capacity(iter.size_hint().0);
+        map.extend(iter);
+        map
+    }
+}
+
+impl<V> Extend<(SharableString, V)> for FieldMap<V> {
+    #[inline]
+    fn extend<I: IntoIterator<Item = (SharableString, V)>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
+        for (key, value) in iter {
+            self.insert_shared(key, value);
         }
     }
 }
@@ -1285,7 +1329,7 @@ impl<V> IntoIterator for FieldMap<V> {
 }
 
 impl<'a, V> IntoIterator for &'a FieldMap<V> {
-    type Item = (&'a String, &'a V);
+    type Item = (&'a str, &'a V);
     type IntoIter = Iter<'a, V>;
 
     #[inline]
@@ -1295,7 +1339,7 @@ impl<'a, V> IntoIterator for &'a FieldMap<V> {
 }
 
 impl<'a, V> IntoIterator for &'a mut FieldMap<V> {
-    type Item = (&'a String, &'a mut V);
+    type Item = (&'a str, &'a mut V);
     type IntoIter = IterMut<'a, V>;
 
     #[inline]
@@ -1391,15 +1435,15 @@ macro_rules! slice_iter {
 
 slice_iter! {
     /// Iteration over a [`FieldMap`]'s fields.
-    Iter, Iter, (&'a String, &'a V), |e| (&*e.0, &e.1)
+    Iter, Iter, (&'a str, &'a V), |e| (e.0.as_str(), &e.1)
 }
 slice_iter! {
     /// Iteration over a [`FieldMap`]'s fields, values mutably.
-    IterMut, IterMut, (&'a String, &'a mut V), |e| (&*e.0, &mut e.1)
+    IterMut, IterMut, (&'a str, &'a mut V), |e| (e.0.as_str(), &mut e.1)
 }
 slice_iter! {
     /// Iteration over a [`FieldMap`]'s keys.
-    Keys, Iter, &'a String, |e| &*e.0
+    Keys, Iter, &'a str, |e| e.0.as_str()
 }
 slice_iter! {
     /// Iteration over a [`FieldMap`]'s values.
@@ -1448,15 +1492,15 @@ pub struct OccupiedEntry<'a, V> {
 /// An [`Entry`] for a key the map lacks.
 pub struct VacantEntry<'a, V> {
     map: &'a mut FieldMap<V>,
-    key: String,
+    key: SharableString,
     hash: Option<u32>,
 }
 
 impl<'a, V> OccupiedEntry<'a, V> {
     /// The stored key.
     #[inline]
-    pub fn key(&self) -> &String {
-        &self.map.entries()[self.pos].0
+    pub fn key(&self) -> &str {
+        self.map.entries()[self.pos].0.as_str()
     }
 
     /// The field's position.
@@ -1511,8 +1555,8 @@ impl<'a, V> OccupiedEntry<'a, V> {
 impl<'a, V> VacantEntry<'a, V> {
     /// The key that would be inserted.
     #[inline]
-    pub fn key(&self) -> &String {
-        &self.key
+    pub fn key(&self) -> &str {
+        self.key.as_str()
     }
 
     /// The position the key would be inserted at.
@@ -1524,15 +1568,13 @@ impl<'a, V> VacantEntry<'a, V> {
     /// The key, by value.
     #[inline]
     pub fn into_key(self) -> String {
-        self.key
+        self.key.into_string()
     }
 
     /// Appends the key with `value`.
     #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
-        let pos = self
-            .map
-            .push_absent(SharableString::from(self.key), value, self.hash);
+        let pos = self.map.push_absent(self.key, value, self.hash);
         &mut self.map.entries_mut()[pos].1
     }
 }
@@ -1540,7 +1582,7 @@ impl<'a, V> VacantEntry<'a, V> {
 impl<'a, V> Entry<'a, V> {
     /// The key this entry is for.
     #[inline]
-    pub fn key(&self) -> &String {
+    pub fn key(&self) -> &str {
         match self {
             Self::Occupied(entry) => entry.key(),
             Self::Vacant(entry) => entry.key(),
@@ -1638,8 +1680,8 @@ mod tests {
         assert_eq!(map.len(), model.len());
         assert!(map
             .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .eq(model.iter().map(|(k, v)| (k.clone(), *v))));
+            .map(|(k, v)| (k, *v))
+            .eq(model.iter().map(|(k, v)| (k.as_str(), *v))));
         for k in 0..26 {
             let key = name(k);
             assert_eq!(map.get(key.as_str()), model.get(key.as_str()));
@@ -1730,9 +1772,7 @@ mod tests {
         map.insert("b".to_string(), 2);
         assert_eq!(map.insert("a".to_string(), 3), Some(1));
         assert_eq!(
-            map.iter()
-                .map(|(k, v)| (k.as_str(), *v))
-                .collect::<Vec<_>>(),
+            map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(),
             [("a", 3), ("b", 2)]
         );
     }
@@ -1777,9 +1817,7 @@ mod tests {
         assert_eq!(map.shift_remove("0"), Some(0));
         assert!(map.index().is_none(), "a removal at a small size drops it");
         assert_eq!(
-            map.iter()
-                .map(|(k, v)| (k.as_str(), *v))
-                .collect::<Vec<_>>(),
+            map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(),
             [("1", 10), ("2", 2)]
         );
         let small = FieldMap::<u32>::with_capacity(SMALL_FIELDS);

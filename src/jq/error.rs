@@ -15,6 +15,8 @@
 //! [`EvalError::new`] with their own wording.
 
 #[cfg(not(test))]
+use alloc::borrow::ToOwned;
+#[cfg(not(test))]
 use alloc::format;
 #[cfg(not(test))]
 use alloc::string::String;
@@ -506,7 +508,7 @@ impl EvalError {
     /// on the same value instead of reformatting it via jq's rules.
     pub fn from_value_with(tag: EvalTag, value: OwnedValue) -> Self {
         let message = match &value {
-            OwnedValue::String(s) => String::clone(s),
+            OwnedValue::String(s) => s.as_str().to_owned(),
             other => {
                 let mut message = String::new();
                 let _ = stream_value_preview(tag, other, &mut message);

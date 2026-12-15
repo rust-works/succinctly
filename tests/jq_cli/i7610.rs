@@ -79,6 +79,62 @@ fn test_object_and_string_add_stay_linear_beside_a_dead_path_target_7610() -> Re
     Ok(())
 }
 
+/// On the call machine, string growth across recursive `def`s, `clone_owned_share_slow`
+/// promotions (`Dup`/`Load`/`LoadLast`), and `code.identities` (`step_bin_slow`,
+/// `step_fold_add_slow`, `step_bin_k_slow`) must stay linear rather than re-copying the
+/// promoted accumulator on every step (#7610, #8085, #8917).
+#[test]
+fn test_vm_string_growth_shapes_stay_linear_7610() -> Result<()> {
+    let defs = "def f: if . < 40000 then ., (. + 1 | f) else empty end; \
+                def g: if false then g else . end; ";
+    let hundred = "0123456789".repeat(10);
+    for (program, expected) in [
+        // 1. Tail-recursive string append (triggers clone_owned_share_slow on >32B string).
+        (
+            "def b($n): if $n < 100000 then . + \"0123456789\" | b($n + 1) else . end; \"\" | b(0) | length".to_string(),
+            "1000000\n",
+        ),
+        // 2. Call-operand reduce.
+        (
+            format!("{defs}reduce (0 | f) as $x (\"\"; . + (\"{hundred}\" | g)) | length"),
+            "4000000\n",
+        ),
+        // 3. Builtin-operand reduce (`. + ($x | tostring)`).
+        (
+            format!("{defs}reduce (0 | f) as $x (\"\"; . + ($x | tostring)) | length"),
+            "188890\n",
+        ),
+        // 4. Conditional reduce.
+        (
+            format!("{defs}reduce (0 | f) as $x (\"\"; if $x >= 0 then . + \"{hundred}\" else . end) | length"),
+            "4000000\n",
+        ),
+        // 5. `code.identities == true` + `step_bin_slow` (dynamic RHS).
+        (
+            format!("{defs}if false then path(1) else . end | reduce (0 | f) as $x (\"\"; . + (\"0123456789\" * 10)) | length"),
+            "4000000\n",
+        ),
+        // 6. `code.identities == true` + `step_fold_add_slow` (`add`).
+        (
+            format!("{defs}[0 | f | \"{hundred}\"] | if false then path(1) else . end | add | length"),
+            "4000000\n",
+        ),
+        // 7. `code.identities == true` + `step_bin_k_slow` (literal constant RHS).
+        (
+            format!("{defs}if false then path(1) else . end | reduce (0 | f) as $x (\"\"; . + \"{hundred}\") | length"),
+            "4000000\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run_jq_null_bounded(&program, Duration::from_secs(30))?;
+        assert_eq!(
+            (stdout.as_str(), code),
+            (expected, 0),
+            "{program}: {stderr:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The in-place step answers what the copying one did, on both routes: each program with a dead
 /// `path(1)` in front (the interpreter) and without (the shipped evaluator). The matrix crosses
 /// object, string, `null` and shared (`$s`, `$o`) states with updates that add once, add each

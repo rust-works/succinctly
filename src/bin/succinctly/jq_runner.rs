@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use succinctly::dsv::{build_index as build_dsv_index, DsvConfig, DsvRows};
 use succinctly::jq::document::{
-    any_hash_repeats, effective_keys, key_hash, key_span_fingerprint, shared_key_hashes,
-    sorted_effective_keys, DistinctKeyCursors, DocumentCursor, DocumentValue, IndentSpec,
+    any_hash_repeats, effective_keys_shared, key_hash, key_span_fingerprint, shared_key_hashes,
+    sorted_effective_keys_shared, DistinctKeyCursors, DocumentCursor, DocumentValue, IndentSpec,
     JsonConvention, PAIRWISE_SPAN_SCAN_LIMIT,
 };
 use succinctly::jq::escape::{write_json_body_jq, write_json_body_jq_ascii};
@@ -22201,14 +22201,14 @@ fn materialize_stream_item<V: succinctly::jq::document::DocumentValue>(
             let keys = sink.materialize(
                 DiagStyle::Jq,
                 if sorted {
-                    sorted_effective_keys(&fields, collapse)
+                    sorted_effective_keys_shared(&fields, collapse)
                 } else {
-                    effective_keys(&fields, collapse)
+                    effective_keys_shared(&fields, collapse)
                 },
                 &at.resolve(),
             )?;
             Some(OwnedValue::Array(
-                keys.into_iter().map(OwnedValue::string).collect(),
+                keys.into_iter().map(OwnedValue::String).collect(),
             ))
         }
         GenericResult::LazyIndexRange(len) => Some(OwnedValue::Array(
@@ -22841,11 +22841,11 @@ fn emit_generic_result<'a, W: Clone + AsRef<[u64]>>(
             fields,
             sorted: true,
             collapse,
-        } => match sorted_effective_keys(&fields, collapse) {
+        } => match sorted_effective_keys_shared(&fields, collapse) {
             Ok(keys) => on_item(
                 sink,
                 OutputItem::Owned(OwnedValue::Array(
-                    keys.into_iter().map(OwnedValue::string).collect(),
+                    keys.into_iter().map(OwnedValue::String).collect(),
                 )),
             ),
             Err(e) => sink.report(DiagStyle::Jq, &e, at.get()),
@@ -22899,7 +22899,7 @@ fn emit_generic_result<'a, W: Clone + AsRef<[u64]>>(
                 };
                 match value {
                     Ok(value) => {
-                        map.insert(key, value);
+                        map.insert_shared(key, value);
                     }
                     Err(e) => {
                         sink.report(DiagStyle::Jq, &e, at.get());
@@ -25230,7 +25230,7 @@ where
     Wrd: Clone + AsRef<[u64]>,
 {
     let compact = config.compact;
-    let mut sorted: Vec<(&String, &JqValue<'a, Wrd>)> = obj.iter().collect();
+    let mut sorted: Vec<(&str, &JqValue<'a, Wrd>)> = obj.iter().collect();
     succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
     write_json_container(
         out,
@@ -25275,7 +25275,7 @@ where
     Out: Write,
 {
     let compact = config.compact;
-    let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+    let mut sorted: Vec<(&str, &OwnedValue)> = obj.occurrences().collect();
     succinctly::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
     let count = sorted.len();
     write_json_container(

@@ -710,7 +710,7 @@ fn stream_owned_value_json_with_at_depth<W: core::fmt::Write>(
             // review before push -- exactly the drift risk a single shared
             // call site removes.
             let entries = if sort_keys {
-                let mut sorted: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+                let mut sorted: Vec<(&str, &OwnedValue)> = obj.occurrences().collect();
                 crate::util::sort::sort_slice_by(&mut sorted, |a, b| a.0.cmp(b.0));
                 ObjectEntries::Sorted(sorted.into_iter())
             } else {
@@ -745,12 +745,12 @@ fn stream_owned_value_json_with_at_depth<W: core::fmt::Write>(
 /// value)` pairs -- see the `Object` arm above for why unifying these into
 /// one type, rather than two call sites, matters.
 enum ObjectEntries<'a> {
-    Sorted(alloc::vec::IntoIter<(&'a String, &'a OwnedValue)>),
+    Sorted(alloc::vec::IntoIter<(&'a str, &'a OwnedValue)>),
     Unsorted(super::value::Occurrences<'a, OwnedValue>),
 }
 
 impl<'a> Iterator for ObjectEntries<'a> {
-    type Item = (&'a String, &'a OwnedValue);
+    type Item = (&'a str, &'a OwnedValue);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -767,7 +767,7 @@ impl<'a> Iterator for ObjectEntries<'a> {
 #[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors stream_owned_value_json_with's own suppression above -- every param is forwarded verbatim to that function's recursive call for each value.
 fn write_object_entries<'a, W: core::fmt::Write>(
     out: &mut W,
-    entries: impl Iterator<Item = (&'a String, &'a OwnedValue)>,
+    entries: impl Iterator<Item = (&'a str, &'a OwnedValue)>,
     next_indent: usize,
     indent_spaces: usize,
     unit: char,
@@ -1202,7 +1202,7 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
             if obj.is_empty() {
                 return out.write_str("{}");
             }
-            let mut entries: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+            let mut entries: Vec<(&str, &OwnedValue)> = obj.occurrences().collect();
             if sort_keys {
                 crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
             }

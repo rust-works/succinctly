@@ -118,7 +118,11 @@ fn a_loop_past_the_shipped_output_bound_answers_as_jq_does_8064() -> Result<()> 
 fn a_collector_past_the_memory_limit_is_refused_8064() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for filter in [
-        "[def f: def m: .+1 | f; ([range(100)] | tostring), m; 0|f] | length",
+        // Single-alloc `Rc<str>` trims promoted `String` capacity slack, so `[range(100)]`
+        // (~320 B/string) leaves Linux debug/coverage builds near ~224 MiB RSS when `self.frames`
+        // doubles at 2^19 frames (refusing via `grow_frames` before `LOW`); `[range(300)]`
+        // (~1.1 KiB/string) crosses `LOW` cleanly between 2^17 and 2^18 frames on every build.
+        "[def f: def m: .+1 | f; ([range(300)] | tostring), m; 0|f] | length",
         "[def f: (.?) as $x | [range(100)], ($x+1|f); 0|f] | length",
         "[def f: def g: [range(100)], (.+1|f); g; 0|f] | length",
         "[def f: {a: [range(100)]}, (.+1|f); 0|f] | length",

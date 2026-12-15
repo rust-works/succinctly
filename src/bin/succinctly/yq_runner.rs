@@ -7124,7 +7124,7 @@ fn with_deleted_trailing_empty_foot(
                 let Some((key, value)) = fields.iter().last() else {
                     return tree;
                 };
-                path.push(MetaPathStep::Key(key.clone()));
+                path.push(MetaPathStep::Key(key.to_owned()));
                 (node, at) = (value, at.field(key));
             }
             OwnedValue::Array(items) => {
@@ -7803,12 +7803,12 @@ fn added(left: &OwnedValue, right: &OwnedValue) -> Option<OwnedValue> {
             OwnedValue::Array(l.iter().chain(r.iter()).cloned().collect::<Vec<_>>().into())
         }
         (OwnedValue::String(l), OwnedValue::String(r)) => {
-            OwnedValue::String(format!("{}{}", **l, **r).into())
+            OwnedValue::String(format!("{}{}", l.as_str(), r.as_str()).into())
         }
         (OwnedValue::Object(l), OwnedValue::Object(r)) => {
             let mut merged = l.clone();
             for (key, value) in r {
-                merged.insert(key.clone(), value.clone());
+                merged.insert_shared(succinctly::jq::SharableString::from(key), value.clone());
             }
             OwnedValue::Object(merged)
         }
@@ -8045,7 +8045,7 @@ fn reconcile_presentation_at_depth(
                     ),
                     None => CommentTree::empty(),
                 };
-                fields.insert(k.clone(), child);
+                fields.insert(k.to_owned(), child);
                 // A key's own trailing comment (#765) belongs to the key's
                 // line, not its value, so it survives regardless of
                 // whether the value under it changed - only a removed key
@@ -8068,7 +8068,7 @@ fn reconcile_presentation_at_depth(
                         .filter(|_| !fresh_write && !recreated)
                         .and_then(|meta| meta.carried_over(matches!(r_v, OwnedValue::Null), true));
                     if let Some(meta) = carried {
-                        key_comments.insert(k.clone(), meta);
+                        key_comments.insert(k.to_owned(), meta);
                     }
                 }
             }
@@ -9138,28 +9138,26 @@ fn explode_default_merge_at_node(
     let merge_tree = tree.field("<<");
     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
     let meta = tree.meta().clone();
-    let entries: Vec<(&String, &OwnedValue)> = map.occurrences().collect();
-    let Some(merge_idx) = entries.iter().rposition(|(k, _)| k.as_str() == "<<") else {
+    let entries: Vec<(&str, &OwnedValue)> = map.occurrences().collect();
+    let Some(merge_idx) = entries.iter().rposition(|(k, _)| *k == "<<") else {
         return Ok(());
     };
     let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
     for (idx, &(k, _)) in entries.iter().enumerate() {
-        last_idx.insert(k.as_str(), idx);
+        last_idx.insert(k, idx);
     }
-    let later_own: std::collections::BTreeSet<&str> = entries[merge_idx + 1..]
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .collect();
+    let later_own: std::collections::BTreeSet<&str> =
+        entries[merge_idx + 1..].iter().map(|(k, _)| *k).collect();
     let mut new_map = ObjectMap::with_capacity(map.len());
     let mut new_fields: IndexMap<String, CommentTree> = IndexMap::new();
     let mut new_keys: IndexMap<String, succinctly::jq::eval_generic::KeyMeta> = IndexMap::new();
-    let mut put = |k: &String,
+    let mut put = |k: &str,
                    v: &OwnedValue,
                    field_tree: CommentTree,
                    from_tree: &CommentTree,
                    strip_key_anchors: bool| {
-        new_map.insert(k.clone(), v.clone());
-        new_fields.insert(k.clone(), field_tree);
+        new_map.insert_shared(succinctly::jq::SharableString::from(k), v.clone());
+        new_fields.insert(k.to_owned(), field_tree);
         new_keys.shift_remove(k);
         if let Some(km) = from_tree.key_meta(k) {
             let kept = if strip_key_anchors {
@@ -9168,12 +9166,12 @@ fn explode_default_merge_at_node(
                 Some(km.clone())
             };
             if let Some(kept) = kept {
-                new_keys.insert(k.clone(), kept);
+                new_keys.insert(k.to_owned(), kept);
             }
         }
     };
     for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
-        if k.as_str() != "<<" && last_idx.get(k.as_str()) == Some(&idx) {
+        if k != "<<" && last_idx.get(k) == Some(&idx) {
             put(k, v, tree.field(k).clone(), tree, false);
         }
     }
@@ -9181,7 +9179,7 @@ fn explode_default_merge_at_node(
     for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
         let is_last = src_idx + 1 == source_count;
         for (sk, sv) in src_map {
-            if is_last && later_own.contains(sk.as_str()) {
+            if is_last && later_own.contains(sk) {
                 continue;
             }
             let mut copied_tree = src_tree.field(sk).clone();
@@ -9191,7 +9189,7 @@ fn explode_default_merge_at_node(
     }
     for (offset, &(k, v)) in entries[merge_idx + 1..].iter().enumerate() {
         let idx = merge_idx + 1 + offset;
-        if last_idx.get(k.as_str()) == Some(&idx) {
+        if last_idx.get(k) == Some(&idx) {
             put(k, v, tree.field(k).clone(), tree, false);
         }
     }
@@ -9259,33 +9257,32 @@ fn explode_default_merges_for_json(
                 if let Some(merge_val) = map.get("<<") {
                     let merge_tree = tree.field("<<");
                     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
-                    let entries: Vec<(&String, &OwnedValue)> = map.occurrences().collect();
-                    if let Some(merge_idx) = entries.iter().rposition(|(k, _)| k.as_str() == "<<") {
+                    let entries: Vec<(&str, &OwnedValue)> = map.occurrences().collect();
+                    if let Some(merge_idx) = entries.iter().rposition(|(k, _)| *k == "<<") {
                         let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
                         for (idx, &(k, _)) in entries.iter().enumerate() {
-                            last_idx.insert(k.as_str(), idx);
+                            last_idx.insert(k, idx);
                         }
-                        let later_own: std::collections::BTreeSet<&str> = entries[merge_idx + 1..]
-                            .iter()
-                            .map(|(k, _)| k.as_str())
-                            .collect();
+                        let later_own: std::collections::BTreeSet<&str> =
+                            entries[merge_idx + 1..].iter().map(|(k, _)| *k).collect();
                         let mut new_map = ObjectMap::with_capacity(map.len());
                         for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
-                            if k.as_str() != "<<" && last_idx.get(k.as_str()) == Some(&idx) {
+                            if k != "<<" && last_idx.get(k) == Some(&idx) {
                                 let mut cloned = v.clone();
                                 explode_default_merges_for_json(
                                     &mut cloned,
                                     tree.field(k),
                                     anchors,
                                 )?;
-                                new_map.insert(k.clone(), cloned);
+                                new_map
+                                    .insert_shared(succinctly::jq::SharableString::from(k), cloned);
                             }
                         }
                         let source_count = sources.len();
                         for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
                             let is_last = src_idx + 1 == source_count;
                             for (sk, sv) in src_map {
-                                if is_last && later_own.contains(sk.as_str()) {
+                                if is_last && later_own.contains(sk) {
                                     continue;
                                 }
                                 let mut cloned = sv.clone();
@@ -9294,19 +9291,23 @@ fn explode_default_merges_for_json(
                                     src_tree.field(sk),
                                     anchors,
                                 )?;
-                                new_map.insert(sk.clone(), cloned);
+                                new_map.insert_shared(
+                                    succinctly::jq::SharableString::from(sk),
+                                    cloned,
+                                );
                             }
                         }
                         for (offset, &(k, v)) in entries[merge_idx + 1..].iter().enumerate() {
                             let idx = merge_idx + 1 + offset;
-                            if last_idx.get(k.as_str()) == Some(&idx) {
+                            if last_idx.get(k) == Some(&idx) {
                                 let mut cloned = v.clone();
                                 explode_default_merges_for_json(
                                     &mut cloned,
                                     tree.field(k),
                                     anchors,
                                 )?;
-                                new_map.insert(k.clone(), cloned);
+                                new_map
+                                    .insert_shared(succinctly::jq::SharableString::from(k), cloned);
                             }
                         }
                         *map = new_map;
@@ -9373,13 +9374,13 @@ fn splice_merge(map: &mut ObjectMap, tree: &mut CommentTree) {
     let mut spliced = ObjectMap::with_capacity(map.len());
     let mut spliced_fields = IndexMap::new();
     let mut spliced_keys = IndexMap::new();
-    let mut put = |key: &String, value: &OwnedValue, from: &CommentTree| {
-        spliced.insert(key.clone(), value.clone());
-        spliced_fields.insert(key.clone(), from.field(key).clone());
+    let mut put = |key: &str, value: &OwnedValue, from: &CommentTree| {
+        spliced.insert(key.to_owned(), value.clone());
+        spliced_fields.insert(key.to_owned(), from.field(key).clone());
         spliced_keys.shift_remove(key);
         if let CommentTree::Object(_, _, from_keys) = from {
             if let Some(key_meta) = from_keys.get(key) {
-                spliced_keys.insert(key.clone(), key_meta.clone());
+                spliced_keys.insert(key.to_owned(), key_meta.clone());
             }
         }
     };
@@ -9781,11 +9782,7 @@ fn compute_validated_folded_keys<'v, 'c>(
     // If not sorting keys, decline when surviving local keys were reordered relative to `slots`
     // (e.g. `sort_keys(..)` reordered local keys around `<<`).
     if !sort_keys && slot_locals.len() > 1 {
-        let obj_locals: Vec<&str> = obj
-            .keys()
-            .map(String::as_str)
-            .filter(|k| slot_local_set.contains(k))
-            .collect();
+        let obj_locals: Vec<&str> = obj.keys().filter(|k| slot_local_set.contains(k)).collect();
         if obj_locals != slot_locals {
             return MergeVerdict::Decline;
         }
@@ -9831,9 +9828,7 @@ fn compute_validated_folded_keys<'v, 'c>(
                     if let Some(decl) = declared.get(anchor.as_str()) {
                         if let OwnedValue::Object(anchor_obj) = decl.value {
                             for (ak, av) in anchor_obj {
-                                expected_merged
-                                    .entry(ak.as_str())
-                                    .or_insert((av, decl.comments));
+                                expected_merged.entry(ak).or_insert((av, decl.comments));
                             }
                         }
                     }
@@ -9873,11 +9868,11 @@ fn compute_validated_folded_keys<'v, 'c>(
                             }
                             expected_merge_entry = Some(anchor_merge_entry);
                             for (ak, av) in anchor_obj {
-                                if !anchor_folded.contains(ak) {
+                                if !anchor_folded.iter().any(|f| f == ak) {
                                     if ak == "<<" {
                                         return MergeVerdict::Decline;
                                     }
-                                    expected_merged.insert(ak.as_str(), (av, decl.comments));
+                                    expected_merged.insert(ak, (av, decl.comments));
                                 }
                             }
                         } else {
@@ -9892,7 +9887,7 @@ fn compute_validated_folded_keys<'v, 'c>(
                                 return MergeVerdict::Decline;
                             }
                             for (ak, av) in anchor_obj {
-                                expected_merged.insert(ak.as_str(), (av, decl.comments));
+                                expected_merged.insert(ak, (av, decl.comments));
                             }
                         }
                     }
@@ -9985,7 +9980,7 @@ fn compute_validated_folded_keys<'v, 'c>(
         let mut redeclared_before_sorted_merge: std::collections::BTreeSet<&'c str> =
             std::collections::BTreeSet::new();
         for k in obj.keys() {
-            if k.as_str() < "<<" && !folded_keys.iter().any(|f| f == k) {
+            if k < "<<" && !folded_keys.iter().any(|f| f == k) {
                 if let Some(ka) = comments.key_anchor(k) {
                     redeclared_before_sorted_merge.insert(ka);
                 }
@@ -10014,14 +10009,14 @@ fn compute_validated_folded_keys<'v, 'c>(
     // before `!!merge <<: *c` and clobbered on read-back.
     if sort_keys && !record.spec_mode {
         for k in obj.keys() {
-            if k.as_str() < "<<"
+            if k < "<<"
                 && !folded_keys.iter().any(|f| f == k)
-                && (expected_merged.contains_key(k.as_str())
+                && (expected_merged.contains_key(k)
                     || record.slots.iter().any(|slot| match slot {
                         MergeSlotRecord::Merge(entry) => entry
                             .anchors
                             .iter()
-                            .any(|a| anchor_supplies_key(a.as_str(), k.as_str(), declared)),
+                            .any(|a| anchor_supplies_key(a.as_str(), k, declared)),
                         MergeSlotRecord::Local(_) => false,
                     }))
             {
@@ -10040,22 +10035,22 @@ fn folded_emit_key_order<'v>(
     record: &MappingMergeRecord,
     folded_keys: &[String],
     sort_keys: bool,
-) -> Vec<&'v String> {
+) -> Vec<&'v str> {
     if sort_keys {
-        let mut order: Vec<&'v String> = obj
+        let mut order: Vec<&'v str> = obj
             .keys()
-            .filter(|k| !folded_keys.iter().any(|f| f == *k))
+            .filter(|k| !folded_keys.iter().any(|f| f == k))
             .collect();
-        order.sort();
+        order.sort_unstable();
         return order;
     }
-    let mut order: Vec<&'v String> = Vec::with_capacity(obj.len());
+    let mut order: Vec<&'v str> = Vec::with_capacity(obj.len());
     let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for slot in &record.slots {
         if let MergeSlotRecord::Local(k) = slot {
             if !folded_keys.iter().any(|f| f == k) {
                 if let Some((ok, _)) = obj.get_key_value(k.as_str()) {
-                    if seen.insert(ok.as_str()) {
+                    if seen.insert(ok) {
                         order.push(ok);
                     }
                 }
@@ -10063,7 +10058,7 @@ fn folded_emit_key_order<'v>(
         }
     }
     for k in obj.keys() {
-        if !folded_keys.iter().any(|f| f == k) && seen.insert(k.as_str()) {
+        if !folded_keys.iter().any(|f| f == k) && seen.insert(k) {
             order.push(k);
         }
     }
@@ -10071,10 +10066,10 @@ fn folded_emit_key_order<'v>(
 }
 
 /// Keys of `obj` in standard YAML emission order (sorted if `sort_keys`).
-fn sorted_object_keys<'v>(obj: &'v ObjectMap, sort_keys: bool) -> Vec<&'v String> {
-    let mut keys: Vec<&'v String> = obj.keys().collect();
+fn sorted_object_keys<'v>(obj: &'v ObjectMap, sort_keys: bool) -> Vec<&'v str> {
+    let mut keys: Vec<&'v str> = obj.keys().collect();
     if sort_keys {
-        keys.sort();
+        keys.sort_unstable();
     }
     keys
 }
@@ -10237,8 +10232,8 @@ fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> Owne
             let mut out = ObjectMap::with_capacity(map.len());
             for (key, member) in map {
                 if key != "<<" || sources.is_none() {
-                    out.insert(
-                        key.clone(),
+                    out.insert_shared(
+                        succinctly::jq::SharableString::from(key),
                         merges_resolved(member, tree.field(key), depth + 1),
                     );
                 }
@@ -10246,9 +10241,9 @@ fn merges_resolved(value: &OwnedValue, tree: &CommentTree, depth: usize) -> Owne
             for (source, source_tree) in sources.unwrap_or_default() {
                 if let OwnedValue::Object(members) = merges_resolved(source, source_tree, depth + 1)
                 {
-                    for (key, member) in &members {
-                        if !out.contains_key(key) {
-                            out.insert(key.clone(), member.clone());
+                    for (key, member) in members.into_shared_iter() {
+                        if !out.contains_key(key.as_str()) {
+                            out.insert_shared(key, member);
                         }
                     }
                 }
@@ -10377,7 +10372,7 @@ fn scan_merge_records<'v, 'c>(
     let mut own_folded_keys: Option<Vec<String>> = None;
     match value {
         OwnedValue::Object(obj) => {
-            let keys: Vec<&'v String> = if let Some(record) = comments.meta().merge_record() {
+            let keys: Vec<&'v str> = if let Some(record) = comments.meta().merge_record() {
                 match compute_validated_folded_keys(obj, comments, record, declared, sort_keys) {
                     MergeVerdict::Fold(folded_keys) => {
                         let order = folded_emit_key_order(obj, record, &folded_keys, sort_keys);
@@ -10408,8 +10403,8 @@ fn scan_merge_records<'v, 'c>(
                 if let Some(key_anc) = comments.key_anchor(k) {
                     declared.shift_remove(key_anc);
                 }
-                if let Some(v) = obj.get(k.as_str()) {
-                    path.push(TreeStep::Key(k.as_str()));
+                if let Some(v) = obj.get(k) {
+                    path.push(TreeStep::Key(k));
                     scan_merge_records(
                         v,
                         comments.field(k),
@@ -10546,7 +10541,7 @@ impl ReplayOrigin {
                             }
                         }
                         if let Some(name) = tree.key_anchor(key) {
-                            declared.insert(name.to_string(), OwnedValue::string(key.as_str()));
+                            declared.insert(name.to_string(), OwnedValue::string(key));
                         }
                         note(field, tree.field(key), declared, was);
                     }
@@ -10673,9 +10668,9 @@ fn scan_anchor_soundness<'v, 'c>(
             // precedes its aliases (a forward reference is rejected at
             // index build) — so walking sorted there can only drop a mark
             // that would have been fine, never keep one that wouldn't.
-            let mut keys: Vec<&String> = fields.keys().collect();
+            let mut keys: Vec<&str> = fields.keys().collect();
             if sort_keys {
-                keys.sort();
+                keys.sort_unstable();
             }
             for k in keys {
                 let Some(v) = fields.get(k) else { continue };
@@ -10692,15 +10687,15 @@ fn scan_anchor_soundness<'v, 'c>(
                     if !keeps.unwrap_or_else(
                         || matches!(declared.get(name), Some(d) if d.reads_as_key(k)),
                     ) {
-                        unresolvable.keys.push((path.clone(), k.as_str()));
+                        unresolvable.keys.push((path.clone(), k));
                     }
                 }
                 // #2598: a key's `&name` is declared before its value is
                 // reached, and stands for the key's own text.
                 if let Some(name) = comments.key_anchor(k) {
-                    declared.insert(name, Declared::Key(k.as_str()));
+                    declared.insert(name, Declared::Key(k));
                 }
-                path.push(TreeStep::Key(k.as_str()));
+                path.push(TreeStep::Key(k));
                 scan_anchor_soundness(
                     v,
                     comments.field(k),
@@ -12249,13 +12244,13 @@ fn apply_compound_op_owned(
             (OwnedValue::Object(l), OwnedValue::Object(r)) => {
                 let mut merged = l.clone();
                 for (key, value) in r {
-                    merged.insert(key.clone(), value.clone());
+                    merged.insert_shared(succinctly::jq::SharableString::from(key), value.clone());
                 }
                 Some(OwnedValue::Object(merged))
             }
-            (OwnedValue::String(l), OwnedValue::String(r)) => {
-                Some(OwnedValue::String(format!("{}{}", **l, **r).into()))
-            }
+            (OwnedValue::String(l), OwnedValue::String(r)) => Some(OwnedValue::String(
+                format!("{}{}", l.as_str(), r.as_str()).into(),
+            )),
             _ => Some(OwnedValue::Int(as_int(left)?.wrapping_add(as_int(rhs)?))),
         },
         AssignOp::Sub => Some(OwnedValue::Int(as_int(left)?.wrapping_sub(as_int(rhs)?))),
@@ -12510,8 +12505,8 @@ fn resolve_compound_alias_writes(
                     };
                     for (key, _) in read_fields {
                         let mut full = target.clone();
-                        full.push(PathStep::Key(key.clone()));
-                        let field = src_fields.and_then(|fields| fields.get(key.as_str()));
+                        full.push(PathStep::Key(key.to_owned()));
+                        let field = src_fields.and_then(|fields| fields.get(key));
                         let (field_source, clear_if_none) = match field {
                             Some(f) if contains_alias_mark(f) => (Some(f.clone()), false),
                             _ => (None, true),
@@ -14027,10 +14022,7 @@ fn copy_spellings_recursive(source: &CommentTree, written: &OwnedValue, target: 
             CommentTree::Object(_, dst_fields, _),
         ) => {
             for (key, val) in vals {
-                if let (Some(src), Some(dst)) = (
-                    src_fields.get(key.as_str()),
-                    dst_fields.get_mut(key.as_str()),
-                ) {
+                if let (Some(src), Some(dst)) = (src_fields.get(key), dst_fields.get_mut(key)) {
                     copy_spellings_recursive(src, val, dst);
                 }
             }
@@ -17558,7 +17550,7 @@ fn resolve_one_meta_assign(
             if let Some(OwnedValue::Object(obj)) = owned_value_at(current, path) {
                 for key in obj.keys() {
                     let mut member = path.clone();
-                    member.push(MetaPathStep::Key(key.clone()));
+                    member.push(MetaPathStep::Key(key.to_owned()));
                     keys.push((member, true));
                 }
             }
@@ -17978,7 +17970,7 @@ fn apply_meta_assign_writes(
             // The comment tree may still hold a leaf where a later stage built a container: grow
             // it to the first entry, which is where the head lands.
             let first_key = match node_value {
-                OwnedValue::Object(o) => o.keys().next().cloned(),
+                OwnedValue::Object(o) => o.keys().next().map(str::to_owned),
                 _ => None,
             };
             // Grow the parent container from `value` so an entry write on a newly built mapping
@@ -18391,17 +18383,15 @@ fn grow_parent_container_for_entry(
                 let meta = parent.take_meta();
                 let mut fields = IndexMap::with_capacity(val_fields.len());
                 for key in val_fields.keys() {
-                    fields.insert(key.clone(), CommentTree::empty());
+                    fields.insert(key.to_owned(), CommentTree::empty());
                 }
                 *parent = CommentTree::object(meta, fields, IndexMap::new());
             } else if let CommentTree::Object(_, fields, _) = parent {
-                if val_fields.keys().any(|k| !fields.contains_key(k.as_str())) {
+                if val_fields.keys().any(|k| !fields.contains_key(k)) {
                     let mut rebuilt = IndexMap::with_capacity(val_fields.len());
                     for key in val_fields.keys() {
-                        let child = fields
-                            .swap_remove(key.as_str())
-                            .unwrap_or_else(CommentTree::empty);
-                        rebuilt.insert(key.clone(), child);
+                        let child = fields.swap_remove(key).unwrap_or_else(CommentTree::empty);
+                        rebuilt.insert(key.to_owned(), child);
                     }
                     **fields = rebuilt;
                 }
@@ -24135,10 +24125,10 @@ fn defer_held_line_comments_at(
                 };
                 // A member the tree never saw (one the write added) has nothing to move, but can
                 // still take a held comment.
-                if held.key.is_some() && !fields.contains_key(key.as_str()) {
-                    fields.insert(key.clone(), CommentTree::empty());
+                if held.key.is_some() && !fields.contains_key(key) {
+                    fields.insert(key.to_owned(), CommentTree::empty());
                 }
-                let Some(slot) = fields.get_mut(key.as_str()) else {
+                let Some(slot) = fields.get_mut(key) else {
                     continue;
                 };
                 // A block collection is written on the lines below its key, so the held comment
@@ -24210,10 +24200,10 @@ fn head_comment_first_member(tree: &mut CommentTree, value: &OwnedValue, comment
         (CommentTree::Object(_, fields, _), OwnedValue::Object(members)) => {
             match members.keys().next() {
                 Some(key) => {
-                    if !fields.contains_key(key.as_str()) {
-                        fields.insert(key.clone(), CommentTree::empty());
+                    if !fields.contains_key(key) {
+                        fields.insert(key.to_owned(), CommentTree::empty());
                     }
-                    fields.get_mut(key.as_str())
+                    fields.get_mut(key)
                 }
                 None => None, // patchcov: coverage tolerate-line reason="unreachable: only a non-empty collection, written in block style, is given a held comment on its dash"
             }
@@ -24646,7 +24636,7 @@ fn write_result<W: Write>(
             value,
             WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst),
         ) {
-            String::clone(s)
+            s.as_str().to_owned()
         } else {
             // A root anchor is written only for a container, matching
             // `YamlCursor::write_leading_anchor` in `light.rs` — real yq
@@ -25166,7 +25156,7 @@ enum ObjectEntries<'a> {
 /// One entry of a mapping: its key, its value, whether it is the live (last) entry of its key,
 /// and, for a shadow, its position among that key's earlier entries (0 for the first), which is
 /// how [`field_comments_of`] finds the spelling the tree kept for it (#6335).
-type ObjectEntry<'a> = (&'a String, &'a OwnedValue, bool, usize);
+type ObjectEntry<'a> = (&'a str, &'a OwnedValue, bool, usize);
 
 /// Counts the entries seen per key: the one definition of "the n-th earlier entry of this key"
 /// that the writer ([`ObjectEntries`]) and the `to_entries` trace
@@ -25669,7 +25659,7 @@ fn emit_yaml_value_at_depth(
                 // Flow style for nested in flow context
                 let ci = flow_continuation(indent, &config.indent_str);
                 let child_indent = flow_child_indent(&ci, &config.indent_str);
-                let render_flow_field = |k: &String, v: &OwnedValue, live: bool, ordinal: usize| {
+                let render_flow_field = |k: &str, v: &OwnedValue, live: bool, ordinal: usize| {
                     let kc = key_comments_of(comments, live);
                     let key = with_key_anchor(
                         kc,
@@ -25715,7 +25705,7 @@ fn emit_yaml_value_at_depth(
                 with_container_tag(value, comments, rendered)
             } else {
                 // Block style mapping
-                let render_block_field = |k: &String,
+                let render_block_field = |k: &str,
                                           v: &OwnedValue,
                                           live: bool,
                                           ordinal: usize,
@@ -26033,7 +26023,7 @@ fn emit_yaml_value_at_depth(
 /// One entry emitted for a mapping whose `<<` merge record passed soundness (#8721).
 enum MappedEmitItem<'a> {
     Merge(&'a MergeEntryRecord),
-    Local(&'a String, &'a OwnedValue),
+    Local(&'a str, &'a OwnedValue),
 }
 
 /// Builds the exact ordered list of `Merge` and `Local` entries to emit for a mapping with a
@@ -26066,7 +26056,7 @@ fn collect_folded_emit_items<'a>(
     // Append any newly added local keys (e.g. `.y.new = 5`) or diverged overrides (e.g.
     // `.y |= . + {r: 3}`) after the recorded slots, matching yq.
     for (k, v) in obj {
-        if !is_folded(k) && emitted_locals.insert(k.as_str()) {
+        if !is_folded(k) && emitted_locals.insert(k) {
             items.push(MappedEmitItem::Local(k, v));
         }
     }
@@ -26075,11 +26065,11 @@ fn collect_folded_emit_items<'a>(
         items.sort_by(|a, b| {
             let ka = match a {
                 MappedEmitItem::Merge(_) => "<<",
-                MappedEmitItem::Local(k, _) => k.as_str(),
+                MappedEmitItem::Local(k, _) => k,
             };
             let kb = match b {
                 MappedEmitItem::Merge(_) => "<<",
-                MappedEmitItem::Local(k, _) => k.as_str(),
+                MappedEmitItem::Local(k, _) => k,
             };
             ka.cmp(kb)
         });
@@ -31589,7 +31579,7 @@ mod tests {
         };
         let numbered = |tree: &CommentTree, sort_keys: bool| -> Vec<(String, bool, usize)> {
             ObjectEntries::of(&obj, tree, sort_keys)
-                .map(|(k, _, live, ordinal)| (k.clone(), live, ordinal))
+                .map(|(k, _, live, ordinal)| (k.to_owned(), live, ordinal))
                 .collect()
         };
         let entry = |k: &str, live: bool, ordinal: usize| (k.to_string(), live, ordinal);

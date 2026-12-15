@@ -552,7 +552,7 @@ impl<'a> Reader<'a> {
                 self.object(depth, capacity, prev)
             }
             b'[' => self.array(depth),
-            b'"' => self.string().map(|s| OwnedValue::String(s.into())),
+            b'"' => self.string().map(OwnedValue::String),
             b't' => self.literal(b"true", OwnedValue::Bool(true)),
             b'f' => self.literal(b"false", OwnedValue::Bool(false)),
             b'n' => self.literal(b"null", OwnedValue::Null),
@@ -675,7 +675,7 @@ impl<'a> Reader<'a> {
 
     /// A string with no escape but the single-character ones and `\u` of a non-surrogate; a raw
     /// control byte or anything else is the general route's.
-    fn string(&mut self) -> Option<String> {
+    fn string(&mut self) -> Option<SharableString> {
         self.at += 1;
         let start = self.at;
         // The common string has no escape: one SWAR scan for the closing quote.
@@ -684,7 +684,7 @@ impl<'a> Reader<'a> {
         match self.bytes[at] {
             b'"' => {
                 self.at = at + 1;
-                return self.slice(start, at).map(String::from);
+                return self.slice(start, at).map(SharableString::from);
             }
             b'\\' => {}
             _ => return None,
@@ -694,7 +694,7 @@ impl<'a> Reader<'a> {
             match *self.bytes.get(at)? {
                 b'"' => {
                     self.at = at + 1;
-                    return Some(out);
+                    return Some(SharableString::from(out));
                 }
                 b'\\' => {
                     let escaped = match *self.bytes.get(at + 1)? {
@@ -994,7 +994,7 @@ impl<'a> Reader<'a> {
             }
             let key = match shared {
                 Some(key) => key,
-                None => SharableString::from(self.string()?),
+                None => self.string()?,
             };
             self.nodes += 1;
             self.space();

@@ -47,9 +47,9 @@ use super::deferred_bind::{
     deferred_bind_cursor, deferred_bind_reads, deferred_bind_reads_yq, mentions_var, DeferredReads,
 };
 use super::document::{
-    checked_cursors_key, checked_cursors_key_lazy, checked_member_key, child_tail_gap_ok,
-    collapsed_fields_if, container_tail_gap_ok, effective_fields_checked,
-    effective_fields_checked_collapsing, effective_fields_checked_iter,
+    checked_cursors_key, checked_cursors_key_lazy, checked_cursors_key_shared,
+    checked_member_key_shared, child_tail_gap_ok, collapsed_fields_if, container_tail_gap_ok,
+    effective_fields_checked, effective_fields_checked_collapsing, effective_fields_checked_iter,
     effective_fields_with_raw_last, effective_len_checked, effective_value_cursors_checked,
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, key_delimiter_ok, key_display_string,
     key_display_string_kind, key_hash, key_is_malformed, raw_walk_len, repeat_plan_checked,
@@ -600,9 +600,12 @@ fn plain_number_answer<S: EvalSemantics>(expr: &Expr, number: &OwnedValue) -> Op
                 let ObjectKey::Literal(key) = &entry.key else {
                     return None;
                 };
-                pairs.push((key.clone(), plain_number_answer::<S>(&entry.value, number)?));
+                pairs.push((
+                    SharableString::from(key.as_str()),
+                    plain_number_answer::<S>(&entry.value, number)?,
+                ));
             }
-            let fields = crate::jq::eval::object_from_pairs::<S>(pairs).ok()?;
+            let fields = crate::jq::eval::object_from_pairs::<S, _>(pairs).ok()?;
             Some(OwnedValue::Object(fields.into()))
         }
         Expr::As {
@@ -820,7 +823,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         while let Some((key_cursor, value_cursor, rest)) = f.uncons_cursors() {
             let key_value = key_cursor.value();
             let field_value = value_cursor.value();
-            let key = checked_cursors_key::<S, _, _>(
+            let key = checked_cursors_key_shared::<S, _, _>(
                 &key_value,
                 &key_cursor,
                 Some(&field_value),
@@ -830,7 +833,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
-            map.push::<S>(
+            map.push_shared::<S>(
                 key,
                 to_owned_checked_at_depth::<S, _>(&field_value, depth + 1)?,
             );
@@ -894,7 +897,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         // accessor rather than the plain `as_f64()`.
         Ok(document_float_to_owned::<S, V>(value, f))
     } else if let Some(s) = value.as_str() {
-        Ok(OwnedValue::String(s.into_owned().into()))
+        Ok(OwnedValue::String(s.into()))
     } else if let Some(reason) = value.string_decode_error() {
         Err(EvalError::decode_failure(reason))
     } else if value.is_error() {
@@ -1075,7 +1078,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
             // the walk avoids building `DocumentField`.
             let key_value = key_cursor.value();
             let field_value = value_cursor.value();
-            let key = checked_cursors_key::<S, _, _>(
+            let key = checked_cursors_key_shared::<S, _, _>(
                 &key_value,
                 &key_cursor,
                 Some(&field_value),
@@ -1085,7 +1088,7 @@ fn to_owned_at_depth<S: EvalSemantics, V: DocumentValue>(
                 &mut guard,
                 is_first,
             )?;
-            map.push::<S>(
+            map.push_shared::<S>(
                 key,
                 to_owned_at_depth::<S, _>(&field_value, Some(&value_cursor), depth + 1)?,
             );
@@ -1213,7 +1216,7 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
         })
     } else if let Some(s) = value.as_str() {
         Ok(if keep {
-            OwnedValue::String(s.into_owned().into())
+            OwnedValue::String(s.into())
         } else {
             OwnedValue::Null
         })
@@ -1790,7 +1793,7 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
                 }
             }
             if !s.is_unquoted() {
-                return Some(OwnedValue::String(text.into_owned().into()));
+                return Some(OwnedValue::String(text.into()));
             }
             Some(resolved_scalar_to_owned::<S>(
                 s.resolve_plain_scalar(&text),
@@ -2406,7 +2409,7 @@ fn to_owned_cursor_at_depth_holed<
         // keys -- empty unless `nested` names one.
         let mut watched: Vec<(usize, OwnedValue)> = Vec::new();
         // #6232: the key of the member that is the hole or above it, in a walk that has one.
-        let mut pinned: Option<String> = None;
+        let mut pinned: Option<SharableString> = None;
         if C::REUSE_FIELD_VALUE
             && !C::HAS_DELIMITER_CHECKS
             && B::KEEPS_MEMBERS
@@ -2419,7 +2422,7 @@ fn to_owned_cursor_at_depth_holed<
             // half of `checked_key` that is not a delimiter check) on a
             // slimmer member (#2664).
             f.try_for_each_member(|key, member_value, value_cursor| {
-                let key = checked_member_key::<S, _, _>(&key, &f, map.map(), &mut guard)?;
+                let key = checked_member_key_shared::<S, _, _>(&key, &f, map.map(), &mut guard)?;
                 let child = walk_child::<S, _, B>(
                     &value_cursor,
                     Some(member_value),
@@ -2429,7 +2432,7 @@ fn to_owned_cursor_at_depth_holed<
                     scalar_override,
                     nested,
                 )?;
-                map.push::<S>(key, child);
+                map.push_shared::<S>(key, child);
                 Ok(())
             })?;
             return Ok(B::object(map));
@@ -2441,7 +2444,7 @@ fn to_owned_cursor_at_depth_holed<
             // value twice before `walk_member`).
             let key_value = key_cursor.value();
             let key = if B::KEEPS_MEMBERS {
-                checked_cursors_key::<S, _, _>(
+                checked_cursors_key_shared::<S, _, _>(
                     &key_value,
                     &key_cursor,
                     None,
@@ -2462,7 +2465,7 @@ fn to_owned_cursor_at_depth_holed<
                     consumed,
                     &mut ledger,
                 )?;
-                String::new()
+                SharableString::new()
             };
             let standing = hole.standing(&value_cursor, depth + 1);
             // A hole is a `null` in a walk that keeps its members, whose keys this reads. A
@@ -2472,7 +2475,7 @@ fn to_owned_cursor_at_depth_holed<
                 // lookup that found it and this walk disagree about which one it is, and the
                 // caller leaves such a document to the whole-document route.
                 if pinned.as_ref().is_some_and(|pinned| *pinned == key)
-                    || (standing != HoleStanding::Elsewhere && map.map().contains_key(&key))
+                    || (standing != HoleStanding::Elsewhere && map.map().contains_key(key.as_str()))
                 {
                     return Err(EvalError::new("a key repeated on the way to the hole"));
                 }
@@ -2497,16 +2500,16 @@ fn to_owned_cursor_at_depth_holed<
                 // earlier watched member is in no value this walk returns -- except as
                 // a shadow under a mode that keeps repeated keys (ADR-0027), which a
                 // path step cannot name, so an anchor under it is not filled either.
-                if map.map().contains_key(&key) {
+                if map.map().contains_key(key.as_str()) {
                     watched.retain(|(_, k)| !matches!(k, OwnedValue::String(k) if *k == key));
                 }
                 let node = value_cursor.node_id();
                 if nested.contains(&node) {
-                    watched.push((node, OwnedValue::String(key.clone().into())));
+                    watched.push((node, OwnedValue::String(key.clone())));
                 }
             }
             if B::KEEPS_MEMBERS {
-                map.push::<S>(key, child);
+                map.push_shared::<S>(key, child);
             }
             last_field = Some(value_cursor);
             f = rest;
@@ -5208,10 +5211,7 @@ pub fn attach_dash_comment(
                 }
             }
             (CommentTree::Object(_, fields, _), OwnedValue::Object(map)) if !map.is_empty() => {
-                let first = map
-                    .iter()
-                    .next()
-                    .and_then(|(key, _)| fields.get_mut(key.as_str()));
+                let first = map.iter().next().and_then(|(key, _)| fields.get_mut(key));
                 if let Some(first) = first {
                     let meta = with_head(first.meta(), comment);
                     *first.meta_mut() = meta;
@@ -5883,9 +5883,9 @@ fn materialize_lazy_keys<V: DocumentValue, S: EvalSemantics>(
 ) -> Result<OwnedValue, EvalError> {
     if sorted && collapse {
         // #7260: jq's keys are strings, so the string walk that sorts them answers.
-        let keys = crate::jq::document::sorted_effective_keys(fields, collapse)?;
+        let keys = crate::jq::document::sorted_effective_keys_shared(fields, collapse)?;
         return Ok(OwnedValue::array_from(
-            keys.into_iter().map(OwnedValue::string).collect(),
+            keys.into_iter().map(OwnedValue::String).collect(),
         ));
     }
     let mut keys = effective_key_values::<_, S>(fields, collapse)?;
@@ -5955,14 +5955,14 @@ pub(crate) fn key_owned_value<V: DocumentValue, C: DocumentCursor, S: EvalSemant
         return Ok(None);
     };
     if is_fallback || !key_spelling_may_retype(&display) || key_cursor.explicit_tag().is_some() {
-        return Ok(Some(OwnedValue::String(display.into_owned().into())));
+        return Ok(Some(OwnedValue::String(display.into())));
     }
     let owned = to_owned_cursor::<S, _>(key_cursor)?;
     Ok(Some(
         if key_owned_value_spells_canonically(&owned, &display) {
             owned
         } else {
-            OwnedValue::String(display.into_owned().into())
+            OwnedValue::String(display.into())
         },
     ))
 }
@@ -6907,7 +6907,7 @@ impl<V: DocumentValue> LazySeq<V> {
 /// Boxed in [`GenericResult`] and its sink item, whose size pins hold.
 #[derive(Clone)]
 pub struct LazyObject<V: DocumentValue> {
-    entries: Vec<(String, LazyElem<V>)>,
+    entries: Vec<(SharableString, LazyElem<V>)>,
 }
 
 // See `LazyElem`'s `Debug` impl for why this is hand-written and opaque.
@@ -6921,7 +6921,7 @@ impl<V: DocumentValue> core::fmt::Debug for LazyObject<V> {
 
 impl<V: DocumentValue> LazyObject<V> {
     /// The members in construction order, by value.
-    pub fn into_entries(self) -> Vec<(String, LazyElem<V>)> {
+    pub fn into_entries(self) -> Vec<(SharableString, LazyElem<V>)> {
         self.entries
     }
 
@@ -6952,7 +6952,10 @@ impl<V: DocumentValue> LazyObject<V> {
                 elems.push(elem);
             }
             let values = to_owned_all_elems_shared::<S, V>(&elems)?;
-            return Ok(OwnedValue::object_from(keys.into_iter().zip(values)));
+            let pairs: Vec<(SharableString, OwnedValue)> = keys.into_iter().zip(values).collect();
+            return Ok(OwnedValue::Object(
+                FieldMap::from_unique_shared_entries(pairs).into(),
+            ));
         }
         let mut members = vec_with_capacity(self.entries.len());
         for (key, elem) in self.entries {
@@ -6962,7 +6965,9 @@ impl<V: DocumentValue> LazyObject<V> {
             };
             members.push((key, value));
         }
-        Ok(OwnedValue::object_from(members))
+        Ok(OwnedValue::Object(
+            FieldMap::from_unique_shared_entries(members).into(),
+        ))
     }
 }
 
@@ -7583,7 +7588,7 @@ fn encoder_comments_of_tree(
                         foot: String::new(),
                     };
                     EncoderEntry {
-                        key: key.clone(),
+                        key: key.to_owned(),
                         key_comments: EncoderNodeComments {
                             head: tree_comment_block(child_meta.head_comment()),
                             line: tree.key_comment(key).unwrap_or_default().to_string(),
@@ -19323,7 +19328,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
             };
             // `DocPathWalk` is only compiled in jq mode (`!self.staged`).
             debug_assert_ne!(S::TAG, EvalTag::Yq);
-            let mut component = OwnedValue::String(key.into_owned().into());
+            let mut component = OwnedValue::String(key.into());
             let kind = match field.value.type_name() {
                 "object" => NodeKind::Object,
                 "array" => NodeKind::Array,
@@ -21959,7 +21964,11 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
     handoff: Option<&mut Handoff<'e>>,
 ) -> GenericResult<V> {
     match unwrap_paren(expr) {
-        Expr::Field(name) => match obj.entries.into_iter().find(|(key, _)| key == name) {
+        Expr::Field(name) => match obj
+            .entries
+            .into_iter()
+            .find(|(key, _)| key.as_str() == name)
+        {
             Some((_, LazyElem::Cursor(c))) => GenericResult::OneCursor(c),
             Some((_, LazyElem::Owned(o))) => GenericResult::Owned(o),
             None => GenericResult::Owned(OwnedValue::Null),
@@ -21970,15 +21979,13 @@ fn fold_lazy_object_stage<'e, S: EvalSemantics, V: DocumentValue>(
         // The member names alone: no node is read. `keys` sorts by code point,
         // which is the byte order of a `String` (UTF-8 preserves it).
         Expr::Builtin(builtin @ (Builtin::Keys | Builtin::KeysUnsorted)) => {
-            let mut names: Vec<String> = obj.entries.into_iter().map(|(name, _)| name).collect();
+            let mut names: Vec<SharableString> =
+                obj.entries.into_iter().map(|(name, _)| name).collect();
             if matches!(builtin, Builtin::Keys) {
                 names.sort_unstable();
             }
             GenericResult::Owned(OwnedValue::array_from(
-                names
-                    .into_iter()
-                    .map(|name| OwnedValue::String(name.into()))
-                    .collect(),
+                names.into_iter().map(OwnedValue::String).collect(),
             ))
         }
         // yq mode keeps the fold it has always had: the head, then the rest a stage at a time.
@@ -28673,7 +28680,7 @@ fn continue_pipe_element_generic<S: EvalSemantics, V: DocumentValue>(
                 // `key_spelling_may_retype` is the same prefilter that keeps the
                 // type ladder off a key that could not be one.
                 if let Some(s) = v.as_str().filter(|s| !key_spelling_may_retype(s)) {
-                    let o = OwnedValue::String(s.into_owned().into());
+                    let o = OwnedValue::String(s.into());
                     if let Ok(flow) = try_owned_format_or_tostring_bypass::<S, V>(
                         rest.stages(),
                         o,
@@ -32155,11 +32162,11 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = match super::eval::object_from_pairs::<S>(acc.iter().cloned()) {
+        let object = match super::eval::object_from_pairs::<S, _>(acc.iter().cloned()) {
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
@@ -32238,7 +32245,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let escape = StashedEscape::new();
@@ -32253,11 +32260,11 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
-                ObjectKeySlot::Literal(s) => (*s).to_owned(),
+                ObjectKeySlot::Literal(s) => SharableString::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => String::clone(s),
+                    OwnedValue::String(s) => s.clone(),
                     _ => match yq_construction_key::<S>(key_owned) {
-                        Some(s) => s,
+                        Some(s) => SharableString::from(s),
                         None => {
                             if optional {
                                 return Demand::Continue;
@@ -45657,7 +45664,7 @@ fn collect_paths_generic<S: EvalSemantics, V: DocumentValue>(
             let mut component = if S::TAG == EvalTag::Yq {
                 yq_path_component(key, &field.key_cursor)
             } else {
-                OwnedValue::String(key.into_owned().into())
+                OwnedValue::String(key.into())
             };
             // #7260: every path beneath a container repeats this key.
             if field.value.is_iterable() {
@@ -45784,7 +45791,7 @@ fn collect_tostream_generic<S: EvalSemantics, V: DocumentValue>(
             let mut component = if S::TAG == EvalTag::Yq {
                 yq_path_component(key, &field.key_cursor)
             } else {
-                OwnedValue::String(key.into_owned().into())
+                OwnedValue::String(key.into())
             };
             // #7260: every event beneath a container repeats this key.
             if field.value.is_iterable() {
@@ -47345,11 +47352,11 @@ fn group_construct<S: EvalSemantics, V: DocumentValue>(
                     return None; // patchcov: coverage tolerate-line reason="unreachable: is_group_construct admits literal keys only (#7280)"
                 };
                 pairs.push((
-                    key.clone(),
+                    SharableString::from(key.as_str()),
                     group_construct_operand::<S, V>(&entry.value, group)?,
                 ));
             }
-            let fields = super::eval::object_from_pairs::<S>(pairs).ok()?;
+            let fields = super::eval::object_from_pairs::<S, _>(pairs).ok()?;
             Some(OwnedValue::Object(fields.into()))
         }
         Expr::Array(inner) => {
@@ -48998,7 +49005,7 @@ fn path_iterate_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>
                                     if S::TAG == EvalTag::Yq {
                                         yq_path_component(key, &field.key_cursor)
                                     } else {
-                                        OwnedValue::String(key.into_owned().into())
+                                        OwnedValue::String(key.into())
                                     }
                                 },
                                 node,
@@ -49689,10 +49696,9 @@ fn owned_nav_children<S: EvalSemantics>(
                 OwnedValue::Array(items) => (0..items.len())
                     .map(|i| OwnedValue::Int(i as i64))
                     .collect(),
-                OwnedValue::Object(map) => map
-                    .keys()
-                    .map(|k| OwnedValue::String(k.clone().into()))
-                    .collect(),
+                OwnedValue::Object(map) => {
+                    map.keys().map(|k| OwnedValue::String(k.into())).collect()
+                }
                 _ => Vec::new(),
             };
             // The owned evaluator yields exactly one value per member; a
@@ -50308,14 +50314,14 @@ fn path_context_item_to_owned<V: DocumentValue, S: EvalSemantics>(
                     "the walk emits OneCursorValue only for a key node \
                      `key_node_spells` accepted"
                 );
-                Ok(OwnedValue::String(s.into_owned().into()))
+                Ok(OwnedValue::String(s.into()))
             }
             Some(s) => {
                 let owned = to_owned_with_cursor::<_, S>(&v, Some(c))?;
                 Ok(if key_owned_value_spells_canonically(&owned, &s) {
                     owned
                 } else {
-                    OwnedValue::String(s.into_owned().into())
+                    OwnedValue::String(s.into())
                 })
             }
             // Unreachable through the gate above: a non-string token,
@@ -51869,7 +51875,7 @@ fn path_context_step_recurse_each<S: EvalSemantics, V: DocumentValue>(
     }) {
         let child_detached = step_detached_origin::<S, V>(pos);
         for (k, v) in map {
-            let key_val = OwnedValue::String(k.clone().into());
+            let key_val = OwnedValue::String(k.into());
             let trail = pos.trail.extend_from(key_val.clone(), &pos.node);
             children.push(PathContextPos {
                 node: PathNode::Owned(Rc::new(key_val), None),
@@ -54200,8 +54206,13 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     if let Some(object) = lazy_object_generic::<S, V>(entries, &value, optional, cursor) {
         return object;
     }
+    if route == super::eval::ObjectRoute::Fanout {
+        if let Some(object) = single_object_jq_generic::<S, V>(entries, &value, optional, cursor) {
+            return object;
+        }
+    }
     let mut objects = Vec::new();
-    let mut acc: Vec<(String, OwnedValue)> = vec_with_capacity(entries.len());
+    let mut acc: Vec<(SharableString, OwnedValue)> = vec_with_capacity(entries.len());
     let built = build_object_entries_generic::<S, V>(
         entries,
         &value,
@@ -54332,12 +54343,12 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = match super::eval::object_from_pairs::<YqSemantics>(acc.iter().cloned()) {
+        let object = match super::eval::object_from_pairs::<YqSemantics, _>(acc.iter().cloned()) {
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
@@ -54404,7 +54415,7 @@ fn each_object_value_yq_generic<V: DocumentValue>(
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
@@ -54421,11 +54432,11 @@ fn each_object_value_yq_generic<V: DocumentValue>(
                 Err(control) => return escape.stop(control),
             };
             let key_str = match &key {
-                ObjectKeySlot::Literal(s) => (*s).to_owned(),
+                ObjectKeySlot::Literal(s) => SharableString::from(*s),
                 ObjectKeySlot::Computed(key_owned) => match key_owned {
-                    OwnedValue::String(s) => String::clone(s),
+                    OwnedValue::String(s) => s.clone(),
                     _ => match yq_construction_key::<YqSemantics>(key_owned) {
-                        Some(s) => s,
+                        Some(s) => SharableString::from(s),
                         None => {
                             if optional {
                                 return Demand::Continue;
@@ -54542,7 +54553,7 @@ fn collect_object_generic<S: EvalSemantics, V: DocumentValue>(
             continue;
         }
         let mut maps = Vec::new();
-        let mut acc: Vec<(String, OwnedValue)> = Vec::new();
+        let mut acc: Vec<(SharableString, OwnedValue)> = Vec::new();
         match build_object_entries_generic::<S, V>(
             core::slice::from_ref(entry),
             value,
@@ -54626,7 +54637,7 @@ fn lazy_object_generic<S: EvalSemantics, V: DocumentValue>(
             return None;
         }
     }
-    let mut members: Vec<(String, LazyElem<V>)> = vec_with_capacity(entries.len());
+    let mut members: Vec<(SharableString, LazyElem<V>)> = vec_with_capacity(entries.len());
     // A member the object keeps as a node: a container, or a scalar that did
     // not decode (decode-or-defer, as `comma_array_generic` does, #3856).
     let mut holds_node = false;
@@ -54665,18 +54676,70 @@ fn lazy_object_generic<S: EvalSemantics, V: DocumentValue>(
             }
             _ => return None,
         };
-        members.push((name.to_string(), elem));
+        members.push((SharableString::from(name), elem));
     }
     if holds_node {
         return Some(GenericResult::LazyObject(Box::new(LazyObject {
             entries: members,
         })));
     }
-    let object = members.into_iter().map(|(name, elem)| match elem {
-        LazyElem::Owned(o) => (name, o),
-        LazyElem::Cursor(_) => unreachable!("a node is kept only when holds_node returned above"), // patchcov: coverage tolerate-line reason="unreachable: LazyElem::Cursor is built only together with holds_node = true, which returned above (#4044)"
-    });
-    Some(GenericResult::Owned(OwnedValue::object_from(object)))
+    let pairs: Vec<(SharableString, OwnedValue)> = members
+        .into_iter()
+        .map(|(name, elem)| match elem {
+            LazyElem::Owned(o) => (name, o),
+            LazyElem::Cursor(_) => {
+                unreachable!("a node is kept only when holds_node returned above")
+            } // patchcov: coverage tolerate-line reason="unreachable: LazyElem::Cursor is built only together with holds_node = true, which returned above (#4044)"
+        })
+        .collect();
+    Some(GenericResult::Owned(OwnedValue::Object(
+        FieldMap::from_unique_shared_entries(pairs).into(),
+    )))
+}
+
+/// Fast path for `object_construction_generic` in jq mode when every entry has a literal key and
+/// a single-valued pure value expression (e.g. `{k: .name, v: .id, t: (.score | type)}`): builds
+/// one `FieldMap` directly without an intermediate `acc` vector or recursive entry fan-out.
+#[inline(never)]
+fn single_object_jq_generic<S: EvalSemantics, V: DocumentValue>(
+    entries: &[ObjectEntry],
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> Option<GenericResult<V>> {
+    if S::TAG != EvalTag::Jq || entries.is_empty() {
+        return None;
+    }
+    for entry in entries {
+        if literal_object_key(entry).is_none() || !object_value_is_single_output_jq(&entry.value) {
+            return None;
+        }
+    }
+    let mut object: FieldMap<OwnedValue> = FieldMap::with_capacity(entries.len());
+    for entry in entries {
+        let name = literal_object_key(entry)?;
+        let val = match eval_single::<S, V>(&entry.value, value.clone(), optional, cursor) {
+            GenericResult::Owned(o) => o,
+            // STYLE-0012: materializing a value cursor raises only unsuppressible
+            // decode errors regardless of `optional`, matching `push_generic_owned_values`.
+            GenericResult::OneCursor(c) => match to_owned_cursor::<S, _>(&c) {
+                Ok(o) => o,
+                Err(e) => return Some(GenericResult::Error(e)),
+            },
+            // STYLE-0012: see the `OneCursor` arm above.
+            GenericResult::One(v) => match to_owned::<S, _>(&v) {
+                Ok(o) => o,
+                Err(e) => return Some(GenericResult::Error(e)),
+            },
+            GenericResult::None => return Some(GenericResult::None),
+            GenericResult::Error(e) => return Some(GenericResult::Error(e)),
+            GenericResult::Break(label) => return Some(GenericResult::Break(label)),
+            GenericResult::Halt(code) => return Some(GenericResult::Halt(code)),
+            _ => return None,
+        };
+        object.insert_shared(SharableString::from(name), val);
+    }
+    Some(GenericResult::Owned(OwnedValue::Object(object.into())))
 }
 
 /// Whether `expr` is pure and produces at most one value in jq mode (no
@@ -54753,7 +54816,6 @@ fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
             }
         }
     }
-
     // Single-pass multi-field projection: when constructing `{k1: .f1, k2: .f2, ...}` over a
     // JSON/document object with 2+ bare `.field` entries, walk the object's members once via
     // `find_cursors_memoized` instead of scanning the full object once per entry.
@@ -54776,8 +54838,7 @@ fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
         }
     }
 
-    let mut object: super::value::FieldMap<OwnedValue> =
-        super::value::FieldMap::with_capacity(entries.len());
+    let mut object: FieldMap<OwnedValue> = FieldMap::with_capacity(entries.len());
     let mut next_batch = 0usize;
     for (idx, entry) in entries.iter().enumerate() {
         let name = literal_object_key(entry)?;
@@ -54817,7 +54878,7 @@ fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
                 _ => return None,
             }
         };
-        object.insert(name.to_owned(), val);
+        object.insert_shared(SharableString::from(name), val);
     }
     Some(push_one_generic(
         GenericItem::Owned(OwnedValue::Object(object.into())),
@@ -54835,14 +54896,14 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
     sole: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscapeGeneric> {
     let Some((entry, rest)) = entries.split_first() else {
         let object = if sole {
-            super::eval::object_from_pairs::<S>(core::mem::take(acc))
+            super::eval::object_from_pairs::<S, _>(core::mem::take(acc))
         } else {
-            super::eval::object_from_pairs::<S>(acc.iter().cloned())
+            super::eval::object_from_pairs::<S, _>(acc.iter().cloned())
         };
         match object {
             Ok(object) => out.push(OwnedValue::Object(object.into())),
@@ -54858,7 +54919,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
         let eval_res = eval_single::<S, V>(&entry.value, value.clone(), optional, cursor);
         match eval_res {
             GenericResult::Owned(val) => {
-                acc.push((name.clone(), val));
+                acc.push((SharableString::from(name.as_str()), val));
                 let result = build_object_entries_generic::<S, V>(
                     rest, value, optional, cursor, sole, acc, out,
                 );
@@ -54870,7 +54931,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 // decode errors regardless of `optional`, matching `push_generic_owned_values`.
                 let val = to_owned_cursor::<S, _>(&c)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
-                acc.push((name.clone(), val));
+                acc.push((SharableString::from(name.as_str()), val));
                 let result = build_object_entries_generic::<S, V>(
                     rest, value, optional, cursor, sole, acc, out,
                 );
@@ -54881,7 +54942,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 // STYLE-0012: see the `OneCursor` arm above.
                 let val = to_owned::<S, _>(&v)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
-                acc.push((name.clone(), val));
+                acc.push((SharableString::from(name.as_str()), val));
                 let result = build_object_entries_generic::<S, V>(
                     rest, value, optional, cursor, sole, acc, out,
                 );
@@ -54903,7 +54964,7 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 let val_trailing = push_generic_owned_values::<_, S>(other, &mut vals);
                 let sole = sole && vals.len() == 1;
                 for val in vals {
-                    acc.push((name.clone(), val));
+                    acc.push((SharableString::from(name.as_str()), val));
                     let result = build_object_entries_generic::<S, V>(
                         rest, value, optional, cursor, sole, acc, out,
                     );
@@ -54944,9 +55005,9 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
             // #2508 (yq mode): same rule as `eval::build_object_entries`'s
             // own arm -- see `eval::yq_construction_key`'s doc comment.
             let key_str = match &key {
-                OwnedValue::String(s) => String::clone(s),
+                OwnedValue::String(s) => s.clone(),
                 _ => match yq_construction_key::<S>(&key) {
-                    Some(s) => s,
+                    Some(s) => SharableString::from(s),
                     None => {
                         return Err(if optional {
                             ObjectEscapeGeneric::Suppressed
@@ -55449,9 +55510,7 @@ fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSl
                 if let Some((field, _)) = listed.uncons() {
                     if field.key_cursor.same_node(c) {
                         if let Some(key) = key_display_string(&field.key) {
-                            return Ok(Some(CursorSlot::Key(OwnedValue::String(
-                                key.into_owned().into(),
-                            ))));
+                            return Ok(Some(CursorSlot::Key(OwnedValue::String(key.into()))));
                         }
                     }
                 }
@@ -55465,7 +55524,7 @@ fn scan_for_slot<C: DocumentCursor>(c: &C, parent: &C) -> Result<Option<CursorSl
                 let Some(key) = key_display_string(&field.key) else {
                     return Err(fields.malformed_member_error());
                 };
-                let key = OwnedValue::String(key.into_owned().into());
+                let key = OwnedValue::String(key.into());
                 return Ok(Some(if is_value {
                     CursorSlot::Value {
                         key,
@@ -55764,7 +55823,7 @@ fn element_slot_resumable<C: DocumentCursor>(
 /// not decode (a scan then names the malformed member).
 fn member_slot<C: DocumentCursor>(key_cursor: C, is_value: bool) -> Option<CursorSlot<C>> {
     let key_value = key_cursor.value();
-    let key = OwnedValue::String(key_display_string(&key_value)?.into_owned().into());
+    let key = OwnedValue::String(key_display_string(&key_value)?.into());
     Some(if is_value {
         CursorSlot::Value { key, key_cursor }
     } else {
@@ -55937,7 +55996,7 @@ fn yq_path_component<C: DocumentCursor>(display: Cow<'_, str>, key_cursor: &C) -
             return OwnedValue::Int(n);
         }
     }
-    OwnedValue::String(display.into_owned().into())
+    OwnedValue::String(display.into())
 }
 
 /// Whether `key` / `path` may hand on the key *node* of a string-keyed member whose spelling
@@ -56062,7 +56121,7 @@ fn retype_member_key<C: DocumentCursor>(
     key_cursor: &C,
 ) -> OwnedValue {
     match key {
-        OwnedValue::String(s) if retype => yq_path_component(Cow::Borrowed(&**s), key_cursor),
+        OwnedValue::String(s) if retype => yq_path_component(Cow::Borrowed(s.as_str()), key_cursor),
         other => other,
     }
 }
@@ -60866,12 +60925,12 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 None if value.as_object().is_some() => "map",
                 None => "scalar",
             };
-            GenericResult::Owned(OwnedValue::String(kind.to_string().into()))
+            GenericResult::Owned(OwnedValue::String(kind.into()))
         }
 
         Builtin::Style => {
             let style = cursor.map_or("", |c| node_style_getter(&c));
-            GenericResult::Owned(OwnedValue::String(style.to_string().into()))
+            GenericResult::Owned(OwnedValue::String(style.into()))
         }
 
         // The primary (first) entry keeps the strict, UTF-8-checked path
@@ -61189,19 +61248,19 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                     GenericResult::Owned(OwnedValue::array_from(result))
                 } else if all_objects {
                     // Transpose array of objects: [{a: 1}, {a: 2, b: 3}] → {a: [1, 2], b: [null, 3]}
-                    let mut all_keys: Vec<String> = Vec::new();
+                    let mut all_keys: Vec<&str> = Vec::new();
                     for item in &items {
                         if let OwnedValue::Object(obj) = item {
                             for key in obj.keys() {
-                                if !all_keys.contains(key) {
-                                    all_keys.push(key.clone());
+                                if !all_keys.contains(&key) {
+                                    all_keys.push(key);
                                 }
                             }
                         }
                     }
 
                     let mut result_obj = FieldMap::new();
-                    for key in &all_keys {
+                    for &key in &all_keys {
                         let mut values = vec_with_capacity(items.len());
                         for item in &items {
                             if let OwnedValue::Object(obj) = item {
@@ -61210,7 +61269,10 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                                 values.push(OwnedValue::Null);
                             }
                         }
-                        result_obj.insert(key.clone(), OwnedValue::array_from(values));
+                        result_obj.insert_shared(
+                            SharableString::from(key),
+                            OwnedValue::array_from(values),
+                        );
                     }
                     GenericResult::Owned(OwnedValue::Object(result_obj.into()))
                 } else if optional {
@@ -61268,7 +61330,7 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
                 return GenericResult::Error(error);
             }
             let type_name = tagged_type_name(&value, cursor);
-            GenericResult::Owned(OwnedValue::String(type_name.to_string().into()))
+            GenericResult::Owned(OwnedValue::String(type_name.into()))
         }
 
         // #2516: native cursor-aware arm, so `tag` sees the real explicit
@@ -65263,7 +65325,7 @@ fn owned_identity_step<S: EvalSemantics, V: DocumentValue>(
             ),
             OwnedValue::Object(fields) => {
                 if let Some((first_key, _)) = fields.iter().next() {
-                    let key_val = OwnedValue::String(first_key.clone().into());
+                    let key_val = OwnedValue::String(first_key.into());
                     let vid = id
                         .child(&Rc::new(value.clone()), key_val.clone())
                         .with_key_node(true);
@@ -66616,7 +66678,7 @@ fn owned_identity_placed_by<S: EvalSemantics, V: DocumentValue>(
                         crate::jq::eval::compare_values::<S>(item, output)
                             == core::cmp::Ordering::Equal
                     })
-                    .map(|(k, _)| OwnedValue::String(k.clone().into())), // patchcov: coverage tolerate-line reason="pre-existing zero-hit line; #3191 changed only how its string payload is constructed"
+                    .map(|(k, _)| OwnedValue::String(k.into())), // patchcov: coverage tolerate-line reason="pre-existing zero-hit line; #3191 changed only how its string payload is constructed"
                 _ => None,
             };
             component.map(|component| (id.child(&parent, component), default_shape))
@@ -67585,15 +67647,15 @@ fn map_family_members(
             let typed_keys = typed_keys.filter(|keys| keys.len() == listed);
             // `with_entries` runs over `to_entries`, which lists a repeated key once per entry
             // (yq, ADR-0027); `map` and `map_values` run over `.[]`, the live entries.
-            let member = |(i, (k, v)): (usize, (&String, &OwnedValue))| match family {
+            let member = |(i, (k, v)): (usize, (&str, &OwnedValue))| match family {
                 MapFamily::WithEntries => {
                     let key = typed_keys.map_or_else(
-                        || OwnedValue::String(k.clone().into()), // patchcov: coverage tolerate-line reason="pre-existing zero-hit line; #3191 changed only how its string payload is constructed"
+                        || OwnedValue::String(k.into()), // patchcov: coverage tolerate-line reason="pre-existing zero-hit line; #3191 changed only how its string payload is constructed"
                         |keys| keys[i].clone(),
                     );
                     (OwnedValue::Int(i as i64), map_family_entry(key, v.clone()))
                 }
-                _ => (OwnedValue::String(k.clone().into()), v.clone()),
+                _ => (OwnedValue::String(k.into()), v.clone()),
             };
             if matches!(family, MapFamily::WithEntries) {
                 fields.occurrences().enumerate().map(member).collect()

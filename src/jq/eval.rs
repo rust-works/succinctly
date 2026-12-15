@@ -14,7 +14,7 @@
 #![warn(clippy::disallowed_methods)]
 
 #[cfg(not(test))]
-use alloc::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
 #[cfg(not(test))]
 use alloc::boxed::Box;
 // `BTreeSet`/`BTreeMap`, not the `Hash*` pair: this crate is `no_std`, and
@@ -41,10 +41,10 @@ use indexmap::IndexMap;
 
 use super::array_index;
 use super::document::{
-    checked_cursors_key, effective_fields, effective_fields_checked, effective_fields_checked_iter,
-    effective_keys, effective_len_checked, effective_value_cursors_checked, key_display_string,
-    key_display_string_kind, stream_len, tail_gap_ok, DisplayKeyGuard, DocumentCursor,
-    DocumentElements, DocumentFields,
+    checked_cursors_key_shared, effective_fields, effective_fields_checked,
+    effective_fields_checked_iter, effective_keys_shared, effective_len_checked,
+    effective_value_cursors_checked, key_display_string, key_display_string_kind, stream_len,
+    tail_gap_ok, DisplayKeyGuard, DocumentCursor, DocumentElements, DocumentFields,
 };
 use super::eval_generic::YqKeyRead;
 use super::glob::yq_match_key;
@@ -59,6 +59,7 @@ use super::tail_call::{
     bind_next, body_is_reusable, pipe_settles_before_last, stage_settles, tail_def, tail_reachable,
     Tail, TailRounds,
 };
+use super::value::SharableString;
 use super::walk::{
     any_pattern_key, any_subexpr, contains_builtin, map_builtin_subexprs, map_pattern_subexprs,
     map_subexprs, search_subexpr, Visit,
@@ -541,8 +542,6 @@ use super::expr::{
     TailPlan, TextCodec, Tracked, XmlOptions, YqBindSlot, YqBindStep, YqOutputEncoder,
 };
 use super::value::FieldMap;
-#[cfg(test)]
-use super::value::SharableString;
 use super::value::{
     assert_value_tree_depth, check_value_tree_depth, cmp_f64, document_number_f64,
     infinite_float_preview_text, int_to_f64, jq_identical, jq_literal_int_to_f64, jq_numeric_cmp,
@@ -2632,9 +2631,9 @@ pub mod alias_identity {
                                         Some(rebased_p) => {
                                             let keys = get_value_at_path(post, &rebased_p)
                                                 .and_then(|v| match v {
-                                                    OwnedValue::Object(obj) => {
-                                                        Some(obj.keys().cloned().collect())
-                                                    }
+                                                    OwnedValue::Object(obj) => Some(
+                                                        obj.keys().map(str::to_owned).collect(),
+                                                    ),
                                                     _ => None,
                                                 })
                                                 .unwrap_or_else(|| src.keys.clone());
@@ -2646,9 +2645,9 @@ pub mod alias_identity {
                                             // orders the mapping's surviving keys (#8482).
                                             let keys = get_value_at_path(pre, p)
                                                 .and_then(|v| match v {
-                                                    OwnedValue::Object(obj) => {
-                                                        Some(obj.keys().cloned().collect())
-                                                    }
+                                                    OwnedValue::Object(obj) => Some(
+                                                        obj.keys().map(str::to_owned).collect(),
+                                                    ),
                                                     _ => None,
                                                 })
                                                 .unwrap_or_else(|| src.keys.clone());
@@ -3439,9 +3438,10 @@ pub mod alias_identity {
                             }
                         };
                         let elements: Vec<Expr> = match get_value_at_path(doc, &prefix) {
-                            Some(OwnedValue::Object(map)) => {
-                                map.keys().map(|k| wrap(Expr::Field(k.clone()))).collect()
-                            }
+                            Some(OwnedValue::Object(map)) => map
+                                .keys()
+                                .map(|k| wrap(Expr::Field(k.to_owned())))
+                                .collect(),
                             Some(OwnedValue::Array(arr)) => (0..arr.len() as i64)
                                 .map(|idx| wrap(Expr::Index { idx, key: None }))
                                 .collect(),
@@ -3799,7 +3799,7 @@ pub mod alias_identity {
                 match (step, node) {
                     (Expr::Iterate, Some(OwnedValue::Object(map))) => {
                         for (name, member) in &map {
-                            push(Expr::Field(name.clone()), Some(member.clone()));
+                            push(Expr::Field(name.to_owned()), Some(member.clone()));
                         }
                     }
                     (Expr::Iterate, Some(OwnedValue::Array(items))) => {
@@ -4266,7 +4266,9 @@ pub mod alias_identity {
                         .as_deref()
                         .and_then(|p| get_value_at_path(doc, p))
                         .and_then(|v| match v {
-                            OwnedValue::Object(src_obj) => Some(src_obj.keys().cloned().collect()),
+                            OwnedValue::Object(src_obj) => {
+                                Some(src_obj.keys().map(str::to_owned).collect())
+                            }
                             _ => None,
                         })
                         .unwrap_or_else(|| src.keys.clone());
@@ -4279,10 +4281,10 @@ pub mod alias_identity {
             let to_drop: Vec<String> = obj
                 .iter()
                 .filter_map(|(k, v)| {
-                    if !all_merged_keys.contains(k.as_str()) || own_keys.contains(k.as_str()) {
+                    if !all_merged_keys.contains(k) || own_keys.contains(k) {
                         return None;
                     }
-                    match winners.get(k.as_str()) {
+                    match winners.get(k) {
                         Some(w)
                             if w.value
                                 .as_ref()
@@ -4290,7 +4292,7 @@ pub mod alias_identity {
                         {
                             None
                         }
-                        _ => Some(k.clone()),
+                        _ => Some(k.to_owned()),
                     }
                 })
                 .collect();
@@ -4613,10 +4615,10 @@ pub mod alias_identity {
             (OwnedValue::Object(held), OwnedValue::Object(incoming)) => {
                 let mut out: Option<ObjectMap> = None;
                 for (key, value) in incoming {
-                    let Some(below) = held.get(key.as_str()) else {
+                    let Some(below) = held.get(key) else {
                         continue;
                     };
-                    pos.push(OwnedValue::String(key.clone().into()));
+                    pos.push(OwnedValue::String(key.into()));
                     let edit = match held_node(table, pos, value, flags) {
                         HeldNode::Member => Some(None),
                         HeldNode::Shell => {
@@ -4633,10 +4635,10 @@ pub mod alias_identity {
                         let map = out.get_or_insert_with(|| incoming.clone());
                         match edit {
                             None => {
-                                map.shift_remove(key.as_str());
+                                map.shift_remove(key);
                             }
                             Some(value) => {
-                                map.insert(key.clone(), value);
+                                map.insert_shared(crate::jq::SharableString::from(key), value);
                             }
                         }
                     }
@@ -7388,9 +7390,9 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => {
             if let Ok(cow) = s.as_str() {
-                OwnedValue::String(cow.into_owned().into())
+                OwnedValue::String(cow.into())
             } else {
-                OwnedValue::String(String::new().into())
+                OwnedValue::String(super::value::SharableString::new())
             }
         }
         StandardJson::Array(elements) => {
@@ -7405,8 +7407,8 @@ fn to_owned_lossy_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 // Get the key as a string
                 if let StandardJson::String(key_str_val) = field.key() {
                     if let Ok(cow) = key_str_val.as_str() {
-                        map.push::<S>(
-                            cow.into_owned(),
+                        map.push_shared::<S>(
+                            super::value::SharableString::from(cow),
                             to_owned_lossy_at_depth::<S, W>(&field.value(), depth + 1),
                         );
                     }
@@ -7783,7 +7785,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
         StandardJson::Bool(b) => OwnedValue::Bool(*b),
         StandardJson::Number(n) => OwnedValue::from_json_number::<S>(n),
         StandardJson::String(s) => match s.as_str() {
-            Ok(cow) => OwnedValue::String(cow.into_owned().into()),
+            Ok(cow) => OwnedValue::String(cow.into()),
             Err(e) => return Err(EvalError::decode_failure(e.message())),
         },
         StandardJson::Array(elements) => {
@@ -7846,7 +7848,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                 // function had none of the delimiter half before #2262.
                 let key_value = key_cursor.value();
                 let field_value = value_cursor.value();
-                let key = checked_cursors_key::<S, _, _>(
+                let key = checked_cursors_key_shared::<S, _, _>(
                     &key_value,
                     &key_cursor,
                     Some(&field_value),
@@ -7856,7 +7858,7 @@ fn to_owned_at_depth<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
                     &mut guard,
                     is_first,
                 )?;
-                map.push::<S>(
+                map.push_shared::<S>(
                     key,
                     to_owned_at_depth::<S, W>(&field_value, Some(&value_cursor), depth + 1)?,
                 );
@@ -9733,7 +9735,7 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
                         match yq_empty_context_reemit_in(k, scope)? {
                             Expr::Literal(lit) => {
                                 ObjectKey::Literal(match literal_to_owned(&lit) {
-                                    OwnedValue::String(s) => String::clone(&s),
+                                    OwnedValue::String(s) => s.into_string(),
                                     v => yq_object_key_stringify::<YqSemantics>(&v)?,
                                 })
                             }
@@ -10978,7 +10980,7 @@ fn build_object_entries<S: EvalSemantics>(
     eval_operand: &mut ObjectSlotEvaluator<'_>,
     optional: bool,
     sole: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscape> {
     let Some((entry, rest)) = entries.split_first() else {
@@ -10986,9 +10988,9 @@ fn build_object_entries<S: EvalSemantics>(
             // Only combination, so nothing will read `acc` again: every enclosing
             // loop is on its final iteration, and the `acc.pop()` each one runs on
             // the way out is a no-op on the emptied vector.
-            object_from_pairs::<S>(core::mem::take(acc))
+            object_from_pairs::<S, _>(core::mem::take(acc))
         } else {
-            object_from_pairs::<S>(acc.iter().cloned())
+            object_from_pairs::<S, _>(acc.iter().cloned())
         };
         out.push(OwnedValue::Object(
             object.map_err(ObjectEscape::Error)?.into(),
@@ -10997,7 +10999,7 @@ fn build_object_entries<S: EvalSemantics>(
     };
 
     let (keys, key_trailing) = match &entry.key {
-        ObjectKey::Literal(s) => (vec![OwnedValue::String(s.clone().into())], None),
+        ObjectKey::Literal(s) => (vec![OwnedValue::String(s.as_str().into())], None),
         // #2022: the strategies are `stream_outputs`-wrapped, not
         // `stream_outputs_lossy` -- an undecodable computed key must raise, not
         // silently materialize as `""`.
@@ -11021,9 +11023,9 @@ fn build_object_entries<S: EvalSemantics>(
             // (#8125). `None` here covers jq mode and a container key it
             // does not stringify, both of which keep the original error.
             let key_str = match &key {
-                OwnedValue::String(s) => String::clone(s),
+                OwnedValue::String(s) => s.clone(),
                 _ => match yq_construction_key::<S>(&key) {
-                    Some(s) => s,
+                    Some(s) => SharableString::from(s),
                     None => {
                         // A single non-string key is jq's `Cannot use <t>
                         // (<v>) as object key` — the same sentence
@@ -11273,16 +11275,19 @@ fn is_plain_navigation(expr: &Expr) -> bool {
 /// This is the one place a construction's pairs become an object, which is why
 /// the fan-out needs no per-construction flag: a computed key that repeats is
 /// only visible here. jq mode collects straight into the map, as it always did.
-pub(crate) fn object_from_pairs<S: EvalSemantics>(
-    pairs: impl IntoIterator<Item = (String, OwnedValue)>,
+pub(crate) fn object_from_pairs<S: EvalSemantics, K: Into<SharableString>>(
+    pairs: impl IntoIterator<Item = (K, OwnedValue)>,
 ) -> Result<FieldMap<OwnedValue>, EvalError> {
     if S::TAG != EvalTag::Yq {
-        return Ok(pairs.into_iter().collect());
+        return Ok(pairs
+            .into_iter()
+            .map(|(k, v)| (k.into(), v))
+            .collect::<FieldMap<OwnedValue>>());
     }
     let pairs = pairs.into_iter();
     let mut map = FieldMap::with_capacity(pairs.size_hint().0);
     for (key, value) in pairs {
-        match map.entry(key) {
+        match map.entry_shared(key.into()) {
             super::value::field_map::Entry::Vacant(slot) => {
                 slot.insert(value);
             }
@@ -11610,7 +11615,7 @@ fn collect_owned_recursive_with_keys(value: &OwnedValue, results: &mut Vec<Owned
         }
         OwnedValue::Object(map) => {
             for (k, v) in map {
-                results.push(OwnedValue::String(k.clone().into()));
+                results.push(OwnedValue::String(k.into()));
                 collect_owned_recursive_with_keys(v, results);
             }
         }
@@ -14755,12 +14760,12 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = match object_from_pairs::<YqSemantics>(acc.iter().cloned()) {
+        let object = match object_from_pairs::<YqSemantics, _>(acc.iter().cloned()) {
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
@@ -14772,7 +14777,7 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value_yq::<W>(
-            Ok(name.clone()),
+            Ok(SharableString::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -14791,9 +14796,11 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
                         Ok(v) => v,
                         Err(e) => return escape.stop(Control::Error(e)),
                     };
-                    let key_str = match &key_owned {
-                        OwnedValue::String(s) => Ok(String::clone(s)),
-                        _ => yq_construction_key::<YqSemantics>(&key_owned).ok_or(key_owned),
+                    let key_str = match key_owned {
+                        OwnedValue::String(s) => Ok(s),
+                        other => yq_construction_key::<YqSemantics>(&other)
+                            .map(SharableString::from)
+                            .ok_or(other),
                     };
                     let _outer = outer.enter();
                     match each_object_value_yq::<W>(
@@ -14818,12 +14825,12 @@ fn each_object_entries_yq<'a, W: Clone + AsRef<[u64]>>(
 
 #[allow(clippy::too_many_arguments)]
 fn each_object_value_yq<'a, W: Clone + AsRef<[u64]>>(
-    key: Result<String, OwnedValue>,
+    key: Result<SharableString, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     outer: &super::eval_generic::node_origin::OriginSnapshot,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
@@ -17065,11 +17072,11 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     entries: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = match object_from_pairs::<S>(acc.iter().cloned()) {
+        let object = match object_from_pairs::<S, _>(acc.iter().cloned()) {
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
@@ -17081,7 +17088,7 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 
     match &entry.key {
         ObjectKey::Literal(name) => each_object_value::<W, S>(
-            Ok(name.clone()),
+            Ok(SharableString::from(name.as_str())),
             &entry.value,
             rest,
             value,
@@ -17107,9 +17114,11 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 };
                 // #5915: a key that is no string (and that yq does not stringify) is kept as it is
                 // and raised by `each_object_value` once the entry's value yields one.
-                let key_str = match &key_owned {
-                    OwnedValue::String(s) => Ok(String::clone(s)),
-                    _ => yq_construction_key::<S>(&key_owned).ok_or(key_owned),
+                let key_str = match key_owned {
+                    OwnedValue::String(s) => Ok(s),
+                    other => yq_construction_key::<S>(&other)
+                        .map(SharableString::from)
+                        .ok_or(other),
                 };
                 match each_object_value::<W, S>(
                     key_str,
@@ -17139,12 +17148,12 @@ fn each_object_entries<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                                      // threaded straight through the recursion, a struct
                                      // would just rename the same fields.
 fn each_object_value<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    key: Result<String, OwnedValue>,
+    key: Result<SharableString, OwnedValue>,
     value_expr: &Expr,
     rest: &[super::expr::ObjectEntry],
     value: StandardJson<'a, W>,
     optional: bool,
-    acc: &mut Vec<(String, OwnedValue)>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
     sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
 ) -> Flow {
     let escape = StashedEscape::new();
@@ -18462,9 +18471,12 @@ fn string_door_object<S: EvalSemantics>(
         let ObjectKey::Literal(key) = &entry.key else {
             return None;
         };
-        pairs.push((key.clone(), string_door_operand::<S>(&entry.value, input)?));
+        pairs.push((
+            SharableString::from(key.as_str()),
+            string_door_operand::<S>(&entry.value, input)?,
+        ));
     }
-    let fields = object_from_pairs::<S>(pairs).ok()?;
+    let fields = object_from_pairs::<S, _>(pairs).ok()?;
     Some(OwnedValue::Object(fields.into()))
 }
 
@@ -18547,14 +18559,14 @@ pub(crate) fn eval_owned_string_stage<S: EvalSemantics>(
         Expr::Builtin(Builtin::Ltrimstr(pattern)) => {
             let pattern = literal_string(pattern)?;
             Some(match text.strip_prefix(&*pattern) {
-                Some(rest) => OwnedValue::String(rest.to_string().into()),
+                Some(rest) => OwnedValue::String(rest.into()),
                 None => input.clone(),
             })
         }
         Expr::Builtin(Builtin::Rtrimstr(pattern)) => {
             let pattern = literal_string(pattern)?;
             Some(match text.strip_suffix(&*pattern) {
-                Some(rest) => OwnedValue::String(rest.to_string().into()),
+                Some(rest) => OwnedValue::String(rest.into()),
                 None => input.clone(),
             })
         }
@@ -20309,9 +20321,12 @@ fn construct_object<S: EvalSemantics>(
         let ObjectKey::Literal(key) = &entry.key else {
             return Err(ConstructStop::Bridge);
         };
-        pairs.push((key.clone(), construct_operand::<S>(&entry.value, input)?));
+        pairs.push((
+            SharableString::from(key.as_str()),
+            construct_operand::<S>(&entry.value, input)?,
+        ));
     }
-    let fields = object_from_pairs::<S>(pairs).map_err(|_| ConstructStop::Bridge)?;
+    let fields = object_from_pairs::<S, _>(pairs).map_err(|_| ConstructStop::Bridge)?;
     Ok(OwnedValue::Object(fields.into()))
 }
 
@@ -20661,7 +20676,7 @@ fn eval_owned_door_arm<S: EvalSemantics>(
         },
         Builtin::Keys => match input {
             OwnedValue::Object(fields) => {
-                let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+                let mut keys: Vec<&str> = fields.keys().collect();
                 keys.sort_unstable();
                 OwnedValue::array_from(keys.into_iter().map(OwnedValue::string).collect())
             }
@@ -20681,7 +20696,7 @@ fn eval_owned_door_arm<S: EvalSemantics>(
                 OwnedValue::array_from(
                     fields
                         .keys()
-                        .map(|k| OwnedValue::String(k.clone().into()))
+                        .map(|k| OwnedValue::String(k.into()))
                         .collect(),
                 )
             }
@@ -22789,7 +22804,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
             for item in &items[first_idx..] {
                 if let OwnedValue::Object(m) = item {
                     for (k, v) in m {
-                        merged.insert(k.clone(), v.clone());
+                        merged.insert_shared(SharableString::from(k), v.clone());
                     }
                 }
             }
@@ -24622,7 +24637,7 @@ fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
     let entries: Vec<OwnedValue> = match input {
         OwnedValue::Object(fields) => fields
             .occurrences()
-            .map(|(key, value)| entry(OwnedValue::String(key.clone().into()), value))
+            .map(|(key, value)| entry(OwnedValue::String(key.into()), value))
             .collect(),
         OwnedValue::Array(items) => items
             .iter()
@@ -25507,14 +25522,13 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
             let mut out = vec_with_capacity(entries.len());
             for entry in entries {
                 let key = match &entry.key {
-                    ObjectKey::Literal(s) => s.clone(),
+                    ObjectKey::Literal(s) => SharableString::from(s.as_str()),
                     ObjectKey::Bare => return None,
                     ObjectKey::Expr(e) => {
                         match closed_expr_to_owned_at_depth::<S>(e, depth + 1, escaped)? {
                             OwnedValue::String(s) => s,
                             _ => return None,
                         }
-                        .into_string()
                     }
                 };
                 out.push((
@@ -25522,7 +25536,9 @@ fn closed_expr_to_owned_node<S: EvalSemantics>(
                     closed_expr_to_owned_at_depth::<S>(&entry.value, depth + 1, escaped)?,
                 ));
             }
-            Some(OwnedValue::Object(object_from_pairs::<S>(out).ok()?.into()))
+            Some(OwnedValue::Object(
+                object_from_pairs::<S, _>(out).ok()?.into(),
+            ))
         }
         _ => None,
     }
@@ -29120,8 +29136,8 @@ fn merge_object_fields(
     if !flags.only_existing && !right.is_empty() {
         left.reserve(right.len());
     }
-    for (k, v) in right {
-        match left.entry(k) {
+    for (k, v) in right.into_shared_iter() {
+        match left.entry_shared(k) {
             ObjectMapEntry::Occupied(mut e) => {
                 let existing = e.insert(OwnedValue::Null);
                 e.insert(merge_existing_at_depth(existing, v, flags, depth + 1));
@@ -30586,10 +30602,10 @@ fn compare_values_at_depth<S: EvalSemantics>(
                 let mut a_buf: [(&str, &OwnedValue); 16] = [("", &OwnedValue::Null); 16];
                 let mut b_buf: [(&str, &OwnedValue); 16] = [("", &OwnedValue::Null); 16];
                 for (slot, (k, v)) in a_buf.iter_mut().zip(a.iter()) {
-                    *slot = (k.as_str(), v);
+                    *slot = (k, v);
                 }
                 for (slot, (k, v)) in b_buf.iter_mut().zip(b.iter()) {
-                    *slot = (k.as_str(), v);
+                    *slot = (k, v);
                 }
                 let a_pairs = &mut a_buf[..a_len];
                 let b_pairs = &mut b_buf[..b_len];
@@ -30613,10 +30629,8 @@ fn compare_values_at_depth<S: EvalSemantics>(
                 }
                 return Ordering::Equal;
             }
-            let mut a_pairs: Vec<(&str, &OwnedValue)> =
-                a.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            let mut b_pairs: Vec<(&str, &OwnedValue)> =
-                b.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut a_pairs: Vec<(&str, &OwnedValue)> = a.iter().collect();
+            let mut b_pairs: Vec<(&str, &OwnedValue)> = b.iter().collect();
             a_pairs.sort_unstable_by(|x, y| x.0.cmp(y.0));
             b_pairs.sort_unstable_by(|x, y| x.0.cmp(y.0));
             for ((ak, _), (bk, _)) in a_pairs.iter().zip(b_pairs.iter()) {
@@ -31278,7 +31292,7 @@ fn eval_builtin<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // that's `Builtin::Tag`'s own pre-existing, unconditional
         // limitation here too, #1416).
         Builtin::Type if S::TAG == EvalTag::Yq => {
-            QueryResult::Owned(OwnedValue::String(yaml_type_tag(&value).to_string().into()))
+            QueryResult::Owned(OwnedValue::String(yaml_type_tag(&value).into()))
         }
         Builtin::Type => {
             let type_name = match &value {
@@ -32088,14 +32102,14 @@ fn builtin_keys<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // `jq::eval_lenient`/`eval_owned_with_file_index` directly,
             // since neither shipped CLI ever supplies `JqSemantics` to
             // this function.
-            let mut keys = match effective_keys(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+            let mut keys = match effective_keys_shared(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
                 Ok(keys) => keys,
                 Err(e) => return QueryResult::Error(e),
             };
             if sorted {
-                keys.sort();
+                keys.sort_unstable();
             }
-            let arr: Vec<OwnedValue> = keys.into_iter().map(OwnedValue::string).collect();
+            let arr: Vec<OwnedValue> = keys.into_iter().map(OwnedValue::String).collect();
             QueryResult::Owned(OwnedValue::array_from(arr))
         }
         StandardJson::Array(elements) => {
@@ -34371,14 +34385,12 @@ fn trim_edge<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 // eager pair.
                 match edge {
                     StringEdge::Prefix if cow.starts_with(&*pattern) => {
-                        OwnedValue::String(cow[pattern.len()..].to_string().into())
+                        OwnedValue::String(cow[pattern.len()..].into())
                     }
                     StringEdge::Suffix if cow.ends_with(&*pattern) => {
-                        OwnedValue::String(cow[..cow.len() - pattern.len()].to_string().into())
+                        OwnedValue::String(cow[..cow.len() - pattern.len()].into())
                     }
-                    StringEdge::Prefix | StringEdge::Suffix => {
-                        OwnedValue::String(cow.into_owned().into())
-                    }
+                    StringEdge::Prefix | StringEdge::Suffix => OwnedValue::String(cow.into()),
                 }
             }
             // #1620/#1660: an undecodable string must raise, not silently
@@ -35255,12 +35267,14 @@ fn builtin_first_yq<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 None => QueryResult::None,
             }
         }
-        StandardJson::Object(fields) => match effective_keys(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
-            Ok(keys) => keys.into_iter().next().map_or(QueryResult::None, |key| {
-                QueryResult::Owned(OwnedValue::string(key))
-            }),
-            Err(e) => QueryResult::Error(e),
-        },
+        StandardJson::Object(fields) => {
+            match effective_keys_shared(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+                Ok(keys) => keys.into_iter().next().map_or(QueryResult::None, |key| {
+                    QueryResult::Owned(OwnedValue::String(key))
+                }),
+                Err(e) => QueryResult::Error(e),
+            }
+        }
         _ => QueryResult::None,
     }
 }
@@ -36356,10 +36370,7 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Err(e) => return suppress_or_raise(e, optional),
                 };
 
-                entries.push(OwnedValue::entry(
-                    OwnedValue::String(key.into_owned().into()),
-                    val,
-                ));
+                entries.push(OwnedValue::entry(OwnedValue::String(key.into()), val));
             }
             QueryResult::Owned(OwnedValue::array_from(entries))
         }
@@ -37830,7 +37841,7 @@ fn format_yq_csv<S: EvalSemantics>(
     match items.first() {
         None => {}
         Some(OwnedValue::Object(header)) => {
-            let keys: Vec<&String> = header.keys().collect();
+            let keys: Vec<&str> = header.keys().collect();
             // yq's object branch drops the writer's refusal of the delimiter (it returns nil), so the
             // result is empty, not an error.
             if record(&mut out, &keys, comma).is_err() {
@@ -37844,8 +37855,8 @@ fn format_yq_csv<S: EvalSemantics>(
                     )));
                 };
                 let mut fields = vec_with_capacity(keys.len());
-                for (at, key) in keys.iter().enumerate() {
-                    match row.get(key.as_str()) {
+                for (at, &key) in keys.iter().enumerate() {
+                    match row.get(key) {
                         None => fields.push(String::new()),
                         Some(v) => fields.push(scalar::<S>(v).ok_or_else(|| not_scalars(at, v))?),
                     }
@@ -38539,7 +38550,7 @@ fn props_comments_of(
             for (index, (key, entry)) in entries.iter().enumerate() {
                 let (key_comments, value_comments) = comments.entry(index, key);
                 let path = if prefix.is_empty() {
-                    key.clone()
+                    key.to_owned()
                 } else {
                     format!("{prefix}.{key}")
                 };
@@ -38661,7 +38672,7 @@ fn format_props_recursive(
         OwnedValue::Object(obj) => {
             for (key, val) in obj {
                 let new_prefix = if prefix.is_empty() {
-                    key.clone()
+                    key.to_owned()
                 } else {
                     format!("{prefix}.{key}")
                 };
@@ -40084,7 +40095,7 @@ fn format_ini(value: &OwnedValue) -> Result<String, EvalError> {
                     put(target, inner_key, text(inner_value));
                 }
                 if key != "DEFAULT" {
-                    sections.push((key.clone(), keys));
+                    sections.push((key.to_owned(), keys));
                 }
             }
             OwnedValue::Array(_) => {}
@@ -42518,7 +42529,7 @@ fn builtin_tojsonstream<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             }
             OwnedValue::Object(obj) => {
                 for (k, v) in obj {
-                    path.push(OwnedValue::String(k.clone().into()));
+                    path.push(OwnedValue::String(k.into()));
                     collect_stream(v, path, results);
                     path.pop();
                 }
@@ -44685,9 +44696,9 @@ fn build_match_object<S: EvalSemantics>(
         "length".to_string(),
         OwnedValue::Int(char_len(&input[m0.start()..m0.end()])),
     );
-    obj.insert(
-        "string".to_string(),
-        OwnedValue::String(m0.as_str().to_string().into()),
+    obj.insert_shared(
+        SharableString::from("string"),
+        OwnedValue::String(m0.as_str().into()),
     );
 
     // Build captures array
@@ -44707,8 +44718,8 @@ fn build_match_object<S: EvalSemantics>(
         // 1.7.1 reported it as an empty match at offset 0, #7520).
         match caps.jq_group(i) {
             Some(m) if !m.is_empty() => {
-                cap_obj.insert(
-                    "offset".to_string(),
+                cap_obj.insert_shared(
+                    SharableString::from("offset"),
                     OwnedValue::Int(byte_to_char_offset(
                         input,
                         input_is_ascii,
@@ -44716,18 +44727,18 @@ fn build_match_object<S: EvalSemantics>(
                         m.start(),
                     )),
                 );
-                cap_obj.insert(
-                    "length".to_string(),
+                cap_obj.insert_shared(
+                    SharableString::from("length"),
                     OwnedValue::Int(char_len(&input[m.start()..m.end()])),
                 );
-                cap_obj.insert(
-                    "string".to_string(),
-                    OwnedValue::String(m.as_str().to_string().into()),
+                cap_obj.insert_shared(
+                    SharableString::from("string"),
+                    OwnedValue::String(m.as_str().into()),
                 );
             }
             Some(m) => {
-                cap_obj.insert(
-                    "offset".to_string(),
+                cap_obj.insert_shared(
+                    SharableString::from("offset"),
                     OwnedValue::Int(byte_to_char_offset(
                         input,
                         input_is_ascii,
@@ -44735,27 +44746,28 @@ fn build_match_object<S: EvalSemantics>(
                         m.start(),
                     )),
                 );
-                cap_obj.insert(
-                    "string".to_string(),
-                    OwnedValue::String(m.as_str().to_string().into()),
+                cap_obj.insert_shared(
+                    SharableString::from("string"),
+                    OwnedValue::String(m.as_str().into()),
                 );
-                cap_obj.insert("length".to_string(), OwnedValue::Int(0));
+                cap_obj.insert_shared(SharableString::from("length"), OwnedValue::Int(0));
             }
             None => {
-                cap_obj.insert("offset".to_string(), OwnedValue::Int(-1));
-                cap_obj.insert("string".to_string(), OwnedValue::Null);
-                cap_obj.insert("length".to_string(), OwnedValue::Int(0));
+                cap_obj.insert_shared(SharableString::from("offset"), OwnedValue::Int(-1));
+                cap_obj.insert_shared(SharableString::from("string"), OwnedValue::Null);
+                cap_obj.insert_shared(SharableString::from("length"), OwnedValue::Int(0));
             }
         }
-        cap_obj.insert(
-            "name".to_string(),
-            name.map_or(OwnedValue::Null, |n| {
-                OwnedValue::String(n.to_string().into())
-            }),
+        cap_obj.insert_shared(
+            SharableString::from("name"),
+            name.map_or(OwnedValue::Null, |n| OwnedValue::String(n.into())),
         );
         captures.push(OwnedValue::Object(cap_obj.into()));
     }
-    obj.insert("captures".to_string(), OwnedValue::array_from(captures));
+    obj.insert_shared(
+        SharableString::from("captures"),
+        OwnedValue::array_from(captures),
+    );
 
     OwnedValue::Object(obj.into())
 }
@@ -44768,7 +44780,7 @@ fn build_match_object<S: EvalSemantics>(
 #[cfg(feature = "regex")]
 fn build_match_object_yq(re: &JqRegex, caps: &RegexCaptures) -> OwnedValue {
     let int = |n: usize| OwnedValue::Int(n as i64);
-    let string = |s: &str| OwnedValue::String(s.to_string().into());
+    let string = |s: &str| OwnedValue::String(s.into());
     let m0 = caps
         .get(0)
         .expect("capture group 0 is always present on a match");
@@ -45534,10 +45546,8 @@ fn capture_object<S: EvalSemantics>(re: &JqRegex, caps: &RegexCaptures) -> Owned
         } else {
             caps.jq_group(i)
         };
-        let value = group.map_or(OwnedValue::Null, |m| {
-            OwnedValue::String(m.as_str().to_string().into())
-        });
-        entries.insert(name.to_string(), value);
+        let value = group.map_or(OwnedValue::Null, |m| OwnedValue::String(m.as_str().into()));
+        entries.insert_shared(SharableString::from(name), value);
     }
     OwnedValue::Object(entries.into())
 }
@@ -45711,7 +45721,7 @@ fn yq_sub_arity3_empty_replace<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => return e.into(),
             }
             match out {
-                None => QueryResult::Owned(OwnedValue::String(input.into_owned().into())),
+                None => QueryResult::Owned(OwnedValue::String(input.into())),
                 Some(mut buf) => {
                     buf.push_str(&input[last_end..]);
                     QueryResult::Owned(OwnedValue::String(buf.into()))
@@ -45947,14 +45957,14 @@ fn resolve_concat_flags<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // happens to accept -- restoring the original (String, String) / (Null,
     // String) invariant regardless of `+`'s own evolving semantics.
     if !matches!(raw_flags, OwnedValue::String(_) | OwnedValue::Null) {
-        let g = OwnedValue::String("g".to_string().into());
+        let g = OwnedValue::String("g".into());
         let (a, b) = match concat {
             FlagsConcat::Append => (&raw_flags, &g),
             FlagsConcat::Prepend => (&g, &raw_flags),
         };
         return Err(EvalError::binary_op(a, b, BinOp::Add));
     }
-    let g = OwnedValue::String("g".to_string().into());
+    let g = OwnedValue::String("g".into());
     let (a, b) = match concat {
         FlagsConcat::Append => (raw_flags, g),
         FlagsConcat::Prepend => (g, raw_flags),
@@ -46344,13 +46354,13 @@ fn scan_with_resolved_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     } else {
                         caps.jq_group(i)
                     };
-                    captured.push(group.map_or(OwnedValue::Null, |m| {
-                        OwnedValue::String(m.as_str().to_string().into())
-                    }));
+                    captured.push(
+                        group.map_or(OwnedValue::Null, |m| OwnedValue::String(m.as_str().into())),
+                    );
                 }
                 results.push(OwnedValue::array_from(captured));
             } else if let Some(m) = caps.get(0) {
-                results.push(OwnedValue::String(m.as_str().to_string().into()));
+                results.push(OwnedValue::String(m.as_str().into()));
             }
         }
     }
@@ -46542,9 +46552,7 @@ pub(crate) fn split_piece_count(s: &str, sep: &str) -> usize {
 /// issue body: not unified here), so only this pure splitting step is factored out, not the
 /// input-extraction around it.
 fn split_into_individual_chars(s: &str) -> Vec<OwnedValue> {
-    s.chars()
-        .map(|c| OwnedValue::String(c.to_string().into()))
-        .collect()
+    s.chars().map(|c| OwnedValue::String(c.into())).collect()
 }
 
 /// `split(re; flags)`'s work once the pattern and every flags value are
@@ -47588,10 +47596,7 @@ pub(crate) fn yq_iterate_steps_from_owned(
     match target {
         Some(OwnedValue::Array(_)) => Some(YqIterateSteps::Array(prefix)),
         Some(OwnedValue::Object(map)) => {
-            let keys = map
-                .keys()
-                .map(|k| OwnedValue::String(k.clone().into()))
-                .collect();
+            let keys = map.keys().map(|k| OwnedValue::String(k.into())).collect();
             Some(YqIterateSteps::Object(prefix, keys))
         }
         _ => Some(YqIterateSteps::Empty),
@@ -51401,7 +51406,7 @@ fn yq_del_walk_error_at(
             OwnedValue::Object(map) => {
                 if let Some(prefix) = prefix {
                     for (k, v) in map {
-                        prefix.push(Expr::Field(k.clone()));
+                        prefix.push(Expr::Field(k.to_owned()));
                         let res = yq_del_walk_error_at(doc, v, rest, Some(prefix));
                         prefix.pop();
                         if res.is_some() {
@@ -51625,7 +51630,7 @@ fn slice_object_children_at(map: &ObjectMap, range: core::ops::Range<usize>) -> 
             for child_idx in [entry_idx * 2, entry_idx * 2 + 1] {
                 if range.contains(&child_idx) {
                     children.push(if child_idx % 2 == 0 {
-                        OwnedValue::String(k.clone().into())
+                        OwnedValue::String(k.into())
                     } else {
                         v.clone()
                     });
@@ -57140,7 +57145,7 @@ fn yq_mapping_numbers_as_keys<S: EvalSemantics>(
             (
                 Some(OwnedValue::Object(_)),
                 OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..),
-            ) => OwnedValue::String(yq_scalar_text::<S>(part)?.into_owned().into()),
+            ) => OwnedValue::String(yq_scalar_text::<S>(part)?.into()),
             _ => part.clone(),
         };
         at = match (at, &part) {
@@ -57274,12 +57279,12 @@ fn rename_members(root: &mut OwnedValue, renames: &[(Expr, String)]) -> Result<(
         }
         let mut renamed: FieldMap<OwnedValue> = FieldMap::new();
         for (key, value) in map.iter() {
-            let name = wanted.get(key.as_str()).copied().unwrap_or(key.as_str());
+            let name = wanted.get(key).copied().unwrap_or(key);
             if renamed.insert(name.to_string(), value.clone()).is_some() {
                 let old_key = wanted
                     .iter()
                     .find(|(_, new_key)| **new_key == name)
-                    .map_or(key.as_str(), |(old_key, _)| *old_key);
+                    .map_or(key, |(old_key, _)| *old_key);
                 return Err(EvalError::new(format!(
                     "cannot rename key '{old_key}' to '{name}': the mapping already has that key (#6089)"
                 )));
@@ -58055,7 +58060,7 @@ fn for_each_container_entry<E>(
         ),
         OwnedValue::Object(map) => Some(
             map.iter_mut()
-                .try_for_each(|(key, slot)| edit(OwnedValue::String(key.clone().into()), slot)),
+                .try_for_each(|(key, slot)| edit(OwnedValue::String(key.into()), slot)),
         ),
         _ => None,
     }
@@ -60891,13 +60896,12 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                 OwnedValue::Object(map) => {
                     if deletes.as_ref().is_some_and(UpdateDeletes::is_jq) {
                         for (key, value) in map.iter_mut() {
-                            let child =
-                                pos.map(|pos| pos.child(OwnedValue::String(key.clone().into())));
+                            let child = pos.map(|pos| pos.child(OwnedValue::String(key.into())));
                             let deletes = deletes
                                 .as_mut()
                                 .and_then(UpdateDeletes::jq)
                                 .expect("deferred jq update");
-                            deletes.enter(OwnedValue::String(key.clone().into()));
+                            deletes.enter(OwnedValue::String(key.into()));
                             update_path_with_deletes::<S>(
                                 value,
                                 &Expr::Identity,
@@ -60912,8 +60916,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                     } else if S::TAG == EvalTag::Yq {
                         let mut removed: Option<Vec<String>> = None;
                         for (key, value) in map.iter_mut() {
-                            let child =
-                                pos.map(|pos| pos.child(OwnedValue::String(key.clone().into())));
+                            let child = pos.map(|pos| pos.child(OwnedValue::String(key.into())));
                             let step = update_root_with_filter_step::<S>(
                                 value,
                                 filter_expr,
@@ -60923,7 +60926,7 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
                                 true,
                             )?;
                             if step == UpdateStep::SelfDeleted {
-                                removed.get_or_insert_with(Vec::new).push(key.clone());
+                                removed.get_or_insert_with(Vec::new).push(key.to_owned());
                             }
                         }
                         if let Some(removed) = removed {
@@ -61636,7 +61639,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                             for (key, value) in map.iter_mut() {
                                 let child = outer
                                     .as_ref()
-                                    .map(|pos| pos.child(OwnedValue::String(key.clone().into())));
+                                    .map(|pos| pos.child(OwnedValue::String(key.into())));
                                 let step = {
                                     let _arm = yq_update_self_delete::Guard::enter();
                                     update_path_steps_impl::<S>(
@@ -61650,7 +61653,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                     )?
                                 };
                                 if step == UpdateStep::SelfDeleted {
-                                    removed.get_or_insert_with(Vec::new).push(key.clone());
+                                    removed.get_or_insert_with(Vec::new).push(key.to_owned());
                                 }
                             }
                             if let Some(removed) = removed {
@@ -69999,7 +70002,7 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
         OwnedValue::Object(map) => {
             for (k, v) in map {
                 let branch = PathBranch::new(
-                    PathPrefix::extend(&root, Expr::Field(k.clone())),
+                    PathPrefix::extend(&root, Expr::Field(k.to_owned())),
                     Cow::Borrowed(v),
                     true,
                 );
@@ -76026,11 +76029,11 @@ impl<'a> DescentFrame<'a> {
                 }
                 let (k, v) = fields.next()?;
                 if *with_keys {
-                    *pending_value = Some((k.clone(), v));
+                    *pending_value = Some((k.to_owned(), v));
                     return Some(
                         PathBranch::new(
-                            PathPrefix::extend(&self.prefix, Expr::Field(k.clone())),
-                            Cow::Owned(OwnedValue::String(k.clone().into())),
+                            PathPrefix::extend(&self.prefix, Expr::Field(k.to_owned())),
+                            Cow::Owned(OwnedValue::String(k.into())),
                             // Deleting a key node in yq deletes the mapping entry at `k`; outside
                             // `del()`, a key node is not a value target (writing it would rename).
                             self.trackable && yq_delete_context::active(),
@@ -76039,7 +76042,7 @@ impl<'a> DescentFrame<'a> {
                     );
                 }
                 Some(PathBranch::new(
-                    PathPrefix::extend(&self.prefix, Expr::Field(k.clone())),
+                    PathPrefix::extend(&self.prefix, Expr::Field(k.to_owned())),
                     Cow::Borrowed(v),
                     self.trackable,
                 ))
@@ -87096,7 +87099,7 @@ impl PatternMode for PathPatternMode<'_> {
         // (`known`, #3120), never a placeholder.
         if !((first && reg.is_input) || (reg.known && null_bool_identical(input, &reg.value))) {
             let element = match key {
-                PatternKey::Field(name) => OwnedValue::String((*name).to_string().into()),
+                PatternKey::Field(name) => OwnedValue::String((*name).into()),
                 PatternKey::Position(i) => OwnedValue::Int(*i),
                 PatternKey::Computed(value) => (*value).clone(),
             };
@@ -96549,7 +96552,7 @@ fn resolve_yq_empty_index_sink<'a, S: EvalSemantics>(
                 OwnedValue::Object(map) => {
                     for (k, v) in map {
                         let child = PathBranch::new(
-                            PathPrefix::extend(&path, Expr::Field(k.clone())),
+                            PathPrefix::extend(&path, Expr::Field(k.to_owned())),
                             Cow::Owned(v.clone()),
                             true,
                         )
@@ -104691,7 +104694,7 @@ fn owned_to_expr_at_depth(value: &OwnedValue, depth: usize) -> Expr {
             let entries: Vec<ObjectEntry> = obj
                 .iter()
                 .map(|(k, v)| ObjectEntry {
-                    key: ObjectKey::Literal(k.clone()),
+                    key: ObjectKey::Literal(k.to_owned()),
                     value: owned_to_expr_at_depth(v, depth + 1),
                 })
                 .collect();
@@ -108947,7 +108950,7 @@ fn eval_owned_map_values_door<S: EvalSemantics>(
                     if !owned_door_answer_leaves(&v) {
                         return None;
                     }
-                    out.insert(k.clone(), v);
+                    out.insert_shared(SharableString::from(k), v);
                 }
             }
             Some(OwnedValue::Object(out.into()))
@@ -117998,7 +118001,7 @@ fn walk_path<'v, S: EvalSemantics>(
                 for i in 0..entries.len() {
                     let (key, _) = entries.get_index(i).expect("i < len");
                     out.push((
-                        PathTrail::extend(current_path, OwnedValue::String(key.clone().into())),
+                        PathTrail::extend(current_path, OwnedValue::String(key.into())),
                         value.child_at(i),
                     ));
                 }
@@ -118216,7 +118219,7 @@ fn collect_paths(
     match value {
         OwnedValue::Object(entries) => {
             for (key, val) in entries {
-                let mut component = OwnedValue::String(key.clone().into());
+                let mut component = OwnedValue::String(key.into());
                 if has_children(val) {
                     share_path_component(&mut component);
                 }
@@ -118783,7 +118786,7 @@ fn visit_paths_filter<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     match value {
         OwnedValue::Object(entries) => {
             for (key, val) in entries {
-                let mut component = OwnedValue::String(key.clone().into());
+                let mut component = OwnedValue::String(key.into());
                 if has_children(val) {
                     share_path_component(&mut component);
                 }
@@ -118932,7 +118935,7 @@ fn collect_leaf_paths(
                 )));
             } else {
                 for (key, val) in entries {
-                    current_path.push(OwnedValue::String(key.clone().into()));
+                    current_path.push(OwnedValue::String(key.into()));
                     collect_leaf_paths(val, current_path, paths);
                     current_path.pop();
                 }
@@ -119854,7 +119857,9 @@ fn reorder_merged_mappings(
                         .as_deref()
                         .and_then(|p| get_value_at_path(pre, p))
                         .and_then(|v| match v {
-                            OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                            OwnedValue::Object(obj) => {
+                                Some(obj.keys().map(str::to_owned).collect())
+                            }
                             _ => None,
                         })
                         .unwrap_or_else(|| src.keys.clone());
@@ -119877,7 +119882,9 @@ fn reorder_merged_mappings(
                                 }
                             };
                             match get_value_at_path(post, &p_post)? {
-                                OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                                OwnedValue::Object(obj) => {
+                                    Some(obj.keys().map(str::to_owned).collect())
+                                }
                                 _ => None,
                             }
                         })
@@ -120074,7 +120081,7 @@ fn added_own_key_updates(
         ) else {
             continue;
         };
-        if m_post.len() <= m_pre.len() || !m_pre.keys().all(|k| m_post.contains_key(k.as_str())) {
+        if m_post.len() <= m_pre.len() || !m_pre.keys().all(|k| m_post.contains_key(k)) {
             continue;
         }
         let mut post_source_keys: alloc::collections::BTreeSet<String> =
@@ -120090,7 +120097,7 @@ fn added_own_key_updates(
                     .filter(|p| !holds_a_moved_item(pre, post, p))
                     .and_then(|p| get_value_at_path(post, p))
                 {
-                    post_source_keys.extend(obj.keys().cloned());
+                    post_source_keys.extend(obj.keys().map(str::to_owned));
                 } else {
                     post_source_keys.extend(src.keys.iter().cloned());
                 }
@@ -120104,13 +120111,13 @@ fn added_own_key_updates(
         let new_own: Vec<String> = m_post
             .keys()
             .filter(|k| {
-                !m_pre.contains_key(k.as_str())
-                    && !post_source_keys.contains(k.as_str())
-                    && !mm.slots[last_merge_idx..].iter().any(
-                        |slot| matches!(slot, MergedSlot::Own(existing) if existing == k.as_str()),
-                    )
+                !m_pre.contains_key(k)
+                    && !post_source_keys.contains(*k)
+                    && !mm.slots[last_merge_idx..]
+                        .iter()
+                        .any(|slot| matches!(slot, MergedSlot::Own(existing) if existing == *k))
             })
-            .cloned()
+            .map(str::to_owned)
             .collect();
         if new_own.is_empty() {
             continue;
@@ -120127,7 +120134,9 @@ fn added_own_key_updates(
                                 .as_deref()
                                 .and_then(|p| get_value_at_path(pre, p))
                                 .and_then(|v| match v {
-                                    OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                                    OwnedValue::Object(obj) => {
+                                        Some(obj.keys().map(str::to_owned).collect())
+                                    }
                                     _ => None,
                                 })
                                 .unwrap_or_else(|| src.keys.clone())
@@ -120235,9 +120244,9 @@ fn compute_merged_layout_order(
     }
 
     for key in present.keys() {
-        if !emitted.contains(key.as_str()) {
-            emitted.insert(key.clone());
-            order.push(key.clone());
+        if !emitted.contains(key) {
+            emitted.insert(key.to_owned());
+            order.push(key.to_owned());
         }
     }
     order
@@ -120398,7 +120407,7 @@ fn refresh_merged_members(
                     .as_deref()
                     .and_then(|p| get_value_at_path(post, p))
                     .and_then(|v| match v {
-                        OwnedValue::Object(obj) => Some(obj.keys().cloned().collect()),
+                        OwnedValue::Object(obj) => Some(obj.keys().map(str::to_owned).collect()),
                         _ => None,
                     })
                     .unwrap_or_else(|| src.keys.clone());
@@ -121308,7 +121317,7 @@ fn delete_keys_recording(
                         .push(RemovalOp::ObjectKeys(log.path.clone(), removed));
                 }
             }
-            entries.retain(|name, _| !doomed.contains(name.as_str()));
+            entries.retain(|name, _| !doomed.contains(name));
             Ok(OwnedValue::Object(entries))
         }
         OwnedValue::Array(mut arr) => {
@@ -124371,7 +124380,7 @@ fn vivify_recurse(
 ) {
     let (positions, names): (usize, Vec<String>) = match node {
         OwnedValue::Array(items) => (items.len(), Vec::new()),
-        OwnedValue::Object(map) => (0, map.keys().cloned().collect()),
+        OwnedValue::Object(map) => (0, map.keys().map(str::to_owned).collect()),
         _ => (0, Vec::new()),
     };
     vivify_apply(rest, then, node, state);
@@ -126501,8 +126510,8 @@ fn yq_del_walk_recursive_descent(
                         let merged_keys = yq_del_merged_keys_at(doc, path);
                         let keys: Vec<String> = map
                             .keys()
-                            .filter(|k| !merged_keys.iter().any(|mk| mk == k.as_str()))
-                            .cloned()
+                            .filter(|k| !merged_keys.iter().any(|mk| mk == *k))
+                            .map(str::to_owned)
                             .collect();
                         for k in keys.into_iter().rev() {
                             let mut p = path.clone();
@@ -126563,7 +126572,7 @@ fn yq_del_walk_recursive_descent(
                         }
                         OwnedValue::Object(map) => {
                             let entries: Vec<(String, OwnedValue)> =
-                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
                             for (k, item) in entries.into_iter().rev() {
                                 let mut child_orig = origin.clone();
                                 child_orig.push(YqDelPathStep::Field(k.clone()));
@@ -126647,7 +126656,7 @@ fn yq_del_walk_recursive_descent(
                         }
                         OwnedValue::Object(map) => {
                             let entries: Vec<(String, OwnedValue)> =
-                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
                             for (k, item) in entries.into_iter().rev() {
                                 stack.push((
                                     YqDelNode::Detached {
@@ -127090,7 +127099,7 @@ fn yq_del_walk_expr_inner(
                         let kind = match yq_del_lookup_doc(doc, &path) {
                             Some(OwnedValue::Array(arr)) => IterKind::Array(arr.len()),
                             Some(OwnedValue::Object(map)) => {
-                                IterKind::Object(map.keys().cloned().collect())
+                                IterKind::Object(map.keys().map(str::to_owned).collect())
                             }
                             Some(OwnedValue::Null) => IterKind::Null,
                             _ => IterKind::Other,
@@ -128536,7 +128545,7 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
                 let Some(next) = map.get(text.as_ref()) else {
                     return;
                 };
-                container_path.push(OwnedValue::String(text.into_owned().into()));
+                container_path.push(OwnedValue::String(text.into()));
                 cur = next;
             }
             _ => return,
@@ -128586,8 +128595,8 @@ fn collect_single_del_removals(pre: &OwnedValue, path_expr: &Expr, out: &mut Vec
         (Expr::Iterate, OwnedValue::Object(map)) if !map.is_empty() => {
             let removed: Vec<String> = map
                 .keys()
-                .filter(|k| !int_mapping_keys::is_int_key(&container_path, k.as_str()))
-                .cloned()
+                .filter(|k| !int_mapping_keys::is_int_key(&container_path, k))
+                .map(str::to_owned)
                 .collect();
             if !removed.is_empty() {
                 out.push(RemovalOp::ObjectKeys(container_path, removed));
@@ -128928,7 +128937,7 @@ fn delete_at_path_tracked(
                 }
                 OwnedValue::Object(map) => {
                     if let Some(p) = cur_path.as_deref() {
-                        map.retain(|k, _| int_mapping_keys::is_int_key(p, k.as_str()));
+                        map.retain(|k, _| int_mapping_keys::is_int_key(p, k));
                     } else {
                         map.clear();
                     }
@@ -129534,11 +129543,11 @@ fn delete_path_steps_inner(
                                 None => YqDelSliceOutcome::NotApplicable,
                             };
                             if let Some(p) = cur_path.as_deref_mut() {
-                                p.push(OwnedValue::String(key.clone().into()));
+                                p.push(OwnedValue::String(key.into()));
                             }
                             let step_res = match outcome {
                                 YqDelSliceOutcome::DropParent(Expr::Identity) => {
-                                    remove_keys.push(key.clone());
+                                    remove_keys.push(key.to_owned());
                                     Ok(())
                                 }
                                 YqDelSliceOutcome::DropParent(ref target) => {
@@ -130346,8 +130355,8 @@ pub mod cli_context {
                 return OwnedValue::Null;
             };
             state::INPUT_NAMES.with(|names| match names.borrow().get(source as usize) {
-                Some(Some(name)) => OwnedValue::String(name.clone().into()),
-                Some(None) => OwnedValue::String("<stdin>".to_string().into()),
+                Some(Some(name)) => OwnedValue::String(name.as_str().into()),
+                Some(None) => OwnedValue::String("<stdin>".into()),
                 None => OwnedValue::Null,
             })
         }
@@ -138280,7 +138289,7 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         // `optional`, matching this function's own
                         // `keys_owned` conversion above (#2010).
                         let owned = to_owned_or_suppress!(&field.value, optional);
-                        result.insert(String::clone(k), owned);
+                        result.insert_shared(k.clone(), owned);
                     }
                     // If key not found, yq silently skips it
                 }
@@ -138689,7 +138698,7 @@ fn yaml_type_tag<W: Clone + AsRef<[u64]>>(value: &StandardJson<'_, W>) -> &'stat
 // Builtin: tag - return YAML type tag (!!str, !!int, !!map, etc.)
 fn builtin_tag<W: Clone + AsRef<[u64]>>(value: StandardJson<'_, W>) -> QueryResult<'_, W> {
     let tag = yaml_type_tag(&value);
-    QueryResult::Owned(OwnedValue::String(tag.to_string().into()))
+    QueryResult::Owned(OwnedValue::String(tag.into()))
 }
 
 /// `anchor` - returns the YAML anchor name at the current node (yq)
@@ -138754,7 +138763,7 @@ fn builtin_kind<W: Clone + AsRef<[u64]>>(value: StandardJson<'_, W>) -> QueryRes
         // All other types are scalars: null, bool, number, string
         _ => "scalar",
     };
-    QueryResult::Owned(OwnedValue::String(kind.to_string().into()))
+    QueryResult::Owned(OwnedValue::String(kind.into()))
 }
 
 /// `line` - returns the 1-based line number of the current node (yq)
@@ -139022,12 +139031,12 @@ fn pivot_arrays<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResul
 /// Transpose array of objects: [{a: 1}, {a: 2, b: 3}] → {a: [1, 2], b: [null, 3]}
 fn pivot_objects<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResult<'a, W> {
     // Collect all unique keys in order of first appearance
-    let mut all_keys: Vec<String> = Vec::new();
+    let mut all_keys: Vec<&str> = Vec::new();
     for item in items {
         if let OwnedValue::Object(obj) = item {
             for key in obj.keys() {
-                if !all_keys.contains(key) {
-                    all_keys.push(key.clone());
+                if !all_keys.contains(&key) {
+                    all_keys.push(key);
                 }
             }
         }
@@ -139035,7 +139044,7 @@ fn pivot_objects<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResu
 
     // Build result object with arrays for each key
     let mut result = FieldMap::new();
-    for key in &all_keys {
+    for &key in &all_keys {
         let mut values = vec_with_capacity(items.len());
         for item in items {
             if let OwnedValue::Object(obj) = item {
@@ -139044,7 +139053,10 @@ fn pivot_objects<'a, W: Clone + AsRef<[u64]>>(items: &[OwnedValue]) -> QueryResu
                 values.push(OwnedValue::Null);
             }
         }
-        result.insert(key.clone(), OwnedValue::array_from(values));
+        result.insert_shared(
+            crate::jq::SharableString::from(key),
+            OwnedValue::array_from(values),
+        );
     }
 
     QueryResult::Owned(OwnedValue::Object(result.into()))
@@ -192931,7 +192943,7 @@ mod tests {
         // Object key order is preserved (remaining keys)
         query!(br#"{"c":3, "a":1, "b":2, "d":4}"#, r#"omit(["a", "d"])"#,
             QueryResult::Owned(OwnedValue::Object(obj)) => {
-                let keys: Vec<&String> = obj.keys().collect();
+                let keys: Vec<&str> = obj.keys().collect();
                 assert_eq!(keys, vec!["c", "b"]);
             }
         );
@@ -207840,7 +207852,7 @@ mod tests {
             };
             sync_merged_mappings(&mut post, &pre, core::slice::from_ref(&mapping));
             let keys: Vec<String> = match get_value_at_path(&post, &[s("m")]) {
-                Some(OwnedValue::Object(obj)) => obj.keys().cloned().collect(),
+                Some(OwnedValue::Object(obj)) => obj.keys().map(str::to_owned).collect(),
                 other => panic!("expected object, got {other:?}"),
             };
             assert_eq!(keys, vec!["j", "k", "arr", "z"]);
@@ -207851,10 +207863,7 @@ mod tests {
             plain.insert("j".into(), OwnedValue::Int(5));
             plain.insert("extra".into(), OwnedValue::Int(99));
             reorder_object_map(&mut plain, &["j".into(), "k".into()]);
-            assert_eq!(
-                plain.keys().cloned().collect::<Vec<_>>(),
-                vec!["j", "k", "extra"]
-            );
+            assert_eq!(plain.keys().collect::<Vec<_>>(), vec!["j", "k", "extra"]);
 
             // Shadowed `ObjectMap` reordering preserves every shadow occurrence.
             let mut shadowed = ObjectMap::new();
@@ -212152,12 +212161,12 @@ mod touched_edge_cases_2999 {
             (&[][..], "{}", "{}"),
         ] {
             assert_eq!(
-                render(object_from_pairs::<JqSemantics>(pairs(rows)).unwrap()),
+                render(object_from_pairs::<JqSemantics, _>(pairs(rows)).unwrap()),
                 jq,
                 "jq: {rows:?}"
             );
             assert_eq!(
-                render(object_from_pairs::<YqSemantics>(pairs(rows)).unwrap()),
+                render(object_from_pairs::<YqSemantics, _>(pairs(rows)).unwrap()),
                 yq,
                 "yq: {rows:?}"
             );

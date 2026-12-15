@@ -1098,7 +1098,7 @@ fn write_json_impl(out: &mut String, value: &OwnedValue, opts: &JsonFormatOpts, 
             out.push('{');
             let key_sep = if compact { "\":" } else { "\": " };
             if opts.sort_keys {
-                let mut entries: Vec<(&String, &OwnedValue)> = obj.occurrences().collect();
+                let mut entries: Vec<(&str, &OwnedValue)> = obj.occurrences().collect();
                 crate::util::sort::sort_slice_by(&mut entries, |a, b| a.0.cmp(b.0));
                 for (i, (k, v)) in entries.into_iter().enumerate() {
                     if i > 0 {

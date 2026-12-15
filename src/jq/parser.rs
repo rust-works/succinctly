@@ -18,6 +18,8 @@
 //! - `123`, `3.14` - number literals
 
 #[cfg(not(test))]
+use alloc::borrow::ToOwned;
+#[cfg(not(test))]
 use alloc::boxed::Box;
 #[cfg(not(test))]
 use alloc::format;
@@ -2764,7 +2766,7 @@ fn meta_from_owned(value: &OwnedValue) -> MetaValue {
         OwnedValue::Object(fields) => MetaValue::Object(
             fields
                 .iter()
-                .map(|(key, value)| (key.clone(), meta_from_owned(value)))
+                .map(|(key, value)| (key.to_owned(), meta_from_owned(value)))
                 .collect(),
         ),
     }
@@ -16659,7 +16661,7 @@ impl<'a> Parser<'a> {
         match folded.as_object() {
             Some(fields) => Ok(fields
                 .iter()
-                .map(|(key, value)| (key.clone(), meta_from_owned(value)))
+                .map(|(key, value)| (key.to_owned(), meta_from_owned(value)))
                 .collect()),
             None => Err(ParseError::new("Module metadata must be an object", start)),
         }

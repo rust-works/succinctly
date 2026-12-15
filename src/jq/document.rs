@@ -2799,6 +2799,32 @@ pub fn resolve_display_key<S: EvalSemantics, V: DocumentValue, M: KeyedMap + ?Si
     Ok(Some(key))
 }
 
+/// [`resolve_display_key`] returning a [`super::value::SharableString`] so short unescaped keys
+/// (`<= 23` bytes on 64-bit) stay inline without allocating a `String`.
+#[inline]
+pub fn resolve_display_key_shared<S: EvalSemantics, V: DocumentValue, M: KeyedMap + ?Sized>(
+    key: &V,
+    map: &M,
+    guard: &mut DisplayKeyGuard,
+) -> Result<Option<super::value::SharableString>, EvalError> {
+    let (key, is_fallback) = if S::RAISE_ON_UNDECODABLE_KEY {
+        match key.display_key_kind_checked() {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(None),
+            Err(reason) => return Err(EvalError::decode_failure(reason)),
+        }
+    } else {
+        let Some(pair) = key.display_key_kind() else {
+            return Ok(None);
+        };
+        pair
+    };
+    if !guard.check(map, &key, is_fallback) {
+        return Err(EvalError::colliding_display_key(&key));
+    }
+    Ok(Some(super::value::SharableString::from(key)))
+}
+
 /// Whether an object field's key is preceded by the delimiter its position
 /// requires: nothing if `is_first`, exactly one `,` otherwise (#1677).
 ///
@@ -5602,6 +5628,62 @@ pub fn sorted_effective_keys<F: DocumentFields>(
     Ok(keys)
 }
 
+/// [`effective_keys`] returning [`SharableString`](super::value::SharableString) keys so short
+/// keys (`<= 23` bytes) stay inline without heap allocation.
+pub fn effective_keys_shared<F: DocumentFields>(
+    fields: &F,
+    collapse: bool,
+) -> Result<Vec<super::value::SharableString>, EvalError> {
+    let mut keys = Vec::new();
+    let mut cursors = DistinctKeyCursors::new(fields, collapse);
+    for (key, _cursor) in cursors.by_ref() {
+        let Some(key) = key_display_string(&key) else {
+            return Err(fields.malformed_member_error());
+        };
+        keys.push(super::value::SharableString::from(key));
+    }
+    if cursors.is_malformed() {
+        return Err(fields.malformed_member_error());
+    }
+    if !cursors.trailing_gap_ok(b'}') {
+        return Err(fields.malformed_member_error());
+    }
+    Ok(keys)
+}
+
+/// [`sorted_effective_keys`] returning [`SharableString`](super::value::SharableString) keys so
+/// short keys stay inline without heap allocation and sort cache-locally.
+pub fn sorted_effective_keys_shared<F: DocumentFields>(
+    fields: &F,
+    collapse: bool,
+) -> Result<Vec<super::value::SharableString>, EvalError> {
+    if collapse {
+        if let Some(keys) = plain_sorted_keys_shared(fields) {
+            return keys;
+        }
+    }
+    let mut keys = effective_keys_shared(fields, collapse)?;
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+fn plain_sorted_keys_shared<F: DocumentFields>(
+    fields: &F,
+) -> Option<Result<Vec<super::value::SharableString>, EvalError>> {
+    let mut keys: Vec<super::value::SharableString> = Vec::new();
+    let mut cursors = DistinctKeyCursors::new(fields, false);
+    for (key, _) in cursors.by_ref() {
+        let text = core::str::from_utf8(key.key_raw_unescaped_with_end()?.0).ok()?;
+        keys.push(super::value::SharableString::from(text));
+    }
+    if cursors.is_malformed() || !cursors.trailing_gap_ok(b'}') {
+        return Some(Err(fields.malformed_member_error()));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Some(Ok(keys))
+}
+
 /// [`sorted_effective_keys`]' walk of an object whose keys are all escape-free strings, or `None`
 /// at the first key that is not one.
 fn plain_sorted_keys<F: DocumentFields>(fields: &F) -> Option<Result<Vec<String>, EvalError>> {
@@ -5814,6 +5896,31 @@ where
     Ok(resolved)
 }
 
+/// [`checked_cursors_key`] returning a [`super::value::SharableString`] so short unescaped keys
+/// stay inline without heap allocation.
+#[inline]
+#[allow(clippy::too_many_arguments)] // STYLE-0004: mirrors `checked_cursors_key`
+pub fn checked_cursors_key_shared<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
+    key: &F::Value,
+    key_cursor: &F::Cursor,
+    value: Option<&F::Value>,
+    value_cursor: &F::Cursor,
+    fields: &F,
+    map: &M,
+    guard: &mut DisplayKeyGuard,
+    is_first: bool,
+) -> Result<super::value::SharableString, EvalError>
+where
+    F: DocumentFields,
+{
+    let resolved = resolve_display_key_shared::<S, _, _>(key, map, guard)?
+        .ok_or_else(|| fields.malformed_member_error())?;
+    if !member_delimiters_ok::<F>(key, key_cursor, value, value_cursor, is_first) {
+        return Err(fields.malformed_member_error());
+    }
+    Ok(resolved)
+}
+
 /// [`DocumentField::checked_key_lazy`] for a walk holding cursors
 /// ([`DocumentFields::uncons_cursors`]) rather than a [`DocumentField`] (#8350).
 #[inline]
@@ -5855,6 +5962,22 @@ where
     F: DocumentFields,
 {
     resolve_display_key::<S, _, _>(key, map, guard)?.ok_or_else(|| fields.malformed_member_error())
+}
+
+/// [`checked_member_key`] returning a [`super::value::SharableString`] so short keys (`<= 23`
+/// bytes) stay inline without heap allocation.
+#[inline]
+pub fn checked_member_key_shared<S: EvalSemantics, F, M: KeyedMap + ?Sized>(
+    key: &F::Value,
+    fields: &F,
+    map: &M,
+    guard: &mut DisplayKeyGuard,
+) -> Result<super::value::SharableString, EvalError>
+where
+    F: DocumentFields,
+{
+    resolve_display_key_shared::<S, _, _>(key, map, guard)?
+        .ok_or_else(|| fields.malformed_member_error())
 }
 
 /// The #1642 key-collision bookkeeping of an object walk that keeps none of

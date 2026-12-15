@@ -101,7 +101,7 @@ impl SVal {
             )),
             OwnedValue::Object(map) => Self::Obj(Rc::new(
                 map.iter()
-                    .map(|(k, v)| (Rc::from(k.as_str()), Self::from_owned(v, origin)))
+                    .map(|(k, v)| (Rc::from(k), Self::from_owned(v, origin)))
                     .collect(),
             )),
         }
