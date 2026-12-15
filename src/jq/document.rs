@@ -2591,10 +2591,7 @@ pub(crate) fn collapse_key_hash_of<V: DocumentValue>(key: &V, as_empty: bool) ->
 /// Mirrors [`collapse_key_hash_of`] key for key, so a key that never hashed into a collapse cannot
 /// join one later when another key in the same mapping repeats.
 #[inline]
-fn collapse_key_str<'v, V: DocumentValue>(
-    key: &'v V,
-    collections_as_empty: bool,
-) -> Option<Cow<'v, str>> {
+fn collapse_key_str<V: DocumentValue>(key: &V, collections_as_empty: bool) -> Option<Cow<'_, str>> {
     if key.key_is_complex() {
         return (collections_as_empty && key.key_collapses_as_empty()).then_some(Cow::Borrowed(""));
     }

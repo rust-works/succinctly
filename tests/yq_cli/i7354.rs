@@ -330,6 +330,37 @@ const MERGE_ROWS: &[(&str, &str, &str)] = &[
         ".o | [.[] | line]",
         "[10,4]\n",
     ),
+    // Merge source itself holding both `""` and a collection key, in either order.
+    (
+        "m: &m\n  \"\": 1\n  ? [1]\n  : 2\no:\n  <<: *m\n  a: 3\n",
+        ".o | [.[]]",
+        "[2,3]\n",
+    ),
+    (
+        "m: &m\n  \"\": 1\n  ? [1]\n  : 2\no:\n  <<: *m\n  a: 3\n",
+        ".o | [.[] | path]",
+        "[[\"m\",\"\"],[\"o\",\"a\"]]\n",
+    ),
+    (
+        "m: &m\n  \"\": 1\n  ? [1]\n  : 2\no:\n  <<: *m\n  a: 3\n",
+        ".o | [.[] | line]",
+        "[4,7]\n",
+    ),
+    (
+        "m: &m\n  ? [1]\n  : 2\n  \"\": 1\no:\n  <<: *m\n  a: 3\n",
+        ".o | [.[]]",
+        "[1,3]\n",
+    ),
+    (
+        "m: &m\n  ? [1]\n  : 2\n  \"\": 1\no:\n  <<: *m\n  a: 3\n",
+        ".o | [.[] | path]",
+        "[[\"m\",\"\"],[\"o\",\"a\"]]\n",
+    ),
+    (
+        "m: &m\n  ? [1]\n  : 2\n  \"\": 1\no:\n  <<: *m\n  a: 3\n",
+        ".o | [.[] | line]",
+        "[4,7]\n",
+    ),
 ];
 
 const SPEC_MERGE_ROWS: &[(&str, &str, &str)] = &[
@@ -428,12 +459,7 @@ fn test_merged_collection_key_rendering_guard_preserved_7354() -> Result<()> {
     let (out, stderr, code) = run_yq_stdin_with_stderr(".o | to_entries | length", doc, &[])?;
     assert_eq!((out.as_str(), code), ("2\n", 0), "stderr: {stderr}");
 
-    for filter in [
-        ".o | tojson",
-        ".o | [.]",
-        ".o | map_values(.)",
-        ".o | map_values(first)",
-    ] {
+    for filter in [".o | tojson", ".o | [.]", ".o | map_values(.)"] {
         let (out, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!(code, 1, "{filter}: expected collision error, out={out:?}");
         assert!(
@@ -441,5 +467,18 @@ fn test_merged_collection_key_rendering_guard_preserved_7354() -> Result<()> {
             "{filter}: unexpected stderr: {stderr}"
         );
     }
+
+    // Bare `first` is only accepted without a leading `|` in yq mode; running `map_values(first)`
+    // at the root hits `yq_map_values_of_document` and must still see the rendered collision.
+    let root_doc = "m: &m\n  ? [1]\n  : x\n<<: *m\n\"\": 0\n";
+    let (out, stderr, code) = run_yq_stdin_with_stderr("map_values(first)", root_doc, &[])?;
+    assert_eq!(
+        code, 1,
+        "map_values(first): expected collision error, out={out:?}"
+    );
+    assert!(
+        stderr.contains("is ambiguous: a complex or undecodable key's display form"),
+        "map_values(first): unexpected stderr: {stderr}"
+    );
     Ok(())
 }
