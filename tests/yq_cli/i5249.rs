@@ -480,3 +480,639 @@ fn test_a_comma_right_side_leaves_its_last_node_in_the_target_5249() -> Result<(
     }
     Ok(())
 }
+
+/// `+=` and `-=` into an absent or `null` target over a container alias (`b: *x` for `x: &x [1]`
+/// or `x: &x {p: 1}`) or a container holding aliases (`b: [*x]`, `b: {k: *x}`) keeps the alias marks
+/// and container presentation, including under created parents, negative-index reads, comma
+/// targets, computed single-node reads, and constructions (captured from yq v4.53.3).
+#[test]
+fn test_compound_assign_container_sources_keep_aliases_and_presentation_5249() -> Result<()> {
+    let cases = [
+        (
+            "x: &x [1]\nb: *x\n",
+            ".c += .b",
+            "x: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\n",
+            ".c -= .b",
+            "x: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\nc: null\n",
+            ".c += .b",
+            "x: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\nc: ~\n",
+            ".c -= .b",
+            "x: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\n",
+            ".c += .b",
+            "x: &x [1]\nb: [*x]\nc: [*x]\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\n",
+            ".c -= .b",
+            "x: &x [1]\nb: [*x]\nc: [*x]\n",
+        ),
+        (
+            "x: &x [1]\nb:\n  - *x\n",
+            ".c += .b",
+            "x: &x [1]\nb:\n  - *x\nc:\n  - *x\n",
+        ),
+        (
+            "x: &x 1\nb: [*x, 2]\n",
+            ".c += .b",
+            "x: &x 1\nb: [*x, 2]\nc: [*x, 2]\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\nc: null\n",
+            ".c += .b",
+            "x: &x [1]\nb: [*x]\nc: [*x]\n",
+        ),
+        (
+            "x: &x {p: 1}\nb: *x\n",
+            ".c += .b",
+            "x: &x {p: 1}\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x {p: 1}\nb: *x\n",
+            ".c -= .b",
+            "x: &x {p: 1}\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x {p: 1}\nb: {k: *x}\n",
+            ".c += .b",
+            "x: &x {p: 1}\nb: {k: *x}\nc: {k: *x}\n",
+        ),
+        (
+            "x: &x {p: 1}\nb:\n  k: *x\n",
+            ".c += .b",
+            "x: &x {p: 1}\nb:\n  k: *x\nc:\n  k: *x\n",
+        ),
+        (
+            "x: &x 1\nb: {k: *x} # bc\n",
+            ".c += .b",
+            "x: &x 1\nb: {k: *x} # bc\nc: {k: *x} # bc\n",
+        ),
+        // Anchor declaration itself: flow style is copied, `&x` is not duplicated (ADR-0018).
+        (
+            "x: &x [1]\nb: *x\n",
+            ".c += .x",
+            "x: &x [1]\nb: *x\nc: [1]\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\n",
+            ".p.c += .b",
+            "x: &x [1]\nb: *x\np:\n  c: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x] # bc\n",
+            ".p.c += .b",
+            "x: &x [1]\nb: [*x] # bc\np:\n  c: [*x] # bc\n",
+        ),
+        (
+            "x: &x [1]\nb: [0, *x]\n",
+            ".c += .b[-1]",
+            "x: &x [1]\nb: [0, *x]\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\n",
+            "(.c, .d) += .b",
+            "x: &x [1]\nb: *x\nc: *x\nd: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x] # bc\n",
+            "(.c, .d) += .b",
+            "x: &x [1]\nb: [*x] # bc\nc: [*x] # bc\nd: [*x] # bc\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            "(.c, .d) += .b",
+            "x: &x 1\nb: *x\nc: [0, *x]\nd: *x\n",
+        ),
+        (
+            "a: &x [1]\nb: *x\nc: null\n",
+            ".c += (.b // 0)",
+            "a: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "a: &x 1\nb: *x\n",
+            ".c += [.b]",
+            "a: &x 1\nb: *x\nc:\n  - *x\n",
+        ),
+        (
+            "a: &x 1\nb: *x\n",
+            ".c += {\"k\": .b}",
+            "a: &x 1\nb: *x\nc:\n  k: *x\n",
+        ),
+        (
+            "a: &x 1\nm:\n  k: *x\n",
+            ".c += .m[\"k\"]",
+            "a: &x 1\nm:\n  k: *x\nc: *x\n",
+        ),
+        (
+            "a: &x 1\nm:\n  \"0x1\": *x\n",
+            ".c += .m[0x1]",
+            "a: &x 1\nm:\n  \"0x1\": *x\nc: *x\n",
+        ),
+        ("a: &x 1\nb: *x\n", ".c += (.b)", "a: &x 1\nb: *x\nc: *x\n"),
+    ];
+    for (input, filter, expected) in cases {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+        // Every emitted YAML output must round-trip to the exact evaluated JSON value.
+        let (plain, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "-o=json {filter} on {input:?}");
+        let (roundtrip, code) = run_yq_stdin(".", &output, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "roundtrip {filter} on {input:?}");
+        assert_eq!(
+            plain, roundtrip,
+            "roundtrip mismatch for {filter} on {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `+=` and `-=` into an absent or `null` target copy the source's quoting, tag, comment, flow
+/// style and spelling, while a non-empty scalar target combines values without copying the
+/// source's presentation or alias (captured from yq v4.53.3).
+#[test]
+fn test_compound_assign_into_empty_target_copies_presentation_5249() -> Result<()> {
+    for (input, filter, expected) in [
+        ("b: !Foo [1]\n", ".c += .b", "b: !Foo [1]\nc: !Foo [1]\n"),
+        (
+            "b: [1] # comment\n",
+            ".c += .b",
+            "b: [1] # comment\nc: [1] # comment\n",
+        ),
+        (
+            "b: [1] # comment\n",
+            ".c -= .b",
+            "b: [1] # comment\nc: [1] # comment\n",
+        ),
+        ("b: '1'\n", ".c += .b", "b: '1'\nc: '1'\n"),
+        ("b: '1'\n", ".c -= .b", "b: '1'\nc: '1'\n"),
+        ("b: \"1\"\n", ".c += .b", "b: \"1\"\nc: \"1\"\n"),
+        ("b: !Foo 1\n", ".c += .b", "b: !Foo 1\nc: !Foo 1\n"),
+        ("b: !Foo 1\n", ".c -= .b", "b: !Foo 1\nc: !Foo 1\n"),
+        ("b: 1 # bc\n", ".c += .b", "b: 1 # bc\nc: 1 # bc\n"),
+        ("b: 1 # bc\n", ".c -= .b", "b: 1 # bc\nc: 1 # bc\n"),
+        (
+            "a: &x 1\nb: *x # bc\n",
+            ".c += .b",
+            "a: &x 1\nb: *x # bc\nc: *x # bc\n",
+        ),
+        (
+            "c: null # cc\nb: 1 # bc\n",
+            ".c += .b",
+            "c: 1 # bc\nb: 1 # bc\n",
+        ),
+        ("c: null # cc\nb: 1\n", ".c += .b", "c: 1 # cc\nb: 1\n"),
+        ("c: ~\nb: '1'\n", ".c += .b", "c: '1'\nb: '1'\n"),
+        ("b: ~\n", ".c += .b", "b: ~\nc: ~\n"),
+        (
+            "b: [1] # t\n",
+            ".c += (.b // 0)",
+            "b: [1] # t\nc: [1] # t\n",
+        ),
+        // Existing scalar targets combine arithmetically and must not copy `*x` or `# bc`.
+        (
+            "c: 2\nx: &x 1\nb: *x\n",
+            ".c += .b",
+            "c: 3\nx: &x 1\nb: *x\n",
+        ),
+        (
+            "c: 0\nx: &x 2\nb: *x\n",
+            ".c += .b",
+            "c: 2\nx: &x 2\nb: *x\n",
+        ),
+        (
+            "c: 1 # cc\nb: 2 # bc\n",
+            ".c += .b",
+            "c: 3 # cc\nb: 2 # bc\n",
+        ),
+        (
+            "c: 0 # cc\nb: 2 # bc\n",
+            ".c += .b",
+            "c: 2 # cc\nb: 2 # bc\n",
+        ),
+        (
+            "c: 1 # cc\nb: 2 # bc\n",
+            ".c -= .b",
+            "c: -1 # cc\nb: 2 # bc\n",
+        ),
+    ] {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+    }
+    Ok(())
+}
+
+/// `+=` onto an existing sequence or mapping keeps alias marks on appended elements and merged
+/// keys (and clears a stale alias on an overwritten key), while sequence concatenation of a
+/// sequence alias never emits an unsound `*x` (captured from yq v4.53.3).
+#[test]
+fn test_compound_assign_onto_existing_container_targets_5249() -> Result<()> {
+    let cases = [
+        (
+            "x: &x [1]\nb: [*x]\nc: [0]\n",
+            ".c += .b",
+            "x: &x [1]\nb: [*x]\nc: [0, *x]\n",
+        ),
+        (
+            "x: &x 1\nb: [*x]\nc: [0]\n",
+            ".c += .b",
+            "x: &x 1\nb: [*x]\nc: [0, *x]\n",
+        ),
+        (
+            "x: &x {p: 1}\nb: *x\nc: [0]\n",
+            ".c += .b",
+            "x: &x {p: 1}\nb: *x\nc: [0, *x]\n",
+        ),
+        (
+            "x: &x 1\nb: {k: *x}\nc: [0]\n",
+            ".c += .b",
+            "x: &x 1\nb: {k: *x}\nc: [0, {k: *x}]\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\nc:\n  - 0\n",
+            ".c += .b",
+            "x: &x [1]\nb: [*x]\nc:\n  - 0\n  - *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [2, *x]\nc: [0]\n",
+            ".c += .b",
+            "x: &x [1]\nb: [2, *x]\nc: [0, 2, *x]\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\nc: [0]\n",
+            ".c += [.b]",
+            "x: &x [1]\nb: *x\nc: [0, *x]\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            ".c += {\"k\": .b}",
+            "x: &x 1\nb: *x\nc: [0, {k: *x}]\n",
+        ),
+        ("x: &x 1\nc: [*x]\n", ".c += .c", "x: &x 1\nc: [*x, *x]\n"),
+        (
+            "x: &x {p: 1}\nb: {k: *x}\nc: {a: 0}\n",
+            ".c += .b",
+            "x: &x {p: 1}\nb: {k: *x}\nc: {a: 0, k: *x}\n",
+        ),
+        (
+            "x: &x 1\nb: {k: *x}\nc: {a: 0}\n",
+            ".c += .b",
+            "x: &x 1\nb: {k: *x}\nc: {a: 0, k: *x}\n",
+        ),
+        (
+            "x: &x 1\nb:\n  k: *x\nc:\n  a: 0\n",
+            ".c += .b",
+            "x: &x 1\nb:\n  k: *x\nc:\n  a: 0\n  k: *x\n",
+        ),
+        (
+            "x: &x 1\nb: {k: *x}\nc: {k: 0}\n",
+            ".c += .b",
+            "x: &x 1\nb: {k: *x}\nc: {k: *x}\n",
+        ),
+        (
+            "x: &x 1\nc: {k: *x}\nb: {k: 2}\n",
+            ".c += .b",
+            "x: &x 1\nc: {k: 2}\nb: {k: 2}\n",
+        ),
+        (
+            "x: &x 1\nc: {k: *x}\nb: {k: 1}\n",
+            ".c += .b",
+            "x: &x 1\nc: {k: 1}\nb: {k: 1}\n",
+        ),
+        (
+            "x: &x 1\nc: {k: *x}\n",
+            ".c += {\"k\": 1}",
+            "x: &x 1\nc: {k: 1}\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: {a: 0}\n",
+            ".c += {\"k\": .b}",
+            "x: &x 1\nb: *x\nc: {a: 0, k: *x}\n",
+        ),
+        (
+            "x: &x 1\nb: {k: {m: *x}}\nc: {a: 0}\n",
+            ".c += .b",
+            "x: &x 1\nb: {k: {m: *x}}\nc: {a: 0, k: {m: *x}}\n",
+        ),
+        // Concatenating a sequence alias flattens `[0] + [1] = [0, 1]` here; must stay plain `[0, 1]`.
+        (
+            "x: &x [1]\nb: *x\nc: [0]\n",
+            ".c += .b",
+            "x: &x [1]\nb: *x\nc: [0, 1]\n",
+        ),
+    ];
+    for (input, filter, expected) in cases {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+        let (plain, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "-o=json {filter} on {input:?}");
+        let (roundtrip, code) = run_yq_stdin(".", &output, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "roundtrip {filter} on {input:?}");
+        assert_eq!(
+            plain, roundtrip,
+            "roundtrip mismatch for {filter} on {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `+=` and `-=` as one stage of a longer pipe (before or after `=`, another `+=`, or `del`)
+/// keep aliases and copied presentation according to the target's state at that stage, while
+/// `enforce_anchor_soundness` still drops any dangling `*x` when the anchor is deleted (ADR-0018).
+#[test]
+fn test_compound_assign_as_a_pipe_stage_5249() -> Result<()> {
+    const SCALAR: &str = "a: &x 1\nb: *x\n";
+    let cases = [
+        (SCALAR, ".c += .b | .d = 1", "a: &x 1\nb: *x\nc: *x\nd: 1\n"),
+        (SCALAR, ".c -= .b | .d = 1", "a: &x 1\nb: *x\nc: *x\nd: 1\n"),
+        (SCALAR, ".d = 1 | .c += .b", "a: &x 1\nb: *x\nd: 1\nc: *x\n"),
+        (
+            SCALAR,
+            ".c += .b | .d += .b",
+            "a: &x 1\nb: *x\nc: *x\nd: *x\n",
+        ),
+        (
+            SCALAR,
+            ".c += .b | .d = .c",
+            "a: &x 1\nb: *x\nc: *x\nd: *x\n",
+        ),
+        (
+            SCALAR,
+            ".c = .b | .d += .c",
+            "a: &x 1\nb: *x\nc: *x\nd: *x\n",
+        ),
+        (
+            SCALAR,
+            ".c += .b | .d += .c",
+            "a: &x 1\nb: *x\nc: *x\nd: *x\n",
+        ),
+        (SCALAR, ".c += .b | .c = 9", "a: &x 1\nb: *x\nc: 9\n"),
+        (SCALAR, ".c += .b | .b = 9", "a: &x 1\nb: 9\nc: *x\n"),
+        (
+            SCALAR,
+            ".d = 1 | .c += .b | .b = 9",
+            "a: &x 1\nb: 9\nd: 1\nc: *x\n",
+        ),
+        (SCALAR, ".b = 9 | .c += .b", "a: &x 1\nb: 9\nc: 9\n"),
+        (SCALAR, ".c = null | .c += .b", "a: &x 1\nb: *x\nc: *x\n"),
+        // Target set to non-null `0` before `+=`: arithmetic `0 + 1`, must not keep `*x`.
+        (SCALAR, ".c = 0 | .c += .b", "a: &x 1\nb: *x\nc: 1\n"),
+        (
+            SCALAR,
+            ".c = [0] | .c += .b",
+            "a: &x 1\nb: *x\nc:\n  - 0\n  - *x\n",
+        ),
+        // Deleting the anchor drops dangling `*x` on both `b` and `c` (ADR-0018 rule 4(a)).
+        (SCALAR, ".c += .b | del(.a)", "b: 1\nc: 1\n"),
+        (
+            "x: &x [1]\nb: *x\n",
+            ".c += .b | .d = 1",
+            "x: &x [1]\nb: *x\nc: *x\nd: 1\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\n",
+            ".c = null | .c += .b",
+            "x: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\n",
+            ".c += .b | .d = 1",
+            "x: &x [1]\nb: [*x]\nc: [*x]\nd: 1\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\n",
+            ".d = 1 | .c += .b",
+            "x: &x [1]\nb: [*x]\nd: 1\nc: [*x]\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\n",
+            ".c += .b | .b = 9",
+            "x: &x [1]\nb: 9\nc: [*x]\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\nd: 2\n",
+            ".c += .b | del(.d)",
+            "x: &x [1]\nb: [*x]\nc: [*x]\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\nd: 2\n",
+            ".c += .b | del(.d)",
+            "x: &x [1]\nb: *x\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [0, *x]\n",
+            ".d = 1 | .c += .b[-1]",
+            "x: &x [1]\nb: [0, *x]\nd: 1\nc: *x\n",
+        ),
+        (
+            "x: &x [1]\nb: [*x]\n",
+            ".c += .b | .c[0] = 9",
+            "x: &x [1]\nb: [*x]\nc:\n  - 9\n",
+        ),
+        (
+            "x: &x [1]\nb: *x\n",
+            ".c += .b | del(.x)",
+            "b:\n  - 1\nc:\n  - 1\n",
+        ),
+        // Existing sequence target inside a longer pipe.
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            ".c += .b | .d = 1",
+            "x: &x 1\nb: *x\nc: [0, *x]\nd: 1\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            ".c += .b | .c += .b",
+            "x: &x 1\nb: *x\nc: [0, *x, *x]\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            ".c += .b | .c[1] = 9",
+            "x: &x 1\nb: *x\nc: [0, 9]\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            ".c += .b | .d = .c[1]",
+            "x: &x 1\nb: *x\nc: [0, *x]\nd: *x\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: [0]\n",
+            ".c += .b | del(.c[0])",
+            "x: &x 1\nb: *x\nc: [*x]\n",
+        ),
+        (
+            "a: &x 1\nb: [2, *x]\n",
+            "del(.b[0]) | .c += .b[0]",
+            "a: &x 1\nb: [*x]\nc: *x\n",
+        ),
+        (
+            "a: &x 1\nb: [2, *x]\n",
+            ".s = [0] | .s += .b[1] | del(.s[0])",
+            "a: &x 1\nb: [2, *x]\ns:\n  - *x\n",
+        ),
+        // Negative-index reads after an earlier `+=` appends plain items must use the grown length.
+        (
+            "a: &x 1\ns: [*x]\n",
+            ".s += 1 | .c += .s[-1]",
+            "a: &x 1\ns: [*x, 1]\nc: 1\n",
+        ),
+        (
+            "a: &x 1\ns: [*x]\n",
+            ".s += 1 | .c = .s[-1]",
+            "a: &x 1\ns: [*x, 1]\nc: 1\n",
+        ),
+        (
+            "a: &x 1\ns: [*x]\n",
+            ".s += [1] | .c = .s[-1]",
+            "a: &x 1\ns: [*x, 1]\nc: 1\n",
+        ),
+        (
+            "a: &x 1\ns: [*x]\n",
+            ".s += 1 | .c += .s[-2]",
+            "a: &x 1\ns: [*x, 1]\nc: *x\n",
+        ),
+        (
+            "a: &x 1\ns: [*x]\n",
+            ".s += 1 | .c = [.s[-1]]",
+            "a: &x 1\ns: [*x, 1]\nc:\n  - 1\n",
+        ),
+        // Stage-created / partially-aliased mapping merge clears stale `*x` on overwritten keys.
+        (
+            "x: &x 1\nc: {k: *x}\n",
+            ".m = {\"k\": 1} | .c += .m",
+            "x: &x 1\nc: {k: 1}\nm:\n  k: 1\n",
+        ),
+        (
+            "x: &x 1\nb: *x\nc: {k: *x}\n",
+            ".m = {\"k\": 1, \"j\": .b} | .c += .m",
+            "x: &x 1\nb: *x\nc: {k: 1, j: *x}\nm:\n  k: 1\n  j: *x\n",
+        ),
+        // Alias-free pipes: presentation and spelling survive across later writes and `del`.
+        (
+            "b: [1, 2] # t\n",
+            ".c += .b | .d = 1",
+            "b: [1, 2] # t\nc: [1, 2] # t\nd: 1\n",
+        ),
+        (
+            "b: '1' # t\n",
+            ".d = 1 | .c += .b",
+            "b: '1' # t\nd: 1\nc: '1' # t\n",
+        ),
+        (
+            "b: [1, 2] # t\n",
+            ".c += .b | .b = 5",
+            "b: 5 # t\nc: [1, 2] # t\n",
+        ),
+        (
+            "b: [{a: 1}] # t\n",
+            ".c += .b | .c[0].a = 2",
+            "b: [{a: 1}] # t\nc: [{a: 2}] # t\n",
+        ),
+        (
+            "b: [1] # t\n",
+            ".c += .b | .c = 5",
+            "b: [1] # t\nc: 5 # t\n",
+        ),
+        (
+            "b: [1] # t\n",
+            ".c += .b | .c += [2]",
+            "b: [1] # t\nc: [1, 2] # t\n",
+        ),
+        (
+            "b: [1] # t\nd: 2\n",
+            ".c += .b | del(.d)",
+            "b: [1] # t\nc: [1] # t\n",
+        ),
+        (
+            "c: \"old\"\nb: '1' # bc\n",
+            ".c = null | .c += .b",
+            "c: '1' # bc\nb: '1' # bc\n",
+        ),
+        (
+            "a: &x 1\nb: *x\nd: 1\n",
+            ".c += .b | .d |= . + 1",
+            "a: &x 1\nb: *x\nd: 2\nc: *x\n",
+        ),
+        (
+            "c: 1 # cc\nb: 2 # bc\n",
+            ".c += .b | .b = 5",
+            "c: 3 # cc\nb: 5 # bc\n",
+        ),
+        (
+            "c: 5 # cc\nb: 2 # bc\n",
+            ".c -= .b | .b = 9",
+            "c: 3 # cc\nb: 9 # bc\n",
+        ),
+        ("b: ~\n", ".c += .b | .d = 1", "b: ~\nc: ~\nd: 1\n"),
+    ];
+    for (input, filter, expected) in cases {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+        let (plain, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "-o=json {filter} on {input:?}");
+        let (roundtrip, code) = run_yq_stdin(".", &output, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "roundtrip {filter} on {input:?}");
+        assert_eq!(
+            plain, roundtrip,
+            "roundtrip mismatch for {filter} on {input:?}"
+        );
+    }
+    Ok(())
+}
+
+/// ADR-0018 rule 4(a): when a `+=` target appears before the `&x` anchor in document order,
+/// `yq v4.53.3` emits a forward `*x` that `yq` itself refuses to parse back (`unknown anchor 'x'
+/// referenced`). `succinctly yq` expands the forward reference so the output round-trips cleanly.
+#[test]
+fn test_compound_assign_forward_alias_expands_soundly_5249() -> Result<()> {
+    let cases = [
+        (
+            "c: null\nx: &x [1]\nb: *x\n",
+            ".c += .b",
+            "c:\n  - 1\nx: &x [1]\nb: *x\n",
+        ),
+        (
+            "c: null\nx: &x [1]\nb: [*x]\n",
+            ".c += .b",
+            "c: [[1]]\nx: &x [1]\nb: [*x]\n",
+        ),
+        (
+            "c: [0]\nx: &x [1]\nb: [*x]\n",
+            ".c += .b",
+            "c: [0, [1]]\nx: &x [1]\nb: [*x]\n",
+        ),
+        (
+            "c: [0]\nx: &x 1\nb: *x\n",
+            ".c += .b | .d = 1",
+            "c: [0, 1]\nx: &x 1\nb: *x\nd: 1\n",
+        ),
+    ];
+    for (input, filter, expected) in cases {
+        let (output, exit_code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!(exit_code, 0, "filter: {filter} on {input:?}");
+        assert_eq!(output, expected, "filter: {filter} on {input:?}");
+        let (plain, code) = run_yq_stdin(filter, input, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "-o=json {filter} on {input:?}");
+        let (roundtrip, code) = run_yq_stdin(".", &output, &["-o=json", "-I=0"])?;
+        assert_eq!(code, 0, "roundtrip {filter} on {input:?}");
+        assert_eq!(
+            plain, roundtrip,
+            "roundtrip mismatch for {filter} on {input:?}"
+        );
+    }
+    Ok(())
+}
