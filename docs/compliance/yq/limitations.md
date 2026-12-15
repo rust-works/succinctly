@@ -4796,15 +4796,15 @@ for the field read straight off a kept value (#3641, below).
 line'` is `2`), and it joins the gap only through a write (`--arg v x '.c = $v | .c | line'`
 was `0` before #3641). Against yq v4.53.3 on `a: 1` / `c: 2`:
 
-| query                        | yq | succinctly yq    |
-|------------------------------|----|------------------|
-| `.c \| line`                 | 2  | 2 (cursor route) |
-| `.c = 3 \| .c \| line`       | 2  | 2                |
-| `.c = 3 \| .a \| line`       | 1  | 1                |
-| `.c = 3 \| .c \| column`     | 4  | 4                |
-| `.c \|= . + 1 \| .c \| line` | 2  | 2                |
-| `.d = 3 \| .d \| line`       | 0  | 0                |
-| `.c = 3 \| [.[] \| line]`    | 1, 2 | 0, 0           |
+| query                        | yq   | succinctly yq    |
+|------------------------------|------|------------------|
+| `.c \| line`                 | 2    | 2 (cursor route) |
+| `.c = 3 \| .c \| line`       | 2    | 2                |
+| `.c = 3 \| .a \| line`       | 1    | 1                |
+| `.c = 3 \| .c \| column`     | 4    | 4                |
+| `.c \|= . + 1 \| .c \| line` | 2    | 2                |
+| `.d = 3 \| .d \| line`       | 0    | 0                |
+| `.c = 3 \| [.[] \| line]`    | 1, 2 | 1, 2             |
 
 Since [#3641](https://github.com/rust-works/succinctly/issues/3641) the field read straight
 off a value that kept its position (`.c = 3 | .c`, `del(.b) | .c`, `sort_keys(.) | .b`) is the
@@ -4814,7 +4814,7 @@ the write replaced the field's value (`c: &x 2 # t` with `.c = 3`: `.c | anchor`
 removed and a field of a sum (`. + {"c": 9} | .c`, the right operand's node) have none. `0` is
 still deliberate rather than the position in the re-indexed text (`1`), which would look right
 and be wrong; `test_dom_route_cursor_metadata_is_positionless_3479` pins it.
-What remains: the fields a `.[]` fans out to, a field of a field (`.d.e`, `.c[0]` after a write; yq answers `0` where a container was overwritten by a container, so it is not safe to read the document's), and the untouched fields of a sum ([#4712](https://github.com/rust-works/succinctly/issues/4712); nested getters on the kept value itself, such as `(line, column)` and `line + 1`, now answer from the kept node).
+What remains: sequence elements a `.[]` fans out to after a write, a field of a field (`.d.e`, `.c[0]` after a write; yq answers `0` where a container was overwritten by a container, so it is not safe to read the document's), and the untouched fields of a sum ([#4712](https://github.com/rust-works/succinctly/issues/4712); nested getters on the kept value itself, such as `(line, column)` and `line + 1`, and mapping fields a `.[]` fans out to after a write, now answer from the kept node).
 
 ### An `and`/`or` operand's evaluation context -- resolved as precedence ([#2506](https://github.com/rust-works/succinctly/issues/2506)); a literal against an empty context remains a residual gap
 

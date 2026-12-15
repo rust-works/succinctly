@@ -371,6 +371,32 @@ fn test_nested_position_getters_empty_containers_prefixes_and_guards_4712() -> R
             &["-o=json", "-I=0"],
             "1\n1\n",
         ),
+        (
+            DOC_MAP,
+            ".a | del(.b) | (key, line)",
+            &["-o=json", "-I=0"],
+            "\"a\"\n4\n",
+        ),
+        // Mapping-field fan-out after a write resolves each surviving original field's line and
+        // answers `0` for newly created fields.
+        (
+            "a: 1\nc: 2\n",
+            ".c = 3 | [.[] | line]",
+            &["-o=json", "-I=0"],
+            "[1,2]\n",
+        ),
+        (
+            "a: 1\nc: 2\n",
+            ".d = 3 | [.[] | line]",
+            &["-o=json", "-I=0"],
+            "[1,2,0]\n",
+        ),
+        (
+            "a: 1\nc: 2\n",
+            "del(.a) | [.[] | line]",
+            &["-o=json", "-I=0"],
+            "[2]\n",
+        ),
         // Cursor-returning non-key stages (`min`, `max`) keep their live element cursors across
         // a union rather than being materialized into an owned container identity.
         (
@@ -672,6 +698,9 @@ fn test_nested_metadata_jq_extensions_and_jq_mode_untouched_4712() -> Result<()>
         (".a | del(.b) | limit(1; line, column)", "4\n"),
         (".a | del(.b) | last(line, column)", "3\n"),
         (".a | del(.b) | try error(line) catch .", "4\n"),
+        (".a | del(.b) | (try error(\"boom\") catch line)", "0\n"),
+        (".a | del(.b) | [try error(\"boom\") catch line]", "[0]\n"),
+        (".a | del(.b) | (try error(\"boom\") catch .) | line", "0\n"),
         (".a | del(.b) | def f: line; f", "4\n"),
         (".a | del(.b) | def f(x): x + 1; f(line)", "5\n"),
         // Live yq v4.53.3 returns `[4,[5]]` (each element's line; children of a written value are

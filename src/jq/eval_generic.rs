@@ -33879,8 +33879,18 @@ fn run_yq_stages_positioned<S: EvalSemantics, V: DocumentValue>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeepPositions {
     None,
+    /// A downstream stage reads kept-node metadata (`line`, `column`, `style`, `anchor`,
+    /// `alias`, comments) (#4712), so cursor-leaving stages preserve their [`OwnedIdentity`].
+    NodeMetadata,
     Slices,
     SlicesAndAbsent,
+}
+
+impl KeepPositions {
+    #[inline]
+    fn tracks_slices(self) -> bool {
+        matches!(self, Self::Slices | Self::SlicesAndAbsent)
+    }
 }
 
 fn collect_yq_context<S: EvalSemantics, V: DocumentValue>(
@@ -33903,7 +33913,7 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
     cur: &YqContextCursor<'_, V::Cursor>,
     keep_positions: KeepPositions,
 ) -> Result<Vec<YqContextItem<V>>, Control> {
-    if keep_positions != KeepPositions::None && S::TAG == EvalTag::Yq {
+    if keep_positions.tracks_slices() && S::TAG == EvalTag::Yq {
         if stages.is_empty() {
             return Ok(inputs.to_vec());
         }
@@ -34067,21 +34077,22 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     keep_positions,
                 );
             }
-            if let Some(leave_at) = inputs
-                .iter()
-                .any(|item| matches!(item.node, YqContextNode::Cursor(_)))
-                .then(|| {
-                    stages.iter().position(|stage| {
-                        !path_context_is_navigational(stage)
-                            && !path_context_stage_preserves_node(stage)
-                    })
+            if let Some(leave_at) = (keep_positions != KeepPositions::None
+                && inputs
+                    .iter()
+                    .any(|item| matches!(item.node, YqContextNode::Cursor(_))))
+            .then(|| {
+                stages.iter().position(|stage| {
+                    !path_context_is_navigational(stage)
+                        && !path_context_stage_preserves_node(stage)
                 })
-                .flatten()
-                .filter(|&at| {
-                    owned_identity_leaving_stage_supported(&stages[at])
-                        && owned_identity_pipe_supported(&stages[at + 1..])
-                })
-            {
+            })
+            .flatten()
+            .filter(|&at| {
+                !stages[..at].iter().any(stage_builds_a_slice)
+                    && owned_identity_leaving_stage_supported(&stages[at])
+                    && owned_identity_pipe_supported(&stages[at + 1..])
+            }) {
                 return collect_yq_context_leaving_cursor::<S, V>(
                     stages,
                     leave_at,
@@ -34328,7 +34339,20 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     let leaving_preserves = yq_stage_preserves_node(leaving);
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     for item in mid.iter() {
-        let YqContextNode::Cursor(c) = item.node else {
+        let live_cursor = match &item.node {
+            YqContextNode::Cursor(c) => Some(*c),
+            YqContextNode::Positioned(pos)
+                if !path_context_at_slice_member::<S, V>(pos)
+                    && !pos.trail_overrides_cursor_path =>
+            {
+                match pos.node {
+                    PathNode::At(c) => Some(c),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(c) = live_cursor else {
             out.extend(collect_yq_context_with_positions::<S, V>(
                 &stages[leave_at..],
                 core::slice::from_ref(item),
@@ -34376,13 +34400,18 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                                 out.push(entry);
                                 return Demand::Continue;
                             }
-                            return match collect_yq_context_with_positions::<S, V>(
+                            let saved_tag = cur.get();
+                            let saved_item_id = cur.clone_item_id();
+                            let result = collect_yq_context_with_positions::<S, V>(
                                 after,
                                 core::slice::from_ref(&entry),
                                 optional,
                                 cur,
                                 keep_positions,
-                            ) {
+                            );
+                            cur.set(saved_tag);
+                            cur.set_item_id(saved_item_id);
+                            return match result {
                                 Ok(more) => {
                                     out.extend(more);
                                     Demand::Continue
@@ -35181,6 +35210,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             } else {
                 KeepPositions::Slices
             }
+        } else if stages[at..].iter().any(expr_reads_any_node_metadata)
+            || matches!(kind, YqListStage::Scope(_, body) if expr_reads_any_node_metadata(body))
+        {
+            KeepPositions::NodeMetadata
         } else {
             KeepPositions::None
         };
@@ -35260,6 +35293,8 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             let placed = yq_union_placed_leaves(stages, at);
             let keep_branch_positions = if rest.iter().any(needs_path_context) {
                 KeepPositions::SlicesAndAbsent
+            } else if rest.iter().any(expr_reads_any_node_metadata) {
+                KeepPositions::NodeMetadata
             } else {
                 KeepPositions::None
             };
@@ -35422,6 +35457,8 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::Alternative => {
             let keep_alt_positions = if rest.iter().any(needs_path_context) {
                 KeepPositions::SlicesAndAbsent
+            } else if rest.iter().any(expr_reads_any_node_metadata) {
+                KeepPositions::NodeMetadata
             } else {
                 KeepPositions::None
             };
@@ -57094,10 +57131,26 @@ fn path_context_resolve_constants<S: EvalSemantics>(
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
         }
-        Expr::Try { expr, catch } => Expr::Try {
-            expr: boxed(expr)?,
-            catch: catch.as_deref().map(boxed).transpose()?,
-        },
+        // #4712: `.` inside `catch` is the caught error payload, not the enclosing kept node, so
+        // yq-mode node-metadata getters inside `catch` must not resolve to the kept node while
+        // `key`/`path`/`file_index` keep the ambient position (#2427, #1409).
+        Expr::Try { expr, catch } => {
+            let catch_at = PathContextAt {
+                jq_meta: if S::TAG == EvalTag::Yq {
+                    None
+                } else {
+                    at.jq_meta
+                },
+                ..*at
+            };
+            Expr::Try {
+                expr: boxed(expr)?,
+                catch: catch
+                    .as_deref()
+                    .map(|c| Ok(Box::new(path_context_resolve_constants::<S>(c, &catch_at)?)))
+                    .transpose()?,
+            }
+        }
         // #2803: the rewriter's half of `path_context_resolvable`'s own
         // `Expr::Range` arm -- one rewrite per bound, so `range(0; key|length)`
         // at a resolved position comes out with no path context left in it.
@@ -65830,7 +65883,7 @@ fn eval_owned_identity_try<S: EvalSemantics, V: DocumentValue>(
     let handler_id = if S::TAG == EvalTag::Jq {
         id.unplaced_jq()
     } else {
-        id.clone()
+        id.clone().without_meta()
     };
     let rest_escape = StashedEscape::new();
     let flow = eval_owned_identity_stages::<S, V>(
@@ -65844,7 +65897,7 @@ fn eval_owned_identity_try<S: EvalSemantics, V: DocumentValue>(
             let next_id = if S::TAG == EvalTag::Jq {
                 vid
             } else {
-                id.clone()
+                id.clone().without_meta()
             };
             match eval_owned_identity_stages::<S, V>(rest, v, next_id, optional, tail.reborrow()) {
                 Flow::Escaped(control) => stop_owned_identity_rest_escape(&rest_escape, control),

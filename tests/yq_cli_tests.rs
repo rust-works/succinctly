@@ -429,9 +429,12 @@ fn test_non_scalar_mapping_key_is_addressed_by_the_empty_string_2822() -> Result
 /// value it re-indexed into throwaway JSON text, so `line`/`column` must never
 /// answer a position inside that text (`1`). #3641 carries the original node's
 /// position through a write for the field read straight off the kept value, so
-/// `.c = 3 | .c | line` is yq's `2`; what is still positionless (the fields a
-/// `.[]` fans out to, and anything built) answers the fixed default `0`. The
-/// remaining gap is recorded in `docs/compliance/yq/limitations.md`.
+/// `.c = 3 | .c | line` is yq's `2`, and #4712 extends that to `.[] | line`
+/// over the kept mapping's fields (`.c = 3 | [.[] | line]` is `1, 2`,
+/// `.d = 3 | [.[] | line]` is `1, 2, 0`, `del(.a) | [.[] | line]` is `2`);
+/// what is still positionless (newly created or summed fields, and anything
+/// built) answers the fixed default `0`. The remaining gap is recorded in
+/// `docs/compliance/yq/limitations.md`.
 #[test]
 fn test_dom_route_cursor_metadata_is_positionless_3479() -> Result<()> {
     let input = "a: 1\nc: 2\n";
@@ -442,8 +445,11 @@ fn test_dom_route_cursor_metadata_is_positionless_3479() -> Result<()> {
         (".c = 3 | .c | column", "4\n"),
         (".c |= . + 1 | .c | line", "2\n"),
         (".d = 3 | .d | line", "0\n"),
+        (". + {\"c\": 9} | .c | line", "0\n"),
         (".c = 3 | .c | document_index", "0\n"),
-        (".c = 3 | [.[] | line]", "- 0\n- 0\n"),
+        (".c = 3 | [.[] | line]", "- 1\n- 2\n"),
+        (".d = 3 | [.[] | line]", "- 1\n- 2\n- 0\n"),
+        ("del(.a) | [.[] | line]", "- 2\n"),
     ] {
         assert_eq!(
             run_yq_stdin_with_stderr(filter, input, &[])?,
