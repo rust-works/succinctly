@@ -6263,11 +6263,12 @@ The parser does it in yq mode (`yq_var_write_rebind` in [src/jq/parser.rs](../..
 
 Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), `del($x)`, `del($x | length)`, `del($x | tag)`, `del($x | kind)`, `del($x | key)`, `del($x[1:])`, `del($x[$i:])`, `del($x[0] | parent)`, `del(.a as $x | $x)`, `del(.a as $x | .c | $x)`, `.a as $y | del($y) | .a = 3 | del($y)`, `.a[1] as $y | del(.a[0]) | del($y)`, and relative subtree forms (`.a.b as $y | .a | del($y)`, `.a.b as $y | .c | del($y)`) also match yq: `$x` carries the bound node's live slot so `del($x)` and parent-preserving stages delete it from the document while stepping into `$x`'s copy (`del($x[0])`, `del($x[])`) still mutates only the copy.
 Variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`, `(.a as $y | .a | $y.b) = 5`, `(. as $y | $y.a) = 5`, `(. as $y | $y.a.b) = 5`, `(.a as $y | $y) = 5`, `|=`, `+=`, `-=`, `*=`, `//=` under `--jq-extensions`, `//` alternatives such as `(.a as $y | ($y.b // .c.b)) = 5`, mixed commas with live siblings including `(.a as $y | ($y, .c) | .b) = 5`, and writes inside constructions such as `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}`) also leave the document unchanged in yq mode while propagating LHS, RHS, update-filter, and compound-arithmetic errors (pinned in `tests/yq_cli/i2643b.rs`).
+Since [#8935](https://github.com/rust-works/succinctly/issues/8935), a `//` write target that falls through to a variable-rooted operand (`(.a as $y | (.missing // $y.b)) = 5`, `|=`, `+=`, nested paths, arrays, `.missing[]`, `select(false)`-dropped left paths, and aliases) also auto-creates its left path(s) in source order as yq does (pinned in `tests/yq_cli/i8935.rs`).
 
 Still different, each in yq v4.53.3 against `succinctly yq`:
 
-- **Vivifying an absent prefix or absent `//` left before a variable-rooted write target.**
-  `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and `(.a as $y | (.missing // $y.b)) = 5` creates `missing: null` in yq; both leave the document unchanged here.
+- **Vivifying an absent prefix before a variable-rooted write target.**
+  `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and leaves the document unchanged here.
 - **Bracket-indexing a variable after an empty prefix (`select(false) | $y[-5]`).**
   In yq `select(false) | $y[-5]` evaluates the bracket index against the empty context and splats `$y[]` (so `(.a as $y | select(false) | $y[-5]) = 5` exits 0 in yq), whereas succinctly lowers `$y[-5]` to `$y | .[-5]` and raises out-of-range on both reads and writes.
 - **Climbing back to the live document via `parent` in a variable-rooted write target.**

@@ -364,10 +364,12 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         ("(. as $y | ($y.a // .c.b)) = 5", MAP_JSON),
         ("(.a as $y | ($y // .c.b)) = 5", MAP_JSON),
         ("(.a as $y | ($y.missing // $y.b // .c.b)) = 5", MAP_JSON),
-        // Absent left replaced by a var-rooted right does not write `missing: 5` (yq vivifies
-        // `missing: null`, while succinctly leaves the document unchanged, matching
-        // `(.missing // 1) = 5`).
-        ("(.a as $y | (.missing // $y.b)) = 5", MAP_JSON),
+        // Absent left replaced by a var-rooted right vivifies `missing: null` without writing
+        // `missing: 5` (#8935).
+        (
+            "(.a as $y | (.missing // $y.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"missing\":null}\n",
+        ),
         (
             "(.a as $y | ($y.missing // .c.b)) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",

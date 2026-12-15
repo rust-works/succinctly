@@ -2143,6 +2143,7 @@ fn resolve_write_target<S: EvalSemantics>(
     doc: &OwnedValue,
     create: bool,
     plain_assign: bool,
+    vivify_out: Option<&mut Vec<YqVivifyPath>>,
 ) -> ResolvedWriteTarget {
     let write_target = if S::TAG == EvalTag::Yq {
         if plain_assign {
@@ -2153,7 +2154,9 @@ fn resolve_write_target<S: EvalSemantics>(
     } else {
         YqWriteTarget::None
     };
-    let first = resolve_dynamic_indexes_with::<S>(path_expr, doc, false, write_target);
+    let first_vivify = if create { vivify_out } else { None };
+    let first =
+        resolve_dynamic_indexes_with::<S>(path_expr, doc, false, write_target, first_vivify);
     if first.is_ok()
         || !create
         || S::TAG != EvalTag::Yq
@@ -2163,7 +2166,7 @@ fn resolve_write_target<S: EvalSemantics>(
         return (first, None);
     }
     let guard = yq_single_target::enter(true);
-    let retried = resolve_dynamic_indexes_with::<S>(path_expr, doc, false, write_target);
+    let retried = resolve_dynamic_indexes_with::<S>(path_expr, doc, false, write_target, None);
     drop(guard);
     if matches!(&retried, Ok(paths) if paths.is_empty()) {
         if let Some(created) = yq_filtered_target_creation::<S>(path_expr, doc) {
@@ -52728,7 +52731,8 @@ fn yq_assign_noop_check_owned<S: EvalSemantics>(
     // `NotChecked` on that (unreachable) `Err` arm just means the caller
     // re-derives from scratch. A dynamic one evaluates here, once, and its
     // failure is what yq reports first (#1412).
-    let (resolved, created) = resolve_write_target::<S>(path_expr, &pristine, true, plain_assign);
+    let (resolved, created) =
+        resolve_write_target::<S>(path_expr, &pristine, true, plain_assign, None);
     // #6902: nothing matched past a missing path, and yq still created the steps it walked.
     if let Some(created) = created {
         return Ok(YqAssignNoopCheck::Skip(match created {
@@ -53373,8 +53377,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `Expr::Optional` node inside `path_expr` itself.
     // #6902: `sort_keys(f)` (`skip_absent_paths`) never creates what it walks.
     let noop = yq_pathless_noop::enter(false);
-    let (resolved, created) =
-        resolve_write_target::<S>(path_expr, &result, !skip_absent_paths, false);
+    let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
+    let (resolved, created) = resolve_write_target::<S>(
+        path_expr,
+        &result,
+        !skip_absent_paths,
+        false,
+        (!skip_absent_paths).then_some(&mut alt_vivify_paths),
+    );
     drop(noop);
     if let Some(FilteredCreation::Created(doc)) = created {
         return QueryResult::Owned(doc);
@@ -53482,6 +53492,75 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
 
+    // #8935: a yq `//` update target that fell through to a variable-rooted operand already
+    // auto-created its left path(s) while evaluating the LHS. Redirect them through aliases
+    // against the pre-write document, snapshot `result` for `run_yq_noop_target_update_filter`
+    // so inner `$v` bindings still see the pre-vivify document, and vivify them in source order
+    // alongside any live targets so key insertion order and out-of-range errors match yq.
+    let pre_noop_doc = if S::TAG == EvalTag::Yq && !alt_vivify_paths.is_empty() {
+        redirect_yq_vivify_paths(&mut alt_vivify_paths, &result);
+        if int_mapping_keys::has_scope() {
+            for vp in &alt_vivify_paths {
+                int_mapping_keys::note_created_int_keys(&result, &vp.path);
+            }
+        }
+        let snapshot = yq_may_have_noop_write_target(path_expr).then(|| result.clone());
+        let mut vivify_cursor = 0usize;
+        for (idx, path) in paths.iter().enumerate() {
+            while vivify_cursor < alt_vivify_paths.len()
+                && alt_vivify_paths[vivify_cursor].before_path_idx <= idx
+            {
+                if let Err(esc) = update_path::<S>(
+                    &mut result,
+                    &alt_vivify_paths[vivify_cursor].path,
+                    &Expr::Identity,
+                    false,
+                    ScalarNoop::On,
+                    None,
+                ) {
+                    return match esc {
+                        EvalEscape::Error(_) if optional => QueryResult::None,
+                        other => other.into(),
+                    };
+                }
+                vivify_cursor += 1;
+            }
+            if vivify_cursor < alt_vivify_paths.len() {
+                if let Err(esc) = update_path::<S>(
+                    &mut result,
+                    path,
+                    &Expr::Identity,
+                    false,
+                    ScalarNoop::On,
+                    None,
+                ) {
+                    return match esc {
+                        EvalEscape::Error(_) if optional => QueryResult::None,
+                        other => other.into(),
+                    };
+                }
+            }
+        }
+        for vp in &alt_vivify_paths[vivify_cursor..] {
+            if let Err(esc) = update_path::<S>(
+                &mut result,
+                &vp.path,
+                &Expr::Identity,
+                false,
+                ScalarNoop::On,
+                None,
+            ) {
+                return match esc {
+                    EvalEscape::Error(_) if optional => QueryResult::None,
+                    other => other.into(),
+                };
+            }
+        }
+        snapshot
+    } else {
+        None
+    };
+
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
     // #1116) — `update_path` itself now no-ops the *write* whenever it
     // reaches a slice step targeting a scalar, binding the filter's `.` to
@@ -53544,7 +53623,11 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // `(.a as $y | .c | $y.b) |= f`, `(. as $y | $y.a) |= f`) has no document path to mutate, but
     // yq still runs `f` against each target node and propagates any error it raises.
     if S::TAG == EvalTag::Yq {
-        if let Err(esc) = run_yq_noop_target_update_filter(path_expr, filter_expr, &result) {
+        if let Err(esc) = run_yq_noop_target_update_filter(
+            path_expr,
+            filter_expr,
+            pre_noop_doc.as_ref().unwrap_or(&result),
+        ) {
             return match esc {
                 EvalEscape::Error(_) if optional => QueryResult::None,
                 other => other.into(),
@@ -54455,6 +54538,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // Same `optional` policy, in the same order, as `eval_assign`'s own
     // jq-mode arm: a non-decode-failure `to_owned` error and a path
     // resolution error are both swallowed by an outer `?`, a halt never is.
+    let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
     let (pristine, paths) = match resolved {
         Some(pair) => pair,
         None => {
@@ -54472,6 +54556,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 &pristine,
                 false,
                 write_target,
+                Some(&mut alt_vivify_paths),
             ) {
                 Ok(paths) => paths,
                 Err((_, EvalEscape::Error(_))) if optional => return Err(QueryResult::None),
@@ -54484,6 +54569,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     match yq_assign_targets_from::<S>(
         pristine,
         paths,
+        alt_vivify_paths,
         value_expr,
         scalar_slice_noop,
         keep_original,
@@ -54502,6 +54588,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 fn yq_assign_targets_from<S: EvalSemantics>(
     pristine: OwnedValue,
     mut paths: Vec<Expr>,
+    mut alt_vivify_paths: Vec<YqVivifyPath>,
     value_expr: &Expr,
     scalar_slice_noop: ScalarNoop,
     keep_original: bool,
@@ -54513,6 +54600,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     // paths `yq_assign_noop_check` already redirected, and a no-op in jq
     // mode, where no table is ever installed.
     alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
+    redirect_yq_vivify_paths(&mut alt_vivify_paths, &pristine);
     // Change detection costs a second copy of the whole document, and only
     // ever buys something for a right side that can read one. A bare
     // literal (`.a = 5`, the overwhelmingly common shape) cannot, so it
@@ -54526,19 +54614,46 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     .then(|| pristine.clone());
     let pre_creation = alias_identity::active().then(|| pristine.clone());
     if S::TAG == EvalTag::Yq && int_mapping_keys::has_scope() {
+        for vp in &alt_vivify_paths {
+            int_mapping_keys::note_created_int_keys(&pristine, &vp.path);
+        }
         for path in &paths {
             int_mapping_keys::note_created_int_keys(&pristine, path);
         }
     }
     let original = (keep_original && detached_targets::may_nest(&paths)).then(|| pristine.clone());
     let mut doc = pristine;
-    for path in &paths {
+    let mut vivify_cursor = 0usize;
+    for (idx, path) in paths.iter().enumerate() {
+        while vivify_cursor < alt_vivify_paths.len()
+            && alt_vivify_paths[vivify_cursor].before_path_idx <= idx
+        {
+            update_path::<S>(
+                &mut doc,
+                &alt_vivify_paths[vivify_cursor].path,
+                &Expr::Identity,
+                false,
+                ScalarNoop::On,
+                None,
+            )?;
+            vivify_cursor += 1;
+        }
         update_path::<S>(
             &mut doc,
             path,
             &Expr::Identity,
             false,
             scalar_slice_noop,
+            None,
+        )?;
+    }
+    for vp in &alt_vivify_paths[vivify_cursor..] {
+        update_path::<S>(
+            &mut doc,
+            &vp.path,
+            &Expr::Identity,
+            false,
+            ScalarNoop::On,
             None,
         )?;
     }
@@ -54577,13 +54692,21 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
     } else {
         YqWriteTarget::Update
     };
-    let paths = match resolve_dynamic_indexes_with::<S>(path_expr, input, false, write_target) {
+    let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
+    let paths = match resolve_dynamic_indexes_with::<S>(
+        path_expr,
+        input,
+        false,
+        write_target,
+        Some(&mut alt_vivify_paths),
+    ) {
         Ok(paths) => paths,
         Err((_, escape)) => return Err(escape),
     };
     let targets = yq_assign_targets_from::<S>(
         input.clone(),
         paths,
+        alt_vivify_paths,
         value_expr,
         ScalarNoop::from(scalar_slice_noop),
         false,
@@ -63812,6 +63935,84 @@ impl YqVarNoop {
     }
 }
 
+/// One document path auto-created by the left operand of a yq `//` write target when it falls
+/// through to a variable-rooted operand (#8935), paired with the count of live write targets
+/// already emitted so vivification interleaves in exact left-to-right key order.
+#[derive(Debug, Clone)]
+struct YqVivifyPath {
+    before_path_idx: usize,
+    path: Expr,
+}
+
+/// Redirect each path in `vivify_paths` through active aliases while preserving its
+/// `before_path_idx` ordering (#8935).
+fn redirect_yq_vivify_paths(vivify_paths: &mut Vec<YqVivifyPath>, doc: &OwnedValue) {
+    if !alias_identity::active() || vivify_paths.is_empty() {
+        return;
+    }
+    let input = core::mem::take(vivify_paths);
+    for vp in input {
+        let mut expanded = vec![vp.path];
+        alias_identity::redirect_paths(&mut expanded, doc, alias_identity::Redirect::THROUGH);
+        for path in expanded {
+            vivify_paths.push(YqVivifyPath {
+                before_path_idx: vp.before_path_idx,
+                path,
+            });
+        }
+    }
+}
+
+/// Collector for left-side paths vivified by a yq `//` write target falling through to a
+/// variable-rooted operand (#8935).
+#[derive(Debug, Default)]
+struct YqAltVivify {
+    emitted_paths: usize,
+    committed: Vec<YqVivifyPath>,
+    pending: Vec<YqVivifyPath>,
+}
+
+impl YqAltVivify {
+    fn push_pending(&mut self, path: &PathPrefix) {
+        if path.depth() > 0 {
+            self.pending.push(YqVivifyPath {
+                before_path_idx: self.emitted_paths,
+                path: assemble_path_prefix(path),
+            });
+        }
+    }
+
+    fn commit_from(
+        &mut self,
+        pending_mark: usize,
+        committed_mark: usize,
+        extra: Option<&PathPrefix>,
+    ) {
+        let mut to_insert = Vec::new();
+        if pending_mark < self.pending.len() {
+            to_insert.extend(self.pending.drain(pending_mark..));
+        }
+        if let Some(path) = extra {
+            if path.depth() > 0 {
+                to_insert.push(YqVivifyPath {
+                    before_path_idx: self.emitted_paths,
+                    path: assemble_path_prefix(path),
+                });
+            }
+        }
+        if !to_insert.is_empty() {
+            let at = committed_mark.min(self.committed.len());
+            self.committed.splice(at..at, to_insert);
+        }
+    }
+
+    fn commit_at_end(&mut self, pending_mark: usize) {
+        if pending_mark < self.pending.len() {
+            self.committed.extend(self.pending.drain(pending_mark..));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Frame {
     invocation: u64,
@@ -63827,6 +64028,13 @@ pub(crate) struct Frame {
     /// it. In yq, `X as $y` binds a copy, so `Expr::TrackedVar` never certifies as a live document
     /// path when resolving a write target.
     yq_write_target: YqWriteTarget,
+    /// Collector for yq `//` left-side paths that auto-create when falling through to a
+    /// variable-rooted write target (#8935). `None` outside yq writes or when the target has no
+    /// `//` alongside a variable binding.
+    yq_alt_vivify: Option<Rc<core::cell::RefCell<YqAltVivify>>>,
+    /// Whether the resolver is currently walking the left operand of a yq `//` write target whose
+    /// right operand may produce a variable-rooted no-op target (#8935).
+    yq_in_alt_var_left: bool,
 }
 
 /// Whether, and where, a branch's path register was lost (#3267) -- see
@@ -63883,6 +64091,8 @@ impl Frame {
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
             yq_write_target: YqWriteTarget::None,
+            yq_alt_vivify: None,
+            yq_in_alt_var_left: false,
         }
     }
 
@@ -63897,6 +64107,8 @@ impl Frame {
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
             yq_write_target: YqWriteTarget::None,
+            yq_alt_vivify: None,
+            yq_in_alt_var_left: false,
         }
     }
 
@@ -63910,6 +64122,8 @@ impl Frame {
             register_loss: self.register_loss.clone(),
             live_non_null: false,
             yq_write_target: self.yq_write_target,
+            yq_alt_vivify: self.yq_alt_vivify.clone(),
+            yq_in_alt_var_left: self.yq_in_alt_var_left,
         }
     }
 
@@ -63941,6 +64155,8 @@ impl Frame {
             register_loss: self.register_loss.clone(),
             live_non_null: false,
             yq_write_target: self.yq_write_target,
+            yq_alt_vivify: self.yq_alt_vivify.clone(),
+            yq_in_alt_var_left: self.yq_in_alt_var_left,
         }
     }
 
@@ -63997,6 +64213,8 @@ impl Frame {
             register_loss: self.register_loss.clone(),
             live_non_null: path.depth() == 0 && self.live_non_null,
             yq_write_target: self.yq_write_target,
+            yq_alt_vivify: self.yq_alt_vivify.clone(),
+            yq_in_alt_var_left: self.yq_in_alt_var_left,
         }
     }
 
@@ -68872,6 +69090,7 @@ fn flow_halt_code(flow: &Flow) -> Option<i32> {
 /// `invalid_path_expression_near_iterate` itself when it is not.
 fn resolve_iterate_sink<'a, S: EvalSemantics>(
     value: &'a OwnedValue,
+    frame: &Frame,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     let root = PathPrefix::root();
@@ -68930,6 +69149,20 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
         // over a document without `zz` leaves it as it is, as yq does (and, #6902, for a write
         // `resolve_write_target` retries).
         OwnedValue::Null if S::TAG == EvalTag::Yq && yq_single_target::active() => {
+            ResolveFlow::Exhausted
+        }
+        // #8935: inside the left operand of a yq `//` write target falling through to a
+        // variable-rooted operand (`(.a as $y | (.missing[] // $y.b)) = 5`), iterating an absent
+        // (`null`) path vivifies `missing: []` with zero elements rather than raising.
+        OwnedValue::Null
+            if S::TAG == EvalTag::Yq
+                && frame.yq_write_target.is_write()
+                && frame.yq_in_alt_var_left =>
+        {
+            if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+                let iter_path = PathPrefix::extend(at, Expr::Iterate);
+                vivify.borrow_mut().push_pending(&iter_path);
+            }
             ResolveFlow::Exhausted
         }
         other => ResolveFlow::Escaped(EvalError::cannot_iterate_with(S::TAG, other).into()),
@@ -69712,7 +69945,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                     .into(),
                 );
             }
-            resolve_iterate_sink::<S>(value, sink)
+            resolve_iterate_sink::<S>(value, frame, sink)
         }
         // `select(f)` and the typeof filters (`objects`, `arrays`, ...) add no
         // path component of their own — they either pass a branch through
@@ -69762,13 +69995,28 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                 .then(|| bind_select_alias(cond, frame))
                 .flatten();
             let cond: &Expr = alias_bound.as_ref().unwrap_or(cond);
-            resolve_cond_fork_stream::<S>(cond, value, trackable, true, |truthy| {
+            let flow = resolve_cond_fork_stream::<S>(cond, value, trackable, true, |truthy| {
                 if select_emits::<S>(truthy, &mut already_emitted) {
                     emit_passthrough(value, trackable, snapshot, sink)
                 } else {
                     ResolveFlow::Exhausted
                 }
-            })
+            });
+            // #8935: inside the left operand of a yq `//` write target falling through to a
+            // variable-rooted operand (`((.missing | select(false)) // $y.b) = 5`), a `select`
+            // that drops a navigated branch still leaves the walked path auto-created in yq.
+            if matches!(flow, ResolveFlow::Exhausted)
+                && !already_emitted
+                && trackable
+                && S::TAG == EvalTag::Yq
+                && frame.yq_write_target.is_write()
+                && frame.yq_in_alt_var_left
+            {
+                if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+                    vivify.borrow_mut().push_pending(at);
+                }
+            }
+            flow
         }
         Expr::Builtin(builtin) if is_type_filter(builtin) => {
             if type_filter_keeps(builtin, value) == Some(true) {
@@ -71200,6 +71448,22 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
     keep: Keep,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
+    // #8935: in a yq write target, navigating `left` of `L // R` auto-creates missing keys/indices
+    // in yq before `//` falls through to a variable-rooted `R` (a no-op write target).
+    let track_vivify =
+        S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() && frame.yq_alt_vivify.is_some();
+    let in_var_alt =
+        track_vivify && (frame.yq_in_alt_var_left || yq_may_have_var_write_target(right));
+    let left_frame_owned = (in_var_alt && !frame.yq_in_alt_var_left).then(|| {
+        let mut f = frame.clone();
+        f.yq_in_alt_var_left = true;
+        f
+    });
+    let left_frame = left_frame_owned.as_ref().unwrap_or(frame);
+    let pending_mark = frame
+        .yq_alt_vivify
+        .as_ref()
+        .map_or(0, |v| v.borrow().pending.len());
     let mut produced = false;
     let mut verdict: Option<ResolveFlow> = None;
     let flow = resolve_node_sink::<S>(
@@ -71207,14 +71471,31 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
         value,
         trackable,
         snapshot,
-        frame,
+        left_frame,
         keep,
         &mut |branch| {
             produced = true;
             if branch.value.is_truthy() {
                 return deliver_alternative_branch(sink, &mut verdict, branch);
             }
+            let committed_mark = frame
+                .yq_alt_vivify
+                .as_ref()
+                .map_or(0, |v| v.borrow().committed.len());
+            let mut pushed_before_right = false;
+            let abs_path = if track_vivify && branch.trackable && !branch.yq_var_noop.is_noop() {
+                frame.extend(&branch.path).at
+            } else {
+                None
+            };
+            if in_var_alt {
+                if let (Some(vivify), Some(path)) = (&frame.yq_alt_vivify, &abs_path) {
+                    vivify.borrow_mut().push_pending(path);
+                    pushed_before_right = true;
+                }
+            }
             let mut replaced = false;
+            let mut right_had_var_noop = false;
             let right_flow = resolve_node_sink::<S>(
                 right,
                 value,
@@ -71224,11 +71505,26 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
                 keep,
                 &mut |replacement| {
                     replaced = true;
+                    if replacement.yq_var_noop.is_noop() {
+                        right_had_var_noop = true;
+                    }
                     sink(carry_frame_register(right, replacement, frame))
                 },
             );
             match right_flow {
-                ResolveFlow::Exhausted if replaced => Demand::Continue,
+                ResolveFlow::Exhausted if replaced => {
+                    if track_vivify && right_had_var_noop {
+                        if let Some(vivify) = &frame.yq_alt_vivify {
+                            let extra = (!pushed_before_right)
+                                .then_some(abs_path.as_deref())
+                                .flatten();
+                            vivify
+                                .borrow_mut()
+                                .commit_from(pending_mark, committed_mark, extra);
+                        }
+                    }
+                    Demand::Continue
+                }
                 // `right` names nothing: the falsy branch stays.
                 ResolveFlow::Exhausted => deliver_alternative_branch(sink, &mut verdict, branch),
                 other => {
@@ -71243,16 +71539,53 @@ fn resolve_alternative_per_left_output_sink<'a, S: EvalSemantics>(
     }
     match (verdict, flow) {
         (Some(answer), _) => answer,
-        (None, ResolveFlow::Exhausted) if !produced => resolve_node_sink::<S>(
-            right,
-            value,
-            trackable,
-            snapshot,
-            frame,
-            keep,
-            &mut |branch| sink(carry_frame_register(right, branch, frame)),
-        ),
-        (None, other) => other,
+        (None, ResolveFlow::Exhausted) if !produced => {
+            let committed_mark = frame
+                .yq_alt_vivify
+                .as_ref()
+                .map_or(0, |v| v.borrow().committed.len());
+            let mut right_had_var_noop = false;
+            let right_flow = resolve_node_sink::<S>(
+                right,
+                value,
+                trackable,
+                snapshot,
+                frame,
+                keep,
+                &mut |branch| {
+                    if branch.yq_var_noop.is_noop() {
+                        right_had_var_noop = true;
+                    }
+                    sink(carry_frame_register(right, branch, frame))
+                },
+            );
+            if matches!(right_flow, ResolveFlow::Exhausted)
+                && track_vivify
+                && (right_had_var_noop || in_var_alt)
+            {
+                if let Some(vivify) = &frame.yq_alt_vivify {
+                    vivify
+                        .borrow_mut()
+                        .commit_from(pending_mark, committed_mark, None);
+                }
+            }
+            right_flow
+        }
+        (None, other) => {
+            if matches!(other, ResolveFlow::Exhausted)
+                && track_vivify
+                && yq_may_have_var_write_target(right)
+            {
+                if let Some(vivify) = &frame.yq_alt_vivify {
+                    vivify.borrow_mut().commit_at_end(pending_mark);
+                }
+            } else if !in_var_alt {
+                if let Some(vivify) = &frame.yq_alt_vivify {
+                    vivify.borrow_mut().pending.truncate(pending_mark);
+                }
+            }
+            other
+        }
     }
 }
 
@@ -97814,17 +98147,20 @@ fn assemble_path_branches(branches: Vec<PathBranch<'_>>) -> Vec<Expr> {
 /// hatch back to a flat `Expr` for the handful of branches that genuinely
 /// need one (a yq slice-rule rewrite, or a match set small enough that the
 /// trie buys nothing) — see [`builtin_del`].
-fn assemble_one_branch(branch: &PathBranch<'_>) -> Expr {
-    // #701: the one O(depth) flattening op, paid exactly once per branch
-    // here — never duplicated upstream during construction, unlike the
-    // `Vec<Expr>` this replaced.
-    let components: Vec<Expr> = branch
-        .path
+fn assemble_path_prefix(path: &PathPrefix) -> Expr {
+    let components: Vec<Expr> = path
         .to_vec()
         .into_iter()
         .map(strip_resolved_optional)
         .collect();
     flatten_components(components)
+}
+
+fn assemble_one_branch(branch: &PathBranch<'_>) -> Expr {
+    // #701: the one O(depth) flattening op, paid exactly once per branch
+    // here — never duplicated upstream during construction, unlike the
+    // `Vec<Expr>` this replaced.
+    assemble_path_prefix(&branch.path)
 }
 
 /// Resolve a top-level path expression and raise on the first branch that
@@ -97941,6 +98277,7 @@ fn resolve_terminal<'a, S: EvalSemantics>(
         near_iterate,
         untracked,
         YqWriteTarget::None,
+        None,
         &mut |b| {
             kept.push(b);
             Demand::Continue
@@ -97973,6 +98310,7 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     near_iterate: bool,
     mut untracked: Untracked,
     yq_write_target: YqWriteTarget,
+    yq_alt_vivify: Option<&mut Vec<YqVivifyPath>>,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> Result<(), EvalEscape> {
     let violation: StashedVerdict<ResolveFlow> = StashedVerdict::new();
@@ -98003,6 +98341,19 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
         && (matches!(input, OwnedValue::Array(_) | OwnedValue::Object(_))
             || may_certify_by_anchor(expr)))
     .then(|| invocation_roots::push(frame.invocation, input.clone()));
+    // #8935: collect left-side paths auto-created by `//` when falling through to a variable-rooted
+    // write target. Enabled after `invocation_roots` so it never triggers an extra document clone.
+    let alt_vivify_rc = (S::TAG == EvalTag::Yq
+        && yq_write_target.is_write()
+        && yq_alt_vivify.is_some()
+        && yq_may_have_var_alt_vivify(expr))
+    .then(|| Rc::new(core::cell::RefCell::new(YqAltVivify::default())));
+    if let Some(ref vivify) = alt_vivify_rc {
+        frame.yq_alt_vivify = Some(Rc::clone(vivify));
+        if frame.at.is_none() {
+            frame.at = Some(PathPrefix::root());
+        }
+    }
     let flow = resolve_node_sink::<S>(
         expr,
         input,
@@ -98110,6 +98461,9 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
                 }));
                 return Demand::Stop;
             }
+            if let Some(ref vivify) = alt_vivify_rc {
+                vivify.borrow_mut().emitted_paths += 1;
+            }
             sink(branch)
         },
     );
@@ -98118,7 +98472,12 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
         .unwrap_or(flow);
     match verdict {
         ResolveFlow::Escaped(e) => Err(e),
-        ResolveFlow::Exhausted | ResolveFlow::Stopped => Ok(()),
+        ResolveFlow::Exhausted | ResolveFlow::Stopped => {
+            if let (Some(out), Some(vivify)) = (yq_alt_vivify, alt_vivify_rc) {
+                out.extend(vivify.borrow_mut().committed.drain(..));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -100033,6 +100392,25 @@ fn yq_may_have_var_write_target(expr: &Expr) -> bool {
     })
 }
 
+/// Fast syntactic precheck for whether `expr` may contain a yq `//` write target falling through
+/// to a variable-rooted operand (#8935).
+fn yq_may_have_var_alt_vivify(expr: &Expr) -> bool {
+    let mut has_alt = false;
+    let mut has_var = false;
+    search_subexpr(expr, &mut |e| {
+        match e {
+            Expr::Alternative(..) => has_alt = true,
+            Expr::TrackedVar(_) | Expr::As { .. } => has_var = true,
+            _ => {}
+        }
+        if has_alt && has_var {
+            Visit::Found
+        } else {
+            Visit::Descend
+        }
+    })
+}
+
 /// Whether `path_expr` may produce built-collection-headed (#8454) or variable-rooted (#2643)
 /// no-op write targets that still need `|=` / compound-assignment error checks.
 fn yq_may_have_noop_write_target(path_expr: &Expr) -> bool {
@@ -100099,6 +100477,7 @@ fn collect_yq_var_noop_targets(path_expr: &Expr, doc: &OwnedValue, out: &mut Vec
         false,
         Untracked::KeepInOrder,
         YqWriteTarget::Update,
+        None,
         &mut |branch| {
             if branch.yq_var_noop.is_noop() {
                 out.push(branch.value.into_owned());
@@ -100398,7 +100777,7 @@ fn resolve_dynamic_indexes<S: EvalSemantics>(
     } else {
         YqWriteTarget::None
     };
-    resolve_dynamic_indexes_with::<S>(expr, input, defer_trailing_iterate, write_target)
+    resolve_dynamic_indexes_with::<S>(expr, input, defer_trailing_iterate, write_target, None)
 }
 
 fn resolve_dynamic_indexes_with<S: EvalSemantics>(
@@ -100406,8 +100785,10 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
     input: &OwnedValue,
     defer_trailing_iterate: bool,
     yq_write_target: YqWriteTarget,
+    mut yq_alt_vivify: Option<&mut Vec<YqVivifyPath>>,
 ) -> Result<Vec<Expr>, (Vec<Expr>, EvalEscape)> {
     let _iso = alias_identity::isolate_subexpr::<S>();
+    let collect_vivify = yq_alt_vivify.is_some();
     // #4401: a comma of write targets that holds a static member (`(.a[], .b[]) = v`) resolves
     // member by member in yq mode. Resolved jointly, the dynamic resolver walked `.b[]` as a read
     // and raised `Cannot iterate over null` on an absent `.b`; as its own static path it reaches
@@ -100418,13 +100799,24 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
             if members.iter().any(|member| !needs_path_prepass(member)) {
                 let mut out = Vec::new();
                 for member in members {
+                    let base_idx = out.len();
+                    let mut member_vivify = Vec::new();
                     match resolve_dynamic_indexes_with::<S>(
                         member,
                         input,
                         defer_trailing_iterate,
                         yq_write_target,
+                        collect_vivify.then_some(&mut member_vivify),
                     ) {
-                        Ok(paths) => out.extend(paths),
+                        Ok(paths) => {
+                            if let Some(v) = yq_alt_vivify.as_mut() {
+                                v.extend(member_vivify.into_iter().map(|mut vp| {
+                                    vp.before_path_idx += base_idx;
+                                    vp
+                                }));
+                            }
+                            out.extend(paths);
+                        }
                         Err((_, escape)) => return Err((out, escape)),
                     }
                 }
@@ -100442,11 +100834,13 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
     // An always-`Continue` sink over the streaming form below; the
     // write-side callers want every resolved expression.
     let mut out = Vec::new();
+    let vivify_start = yq_alt_vivify.as_ref().map_or(0, |v| v.len());
     match resolve_dynamic_indexes_sink_with::<S>(
         expr,
         input,
         defer_trailing_iterate,
         yq_write_target,
+        yq_alt_vivify.as_mut().map(|v| &mut **v),
         &mut |e| {
             out.push(e);
             Demand::Continue
@@ -100463,19 +100857,33 @@ fn resolve_dynamic_indexes_with<S: EvalSemantics>(
                 && (recoverable_write_members(expr).is_some()
                     || yq_has_built_collection_head_member(expr)) =>
         {
+            if let Some(v) = yq_alt_vivify.as_mut() {
+                v.truncate(vivify_start);
+            }
             // A comma goes on to its later members (`(.a, [.n][0], .s) = 7` writes `.a` and `.s`):
             // each is resolved on its own, and a member that fails the same way adds nothing.
             match unwrap_paren(expr) {
                 Expr::Comma(members) => {
                     out.clear();
                     for member in members {
+                        let base_idx = out.len();
+                        let mut member_vivify = Vec::new();
                         match resolve_dynamic_indexes_with::<S>(
                             member,
                             input,
                             defer_trailing_iterate,
                             yq_write_target,
+                            collect_vivify.then_some(&mut member_vivify),
                         ) {
-                            Ok(paths) => out.extend(paths),
+                            Ok(paths) => {
+                                if let Some(v) = yq_alt_vivify.as_mut() {
+                                    v.extend(member_vivify.into_iter().map(|mut vp| {
+                                        vp.before_path_idx += base_idx;
+                                        vp
+                                    }));
+                                }
+                                out.extend(paths);
+                            }
                             Err((_, escape)) => return Err((out, escape)),
                         }
                     }
@@ -100509,7 +100917,14 @@ fn resolve_dynamic_indexes_sink<S: EvalSemantics>(
     } else {
         YqWriteTarget::None
     };
-    resolve_dynamic_indexes_sink_with::<S>(expr, input, defer_trailing_iterate, write_target, sink)
+    resolve_dynamic_indexes_sink_with::<S>(
+        expr,
+        input,
+        defer_trailing_iterate,
+        write_target,
+        None,
+        sink,
+    )
 }
 
 fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
@@ -100517,6 +100932,7 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
     input: &OwnedValue,
     defer_trailing_iterate: bool,
     yq_write_target: YqWriteTarget,
+    yq_alt_vivify: Option<&mut Vec<YqVivifyPath>>,
     sink: &mut dyn FnMut(Expr) -> Demand,
 ) -> Result<(), EvalEscape> {
     if !needs_path_prepass(expr) {
@@ -100610,6 +101026,11 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
             } else {
                 YqWriteTarget::None
             },
+            if S::TAG == EvalTag::Yq && !defer_trailing_iterate {
+                yq_alt_vivify
+            } else {
+                None
+            },
             &mut |b| sink(assemble_one_branch(&b)),
         );
     }
@@ -100625,6 +101046,7 @@ fn resolve_dynamic_indexes_sink_with<S: EvalSemantics>(
         true,
         untracked,
         YqWriteTarget::None,
+        None,
         &mut |b| sink(append_trailing(assemble_one_branch(&b), &trailing)),
     )
 }
