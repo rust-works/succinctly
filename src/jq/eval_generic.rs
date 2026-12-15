@@ -15635,12 +15635,12 @@ fn expr_has_slice(expr: &Expr) -> bool {
     })
 }
 
-/// Whether `exprs` has any nested `Expr::Pipe` stage (excluding dotless-bracket markers, #8053)
-/// that `yq_flatten_keeping_dotless` can flatten (#8495).
+/// Whether `exprs` has any nested `Expr::Pipe` stage (excluding dotless-bracket sentinels, #8053,
+/// #8933) that `yq_flatten_keeping_dotless` can flatten (#8495).
 fn yq_pipe_has_flattenable_stage(exprs: &[Expr]) -> bool {
     exprs.iter().any(|stage| {
         let inner = unwrap_paren(stage);
-        inner.yq_dotless_bracket().is_none() && matches!(inner, Expr::Pipe(_))
+        !inner.is_yq_dotless_sentinel() && matches!(inner, Expr::Pipe(_))
     })
 }
 

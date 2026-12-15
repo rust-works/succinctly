@@ -1033,9 +1033,13 @@ fn push_bracket_from(
     match bracket {
         Bracket::Static(expr) => chain.push(expr),
         Bracket::Dynamic { key, optional } => {
-            // A key that reads no input reads the same over any context, so it keeps the whole
-            // chain as its target, as main did: no pipe stage per traversal.
-            let from = if yq && crate::jq::eval_generic::yq_key_reads_no_input(&key) {
+            // A key that reads no input reads the same over any context, so on ordinary paths
+            // (`.a.b[$i]`) it keeps the whole chain as its target, as main did: no pipe stage per
+            // traversal. After a `.` step on a re-emitting/once head (`$y.[$i]`, `$y.b[$i]`,
+            // `{"a": 1}.[$k]`, `{"a": [10, 20]}.a[$i]`, #8933), keep `from` so the dotted
+            // traversal stays distinct from a dotless bracket and runs over the head's output.
+            let keep_from = from > 0 && chain.first().is_some_and(yq_marks_dotless_brackets_after);
+            let from = if yq && !keep_from && crate::jq::eval_generic::yq_key_reads_no_input(&key) {
                 0
             } else {
                 from.min(chain.len())
@@ -1087,34 +1091,27 @@ fn push_pipe_stage(stages: &mut Vec<Expr>, stage: Expr, yq: bool) {
     }
 }
 
-/// Whether `expr` is a variable or `env`/`strenv` head, optionally wrapped in parentheses or a
-/// dotless bracket traversal chain (`$y`, `($y)`, `$y[0]`, `$y[$i]`, `env(X)[0]`, #8933).
-fn yq_is_dotless_var_or_env_head(expr: &Expr) -> bool {
+/// Whether `expr` (inside parentheses) starts with a variable or `env`/`strenv` once-head
+/// (`$y`, `$y.b`, `$y | .b`, `$y[0]`, `$y[$i]`, `env(X)[0]`, #8933), so an outer dotless bracket
+/// written right after the closing `)` is a dotless traversal over that once-headed target.
+fn yq_is_once_paren_target(expr: &Expr) -> bool {
+    if let Some(target) = yq_dotless_index_target(expr) {
+        return yq_is_once_paren_target(target);
+    }
     match expr {
-        Expr::Paren(inner) => yq_is_dotless_var_or_env_head(inner),
+        Expr::Paren(inner) => yq_is_once_paren_target(inner),
         Expr::Var(_) | Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_)) => true,
-        Expr::IndexExpr { target, .. } => yq_is_dotless_var_or_env_head(target),
-        Expr::Optional(inner)
-            if matches!(super::eval::unwrap_paren(inner), Expr::IndexExpr { .. }) =>
-        {
-            yq_is_dotless_var_or_env_head(inner)
-        }
-        Expr::Pipe(stages) => {
-            stages.first().is_some_and(yq_is_dotless_var_or_env_head)
-                && stages[1..]
-                    .iter()
-                    .all(|s| s.yq_dotless_bracket().is_some() || yq_bracket_iterates(s))
-        }
+        Expr::Pipe(stages) => stages.first().is_some_and(yq_is_once_paren_target),
         _ => false,
     }
 }
 
 /// Whether the brackets written right after `term` are marked as yq's dotless traversal (#8053,
-/// #8933, [`Expr::yq_dotless_bracket_of`]): after a collection, an object, a variable, `env`/
-/// `strenv`, or parentheses around a literal, a union, a binding, a collection, an object, a
-/// variable, or a dotless bracket chain on a variable/`env`. Not after a path or a call, which
-/// never re-emit over an empty context, nor after an arbitrary pipe in parentheses, whose stages
-/// the empty-stage rule reads as stages of the pipe around it.
+/// #8933, [`Expr::yq_dotless_bracket_of`], [`Expr::yq_dotless_index_expr_of`]): after a
+/// collection, an object, a variable, `env`/`strenv`, or parentheses around a literal, a union, a
+/// binding, a collection, an object, a variable, or a once-headed pipe/traversal (`($y.b)[.x]`,
+/// `($y | .b)[-5]`, `($y[0])[0]`). Not after a path or a call, which never re-emit over an empty
+/// context, nor after an arbitrary pipe in parentheses (`(select(false) | $y)[0]`).
 fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
     let mut inner = term;
     while let Expr::Paren(paren) = inner {
@@ -1126,15 +1123,7 @@ fn yq_marks_dotless_brackets_after(term: &Expr) -> bool {
         | Expr::Var(_)
         | Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_)) => true,
         Expr::Literal(_) | Expr::Comma(_) | Expr::As { .. } => !core::ptr::eq(inner, term),
-        Expr::Pipe(_) | Expr::IndexExpr { .. } if !core::ptr::eq(inner, term) => {
-            yq_is_dotless_var_or_env_head(inner)
-        }
-        Expr::Optional(opt)
-            if !core::ptr::eq(inner, term)
-                && matches!(super::eval::unwrap_paren(opt), Expr::IndexExpr { .. }) =>
-        {
-            yq_is_dotless_var_or_env_head(inner)
-        }
+        Expr::Pipe(_) if !core::ptr::eq(inner, term) => yq_is_once_paren_target(inner),
         _ => false,
     }
 }
@@ -3806,20 +3795,32 @@ pub(super) fn has_flat_reemit_stage(expr: &Expr) -> bool {
     }
 }
 
-/// Whether `stage` is a bare `$name`, a dotless computed-key traversal rooted at one (`$v[$i]`,
-/// `$v[.k]`, #8933), or a pipe or parenthesised pipe that starts with one (`$v`, `($v)`,
-/// `$v | keys`, `$v.a`). `$ENV` and `$ARGS` are not variables of yq's, so under `--jq-extensions`
-/// (`env_args_pseudo`), where they are jq's environment and arguments objects, they are left out;
-/// without it they are names like any other (#7616: `1 as $ENV | (1, 2) | $ENV` is one `1` in yq).
+/// The target of a marked dotless computed-key bracket (`$v[$i]`, `($y.b)[.x]`, #8933), or `None`
+/// for an unmarked `IndexExpr` (`$v.[$i]`, `$v.b[$i]`) or any other expression.
+fn yq_dotless_index_target(stage: &Expr) -> Option<&Expr> {
+    let inner = stage.yq_dotless_index_expr()?;
+    match super::eval::unwrap_paren(inner) {
+        Expr::IndexExpr { target, .. } => Some(target),
+        Expr::Optional(opt) => match super::eval::unwrap_paren(opt) {
+            Expr::IndexExpr { target, .. } => Some(target),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `stage` is a bare `$name`, a marked dotless computed-key traversal rooted at one
+/// (`$v[$i]`, `$v[.k]`, `($v.b)[.x]`, #8933), or a pipe or parenthesised pipe that starts with
+/// one (`$v`, `($v)`, `$v | keys`, `$v.a`). `$ENV` and `$ARGS` are not variables of yq's, so
+/// under `--jq-extensions` (`env_args_pseudo`), where they are jq's environment and arguments
+/// objects, they are left out; without it they are names like any other (#7616: `1 as $ENV |
+/// (1, 2) | $ENV` is one `1` in yq).
 fn yq_stage_head_var(stage: &Expr, env_args_pseudo: bool) -> bool {
+    if let Some(target) = yq_dotless_index_target(stage) {
+        return yq_stage_head_var(target, env_args_pseudo);
+    }
     match stage {
         Expr::Paren(inner) => yq_stage_head_var(inner, env_args_pseudo),
-        Expr::Optional(inner)
-            if matches!(super::eval::unwrap_paren(inner), Expr::IndexExpr { .. }) =>
-        {
-            yq_stage_head_var(inner, env_args_pseudo)
-        }
-        Expr::IndexExpr { target, .. } => yq_stage_head_var(target, env_args_pseudo),
         Expr::Pipe(stages) => stages
             .first()
             .is_some_and(|stage| yq_stage_head_var(stage, env_args_pseudo)),
@@ -3853,14 +3854,11 @@ fn yq_stage_single_valued(stage: &Expr) -> bool {
 /// whole context without reading it, a `with_dtf(LAYOUT; E)` whose `E` starts with such a stage
 /// (#8028, [`yq_once_wrapper_body`]), or a pipe or parenthesised pipe that starts with one.
 fn yq_stage_head_once(stage: &Expr, env_args_pseudo: bool) -> bool {
+    if let Some(target) = yq_dotless_index_target(stage) {
+        return yq_stage_head_once(target, env_args_pseudo);
+    }
     match stage {
         Expr::Paren(inner) => yq_stage_head_once(inner, env_args_pseudo),
-        Expr::Optional(inner)
-            if matches!(super::eval::unwrap_paren(inner), Expr::IndexExpr { .. }) =>
-        {
-            yq_stage_head_once(inner, env_args_pseudo)
-        }
-        Expr::IndexExpr { target, .. } => yq_stage_head_once(target, env_args_pseudo),
         Expr::Pipe(stages) => stages
             .first()
             .is_some_and(|stage| yq_stage_head_once(stage, env_args_pseudo)),
@@ -3874,21 +3872,38 @@ fn yq_stage_head_once(stage: &Expr, env_args_pseudo: bool) -> bool {
 
 /// Visits the stages `stage` is made of once nested pipes are spliced in (`A | (B | C)` is
 /// `A | B | C`), in order, until `visit` answers `true`; whether it did. Preserves 1-stage
-/// dotless-bracket sentinels ([`Expr::yq_dotless_bracket`], #8053, #8933). The one definition of a
-/// flat stage list, which [`yq_splice_stage`] collects and [`yq_once_wrapper_splits`] scans.
+/// dotless-bracket sentinels ([`Expr::is_yq_dotless_sentinel`], #8053, #8933) and keeps a
+/// parenthesised pipe intact when a dotless bracket immediately follows it (`($y.b)[-5]`). The
+/// one definition of a flat stage list, which [`yq_splice_stage`] collects and
+/// [`yq_once_wrapper_splits`] scans.
 fn yq_visit_flat_stages(stage: &Expr, visit: &mut dyn FnMut(&Expr) -> bool) -> bool {
     match stage {
-        marked if marked.yq_dotless_bracket().is_some() => visit(marked),
+        marked if marked.is_yq_dotless_sentinel() => visit(marked),
         // `((A | B))` is `A | B` too, however many parentheses stand around it.
         Expr::Paren(inner)
-            if super::eval::unwrap_paren(inner)
-                .yq_dotless_bracket()
-                .is_none()
+            if !super::eval::unwrap_paren(inner).is_yq_dotless_sentinel()
                 && matches!(super::eval::unwrap_paren(inner), Expr::Pipe(_)) =>
         {
             yq_visit_flat_stages(inner, visit)
         }
-        Expr::Pipe(inner) => inner.iter().any(|stage| yq_visit_flat_stages(stage, visit)),
+        Expr::Pipe(inner) => {
+            // Keep a parenthesised pipe intact when followed directly by a dotless bracket
+            // (`($y.b)[-5]`, `($y | .b)[0]`, `($y[0])[0]`, #8933) so the bracket stays attached
+            // to the parenthesised target rather than landing behind `.b`.
+            let keep_head_paren = inner.len() >= 2
+                && matches!(
+                    &inner[0],
+                    Expr::Paren(p)
+                        if !super::eval::unwrap_paren(p).is_yq_dotless_sentinel()
+                            && matches!(super::eval::unwrap_paren(p), Expr::Pipe(_))
+                )
+                && inner[1].yq_dotless_bracket().is_some();
+            if keep_head_paren {
+                visit(&inner[0]) || inner[1..].iter().any(|s| yq_visit_flat_stages(s, visit))
+            } else {
+                inner.iter().any(|stage| yq_visit_flat_stages(stage, visit))
+            }
+        }
         other => visit(other),
     }
 }
@@ -4187,30 +4202,8 @@ fn yq_split_whole_program(expr: Expr) -> Expr {
     Expr::pipe(stages)
 }
 
-/// #6821: a pipe in yq mode whose stage after the first is a bare `$name`. yq's `GET_VARIABLE`
-/// returns the list the variable is stored in, and a pipe evaluates its right side once over the
-/// whole list the left side produced, so `$name` after a fan-out answers its value **once**, however
-/// many nodes reached it, and even when none did: `.n as $v | .x[] | $v` is one `7`, and so is
-/// `.x[] | select(. > 5) | $v`. Every stage after it sees that one node.
-///
-/// The variable is substituted into the body before the pipe runs, so the stage is a literal by
-/// then, and a literal is built once per node (`.x[] | 5` is three `5`s). So the rewrite is made
-/// here, where the stage is still a variable: everything before the last such stage becomes a
-/// stage that runs it to the end for its errors and answers `null` once
-/// (`reduce PREFIX as $_ (null; null)`), and the variable follows. A `reduce` is the stage that
-/// ends the path register, which a write through such a pipe needs: `(. as $x | any | $x) = 5` must
-/// still refuse, and an `if` that passes `.` on (which keeps the bound node's `line`) leaves the
-/// register at the root, so that write would replace the whole document (#3758). A `$name` that is not a stage (`[$v]`, `{"k": $v}`, `. + $v`) is read
-/// per node in yq too and is left as it is, as is a pipe's first stage, which has one input.
-///
-/// `env(NAME)` and `strenv(NAME)` stages take the same rewrite (#7996): yq's `envOperator` returns
-/// one node for its whole context, so `.x[] | env(X)` is one value, and `.x[] | select(. > 5) |
-/// strenv(X)` too. The context-list walk answers that on the document route already
-/// (`yq_stage_built_once`); the rewrite carries it to the owned-value evaluator, which a write's
-/// right side takes (`.x = [.x[] | env(X)]` writes `[hi]`). `now` takes it too (#8007): `nowOp`
-/// returns one node for its whole context, so `[.x[] | now] | length` is `1`.
 /// One bracket step in a leading dotless traversal after a yq once-stage (`$y[0]`, `$y[-5]`,
-/// `$y["b"]`, `$y[$i]`, `$y[0:2][-5]`, `env(X)[0]`, #8933).
+/// `$y["b"]`, `$y[$i]`, `$y[0:2][-5]`, `($y.b)[.x]`, `env(X)[0]`, #8933).
 enum OnceDotlessStep {
     Static(Expr),
     Iterate,
@@ -4237,6 +4230,21 @@ fn peel_once_dotless_expr(
     env_args_pseudo: bool,
     steps: &mut Vec<OnceDotlessStep>,
 ) -> Option<Expr> {
+    if let Some(inner) = expr.yq_dotless_index_expr() {
+        let (target, key) = match super::eval::unwrap_paren(inner) {
+            Expr::IndexExpr { target, key } => (target, key),
+            Expr::Optional(opt) => match super::eval::unwrap_paren(opt) {
+                Expr::IndexExpr { target, key } => (target, key),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let base = peel_once_dotless_expr(target, env_args_pseudo, steps)?;
+        steps.push(OnceDotlessStep::Dynamic {
+            key: (**key).clone(),
+        });
+        return Some(base);
+    }
     match expr {
         Expr::Var(name) if !(env_args_pseudo && matches!(name.as_str(), "ENV" | "ARGS")) => {
             Some(expr.clone())
@@ -4244,30 +4252,21 @@ fn peel_once_dotless_expr(
         Expr::Builtin(Builtin::EnvObject(_) | Builtin::StrEnv(_)) => Some(expr.clone()),
         Expr::Paren(inner) => {
             let mut inner_steps = Vec::new();
-            let base = peel_once_dotless_expr(inner, env_args_pseudo, &mut inner_steps)?;
-            if inner_steps.is_empty() {
-                Some(expr.clone())
-            } else {
+            if let Some(base) = peel_once_dotless_expr(inner, env_args_pseudo, &mut inner_steps) {
+                if inner_steps.is_empty() {
+                    return Some(expr.clone());
+                }
                 steps.extend(inner_steps);
-                Some(base)
+                return Some(base);
             }
-        }
-        Expr::Optional(inner) => match super::eval::unwrap_paren(inner) {
-            Expr::IndexExpr { target, key } => {
-                let base = peel_once_dotless_expr(target, env_args_pseudo, steps)?;
-                steps.push(OnceDotlessStep::Dynamic {
-                    key: (**key).clone(),
-                });
-                Some(base)
+            // A parenthesised once-headed expression such as `($y.b)` or `($y | .b)` is a valid
+            // leaf target for an outer dotless bracket (`($y.b)[.x]`, `($y | .b)[-5]`, #8933).
+            if yq_stage_head_once(inner, env_args_pseudo)
+                && !yq_once_wrapper_splits(inner, env_args_pseudo)
+            {
+                return Some(expr.clone());
             }
-            _ => None,
-        },
-        Expr::IndexExpr { target, key } => {
-            let base = peel_once_dotless_expr(target, env_args_pseudo, steps)?;
-            steps.push(OnceDotlessStep::Dynamic {
-                key: (**key).clone(),
-            });
-            Some(base)
+            None
         }
         Expr::Pipe(stages) if !stages.is_empty() => {
             if !stages[1..]
@@ -4294,6 +4293,9 @@ fn strip_dotless_markers(expr: &Expr) -> Expr {
     if let Some(bracket) = expr.yq_dotless_bracket() {
         return bracket.clone();
     }
+    if let Some(index_expr) = expr.yq_dotless_index_expr() {
+        return strip_dotless_markers(index_expr);
+    }
     match expr {
         Expr::Paren(inner) => Expr::Paren(Box::new(strip_dotless_markers(inner))),
         Expr::Optional(inner) => Expr::Optional(Box::new(strip_dotless_markers(inner))),
@@ -4307,16 +4309,39 @@ fn strip_dotless_markers(expr: &Expr) -> Expr {
 }
 
 /// #8933: split a yq once-stage tail whose head is followed by one or more non-slice dotless
-/// brackets (`$y[-5]`, `$y[0][0]`, `$y["b"]`, `$y[$i]`, `$y[.k]`, `$y[0:2][-5]`, `env(X)[0]`)
-/// into its non-empty indexed form and its empty-context splatted form.
+/// brackets (`$y[-5]`, `$y[0][0]`, `$y["b"]`, `$y[$i]`, `$y[.k]`, `$y[0:2][-5]`, `($y.b)[.x]`,
+/// `env(X)[0]`, `with_dtf("2006"; $y[-5])`) into its non-empty indexed form and its empty-context
+/// splatted form.
 ///
 /// Returns `None` when no non-slice dotless bracket is present (bare `$y`, `$y.b`, `$y | .[-5]`,
-/// `$y[1:]`, `$y[]`), keeping the simpler `#6821` rewrite untouched.
+/// `$y.[$i]`, `$y[1:]`, `$y[]`), keeping the simpler `#6821` rewrite untouched.
 fn yq_split_once_dotless_brackets(
     rest: &[Expr],
     env_args_pseudo: bool,
 ) -> Option<OnceDotlessSplit> {
     let first = rest.first()?;
+    if let Expr::Builtin(Builtin::WithDtf(layout, body)) = super::eval::unwrap_paren(first) {
+        let mut body_stages = Vec::new();
+        yq_splice_stage(body, &mut body_stages);
+        let inner = yq_split_once_dotless_brackets(&body_stages, env_args_pseudo)?;
+        let wrap = |head: Expr| {
+            let mut stages = Vec::with_capacity(body_stages.len() - inner.consumed + 1);
+            stages.push(head);
+            stages.extend_from_slice(&body_stages[inner.consumed..]);
+            Expr::Builtin(Builtin::WithDtf(
+                layout.clone(),
+                Box::new(Expr::pipe(stages)),
+            ))
+        };
+        let needs_first_node =
+            inner.needs_first_node || !super::eval_generic::yq_key_reads_no_input(layout);
+        return Some(OnceDotlessSplit {
+            non_empty_head: wrap(inner.non_empty_head),
+            empty_head: wrap(inner.empty_head),
+            needs_first_node,
+            consumed: 1,
+        });
+    }
     let mut steps = Vec::new();
     let base = peel_once_dotless_expr(first, env_args_pseudo, &mut steps)?;
     let mut consumed = 1;
@@ -4368,6 +4393,34 @@ fn yq_split_once_dotless_brackets(
     })
 }
 
+/// #6821: a pipe in yq mode whose stage after the first is a bare `$name`. yq's `GET_VARIABLE`
+/// returns the list the variable is stored in, and a pipe evaluates its right side once over the
+/// whole list the left side produced, so `$name` after a fan-out answers its value **once**, however
+/// many nodes reached it, and even when none did: `.n as $v | .x[] | $v` is one `7`, and so is
+/// `.x[] | select(. > 5) | $v`. Every stage after it sees that one node.
+///
+/// The variable is substituted into the body before the pipe runs, so the stage is a literal by
+/// then, and a literal is built once per node (`.x[] | 5` is three `5`s). So the rewrite is made
+/// here, where the stage is still a variable: everything before the last such stage becomes a
+/// stage that runs it to the end for its errors and answers `null` once
+/// (`reduce PREFIX as $_ (null; null)`), and the variable follows. A `reduce` is the stage that
+/// ends the path register, which a write through such a pipe needs: `(. as $x | any | $x) = 5` must
+/// still refuse, and an `if` that passes `.` on (which keeps the bound node's `line`) leaves the
+/// register at the root, so that write would replace the whole document (#3758). A `$name` that is not a stage (`[$v]`, `{"k": $v}`, `. + $v`) is read
+/// per node in yq too and is left as it is, as is a pipe's first stage, which has one input.
+///
+/// `env(NAME)` and `strenv(NAME)` stages take the same rewrite (#7996): yq's `envOperator` returns
+/// one node for its whole context, so `.x[] | env(X)` is one value, and `.x[] | select(. > 5) |
+/// strenv(X)` too. The context-list walk answers that on the document route already
+/// (`yq_stage_built_once`); the rewrite carries it to the owned-value evaluator, which a write's
+/// right side takes (`.x = [.x[] | env(X)]` writes `[hi]`). `now` takes it too (#8007): `nowOp`
+/// returns one node for its whole context, so `[.x[] | now] | length` is `1`.
+///
+/// When the once-stage has leading dotless non-slice bracket(s) (`$y[-5]`, `$y[0][0]`, `$y["b"]`,
+/// `$y[$i]`, `$y[.k]`, `($y.b)[.x]`, `env(X)[0]`, `with_dtf("2006"; $y[-5])`, #8933), the drain
+/// `reduce` records whether `PREFIX` yielded any output (preserving its first node when a dynamic
+/// key reads `.`) so an empty prefix splats via `.[]?` without evaluating the bracket key while a
+/// non-empty prefix still indexes once.
 fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
     // A nested pipe is the same stages spliced in (`A | (B | $v)` is `A | B | $v`), so the variable
     // is found wherever it stands; a pipe with none is returned as it was parsed.
@@ -14517,6 +14570,8 @@ impl<'a> Parser<'a> {
                             chain.push(Expr::yq_dotless_bracket_of(bracket));
                         }
                         bracket => {
+                            let mark_dynamic =
+                                dotless && matches!(bracket, Bracket::Dynamic { .. });
                             // Keep `dotless` across dynamic brackets and `[]` so chained dotless
                             // brackets like `$y[$i][0]` and `$y[][-5]` stay marked (#8933); only a
                             // `.` step or dynamic slice ends the dotless run.
@@ -14531,6 +14586,9 @@ impl<'a> Parser<'a> {
                                 &mut contexts,
                                 &mut self.yq_key_context_seq,
                             );
+                            if let Some(last) = mark_dynamic.then(|| chain.pop()).flatten() {
+                                chain.push(Expr::yq_dotless_index_expr_of(last));
+                            }
                         }
                     }
                 }
