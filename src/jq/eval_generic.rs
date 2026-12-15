@@ -49,13 +49,13 @@ use super::deferred_bind::{
 use super::document::{
     checked_cursors_key, checked_cursors_key_lazy, checked_member_key, child_tail_gap_ok,
     collapsed_fields_if, container_tail_gap_ok, effective_fields_checked,
-    effective_fields_checked_iter, effective_fields_with_raw_last, effective_len_checked,
-    effective_value_cursors_checked, empty_elements_tail_gap_ok, empty_fields_tail_gap_ok,
-    key_delimiter_ok, key_display_string, key_display_string_kind, key_hash, key_is_malformed,
-    raw_walk_len, repeat_plan_checked, resolve_display_key, stream_len, tail_gap_ok,
-    trailing_element_gap_ok, value_delimiter_ok, DisplayKeyGuard, DistinctKeyCursors,
-    DocumentCursor, DocumentElements, DocumentFields, DocumentValue, EffectiveFields, IndentSpec,
-    JsonConvention, LazyKeyLedger,
+    effective_fields_checked_collapsing, effective_fields_checked_iter,
+    effective_fields_with_raw_last, effective_len_checked, effective_value_cursors_checked,
+    empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, key_delimiter_ok, key_display_string,
+    key_display_string_kind, key_hash, key_is_malformed, raw_walk_len, repeat_plan_checked,
+    resolve_display_key, stream_len, tail_gap_ok, trailing_element_gap_ok, value_delimiter_ok,
+    DisplayKeyGuard, DistinctKeyCursors, DocumentCursor, DocumentElements, DocumentFields,
+    DocumentValue, EffectiveFields, IndentSpec, JsonConvention, LazyKeyLedger,
 };
 use super::element_run::ElementRun;
 use super::encoder_comments::{EncoderComments, EncoderEntry, EncoderMembers, EncoderNodeComments};
@@ -47622,7 +47622,15 @@ fn path_iterate_step_generic<S: EvalSemantics, V: DocumentValue, T: StepTrail<V>
                 // emitted `[["a"],["a"]]` for `[path(.[])]` on
                 // `{"a":1,"a":2}`, where jq mode collapses to `[["a"]]`
                 // (#1385); caught by the evaluator-parity suite.
-                for field in effective_fields_checked(&fields, collapse_duplicate_keys)? {
+                // #7354: pass `S::ITERATION_COLLAPSES_COLLECTION_KEYS` so yq's path-yielding
+                // `.[]` and `..` collapse collection keys (and plain `""`) onto the first slot
+                // with the last field, matching value-yielding `.[]` (#7292) while leaving jq
+                // mode and non-collapsing walks (`path(.[])` in yq mode) untouched.
+                for field in effective_fields_checked_collapsing(
+                    &fields,
+                    collapse_duplicate_keys,
+                    S::ITERATION_COLLAPSES_COLLECTION_KEYS,
+                )? {
                     let Some(key) = key_display_string(&field.key) else {
                         return Err(fields.malformed_member_error()); // patchcov: coverage tolerate-line reason="unreachable: effective_fields_checked already rejects key_is_malformed, the same decoded_key_str Ok(None) that makes key_display_string return None (#3022)"
                     };
@@ -57757,7 +57765,7 @@ fn yq_map_values_of_document<S: EvalSemantics, V: DocumentValue>(
             other => sort_family_control(other),
         }
     };
-    if let Some(fields) = value.as_object() {
+    if let Some(fields) = value.as_object_rendered() {
         // STYLE-0012: declining here hands the stage to the ordinary evaluation below, which
         // reports (or suppresses, per its own `optional`) the identical failure.
         let Ok(walk) = effective_fields_checked_iter(&fields, S::COLLAPSE_DUPLICATE_KEYS) else {
@@ -70238,6 +70246,18 @@ mod tests {
         );
         assert_eq!(
             effective_value_cursors_checked(&o, true, true)
+                .expect("well-formed")
+                .len(),
+            2
+        );
+        assert_eq!(
+            effective_fields_checked_collapsing(&o, true, false)
+                .expect("well-formed")
+                .len(),
+            3
+        );
+        assert_eq!(
+            effective_fields_checked_collapsing(&o, true, true)
                 .expect("well-formed")
                 .len(),
             2

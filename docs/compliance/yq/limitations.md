@@ -3987,8 +3987,8 @@ none. A yq *write* never expands a merge (it keeps `<<: *a` as written), so it l
 succinctly's writes materialize the expansion, which is why this entry exists. succinctly keeps
 both entries on the streaming routes and refuses on the materializing ones, rather than copy
 yq's expansion into the user's file.
-`.[]` and `map(f)` are the exception: they collapse every complex key of a mapping into one slot, as yq's traversal does, so a merged-in `[1]` and a local `[2]` are one member there ([#7292](https://github.com/rust-works/succinctly/issues/7292)).
-The path-yielding `.[]` (`path`, `key`, `parent`) still lists every member, and a mapping that holds a `<<` merge key, a plain `""` key and a collection key can keep the wrong survivor ([#7354](https://github.com/rust-works/succinctly/issues/7354)).
+`.[]`, `map(f)`, `..`, and path-yielding `.[]` (`path`, `key`, `parent`, `line`) are the exception: they collapse every collection key and plain `""` key of a mapping into the first slot with the last field, including across `<<` merge keys in iteration order, as yq's traversal does ([#7292](https://github.com/rust-works/succinctly/issues/7292), [#7354](https://github.com/rust-works/succinctly/issues/7354)).
+Under `[.[] | key]`, a surviving collection key is still spelled `""` rather than yq's collection node ([#2664](https://github.com/rust-works/succinctly/issues/2664)), and wrapping `.[] | parent` in `[...]` still materializes the parent mapping and hits the collision guard above ([#2519](https://github.com/rust-works/succinctly/issues/2519)).
 An alias key keeps the reading it had: yq takes its name as the key text, which differs from ours for an alias beside a plain key of that name.
 How yq's key-list builtins treat a merge key at all is
 the next entry ([#3556](https://github.com/rust-works/succinctly/issues/3556)).

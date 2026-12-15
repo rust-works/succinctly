@@ -6226,10 +6226,23 @@ fn test_yq_merge_keys_still_override_ordinary_and_genuine_empty_keys_3467() -> R
             ".b.z = 1",
             "a: &a\n  '': x\nb:\n  '': y\n  z: 1\n",
         ),
-        (ANCHORED_MAPPING_KEY_AND_ITS_ALIAS, "[.b[]] | length", "1\n"),
+        // #7354: in iteration (`.[]`), the anchored collection key `? &m {p: 1}` / `? &m [1]` has
+        // empty text while the alias key `*m` stays distinct (yq v4.53.3 returns `["x","y"]`,
+        // length 2); the rendering (`to_entries`) still overrides by node/content identity (1).
+        (ANCHORED_MAPPING_KEY_AND_ITS_ALIAS, "[.b[]] | length", "2\n"),
+        (
+            ANCHORED_MAPPING_KEY_AND_ITS_ALIAS,
+            ".b | to_entries | length",
+            "1\n",
+        ),
         (
             ANCHORED_SEQUENCE_KEY_AND_ITS_ALIAS,
             "[.b[]] | length",
+            "2\n",
+        ),
+        (
+            ANCHORED_SEQUENCE_KEY_AND_ITS_ALIAS,
+            ".b | to_entries | length",
             "1\n",
         ),
         (TWO_ALIASES_NAMING_EQUAL_SCALARS, "[.b[]] | length", "1\n"),

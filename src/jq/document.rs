@@ -2583,9 +2583,19 @@ pub(crate) fn collapse_key_hash_of<V: DocumentValue>(key: &V, as_empty: bool) ->
     key_hash_of(key).or_else(|| (as_empty && key.key_collapses_as_empty()).then(|| key_hash(b"")))
 }
 
-/// [`key_hash_of`] for a caller holding a whole field.
-fn field_key_hash<V: DocumentValue, C: DocumentCursor>(field: &DocumentField<V, C>) -> Option<u64> {
-    key_hash_of(&field.key)
+/// The name `key` collapses under for a duplicate-key collapse walk (#7292, #7354): its decoded
+/// spelling for an ordinary key, `""` for a collection key when `collections_as_empty` is set, and
+/// `None` for any key with no collapsing identity (a non-collapsing complex key such as an alias
+/// naming a collection, or an undecodable key, #1385, #1740).
+///
+/// Mirrors [`collapse_key_hash_of`] key for key, so a key that never hashed into a collapse cannot
+/// join one later when another key in the same mapping repeats.
+#[inline]
+fn collapse_key_str<V: DocumentValue>(key: &V, collections_as_empty: bool) -> Option<Cow<'_, str>> {
+    if key.key_is_complex() {
+        return (collections_as_empty && key.key_collapses_as_empty()).then_some(Cow::Borrowed(""));
+    }
+    key.decoded_key_str().ok().flatten()
 }
 
 /// Whether this key is one the format's *grammar* never allowed -- a bare
@@ -4093,6 +4103,7 @@ pub(crate) fn repeat_plan_checked<F: DocumentFields>(
         fields,
         &walked.shared,
         walked.unkeyed > 0,
+        collections_as_empty,
         |key| collapse_key_hash_of(key, collections_as_empty),
         None,
         shadowed_value_ok,
@@ -4128,7 +4139,7 @@ pub(crate) fn repeat_plan_from_shared<F: DocumentFields>(
 ) -> Option<RepeatPlan<F::Cursor>> {
     // A certified object's values are well formed already, the ones a later
     // occurrence shadows included, so there is nothing to read them for.
-    match plan_repeats(fields, shared, false, hash_of, position_of, |_| {
+    match plan_repeats(fields, shared, false, false, hash_of, position_of, |_| {
         Ok::<(), core::convert::Infallible>(())
     }) {
         Ok(plan) => plan,
@@ -4153,6 +4164,7 @@ fn plan_repeats<F: DocumentFields, E>(
     fields: &F,
     shared: &[u64],
     every_key: bool,
+    collections_as_empty: bool,
     hash_of: impl Fn(&F::Value) -> Option<u64>,
     mut position_of: Option<PositionOf<F::Cursor>>,
     mut shadowed: impl FnMut(&F::Cursor) -> Result<(), E>,
@@ -4176,7 +4188,8 @@ fn plan_repeats<F: DocumentFields, E>(
                 _ => position_of = None, // patchcov: coverage tolerate-line reason="unreachable for JSON, the one caller: every cursor of a text-backed index has a position; kept so a format without one keeps no spans (#7346)"
             }
         }
-        if let Some(name) = collapsing_key(&key, shared, every_key, &hash_of) {
+        if let Some(name) = collapsing_key(&key, shared, every_key, collections_as_empty, &hash_of)
+        {
             if let Some(of) = position_of {
                 match (key_at.or_else(|| of(&key_cursor)), of(&value_cursor)) {
                     (Some(key), Some(value)) => spans.push(StepSpan {
@@ -4298,13 +4311,14 @@ fn collapsing_key<'v, V: DocumentValue>(
     key: &'v V,
     shared: &[u64],
     every_key: bool,
+    collections_as_empty: bool,
     hash_of: impl Fn(&V) -> Option<u64>,
 ) -> Option<Cow<'v, str>> {
     if !every_key {
         let hash = hash_of(key)?;
         shared.binary_search(&hash).ok()?;
     }
-    key.key_string()
+    collapse_key_str(key, collections_as_empty)
 }
 
 /// The slot of each repeated key seen so far, for the collapse walks that
@@ -4360,10 +4374,23 @@ impl SharedKeySlots {
 /// A field whose key does not stringify (`key_str` answers `None`) never
 /// compares equal to anything, including another such field.
 fn keys_repeat<V: DocumentValue, C: DocumentCursor>(fields: &[DocumentField<V, C>]) -> bool {
+    keys_repeat_with(fields, false)
+}
+
+/// [`keys_repeat`], hashing a collection key as `""` when `collections_as_empty` is set (#7354).
+fn keys_repeat_with<V: DocumentValue, C: DocumentCursor>(
+    fields: &[DocumentField<V, C>],
+    collections_as_empty: bool,
+) -> bool {
     if fields.len() < 2 {
         return false;
     }
-    any_hash_repeats(fields.iter().filter_map(field_key_hash).collect())
+    any_hash_repeats(
+        fields
+            .iter()
+            .filter_map(|field| collapse_key_hash_of(&field.key, collections_as_empty))
+            .collect(),
+    )
 }
 
 /// [`keys_repeat`] for a caller holding a live [`DocumentFields`] walk
@@ -4517,6 +4544,21 @@ pub fn effective_fields_checked<F: DocumentFields>(
     fields: &F,
     collapse: bool,
 ) -> Result<Vec<DocumentField<F::Value, F::Cursor>>, EvalError> {
+    effective_fields_checked_collapsing(fields, collapse, false)
+}
+
+/// [`effective_fields_checked`], collapsing every collection key (sequence or mapping key) into
+/// the same `""` slot as a plain `""` key when `collections_as_empty` is set (#7354).
+///
+/// The path-yielding `.[]` and `..` counterpart of [`effective_value_cursors_checked`]'s
+/// `collections_as_empty` parameter (#7292): `EvalSemantics::ITERATION_COLLAPSES_COLLECTION_KEYS`
+/// sets it in yq mode and leaves it `false` in jq mode.
+#[allow(clippy::type_complexity)] // STYLE-0004: mirrors effective_fields_checked's own Vec<DocumentField<..>>, plus a Result for the #1194 check; a named alias would add indirection for one extra wrapper.
+pub(crate) fn effective_fields_checked_collapsing<F: DocumentFields>(
+    fields: &F,
+    collapse: bool,
+    collections_as_empty: bool,
+) -> Result<Vec<DocumentField<F::Value, F::Cursor>>, EvalError> {
     let mut out = Vec::new();
     let mut walk = fields.clone();
     let mut is_first = true;
@@ -4555,8 +4597,8 @@ pub fn effective_fields_checked<F: DocumentFields>(
             return Err(walk.malformed_member_error());
         }
     }
-    if collapse && keys_repeat(&out) {
-        out = collapse_repeated(out)?;
+    if collapse && keys_repeat_with(&out, collections_as_empty) {
+        out = collapse_repeated_with(out, collections_as_empty, shadowed_value_ok)?;
     }
     Ok(out)
 }
@@ -4857,7 +4899,7 @@ fn collapse_repeated_cursors<F: DocumentFields>(
     let mut at = 0usize;
     while let Some((key, _cursor, rest)) = walk.uncons_key() {
         let value = values[at];
-        match collapsing_key(&key, shared, every_key, |key| {
+        match collapsing_key(&key, shared, every_key, collections_as_empty, |key| {
             collapse_key_hash_of(key, collections_as_empty)
         }) {
             Some(name) => match slots.slot(key_hash(name.as_bytes()), name, kept) {
@@ -5315,7 +5357,7 @@ struct ConfirmedRepeat<F: DocumentFields> {
 fn collapse_repeated<V: DocumentValue, C: DocumentCursor>(
     all: Vec<DocumentField<V, C>>,
 ) -> Result<Vec<DocumentField<V, C>>, EvalError> {
-    collapse_repeated_with(all, shadowed_value_ok)
+    collapse_repeated_with(all, false, shadowed_value_ok)
 }
 
 /// [`collapse_repeated`] for a caller that reads only the keys the list holds
@@ -5323,7 +5365,7 @@ fn collapse_repeated<V: DocumentValue, C: DocumentCursor>(
 fn collapse_repeated_keys<V: DocumentValue, C: DocumentCursor>(
     all: Vec<DocumentField<V, C>>,
 ) -> Vec<DocumentField<V, C>> {
-    match collapse_repeated_with(all, |_: &C| Ok::<(), core::convert::Infallible>(())) {
+    match collapse_repeated_with(all, false, |_: &C| Ok::<(), core::convert::Infallible>(())) {
         Ok(out) => out,
         Err(never) => match never {},
     }
@@ -5333,6 +5375,7 @@ fn collapse_repeated_keys<V: DocumentValue, C: DocumentCursor>(
 /// key shadows to `shadowed` before it is dropped.
 fn collapse_repeated_with<V: DocumentValue, C: DocumentCursor, E>(
     all: Vec<DocumentField<V, C>>,
+    collections_as_empty: bool,
     mut shadowed: impl FnMut(&C) -> Result<(), E>,
 ) -> Result<Vec<DocumentField<V, C>>, E> {
     // "First position, last value": the slot is claimed by the first
@@ -5340,7 +5383,7 @@ fn collapse_repeated_with<V: DocumentValue, C: DocumentCursor, E>(
     let mut slot_of: IndexMap<String, usize> = IndexMap::new();
     let mut out: Vec<DocumentField<V, C>> = Vec::with_capacity(all.len());
     for field in all {
-        let key = field.key_str().map(Cow::into_owned);
+        let key = collapse_key_str(&field.key, collections_as_empty).map(Cow::into_owned);
         match key {
             Some(key) => match slot_of.get(&key) {
                 Some(&slot) => {
