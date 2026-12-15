@@ -70,8 +70,16 @@ fn test_detached_comma_branches_with_line_and_file_index_or_path_8944() -> Resul
             "[3,0,[]]\n[\"lit\",0,[]]\n",
         ),
         (
-            "(.a.b + 1, \"lit\") | [., line, path]",
+            ".a | (.b + 1, \"lit\") | [., line, path]",
             "[2,2,[\"a\",\"b\"]]\n[\"lit\",0,[]]\n",
+        ),
+        (
+            ".a.b | (. + 1, \"lit\") | [., line, path]",
+            "[2,2,[\"a\",\"b\"]]\n[\"lit\",0,[]]\n",
+        ),
+        (
+            "({\"k\": 1} | .k, \"lit\") | [., line, path]",
+            "[1,0,[\"k\"]]\n[\"lit\",0,[]]\n",
         ),
         // Prefix navigation into a union of kept-node and detached branches.
         (
@@ -169,6 +177,22 @@ fn test_detached_comma_branches_with_line_and_file_index_or_path_8944() -> Resul
         (
             "(\"a\", \"b\") | [., alias, line, file_index]",
             "[\"a\",\"a\",0,0]\n[\"b\",\"b\",0,0]\n",
+        ),
+        (
+            "(\"a\", \"b\") | [., line, parent]",
+            "[\"a\",0]\n[\"b\",0]\n",
+        ),
+        (
+            "(\"a\", [10, 20]) | .[0]? | [., line, path]",
+            "[10,0,[0]]\n",
+        ),
+        (
+            "([10, 20], [30, 40]) | .[] | [., line, key, path, file_index]",
+            "[10,0,0,[0],0]\n[20,0,1,[1],0]\n[30,0,0,[0],0]\n[40,0,1,[1],0]\n",
+        ),
+        (
+            "(\"a\", \"b\") | with_dtf(\"2006\"; [., line, file_index])",
+            "[\"a\",0,0]\n[\"b\",0,0]\n",
         ),
     ];
     for &(filter, expected) in rows {
