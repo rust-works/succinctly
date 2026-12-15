@@ -4213,7 +4213,7 @@ impl SharableString {
     #[allow(unsafe_code)] // `inline.tag` overlaps the always-initialized discriminant byte in every union arm
     fn tag(&self) -> u8 {
         // SAFETY: Every union variant initializes the discriminant byte (`cap`'s MSB < 0x80,
-        // `tag_word`'s MSB == 0x80, or `inline.tag` >= 0xC0).
+        // `tag_word`'s MSB == 0x80 or 0x81, or `inline.tag` >= 0xC0).
         unsafe { self.repr.inline.tag }
     }
 
@@ -4264,7 +4264,10 @@ impl SharableString {
         if s.capacity() == 0 {
             return Self::new();
         }
-        let mut md = core::mem::ManuallyDrop::new(s);
+        // Convert through `Vec<u8>` before calling `as_mut_ptr()`: `String::as_mut_ptr()`
+        // derefs through `&mut str`, narrowing Stacked Borrows provenance to `[0..len)` and
+        // making later writes into spare capacity `[len..cap)` UB under Miri.
+        let mut md = core::mem::ManuallyDrop::new(s.into_bytes());
         let len = md.len();
         let cap = md.capacity();
         // Read `len` and `cap` before `as_mut_ptr` so the mutable pointer remains valid under
