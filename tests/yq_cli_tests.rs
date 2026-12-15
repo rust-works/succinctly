@@ -55201,19 +55201,14 @@ mod issue_870_position_shifting_writes {
 
     // -- documented residuals ---------------------------------------------
 
-    /// **Known divergence** (gap 1 on `reconcile_presentation`): under a
-    /// permutation of *equal* elements, values cannot say which node went
-    /// where. Real yq, which tracks node identity, reverses the comments
-    /// (`c2, c1, c0`); matching by value pairs each `a` with the first
-    /// unclaimed `a` instead. Pinned so a future node-identity model
-    /// (#1351) has to update it deliberately.
+    /// Single-stage `reverse` now aligns by exact reverse index (#8770),
+    /// matching real yq (`c2, c1, c0`) even when elements hold equal values.
     #[test]
     fn test_yaml_permutation_of_equal_elements_is_arbitrary_870() -> Result<()> {
         let input = "arr:\n  - a # c0\n  - a # c1\n  - b # c2\n";
         let (output, exit_code) = run_yq_stdin(".arr |= reverse", input, &[])?;
         assert_eq!(exit_code, 0);
-        // yq: `- b # c2`, `- a # c1`, `- a # c0`.
-        assert_eq!(output, "arr:\n  - b # c2\n  - a # c0\n  - a # c1\n");
+        assert_eq!(output, "arr:\n  - b # c2\n  - a # c1\n  - a # c0\n");
         Ok(())
     }
 

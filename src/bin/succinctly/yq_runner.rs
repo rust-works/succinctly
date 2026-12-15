@@ -4455,6 +4455,17 @@ enum WriteKind {
     Del,
 }
 
+/// Structural shape of a wholesale array write at a [`WriteTarget`] (#7070, #8770).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayWriteShape {
+    None,
+    /// Appends one string literal (`+= "z"`, `|= . + "z"`, `= PATH + "z"`, #7070): yq copies the
+    /// quote style of the sequence's first element onto it.
+    AppendsString,
+    /// Reverses the sequence in place via a bare `|= reverse` (#8770).
+    Reverses,
+}
+
 /// A path a write actually touched, plus what it did there (#870).
 #[derive(Clone, Debug)]
 struct WriteTarget {
@@ -4472,9 +4483,8 @@ struct WriteTarget {
     /// `del(.arr[0], .arr[2])` share a stage and name slots of the same array; a later stage's
     /// static index is read after every earlier `del` has renumbered it.
     stage: usize,
-    /// The write appends one string literal to the sequence at the path (`+= "z"`, `|= . + "z"`,
-    /// `= PATH + "z"`, #7070): yq copies the quote style of the sequence's first element onto it.
-    appends: bool,
+    /// Structural shape of a wholesale array write at this path (#7070, #8770).
+    array_shape: ArrayWriteShape,
     /// #8137: the keys the written value spells as string literals (`= {"1": 5}`), when one of
     /// them reads as another type once plain; see [`mark_string_keys`].
     literal_keys: Option<Box<LiteralKeys>>,
@@ -5339,26 +5349,26 @@ fn collect_write_targets_with_aliases_and_int_keys(
     }
 
     fn push(lhs: &Expr, kind: WriteKind, flags: (bool, bool), out: &mut Vec<WriteTarget>) -> bool {
-        push_appending(lhs, kind, flags, false, out)
+        push_with_shape(lhs, kind, flags, ArrayWriteShape::None, out)
     }
 
-    /// [`push`] for a write that may append one string literal to the sequence at `lhs`.
-    fn push_appending(
+    /// [`push`] for a write that carries an [`ArrayWriteShape`].
+    fn push_with_shape(
         lhs: &Expr,
         kind: WriteKind,
         flags: (bool, bool),
-        appends: bool,
+        array_shape: ArrayWriteShape,
         out: &mut Vec<WriteTarget>,
     ) -> bool {
         let stage = next_stage(out);
-        push_at(lhs, kind, flags, appends, stage, out)
+        push_at(lhs, kind, flags, array_shape, stage, out)
     }
 
     fn push_at(
         lhs: &Expr,
         kind: WriteKind,
         (fresh, copies): (bool, bool),
-        appends: bool,
+        array_shape: ArrayWriteShape,
         stage: usize,
         out: &mut Vec<WriteTarget>,
     ) -> bool {
@@ -5373,7 +5383,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     fresh,
                     copies,
                     stage,
-                    appends,
+                    array_shape,
                     literal_keys: None,
                     spelled_keys: Vec::new(),
                 });
@@ -5381,12 +5391,12 @@ fn collect_write_targets_with_aliases_and_int_keys(
             return true;
         }
         match lhs {
-            Expr::Paren(inner) => push_at(inner, kind, (fresh, copies), appends, stage, out),
+            Expr::Paren(inner) => push_at(inner, kind, (fresh, copies), array_shape, stage, out),
             // `(.a, .b) += "z"`, `(.a, .b) |= . + "z"` (#7070): writes each branch's own
             // sequence the same way.
-            Expr::Comma(branches) if appends => branches
+            Expr::Comma(branches) if array_shape == ArrayWriteShape::AppendsString => branches
                 .iter()
-                .all(|b| push_at(b, kind, (fresh, copies), appends, stage, out)),
+                .all(|b| push_at(b, kind, (fresh, copies), array_shape, stage, out)),
             _ => {
                 let mut path = Vec::new();
                 // #7236: a write of a closed literal reaches every member `.[]` yields, and each
@@ -5401,7 +5411,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     fresh,
                     copies,
                     stage,
-                    appends,
+                    array_shape,
                     literal_keys: None,
                     spelled_keys: Vec::new(),
                 });
@@ -5427,17 +5437,21 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 // `{}` becomes block-styled (`grown`, #7070).
                 let self_merge = is_self_merge_assign(path, value);
                 // `.a = .a + "z"`: the right side reads the same path and adds a string literal.
-                let appends = matches!(
+                let array_shape = if matches!(
                     strip_parens(value),
                     Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
                         if strip_parens(left) == strip_parens(path) && is_string_literal(right)
-                );
+                ) {
+                    ArrayWriteShape::AppendsString
+                } else {
+                    ArrayWriteShape::None
+                };
                 let before = out.len();
-                push_appending(
+                push_with_shape(
                     path,
                     WriteKind::Set,
                     (closed, !closed && !self_merge),
-                    appends,
+                    array_shape,
                     out,
                 ) && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
             }
@@ -5452,26 +5466,39 @@ fn collect_write_targets_with_aliases_and_int_keys(
                         true
                     };
                 }
-                // `.a |= . + "z"`.
-                let appends = matches!(
-                    strip_parens(filter),
-                    Expr::Arithmetic { op: ArithOp::Add, left, right, .. }
-                        if matches!(strip_parens(left), Expr::Identity) && is_string_literal(right)
-                );
+                // Bare `|= reverse` (#8770) or `.a |= . + "z"` (#7070).
+                let array_shape = match strip_parens(filter) {
+                    Expr::Builtin(Builtin::Reverse) => ArrayWriteShape::Reverses,
+                    Expr::Arithmetic {
+                        op: ArithOp::Add,
+                        left,
+                        right,
+                        ..
+                    } if matches!(strip_parens(left), Expr::Identity)
+                        && is_string_literal(right) =>
+                    {
+                        ArrayWriteShape::AppendsString
+                    }
+                    _ => ArrayWriteShape::None,
+                };
                 let before = out.len();
-                push_appending(
+                push_with_shape(
                     path,
                     WriteKind::Set,
                     (is_closed_literal(filter) || builds_bool(filter), false),
-                    appends,
+                    array_shape,
                     out,
                 ) && attach_literal_keys(&mut out[before..], filter, KeyWrite::Replace)
             }
             Expr::CompoundAssign { path, op, value } => {
                 // `.a += "z"`.
-                let appends = matches!(op, AssignOp::Add) && is_string_literal(value);
+                let array_shape = if matches!(op, AssignOp::Add) && is_string_literal(value) {
+                    ArrayWriteShape::AppendsString
+                } else {
+                    ArrayWriteShape::None
+                };
                 let before = out.len();
-                push_appending(path, WriteKind::Set, (false, false), appends, out)
+                push_with_shape(path, WriteKind::Set, (false, false), array_shape, out)
                     && attach_literal_keys(&mut out[before..], value, KeyWrite::of_compound(op))
             }
             Expr::AlternativeAssign { path, .. } => push(path, WriteKind::Set, (false, false), out),
@@ -5503,7 +5530,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                     fresh: is_closed_literal(value),
                     copies: !is_closed_literal(value),
                     stage: next_stage(out),
-                    appends: false,
+                    array_shape: ArrayWriteShape::None,
                     literal_keys: LiteralKeys::of(value, KeyWrite::Replace),
                     spelled_keys: Vec::new(),
                 });
@@ -5531,7 +5558,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                         fresh: false,
                         copies: false,
                         stage: next_stage(out),
-                        appends: false,
+                        array_shape: ArrayWriteShape::None,
                         literal_keys: None,
                         spelled_keys: Vec::new(),
                     });
@@ -6686,7 +6713,14 @@ fn redirect_targets_through_aliases(
 /// A write path, relative to the node currently being reconciled, paired
 /// with what the write did there and whether its value was constructed
 /// outright (#870).
-type RelTarget<'t> = (&'t [PathStep], WriteKind, bool, bool, bool, usize);
+type RelTarget<'t> = (
+    &'t [PathStep],
+    WriteKind,
+    bool,
+    bool,
+    ArrayWriteShape,
+    usize,
+);
 
 /// Turn a jq index (possibly negative) into a slot of a `len`-element
 /// container, matching `numeric_key_to_index`'s from-the-end convention.
@@ -6729,12 +6763,12 @@ fn descend_key<'t>(targets: &[RelTarget<'t>], key: &str) -> Vec<RelTarget<'t>> {
     targets
         .iter()
         .filter_map(
-            |(steps, kind, fresh, copies, appends, stage)| match steps.split_first() {
+            |(steps, kind, fresh, copies, array_shape, stage)| match steps.split_first() {
                 Some((PathStep::Key(k), rest)) if k == key => {
-                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
                 }
                 Some((PathStep::Each, rest)) => {
-                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
                 }
                 _ => None,
             },
@@ -6748,12 +6782,12 @@ fn descend_index<'t>(targets: &[RelTarget<'t>], index: usize, len: usize) -> Vec
     targets
         .iter()
         .filter_map(
-            |(steps, kind, fresh, copies, appends, stage)| match steps.split_first() {
+            |(steps, kind, fresh, copies, array_shape, stage)| match steps.split_first() {
                 Some((PathStep::Index(n), rest)) if resolve_index(*n, len) == Some(index) => {
-                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
                 }
                 Some((PathStep::Each, rest)) => {
-                    Some((rest, *kind, *fresh, *copies, *appends, *stage))
+                    Some((rest, *kind, *fresh, *copies, *array_shape, *stage))
                 }
                 _ => None,
             },
@@ -6846,10 +6880,10 @@ fn emptied_by_dels(len: usize, targets: &[RelTarget<'_>]) -> bool {
     // reached past the end; any write into the sequence before the last `del` is taken to have.
     let grew_before =
         targets.iter().any(
-            |(steps, kind, _, _, appends, stage)| match (steps.first(), kind) {
+            |(steps, kind, _, _, array_shape, stage)| match (steps.first(), kind) {
                 (_, WriteKind::Del) => false,
                 (None | Some(PathStep::Index(_) | PathStep::Each), _) => {
-                    *stage < last_stage || *appends
+                    *stage < last_stage || *array_shape == ArrayWriteShape::AppendsString
                 }
                 _ => false,
             },
@@ -6872,17 +6906,34 @@ fn array_sources(
     r_items: &[OwnedValue],
     targets: &[RelTarget<'_>],
 ) -> Vec<Option<usize>> {
-    let wholesale = targets
+    let wholesale_sets: Vec<&RelTarget<'_>> = targets
         .iter()
-        .find(|(steps, kind, ..)| steps.is_empty() && *kind == WriteKind::Set);
+        .filter(|(steps, kind, ..)| steps.is_empty() && *kind == WriteKind::Set)
+        .collect();
+    let has_child_target = targets.iter().any(|(steps, ..)| !steps.is_empty());
 
-    if let Some((_, _, fresh, ..)) = wholesale {
+    if let Some((_, _, fresh, _, array_shape, _)) = wholesale_sets.first().copied() {
         // A closed literal built every element here, so none of them can
         // have inherited anything: `.arr = ["p","q"]` prints two bare
         // scalars in real yq even where the old slots were quoted and
         // commented.
         if *fresh {
             return vec![None; r_items.len()];
+        }
+
+        // #8770: a bare single-stage `|= reverse` maps every element by exact reverse index, even
+        // when elements hold equal values (`[!!bool maybe, !!bool nope]`, `[a # c0, a # c1, b # c2]`)
+        // that `align_by_value` would pair first-come-first-served.
+        if wholesale_sets.len() == 1
+            && !has_child_target
+            && *array_shape == ArrayWriteShape::Reverses
+            && p_items.len() == r_items.len()
+            && r_items
+                .iter()
+                .enumerate()
+                .all(|(i, r)| *r == p_items[p_items.len() - 1 - i])
+        {
+            return (0..p_items.len()).rev().map(Some).collect();
         }
 
         // Otherwise the expression read the document, so some of these
@@ -6951,7 +7002,11 @@ fn array_sources(
         // .a[1]) | .a[0] = 9`, #8601): none has a pristine counterpart to inherit a comment from.
         // An append is the exception: it writes the quote style of the sequence's first element
         // (#7070), which the positional fallback reads off the pristine slot.
-        if survivors.is_empty() && !targets.iter().any(|(_, _, _, _, appends, _)| *appends) {
+        if survivors.is_empty()
+            && !targets
+                .iter()
+                .any(|(_, _, _, _, array_shape, _)| *array_shape == ArrayWriteShape::AppendsString)
+        {
             return vec![None; r_items.len()];
         }
     }
@@ -7281,7 +7336,7 @@ fn reconcile_presentation(
                 t.kind,
                 t.fresh,
                 t.copies,
-                t.appends,
+                t.array_shape,
                 t.stage,
             )
         })
@@ -7632,7 +7687,7 @@ fn reconcile_presentation_by_stage(
                     fresh: false,
                     copies: false,
                     stage: 0,
-                    appends: false,
+                    array_shape: ArrayWriteShape::None,
                     literal_keys: None,
                     spelled_keys: Vec::new(),
                 };
@@ -7678,7 +7733,7 @@ fn reconcile_presentation_by_stage(
                         fresh: false,
                         copies: false,
                         stage: 0,
-                        appends: false,
+                        array_shape: ArrayWriteShape::None,
                         literal_keys: None,
                         spelled_keys: Vec::new(),
                     })
@@ -7745,7 +7800,7 @@ fn reconcile_stage_in_place(
                     .path
                     .get(path.len()..)
                     .filter(|_| t.path.starts_with(path))?;
-                Some((rest, t.kind, t.fresh, t.copies, t.appends, t.stage))
+                Some((rest, t.kind, t.fresh, t.copies, t.array_shape, t.stage))
             })
             .collect::<Option<_>>()?;
         *node = reconcile_presentation_at_depth(old, node, new, &relative, steps.len());
@@ -8090,8 +8145,10 @@ fn reconcile_presentation_at_depth(
             // Every write of the pipe that appended one accounts for one element past the old end.
             let appenders = targets
                 .iter()
-                .filter(|(steps, kind, _, _, appends, _)| {
-                    steps.is_empty() && *kind == WriteKind::Set && *appends
+                .filter(|(steps, kind, _, _, array_shape, _)| {
+                    steps.is_empty()
+                        && *kind == WriteKind::Set
+                        && *array_shape == ArrayWriteShape::AppendsString
                 })
                 .count();
             // A closed literal written to the sequence first (`.a = ["p"] | .a += "z"`) has no quoted
@@ -11826,7 +11883,7 @@ fn apply_self_delete_batches(
                             fresh: false,
                             copies: false,
                             stage: 0,
-                            appends: false,
+                            array_shape: ArrayWriteShape::None,
                             literal_keys: None,
                             spelled_keys: Vec::new(),
                         });
@@ -11850,7 +11907,7 @@ fn apply_self_delete_batches(
                             fresh: false,
                             copies: false,
                             stage: 0,
-                            appends: false,
+                            array_shape: ArrayWriteShape::None,
                             literal_keys: None,
                             spelled_keys: Vec::new(),
                         });
@@ -14318,7 +14375,7 @@ fn propagate_assign_copied_presentation(
                         fresh: false,
                         copies: false,
                         stage: 0,
-                        appends: false,
+                        array_shape: ArrayWriteShape::None,
                         literal_keys: None,
                         spelled_keys: Vec::new(),
                     };
@@ -15280,26 +15337,80 @@ fn propagate_assign_spellings(
     }
 }
 
-/// Forget the text of a mis-tagged `!!bool` or `!!null` scalar (#8524) wherever `expr` may have
-/// replaced the node with an equal value, which the reconcile cannot tell from leaving it alone:
-/// `.c = $x` writes `false` over a `c: !!bool maybe` that was false already. Only the writes
-/// listed here are known to leave the other nodes be; after anything else no text is kept.
+/// Whether `meta` holds a mis-tagged `!!bool`, `!!null`, or `!!int` scalar spelling whose text
+/// does not resolve to a value of that tag's type (`!!bool maybe`, `!!null zzz`, `!!int -0`).
+fn node_has_mistagged_spelling(meta: &NodeMeta) -> bool {
+    let Some(tag) = meta.tag() else {
+        return false;
+    };
+    if !matches!(tag, "!!bool" | "!!null" | "!!int") {
+        return false;
+    }
+    meta.spelling().is_some_and(|spelling| {
+        let resolved = resolve_plain_sourced(spelling, false);
+        match tag {
+            "!!bool" => !matches!(resolved, ResolvedScalar::Bool(_)),
+            "!!null" => !matches!(resolved, ResolvedScalar::Null),
+            "!!int" => !matches!(resolved, ResolvedScalar::Int(_)),
+            _ => false,
+        }
+    })
+}
+
+/// Whether any node in `tree` carries a mis-tagged scalar spelling (#8770).
+fn tree_has_any_mistagged_spelling(tree: &CommentTree) -> bool {
+    node_has_mistagged_spelling(tree.meta())
+        || match tree {
+            CommentTree::Array(_, items) => items.iter().any(tree_has_any_mistagged_spelling),
+            CommentTree::Object(_, fields, _) => {
+                fields.values().any(tree_has_any_mistagged_spelling)
+            }
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => false,
+        }
+}
+
+/// Whether `expr` is a bare single-stage `|= reverse` (`. |= reverse` or `<static nav> |= reverse`),
+/// where [`array_sources`] aligns every element by exact reverse index without value matching (#8770).
+fn is_bare_reverse_update(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Optional(inner) => is_bare_reverse_update(inner),
+        Expr::Update { path, filter } => {
+            matches!(strip_parens(filter), Expr::Builtin(Builtin::Reverse))
+                && (matches!(strip_parens(path), Expr::Identity)
+                    || static_nav_steps(path).is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Forget the text of a mis-tagged `!!bool` or `!!null` scalar (#8524, #8770) wherever `expr` may
+/// have replaced the node with an equal value, which the reconcile cannot tell from leaving it
+/// alone: `.c = $x` writes `false` over a `c: !!bool maybe` that was false already. Only the writes
+/// listed here are known to leave the other nodes be (or, for bare `|= reverse`, align by exact
+/// reverse index); after anything else no text is kept.
 fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
+    if !tree_has_any_mistagged_spelling(tree) || is_bare_reverse_update(expr) {
+        return;
+    }
+    drop_replaced_tagged_text_walk(expr, tree);
+}
+
+fn drop_replaced_tagged_text_walk(expr: &Expr, tree: &mut CommentTree) {
     match expr {
         Expr::Paren(inner) | Expr::Optional(inner) | Expr::Array(inner) => {
-            drop_replaced_tagged_text(inner, tree);
+            drop_replaced_tagged_text_walk(inner, tree);
         }
         Expr::Pipe(stages) => {
             for stage in stages {
-                drop_replaced_tagged_text(stage, tree);
+                drop_replaced_tagged_text_walk(stage, tree);
             }
         }
         Expr::Comma(branches) => {
             for branch in branches {
-                drop_replaced_tagged_text(branch, tree);
+                drop_replaced_tagged_text_walk(branch, tree);
             }
         }
-        Expr::As { body, .. } => drop_replaced_tagged_text(body, tree),
+        Expr::As { body, .. } => drop_replaced_tagged_text_walk(body, tree),
         Expr::Assign { path, value } if strip_parens(path) == strip_parens(value) => {}
         Expr::Update { filter, .. } if matches!(strip_parens(filter), Expr::Identity) => {}
         Expr::Assign { path, .. } | Expr::Update { path, .. } => match static_nav_steps(path) {
@@ -15321,19 +15432,7 @@ fn drop_replaced_tagged_text(expr: &Expr, tree: &mut CommentTree) {
 /// [`drop_replaced_tagged_text`] for `tree` and everything under it. A spelling that does name a
 /// value of its tag's type (`!!bool True`) is left to the rules every spelling follows.
 fn drop_tagged_text(tree: &mut CommentTree) {
-    let mistagged = {
-        let meta = tree.meta();
-        meta.spelling().is_some_and(|spelling| {
-            let resolved = resolve_plain_sourced(spelling, false);
-            match meta.tag() {
-                Some("!!bool") => !matches!(resolved, ResolvedScalar::Bool(_)),
-                Some("!!null") => !matches!(resolved, ResolvedScalar::Null),
-                Some("!!int") => !matches!(resolved, ResolvedScalar::Int(_)),
-                _ => false,
-            }
-        })
-    };
-    if mistagged {
+    if node_has_mistagged_spelling(tree.meta()) {
         let meta = tree.meta().with_spelling(None);
         *tree.meta_mut() = meta;
     }
@@ -15342,6 +15441,43 @@ fn drop_tagged_text(tree: &mut CommentTree) {
         CommentTree::Object(_, fields, _) => fields.values_mut().for_each(drop_tagged_text),
         _ => {}
     }
+}
+
+/// Internal `NodeMeta::style` marker set by [`unwrap_bare_scalar_tree`] when an unwrapped root
+/// `!!bool`/`!!null`/`!!int` scalar carries source text that does not resolve to its value without
+/// the tag (`!!bool maybe`, `!!null zzz`, `!!int -0`, #8770). Lets [`write_result`] print the raw
+/// text after `--unwrapScalar=true` drops the tag.
+const VALUE_STYLE_UNWRAPPED_TAGGED: &str = "unwrapped-tagged";
+
+/// Rebuild a bare scalar result's `CommentTree` for `--unwrapScalar=true` (the default): drops
+/// anchor, tag, quote/block style, and foot comments while keeping its source spelling (including
+/// a mis-tagged `!!bool`/`!!null`/`!!int -0` scalar's text, #8770). When `keep_root_header` is
+/// true, keeps the document's leading head comment and preamble (`---`).
+fn unwrap_bare_scalar_tree(value: &OwnedValue, comments: &mut CommentTree, keep_root_header: bool) {
+    if matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
+        return;
+    }
+    let source = comments.meta().clone();
+    let plain_spelling = source
+        .spelling()
+        .filter(|spelling| spelling_names_value(spelling, value));
+    let (spelling, style) = match plain_spelling {
+        Some(spelling) => (Some(spelling.to_string()), ""),
+        None => match tagged_spelling(&source, value) {
+            Some(spelling) => (Some(spelling.to_string()), VALUE_STYLE_UNWRAPPED_TAGGED),
+            None => (None, ""),
+        },
+    };
+    let mut meta = NodeMeta::from_comment_and_style(comments.own().map(str::to_string), style)
+        .with_spelling(spelling);
+    if keep_root_header {
+        let head = source.head_comment().to_vec();
+        let preamble = source.preamble().map(str::to_string);
+        meta = meta
+            .with_head_foot_of(head, Vec::new(), &source)
+            .with_preamble(preamble);
+    }
+    *comments = CommentTree::leaf(meta);
 }
 
 /// Whether `expr` is nothing but plain `=` assignments run at the document root: assignments
@@ -21173,18 +21309,8 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
             }
         }
         if nav_tail.is_none() {
-            if unwrap_bare_scalars && !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_))
-            {
-                let head = comments.meta().head_comment().to_vec();
-                let source = comments.meta().clone();
-                let preamble = comments.meta().preamble().map(str::to_string);
-                let spelling = comments.meta().spelling().map(str::to_string);
-                comments = CommentTree::leaf(
-                    NodeMeta::from_comment_and_style(comments.own().map(str::to_string), "")
-                        .with_spelling(spelling)
-                        .with_head_foot_of(head, Vec::new(), &source)
-                        .with_preamble(preamble),
-                );
+            if unwrap_bare_scalars {
+                unwrap_bare_scalar_tree(&value, &mut comments, true);
             }
             finalize_doc(&mut value, &mut comments);
         }
@@ -21221,12 +21347,8 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
             if matches!(steps.last(), Some(TreeStep::Key(_))) {
                 *sub.meta_mut() = sub.meta().with_head_foot(Vec::new(), Vec::new());
             }
-            if unwrap_bare_scalars && !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                let spelling = sub.meta().spelling().map(str::to_string);
-                sub = CommentTree::leaf(
-                    NodeMeta::from_comment_and_style(sub.own().map(str::to_string), "")
-                        .with_spelling(spelling),
-                );
+            if unwrap_bare_scalars {
+                unwrap_bare_scalar_tree(&nv, &mut sub, false);
             }
             finalize_doc(&mut nv, &mut sub);
             out.push((nv, sub));
@@ -21748,12 +21870,8 @@ fn evaluate_leading_seq_then_reshape<W: AsRef<[u64]> + Clone>(
     let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     let check_anchors = flags.need_comments && cursor.index().has_aliases();
     for (value, comments) in &mut docs {
-        if unwrap_bare_scalars && !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-            let spelling = comments.meta().spelling().map(str::to_string);
-            *comments = CommentTree::leaf(
-                NodeMeta::from_comment_and_style(comments.own().map(str::to_string), "")
-                    .with_spelling(spelling),
-            );
+        if unwrap_bare_scalars {
+            unwrap_bare_scalar_tree(value, comments, false);
         }
         if flags.need_comments && places_held_comments {
             defer_held_line_comments(value, comments, flags.strip_style);
@@ -22502,13 +22620,11 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             if matches!(steps.last(), Some(TreeStep::Key(_))) {
                 *sub.meta_mut() = sub.meta().with_head_foot(Vec::new(), Vec::new());
             }
-            // A navigated-away scalar keeps only its own trailing comment (#852): no style, no
-            // anchor, and none of the standalone head/foot comments around it.
-            if !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                sub = CommentTree::leaf(NodeMeta::from_comment_and_style(
-                    sub.own().map(str::to_string),
-                    "",
-                ));
+            // A navigated-away scalar keeps only its own trailing comment (#852) and validated
+            // spelling (#8770): no style, no anchor, and none of the standalone head/foot comments
+            // around it when `--unwrapScalar=true`.
+            if !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst) {
+                unwrap_bare_scalar_tree(&nv, &mut sub, false);
             }
             defer_held_line_comments(&nv, &mut sub, strip_style);
             if has_aliases {
@@ -23808,22 +23924,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     if let Ok(docs) = &mut docs {
         for (value, comments) in docs.iter_mut() {
-            if unwrap_bare_scalars && !matches!(value, OwnedValue::Object(_) | OwnedValue::Array(_))
-            {
-                let head = comments.meta().head_comment().to_vec();
-                let source = comments.meta().clone();
-                // The first document's `---` marker survives too (#4086).
-                let preamble = comments.meta().preamble().map(str::to_string);
-                // The text the scalar was written with (`~`, `True`, `0x1F`, or nothing for
-                // an empty value, #3028) is part of the node, not its style: yq prints it
-                // back for a bare result too (`.a` on `a:` is an empty line, #2875).
-                let spelling = comments.meta().spelling().map(str::to_string);
-                *comments = CommentTree::leaf(
-                    NodeMeta::from_comment_and_style(comments.own().map(str::to_string), "")
-                        .with_spelling(spelling)
-                        .with_head_foot_of(head, Vec::new(), &source)
-                        .with_preamble(preamble),
-                );
+            if unwrap_bare_scalars {
+                unwrap_bare_scalar_tree(value, comments, true);
             }
         }
     }
@@ -24304,12 +24406,17 @@ fn strip_presentation_style_at_depth(
                     "flow"
                 }
                 OwnedValue::Array(items) if items.is_empty() && tree.style() == "flow" => "flow",
+                _ if tree.style() == VALUE_STYLE_UNWRAPPED_TAGGED => VALUE_STYLE_UNWRAPPED_TAGGED,
                 _ => "",
             };
-            CommentTree::leaf(strip_core_tag(
-                meta.with_style(style).forgetting_alias_flow(),
-                None,
-            ))
+            let keeps_tagged_spelling = tagged_spelling(tree.meta(), value)
+                .is_some_and(|spelling| !spelling_names_value(spelling, value));
+            let next = meta.with_style(style).forgetting_alias_flow();
+            CommentTree::leaf(if keeps_tagged_spelling {
+                next
+            } else {
+                strip_core_tag(next, None)
+            })
         }
         CommentTree::Array(meta, items) => {
             let elements = match value {
@@ -24638,6 +24745,10 @@ fn write_result<W: Write>(
             WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst),
         ) {
             s.as_str().to_owned()
+        } else if !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst)
+            && comments.style() == VALUE_STYLE_UNWRAPPED_TAGGED
+        {
+            comments.meta().spelling().unwrap_or_default().to_string()
         } else {
             // A root anchor is written only for a container, matching
             // `YamlCursor::write_leading_anchor` in `light.rs` — real yq
@@ -34870,7 +34981,14 @@ mod tests {
         let pristine = [OwnedValue::Int(1), OwnedValue::Int(2), OwnedValue::Int(3)];
         let result = [OwnedValue::Int(2), OwnedValue::Int(3), OwnedValue::Int(9)];
         let steps = [PathStep::Index(0)];
-        let targets = [(&steps[..], WriteKind::Del, false, false, false, 0)];
+        let targets = [(
+            &steps[..],
+            WriteKind::Del,
+            false,
+            false,
+            ArrayWriteShape::None,
+            0,
+        )];
         assert_eq!(
             array_sources(&pristine, &result, &targets),
             vec![Some(0), Some(1), Some(2)]
