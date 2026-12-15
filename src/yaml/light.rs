@@ -12918,6 +12918,31 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for YamlFields<'a, W> {
         matches!(self.inner, FieldsInner::Merged { .. })
     }
 
+    #[inline]
+    fn has_resolvable_merge_key(&self) -> bool {
+        if merge_anchor_to_spec() {
+            return false;
+        }
+        let FieldsInner::Merged { entries, index, .. } = &self.inner else {
+            return false;
+        };
+        let mut last_is_merge = false;
+        let mut seen_double_lt = false;
+        for &(key_cursor, value_cursor) in &entries[*index..] {
+            let key_value = key_cursor.value();
+            let (name, is_fallback) = key_value.key_string_kind();
+            if !is_fallback && name.as_ref() == "<<" {
+                if seen_double_lt {
+                    // Repeated `"<<"` produces shadows, which `splice_merge` never splices.
+                    return false;
+                }
+                seen_double_lt = true;
+                last_is_merge = is_resolvable_merge(key_cursor, value_cursor);
+            }
+        }
+        last_is_merge
+    }
+
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)> {
         let (field, rest) = YamlFields::uncons(self)?;
         Some((

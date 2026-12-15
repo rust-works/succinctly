@@ -6,7 +6,7 @@
 
 use super::{
     collect_write_targets, is_closed_literal, reconcile_presentation, CommentTree, Expr, IndexMap,
-    KeyCounts, NodeMeta, NumberRepr, OwnedValue, ResultWithComments,
+    KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
 };
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
@@ -2371,16 +2371,36 @@ fn trace_at_depth(
                 let mut values = IndexMap::new();
                 let mut fields = IndexMap::new();
                 let mut keys = IndexMap::new();
+                let mut merge_preserved = false;
                 for (key, item) in members {
-                    let (v, t) = next(f, &(item.clone(), tree.field(key).clone()))?;
+                    let (v, mut t) = next(f, &(item.clone(), tree.field(key).clone()))?;
+                    let is_copied_merge = key == "<<" && members.has_copied_merge();
+                    let merge_replaced = is_copied_merge && !f.is_pure_identity();
+                    if is_copied_merge && !merge_replaced {
+                        merge_preserved = true;
+                    }
+                    if merge_replaced && matches!(t.meta().anchor, Some(AnchorMark::Aliases(_))) {
+                        t.meta_mut().anchor = None;
+                    }
                     values.insert(key.to_owned(), v);
                     fields.insert(key.to_owned(), t);
                     if let Some(meta) = tree.key_meta(key) {
-                        keys.insert(key.to_owned(), meta.clone());
+                        let kept = if merge_replaced {
+                            meta.without_plain_merge()
+                        } else {
+                            Some(meta.clone())
+                        };
+                        if let Some(kept) = kept {
+                            keys.insert(key.to_owned(), kept);
+                        }
                     }
                 }
+                let mut out: ObjectMap = values.into();
+                if merge_preserved && out.contains_key("<<") {
+                    out.set_copied_merge(true);
+                }
                 Some((
-                    OwnedValue::Object(values.into()),
+                    OwnedValue::Object(out),
                     CommentTree::object(tree.meta().clone(), fields, keys),
                 ))
             }
@@ -2918,8 +2938,12 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
                     key_metas.insert(key.to_owned(), meta.clone());
                 }
             }
+            let mut out: ObjectMap = picked.into();
+            if members.has_copied_merge() && out.contains_key("<<") {
+                out.set_copied_merge(true);
+            }
             Some((
-                OwnedValue::Object(picked.into()),
+                OwnedValue::Object(out),
                 CommentTree::object(tree.meta().clone(), fields, key_metas),
             ))
         }
@@ -2990,8 +3014,12 @@ fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
                     key_metas.insert(key.to_owned(), meta.clone());
                 }
             }
+            let mut out: ObjectMap = kept.into();
+            if members.has_copied_merge() && out.contains_key("<<") {
+                out.set_copied_merge(true);
+            }
             Some((
-                OwnedValue::Object(kept.into()),
+                OwnedValue::Object(out),
                 CommentTree::object(tree.meta().clone(), fields, key_metas),
             ))
         }
@@ -3237,6 +3265,12 @@ fn merge_tree(
         for (key, value) in out {
             let lvalue = l.get(key);
             let rvalue = r.get(key);
+            // #8766: when `+` or `*` overwrites or deep-merges a copied YAML merge `"<<"` with
+            // a non-merge literal (`!out.has_copied_merge()`), drop the stale plain-merge key
+            // style/tag and alias mark so YAML output quotes `"<<":` instead of splicing it.
+            let merge_dropped = key == "<<"
+                && !out.has_copied_merge()
+                && (l.has_copied_merge() || r.has_copied_merge());
             let child = match (lvalue, rvalue) {
                 (Some(lvalue), Some(rvalue)) if deep => merge_tree(
                     &(lvalue.clone(), lt.field(key).clone()),
@@ -3264,11 +3298,14 @@ fn merge_tree(
             };
             // A right value that replaces the left one, or a merge of the two, leaves the left key's
             // head and foot comments and the value's line comment where the right ones are empty.
-            let child = if deep && !flags.only_new && lvalue.is_some() && rvalue.is_some() {
+            let mut child = if deep && !flags.only_new && lvalue.is_some() && rvalue.is_some() {
                 with_assigned_comments(child, lt.field(key).meta(), rt.field(key).meta())
             } else {
                 child
             };
+            if merge_dropped && matches!(child.meta().anchor, Some(AnchorMark::Aliases(_))) {
+                child.meta_mut().anchor = None;
+            }
             fields.insert(key.to_owned(), child);
             let key_tree = if lvalue.is_some() { lt } else { rt };
             // The key's own line comment: the right one's replaces the left's in a `*`, and the left
@@ -3278,12 +3315,23 @@ fn merge_tree(
                 (false, true) => lt.key_comment(key),
                 _ => key_tree.key_comment(key),
             };
+            let key_style = if merge_dropped && key_tree.key_style(key) == KEY_STYLE_PLAIN_MERGE {
+                ""
+            } else {
+                key_tree.key_style(key)
+            };
+            let key_tag = key_tree
+                .key_tag(key)
+                .filter(|tag| {
+                    !(merge_dropped && (*tag == "!!merge" || *tag == "tag:yaml.org,2002:merge"))
+                })
+                .map(str::to_string);
             if let Some(meta) = KeyMeta::with_shadows(
                 key_comment.map(str::to_string),
                 false,
-                key_tree.key_style(key),
+                key_style,
                 key_tree.key_anchor(key).map(str::to_string),
-                key_tree.key_tag(key).map(str::to_string),
+                key_tag,
                 key_tree.key_alias(key).map(str::to_string),
                 // #6335: the key's earlier entries are the ones the merge left where they were.
                 key_tree

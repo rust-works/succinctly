@@ -132,6 +132,10 @@ pub struct JsonIndex<W = Vec<u64>> {
     ///
     /// Left out of `Debug`, like `seq_hint`: whether a query has run yet is not part of the index.
     jq_depth_fault: OnceCell<Option<(Box<str>, usize)>>,
+    /// Sorted byte offsets of `{` containers in reindex-bridge text whose source `ObjectMap`
+    /// carried `copied_merge == true` (#8766). Empty (zero allocation) for every non-bridge index
+    /// and every bridge index with no copied merge, and left out of `Debug`.
+    copied_merges: Box<[usize]>,
 }
 
 impl<W: core::fmt::Debug> core::fmt::Debug for JsonIndex<W> {
@@ -491,6 +495,7 @@ impl JsonIndex<Vec<u64>> {
                 bridge_tokens: false,
                 words_per_one_fp: 0,
                 jq_depth_fault: OnceCell::new(),
+                copied_merges: Box::default(),
             };
         }
 
@@ -507,6 +512,7 @@ impl JsonIndex<Vec<u64>> {
             bridge_tokens: false,
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
+            copied_merges: Box::default(),
         }
     }
 
@@ -592,6 +598,15 @@ impl JsonIndex<Vec<u64>> {
             bridge_tokens: true,
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
+            copied_merges: Box::default(),
+        }
+    }
+
+    /// Record sorted `{` byte offsets whose source `ObjectMap` carried `copied_merge == true`
+    /// across the JSON re-index bridge (#8766).
+    pub(crate) fn set_copied_merges(&mut self, offsets: Vec<usize>) {
+        if !offsets.is_empty() {
+            self.copied_merges = offsets.into_boxed_slice();
         }
     }
 
@@ -652,7 +667,15 @@ impl<W: AsRef<[u64]>> JsonIndex<W> {
             bridge_tokens: false,
             words_per_one_fp,
             jq_depth_fault: OnceCell::new(),
+            copied_merges: Box::default(),
         }
+    }
+
+    /// Whether the `{` at byte `offset` in this reindex-bridge index came from an `ObjectMap`
+    /// with `copied_merge == true` (#8766).
+    #[inline]
+    pub(crate) fn has_copied_merge_at(&self, offset: usize) -> bool {
+        !self.copied_merges.is_empty() && self.copied_merges.binary_search(&offset).is_ok()
     }
 
     /// Get a reference to the interest bits words.
@@ -6851,6 +6874,19 @@ fn lenient_number_literal<'a>(n: &JsonNumber<'a>) -> Option<Cow<'a, str>> {
 impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for JsonFields<'a, W> {
     type Value = StandardJson<'a, W>;
     type Cursor = JsonCursor<'a, W>;
+
+    #[inline]
+    fn has_resolvable_merge_key(&self) -> bool {
+        let Some(slot) = &self.slot else {
+            return false;
+        };
+        if slot.index.copied_merges.is_empty() {
+            return false;
+        }
+        self.whole_container_cursor()
+            .and_then(|c| c.text_position())
+            .is_some_and(|offset| slot.index.has_copied_merge_at(offset))
+    }
 
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)> {
         let (field, rest) = JsonFields::uncons(self)?;

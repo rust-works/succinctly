@@ -6962,9 +6962,36 @@ impl OwnedValue {
     /// pre-flight walk.
     pub fn to_json_for_reindex<S: EvalSemantics>(&self) -> Result<String, EvalError> {
         let mut out = String::new();
-        self.write_json_for_reindex::<S>(&mut out, 0, &mut ReindexBudget::unlimited())
-            .map_err(WriteHalt::into_error)?;
+        let mut copied_merges = Vec::new();
+        self.write_json_for_reindex::<S, false>(
+            &mut out,
+            0,
+            &mut ReindexBudget::unlimited(),
+            &mut copied_merges,
+        )
+        .map_err(WriteHalt::into_error)?;
         Ok(out)
+    }
+
+    /// [`to_json_for_reindex`](Self::to_json_for_reindex) plus the sorted byte offsets of every
+    /// `{` whose source [`ObjectMap`] carried `copied_merge == true` (#8766).
+    ///
+    /// When `FORCE_TRACK` is `false`, tracking is compile-time gated on `S::TAG == EvalTag::Yq` so
+    /// `jq` mode pays zero overhead; `reindexed_without_provenance` sets `FORCE_TRACK = true`
+    /// because `yq_runner` invokes it with `S = JqSemantics`.
+    fn to_json_for_reindex_with_merges<S: EvalSemantics, const FORCE_TRACK: bool>(
+        &self,
+    ) -> Result<(String, Vec<usize>), EvalError> {
+        let mut out = String::new();
+        let mut copied_merges = Vec::new();
+        self.write_json_for_reindex::<S, FORCE_TRACK>(
+            &mut out,
+            0,
+            &mut ReindexBudget::unlimited(),
+            &mut copied_merges,
+        )
+        .map_err(WriteHalt::into_error)?;
+        Ok((out, copied_merges))
     }
 
     /// [`to_json_for_reindex`](Self::to_json_for_reindex) within `budget` (#7946): `Ok(None)`
@@ -6973,10 +7000,11 @@ impl OwnedValue {
     fn to_json_for_reindex_within<S: EvalSemantics>(
         &self,
         budget: &mut ReindexBudget<'_>,
-    ) -> Result<Option<String>, EvalError> {
+    ) -> Result<Option<(String, Vec<usize>)>, EvalError> {
         let mut out = String::new();
-        match self.write_json_for_reindex::<S>(&mut out, 0, budget) {
-            Ok(()) => Ok(Some(out)),
+        let mut copied_merges = Vec::new();
+        match self.write_json_for_reindex::<S, false>(&mut out, 0, budget, &mut copied_merges) {
+            Ok(()) => Ok(Some((out, copied_merges))),
             Err(WriteHalt::Budget) => Ok(None),
             Err(WriteHalt::Error(error)) => Err(error),
         }
@@ -6994,11 +7022,12 @@ impl OwnedValue {
     ///
     /// `budget` is asked at each container once the text is longer than its limit (#7946);
     /// below it the cost is that one compare.
-    fn write_json_for_reindex<S: EvalSemantics>(
+    fn write_json_for_reindex<S: EvalSemantics, const FORCE_TRACK: bool>(
         &self,
         out: &mut String,
         depth: usize,
         budget: &mut ReindexBudget<'_>,
+        copied_merges: &mut Vec<usize>,
     ) -> Result<(), WriteHalt> {
         use core::fmt::Write;
         check_value_tree_depth(depth)?;
@@ -7085,13 +7114,21 @@ impl OwnedValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    v.write_json_for_reindex::<S>(out, depth + 1, budget)?;
+                    v.write_json_for_reindex::<S, FORCE_TRACK>(
+                        out,
+                        depth + 1,
+                        budget,
+                        copied_merges,
+                    )?;
                 }
                 out.push(']');
             }
             Self::Object(obj) => {
                 if out.len() > budget.limit {
                     budget.passed(out.len())?;
+                }
+                if (S::TAG == EvalTag::Yq || FORCE_TRACK) && obj.has_copied_merge() {
+                    copied_merges.push(out.len());
                 }
                 out.push('{');
                 for (i, (k, v)) in obj.occurrences().enumerate() {
@@ -7101,7 +7138,12 @@ impl OwnedValue {
                     out.push('"');
                     let _ = write_json_body_jq(out, k);
                     out.push_str("\":");
-                    v.write_json_for_reindex::<S>(out, depth + 1, budget)?;
+                    v.write_json_for_reindex::<S, FORCE_TRACK>(
+                        out,
+                        depth + 1,
+                        budget,
+                        copied_merges,
+                    )?;
                 }
                 out.push('}');
             }
@@ -7225,10 +7267,12 @@ impl OwnedValue {
                 reindex_count::bump_container();
             }
         }
+        let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, false>()?;
         ReindexedDoc::new(
-            self.to_json_for_reindex::<S>()?,
+            text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
+            copied_merges,
         )
     }
 
@@ -7248,13 +7292,14 @@ impl OwnedValue {
                 reindex_count::bump_container();
             }
         }
-        let Some(text) = self.to_json_for_reindex_within::<S>(budget)? else {
+        let Some((text, copied_merges)) = self.to_json_for_reindex_within::<S>(budget)? else {
             return Ok(None);
         };
         ReindexedDoc::new(
             text,
             S::REINDEX_BRIDGE_KEEPS_IDENTITY.then_some(self),
             self.is_scalar_root(),
+            copied_merges,
         )
         .map(Some)
     }
@@ -7527,11 +7572,8 @@ impl OwnedValue {
     ) -> Result<ReindexedDoc, EvalError> {
         #[cfg(test)]
         reindex_count::bump();
-        let mut doc = ReindexedDoc::new(
-            self.to_json_for_reindex::<S>()?,
-            None,
-            self.is_scalar_root(),
-        )?;
+        let (text, copied_merges) = self.to_json_for_reindex_with_merges::<S, true>()?;
+        let mut doc = ReindexedDoc::new(text, None, self.is_scalar_root(), copied_merges)?;
         if matches!(self, Self::String(_)) {
             doc.root_string = Some(self.clone());
         }
@@ -7544,7 +7586,12 @@ impl OwnedValue {
     pub fn try_input_bridge_doc(&self) -> Result<ReindexedDoc, EvalError> {
         #[cfg(test)]
         reindex_count::bump();
-        ReindexedDoc::new(self.to_json_input_bridge(), None, self.is_scalar_root())
+        ReindexedDoc::new(
+            self.to_json_input_bridge(),
+            None,
+            self.is_scalar_root(),
+            Vec::new(),
+        )
     }
 
     /// [`to_json_input_bridge`](Self::to_json_input_bridge)'s text, indexed
@@ -7561,8 +7608,13 @@ impl OwnedValue {
     pub fn input_bridge_doc(&self) -> ReindexedDoc {
         #[cfg(test)]
         reindex_count::bump();
-        ReindexedDoc::new(self.to_json_input_bridge(), None, self.is_scalar_root())
-            .unwrap_or_else(|error| panic!("{}", error.message))
+        ReindexedDoc::new(
+            self.to_json_input_bridge(),
+            None,
+            self.is_scalar_root(),
+            Vec::new(),
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message))
     }
 
     /// Whether the bridge writes this value as one scalar token (#4154): every
@@ -7570,6 +7622,117 @@ impl OwnedValue {
     fn is_scalar_root(&self) -> bool {
         !matches!(self, Self::Array(_) | Self::Object(_))
     }
+
+    /// Whether any mapping in `self` carries an unresolved copied YAML merge key (`<<`, #8766).
+    #[doc(hidden)]
+    pub fn has_any_copied_merge(&self) -> bool {
+        self.has_any_copied_merge_at_depth(0)
+    }
+
+    fn has_any_copied_merge_at_depth(&self, depth: usize) -> bool {
+        if depth >= MAX_VALUE_TREE_DEPTH {
+            return false;
+        }
+        match self {
+            Self::Object(map) => {
+                map.has_copied_merge()
+                    || map
+                        .values()
+                        .any(|v| v.has_any_copied_merge_at_depth(depth + 1))
+            }
+            Self::Array(items) => items
+                .iter()
+                .any(|item| item.has_any_copied_merge_at_depth(depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// Replace every mapping's copied YAML merge key (`<<`) with the members it names, deepest
+    /// first, so YAML output without a `CommentTree` reads back whole (#8502, #8766).
+    #[doc(hidden)]
+    pub fn splice_copied_merges(&mut self) {
+        self.splice_copied_merges_at_depth(0);
+    }
+
+    fn splice_copied_merges_at_depth(&mut self, depth: usize) {
+        if depth >= MAX_VALUE_TREE_DEPTH {
+            return;
+        }
+        match self {
+            Self::Array(items) => {
+                if items
+                    .iter()
+                    .any(|item| item.has_any_copied_merge_at_depth(depth + 1))
+                {
+                    for item in items.iter_mut() {
+                        if item.has_any_copied_merge_at_depth(depth + 1) {
+                            item.splice_copied_merges_at_depth(depth + 1);
+                        }
+                    }
+                }
+            }
+            Self::Object(map) => {
+                if map
+                    .values()
+                    .any(|v| v.has_any_copied_merge_at_depth(depth + 1))
+                {
+                    for (_, v) in map.iter_mut() {
+                        if v.has_any_copied_merge_at_depth(depth + 1) {
+                            v.splice_copied_merges_at_depth(depth + 1);
+                        }
+                    }
+                }
+                if !map.has_copied_merge() || map.has_shadows() {
+                    return;
+                }
+                splice_copied_merge_object(map);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Replace `map`'s copied `"<<"` merge entry with the members of the mapping(s) it names,
+/// keeping any key `map` already holds beside `<<` and letting earlier-listed sequence sources
+/// win (#8502, #8766).
+fn splice_copied_merge_object(map: &mut ObjectMap) {
+    let Some(merge) = map.get("<<").cloned() else {
+        map.clear_copied_merge();
+        return;
+    };
+    let sources: Vec<&ObjectMap> = match &merge {
+        OwnedValue::Object(source) => alloc::vec![source],
+        OwnedValue::Array(items) => {
+            let sources: Option<Vec<&ObjectMap>> = items
+                .iter()
+                .rev()
+                .map(|item| match item {
+                    OwnedValue::Object(source) => Some(source),
+                    _ => None,
+                })
+                .collect();
+            let Some(sources) = sources else {
+                return;
+            };
+            sources
+        }
+        _ => return,
+    };
+    let mut spliced = ObjectMap::with_capacity(map.len());
+    for (key, value) in map.iter() {
+        if key != "<<" {
+            spliced.insert_shared(SharableString::from(key), value.clone());
+            continue;
+        }
+        for source in &sources {
+            for (sk, sv) in *source {
+                if sk == "<<" || !map.contains_key(sk) {
+                    spliced.insert_shared(SharableString::from(sk), sv.clone());
+                }
+            }
+        }
+    }
+    *map = spliced;
 }
 
 /// The refusal of a value or document of `len` bytes that no [`JsonIndex`](crate::json::JsonIndex)
@@ -7723,6 +7886,7 @@ impl ReindexedDoc {
         text: String,
         source: Option<&OwnedValue>,
         scalar_root: bool,
+        copied_merges: Vec<usize>,
     ) -> Result<Self, EvalError> {
         // #4154: a one-token document's index follows from its length alone,
         // so it skips the scanner and the directory build the general
@@ -7735,7 +7899,7 @@ impl ReindexedDoc {
                     .is_some_and(|b| !matches!(b, b'[' | b'{' | b' ' | b'\n' | b'\t' | b'\r')),
             "a scalar root's bridge text is one token at offset 0, got {text:?}"
         );
-        let index = if scalar_root {
+        let mut index = if scalar_root {
             crate::json::JsonIndex::build_reindex_scalar_from(text.len(), scalar_index_pool::take())
         } else if crate::json::JsonIndex::can_index(text.len()) {
             // Built in place: every text shorter than 4 GiB is held (#7537).
@@ -7744,6 +7908,7 @@ impl ReindexedDoc {
             crate::json::JsonIndex::try_build_reindex(text.as_bytes())
                 .ok_or_else(|| EvalError::resource_limit(index_ceiling_message(text.len())))?
         };
+        index.set_copied_merges(copied_merges);
         // Only a container has storage to share. The key is the text's heap
         // buffer, which -- unlike the index's own address, the
         // `document_token` -- does not move when this struct is returned by
