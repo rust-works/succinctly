@@ -15456,14 +15456,13 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
                 .filter(|at| matches!(at, Expr::Identity))
                 .count()
         };
-        let answers_root = |stages: &[&Expr]| stages.iter().all(|stage| may_answer_root(stage));
-        if roots(found) == 0 || answers_root(stages) {
+        if roots(found) == 0 || stages_may_answer_root(stages) {
             return false;
         }
         comma_alternatives(stages).map_or(true, |ways| {
             let accounted: usize = ways
                 .iter()
-                .filter(|way| answers_root(way))
+                .filter(|way| stages_may_answer_root(way))
                 .map(|way| paths_of(way).map_or(0, |found| roots(&found)))
                 .sum();
             roots(found) > accounted
@@ -15588,6 +15587,32 @@ fn may_answer_root(stage: &Expr) -> bool {
     }
 }
 
+/// Whether a sequence of stages can legitimately answer the document root (#8934): either every
+/// stage keeps the root ([`may_answer_root`]), or a stage climbs via `parent` / `parent(n)` and
+/// every stage after it keeps the root (without descending into `select` conditions, and keeping
+/// `.all(...)` over commas so [`comma_alternatives`] checks mixed branches individually).
+fn stages_may_answer_root(stages: &[&Expr]) -> bool {
+    fn stage_climbs_to_root(stage: &Expr) -> bool {
+        match strip_parens(stage) {
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
+            Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
+                stage_climbs_to_root(inner)
+            }
+            Expr::Pipe(inner) => inner.iter().enumerate().any(|(i, s)| {
+                stage_climbs_to_root(s) && inner[i + 1..].iter().all(may_answer_root)
+            }),
+            Expr::Comma(items) => !items.is_empty() && items.iter().all(stage_climbs_to_root),
+            _ => false,
+        }
+    }
+    if stages.iter().all(|stage| may_answer_root(stage)) {
+        return true;
+    }
+    stages.iter().enumerate().any(|(i, stage)| {
+        stage_climbs_to_root(stage) && stages[i + 1..].iter().all(|after| may_answer_root(after))
+    })
+}
+
 /// Whether `write` is a `del()`.
 fn is_del(write: &Expr) -> bool {
     matches!(strip_parens(write), Expr::Builtin(Builtin::Del(_)))
@@ -15626,10 +15651,28 @@ fn defs_have_effect(defs: &[&Expr]) -> bool {
 /// pass it on, a step down (`.a`, `.[0]`, `.[]`, a slice) does not, a comma can when a member can,
 /// and anything else (`first(..)`, whose yq answer differs from jq's) is taken to (#8054).
 fn may_yield_its_input(target: &Expr) -> bool {
+    fn stage_may_climb(stage: &Expr) -> bool {
+        match strip_parens(stage) {
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)) => true,
+            Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
+                stage_may_climb(inner)
+            }
+            Expr::Pipe(stages) => stages.iter().enumerate().any(|(i, s)| {
+                stage_may_climb(s) && stages[i + 1..].iter().all(may_yield_its_input)
+            }),
+            Expr::Comma(members) => members.iter().any(stage_may_climb),
+            _ => false,
+        }
+    }
     match strip_parens(target) {
         Expr::Field(_) | Expr::Index { .. } | Expr::Iterate | Expr::Slice { .. } => false,
         Expr::Optional(inner) => may_yield_its_input(inner),
-        Expr::Pipe(stages) => stages.iter().all(may_yield_its_input),
+        Expr::Pipe(stages) => {
+            stages.iter().all(may_yield_its_input)
+                || stages.iter().enumerate().any(|(i, stage)| {
+                    stage_may_climb(stage) && stages[i + 1..].iter().all(may_yield_its_input)
+                })
+        }
         Expr::Comma(members) => members.iter().any(may_yield_its_input),
         _ => true,
     }
@@ -15736,6 +15779,15 @@ fn is_pure_navigation(stage: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` is a numeric literal (with optional unary negation) for `parent(n)` (#8934).
+fn is_numeric_parent_arg(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Literal(Literal::Int(_) | Literal::Float(_) | Literal::NumberLiteral(..)) => true,
+        Expr::Negate(inner) => is_numeric_parent_arg(inner),
+        _ => false,
+    }
+}
+
 /// Whether every output of a write target is a node of the document it navigated to: `.`, `..`,
 /// keys, indexes, `.[]`, slices and `select`, through pipes, commas, `?` and parentheses (#8020).
 fn navigates_and_filters_only(target: &Expr) -> bool {
@@ -15747,7 +15799,8 @@ fn navigates_and_filters_only(target: &Expr) -> bool {
         | Expr::Iterate
         | Expr::RecursiveDescent
         | Expr::RecursiveDescentWithKeys
-        | Expr::Builtin(Builtin::Select(_)) => true,
+        | Expr::Builtin(Builtin::Select(_) | Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(n)) => is_numeric_parent_arg(n),
         // yq's `first(f)`/`last(f)` pick a child of the context (`first(.[]? | select(f))`).
         Expr::Optional(inner) | Expr::FirstExpr(inner) | Expr::LastExpr(inner) => {
             navigates_and_filters_only(inner)
