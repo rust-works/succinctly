@@ -35882,7 +35882,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             }
         }
         YqListStage::Assign => {
-            match assign_together::<S, V>(&stages[at], &context, optional, cur) {
+            match assign_together::<S, V>(&stages[at], &context, optional, cur, false) {
                 Ok(items) => items,
                 Err(flow) => return flow,
             }
@@ -36135,6 +36135,97 @@ fn eval_yq_key_context_bind<S: EvalSemantics, V: DocumentValue>(
     eval_yq_context_pipe::<S, V>(&new_stages, context, optional, cur, sink)
 }
 
+/// Re-resolve a top-level `--eval-all` plain `=` target's computed index keys over the
+/// Pass-1-vivified document list (#8466), matching yq v4.53.3's two-pass `assignUpdateOperator`
+/// while preserving ADR-0018 rule 4(b) when Pass 2 would miss a mapping key or drop a target.
+fn yq_reread_list_assign_keys<S: EvalSemantics, V: DocumentValue>(
+    stage: &Expr,
+    resolved_stage: &Expr,
+    context: &[YqContextItem<V>],
+    optional: bool,
+    cur: &YqContextCursor<'_, V::Cursor>,
+) -> Option<(Vec<YqContextItem<V>>, Expr)> {
+    let Expr::Assign { path, value } = unwrap_paren(stage) else {
+        return None;
+    };
+    if has_an_effect(path) {
+        return None;
+    }
+    let Expr::Assign {
+        path: pass1_path, ..
+    } = unwrap_paren(resolved_stage)
+    else {
+        return None;
+    };
+    let creating = Expr::Update {
+        path: Box::new((**pass1_path).clone()),
+        filter: Box::new(Expr::Identity),
+    };
+    let mut created_ctx: Vec<YqContextItem<V>> = vec_with_capacity(context.len());
+    let mut created_docs: Vec<(OwnedValue, usize)> = vec_with_capacity(context.len());
+    let mut any_changed = false;
+    for item in context {
+        // STYLE-0012: any decode failure falls back to `resolved_stage`, where `assign_together`
+        // raises it per document rather than silencing it under `?`.
+        let orig_owned = generic_item_into_owned::<_, S>(item.to_generic_item()).ok()?;
+        let pass1_count = super::eval::yq_reread_pass1_path_count::<S>(pass1_path, &orig_owned)?;
+        let alone = YqContextItem::new(
+            item.node.clone(),
+            YqContextTag {
+                together: false,
+                origin: item.tag.origin,
+                detached: item.tag.detached,
+                at_doc_root: item.tag.at_doc_root,
+            },
+        );
+        let mut out = collect_yq_context::<S, V>(
+            core::slice::from_ref(&creating),
+            core::slice::from_ref(&alone),
+            optional,
+            cur,
+        )
+        .ok()?;
+        if out.len() != 1 {
+            return None;
+        }
+        let created_item = YqContextItem::new(out.remove(0).node, item.tag);
+        // STYLE-0012: same fallback as `orig_owned` above; decode failures surface in
+        // `assign_together` per document.
+        let created_owned = generic_item_into_owned::<_, S>(created_item.to_generic_item()).ok()?;
+        if created_owned != orig_owned {
+            any_changed = true;
+        }
+        created_ctx.push(created_item);
+        created_docs.push((created_owned, pass1_count));
+    }
+    if !any_changed {
+        return None;
+    }
+    let mode = YqKeyResolveMode {
+        together: true,
+        create_missing_field: true,
+        in_del: false,
+        optional,
+    };
+    let pass2_path = resolve_yq_list_keys::<S, V>(path, &created_ctx, mode, cur).ok()?;
+    if pass2_path == **pass1_path {
+        return None;
+    }
+    if !created_docs.iter().all(|(doc, min_paths)| {
+        super::eval::yq_reread_resolved_path_reachable::<S>(&pass2_path, doc, *min_paths)
+    }) {
+        return None;
+    }
+    let pass2_stage = Expr::Assign {
+        path: Box::new(pass2_path),
+        value: value.clone(),
+    };
+    if yq_stage_needs_list_key_resolution(&pass2_stage, true) {
+        return None;
+    }
+    Some((created_ctx, pass2_stage))
+}
+
 /// Resolve computed index keys in `stages_from_at[0]` over `context` and continue the pipe (#8497).
 #[inline(never)]
 fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
@@ -36155,6 +36246,38 @@ fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
             Ok(resolved) => resolved,
             Err(flow) => return flow,
         };
+    if let Some((created_ctx, pass2_stage)) = if ctx_together {
+        yq_reread_list_assign_keys::<S, V>(stage, &resolved_stage, context, optional, cur)
+    } else {
+        None
+    } {
+        let run_ctx = if yq_index_stage_has_tracked_var_target(&pass2_stage) {
+            &created_ctx[..1]
+        } else {
+            &created_ctx
+        };
+        let out = match unwrap_paren(&pass2_stage) {
+            Expr::Assign { path, value } if assign_reads_the_list(path, value) => {
+                match assign_together::<S, V>(&pass2_stage, run_ctx, optional, cur, true) {
+                    Ok(items) => items,
+                    Err(flow) => return flow,
+                }
+            }
+            _ => {
+                let _reread_done = super::eval::yq_assign_reread_done::enter(true);
+                match collect_yq_context::<S, V>(
+                    core::slice::from_ref(&pass2_stage),
+                    run_ctx,
+                    optional,
+                    cur,
+                ) {
+                    Ok(items) => items,
+                    Err(control) => return Flow::Escaped(control),
+                }
+            }
+        };
+        return eval_yq_context_pipe::<S, V>(rest, &out, optional, cur, sink);
+    }
     // `del(...)` may keep a `(key | empty)` padding branch, so execute it per item here rather
     // than re-entering `IndexKeys`.
     if matches!(
@@ -37315,6 +37438,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
     context: &[YqContextItem<V>],
     optional: bool,
     cur: &YqContextCursor<'_, V::Cursor>,
+    reread_done: bool,
 ) -> Result<Vec<YqContextItem<V>>, Flow> {
     let (path, value, write): (Cow<'_, Expr>, &Expr, ListWrite) = match stage {
         Expr::Assign { path, value } | Expr::CompoundAssign { path, value, .. } => {
@@ -37488,6 +37612,7 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
             if !selects_nothing {
                 return None;
             }
+            let _reread_done = reread_done.then(|| super::eval::yq_assign_reread_done::enter(true));
             collect_yq_context::<S, V>(
                 core::slice::from_ref(untargeted),
                 core::slice::from_ref(&alone),
@@ -37509,12 +37634,14 @@ fn assign_together<S: EvalSemantics, V: DocumentValue>(
         let _unread = list_error
             .is_some()
             .then(super::eval::enter_unread_rhs_scope);
+        let _reread_done = reread_done.then(|| super::eval::yq_assign_reread_done::enter(true));
         let walked = collect_yq_context::<S, V>(
             core::slice::from_ref(stage),
             core::slice::from_ref(&alone),
             optional,
             cur,
         );
+        drop(_reread_done);
         drop(_unread);
         let walked = match (&outputs, &list_error) {
             (None, Some(_)) => {

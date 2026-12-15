@@ -332,9 +332,10 @@ fn a_key_reads_the_field_its_target_creates_8439() -> Result<()> {
 /// yq's `=` reads its left side a second time, read-only, over the document its first read created
 /// fields in, and writes where that read lands: a key that reads the created field's tag, type or
 /// length, or reads it with `//`, lands elsewhere (yq: `.zz[(.zz | tag)] = 1` is
-/// `zz: {"!!null": null}`, `.zz[(.zz | length)] = 1` is `zz: [null, 1]`). Here `=` writes at the key
-/// the first read found, as `|=` does in both tools: the divergence ADR-0018 permits where matching
-/// would discard a write, and a residual for the length (#8466, `docs/compliance/yq/limitations.md`).
+/// `zz: {"!!null": null}`, `.zz[(.zz | length)] = 1` is `zz: [null, 1]`). Since #8466 `=` re-reads
+/// the left side when the second pass stays reachable, matching yq's `zz: [null, 1]` for length,
+/// while the first three keep the first read's key per ADR-0018 rule 4(b) because matching yq
+/// would discard the write (`docs/compliance/yq/limitations.md`).
 #[test]
 fn an_assignment_writes_at_the_key_its_first_read_found_8439() -> Result<()> {
     check(
@@ -349,7 +350,7 @@ fn an_assignment_writes_at_the_key_its_first_read_found_8439() -> Result<()> {
                 &nested_with(",\"zz\":{\"!!null\":1}"),
             ),
             (".zz[.zz // \"d\"] = 1", &nested_with(",\"zz\":{\"d\":1}")),
-            (".zz[(.zz | length)] = 1", &nested_with(",\"zz\":[1]")),
+            (".zz[(.zz | length)] = 1", &nested_with(",\"zz\":[null,1]")),
         ],
     )
 }

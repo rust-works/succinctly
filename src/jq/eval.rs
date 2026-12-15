@@ -2053,6 +2053,62 @@ pub(crate) mod yq_pathless_noop {
     }
 }
 
+/// Suppresses `yq_assign_targets_from`'s Pass 2 re-read when `--eval-all`
+/// (`eval_yq_index_keys_stage`) has already performed Pass 1 + Pass 2 across the document list
+/// (#8466), preventing a third pass when `pass2_path` still contains an unresolved dynamic
+/// subexpression (such as inside `//`).
+#[cfg(feature = "std")]
+pub(crate) mod yq_assign_reread_done {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.with(Cell::get)
+    }
+
+    /// Restores the previous state on drop.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.with(|c| c.replace(on)))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) mod yq_assign_reread_done {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn active() -> bool {
+        ACTIVE.load(Ordering::Relaxed)
+    }
+
+    /// Restores the previous state on drop.
+    #[must_use]
+    pub(crate) struct Guard(bool);
+
+    pub(crate) fn enter(on: bool) -> Guard {
+        Guard(ACTIVE.swap(on, Ordering::Relaxed))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.store(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Whether the current evaluation is re-emitting a stage after an empty yq context (#8454).
 ///
 /// Any value produced during empty-context re-emission (e.g. `(.a | select(false) | [1]) as $v`
@@ -55056,6 +55112,7 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         pristine,
         paths,
         alt_vivify_paths,
+        plain_assign.then_some(path_expr),
         value_expr,
         scalar_slice_noop,
         keep_original,
@@ -55064,6 +55121,146 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err(EvalEscape::Error(_)) if optional => Err(QueryResult::None),
         Err(other) => Err(other.into()),
     }
+}
+
+/// Apply Pass 1 or Pass 2 auto-creation (`path |= .`) to `doc` in left-to-right key order,
+/// interleaving any `//` left-side vivification paths (#2481, #8466, #8935).
+fn vivify_yq_assign_paths<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    paths: &[Expr],
+    alt_vivify_paths: &[YqVivifyPath],
+    scalar_slice_noop: ScalarNoop,
+) -> Result<(), EvalEscape> {
+    let mut vivify_cursor = 0usize;
+    for (idx, path) in paths.iter().enumerate() {
+        while vivify_cursor < alt_vivify_paths.len()
+            && alt_vivify_paths[vivify_cursor].before_path_idx <= idx
+        {
+            update_path::<S>(
+                doc,
+                &alt_vivify_paths[vivify_cursor].path,
+                &Expr::Identity,
+                false,
+                ScalarNoop::On,
+                None,
+            )?;
+            vivify_cursor += 1;
+        }
+        update_path::<S>(doc, path, &Expr::Identity, false, scalar_slice_noop, None)?;
+    }
+    for vp in &alt_vivify_paths[vivify_cursor..] {
+        update_path::<S>(doc, &vp.path, &Expr::Identity, false, ScalarNoop::On, None)?;
+    }
+    Ok(())
+}
+
+/// Whether a resolved write path `path` still lands on a node in yq's read-only second LHS pass
+/// (`DontAutoCreate: true`, #8466): every mapping key step must already exist in `doc`, while a
+/// non-negative integer array index (or string-spelled integer key on an array) still pads an
+/// array or `null` in yq even read-only. Returns `false` when a mapping key is missing or a field
+/// step reaches `null` (where yq's second pass yields zero nodes and discards the write —
+/// ADR-0018 rule 4(b) keeps Pass 1's target instead).
+fn yq_reread_path_reachable<S: EvalSemantics>(doc: &OwnedValue, path: &Expr) -> bool {
+    fn flatten<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match expr {
+            Expr::Paren(inner) | Expr::Optional(inner) => flatten(inner, out),
+            Expr::Pipe(stages) => stages.iter().for_each(|s| flatten(s, out)),
+            Expr::Identity => {}
+            other => out.push(other),
+        }
+    }
+    fn step_array<S: EvalSemantics>(items: &[OwnedValue], idx: i64, rest: &[&Expr]) -> bool {
+        if idx >= 0 {
+            let next = usize::try_from(idx)
+                .ok()
+                .and_then(|i| items.get(i))
+                .unwrap_or(NULL_VALUE);
+            walk::<S>(next, rest)
+        } else {
+            array_slot(items.len(), idx).is_some_and(|at| walk::<S>(&items[at], rest))
+        }
+    }
+    fn walk<S: EvalSemantics>(current: &OwnedValue, steps: &[&Expr]) -> bool {
+        let Some((&step, rest)) = steps.split_first() else {
+            return true;
+        };
+        if !current.is_null() && is_yq_field_index_noop_scalar(current) {
+            return true;
+        }
+        match step {
+            Expr::Field(name) => match current {
+                OwnedValue::Object(map) => map
+                    .get(name.as_str())
+                    .is_some_and(|next| walk::<S>(next, rest)),
+                OwnedValue::Array(items) => yq_field_name_as_index::<S>(name)
+                    .is_some_and(|idx| step_array::<S>(items, idx, rest)),
+                _ => false,
+            },
+            Expr::Index { idx, key } => match current {
+                OwnedValue::Array(items) => key.is_none() && step_array::<S>(items, *idx, rest),
+                v if v.is_null() => key.is_none() && *idx >= 0 && walk::<S>(NULL_VALUE, rest),
+                OwnedValue::Object(map) => {
+                    let component = index_component_value(*idx, key.as_ref());
+                    let Some(text) = yq_scalar_text::<S>(&component) else {
+                        return false;
+                    };
+                    let key_str: &str = &text;
+                    map.get(key_str).is_some_and(|next| walk::<S>(next, rest))
+                }
+                _ => false,
+            },
+            Expr::Iterate => match current {
+                OwnedValue::Array(items) => items.iter().all(|item| walk::<S>(item, rest)),
+                OwnedValue::Object(map) => map.values().all(|item| walk::<S>(item, rest)),
+                _ => false,
+            },
+            Expr::Slice { .. } => true,
+            _ => false,
+        }
+    }
+    let mut steps = Vec::new();
+    flatten(path, &mut steps);
+    walk::<S>(doc, &steps)
+}
+
+/// Number of concrete write targets `path_expr` resolves to on `doc` during Pass 1 of a top-level
+/// `--eval-all` plain assignment (#8466), so Pass 2 can reject a shrinking target set that would
+/// silently discard part of the write (ADR-0018 rule 4(b)).
+pub(crate) fn yq_reread_pass1_path_count<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+) -> Option<usize> {
+    resolve_dynamic_indexes_with::<S>(path_expr, doc, false, YqWriteTarget::PlainAssign, None)
+        .ok()
+        .map(|paths| paths.len())
+}
+
+/// Whether `path_expr` (a Pass-2 `--eval-all` plain-assign target whose computed keys are already
+/// resolved) resolves on `doc` to at least `min_paths` non-empty targets (and any `//` left-side
+/// vivification paths) that all stay reachable in yq's read-only second LHS pass (#8466).
+pub(crate) fn yq_reread_resolved_path_reachable<S: EvalSemantics>(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+    min_paths: usize,
+) -> bool {
+    let mut alt_vivify_paths: Vec<YqVivifyPath> = Vec::new();
+    let Ok(paths) = resolve_dynamic_indexes_with::<S>(
+        path_expr,
+        doc,
+        false,
+        YqWriteTarget::PlainAssign,
+        Some(&mut alt_vivify_paths),
+    ) else {
+        return false;
+    };
+    !paths.is_empty()
+        && paths.len() >= min_paths
+        && paths
+            .iter()
+            .all(|path| yq_reread_path_reachable::<S>(doc, path))
+        && alt_vivify_paths
+            .iter()
+            .all(|vp| yq_reread_path_reachable::<S>(doc, &vp.path))
 }
 
 /// [`yq_prepare_assign_targets`] once the input is owned and the targets are
@@ -55075,6 +55272,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     pristine: OwnedValue,
     mut paths: Vec<Expr>,
     mut alt_vivify_paths: Vec<YqVivifyPath>,
+    plain_assign_path: Option<&Expr>,
     value_expr: &Expr,
     scalar_slice_noop: ScalarNoop,
     keep_original: bool,
@@ -55088,16 +55286,18 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     alias_identity::redirect_paths(&mut paths, &pristine, alias_identity::Redirect::THROUGH);
     redirect_yq_vivify_paths(&mut alt_vivify_paths, &pristine);
     // Change detection costs a second copy of the whole document, and only
-    // ever buys something for a right side that can read one. A bare
-    // literal (`.a = 5`, the overwhelmingly common shape) cannot, so it
-    // skips the copy outright and reports `created: false` -- correct by
-    // construction, since `rhs_document`'s only consumer is the right side
-    // that literal has already been proved independent of.
-    let before = (!matches!(
+    // ever buys something for a right side that can read one, or for a plain
+    // `=` with a dynamic left side that may need yq's Pass 2 re-read (#8466).
+    // A static path with a bare literal (`.a = 5`, the overwhelmingly common
+    // shape) skips the copy outright and reports `created: false`.
+    let reread_path = plain_assign_path.filter(|path_expr| {
+        S::TAG == EvalTag::Yq && !yq_assign_reread_done::active() && needs_path_prepass(path_expr)
+    });
+    let rhs_reads_doc = !matches!(
         super::eval_generic::strip_parens(value_expr),
         Expr::Literal(_)
-    ))
-    .then(|| pristine.clone());
+    );
+    let before = (rhs_reads_doc || reread_path.is_some()).then(|| pristine.clone());
     let pre_creation = alias_identity::active().then(|| pristine.clone());
     if S::TAG == EvalTag::Yq && int_mapping_keys::has_scope() {
         for vp in &alt_vivify_paths {
@@ -55107,47 +55307,70 @@ fn yq_assign_targets_from<S: EvalSemantics>(
             int_mapping_keys::note_created_int_keys(&pristine, path);
         }
     }
-    let original = (keep_original && detached_targets::may_nest(&paths)).then(|| pristine.clone());
+    let mut original =
+        (keep_original && detached_targets::may_nest(&paths)).then(|| pristine.clone());
     let pre_vivify = (!alt_vivify_paths.is_empty()).then(|| pristine.clone());
     let mut doc = pristine;
-    let mut vivify_cursor = 0usize;
-    for (idx, path) in paths.iter().enumerate() {
-        while vivify_cursor < alt_vivify_paths.len()
-            && alt_vivify_paths[vivify_cursor].before_path_idx <= idx
-        {
-            update_path::<S>(
-                &mut doc,
-                &alt_vivify_paths[vivify_cursor].path,
-                &Expr::Identity,
-                false,
-                ScalarNoop::On,
-                None,
-            )?;
-            vivify_cursor += 1;
-        }
-        update_path::<S>(
-            &mut doc,
-            path,
-            &Expr::Identity,
-            false,
-            scalar_slice_noop,
-            None,
-        )?;
-    }
-    for vp in &alt_vivify_paths[vivify_cursor..] {
-        update_path::<S>(
-            &mut doc,
-            &vp.path,
-            &Expr::Identity,
-            false,
-            ScalarNoop::On,
-            None,
-        )?;
-    }
-    let created = before.is_some_and(|before| doc != before);
+    vivify_yq_assign_paths::<S>(&mut doc, &paths, &alt_vivify_paths, scalar_slice_noop)?;
     if let Some(pre) = &pre_creation {
         alias_identity::mirror_after_write(pre, &mut doc);
     }
+    // #8466: yq's `assignUpdateOperator` (`=`) evaluates a dynamic LHS twice before running the
+    // RHS: Pass 1 auto-creates missing fields and pads arrays, then Pass 2 re-reads the LHS
+    // read-only over the mutated document (still padding integer array indices, while leaving
+    // missing mapping keys uncreated). When Pass 1 mutated `doc`, re-resolve `path_expr` against
+    // `doc` and adopt Pass 2's targets whenever all of them remain reachable in yq's read-only
+    // pass without dropping any Pass-1 target; where Pass 2 would miss a mapping key, drop a
+    // branch, or error (and yq would discard part or all of the write), keep Pass 1's targets
+    // per ADR-0018 rule 4(b).
+    if let Some(path_expr) = reread_path {
+        if before.as_ref().is_some_and(|before| doc != *before)
+            && !super::eval_generic::has_an_effect(path_expr)
+        {
+            let mut alt_vivify_paths2: Vec<YqVivifyPath> = Vec::new();
+            if let Ok(mut paths2) = resolve_dynamic_indexes_with::<S>(
+                path_expr,
+                &doc,
+                false,
+                YqWriteTarget::PlainAssign,
+                Some(&mut alt_vivify_paths2),
+            ) {
+                alias_identity::redirect_paths(
+                    &mut paths2,
+                    &doc,
+                    alias_identity::Redirect::THROUGH,
+                );
+                redirect_yq_vivify_paths(&mut alt_vivify_paths2, &doc);
+                if !paths2.is_empty()
+                    && paths2.len() >= paths.len()
+                    && paths2
+                        .iter()
+                        .all(|path| yq_reread_path_reachable::<S>(&doc, path))
+                    && alt_vivify_paths2
+                        .iter()
+                        .all(|vp| yq_reread_path_reachable::<S>(&doc, &vp.path))
+                {
+                    if paths2 != paths || !alt_vivify_paths2.is_empty() {
+                        let pre_pass2 = alias_identity::active().then(|| doc.clone());
+                        vivify_yq_assign_paths::<S>(
+                            &mut doc,
+                            &paths2,
+                            &alt_vivify_paths2,
+                            scalar_slice_noop,
+                        )?;
+                        if let Some(pre) = &pre_pass2 {
+                            alias_identity::mirror_after_write(pre, &mut doc);
+                        }
+                    }
+                    if original.is_none() && keep_original && detached_targets::may_nest(&paths2) {
+                        original.clone_from(&before);
+                    }
+                    paths = paths2;
+                }
+            }
+        }
+    }
+    let created = rhs_reads_doc && before.is_some_and(|before| doc != before);
     Ok(YqAssignTargets {
         doc,
         paths,
@@ -55195,6 +55418,7 @@ pub(crate) fn yq_assign_rhs_document<S: EvalSemantics>(
         input.clone(),
         paths,
         alt_vivify_paths,
+        plain_assign.then_some(path_expr),
         value_expr,
         ScalarNoop::from(scalar_slice_noop),
         false,
@@ -57498,7 +57722,11 @@ fn autovivify_object(root: &mut OwnedValue) {
 /// The walk follows `root` through plain `Field`/`Index` steps and stops at the first step it
 /// cannot classify from the document (a fan-out, a slice, a group, a component the document
 /// does not reach), leaving the rest as it is.
-fn yq_mapping_index_steps<S: EvalSemantics>(root: &OwnedValue, path_expr: &Expr) -> Option<Expr> {
+fn yq_mapping_index_steps<S: EvalSemantics>(
+    root: &OwnedValue,
+    path_expr: &Expr,
+    rewrite_null_float: bool,
+) -> Option<Expr> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
@@ -57537,6 +57765,14 @@ fn yq_mapping_index_steps<S: EvalSemantics>(root: &OwnedValue, path_expr: &Expr)
                 }
                 Some(OwnedValue::Array(items)) => {
                     at = array_slot(items.len(), *idx).and_then(|at| items.get(at));
+                }
+                None | Some(OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _))
+                    if rewrite_null_float && key.is_some() =>
+                {
+                    let text = yq_scalar_text::<S>(&index_component_value(*idx, key.as_ref()))
+                        .map(Cow::into_owned)?;
+                    at = None;
+                    rewritten.get_or_insert_with(|| steps.to_vec())[i] = Expr::Field(text);
                 }
                 _ => at = None,
             },
@@ -57833,8 +58069,9 @@ fn set_path<S: EvalSemantics>(
     scalar_noop: ScalarNoop,
     container_noop: bool,
 ) -> Result<(), EvalError> {
-    // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
-    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
+    // #4079: an `Index` step on a mapping (or a float `NumberKey` on `null`) is the `Field` of its
+    // text in yq.
+    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr, true) {
         return set_path::<S>(root, &rewritten, new_value, scalar_noop, container_noop);
     }
     // #8462: a slice of an alias in yq evaluates on a detached empty sequence without touching
@@ -60197,8 +60434,9 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
 ) -> Result<UpdateStep, EvalEscape> {
     // An update's filter is a write's right side (#8096).
     let _write_rhs = yq_write_rhs::enter();
-    // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
-    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
+    // #4079: an `Index` step on a mapping (or a float `NumberKey` on `null`) is the `Field` of its
+    // text in yq.
+    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr, true) {
         return update_path_with_deletes_step::<S>(
             root,
             &rewritten,
@@ -95710,9 +95948,14 @@ fn drive_index_key<S: EvalSemantics>(
     trackable: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the context
-    // the target's read adds its field to ([`super::eval_generic::yq_key_read`]).
-    let read = super::eval_generic::yq_owned_key_read::<S>(target, key, value);
+    // #8439, #8466: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the
+    // context the target's read adds its field/elements to ([`super::eval_generic::yq_key_read`]
+    // and [`yq_chained_target_key_context`]).
+    let read = match super::eval_generic::yq_owned_key_read::<S>(target, key, value) {
+        YqKeyRead::AsIs => yq_chained_target_key_context::<S>(target, key, value)
+            .map_or(YqKeyRead::AsIs, YqKeyRead::Created),
+        other => other,
+    };
     each_yq_index_key::<S, _, _>(sink, |sink| match &read {
         YqKeyRead::AsIs => {
             eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
@@ -95728,6 +95971,57 @@ fn drive_index_key<S: EvalSemantics>(
             super::eval_generic::yq_each_created_key::<S>(key, context, sink)
         }
     })
+}
+
+/// When `target` in yq `E[K]` is a chained field-headed path (`.zz[0]`, `.zz[(.zz | length)]`)
+/// rather than a bare `Expr::Field`, yq still evaluates `target` (creating missing fields and
+/// padding arrays on `value`) before evaluating `key` read-only (#8466). Returns the mutated
+/// context when `key` may observe the head field and vivifying `target` changes `value`.
+fn yq_chained_target_key_context<S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: &OwnedValue,
+) -> Option<OwnedValue> {
+    fn head_field(expr: &Expr) -> Option<&str> {
+        match unwrap_paren(expr) {
+            Expr::Optional(inner) => head_field(inner),
+            Expr::Pipe(stages) => stages.first().and_then(head_field),
+            Expr::IndexExpr { target, .. } => head_field(target),
+            Expr::Field(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+    if S::TAG != EvalTag::Yq || super::eval_generic::has_an_effect(target) {
+        return None;
+    }
+    // Bare `Expr::Field` (and `Optional(Field)`) is already handled by `yq_owned_key_read`.
+    let is_bare_field = match unwrap_paren(target) {
+        Expr::Field(_) => true,
+        Expr::Optional(inner) => matches!(unwrap_paren(inner), Expr::Field(_)),
+        _ => false,
+    };
+    if is_bare_field {
+        return None;
+    }
+    let name = head_field(target)?;
+    if !super::eval_generic::yq_key_may_see(key, name) {
+        return None;
+    }
+    if !matches!(
+        value,
+        OwnedValue::Object(_) | OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)
+    ) {
+        return None;
+    }
+    let paths =
+        resolve_dynamic_indexes_with::<S>(target, value, false, YqWriteTarget::Update, None)
+            .ok()?;
+    if paths.is_empty() {
+        return None;
+    }
+    let mut created = value.clone();
+    vivify_yq_assign_paths::<S>(&mut created, &paths, &[], ScalarNoop::On).ok()?;
+    (created != *value).then_some(created)
 }
 
 /// A [`drive_index_key`] generator's own trailing escape, if it ended in one.
@@ -128486,7 +128780,7 @@ fn delete_at_path_tracked(
     // #4404, #8726: read each step according to the container it lands on; int-keyed mapping
     // entries (`tag != !!str` and parseable as `i64`) are skipped via `int_mapping_keys`.
     if yq_mode {
-        if let Some(rewritten) = yq_mapping_index_steps::<YqSemantics>(root, path_expr) {
+        if let Some(rewritten) = yq_mapping_index_steps::<YqSemantics>(root, path_expr, false) {
             return delete_at_path_tracked(
                 root, &rewritten, optional, yq_mode, real_slot, cur_path,
             );
