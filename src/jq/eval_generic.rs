@@ -33110,6 +33110,24 @@ impl<V: DocumentValue> YqContextItem<V> {
         }
     }
 
+    /// Live document cursor for this context entry when it is not shadowed by a slice ancestor or
+    /// overriding anchor path (#4712, #8944).
+    fn unshadowed_cursor<S: EvalSemantics>(&self) -> Option<V::Cursor> {
+        match &self.node {
+            YqContextNode::Cursor(c) => Some(*c),
+            YqContextNode::Positioned(pos)
+                if !path_context_at_slice_member::<S, V>(pos)
+                    && !pos.trail_overrides_cursor_path =>
+            {
+                match pos.node {
+                    PathNode::At(c) => Some(c),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Hand this context entry back to the ordinary item-driven evaluator.
     /// Takes `&self` because one entry is fed to *every* branch of a union.
     fn to_generic_item(&self) -> GenericItem<V> {
@@ -33494,6 +33512,12 @@ fn run_yq_stages_bare<S: EvalSemantics, V: DocumentValue>(
     }
     if let YqContextNode::OwnedWithId(pair) = &item.node {
         return run_yq_stages_owned_with_id::<S, V>(rest, &pair.0, &pair.1, optional, sink);
+    }
+    if let YqContextNode::Owned(value) = &item.node {
+        let mut id = OwnedIdentity::unplaced();
+        id.origin_detached = item.tag.detached;
+        id.origin_at_root = item.tag.at_doc_root;
+        return run_yq_stages_owned_with_id::<S, V>(rest, value, &id, optional, sink);
     }
     continue_pipe_element_generic::<S, V>(item.to_generic_item(), rest, None, optional, sink)
 }
@@ -34042,10 +34066,12 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     .rposition(|stage| !yq_stage_steps_position(stage))
                     .map_or(0, |idx| idx + 1);
                 let tail = &stages[tail_start..];
-                let defer_to_owned_with_id = has_owned_with_id
-                    && tail_start == 0
-                    && cur.track_pos
-                    && owned_identity_pipe_supported(tail);
+                let defer_to_owned_with_id = cur.track_pos
+                    && ((has_owned_with_id
+                        && tail_start == 0
+                        && owned_identity_pipe_supported(tail))
+                        || (tail_start > 0
+                            && yq_leaving_cursor_split::<S, V>(stages, inputs).is_some()));
                 if !tail.is_empty()
                     && (tail.iter().any(stage_builds_a_slice)
                         || (!defer_to_owned_with_id
@@ -34184,27 +34210,10 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     keep_positions,
                 );
             }
-            if let Some(leave_at) = (keep_positions != KeepPositions::None
-                && inputs
-                    .iter()
-                    .any(|item| matches!(item.node, YqContextNode::Cursor(_))))
-            .then(|| {
-                stages.iter().position(|stage| {
-                    !path_context_is_navigational(stage)
-                        && !path_context_stage_preserves_node(stage)
-                })
-            })
-            .flatten()
-            .filter(|&at| {
-                !stages[..at].iter().any(stage_builds_a_slice)
-                    && !needs_path_context(&stages[at])
-                    && !matches!(
-                        owned_identity_rule(&stages[at]),
-                        Some(OwnedIdentityRule::Detaches)
-                    )
-                    && owned_identity_leaving_stage_supported(&stages[at])
-                    && owned_identity_pipe_supported(&stages[at + 1..])
-            }) {
+            if let Some(leave_at) = (keep_positions != KeepPositions::None)
+                .then(|| yq_leaving_cursor_split::<S, V>(stages, inputs))
+                .flatten()
+            {
                 return collect_yq_context_leaving_cursor::<S, V>(
                     stages,
                     leave_at,
@@ -34420,6 +34429,36 @@ fn collect_yq_context_owned_with_id<S: EvalSemantics, V: DocumentValue>(
     Ok(out)
 }
 
+/// Split index of the first cursor-leaving stage in `stages` that can transition through
+/// [`collect_yq_context_leaving_cursor`] without losing slice/absent or path-reading context
+/// (#4712, #8944).
+fn yq_leaving_cursor_split<S: EvalSemantics, V: DocumentValue>(
+    stages: &[Expr],
+    inputs: &[YqContextItem<V>],
+) -> Option<usize> {
+    if !inputs
+        .iter()
+        .any(|item| item.unshadowed_cursor::<S>().is_some())
+    {
+        return None;
+    }
+    stages
+        .iter()
+        .position(|stage| {
+            !path_context_is_navigational(stage) && !path_context_stage_preserves_node(stage)
+        })
+        .filter(|&at| {
+            !stages[..at].iter().any(stage_builds_a_slice)
+                && !needs_path_context(&stages[at])
+                && !matches!(
+                    owned_identity_rule(&stages[at]),
+                    Some(OwnedIdentityRule::Detaches)
+                )
+                && owned_identity_leaving_stage_supported(&stages[at])
+                && owned_identity_pipe_supported(&stages[at + 1..])
+        })
+}
+
 /// Evaluate non-list `stages` over `inputs` containing live cursors when `stages[leave_at]` leaves
 /// the cursor domain and `stages[leave_at + 1..]` is supported by the owned identity pipe (#4712):
 /// runs leading cursor-preserving stages normally, transitions each cursor through
@@ -34451,20 +34490,7 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     let leaving_preserves = yq_stage_preserves_node(leaving);
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     for item in mid.iter() {
-        let live_cursor = match &item.node {
-            YqContextNode::Cursor(c) => Some(*c),
-            YqContextNode::Positioned(pos)
-                if !path_context_at_slice_member::<S, V>(pos)
-                    && !pos.trail_overrides_cursor_path =>
-            {
-                match pos.node {
-                    PathNode::At(c) => Some(c),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some(c) = live_cursor else {
+        let Some(c) = item.unshadowed_cursor::<S>() else {
             out.extend(collect_yq_context_with_positions::<S, V>(
                 &stages[leave_at..],
                 core::slice::from_ref(item),
