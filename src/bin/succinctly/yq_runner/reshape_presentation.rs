@@ -13,8 +13,8 @@ use succinctly::jq::document::{
     DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
-    to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE,
-    KEY_STYLE_STRING,
+    attach_dash_comment, to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox,
+    KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
 use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
 use succinctly::jq::{
@@ -627,13 +627,35 @@ fn node_pair_as<C: DocumentCursor>(
     // inside the container (`  # f`) is a foot of one of its own keys and rides in the tree (#865).
     if !element {
         drop_head_comment(&mut tree);
-    } else if node.document_has_standalone_comments() {
-        // A sequence element keeps the comment above it, which the walk of a lone scalar clears.
-        let head = node.head_comment_raw();
-        if !head.is_empty() {
-            *tree.meta_mut() = tree
-                .meta()
-                .with_head_foot(head, tree.meta().foot_comment().to_vec());
+    } else {
+        if node.document_has_standalone_comments() {
+            // A sequence element keeps the standalone comments around it, which the walk of a lone
+            // scalar clears (#5429, #8484).
+            let head = node.head_comment_raw();
+            let foot = node.foot_comment_raw();
+            if !head.is_empty() || !foot.is_empty() {
+                let kept_head = if head.is_empty() {
+                    tree.meta().head_comment().to_vec()
+                } else {
+                    head
+                };
+                let kept_foot = if foot.is_empty() {
+                    tree.meta().foot_comment().to_vec()
+                } else {
+                    foot
+                };
+                *tree.meta_mut() = tree.meta().with_head_foot(kept_head, kept_foot);
+            }
+        }
+        // #4231, #8484: a sequence item's `- # comment` above a nested value rides on the dash
+        // wrapper, which a walk of the element cursor alone does not attach. On an alias item
+        // (`- # d2\n  *one`), the comment sits above the item rather than inside the target.
+        if let Some(comment) = node.dash_wrapper_comment() {
+            tree = if node.is_alias() {
+                attach_dash_comment(tree, &OwnedValue::Null, comment)
+            } else {
+                attach_dash_comment(tree, &value, comment)
+            };
         }
     }
     Ok((value, tree))
