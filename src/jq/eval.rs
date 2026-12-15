@@ -54961,8 +54961,12 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             // #8933: a variable-rooted write target whose LHS produced zero document paths AND
             // zero detached variable-copy targets (e.g. `($y[-5]) = error("rhs")` after an empty
             // prefix when `$y` is `[]` or a scalar, or `($y.b) = error("rhs")` on `{}`) leaves
-            // the document unchanged without evaluating the RHS, matching yq v4.53.3.
-            if paths.is_empty() && yq_var_write_has_no_targets(path_expr, &pristine, write_target) {
+            // the document unchanged without evaluating the RHS, matching yq v4.53.3 (unless
+            // `#8935` queued absent `//` left paths to vivify).
+            if paths.is_empty()
+                && alt_vivify_paths.is_empty()
+                && yq_var_write_has_no_targets(path_expr, &pristine, write_target)
+            {
                 return Err(QueryResult::Owned(pristine));
             }
             (pristine, paths)
@@ -101707,6 +101711,7 @@ fn yq_var_write_has_no_targets(
         false,
         Untracked::KeepInOrder,
         write_target,
+        None,
         &mut |_branch| {
             saw_branch = true;
             Demand::Stop
