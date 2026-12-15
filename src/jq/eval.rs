@@ -55615,7 +55615,7 @@ fn expand_static_prefixes<S: EvalSemantics>(
                 }
                 OwnedValue::Object(map) => {
                     for (k, v) in map {
-                        acc.push(Expr::Field(k.clone()));
+                        acc.push(Expr::Field(k.to_owned()));
                         if !walk::<S>(v, rest, acc, out) {
                             acc.pop();
                             return false;
