@@ -34353,90 +34353,97 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                     .int_keys
                     .as_ref()
                     .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
-                eval_each_generic::<S, V>(leaving, c.value(), optional, Some(c), &mut |gen_item| {
-                    if let GenericItem::OneCursor(c_out) | GenericItem::OneCursorValue(c_out, _) =
-                        &gen_item
-                    {
-                        let cursor_tag = YqContextTag {
-                            together: item.tag.together && leaving_preserves,
-                            origin: item.tag.origin,
-                            detached,
-                            at_doc_root: c_out.document_parent().is_none(),
-                        };
-                        let entry = match yq_context_item::<_, S>(gen_item, cursor_tag) {
-                            Ok(e) => e,
+                eval_each_generic::<S, V>(
+                    leaving,
+                    c.value(),
+                    optional,
+                    Some(c),
+                    &mut |gen_item: GenericItem<V>| {
+                        if let GenericItem::OneCursor(c_out)
+                        | GenericItem::OneCursorValue(c_out, _) = &gen_item
+                        {
+                            let cursor_tag = YqContextTag {
+                                together: item.tag.together && leaving_preserves,
+                                origin: item.tag.origin,
+                                detached,
+                                at_doc_root: c_out.document_parent().is_none(),
+                            };
+                            let entry = match yq_context_item::<_, S>(gen_item, cursor_tag) {
+                                Ok(e) => e,
+                                Err(control) => return stop_with_escape(&mut stray, control),
+                            };
+                            if after.is_empty() {
+                                out.push(entry);
+                                return Demand::Continue;
+                            }
+                            return match collect_yq_context_with_positions::<S, V>(
+                                after,
+                                core::slice::from_ref(&entry),
+                                optional,
+                                cur,
+                                keep_positions,
+                            ) {
+                                Ok(more) => {
+                                    out.extend(more);
+                                    Demand::Continue
+                                }
+                                Err(control) => stop_with_escape(&mut stray, control),
+                            };
+                        }
+                        let owned = match owned_identity_materialize::<V, S>(gen_item) {
+                            Ok(o) => o,
                             Err(control) => return stop_with_escape(&mut stray, control),
                         };
-                        if after.is_empty() {
-                            out.push(entry);
-                            return Demand::Continue;
-                        }
-                        return match collect_yq_context_with_positions::<S, V>(
-                            after,
-                            core::slice::from_ref(&entry),
-                            optional,
-                            cur,
-                            keep_positions,
+                        let id = match owned_identity_leaving_cursor::<S, V>(
+                            leaving, c, &owned, optional,
                         ) {
-                            Ok(more) => {
-                                out.extend(more);
-                                Demand::Continue
-                            }
-                            Err(control) => stop_with_escape(&mut stray, control),
-                        };
-                    }
-                    let owned = match owned_identity_materialize::<V, S>(gen_item) {
-                        Ok(o) => o,
-                        Err(control) => return stop_with_escape(&mut stray, control),
-                    };
-                    let id =
-                        match owned_identity_leaving_cursor::<S, V>(leaving, c, &owned, optional) {
                             Ok(id) => id.unwrap_or_else(OwnedIdentity::detached),
                             Err(e) => return stop_with_escape(&mut stray, Control::Error(e)),
                         };
-                    let flow = eval_owned_identity_stages::<S, V>(
-                        after,
-                        Cow::Owned(owned),
-                        id,
-                        optional,
-                        OwnedIdentityTail::Pairs(&mut |v, vid| {
-                            let detached = vid.origin_detached;
-                            let origin = if detached {
-                                None
-                            } else if let Some(src) = vid.origin_src.as_deref() {
-                                let base = node_origin::current();
-                                Some(NodeOrigin {
-                                    file: src.file_index as usize,
-                                    document: Some(src.doc_index as usize),
-                                    document_fallback: Some(src.doc_index as usize),
-                                    json_sourced: base.is_some_and(|o| o.json_sourced),
-                                    detached: false,
-                                    synthetic: false,
-                                })
-                            } else {
-                                item.tag.origin
-                            };
-                            let tag = YqContextTag {
-                                together: item.tag.together && preserves && !detached,
-                                origin,
-                                detached,
-                                at_doc_root: vid.origin_at_root,
-                            };
-                            out.push(YqContextItem::new(
-                                YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
-                                tag,
-                            ));
-                            Flow::Exhausted
-                        }),
-                    );
-                    match flow {
-                        Flow::Exhausted | Flow::Stopped { pending: None } => Demand::Continue,
-                        Flow::Escaped(control)
-                        | Flow::Stopped {
-                            pending: Some(control),
-                        } => stop_with_escape(&mut stray, control),
-                    }
-                })
+                        let flow = eval_owned_identity_stages::<S, V>(
+                            after,
+                            Cow::Owned(owned),
+                            id,
+                            optional,
+                            OwnedIdentityTail::Pairs(&mut |v, vid| {
+                                let detached = vid.origin_detached;
+                                let origin = if detached {
+                                    None
+                                } else if let Some(src) = vid.origin_src.as_deref() {
+                                    let base = node_origin::current();
+                                    Some(NodeOrigin {
+                                        file: src.file_index as usize,
+                                        document: Some(src.doc_index as usize),
+                                        document_fallback: Some(src.doc_index as usize),
+                                        json_sourced: base.is_some_and(|o| o.json_sourced),
+                                        detached: false,
+                                        synthetic: false,
+                                    })
+                                } else {
+                                    item.tag.origin
+                                };
+                                let tag = YqContextTag {
+                                    together: item.tag.together && preserves && !detached,
+                                    origin,
+                                    detached,
+                                    at_doc_root: vid.origin_at_root,
+                                };
+                                out.push(YqContextItem::new(
+                                    YqContextNode::OwnedWithId(Box::new((v.into_owned(), vid))),
+                                    tag,
+                                ));
+                                Flow::Exhausted
+                            }),
+                        );
+                        match flow {
+                            Flow::Exhausted | Flow::Stopped { pending: None } => Demand::Continue,
+                            Flow::Escaped(control)
+                            | Flow::Stopped {
+                                pending: Some(control),
+                            } => stop_with_escape(&mut stray, control),
+                        }
+                    },
+                )
             };
             crate::jq::eval::yq_owned_at_doc_root::with(at_doc_root, || match item.tag.origin {
                 Some(origin) => with_node_origin(NodeOrigin { detached, ..origin }, run_leaving),
