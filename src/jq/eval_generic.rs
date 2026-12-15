@@ -29439,8 +29439,30 @@ fn eval_as_body_in_env_generic<S: EvalSemantics, V: DocumentValue>(
     // #6832: promote strings >= 4096 bytes behind an `Rc` once at bind time so repeated lexical
     // lookups in loops do an O(1) refcount bump instead of cloning the buffer.
     super::eval::share_large_bound_string(bound_val);
-    let _env_guard = super::eval::fold_env_enter_single(var, bound_val);
-    eval_each_generic::<S, V>(body, value, optional, cursor, sink)
+    let env_guard = super::eval::fold_env_enter_single(var, bound_val);
+    // #8943: the continuation `sink` executes in the caller's outer lexical scope, not inside
+    // `body`, so suspend this binding frame across every yield to `sink` while preserving
+    // `sink.budget()`.
+    struct SuspendedSink<'s, 'g, 'b, V: DocumentValue> {
+        guard: &'g super::eval::FoldEnvGuard<'b>,
+        inner: &'s mut dyn Sink<V>,
+    }
+    impl<V: DocumentValue> Sink<V> for SuspendedSink<'_, '_, '_, V> {
+        #[inline]
+        fn push(&mut self, item: GenericItem<V>) -> Demand {
+            let _suspended = self.guard.suspend();
+            self.inner.push(item)
+        }
+        #[inline]
+        fn budget(&self) -> Budget {
+            self.inner.budget()
+        }
+    }
+    let mut wrapped = SuspendedSink {
+        guard: &env_guard,
+        inner: sink,
+    };
+    eval_each_generic::<S, V>(body, value, optional, cursor, &mut wrapped)
 }
 
 #[allow(clippy::too_many_arguments)]
