@@ -7268,6 +7268,8 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
             let mut entries: Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>)> =
                 Vec::with_capacity(seen.len() + 1);
             let mut positions = KeyPositions::default();
+            let collapse_collections = view == MergeView::Iteration;
+            let mut views_differ = has_non_merging_merge_key;
             // #6851 / #8482: the rendering lists an own key written after a `<<` where that own
             // key stands, so the last source of the `<<` (and any earlier own key of the same name)
             // leaves it out.
@@ -7281,16 +7283,23 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
                         continue;
                     }
                 }
-                upsert_field(&mut entries, &mut positions, key, value, &key_value);
+                views_differ |= upsert_field(
+                    &mut entries,
+                    &mut positions,
+                    key,
+                    value,
+                    &key_value,
+                    collapse_collections,
+                );
             }
-            let mut views_differ = merge_key_field(
+            views_differ |= merge_key_field(
                 &mut entries,
                 &mut positions,
                 &field,
                 &key_value,
                 replaced.as_ref(),
                 ctx,
-            ) || has_non_merging_merge_key;
+            );
 
             fields = rest;
             while let Some((field, rest)) = fields.uncons() {
@@ -7319,12 +7328,13 @@ fn resolve_merge_keys_memo<'a, W: AsRef<[u64]>>(
                         views_differ =
                             !is_fallback && positions.by_name.contains_key(name.as_ref());
                     }
-                    upsert_field(
+                    views_differ |= upsert_field(
                         &mut entries,
                         &mut positions,
                         field.key_cursor,
                         field.value_cursor,
                         &key_value,
+                        collapse_collections,
                     );
                 }
                 fields = rest;
@@ -7404,6 +7414,7 @@ fn merge_key_field<'a, W: AsRef<[u64]>>(
             field.key_cursor,
             field.value_cursor,
             key_value,
+            false,
         );
     }
     true
@@ -7453,7 +7464,14 @@ fn resolve_source_merges<'a, W: AsRef<[u64]>>(
     let mut positions = KeyPositions::default();
     for (key, value) in fields.iter().copied() {
         if !is_resolvable_merge(key, value) {
-            upsert_field(&mut entries, &mut positions, key, value, &key.value());
+            upsert_field(
+                &mut entries,
+                &mut positions,
+                key,
+                value,
+                &key.value(),
+                false,
+            );
             continue;
         }
         for source in merge_sources(value).into_iter().rev() {
@@ -7475,7 +7493,7 @@ fn resolve_source_merges<'a, W: AsRef<[u64]>>(
                 if !is_fallback && listed.contains(name.as_ref()) {
                     continue;
                 }
-                upsert_field(&mut entries, &mut positions, key, value, &key_value);
+                upsert_field(&mut entries, &mut positions, key, value, &key_value, false);
             }
         }
     }
@@ -7714,6 +7732,7 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
                 && ctx
                     .exploded
                     .is_some_and(|walk| walk.is_exploded(source.bp_pos)));
+        let collapse_collections = view == MergeView::Iteration;
         if expand_source {
             if let Some(listed) = resolved_source_entries(source, ctx) {
                 // The rendering lists an unexploded source's `<<` as an entry, so the views differ.
@@ -7729,7 +7748,14 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
                             }
                         }
                     }
-                    upsert_field(entries, positions, key_cursor, value_cursor, &key_value);
+                    views_differ |= upsert_field(
+                        entries,
+                        positions,
+                        key_cursor,
+                        value_cursor,
+                        &key_value,
+                        collapse_collections,
+                    );
                 }
                 continue;
             }
@@ -7745,12 +7771,13 @@ fn merge_field_into<'a, W: AsRef<[u64]>>(
                     }
                 }
             }
-            upsert_field(
+            views_differ |= upsert_field(
                 entries,
                 positions,
                 source_field.key_cursor,
                 source_field.value_cursor,
                 &key_value,
+                collapse_collections,
             );
         }
     }
@@ -7974,7 +8001,7 @@ fn resolve_merge_keys_spec<'a, W: AsRef<[u64]>>(
                     spec_source_fields(source, MergeView::Iteration, depth + 1, resolved);
                 for &(key, value) in source_fields.iter() {
                     let key_value = key.value();
-                    upsert_field(&mut entries, &mut positions, key, value, &key_value);
+                    upsert_field(&mut entries, &mut positions, key, value, &key_value, true);
                 }
             }
         }
@@ -7986,6 +8013,7 @@ fn resolve_merge_keys_spec<'a, W: AsRef<[u64]>>(
                     field.key_cursor,
                     field.value_cursor,
                     key_value,
+                    true,
                 );
             }
         }
@@ -8027,13 +8055,34 @@ fn resolve_merge_keys_spec<'a, W: AsRef<[u64]>>(
 /// `key_value` is the key's already-decoded value, passed in rather than
 /// re-derived from `key` — see `resolve_merge_keys`'s doc comment for why a
 /// second `YamlCursor::value()` call on an already-visited key is expensive.
+///
+/// When `collapse_collections` is set (`MergeView::Iteration`, #7354), a
+/// sequence or mapping key shares the `""` slot in `positions.by_name` with
+/// plain `""` keys and every other collection key — matching yq's traversal,
+/// which keys members by their key node's text (empty for a collection) — so
+/// later plain `""` and collection keys overwrite each other in document order
+/// instead of plain `""` jumping back ahead of an intervening collection key.
+/// Returns `true` when this field took that path, so the caller marks
+/// `views_differ` and rendering views (`MergeView::Rendering`,
+/// `MergeView::JsonRendering`) keep #3467's separate `by_identity` entries.
 fn upsert_field<'a, W: AsRef<[u64]>>(
     entries: &mut Vec<(YamlCursor<'a, W>, YamlCursor<'a, W>)>,
     positions: &mut KeyPositions,
     key: YamlCursor<'a, W>,
     value: YamlCursor<'a, W>,
     key_value: &YamlValue<'a, W>,
-) {
+    collapse_collections: bool,
+) -> bool {
+    if collapse_collections && matches!(key_value, YamlValue::Mapping(_) | YamlValue::Sequence(_)) {
+        match positions.by_name.get("") {
+            Some(&pos) => entries[pos] = (key, value),
+            None => {
+                positions.by_name.insert(String::new(), entries.len());
+                entries.push((key, value));
+            }
+        }
+        return true;
+    }
     let (name, is_fallback) = key_value.key_string_kind();
     // #3467: a fallback spelling is never a duplicate (#1385). A complex key
     // (`? [1]`) is spelled `""` (#222), so two different ones -- or one and a
@@ -8066,7 +8115,7 @@ fn upsert_field<'a, W: AsRef<[u64]>>(
                 entries.push((key, value));
             }
         }
-        return;
+        return false;
     }
     let name = name.into_owned();
     match positions.by_name.get(&name) {
@@ -8076,6 +8125,7 @@ fn upsert_field<'a, W: AsRef<[u64]>>(
             entries.push((key, value));
         }
     }
+    false
 }
 
 /// Whether `s` is a plain `<<`, which YAML resolves to the `!!merge` tag in any position (#5833).
