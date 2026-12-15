@@ -584,7 +584,7 @@ fn alt_comma_vivify_errors_8953() -> Result<()> {
             "Error: index [-1] out of range, array size is 0\n",
         ),
         (
-            "((.m1, .arr[-1]) // error(\"r\")) = 5",
+            "((.m1, .arr[-1]) // .c.b) |= 5",
             DOC_ARR_0,
             "Error: index [-1] out of range, array size is 0\n",
         ),
