@@ -380,6 +380,17 @@ const FULL_DOC_ROWS: &[(&str, &str, &str)] = &[
         ".p as $v | .c = .q | .d = $v",
         "p:\n  - 1\nq: \"s\" # qc\nd:\n  - 1\nc: \"s\" # qc\n",
     ),
+    // Leading sequence slice followed by a bound assignment chain (#8484 + #8742).
+    (
+        "a:\n  - 0\n  - \"s\" # qc\n  - 3\n",
+        ".a[1:] | .[0] as $v | .[0] = 5 | .[1] = $v",
+        "- 5 # qc\n- \"s\" # qc\n",
+    ),
+    (
+        "a:\n  - 0\n  - &x [1] # xc\n  - *x\n  - 3\n",
+        ".a[1:] | .[1] as $v | .[1] = 5 | .[2] = $v",
+        "- &x [1] # xc\n- 5\n- *x\n",
+    ),
 ];
 
 #[test]

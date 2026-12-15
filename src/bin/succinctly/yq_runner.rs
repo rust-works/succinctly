@@ -21020,13 +21020,17 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 )
             })
             .unwrap_or_default();
+    let resolved_chain =
+        resolve_computed_assign_value(analysis_tail, &seq_val, &seq_tree, &[], &[]);
+    let pass_expr = resolved_chain.as_ref().map_or(analysis_tail, |r| &r.expr);
+    let pristine_var_copies = resolved_chain
+        .as_ref()
+        .map_or(&[][..], |r| r.pristine_copies.as_slice());
     let chained_stages = (!seq_has_aliases)
-        .then(|| chained_write_stages(analysis_tail, &write_targets))
+        .then(|| chained_write_stages(pass_expr, &write_targets))
         .flatten();
     let lone_write = is_lone_write(analysis_tail);
     let has_unconditional_self_del = has_unconditional_self_deleting_update(analysis_tail);
-    let resolved_value = resolve_computed_assign_value(analysis_tail, &seq_val, &seq_tree);
-    let pass_expr = resolved_value.as_ref().unwrap_or(analysis_tail);
     let unwrap_bare_scalars = !WRAP_SCALARS.load(std::sync::atomic::Ordering::SeqCst);
     let check_anchors = flags.need_comments && (has_aliases || writes_alias(&write_tail));
     let finalize_doc = |value: &mut OwnedValue, comments: &mut CommentTree| {
@@ -21099,7 +21103,16 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut comments,
             );
             propagate_appended_copy_presentation(
-                &write_tail,
+                pass_expr,
+                &value,
+                &seq_val,
+                &seq_tree,
+                &mut comments,
+            );
+        }
+        if !pristine_var_copies.is_empty() {
+            apply_pristine_var_copies(
+                pristine_var_copies,
                 &value,
                 &seq_val,
                 &seq_tree,
@@ -21114,9 +21127,27 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &[],
                 &mut comments,
             );
+            if !pristine_var_copies.is_empty() {
+                apply_pristine_var_copy_aliases(
+                    pristine_var_copies,
+                    &value,
+                    &seq_val,
+                    &seq_tree,
+                    &mut comments,
+                );
+            }
         }
         drop_replaced_tagged_text(pass_expr, &mut comments);
         propagate_assign_spellings(pass_expr, &value, &seq_val, &mut comments);
+        if !pristine_var_copies.is_empty() {
+            apply_pristine_var_copy_spellings(
+                pristine_var_copies,
+                &value,
+                &seq_val,
+                &seq_tree,
+                &mut comments,
+            );
+        }
         if !resolved_meta_writes.is_empty() {
             if let Err(refusal) = apply_meta_assign_writes(
                 &resolved_meta_writes,
