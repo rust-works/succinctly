@@ -4027,6 +4027,7 @@ fn yq_builtin_call(
 fn has_flat_once_stage(expr: &Expr, env_args_pseudo: bool) -> bool {
     match expr {
         Expr::Paren(inner) => has_flat_once_stage(inner, env_args_pseudo),
+        marked if marked.is_yq_dotless_sentinel() => yq_stage_head_once(marked, env_args_pseudo),
         Expr::Pipe(stages) => stages
             .iter()
             .any(|stage| has_flat_once_stage(stage, env_args_pseudo)),
@@ -4556,8 +4557,11 @@ fn yq_map_union_body_over_the_list(
     // A body that is a pipe is spliced flat: the stages of `[.[] | (a | b)]` and `[.[] | a | b]` are
     // one evaluation in yq, and the walk and the empty-list rule (#6943) read the flat stages.
     let mut stages = vec![Expr::Iterate];
-    match super::eval::unwrap_paren(body) {
-        Expr::Pipe(inner) => stages.extend(inner.iter().cloned()),
+    let unwrapped = super::eval::unwrap_paren(body);
+    match unwrapped {
+        Expr::Pipe(inner) if !unwrapped.is_yq_dotless_sentinel() => {
+            stages.extend(inner.iter().cloned());
+        }
         _ => stages.push((**body).clone()),
     }
     let mut contexts = Vec::new();
@@ -4819,7 +4823,9 @@ fn flatten_var_write_stages(stages: &[Expr], out: &mut Vec<Expr>) {
             inner = next;
         }
         match inner {
-            Expr::Pipe(nested) => flatten_var_write_stages(nested, out),
+            Expr::Pipe(nested) if !inner.is_yq_dotless_sentinel() => {
+                flatten_var_write_stages(nested, out);
+            }
             _ => out.push(stage.clone()),
         }
     }
@@ -4848,7 +4854,7 @@ fn flatten_var_write_stages(stages: &[Expr], out: &mut Vec<Expr>) {
 /// a path position (`(.a as $y | $y.b) = 5`) keeps its old answer.
 fn yq_var_write_rebind(var: &str, body: Expr) -> Expr {
     let stages: Vec<Expr> = match &body {
-        Expr::Pipe(stages) => stages.to_vec(),
+        Expr::Pipe(stages) if !body.is_yq_dotless_sentinel() => stages.to_vec(),
         other => alloc::vec![other.clone()],
     };
     rebind_var_writes(var, &stages).unwrap_or(body)
@@ -4897,7 +4903,7 @@ fn rebind_var_writes(var: &str, stages: &[Expr]) -> Option<Expr> {
         {
             if inner != var {
                 let inner_stages: Vec<Expr> = match body.as_ref() {
-                    Expr::Pipe(stages) => stages.to_vec(),
+                    Expr::Pipe(stages) if !body.is_yq_dotless_sentinel() => stages.to_vec(),
                     other => alloc::vec![other.clone()],
                 };
                 if let Some(rewritten) = rebind_var_writes(var, &inner_stages) {

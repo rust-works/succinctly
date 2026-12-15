@@ -303,6 +303,17 @@ fn empty_context_var_bracket_reads_on_arrays_8933() -> Result<()> {
             "a: [[1, 2], [3, 4]]\nc: [{x: 1, y: 0}, {x: 0, y: 1}]\n",
             "3\n",
         ),
+        // `map($y[$i])` / `map($y[.])` keep dotless `IndexExpr` as a once-stage over the whole list
+        (
+            "0 as $i | [10, 20] as $y | [1, 2, 3] | map($y[$i])",
+            "a: 1\n",
+            "[10]\n",
+        ),
+        (
+            "[10, 20, 30] as $y | [1, 2] | map($y[.])",
+            "a: 1\n",
+            "[20]\n",
+        ),
     ];
 
     for (filter, doc, expected) in ok_cases {
@@ -655,6 +666,21 @@ fn empty_context_var_bracket_writes_and_del_8933() -> Result<()> {
         ),
         (
             "(.a as $y | ((select(true) | $y.missing | $y[\"missing\"]) // .c.b)) = 5",
+            "a: {}\nc: {b: 1}\n",
+            "{\"a\":{},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | ((.c | $y.missing | $y[\"missing\"]) // .c.b)) = 5",
+            MAP,
+            MAP_JSON,
+        ),
+        (
+            "(.a as $y | ((.c | $y.missing | $y[\"missing\"]) // .c.b)) = 5",
+            "a: {b: false}\nc: {b: 1}\n",
+            "{\"a\":{\"b\":false},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | ((.c | $y.missing | $y[\"missing\"]) // .c.b)) = 5",
             "a: {}\nc: {b: 1}\n",
             "{\"a\":{},\"c\":{\"b\":5}}\n",
         ),
