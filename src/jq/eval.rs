@@ -55363,7 +55363,7 @@ fn yq_assign_targets_from<S: EvalSemantics>(
                         }
                     }
                     if original.is_none() && keep_original && detached_targets::may_nest(&paths2) {
-                        original = before.clone();
+                        original.clone_from(&before);
                     }
                     paths = paths2;
                 }
@@ -57722,7 +57722,11 @@ fn autovivify_object(root: &mut OwnedValue) {
 /// The walk follows `root` through plain `Field`/`Index` steps and stops at the first step it
 /// cannot classify from the document (a fan-out, a slice, a group, a component the document
 /// does not reach), leaving the rest as it is.
-fn yq_mapping_index_steps<S: EvalSemantics>(root: &OwnedValue, path_expr: &Expr) -> Option<Expr> {
+fn yq_mapping_index_steps<S: EvalSemantics>(
+    root: &OwnedValue,
+    path_expr: &Expr,
+    rewrite_null_float: bool,
+) -> Option<Expr> {
     if S::TAG != EvalTag::Yq {
         return None;
     }
@@ -57761,6 +57765,14 @@ fn yq_mapping_index_steps<S: EvalSemantics>(root: &OwnedValue, path_expr: &Expr)
                 }
                 Some(OwnedValue::Array(items)) => {
                     at = array_slot(items.len(), *idx).and_then(|at| items.get(at));
+                }
+                None | Some(OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _))
+                    if rewrite_null_float && key.is_some() =>
+                {
+                    let text = yq_scalar_text::<S>(&index_component_value(*idx, key.as_ref()))
+                        .map(Cow::into_owned)?;
+                    at = None;
+                    rewritten.get_or_insert_with(|| steps.to_vec())[i] = Expr::Field(text);
                 }
                 _ => at = None,
             },
@@ -58057,8 +58069,9 @@ fn set_path<S: EvalSemantics>(
     scalar_noop: ScalarNoop,
     container_noop: bool,
 ) -> Result<(), EvalError> {
-    // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
-    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
+    // #4079: an `Index` step on a mapping (or a float `NumberKey` on `null`) is the `Field` of its
+    // text in yq.
+    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr, true) {
         return set_path::<S>(root, &rewritten, new_value, scalar_noop, container_noop);
     }
     // #8462: a slice of an alias in yq evaluates on a detached empty sequence without touching
@@ -60374,8 +60387,9 @@ fn update_path_with_deletes_step<S: EvalSemantics>(
 ) -> Result<UpdateStep, EvalEscape> {
     // An update's filter is a write's right side (#8096).
     let _write_rhs = yq_write_rhs::enter();
-    // #4079: an `Index` step on a mapping is the `Field` of its text in yq.
-    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr) {
+    // #4079: an `Index` step on a mapping (or a float `NumberKey` on `null`) is the `Field` of its
+    // text in yq.
+    if let Some(rewritten) = yq_mapping_index_steps::<S>(root, path_expr, true) {
         return update_path_with_deletes_step::<S>(
             root,
             &rewritten,
@@ -95837,9 +95851,14 @@ fn drive_index_key<S: EvalSemantics>(
     trackable: bool,
     sink: &mut dyn FnMut(OwnedValue) -> Demand,
 ) -> Flow {
-    // #8439: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the context
-    // the target's read adds its field to ([`super::eval_generic::yq_key_read`]).
-    let read = super::eval_generic::yq_owned_key_read::<S>(target, key, value);
+    // #8439, #8466: read-only in yq, as the read's key is ([`each_yq_index_key`]), and over the
+    // context the target's read adds its field/elements to ([`super::eval_generic::yq_key_read`]
+    // and [`yq_chained_target_key_context`]).
+    let read = match super::eval_generic::yq_owned_key_read::<S>(target, key, value) {
+        YqKeyRead::AsIs => yq_chained_target_key_context::<S>(target, key, value)
+            .map_or(YqKeyRead::AsIs, YqKeyRead::Created),
+        other => other,
+    };
     each_yq_index_key::<S, _, _>(sink, |sink| match &read {
         YqKeyRead::AsIs => {
             eval_each_owned::<S>(key, value, false, Reentry::at_register(trackable), sink)
@@ -95855,6 +95874,57 @@ fn drive_index_key<S: EvalSemantics>(
             super::eval_generic::yq_each_created_key::<S>(key, context, sink)
         }
     })
+}
+
+/// When `target` in yq `E[K]` is a chained field-headed path (`.zz[0]`, `.zz[(.zz | length)]`)
+/// rather than a bare `Expr::Field`, yq still evaluates `target` (creating missing fields and
+/// padding arrays on `value`) before evaluating `key` read-only (#8466). Returns the mutated
+/// context when `key` may observe the head field and vivifying `target` changes `value`.
+fn yq_chained_target_key_context<S: EvalSemantics>(
+    target: &Expr,
+    key: &Expr,
+    value: &OwnedValue,
+) -> Option<OwnedValue> {
+    fn head_field(expr: &Expr) -> Option<&str> {
+        match unwrap_paren(expr) {
+            Expr::Optional(inner) => head_field(inner),
+            Expr::Pipe(stages) => stages.first().and_then(head_field),
+            Expr::IndexExpr { target, .. } => head_field(target),
+            Expr::Field(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+    if S::TAG != EvalTag::Yq || super::eval_generic::has_an_effect(target) {
+        return None;
+    }
+    // Bare `Expr::Field` (and `Optional(Field)`) is already handled by `yq_owned_key_read`.
+    let is_bare_field = match unwrap_paren(target) {
+        Expr::Field(_) => true,
+        Expr::Optional(inner) => matches!(unwrap_paren(inner), Expr::Field(_)),
+        _ => false,
+    };
+    if is_bare_field {
+        return None;
+    }
+    let name = head_field(target)?;
+    if !super::eval_generic::yq_key_may_see(key, name) {
+        return None;
+    }
+    if !matches!(
+        value,
+        OwnedValue::Object(_) | OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)
+    ) {
+        return None;
+    }
+    let paths =
+        resolve_dynamic_indexes_with::<S>(target, value, false, YqWriteTarget::Update, None)
+            .ok()?;
+    if paths.is_empty() {
+        return None;
+    }
+    let mut created = value.clone();
+    vivify_yq_assign_paths::<S>(&mut created, &paths, &[], ScalarNoop::On).ok()?;
+    (created != *value).then_some(created)
 }
 
 /// A [`drive_index_key`] generator's own trailing escape, if it ended in one.
@@ -128562,7 +128632,7 @@ fn delete_at_path_tracked(
     // #4404, #8726: read each step according to the container it lands on; int-keyed mapping
     // entries (`tag != !!str` and parseable as `i64`) are skipped via `int_mapping_keys`.
     if yq_mode {
-        if let Some(rewritten) = yq_mapping_index_steps::<YqSemantics>(root, path_expr) {
+        if let Some(rewritten) = yq_mapping_index_steps::<YqSemantics>(root, path_expr, false) {
             return delete_at_path_tracked(
                 root, &rewritten, optional, yq_mode, real_slot, cur_path,
             );
