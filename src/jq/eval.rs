@@ -70032,12 +70032,16 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
         // #8934 (yq mode): `parent` / `parent(n)` in a write target climbs to the ancestor node
         // in the document (or yields nothing when past the root).
         Expr::Builtin(Builtin::Parent)
-            if S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() =>
+            if S::TAG == EvalTag::Yq
+                && frame.yq_write_target.is_write()
+                && frame.yq_write_root.is_some() =>
         {
             resolve_yq_parent_write_sink::<S>(None, value, trackable, frame, sink)
         }
         Expr::Builtin(Builtin::ParentN(n_expr))
-            if S::TAG == EvalTag::Yq && frame.yq_write_target.is_write() =>
+            if S::TAG == EvalTag::Yq
+                && frame.yq_write_target.is_write()
+                && frame.yq_write_root.is_some() =>
         {
             resolve_yq_parent_write_sink::<S>(Some(n_expr), value, trackable, frame, sink)
         }
@@ -90903,12 +90907,19 @@ fn resolve_reduce<'a, S: EvalSemantics>(
         }
         Demand::Continue
     };
+    // #8036 / #8934: in yq mode, the fold path resolver uses jq's register model where a navigating
+    // INIT moves the register off the root and causes SOURCE's own navigation to fail with an
+    // invalid path error; keep `parent`/`parent(n)` inside `init` on the `#8036` path.
+    let init_frame = (S::TAG == EvalTag::Yq && frame.yq_write_root.is_some()).then(|| Frame {
+        yq_write_root: None,
+        ..frame.clone()
+    });
     let init_flow = resolve_node_sink::<S>(
         init,
         value,
         trackable,
         snapshot,
-        frame,
+        init_frame.as_ref().unwrap_or(frame),
         keep,
         &mut drive_fork,
     );
@@ -92640,12 +92651,19 @@ fn resolve_foreach<'a, S: EvalSemantics>(
         }
         Demand::Continue
     };
+    // #8036 / #8934: in yq mode, the fold path resolver uses jq's register model where a navigating
+    // INIT moves the register off the root and causes SOURCE's own navigation to fail with an
+    // invalid path error; keep `parent`/`parent(n)` inside `init` on the `#8036` path.
+    let init_frame = (S::TAG == EvalTag::Yq && frame.yq_write_root.is_some()).then(|| Frame {
+        yq_write_root: None,
+        ..frame.clone()
+    });
     let init_flow = resolve_node_sink::<S>(
         init,
         value,
         trackable,
         snapshot,
-        frame,
+        init_frame.as_ref().unwrap_or(frame),
         keep,
         &mut drive_fork,
     );
@@ -101256,6 +101274,15 @@ fn is_yq_grammar_write_target(expr: &Expr) -> bool {
     is_yq_grammar_subexpr(expr, false)
 }
 
+/// Whether `expr` is a numeric literal (with optional unary negation) for `parent(n)` (#8934).
+fn is_numeric_parent_arg(expr: &Expr) -> bool {
+    match unwrap_paren(expr) {
+        Expr::Literal(Literal::Int(_) | Literal::Float(_) | Literal::NumberLiteral(..)) => true,
+        Expr::Negate(inner) => is_numeric_parent_arg(inner),
+        _ => false,
+    }
+}
+
 /// [`is_yq_grammar_write_target`], with `in_key` set inside a computed key, where a variable is
 /// also accepted (#8012).
 fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
@@ -101275,6 +101302,13 @@ fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
             }
         }
         Expr::Var(_) | Expr::TrackedVar(_) if in_key => Visit::Descend,
+        Expr::Builtin(Builtin::ParentN(n)) => {
+            if is_numeric_parent_arg(n) {
+                Visit::Skip
+            } else {
+                Visit::Found
+            }
+        }
         Expr::Identity
         | Expr::Field(_)
         | Expr::Index { .. }
@@ -101292,7 +101326,8 @@ fn is_yq_grammar_subexpr(expr: &Expr, in_key: bool) -> bool {
             | Builtin::Keys
             | Builtin::KeysUnsorted
             | Builtin::ToEntries
-            | Builtin::ToString,
+            | Builtin::ToString
+            | Builtin::Parent,
         ) => Visit::Descend,
         _ => Visit::Found,
     })
@@ -101324,13 +101359,6 @@ fn iterate_of_nothing_target(expr: &Expr, input: &OwnedValue) -> Option<Vec<Expr
             Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
         )
     });
-    fn is_numeric_parent_arg(expr: &Expr) -> bool {
-        match unwrap_paren(expr) {
-            Expr::Literal(Literal::Int(_) | Literal::Float(_) | Literal::NumberLiteral(..)) => true,
-            Expr::Negate(inner) => is_numeric_parent_arg(inner),
-            _ => false,
-        }
-    }
     let tail_admitted = if has_parent_tail {
         tail.iter().all(|stage| match unwrap_paren(stage) {
             Expr::Field(_)

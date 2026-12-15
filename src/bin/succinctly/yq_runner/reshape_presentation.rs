@@ -270,7 +270,12 @@ fn rename_target(expr: &Expr) -> bool {
         }
     }
     match expr {
-        Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Iterate
+        | Expr::Builtin(Builtin::Parent) => true,
+        Expr::Builtin(Builtin::ParentN(n)) => super::is_numeric_parent_arg(n),
         Expr::IndexExpr { target, key } => literal_key(key) && rename_target(target),
         Expr::Pipe(parts) => parts.iter().all(rename_target),
         Expr::Paren(inner) => rename_target(inner),

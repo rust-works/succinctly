@@ -735,8 +735,8 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
         ),
         (
             "a: \"hi\"\nb: 2\n",
-            "(.missing | (. | select(style == \"\"))) = 5",
-            "{\"a\":\"hi\",\"b\":2,\"missing\":5}\n",
+            "(.a | (. | select(style == \"double\"))) = 5",
+            "{\"a\":5,\"b\":2}\n",
         ),
         // Variable-rooted and built-collection `parent` under `//`: detached truthy targets
         // suppress fallback to `.c.b` while empty/past-root targets fall through.
@@ -860,6 +860,15 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
             "{filter} on {doc:?}"
         );
     }
+
+    // Nested non-climbing pipe over a missing metadata-selected node keeps `#8621`'s refusal
+    // rather than falsely treating the inner pipe as answering the document root.
+    let (out, err, code) = run(
+        "(.missing | (. | select(style == \"\"))) = 5",
+        "a: \"hi\"\nb: 2\n",
+    )?;
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("missing node"), "{err}");
 
     // `--eval-all` `del(... | parent)` stays on the multi-doc route instead of deleting every
     // document per-document.
