@@ -275,6 +275,26 @@ fn test_4476_recurse_derived_del_targets() -> Result<()> {
         ),
         (
             "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
+            r#"del(.derived | ... | select(. == "a") | . + "x" | parent(1))"#,
+            "{\"base\":{\"ax\":2,\"p\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
+            r#"del(.derived | ... | select(. == "a") | . + "x" | parent(2))"#,
+            "",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nwrap:\n  derived:\n    <<: *m\n    a: 1\n",
+            r#"del(.wrap.derived | ... | select(. == "a") | . + "x" | parent(1))"#,
+            "{\"base\":{\"ax\":2,\"p\":1},\"wrap\":{}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nwrap:\n  derived:\n    <<: *m\n    a: 1\n",
+            r#"del(.wrap.derived | ... | select(. == "a") | . + "x" | parent(2))"#,
+            "{\"base\":{\"ax\":2,\"p\":1}}\n",
+        ),
+        (
+            "base: &m\n  ax: 2\n  p: 1\nderived:\n  <<: *m\n  a: 1\n",
             r#"del(.base.p, (.derived | ... | select(. == "a") | . + "x"))"#,
             "{\"base\":{\"ax\":2},\"derived\":{\"ax\":2,\"a\":1}}\n",
         ),
@@ -295,7 +315,17 @@ fn test_4476_recurse_derived_del_targets() -> Result<()> {
         ),
         (
             "base: &m\n  a: 1\n  ax: 2\nref: *m\n",
+            r#"del(.base | ... | select(. == "a") | . + "x" | parent)"#,
+            "{\"ref\":{\"a\":1,\"ax\":2}}\n",
+        ),
+        (
+            "base: &m\n  a: 1\n  ax: 2\nref: *m\n",
             r#"del(.ref | ... | select(. == "a") | . + "x")"#,
+            "{\"base\":{\"a\":1,\"ax\":2},\"ref\":{\"a\":1,\"ax\":2}}\n",
+        ),
+        (
+            "base: &m\n  a: 1\n  ax: 2\nref: *m\n",
+            r#"del(.ref | ... | select(. == "a") | . + "x" | parent)"#,
             "{\"base\":{\"a\":1,\"ax\":2},\"ref\":{\"a\":1,\"ax\":2}}\n",
         ),
         (

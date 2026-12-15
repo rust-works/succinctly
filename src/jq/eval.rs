@@ -122463,21 +122463,37 @@ fn yq_del_step_parent(node: YqDelNode, doc: &OwnedValue) -> Option<YqDelNode> {
     match node {
         YqDelNode::Detached { parent, .. } => parent.into_node(),
         YqDelNode::Parentless { .. } => None,
-        YqDelNode::Live { mut path, .. } => {
+        YqDelNode::Live {
+            mut path,
+            key_state,
+            ..
+        } => {
             if path.is_empty() {
                 return None;
             }
-            // A child reached through an alias or merge key (`del(.b[0] | parent)`,
-            // `del(.b[3] | parent)`, `del(.b.x | parent)`, `del(.c[0][0] | parent)`)
-            // has the *anchor* node as its parent in yq. Redirect the full child path
-            // BEFORE popping so merged members (`["b", "x"]` -> `["a", "x"]`) redirect
-            // to the merge source while own keys (`["b", "z"]`) stay on `.b`.
-            if alias_identity::active() {
-                if let Some(redirected) = yq_del_upgrade_slice_origin(doc, &path) {
-                    path = redirected;
+            if key_state.is_own_only() {
+                // Retargeted `...` key nodes belong to the parent mapping's own key table, so
+                // pop the retargeted key first instead of letting `<<: *m` redirect the child
+                // path to a merged anchor (#4476).
+                path.pop()?;
+                if alias_identity::active() && !path.is_empty() {
+                    if let Some(redirected) = yq_del_redirect_container_path(doc, &path) {
+                        path = redirected;
+                    }
                 }
+            } else {
+                // A child reached through an alias or merge key (`del(.b[0] | parent)`,
+                // `del(.b[3] | parent)`, `del(.b.x | parent)`, `del(.c[0][0] | parent)`)
+                // has the *anchor* node as its parent in yq. Redirect the full child path
+                // BEFORE popping so merged members (`["b", "x"]` -> `["a", "x"]`) redirect
+                // to the merge source while own keys (`["b", "z"]`) stay on `.b`.
+                if alias_identity::active() {
+                    if let Some(redirected) = yq_del_upgrade_slice_origin(doc, &path) {
+                        path = redirected;
+                    }
+                }
+                path.pop()?;
             }
-            path.pop()?;
             Some(YqDelNode::Live {
                 path,
                 value_override: None,
@@ -122500,11 +122516,24 @@ fn yq_del_node_depth(mut node: &YqDelNode, doc: &OwnedValue) -> usize {
                 node = next;
             }
             YqDelNode::Parentless { .. } => return detached_hops,
-            YqDelNode::Live { path, .. } => {
+            YqDelNode::Live {
+                path, key_state, ..
+            } => {
                 let live_depth = if path.is_empty() {
                     0
                 } else if alias_identity::active() {
-                    yq_del_upgrade_slice_origin(doc, path).map_or(path.len(), |r| r.len())
+                    if key_state.is_own_only() {
+                        let parent = &path[..path.len() - 1];
+                        let parent_depth = if parent.is_empty() {
+                            0
+                        } else {
+                            yq_del_redirect_container_path(doc, parent)
+                                .map_or(parent.len(), |r| r.len())
+                        };
+                        parent_depth + 1
+                    } else {
+                        yq_del_upgrade_slice_origin(doc, path).map_or(path.len(), |r| r.len())
+                    }
                 } else {
                     path.len()
                 };
