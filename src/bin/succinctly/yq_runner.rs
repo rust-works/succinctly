@@ -16733,7 +16733,8 @@ fn answers_without_selecting(stage: &Expr, is_reader: &dyn Fn(&Expr) -> bool) ->
         | Expr::Slice { .. }
         | Expr::Iterate
         | Expr::RecursiveDescent
-        | Expr::RecursiveDescentWithKeys => true,
+        | Expr::RecursiveDescentWithKeys
+        | Expr::Literal(_) => true,
         Expr::Optional(inner)
         | Expr::FirstExpr(inner)
         | Expr::LastExpr(inner)

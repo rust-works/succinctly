@@ -728,8 +728,9 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
         ),
         (ab, "del(.a | select((keys | parent | .b) == 2))", ab),
         // #8020: canonical `flag: true` passes `owned_shape_needs` and deletes `.a`; spelled
-        // `flag: True` declines the owned walker (`| line` and nested `[select(...)]` keep `.a`
-        // untouched as in yq v4.53.3; `| tostring` refuses below rather than falsely deleting `.a`).
+        // `flag: True` declines the owned walker (`| line` keeps `.a` untouched; `| tostring` and
+        // nested `[select(...)]` both keep `.a`'s slot in yq and refuse below rather than falsely
+        // deleting `.a` or treating `[...]` as parentless).
         (
             "a:\n  flag: True\n",
             "del(.a | select(.flag == true) | line)",
@@ -746,11 +747,6 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
             "{}",
         ),
         (
-            "a:\n  flag: True\n",
-            "del(.a | [select(.flag == true)] | select(length == 1))",
-            r#"{"a":{"flag":true}}"#,
-        ),
-        (
             "a:\n  flag: true\n",
             "del(.a | [select(.flag == true)] | select(length == 1))",
             "{}",
@@ -763,13 +759,21 @@ fn review_regressions_eval_all_binary_parent_and_deep_chain_8824() -> Result<()>
         ),
     ])?;
 
-    // #8020: spelled `flag: True` declines the owned walker on `| tostring` (refusing in the
-    // fallback path resolver instead of falsely deleting `.a`).
-    assert_yq_err(&[(
-        "a:\n  flag: True\n",
-        "del(.a | select(.flag == true) | tostring)",
-        "Invalid path expression",
-    )])?;
+    // #8020: spelled `flag: True` declines the owned walker on slot-keeping `| tostring` and
+    // nested `[select(...)]` (refusing in the fallback path resolver instead of falsely deleting
+    // `.a` or treating `[...]` as parentless).
+    assert_yq_err(&[
+        (
+            "a:\n  flag: True\n",
+            "del(.a | select(.flag == true) | tostring)",
+            "Invalid path expression",
+        ),
+        (
+            "a:\n  flag: True\n",
+            "del(.a | [select(.flag == true)] | select(length == 1))",
+            "Invalid path expression",
+        ),
+    ])?;
 
     // `--eval-all` (`ea`): `parent` and padding inside `IndexExpr.key`
     for &(input, filter, want) in &[
