@@ -23,15 +23,45 @@ use super::value::SrcRef;
 
 /// Whether `text` may spell presentation that a copied node would carry: a comment (`#`), quoting
 /// (`'`, `"`), a flow collection (`[`, `{`), a block scalar (`|`, `>`), an anchor or alias (`&`,
-/// `*`), a tag (`!`), or a null spelled other than `null` (`~`, `Null`, `NULL`). A plain document
-/// with none of these prints the same with or without its presentation tree.
+/// `*`), a tag (`!`), or a null spelled other than `null` (`~`, or an `N` before a `u`, which
+/// `Null` and `NULL` begin with). A plain document with none of these prints the same with or
+/// without its presentation tree; a false positive (`Number`) costs only the resolve.
 pub fn may_hold_presentation(text: &[u8]) -> bool {
-    text.iter().any(|b| {
-        matches!(
-            b,
-            b'#' | b'\'' | b'"' | b'[' | b'{' | b'|' | b'>' | b'&' | b'*' | b'!' | b'~'
-        )
-    }) || text.windows(4).any(|w| w == b"Null" || w == b"NULL")
+    // A fixed-size block is tested without a branch per byte, which the compiler vectorizes
+    // (about 0.1 ns a byte on an Apple M-series core): the scan is a small fraction of indexing
+    // the same text. Each byte is tested with the one after it, for the `Nu` of a spelled null.
+    const BLOCK: usize = 64;
+    let mut start = 0;
+    while start + BLOCK < text.len() {
+        let block = &text[start..start + BLOCK];
+        let next = &text[start + 1..start + BLOCK + 1];
+        let mut hit = 0u8;
+        for at in 0..BLOCK {
+            hit |= u8::from(is_mark(block[at], next[at]));
+        }
+        if hit != 0 {
+            return true;
+        }
+        start += BLOCK;
+    }
+    (start..text.len()).any(|at| is_mark(text[at], text.get(at + 1).copied().unwrap_or(0)))
+}
+
+/// Whether byte `b`, followed by `next`, is one [`may_hold_presentation`] looks for.
+#[inline(always)]
+fn is_mark(b: u8, next: u8) -> bool {
+    (b == b'#')
+        | (b == b'\'')
+        | (b == b'"')
+        | (b == b'[')
+        | (b == b'{')
+        | (b == b'|')
+        | (b == b'>')
+        | (b == b'&')
+        | (b == b'*')
+        | (b == b'!')
+        | (b == b'~')
+        | ((b == b'N') & ((next | 0x20) == b'u'))
 }
 
 #[cfg(feature = "std")]
@@ -52,6 +82,11 @@ mod imp {
         static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
         static NEXT_SLOT: Cell<u32> = const { Cell::new(0) };
         static STAMPED: Cell<bool> = const { Cell::new(false) };
+        // The last document scanned, by token, and its answer: every document of a `---` stream
+        // shares one index, and so one text, which is scanned once rather than once per document.
+        // A token is an address, so a later index can reuse one: a stale answer then costs either
+        // an unneeded resolve or a document printed without presentation, never wrong output.
+        static SCANNED: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
     }
 
     /// Closes the gate [`enter`] opened, restoring the one it replaced.
@@ -108,7 +143,14 @@ mod imp {
         let marks = match open.marks {
             Some(marks) => marks,
             None => {
-                let marks = text();
+                let marks = match SCANNED.with(Cell::get) {
+                    Some((scanned, marks)) if scanned == token => marks,
+                    _ => {
+                        let marks = text();
+                        SCANNED.with(|cell| cell.set(Some((token, marks))));
+                        marks
+                    }
+                };
                 open.marks = Some(marks);
                 OPEN.with(|cell| cell.set(Some(open)));
                 marks
@@ -194,6 +236,24 @@ mod tests {
         ] {
             assert!(may_hold_presentation(marked), "{marked:?}");
         }
+        // A mark anywhere in a long text, in a block or its remainder, and a `Null` across the
+        // boundary between two blocks; an `N` that spells no null is no mark.
+        let plain = "key: New value\n".repeat(40);
+        assert!(
+            may_hold_presentation(b"a: Number"),
+            "a false positive, never a miss"
+        );
+        assert!(!may_hold_presentation(plain.as_bytes()));
+        for at in [0, 63, 64, 65, plain.len() - 1] {
+            let mut marked = plain.clone().into_bytes();
+            marked[at] = b'#';
+            assert!(may_hold_presentation(&marked), "# at {at}");
+        }
+        for at in 58..66 {
+            let mut marked = plain.clone().into_bytes();
+            marked[at..at + 4].copy_from_slice(b"Null");
+            assert!(may_hold_presentation(&marked), "Null at {at}");
+        }
     }
 
     #[test]
@@ -244,5 +304,16 @@ mod tests {
         );
         assert_eq!(scans, 1);
         assert!(!stamped());
+        drop(_gate);
+        // A later gate over the same index (the next `---` document) does not scan it again.
+        let _next = enter(1);
+        assert_eq!(
+            stamp(1, 2, || {
+                scans += 1;
+                true
+            }),
+            None
+        );
+        assert_eq!(scans, 1);
     }
 }

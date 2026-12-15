@@ -9,8 +9,7 @@
 //! The cost is that of the nodes that reach the output, never of the document.
 //!
 //! Wrong presentation is worse than lost presentation, so a handle is used only when the node
-//! still holds exactly the element's value: the same kind and the same spelling, scalar by
-//! scalar ([`same_value`]). Any other answer, a handle of another document, or a node that does
+//! still holds the element's value ([`node_tree`]'s O(1) check). Any other answer, a handle of another document, or a node that does
 //! not decode, leaves that element with the empty tree, which is how it printed before P2. The
 //! anchor soundness pass that runs over every printed tree then still drops an `*alias` the
 //! document cannot resolve.
@@ -68,21 +67,31 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
     any.then(|| CommentTree::array(NodeMeta::empty(), trees))
 }
 
-/// The presentation tree of the node `src` names, when that node still holds `item` exactly.
+/// The presentation tree of the node `src` names, when that node still holds `item`.
+///
+/// The check is O(1) (ADR-0030 P2 point 6): a scalar must be the node's own value, of the same
+/// kind and spelling ([`same_scalar`]), and a collection of the same kind and length. A collection
+/// needs no more: its handle was stamped from the very node it was copied from, and any write to
+/// the array that holds it clears the array's handles with it, so a collection that still has one
+/// is that node's unchanged copy. The check turns a handle a stage failed to clear into lost
+/// presentation rather than another value's.
 fn node_tree<C: DocumentCursor>(src: SrcRef, item: &OwnedValue, root: &C) -> Option<CommentTree> {
     let node = root.at_node_id(presentation_src::resolve(src, root.document_token())?)?;
-    let (value, tree) = reshape_presentation::node_pair(&node).ok()?;
-    same_value(item, &value, 0).then_some(tree)
+    let (value, tree) = reshape_presentation::node_pair_pruned(&node).ok()?;
+    let holds = match (item, &value) {
+        (OwnedValue::Array(x), OwnedValue::Array(y)) => x.len() == y.len(),
+        (OwnedValue::Object(x), OwnedValue::Object(y)) => {
+            x.len() == y.len() && x.has_shadows() == y.has_shadows()
+        }
+        (x, y) => same_scalar(x, y),
+    };
+    holds.then_some(tree)
 }
 
-/// Whether `a` and `b` are the same value spelled the same way: the same kind at every node, and
-/// the same text for every scalar (`1` is not `1.0`, `"5"` is not `5`, `~` is not `null`), with a
-/// mapping's keys in the same order. Stricter than jq's `==`, so that no element takes a node's
-/// presentation for a value the node does not print as.
-fn same_value(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
-    if depth >= MAX_VALUE_TREE_DEPTH {
-        return false;
-    }
+/// Whether two scalars are the same value spelled the same way: `1` is not `1.0`, `"5"` is not
+/// `5`, `~` is not `null`. Stricter than jq's `==`, so that no element takes a node's presentation
+/// for a value the node does not print as. A collection is never a scalar.
+fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
     match (a, b) {
         (OwnedValue::Null, OwnedValue::Null) => true,
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
@@ -93,19 +102,6 @@ fn same_value(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
             xk == yk && **x == **y
         }
         (OwnedValue::String(x), OwnedValue::String(y)) => **x == **y,
-        (OwnedValue::Array(x), OwnedValue::Array(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|(x, y)| same_value(x, y, depth + 1))
-        }
-        (OwnedValue::Object(x), OwnedValue::Object(y)) => {
-            x.len() == y.len()
-                && x.has_shadows() == y.has_shadows()
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|((xk, xv), (yk, yv))| xk == yk && same_value(xv, yv, depth + 1))
-        }
         _ => false,
     }
 }
@@ -115,23 +111,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_value_is_kind_and_spelling_strict_5429() {
-        assert!(same_value(&OwnedValue::Int(1), &OwnedValue::Int(1), 0));
-        assert!(!same_value(&OwnedValue::Int(1), &OwnedValue::Float(1.0), 0));
-        assert!(!same_value(
+    fn same_scalar_is_kind_and_spelling_strict_5429() {
+        assert!(same_scalar(&OwnedValue::Int(1), &OwnedValue::Int(1)));
+        assert!(same_scalar(&OwnedValue::Null, &OwnedValue::Null));
+        assert!(!same_scalar(&OwnedValue::Int(1), &OwnedValue::Float(1.0)));
+        assert!(!same_scalar(
             &OwnedValue::Int(5),
-            &OwnedValue::String("5".into()),
-            0
+            &OwnedValue::String("5".into())
         ));
-        assert!(!same_value(
-            &OwnedValue::Array(vec![OwnedValue::Int(1)].into()),
-            &OwnedValue::Array(vec![OwnedValue::Float(1.0)].into()),
-            0
-        ));
-        assert!(same_value(
-            &OwnedValue::Array(vec![OwnedValue::Null].into()),
-            &OwnedValue::Array(vec![OwnedValue::Null].into()),
-            0
-        ));
+        let one = OwnedValue::Array(vec![OwnedValue::Int(1)].into());
+        assert!(!same_scalar(&one, &one));
     }
 }

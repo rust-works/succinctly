@@ -13,8 +13,8 @@ use succinctly::jq::document::{
     DocumentElements, DocumentFields, DocumentValue,
 };
 use succinctly::jq::eval_generic::{
-    attach_dash_comment, to_owned_with_comments, AnchorMark, KeyMap, KeyMeta, LazyElem, MetaBox,
-    KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
+    attach_dash_comment, to_owned_with_comments, to_owned_with_comments_pruned, AnchorMark, KeyMap,
+    KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
 use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
 use succinctly::jq::{
@@ -621,7 +621,31 @@ fn node_pair_as<C: DocumentCursor>(
     node: &C,
     element: bool,
 ) -> Result<ResultWithComments, EvalError> {
-    let (value, mut tree) = to_owned_with_comments::<_, YqSemantics>(&node.value(), Some(node))?;
+    node_pair_with(node, element, to_owned_with_comments::<_, YqSemantics>)
+}
+
+/// [`node_pair`] with one word for each subtree that says nothing
+/// ([`to_owned_with_comments_pruned`], #6880), for a caller that only prints the tree (ADR-0030
+/// P2, #5429): a node's plain subtrees cost no tree nodes.
+pub(super) fn node_pair_pruned<C: DocumentCursor>(
+    node: &C,
+) -> Result<ResultWithComments, EvalError> {
+    let element = node
+        .document_parent()
+        .is_some_and(|parent| parent.value().as_array().is_some());
+    node_pair_with(
+        node,
+        element,
+        to_owned_with_comments_pruned::<_, YqSemantics>,
+    )
+}
+
+fn node_pair_with<C: DocumentCursor>(
+    node: &C,
+    element: bool,
+    convert: fn(&C::Value, Option<&C>) -> Result<ResultWithComments, EvalError>,
+) -> Result<ResultWithComments, EvalError> {
+    let (value, mut tree) = convert(&node.value(), Some(node))?;
     // A mapping member's standalone comments live on its key, which a construction does not carry:
     // `d:` / `  x: 2` / `# f` read as `[.d]` leaves `# f` (the key's foot) behind, while a comment
     // inside the container (`  # f`) is a foot of one of its own keys and rides in the tree (#865).
