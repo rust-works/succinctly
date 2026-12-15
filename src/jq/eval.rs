@@ -94748,6 +94748,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             value: target_value,
             trackable: branch_trackable,
             vivify_empty: branch_vivify_empty,
+            yq_var_noop: branch_yq_var_noop,
             snapshot: branch_snapshot,
             ..
         } in &branches
@@ -94765,6 +94766,7 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
                 }
                 continue;
             }
+            let is_var_noop = S::TAG == EvalTag::Yq && frame.yq_write_target && *branch_yq_var_noop;
             // #843/#986 (#2248 review): checked per branch, right before
             // that branch is indexed, not as an upfront `branches.first()`/
             // `.find()` scan before this loop starts. An upfront scan
@@ -94778,17 +94780,19 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             // already-successful indexing was ever pushed to `out`. See
             // `untrackable_branch_escape`'s own doc comment for why the two
             // conditions stay merged.
-            if let Some(control) =
-                untrackable_branch_escape(trackable, *branch_trackable, k, target_value)
-            {
-                // #3267: of this branch's own value.
-                escape!(guess_escape(
-                    control,
-                    &frame.register_loss,
-                    branch_snapshot,
-                    target_value,
-                    NavKind::of(k),
-                ));
+            if !is_var_noop {
+                if let Some(control) =
+                    untrackable_branch_escape(trackable, *branch_trackable, k, target_value)
+                {
+                    // #3267: of this branch's own value.
+                    escape!(guess_escape(
+                        control,
+                        &frame.register_loss,
+                        branch_snapshot,
+                        target_value,
+                        NavKind::of(k),
+                    ));
+                }
             }
             // yq's NaN key names no element for a write to land on, so `?` does not
             // save it — but only where a number addresses an element at all. On
@@ -94837,6 +94841,13 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             let index_key = matches!(target_value.as_ref(), OwnedValue::Array(_))
                 .then(|| yq_array_string_key_index::<S>(k))
                 .flatten();
+            if is_var_noop {
+                if let Some(e) =
+                    yq_negative_index_error::<S>(target_value, index_key.as_ref().unwrap_or(k))
+                {
+                    escape!(e.into());
+                }
+            }
             let next_value: Cow<'a, OwnedValue> = if scalar_noop {
                 target_value.clone()
             } else {
@@ -94854,16 +94865,21 @@ fn resolve_index_expr_sink<'a, S: EvalSemantics>(
             // `set_path`/`update_path`/`delete_at_path` (#498) — see the
             // note on `resolve_node`'s matching arm for why a wrapper must
             // not survive into the write.
-            let path = PathPrefix::extend(
-                components,
-                if optional {
-                    Expr::Optional(Box::new(component))
-                } else {
-                    component
-                },
-            );
-            // Untracked targets were rejected above.
-            if sink(PathBranch::new(path, next_value, true)) == Demand::Stop {
+            let next_branch = if is_var_noop {
+                PathBranch::yq_var_noop(next_value.into_owned())
+            } else {
+                let path = PathPrefix::extend(
+                    components,
+                    if optional {
+                        Expr::Optional(Box::new(component))
+                    } else {
+                        component
+                    },
+                );
+                // Untracked non-var targets were rejected above.
+                PathBranch::new(path, next_value, true)
+            };
+            if sink(next_branch) == Demand::Stop {
                 stopped_at = Some(pipe_retry_generation());
                 return Demand::Stop;
             }
@@ -95239,10 +95255,12 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             path: components,
             value: target_value,
             trackable: branch_trackable,
+            yq_var_noop: branch_yq_var_noop,
             snapshot: branch_snapshot,
             ..
         } in &branches
         {
+            let is_var_noop = S::TAG == EvalTag::Yq && frame.yq_write_target && *branch_yq_var_noop;
             // #843/#986 (#2248 review): checked per branch, right
             // before that branch is sliced, not as an upfront
             // `.find()` scan before this loop starts. An upfront scan
@@ -95261,17 +95279,22 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             // `target_branches`, which #2249 has since replaced with
             // per-pair re-resolution). See `untrackable_branch_escape`'s
             // own doc comment for why the two conditions stay merged.
-            if let Some(control) =
-                untrackable_branch_escape(trackable, *branch_trackable, &descriptor(), target_value)
-            {
-                // #3267: of this branch's own value.
-                escape!(guess_escape(
-                    control,
-                    &frame.register_loss,
-                    branch_snapshot,
+            if !is_var_noop {
+                if let Some(control) = untrackable_branch_escape(
+                    trackable,
+                    *branch_trackable,
+                    &descriptor(),
                     target_value,
-                    Some(NavKind::Slice),
-                ));
+                ) {
+                    // #3267: of this branch's own value.
+                    escape!(guess_escape(
+                        control,
+                        &frame.register_loss,
+                        branch_snapshot,
+                        target_value,
+                        Some(NavKind::Slice),
+                    ));
+                }
             }
             // #2546: the bounds are ruled on against this branch's own
             // target kind, jq's `INDEX` order (`resolve_computed_slice_bounds`
@@ -95281,7 +95304,8 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
             // `path(.[(0,"x",1):]?)` resumes with `1` instead of
             // raising at the pull site.
             //
-            let alias_target = frame_is_alias_at::<S>(frame, Some(components.as_ref()));
+            let alias_target =
+                !is_var_noop && frame_is_alias_at::<S>(frame, Some(components.as_ref()));
             let kind = if alias_target {
                 SliceTargetKind::Sliceable
             } else {
@@ -95359,16 +95383,21 @@ fn resolve_slice_expr_sink<'a, S: EvalSemantics>(
                     Err(e) => escape!(e.into()),
                 }
             };
-            let path = PathPrefix::extend(
-                components,
-                if optional {
-                    Expr::Optional(Box::new(slice_expr))
-                } else {
-                    slice_expr
-                },
-            );
-            // Untracked targets were rejected above.
-            if sink(PathBranch::new(path, Cow::Owned(next_value), true)) == Demand::Stop {
+            let next_branch = if is_var_noop {
+                PathBranch::yq_var_noop(next_value)
+            } else {
+                let path = PathPrefix::extend(
+                    components,
+                    if optional {
+                        Expr::Optional(Box::new(slice_expr))
+                    } else {
+                        slice_expr
+                    },
+                );
+                // Untracked non-var targets were rejected above.
+                PathBranch::new(path, Cow::Owned(next_value), true)
+            };
+            if sink(next_branch) == Demand::Stop {
                 return Ok(Demand::Stop);
             }
         }
@@ -99602,25 +99631,23 @@ fn try_resolve_yq_var_write_stages<'a>(
     {
         let after = &tail[1..];
         if is_yq_var_write_subexpr(prefix) && is_yq_tracked_var_headed_write_stages(after) {
-            let (prefix_vals, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, value);
+            // #6821: yq's `GET_VARIABLE` emits `$v` once after the preceding stage regardless of
+            // whether `prefix` produced 0 or N outputs; drain `prefix` for errors and then
+            // evaluate the variable-headed tail once.
+            let (_, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, value);
             if let Some(esc) = esc {
                 return Some(ResolveFlow::Escaped(esc));
-            }
-            if prefix_vals.is_empty() {
-                return Some(ResolveFlow::Exhausted);
             }
             let after_expr: Cow<'_, Expr> = if after.len() == 1 {
                 Cow::Borrowed(&after[0])
             } else {
                 Cow::Owned(Expr::Pipe(after.to_vec().into()))
             };
-            for val in &prefix_vals {
-                let flow = emit_yq_var_noop_values(&after_expr, val, sink);
-                if !matches!(flow, ResolveFlow::Exhausted) {
-                    return Some(flow);
-                }
-            }
-            return Some(ResolveFlow::Exhausted);
+            return Some(emit_yq_var_noop_values(
+                &after_expr,
+                &OwnedValue::Null,
+                sink,
+            ));
         }
     }
     None

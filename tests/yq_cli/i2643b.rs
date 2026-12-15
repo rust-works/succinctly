@@ -5,7 +5,8 @@
 //!
 //! Every expected output and exit status below was captured live from pinned yq v4.53.3
 //! (`-o=json -I=0`, plus default YAML for anchor-soundness and comment-preservation checks) and
-//! `/usr/bin/jq` 1.7.1 for jq mode.
+//! `/usr/bin/jq` 1.7.1 for jq mode (except documented differences and `--jq-extensions` rows
+//! noted inline).
 
 use anyhow::Result;
 
@@ -16,6 +17,8 @@ const MAP_JSON: &str = "{\"a\":{\"b\":1},\"c\":{\"b\":1}}\n";
 const ARR: &str = "a: [1, 2, 3]\n";
 const ARR2: &str = "a: [1, 2]\nc: [3, 4]\n";
 const ARR2_JSON: &str = "{\"a\":[1,2],\"c\":[3,4]}\n";
+const ARRK: &str = "a: [1, 2]\nc: [3, 4]\nk: 0\nneg: -5\n";
+const ARRK_JSON: &str = "{\"a\":[1,2],\"c\":[3,4],\"k\":0,\"neg\":-5}\n";
 const ANC: &str = "a: &anc {b: 1}\nd: *anc\nc: {b: 1}\n";
 const JSON: &[&str] = &["-o=json", "-I=0"];
 
@@ -154,6 +157,7 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         "(.a as $y | .c | $y | .b) = 5",
         "(. as $y | $y | .a) = 5",
         "(.a as $y | select(false) | $y.b) = 5",
+        "(.a as $y | .a[] | $y.b) = 5",
         "(.a as $y | .c | $y | key) = 5",
         "(.a as $y | .c | $y.b) |= 5",
         "(.a as $y | .c | $y.b) |= . + 10",
@@ -217,23 +221,51 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
         );
     }
 
-    // Array variable-rooted LHS writes leave the document unchanged.
+    // Array variable-rooted LHS writes leave the document unchanged, including dynamic slices over
+    // comma / `//` containing `$y`.
     for filter in [
         "(.a as $y | .c | $y[0]) = 5",
         "(.a as $y | .c | $y[1:]) = 5",
         "(.a as $y | .c | $y[]) = 5",
         "(.a as $y | .c | $y[] | select(. == 99)) |= error(\"boom\")",
-        // Empty prefixes before a variable-rooted target must short-circuit without running the
-        // variable target's own index/key checks (#2643).
-        "(.a as $y | select(false) | $y[-5]) = 5",
-        "(.a as $y | select(false) | $y[-5]) |= 5",
-        "(.a as $y | select(false) | $y[\"x\"]) = 5",
-        "(.a as $y | .a[] | select(. > 99) | $y[-5]) = 5",
+        "1 as $i | (.a as $y | ($y, .c)[$i:]) = [9]",
+        "1 as $i | (.a as $y | ($y // .c)[$i:]) = [9]",
     ] {
         let (out, err, code) = run(filter, ARR2)?;
         assert_eq!(
             (code, out.as_str(), err.as_str()),
             (0, ARR2_JSON, ""),
+            "{filter}"
+        );
+    }
+
+    // Dynamic index over a comma or `//` containing `$y` (#2643).
+    let (out, err, code) = run("(.a as $y | ($y, .c)[.c[0]]) = 5", ARR2)?;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "{\"a\":[1,2],\"c\":[3,4,null,5]}\n", ""),
+        "(.a as $y | ($y, .c)[.c[0]]) = 5"
+    );
+    for (filter, expected) in [
+        (
+            "(.a as $y | ($y, .c)[.k]) = 5",
+            "{\"a\":[1,2],\"c\":[5,4],\"k\":0,\"neg\":-5}\n",
+        ),
+        (
+            "(.a as $y | ($y, .c)[.k]) |= . + 10",
+            "{\"a\":[1,2],\"c\":[13,4],\"k\":0,\"neg\":-5}\n",
+        ),
+        ("(.a as $y | ($y // .c)[.k]) = 5", ARRK_JSON),
+        (
+            "(.a as $y | (($y, .c)[.k] // .c[1])) = 5",
+            "{\"a\":[1,2],\"c\":[5,4],\"k\":0,\"neg\":-5}\n",
+        ),
+        ("(.a as $y | (($y // .c)[.k] // .c[1])) = 5", ARRK_JSON),
+    ] {
+        let (out, err, code) = run(filter, ARRK)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected, ""),
             "{filter}"
         );
     }
@@ -325,6 +357,7 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
     // while a falsy/empty var operand falls through to the live sibling.
     let alt_cases: &[(&str, &str)] = &[
         ("(.a as $y | ($y.b // .c.b)) = 5", MAP_JSON),
+        ("(.a as $y | (select(false) | $y.b) // .c.b) = 5", MAP_JSON),
         ("(.a as $y | ($y.b // .c.b)) |= 5", MAP_JSON),
         ("(.a as $y | ($y.b // .c.b)) += 5", MAP_JSON),
         ("(.a as $y | ($y.b // .c[error(\"rhs\")])) = 5", MAP_JSON),
@@ -468,14 +501,79 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
             ARR2,
             "Error: Cannot index array with string \"x\"\n",
         ),
+        // `#6821`: yq's `GET_VARIABLE` emits `$y` once even after an empty or multi-output prefix.
         (
-            "(.a as $y | select(false) | $y[-5]) = error(\"boom\")",
+            "(.a as $y | select(false) | $y.b) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | .a[] | $y.b) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | select(false) | $y | .[-5]) = 5",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | select(false) | $y | .[-5]) |= error(\"boom\")",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        // Note: in yq v4.53.3 `select(false) | $y[-5]` evaluates the bracket index against the
+        // empty context and splats `$y[]` so `|=` reaches `Error: boom`; succinctly lowers
+        // `$y[-5]` to `$y | .[-5]` and raises out-of-range first (both exit 1; documented in
+        // `docs/compliance/yq/limitations.md`).
+        (
+            "(.a as $y | select(false) | $y[-5]) |= error(\"boom\")",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | .a[] | $y[-5]) = 5",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | ($y, .c)[.c[0]]) |= error(\"boom\")",
             ARR2,
             "Error: boom\n",
         ),
         (
-            "(.a as $y | .a[] | select(. == 1) | $y[-5]) = 5",
+            "1 as $i | (.a as $y | ($y, .c)[$i:]) |= error(\"boom\")",
             ARR2,
+            "Error: boom\n",
+        ),
+        (
+            "1 as $i | (.a as $y | ($y // .c)[$i:]) |= error(\"boom\")",
+            ARR2,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y, .c)[.k]) |= error(\"boom\")",
+            ARRK,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y // .c)[.k]) |= error(\"boom\")",
+            ARRK,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | ($y, .c)[.neg]) = 5",
+            ARRK,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | ($y // .c)[.neg]) = 5",
+            ARRK,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | ($y, .c)[.neg]?) = 5",
+            ARRK,
             "Error: index [-5] out of range, array size is 2\n",
         ),
         (
@@ -544,6 +642,7 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
         ("(.a as $y | .c | ($y, .b)) += 1", MAP),
         ("(.a as $y | ($y.b // .c.b)) -= \"bad\"", MAP),
         ("(.a as $y | ($y, .c) | .b) -= \"bad\"", MAP),
+        ("(.a as $y | select(false) | $y.b) -= \"bad\"", MAP),
     ] {
         let (out, err, code) = run(filter, doc)?;
         assert_eq!(code, 1, "{filter}");

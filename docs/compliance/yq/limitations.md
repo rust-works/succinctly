@@ -6290,6 +6290,8 @@ Still different, each in yq v4.53.3 against `succinctly yq`:
 
 - **Vivifying an absent prefix or absent `//` left before a variable-rooted write target.**
   `(.a as $y | .c | $y.b) = 5` over `a: {b: 1}` (where `.c` is absent) creates `c: null` in yq, and `(.a as $y | (.missing // $y.b)) = 5` creates `missing: null` in yq; both leave the document unchanged here.
+- **Bracket-indexing a variable after an empty prefix (`select(false) | $y[-5]`).**
+  In yq `select(false) | $y[-5]` evaluates the bracket index against the empty context and splats `$y[]` (so `(.a as $y | select(false) | $y[-5]) = 5` exits 0 in yq), whereas succinctly lowers `$y[-5]` to `$y | .[-5]` and raises out-of-range on both reads and writes.
 - **Climbing back to the live document via `parent` in a variable-rooted write target.**
   `(.a as $y | .c | $y | parent) = 5` replaces the document with `5` in yq, and leaves the document unchanged here.
 - **Mutating a sibling subtree through `with(...)` or `|=`.**
