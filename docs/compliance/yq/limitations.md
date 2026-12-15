@@ -4348,7 +4348,7 @@ yq's update-or-create idiom (`alternative-default-value.md`) is read as yq reads
 The parser writes it as the writes, `(L |= .) | ([L] | .[0] | not | not) as $t | select($t | not) |= NEXT` for each left operand, followed by the update of `if L0 then L0 elif ... else . end`, so the update's value is written once and comments, anchors and flow style are kept as for any write (`yq_alternative_target`).
 Still differing:
 
-- A `//` inside a larger target (`(.a // (.a = 0)).y = 1`, `((.a // .z) | .y) = 1`) keeps the path resolver's reading.
+- A `//` inside a larger target (`(.a // (.a = 0)).y = 1`) keeps the path resolver's reading.
 - In value position the write is not seen by the left operand: `.a // (.a = 5)` is the document with `a: 5` here and `5` in yq, which reads `.a` again after the write; yq does so only where its context is editable (a pipe stage), and `(.a // (.a = 0)) * 2` multiplies the document in both.
   An idiom bound as a value (`((.a // (.a = 0)) += 1) as $v | $v`) is the updated document here, where yq, reading the binding's source in a read-only context, raises the error of adding `1` to the document.
 - A comma behind a binding in the last operand (`(.a // (.x as $v | .a = 0, .b = 1)) += 1`) targets the left node once here; yq gets it twice, one for each output of the comma, and adds `1` twice (`a: 2`).

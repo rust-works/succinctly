@@ -69488,7 +69488,6 @@ fn flow_halt_code(flow: &Flow) -> Option<i32> {
 /// `invalid_path_expression_near_iterate` itself when it is not.
 fn resolve_iterate_sink<'a, S: EvalSemantics>(
     value: &'a OwnedValue,
-    trackable: bool,
     frame: &Frame,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
@@ -69558,11 +69557,9 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
                 && frame.yq_write_target.is_write()
                 && frame.yq_in_alt_left =>
         {
-            if trackable {
-                if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
-                    let iter_path = PathPrefix::extend(at, Expr::Iterate);
-                    vivify.borrow_mut().push(&iter_path);
-                }
+            if let (Some(vivify), Some(at)) = (&frame.yq_alt_vivify, &frame.at) {
+                let iter_path = PathPrefix::extend(at, Expr::Iterate);
+                vivify.borrow_mut().push(&iter_path);
             }
             ResolveFlow::Exhausted
         }
@@ -70362,7 +70359,7 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
                     .into(),
                 );
             }
-            resolve_iterate_sink::<S>(value, trackable, frame, sink)
+            resolve_iterate_sink::<S>(value, frame, sink)
         }
         // `select(f)` and the typeof filters (`objects`, `arrays`, ...) add no
         // path component of their own — they either pass a branch through

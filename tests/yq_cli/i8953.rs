@@ -433,6 +433,11 @@ fn alt_comma_vivifies_left_keys_in_order_8953() -> Result<()> {
             DOC,
             "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}]},\"m1\":null,\"m2\":null,\"m3\":{\"x\":5,\"y\":5},\"m4\":{\"x\":5,\"y\":5}}\n",
         ),
+        (
+            "((.a // .z) | .y) = 1",
+            "b: camel\n",
+            "{\"b\":\"camel\",\"a\":null,\"z\":{\"y\":1}}\n",
+        ),
         // Variables on LHS too
         (
             ".c as $y | (($y.m1, .m2) // (.m3, .c.b)) = 5",
@@ -472,6 +477,11 @@ fn alt_comma_vivifies_left_keys_in_order_8953() -> Result<()> {
             DOC,
             "{\"a\":1,\"c\":{\"d\":[1,{\"e\":3}]}}\n",
         ),
+        (
+            "del((.m1 | select(false)) // .c.b)",
+            DOC,
+            "{\"a\":1,\"c\":{\"d\":[1,{\"e\":3}]}}\n",
+        ),
         ("sort_keys((.m1, .m2) // (.m3, .c.b))", DOC, DOC_JSON),
     ] {
         let (out, err, code) = run(filter, doc)?;
@@ -482,7 +492,8 @@ fn alt_comma_vivifies_left_keys_in_order_8953() -> Result<()> {
         );
     }
 
-    // `//=` requires `--jq-extensions` in yq mode (#6981) and preserves key order.
+    // `--jq-extensions`: `//=` preserves key order (#6981), and `limit(1; ...)` exercises early
+    // consumer stops on both truthy and unreplaced-falsy left branches.
     for (filter, expected) in [
         (
             "((.m1, .m2) // (.m3, .c.b)) //= 5",
@@ -491,6 +502,14 @@ fn alt_comma_vivifies_left_keys_in_order_8953() -> Result<()> {
         (
             ".c as $y | ((.m1, .m2) // (.m3, $y.b)) //= 5",
             "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}]},\"m1\":null,\"m2\":null,\"m3\":5}\n",
+        ),
+        (
+            "limit(1; (.a, .c.b) // .m1) = 5",
+            "{\"a\":5,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}]}}\n",
+        ),
+        (
+            "limit(1; (.m1, .m2) // select(false)) = 5",
+            "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}]},\"m1\":5,\"m2\":null}\n",
         ),
     ] {
         let (out, err, code) =
@@ -518,6 +537,11 @@ fn alt_comma_vivify_errors_8953() -> Result<()> {
             "((.m1, error(\"l\")) // error(\"r\")) |= 5",
             DOC,
             "Error: l\n",
+        ),
+        (
+            "(([1, 2] | .[0] | error(\"e\")) // .c.b) = 5",
+            DOC,
+            "Error: e\n",
         ),
         (
             "((.m1, .m2) // (.m3, error(\"boom\"))) = 5",
