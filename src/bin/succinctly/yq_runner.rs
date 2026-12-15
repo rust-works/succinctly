@@ -19498,8 +19498,9 @@ fn resolve_leading_del_index(write_tail: &Expr, seq_val: &OwnedValue) -> Option<
     }
 }
 
-/// Whether `expr` contains a `del(...)` or `delpaths(...)` whose target is not a static path
-/// (#8484), so root-level element deletions may not be accounted for in `write_targets`.
+/// Whether `expr` contains a `del(...)`, `delpaths(...)`, or self-deleting `with`/`|=` whose
+/// target is not a static path (#8484), so root-level element deletions may not be accounted for
+/// in `write_targets`.
 fn has_non_static_del(expr: &Expr) -> bool {
     fn static_del_arg(arg: &Expr) -> bool {
         match strip_parens(arg) {
@@ -19510,10 +19511,21 @@ fn has_non_static_del(expr: &Expr) -> bool {
             }
         }
     }
-    jq::walk::any_subexpr(expr, &mut |e| match e {
-        Expr::Builtin(Builtin::DelPaths(_)) => true,
-        Expr::Builtin(Builtin::Del(arg)) => !static_del_arg(arg),
-        _ => false,
+    fn has_raw_non_static_del(expr: &Expr) -> bool {
+        jq::walk::any_subexpr(expr, &mut |e| match e {
+            Expr::Builtin(Builtin::DelPaths(_)) => true,
+            Expr::Builtin(Builtin::Del(arg)) => !static_del_arg(arg),
+            _ => false,
+        })
+    }
+    let mut stages = Vec::new();
+    flatten_pipe_stages(expr, &mut stages);
+    stages.into_iter().any(|stage| match strip_parens(stage) {
+        // `with(PATH; del(.))` / `PATH |= del(.)` deletes `PATH` directly (same as `del(PATH)`).
+        Expr::Update { path, filter } if is_self_deleting_update_filter(filter) => {
+            !static_del_arg(path)
+        }
+        other => has_raw_non_static_del(other),
     })
 }
 
@@ -19572,15 +19584,24 @@ fn classify_seq_write_tail(expr: &Expr) -> (SeqTailShape, usize) {
     let mut all_del_or_append = true;
 
     for stage in stages {
-        match strip_parens(stage) {
+        let stage = strip_parens(stage);
+        let is_del_stage = matches!(stage, Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)))
+            || matches!(
+                stage,
+                Expr::Update { path, filter }
+                    if !matches!(strip_parens(path), Expr::Identity)
+                        && is_self_deleting_update_filter(filter)
+            );
+        if is_del_stage {
+            del_stages += 1;
+            if seen_append {
+                del_after_append = true;
+            }
+            continue;
+        }
+        match stage {
             Expr::Identity
             | Expr::Builtin(Builtin::Select(_) | Builtin::Debug | Builtin::DebugMsg(_)) => {}
-            Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_)) => {
-                del_stages += 1;
-                if seen_append {
-                    del_after_append = true;
-                }
-            }
             Expr::Update { path, filter: rhs } | Expr::Assign { path, value: rhs }
                 if matches!(strip_parens(path), Expr::Identity) =>
             {
