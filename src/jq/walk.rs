@@ -28,7 +28,7 @@ use std::rc::Rc;
 use super::expr::ArithSettleMemo;
 use super::{
     BoundBody, Builtin, Expr, FuncDefBound, ObjectEntry, ObjectKey, Pattern, PatternEntry,
-    StringPart,
+    StringPart, YqAsWithOuter,
 };
 #[cfg(test)]
 use super::{FuncDefData, Param};
@@ -1045,6 +1045,13 @@ pub fn map_subexprs(expr: &Expr, mut f: &mut dyn FnMut(&Expr) -> Expr) -> Expr {
             var: var.clone(),
             body: Box::new(f(body)),
         },
+        Expr::YqAsWithOuter(b) => Expr::YqAsWithOuter(Box::new(YqAsWithOuter {
+            expr: f(&b.expr),
+            var: b.var.clone(),
+            body: f(&b.body),
+            outer: f(&b.outer),
+            outer_doc: b.outer_doc,
+        })),
         Expr::Reduce {
             input,
             patterns,
@@ -1308,6 +1315,10 @@ macro_rules! search_children {
                 value: right,
                 ..
             } => $rec!(left) || $rec!(right),
+
+            Expr::YqAsWithOuter(b) => {
+                $rec!(&b.expr) || $rec!(&b.body) || $rec!(&b.outer)
+            }
 
             Expr::Try { expr, catch } => {
                 $rec!(expr)
@@ -1639,6 +1650,11 @@ pub fn yq_computed_keys_reach_output(expr: &Expr) -> bool {
         Expr::As { expr, body, .. } => {
             !builds_computed_key(expr) && yq_computed_keys_reach_output(body)
         }
+        Expr::YqAsWithOuter(b) => {
+            !builds_computed_key(&b.expr)
+                && !builds_computed_key(&b.outer)
+                && yq_computed_keys_reach_output(&b.body)
+        }
         other => !builds_computed_key(other),
     }
 }
@@ -1670,6 +1686,7 @@ pub fn yq_only_reads_and_builds(expr: &Expr) -> bool {
                 | Expr::Literal(_)
                 | Expr::Var(_)
                 | Expr::As { .. }
+                | Expr::YqAsWithOuter(_)
                 | Expr::Pipe(_)
                 | Expr::Comma(_)
                 | Expr::Paren(_)
@@ -2269,6 +2286,7 @@ fn stage_escapes_own_input(expr: &Expr) -> bool {
         | Expr::StringInterpolation(..)
         | Expr::Format(..)
         | Expr::As { .. }
+        | Expr::YqAsWithOuter(_)
         | Expr::Var(..)
         | Expr::TrackedVar(..)
         | Expr::Loc { .. }
@@ -2660,6 +2678,7 @@ fn node_reads_ambient(node: &Expr) -> bool {
         | Expr::NthExpr { .. }
         | Expr::Repeat(_)
         | Expr::As { .. }
+        | Expr::YqAsWithOuter(_)
         | Expr::AsPattern { .. }
         | Expr::Label { .. }
         | Expr::FuncDef { .. }

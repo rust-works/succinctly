@@ -3381,6 +3381,7 @@ fn runs(expr: &Expr) -> bool {
         Expr::DefCall { .. }
         | Expr::Shared(_)
         | Expr::DeferredVar(_)
+        | Expr::YqAsWithOuter(_)
         | Expr::NamespacedCall { .. }
         | Expr::MetaAssign { .. }
         | Expr::RecursiveDescentWithKeys

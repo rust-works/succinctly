@@ -334,6 +334,7 @@ fn may_yield_many(expr: &Expr) -> bool {
                 || matches!(&entry.key, ObjectKey::Expr(key) if may_yield_many(key))
         }),
         Expr::As { expr, body, .. } => may_yield_many(expr) || may_yield_many(body),
+        Expr::YqAsWithOuter(b) => may_yield_many(&b.expr) || may_yield_many(&b.body),
         _ => true,
     }
 }
@@ -500,9 +501,34 @@ fn walk(expr: &Expr, var: &str, st: State, piped: bool) -> Option<State> {
         } => {
             walk(expr, var, st, false)?;
             if inner == var {
+                // #8963, #8743: in yq mode an inner `as $var` whose source may yield nothing keeps
+                // the enclosing `$var`, so a body that still mentions `$var` may read our binding
+                // through `Expr::YqAsWithOuter`; keep the outer bind eager unless the inner source
+                // is guaranteed non-empty (e.g. `. as $d | 1 as $d | $d`).
+                if st.yq
+                    && !super::eval::yq_as_source_guaranteed_nonempty(expr)
+                    && mentions_var(body, var)
+                {
+                    return None;
+                }
                 Some(st.with(Ambient::Opaque))
             } else {
                 walk(body, var, st.repeating(may_yield_many(expr)), piped)
+            }
+        }
+        Expr::YqAsWithOuter(b) => {
+            walk(&b.expr, var, st, false)?;
+            walk(&b.outer, var, st, false)?;
+            if b.var == var {
+                if st.yq
+                    && !super::eval::yq_as_source_guaranteed_nonempty(&b.expr)
+                    && mentions_var(&b.body, var)
+                {
+                    return None;
+                }
+                Some(st.with(Ambient::Opaque))
+            } else {
+                walk(&b.body, var, st.repeating(may_yield_many(&b.expr)), piped)
             }
         }
         other => opaque(other),

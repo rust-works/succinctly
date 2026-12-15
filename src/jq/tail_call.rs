@@ -239,6 +239,9 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         Expr::As {
             expr: source, body, ..
         } if cx.own.is_some() => settles(source, budget, cx) && settles(body, budget, cx),
+        Expr::YqAsWithOuter(b) if cx.own.is_some() => {
+            settles(&b.expr, budget, cx) && settles(&b.body, budget, cx)
+        }
         // One write, or read, per path (and value) its arguments yield: a memoised recursion
         // stores its answer with `setpath` (Rosetta Code's Hofstadter Q sequence).
         Expr::Builtin(Builtin::SetPath(path, value)) if cx.own.is_some() => {
@@ -321,6 +324,9 @@ fn settles(expr: &Expr, budget: &mut u32, cx: &Ctx<'_>) -> bool {
         Expr::As {
             expr: source, body, ..
         } if cx.wide => settles(source, budget, cx) && settles(body, budget, cx),
+        Expr::YqAsWithOuter(b) if cx.wide => {
+            settles(&b.expr, budget, cx) && settles(&b.body, budget, cx)
+        }
         // A destructuring bind with one pattern binds once per output of its source; one with
         // alternatives (`?//`) is retried by a failure raised after it, so it streams.
         Expr::AsPattern {
