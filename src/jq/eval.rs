@@ -99654,7 +99654,7 @@ fn yq_extract_noop_write_expr(path_expr: &Expr, bound_vars: &[&str]) -> Option<E
         Expr::Pipe(stages) if stages.iter().all(is_yq_var_write_subexpr) => {
             for (i, stage) in stages.iter().enumerate() {
                 if let Some(noop_stage) = yq_extract_noop_write_expr(stage, bound_vars) {
-                    let mut rebuilt = Vec::with_capacity(stages.len());
+                    let mut rebuilt = vec_with_capacity(stages.len());
                     rebuilt.extend(stages[..i].iter().cloned());
                     rebuilt.push(noop_stage);
                     rebuilt.extend(stages[i + 1..].iter().cloned());
