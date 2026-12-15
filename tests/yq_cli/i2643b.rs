@@ -464,11 +464,11 @@ fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
             ".a as $x | (.a as $y | (($x.missing, $y.b) // .c.b)) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
         ),
-        // Live absent `.a.missing` falls back to `.c.b = 5` (yq also vivifies `a.missing: null`,
-        // while succinctly leaves `.a` without vivifying absent `//` left keys).
+        // Live absent `.a.missing` vivifies `a.missing: null` before falling back to `.c.b = 5`
+        // (#8953).
         (
             "(.a as $y | ((.a.missing, $y.b) // .c.b)) = 5",
-            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+            "{\"a\":{\"b\":1,\"missing\":null},\"c\":{\"b\":5}}\n",
         ),
         // `#6821`: inside plain `=` Pass 2, a later `$y` stage still re-seeds once even after an
         // earlier `$y.missing` stage yielded 0 outputs.

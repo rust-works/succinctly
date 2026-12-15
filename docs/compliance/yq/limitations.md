@@ -3736,7 +3736,7 @@ The same holds for a mapping read inside `map(...)` (`[.a] | map(.[5] | key)`) a
 The eager path walker (`navigate_static_component_ref`) reads a numeric index on a mapping by its key text, so `(.a[1], .a[2]) = 7`, `(.a[1], .a.x) |= "q"`, `(.a[1] // .z) = 3`, `(.a | select(.[1] == "y") | .[1]) = 1` and `(.a[1], .l[0]) = 3` update the members as in yq.
 `del()` follows yq's key-tag rule ([#2353](https://github.com/rust-works/succinctly/issues/2353), [#8726](https://github.com/rust-works/succinctly/issues/8726)): a *terminal* deletion of an int-keyed mapping entry (`1:`) leaves it alone (`del(.a[1], .l[0])` leaves `1:` and deletes `.l[0]`), a terminal deletion of a string-keyed entry (`"1":`) removes it, and a continuation walks into the member (`del(.a[1].b)` and `del(.a[1].b, .l[0])` delete `b` from the `1:` member), through `delete_path_steps` for one path and `delete_trie_array` for a comma-grouped set.
 A grouped `del()` carrying a float-spelled index keeps raising (`del(.a[1.0].b, .a[1].c)`): the trie's edge keeps the truncated index, not its spelling, so it cannot tell the `1.0:` member from `1:`, and refusing beats deleting from the wrong one.
-Two residues are shared with string keys and not specific to this issue: `(.a[9] // .z) = 3` does not create the `9:` key that yq's `//` leaves behind as `null`, and a grouped `del()` continuing past a scalar (`del(.a[1].b[0], .l[0])`, `del(.a.x.y[0], .l[0])`) raises `Cannot index number with number` where the single-path form and yq no-op.
+One residue is shared with string keys and not specific to this issue: a grouped `del()` continuing past a scalar (`del(.a[1].b[0], .l[0])`, `del(.a.x.y[0], .l[0])`) raises `Cannot index number with number` where the single-path form and yq no-op (`(.a[9] // .z) = 3` now vivifies `9: null` as yq does, since [#8953](https://github.com/rust-works/succinctly/issues/8953)).
 
 **A boolean, `null`, or collection index into a mapping or absent container ([#4087](https://github.com/rust-works/succinctly/issues/4087), [#8490](https://github.com/rust-works/succinctly/issues/8490)).**
 yq's `matchKey` compares mapping keys by `node.Value` — `"true"`, `"false"`, `"null"` for booleans and `null`, and `""` for sequence or mapping nodes (such as `first(.[])` over a mapping whose first matching member is a sequence or mapping).
@@ -4337,23 +4337,18 @@ stage is such a `//` is driven by the streaming pipe so a document node and a co
 replacement can reach the next stage together (`.a[] // 9 | line`). Checked against yq on 2,590
 filter/input rows and 24 position rows, on the cursor and the DOM route.
 
-In path position (`((.a, .b) // .c) = 9`, `del((.a, .b) // .c)`) the rule is the same
-(`resolve_alternative_per_left_output_sink`): the truthy `b` and the replacement `c` are written, not `b` alone.
+In path position (`((.a, .b) // .c) = 9`, `del((.a, .b) // .c)`) the rule is the same (`resolve_alternative_per_left_output_sink`): the truthy `b` and the replacement `c` are written, not `b` alone.
+Since [#8953](https://github.com/rust-works/succinctly/issues/8953), write targets (`=`, `|=`, `+=`, `-=`, `*=`, `//=`) also evaluate all of the left operand first and vivify every walked missing left path in left-to-right order before any right-hand write (`((.m1, .m2) // (.m3, .c.b)) = 5`, `.c as $y | ((.m1, .m2) // (.m3, $y.b)) = 5`, `(.a // .z) += 1`, `(.a // "x") = 1`, `(.a // .z // .y) = 1`; pinned in `tests/yq_cli/i8953.rs`).
 
-One residual is *not* about `//`: yq's key lookup **auto-creates** a missing key in the tree it
-is reading, so `.zz // .[]?` on `{"a":1}` iterates a document that now holds `zz: null` and
-prints `1`, `null` (it prints `null`, `1`, `null` for `(.zz, .[]?)` with no `//` at all). The
-25 rows of that grid that still differ are all this (`.a.b // .a`, `(.a // .b) = 5` on a
-document with no `a`, ...) plus an unrelated `map` over a mapping; and `del((.a, .b) // .zz)`, where
-yq deletes the key it just created and loses `a` as well (`{"c":2}`; here `{"a":null,"c":2}`).
+One residual is *not* about `//`: yq's key lookup **auto-creates** a missing key in the tree it is reading, so `.zz // .[]?` on `{"a":1}` iterates a document that now holds `zz: null` and prints `1`, `null` (it prints `null`, `1`, `null` for `(.zz, .[]?)` with no `//` at all).
+The remaining read-position rows of that grid (`.a.b // .a`, ...) plus an unrelated `map` over a mapping, and `del((.a, .b) // .zz)`, where yq deletes the key it just created and loses `a` as well (`{"c":2}`; here `{"a":null,"c":2}`), still differ.
 
 yq's update-or-create idiom (`alternative-default-value.md`) is read as yq reads it since #7068: an update whose target is a `//` chain of operands that each name one node by fixed steps (`.a`, `.a.b`, `.l[3]`), ending in an operand that writes, applies that write to the document the update works on and then tests the left operands again.
 `(.a // (.a = 0)) += 1` creates `a: 1`, and `(.a // (.c.d = 0)) += 1` adds `1` to the document, the error yq raises.
 The parser writes it as the writes, `(L |= .) | ([L] | .[0] | not | not) as $t | select($t | not) |= NEXT` for each left operand, followed by the update of `if L0 then L0 elif ... else . end`, so the update's value is written once and comments, anchors and flow style are kept as for any write (`yq_alternative_target`).
 Still differing:
 
-- A chain that ends in anything but a write does not create its left operands: `(.a // .z) += 1` leaves `a: null` beside `z: 1` in yq, and only `z: 1` here; `(.a // "x") = 1` writes `a: null` in yq and nothing here.
-- A `//` inside a larger target (`(.a // (.a = 0)).y = 1`, `((.a // .z) | .y) = 1`) keeps the path resolver's reading.
+- A `//` inside a larger target (`(.a // (.a = 0)).y = 1`) keeps the path resolver's reading.
 - In value position the write is not seen by the left operand: `.a // (.a = 5)` is the document with `a: 5` here and `5` in yq, which reads `.a` again after the write; yq does so only where its context is editable (a pipe stage), and `(.a // (.a = 0)) * 2` multiplies the document in both.
   An idiom bound as a value (`((.a // (.a = 0)) += 1) as $v | $v`) is the updated document here, where yq, reading the binding's source in a read-only context, raises the error of adding `1` to the document.
 - A comma behind a binding in the last operand (`(.a // (.x as $v | .a = 0, .b = 1)) += 1`) targets the left node once here; yq gets it twice, one for each output of the comma, and adds `1` twice (`a: 2`).
@@ -6243,7 +6238,7 @@ The parser does it in yq mode (`yq_var_write_rebind` in [src/jq/parser.rs](../..
 
 Since [#8454](https://github.com/rust-works/succinctly/issues/8454) and [#2643](https://github.com/rust-works/succinctly/issues/2643), `del($x)`, `del($x | length)`, `del($x | tag)`, `del($x | kind)`, `del($x | key)`, `del($x[1:])`, `del($x[$i:])`, `del($x[0] | parent)`, `del(.a as $x | $x)`, `del(.a as $x | .c | $x)`, `.a as $y | del($y) | .a = 3 | del($y)`, `.a[1] as $y | del(.a[0]) | del($y)`, and relative subtree forms (`.a.b as $y | .a | del($y)`, `.a.b as $y | .c | del($y)`) also match yq: `$x` carries the bound node's live slot so `del($x)` and parent-preserving stages delete it from the document while stepping into `$x`'s copy (`del($x[0])`, `del($x[])`) still mutates only the copy.
 Variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`, `(.a as $y | .a | $y.b) = 5`, `(. as $y | $y.a) = 5`, `(. as $y | $y.a.b) = 5`, `(.a as $y | $y) = 5`, `|=`, `+=`, `-=`, `*=`, `//=` under `--jq-extensions`, `//` alternatives such as `(.a as $y | ($y.b // .c.b)) = 5`, mixed commas with live siblings including `(.a as $y | ($y, .c) | .b) = 5`, and writes inside constructions such as `.a as $y | [$y.b = 5]` and `.a as $y | {"k": ($y.b = 5)}`) also leave the document unchanged in yq mode while propagating LHS, RHS, update-filter, and compound-arithmetic errors (pinned in `tests/yq_cli/i2643b.rs`).
-Since [#8935](https://github.com/rust-works/succinctly/issues/8935), a `//` write target that falls through to a variable-rooted operand (`(.a as $y | (.missing // $y.b)) = 5`, `|=`, `+=`, nested paths, arrays, `.missing[]`, `select(false)`-dropped left paths, and aliases) also auto-creates its left path(s) in source order as yq does (pinned in `tests/yq_cli/i8935.rs`).
+Since [#8935](https://github.com/rust-works/succinctly/issues/8935) and [#8953](https://github.com/rust-works/succinctly/issues/8953), a `//` write target (with or without a variable-rooted operand, including commas on both sides such as `((.m1, .m2) // (.m3, .c.b)) = 5` and `.c as $y | ((.m1, .m2) // (.m3, $y.b)) = 5`, `|=`, `+=`, nested paths, arrays, `.missing[]`, `select(false)`-dropped left paths, and aliases) auto-creates all walked left-hand path(s) in left-to-right order before any right-hand write as yq does (pinned in `tests/yq_cli/i8935.rs` and `tests/yq_cli/i8953.rs`).
 
 Still different, each in yq v4.53.3 against `succinctly yq`:
 
