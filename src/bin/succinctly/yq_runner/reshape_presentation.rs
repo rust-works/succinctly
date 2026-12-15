@@ -414,9 +414,13 @@ fn pure_tail_stage(expr: &Expr) -> bool {
 
 /// Whether `expr` is a pure expression [`trace`] can safely replay as the right side of an
 /// assignment (`.c = .a + null`, `.c = (.a + "z")`, #7070): no variables, environment reads,
-/// file loads, or `pick`/`omit` whole-document walks.
+/// file loads, `pick`/`omit` whole-document walks, or mutating subexpressions.
 pub(super) fn assign_rhs_supported(expr: &Expr) -> bool {
-    pure_tail_stage(expr) && !contains_pick(expr)
+    pure_tail_stage(expr)
+        && !succinctly::jq::walk::contains_builtin(expr, |b| {
+            matches!(b, Builtin::Pick(_) | Builtin::Omit(_))
+        })
+        && !expr_mutates(expr)
 }
 
 /// Index `k` where a pipe `parts` splits into a `keys`-bearing navigation construction
@@ -3304,7 +3308,14 @@ fn merge_tree(
             .map(|i| lt.at_index(i).clone())
             .chain(core::iter::once(appended))
             .collect();
-        Some(CommentTree::array(lt.meta().clone(), children))
+        // #7070: an empty flow sequence `[]` that `+` fills with a mapping becomes a block
+        // sequence in yq (`a: []` with `.a + {"k": 1}` is `- k: 1`), keeping any anchor.
+        let mut meta = lt.meta().clone();
+        if l.is_empty() && meta.style == "flow" {
+            meta.style = "";
+            meta.comment = None;
+        }
+        Some(CommentTree::array(meta, children))
     } else {
         // Replaced arrays take the RHS children, unlike recursive mapping
         // merges. Kind changes likewise have no left child provenance.

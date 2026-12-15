@@ -4644,6 +4644,25 @@ fn strip_parens(expr: &Expr) -> &Expr {
     }
 }
 
+/// Whether `value` is a `+` or `*` chain whose leftmost operand is `path` (`.a = .a + ...`,
+/// `.a = .a * ...`, `.a = (.a + ["z"]) + ["w"]`, #7070): such a write extends `path` itself
+/// rather than copying another container's flow style onto an empty `[]` / `{}`.
+fn is_self_merge_assign(path: &Expr, value: &Expr) -> bool {
+    let target = strip_parens(path);
+    let mut cur = strip_parens(value);
+    let mut saw_merge = false;
+    while let Expr::Arithmetic {
+        op: ArithOp::Add | ArithOp::Mul(_),
+        left,
+        ..
+    } = cur
+    {
+        saw_merge = true;
+        cur = strip_parens(left);
+    }
+    saw_merge && cur == target
+}
+
 /// Whether `expr` is a string literal written in the filter (`"z"`), parentheses aside (#7070).
 fn is_string_literal(expr: &Expr) -> bool {
     matches!(strip_parens(expr), Expr::Literal(Literal::String(_)))
@@ -5403,13 +5422,10 @@ fn collect_write_targets_with_aliases_and_int_keys(
             // not closed is a `copies` write: the node it copies brings its presentation.
             Expr::Assign { path, value } => {
                 let closed = is_closed_literal(value) || builds_bool(value);
-                // `.a = .a + ...`: grows or extends the target itself rather than copying another
-                // node onto it, so an empty flow `[]` / `{}` becomes block-styled (`grown`, #7070).
-                let self_add = matches!(
-                    strip_parens(value),
-                    Expr::Arithmetic { op: ArithOp::Add, left, .. }
-                        if strip_parens(left) == strip_parens(path)
-                );
+                // `.a = .a + ...`, `.a = .a * ...`, `.a = (.a + ...) + ...`: grows or extends the
+                // target itself rather than copying another node onto it, so an empty flow `[]` /
+                // `{}` becomes block-styled (`grown`, #7070).
+                let self_merge = is_self_merge_assign(path, value);
                 // `.a = .a + "z"`: the right side reads the same path and adds a string literal.
                 let appends = matches!(
                     strip_parens(value),
@@ -5420,7 +5436,7 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 push_appending(
                     path,
                     WriteKind::Set,
-                    (closed, !closed && !self_add),
+                    (closed, !closed && !self_merge),
                     appends,
                     out,
                 ) && attach_literal_keys(&mut out[before..], value, KeyWrite::Replace)
@@ -13277,22 +13293,51 @@ fn propagate_assign_copied_presentation(
     let Some(stages) = collect_copy_chain(expr) else {
         return;
     };
-    let lone = stages.len() == 1;
+    let stage_count = stages.len();
+    let lone = stage_count == 1;
+    let has_merge_stage = stages.iter().any(|s| match s {
+        CopyStage::Assign(_, value_expr) => is_assign_merge_rhs(value_expr),
+        CopyStage::AddSub(AssignOp::Add, _, value_expr) => is_assign_merge_rhs(value_expr),
+        _ => false,
+    });
     let track_values = !lone
-        && stages
-            .iter()
-            .any(|s| matches!(s, CopyStage::AddSub(..) | CopyStage::Del(_)));
+        && (has_merge_stage
+            || stages
+                .iter()
+                .any(|s| matches!(s, CopyStage::AddSub(..) | CopyStage::Del(_))));
     let mut cur_value: Option<OwnedValue> = track_values.then(|| pristine_value.clone());
+    let mut cur_tree: Option<CommentTree> = (!lone && has_merge_stage).then(|| pristine.clone());
     for (stage, item) in stages.into_iter().enumerate() {
         let (compound_op, path_expr, value_expr) = match item {
             CopyStage::Assign(path_expr, value_expr) => (None, path_expr, value_expr),
             CopyStage::AddSub(op, path_expr, value_expr) => (Some(op), path_expr, value_expr),
             CopyStage::Del(path) => {
+                let prev_val = cur_tree.is_some().then(|| cur_value.clone()).flatten();
                 if cur_value
                     .as_mut()
                     .is_some_and(|v| del_owned_at(v, &path).is_none())
                 {
                     cur_value = None;
+                    cur_tree = None;
+                } else if let (Some(prev_val), Some(next_val), Some(prev_tree)) =
+                    (prev_val, cur_value.as_ref(), cur_tree.take())
+                {
+                    let del_target = WriteTarget {
+                        path,
+                        kind: WriteKind::Del,
+                        fresh: false,
+                        copies: false,
+                        stage: 0,
+                        appends: false,
+                        literal_keys: None,
+                        spelled_keys: Vec::new(),
+                    };
+                    cur_tree = Some(reconcile_presentation(
+                        &prev_val,
+                        &prev_tree,
+                        next_val,
+                        &[del_target],
+                    ));
                 }
                 continue;
             }
@@ -13313,6 +13358,7 @@ fn propagate_assign_copied_presentation(
         let Some(raw_targets) = static_nav_targets(path_expr, true) else {
             if track_values {
                 cur_value = None;
+                cur_tree = None;
             }
             continue;
         };
@@ -13320,6 +13366,7 @@ fn propagate_assign_copied_presentation(
             None => copied_reads(value_expr, lone, &raw_targets),
             Some(_) => static_nav_steps(value_expr).map(|steps| vec![steps]),
         };
+        let mut stage_traced: Option<OwnedValue> = None;
         if let Some(reads) = reads {
             // Each read in turn, skipping one the document lacks, as yq writes each result of the
             // right side over the last (`.c = (.a, .nope)` is `.a`'s node).
@@ -13405,93 +13452,207 @@ fn propagate_assign_copied_presentation(
                     }
                 }
             }
-        } else if let Some(left) = compound_op
-            .map_or(true, |op| matches!(op, AssignOp::Add))
-            .then(|| assign_merge_left(value_expr))
-            .flatten()
+        } else if compound_op.map_or(true, |op| matches!(op, AssignOp::Add))
+            && is_assign_merge_rhs(value_expr)
         {
             // #7070: a plain assignment (or `+=` into an absent/null target) whose right side is a
             // `+` / `*` merge (`.c = .a + null`, `.c = (.a + "z")`, `.c = .m + .absent`,
-            // `.c = .a * null`): trace the right side's presentation and copy it onto each target
-            // that still holds the traced container value. Skip a target written back onto the
-            // left operand itself (`.a = .a + "z"`), which `reconcile_presentation` already
-            // handles in place without stripping anchors on its elements.
-            let resolved_left = stage_val.and_then(|v| resolve_static_steps(left, v, true));
-            let left_path = static_nav_steps(resolved_left.as_ref().unwrap_or(left))
-                .map(|steps| meta_path_of(&steps));
+            // `.c = .a * null`): trace the right side's presentation against the pre-stage document
+            // and copy it onto each target that still holds the traced container value. Skip a
+            // non-empty target that is also read as an operand of the `+` / `*` chain
+            // (`.a = .a + "z"`, `.a = null + .a`, `.a = (.a + "z") + "w"`), so `copied_node` does
+            // not strip anchors declared on its existing elements.
+            let mut read_paths = Vec::new();
+            collect_arith_read_paths(value_expr, stage_val, &mut read_paths);
             let eligible: Vec<_> = raw_targets
                 .iter()
                 .filter(|steps| {
-                    compound_op.is_some()
-                        || left_path.as_deref() != Some(meta_path_of(steps).as_slice())
-                })
-                .filter(|steps| {
                     if compound_op.is_some() {
-                        stage_val.is_some_and(|v| {
+                        return stage_val.is_some_and(|v| {
                             owned_value_at(v, &meta_path_of(steps))
                                 .map_or(true, OwnedValue::is_null)
-                        })
-                    } else {
-                        true
+                        });
+                    }
+                    let target_path = meta_path_of(steps);
+                    if !read_paths.iter().any(|p| p == &target_path) {
+                        return true;
+                    }
+                    // An empty container target (`a: []` with `.a = .b + .a` or `.a = .a * .b`)
+                    // has no element anchors to lose, and `copied_node` keeps any anchor on the
+                    // container itself.
+                    match stage_val.and_then(|v| owned_value_at(v, &target_path)) {
+                        Some(OwnedValue::Array(items)) => items.is_empty(),
+                        Some(OwnedValue::Object(fields)) => fields.is_empty(),
+                        _ => false,
                     }
                 })
                 .collect();
-            if !eligible.is_empty() {
+            let need_advance = cur_tree.is_some() && stage + 1 < stage_count;
+            if !eligible.is_empty() || need_advance {
                 let traced = if stage == 0 {
                     reshape_presentation::trace(
                         value_expr,
                         &(pristine_value.clone(), pristine.clone()),
                     )
+                } else if let (Some(cv), Some(ct)) = (cur_value.as_ref(), cur_tree.as_ref()) {
+                    reshape_presentation::trace(value_expr, &(cv.clone(), ct.clone()))
                 } else {
-                    reshape_presentation::trace(value_expr, &(value.clone(), tree.clone()))
+                    None
                 };
-                if let Some((traced_val, traced_tree)) = traced
-                    .filter(|(v, _)| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_)))
-                {
-                    for path_steps in eligible {
-                        if owned_value_at(value, &meta_path_of(path_steps)) != Some(&traced_val) {
-                            continue;
+                if let Some((traced_val, traced_tree)) = traced {
+                    if need_advance {
+                        stage_traced = Some(traced_val.clone());
+                    }
+                    if matches!(traced_val, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+                        for path_steps in eligible {
+                            if owned_value_at(value, &meta_path_of(path_steps)) != Some(&traced_val)
+                            {
+                                continue;
+                            }
+                            if let Some(target) =
+                                comment_tree_at_path_or_create_mut(tree, path_steps)
+                            {
+                                let pristine_old = comment_tree_at_path(pristine, path_steps)
+                                    .zip(owned_value_at(pristine_value, &meta_path_of(path_steps)));
+                                let old = if stage > 0 && compound_op.is_some() {
+                                    let cur_held = stage_val
+                                        .and_then(|v| owned_value_at(v, &meta_path_of(path_steps)));
+                                    pristine_old.filter(|(_, pv)| Some(*pv) == cur_held)
+                                } else {
+                                    pristine_old
+                                };
+                                *target = copied_node(
+                                    target.meta().clone(),
+                                    &traced_tree,
+                                    &traced_val,
+                                    old,
+                                );
+                            } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
                         }
-                        if let Some(target) = comment_tree_at_path_or_create_mut(tree, path_steps) {
-                            let pristine_old = comment_tree_at_path(pristine, path_steps)
-                                .zip(owned_value_at(pristine_value, &meta_path_of(path_steps)));
-                            let old = if stage > 0 && compound_op.is_some() {
-                                let cur_held = stage_val
-                                    .and_then(|v| owned_value_at(v, &meta_path_of(path_steps)));
-                                pristine_old.filter(|(_, pv)| Some(*pv) == cur_held)
-                            } else {
-                                pristine_old
-                            };
-                            *target =
-                                copied_node(target.meta().clone(), &traced_tree, &traced_val, old);
-                        } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
                     }
                 }
             }
         }
-        let path_targets: Vec<Vec<PathStep>> = raw_targets
-            .iter()
-            .map(|steps| tree_steps_to_path_steps(steps))
-            .collect();
-        if cur_value.as_mut().is_some_and(|v| match compound_op {
-            None => !advance_owned_assign(v, &path_targets, value_expr),
-            Some(op) => !advance_owned_compound(v, op, &path_targets, value_expr),
-        }) {
-            cur_value = None;
+        if stage + 1 < stage_count {
+            advance_stage_state(
+                (compound_op, path_expr, value_expr),
+                &raw_targets,
+                stage_traced.as_ref(),
+                &mut cur_value,
+                &mut cur_tree,
+            );
         }
     }
 }
 
-/// The left operand of a `+` or `*` expression whose presentation [`reshape_presentation::trace`]
+/// Advance the tracked pre-stage `(cur_value, cur_tree)` past one stage of a copy chain (#7070),
+/// so a later merge-RHS stage (`.b = 1 | .c = .a + "z" | .a = [1]`) traces the document as that
+/// stage actually saw it rather than the final mutated result.
+fn advance_stage_state(
+    (compound_op, path_expr, value_expr): (Option<&AssignOp>, &Expr, &Expr),
+    raw_targets: &[Vec<TreeStep<'_>>],
+    traced_rhs: Option<&OwnedValue>,
+    cur_value: &mut Option<OwnedValue>,
+    cur_tree: &mut Option<CommentTree>,
+) {
+    if cur_value.is_none() {
+        *cur_tree = None;
+        return;
+    }
+    let path_targets: Vec<Vec<PathStep>> = raw_targets
+        .iter()
+        .map(|steps| tree_steps_to_path_steps(steps))
+        .collect();
+    let prev_val = cur_tree.is_some().then(|| cur_value.clone()).flatten();
+    let advanced = cur_value
+        .as_mut()
+        .is_some_and(|cur| match (compound_op, traced_rhs) {
+            (None, Some(rhs)) => path_targets
+                .iter()
+                .all(|target| set_owned_at(cur, target, rhs.clone()).is_some()),
+            (Some(op), Some(rhs)) => {
+                let updates: Option<Vec<OwnedValue>> = path_targets
+                    .iter()
+                    .map(|target| apply_compound_op_owned(op, read_owned_at(cur, target), rhs))
+                    .collect();
+                updates.is_some_and(|updates| {
+                    path_targets
+                        .iter()
+                        .zip(updates)
+                        .all(|(target, next_val)| set_owned_at(cur, target, next_val).is_some())
+                })
+            }
+            (None, None) => advance_owned_assign(cur, &path_targets, value_expr),
+            (Some(op), None) => advance_owned_compound(cur, op, &path_targets, value_expr),
+        });
+    if !advanced {
+        *cur_value = None;
+        *cur_tree = None;
+        return;
+    }
+    if let (Some(prev_val), Some(next_val), Some(prev_tree)) =
+        (prev_val, cur_value.as_ref(), cur_tree.take())
+    {
+        let stage_expr = match compound_op {
+            None => Expr::Assign {
+                path: Box::new(path_expr.clone()),
+                value: Box::new(value_expr.clone()),
+            },
+            Some(op) => Expr::CompoundAssign {
+                op: *op,
+                path: Box::new(path_expr.clone()),
+                value: Box::new(value_expr.clone()),
+            },
+        };
+        if let Some(stage_targets) = collect_write_targets(&stage_expr, Some(&prev_val)) {
+            let mut next_tree =
+                reconcile_presentation(&prev_val, &prev_tree, next_val, &stage_targets);
+            propagate_assign_copied_presentation(
+                &stage_expr,
+                next_val,
+                &prev_val,
+                &prev_tree,
+                &mut next_tree,
+            );
+            *cur_tree = Some(next_tree);
+        }
+    }
+}
+
+/// Whether `expr` is a `+` or `*` expression whose presentation [`reshape_presentation::trace`]
 /// can replay as the right side of an assignment (`.c = .a + null`, `.c = (.a + "z")`, #7070).
-fn assign_merge_left(expr: &Expr) -> Option<&Expr> {
+fn is_assign_merge_rhs(expr: &Expr) -> bool {
+    matches!(
+        strip_parens(expr),
+        Expr::Arithmetic {
+            op: ArithOp::Add | ArithOp::Mul(_),
+            ..
+        }
+    ) && reshape_presentation::assign_rhs_supported(expr)
+}
+
+/// Collect every static navigation path read as an operand of a `+` / `*` chain (#7070).
+fn collect_arith_read_paths(
+    expr: &Expr,
+    stage_val: Option<&OwnedValue>,
+    out: &mut Vec<Vec<MetaPathStep>>,
+) {
     match strip_parens(expr) {
         Expr::Arithmetic {
             op: ArithOp::Add | ArithOp::Mul(_),
             left,
+            right,
             ..
-        } if reshape_presentation::assign_rhs_supported(expr) => Some(left),
-        _ => None,
+        } => {
+            collect_arith_read_paths(left, stage_val, out);
+            collect_arith_read_paths(right, stage_val, out);
+        }
+        leaf => {
+            let resolved = stage_val.and_then(|v| resolve_static_steps(leaf, v, true));
+            if let Some(steps) = static_nav_steps(resolved.as_ref().unwrap_or(leaf)) {
+                out.push(meta_path_of(&steps));
+            }
+        }
     }
 }
 

@@ -6,8 +6,7 @@
 //! the new element had none; a construction (`.a + "z"`) already did this (`i7070_append_style.rs`).
 //!
 //! Every row is `yq FILTER` on the document, captured from yq v4.53.3. Recorded in `limitations.md`: a number
-//! appended (`+= 5` is `"5"` in yq), a comma target (`(.a, .b) += "z"`), a `style=` stage after the write, and an
-//! empty flow sequence with `= .a + "z"`.
+//! appended (`+= 5` is `"5"` in yq) and a `style=` stage after the write.
 
 use anyhow::Result;
 

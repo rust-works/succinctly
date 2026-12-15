@@ -4,10 +4,10 @@
 //!   `.c = .a * null`, `.c = (.a + "z")`, `.c = .m + .absent`, `.c = .m + .n`, `.c += .a + null`)
 //!   carry the merged container's flow style, comments, and element quoting onto the target instead
 //!   of printing a plain block sequence or mapping.
-//! - An empty flow sequence `[]` or mapping `{}` grown by `+` or `*` (`.a + ["z"]`, `.a + .b`,
-//!   `.a = .a + "z"`, `.a = .a + ["z"]`, `.a + {"k": 1}`, `.a = .a + {"k": 1}`, `[] + ["z"]`)
-//!   becomes block-styled, as in yq v4.53.3; before, `.a + ["z"]` and `.a = .a + "z"` kept the
-//!   empty container's flow style (`[z]`).
+//! - An empty flow sequence `[]` or mapping `{}` grown by `+`, `*`, or `= .a + ...` (`.a + ["z"]`,
+//!   `.a + {"k": 1}`, `.a + .b`, `.a = .a + "z"`, `.a = .a + ["z"]`, `.a = .a * {"k": 1}`,
+//!   `.a = (.a + ["z"]) + ["w"]`, `[] + ["z"]`) becomes block-styled, as in yq v4.53.3; before,
+//!   `.a + ["z"]` and `.a = .a + "z"` kept the empty container's flow style (`[z]`).
 //! - A construction whose `+` operand reads an absent mapping key (`[.m + .z]`, `{"k": (.m + .z)}`,
 //!   `[.i + .z]`) keeps the other operand's flow style and comments, as yq's read-only arithmetic
 //!   context treats the absent key as empty rather than a real `null`.
@@ -53,8 +53,15 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: ['dog']\n", &[], "(.c, .d) = .a + null", "a: ['dog']\nc: ['dog']\nd: ['dog']\n"),
     ("a: ['dog']\n", &[], "(.c, .d) = .a + \"z\"", "a: ['dog']\nc: ['dog', 'z']\nd: ['dog', 'z']\n"),
     ("a: ['dog']\n", &[], ".c = .a + null | .d = .a + \"z\"", "a: ['dog']\nc: ['dog']\nd: ['dog', 'z']\n"),
+    ("a: ['dog']\n", &[], ".c = .a + null | .d = .c + \"z\"", "a: ['dog']\nc: ['dog']\nd: ['dog', 'z']\n"),
     ("a: ['dog']\n", &[], ".c = .a + \"z\" | .a = [1]", "a: [1]\nc: ['dog', 'z']\n"),
     ("a: ['dog']\n", &[], ".a += \"x\" | .c = .a + null", "a: ['dog', 'x']\nc: ['dog', 'x']\n"),
+    ("a: ['dog']\n", &[], ".a = .a + \"z\" | .c = .a + null", "a: ['dog', 'z']\nc: ['dog', 'z']\n"),
+    ("a: ['dog']\n", &[], ".a += \"x\" | .c = .a + null | .a = [1]", "a: [1]\nc: ['dog', 'x']\n"),
+    ("a: ['dog']\n", &[], ".b = 1 | .c = .a + \"z\" | .a = [1]", "a: [1]\nb: 1\nc: ['dog', 'z']\n"),
+    ("a: ['dog']\n", &[], ".b = 1 | .c = .a + null | .a[0] = \"cat\"", "a: ['cat']\nb: 1\nc: ['dog']\n"),
+    ("a: ['dog']\n", &[], ".b = 1 | .c = .a + null | .a = [\"dog\"]", "a: [dog]\nb: 1\nc: ['dog']\n"),
+    ("a: ['dog']\nb: 1\n", &[], "del(.b) | .c = .a + null", "a: ['dog']\nc: ['dog']\n"),
     ("a: ['dog']\n", &[], ".c = .a + .absent | .d = .c", "a: ['dog']\nc: ['dog']\nd: ['dog']\n"),
     ("a: ['dog']\n", &[], ".c = .a + null | .c = 9", "a: ['dog']\nc: 9\n"),
     ("a: ['dog']\n", &[], ".c = .a + null | .c", "['dog']\n"),
@@ -62,8 +69,13 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: ['dog']\n", &[], ".c += .a + null", "a: ['dog']\nc: ['dog']\n"),
     ("a: ['dog']\n", &[], ".c += .a + \"z\"", "a: ['dog']\nc: ['dog', 'z']\n"),
     ("a: ['dog']\n", &[], ".b = 1 | .c += .a + null", "a: ['dog']\nb: 1\nc: ['dog']\n"),
+    ("a: ['dog']\n", &[], ".b = 1 | .c += .a + null | .d = 2", "a: ['dog']\nb: 1\nc: ['dog']\nd: 2\n"),
     ("a: [x]\nc: [1]\n", &[], ".c += .a + null", "a: [x]\nc: [1, x]\n"),
     ("a: [&x 'dog']\n", &[], ".a = .a + \"z\"", "a: [&x 'dog', 'z']\n"),
+    ("a: [&x 'dog']\nb: *x\n", &[], ".a = null + .a", "a: [&x 'dog']\nb: *x\n"),
+    ("a: [&x 'dog']\nb: *x\n", &[], ".a = .absent + .a", "a: [&x 'dog']\nb: *x\n"),
+    ("a: [&x 'dog']\nb: *x\n", &[], ".a = (.a + [\"z\"]) + [\"w\"]", "a: [&x 'dog', z, w]\nb: *x\n"),
+    ("m:\n  x: 1\n  y: 2\n# foot\n", &[], ".c = (.m | omit([\"x\"])) + .absent", "m:\n  x: 1\n  y: 2\n# foot\n\nc:\n  y: 2\n"),
     ("a: ['dog']\n", &["-P"], ".c = .a + null", "a:\n  - dog\nc:\n  - dog\n"),
     ("a: ['dog']\n", &["-P"], ".c = .a + \"z\"", "a:\n  - dog\nc:\n  - dog\n  - z\n"),
     ("m: {x: 1, y: [2]}\n", &[], ".c = .m + .absent", "m: {x: 1, y: [2]}\nc: {x: 1, y: [2]}\n"),
@@ -80,8 +92,20 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: []\n", &[], "{\"k\": (.a + [\"z\"])}", "k:\n  - z\n"),
     ("a: []\n", &[], ".a + [1, 2]", "- 1\n- 2\n"),
     ("a: []\n", &[], ".a + []", "[]\n"),
+    ("a: []\n", &[], ".a + null", "[]\n"),
+    ("a: []\n", &[], ".a + {\"k\": 1}", "- k: 1\n"),
+    ("a: []\nm: {x: 1}\n", &[], ".a + .m", "- {x: 1}\n"),
+    ("a: []\n", &[], ".c = .a + {\"k\": 1}", "a: []\nc:\n  - k: 1\n"),
+    ("a: []\nm: {x: 1}\n", &[], ".c = .a + .m", "a: []\nm: {x: 1}\nc:\n  - {x: 1}\n"),
+    ("a: &anc []\n", &[], ".a + {\"k\": 1}", "&anc\n- k: 1\n"),
+    ("a: [] # ac\n", &[], ".a + {\"k\": 1}", "- k: 1\n"),
+    ("a: []\n", &[], ".a = .a + {\"k\": 1}", "a:\n  - k: 1\n"),
     ("a: []\n", &[], ".a = .a + \"z\"", "a:\n  - z\n"),
     ("a: []\n", &[], ".a = .a + [\"z\"]", "a:\n  - z\n"),
+    ("a: []\n", &[], ".a = .a * [\"z\"]", "a:\n  - z\n"),
+    ("a: []\n", &[], ".a = .a *+ [\"z\"]", "a:\n  - z\n"),
+    ("a: []\n", &[], ".a = (.a + [\"z\"]) + [\"w\"]", "a:\n  - z\n  - w\n"),
+    ("a: []\n", &[], ".a = (.a + \"z\") + \"w\"", "a:\n  - z\n  - w\n"),
     ("a: []\n", &[], ".a += [\"z\"]", "a:\n  - z\n"),
     ("a: []\n", &[], ".a += \"z\"", "a:\n  - z\n"),
     ("a: []\n", &[], ".c = .a + [\"z\"]", "a: []\nc:\n  - z\n"),
@@ -97,16 +121,21 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("a: []\nb: ['x']\n", &[], ".a + .b", "- 'x'\n"),
     ("a: []\nb: ['x']\n", &[], ".a = .a + .b", "a:\n  - 'x'\nb: ['x']\n"),
     ("a: []\nb: ['x']\n", &[], ".a = .b + .a", "a: ['x']\nb: ['x']\n"),
+    ("a: []\nb: ['x']\n", &[], ".a = .a * .b", "a: ['x']\nb: ['x']\n"),
     ("[]\n", &[], ". + [\"z\"]", "- z\n"),
     ("[]\n", &[], ". = . + \"z\"", "- z\n"),
     ("[]\n", &[], ". = . + [\"z\"]", "- z\n"),
     ("a: {}\n", &[], ".a + {\"k\": 1}", "k: 1\n"),
     ("a: {}\n", &[], ".a * {\"k\": 1}", "k: 1\n"),
+    ("a: {}\n", &[], ".a + {}", "{}\n"),
+    ("a: {}\n", &[], ".a * null", "{}\n"),
     ("a: {}\n", &[], ".a = .a + {\"k\": 1}", "a:\n  k: 1\n"),
+    ("a: {}\n", &[], ".a = .a * {\"k\": 1}", "a:\n  k: 1\n"),
     ("a: {}\n", &[], ".c = .a + {\"k\": 1}", "a: {}\nc:\n  k: 1\n"),
     ("a: {}\nc: {z: 1}\n", &[], ".c = .a + {\"k\": 1}", "a: {}\nc: {k: 1}\n"),
     ("a: {}\nb: {k: 1}\n", &[], ".a + .b", "k: 1\n"),
     ("a: {}\nb: {k: 1}\n", &[], ".a * .b", "k: 1\n"),
+    ("a: {}\nb: {k: 1}\n", &[], ".a = .a * .b", "a:\n  k: 1\nb: {k: 1}\n"),
     ("a: {}\nb: {k: 1}\n", &[], ".b + .a", "{k: 1}\n"),
     // 3. `[.m + .z]` and absent-key `+` in constructions
     ("m: {x: 1, y: [2]}\n", &[], "[.m + .z]", "- {x: 1, y: [2]}\n"),
@@ -116,6 +145,8 @@ const ROWS: &[(&str, &[&str], &str, &str)] = &[
     ("m: {x: 1, y: [2]}\nn: null\n", &[], "[.m + .n.z]", "- {x: 1, y: [2]}\n"),
     ("m: {x: 1, y: [2]}\n", &[], "[(.m + .z) + .w]", "- {x: 1, y: [2]}\n"),
     ("m: {x: 1, y: [2]}\n", &[], "[.m + (.z + .w)]", "- {x: 1, y: [2]}\n"),
+    ("m: {x: 1, y: [2]}\n", &[], "[.z + .w]", "[]\n"),
+    ("m: {x: 1, y: [2]}\n", &[], "{\"k\": (.z + .w)}", ""),
     ("m: {x: 1, y: [2]}\n", &[], "[.m * .z]", "[]\n"),
     ("m: {x: 1, y: [2]}\n", &[], "[.m * null]", "- {x: 1, y: [2]}\n"),
     ("m: {x: 1, y: [2]}\n", &[], "{\"k\": (.m + .z)}", "k: {x: 1, y: [2]}\n"),
@@ -139,13 +170,24 @@ fn assign_merges_empty_flow_and_absent_key_constructions_7070() -> Result<()> {
     Ok(())
 }
 
-/// `.m + null` fails on a mapping in both yq v4.53.3 and succinctly; yq names the operand path
-/// (`Error: !!null () cannot be added to a !!map (m)`), whereas succinctly prints `()` for all
-/// container arithmetic errors (recorded under #6904 in `docs/compliance/yq/limitations.md`).
+/// A chained self-append (`.a = (.a + "z") + "w"`) must not strip anchors declared on existing
+/// elements of `.a` or force alias `*x` to expand. (Unlike single `.a = .a + "z"`, chained
+/// self-append leaves `z` and `w` plain because `WriteTarget::appends` tracks one append per write.)
+#[test]
+fn chained_self_append_keeps_element_anchors_and_aliases_7070() -> Result<()> {
+    let doc = "a: [&x 'dog']\nb: *x\n";
+    let (out, code) = run_yq_stdin(".a = (.a + \"z\") + \"w\"", doc, &[])?;
+    assert_eq!((out.as_str(), code), ("a: [&x 'dog', z, w]\nb: *x\n", 0));
+    Ok(())
+}
+
+/// `.m + null` and `[.m + .n]` (where `n: null` is present) fail on a mapping in both yq v4.53.3
+/// and succinctly; yq names the operand paths (`(m)`, `(n)`), whereas succinctly prints `()` for
+/// all container arithmetic errors (recorded under #6904 in `docs/compliance/yq/limitations.md`).
 #[test]
 fn mapping_plus_real_null_refuses_7070() -> Result<()> {
-    let doc = "m: {x: 1, y: [2]}\n";
-    for filter in [".m + null", "[.m + null]", ".c = .m + null"] {
+    let doc = "m: {x: 1, y: [2]}\nn: null\n";
+    for filter in [".m + null", "[.m + null]", "[.m + .n]", ".c = .m + null"] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!(
             (stdout.as_str(), stderr.trim(), code),
