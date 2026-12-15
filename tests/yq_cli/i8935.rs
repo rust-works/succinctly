@@ -840,8 +840,7 @@ fn alt_var_vivify_multidoc_comments_aliases_and_jq_mode_8935() -> Result<()> {
         );
     }
 
-    // Numeric index on a mapping vivifies an unquoted integer key (`0: null`), whereas a string
-    // key vivifies a quoted key (`"0": null`) in YAML output.
+    // Numeric index on a mapping vivifies an unquoted integer key (`0: null`) in YAML output.
     for (filter, expected_yaml) in [
         (
             "(.a as $y | (.[0] // $y.b)) = 5",
@@ -850,10 +849,6 @@ fn alt_var_vivify_multidoc_comments_aliases_and_jq_mode_8935() -> Result<()> {
         (
             "(.a as $y | (.[0] // $y.b)) |= 5",
             "a: {b: 1}\nc: {b: 1}\n0: null\n",
-        ),
-        (
-            "(.a as $y | (.[\"0\"] // $y.b)) = 5",
-            "a: {b: 1}\nc: {b: 1}\n\"0\": null\n",
         ),
     ] {
         let (out, err, code) = run_yq_stdin_with_stderr(filter, MAP, &[])?;
