@@ -1,0 +1,411 @@
+//! #2643 steps 2 & 3: bare `del($y)` (live-slot deletion from the bound node's parent) and
+//! variable-rooted paths in a write's left side (`(.a as $y | .c | $y.b) = 5`,
+//! `(. as $y | $y.a) = 5`, `|=`, `+=`, `-=`, `*=`, `//=`, mixed commas, and writes inside
+//! constructions) in yq mode, while keeping jq mode 100% untouched.
+//!
+//! Every expected output and exit status below was captured live from pinned yq v4.53.3
+//! (`-o=json -I=0`, plus default YAML for anchor-soundness and comment-preservation checks) and
+//! `/usr/bin/jq` 1.7.1 for jq mode.
+
+use anyhow::Result;
+
+use crate::{run_jq_stdin_with_stderr, run_yq_stdin_with_stderr};
+
+const MAP: &str = "a: {b: 1}\nc: {b: 1}\n";
+const MAP_JSON: &str = "{\"a\":{\"b\":1},\"c\":{\"b\":1}}\n";
+const ARR: &str = "a: [1, 2, 3]\n";
+const ARR2: &str = "a: [1, 2]\nc: [3, 4]\n";
+const ARR2_JSON: &str = "{\"a\":[1,2],\"c\":[3,4]}\n";
+const ANC: &str = "a: &anc {b: 1}\nd: *anc\nc: {b: 1}\n";
+const JSON: &[&str] = &["-o=json", "-I=0"];
+
+fn run(filter: &str, doc: &str) -> Result<(String, String, i32)> {
+    run_yq_stdin_with_stderr(filter, doc, JSON)
+}
+
+/// Step 2: bare `del($y)` and variable-bound `del(...)` targets over mappings, scalars, and arrays.
+#[test]
+fn bare_del_bound_variable_deletes_from_live_parent_2643() -> Result<()> {
+    let map_cases: &[(&str, &str)] = &[
+        (".a as $y | del($y)", "{\"c\":{\"b\":1}}\n"),
+        (".a as $y | del($y) | $y", "{\"b\":1}\n"),
+        (".a.b as $y | del($y)", "{\"a\":{},\"c\":{\"b\":1}}\n"),
+        (".a.b as $y | .a | del($y)", "{}\n"),
+        (".a as $y | .c | del($y)", "{\"b\":1}\n"),
+        (
+            ".a as $y | del($y) | .a = 3 | del($y)",
+            "{\"c\":{\"b\":1}}\n",
+        ),
+        (". as $y | del($y)", MAP_JSON),
+        ("del(. as $x | $x)", MAP_JSON),
+        ("del(.a as $y | .c | $y)", "{\"c\":{\"b\":1}}\n"),
+        ("del(.a as $y | $y)", "{\"c\":{\"b\":1}}\n"),
+        ("{\"x\":1} as $y | del($y)", MAP_JSON),
+        ("1 as $y | del($y)", MAP_JSON),
+        ("del(.a, (.c as $y | $y))", "{}\n"),
+        ("del((.a as $y | $y), .c)", "{}\n"),
+        (".a as $y | del($y, .c)", "{}\n"),
+        (".a as $y | del(.c, $y)", "{}\n"),
+        ("del(.a as $y | .c | $y.b)", MAP_JSON),
+        (".a as $y | del(.c | $y)", "{\"c\":{\"b\":1}}\n"),
+        (".a as $y | del(.c | $y.b)", MAP_JSON),
+        ("del(.a, (.c as $y | .a | $y.b))", "{\"c\":{\"b\":1}}\n"),
+        (".a as $y | .a |= del($y)", "{\"c\":{\"b\":1}}\n"),
+        (".a.b as $y | .a |= del($y)", "{\"a\":{},\"c\":{\"b\":1}}\n"),
+    ];
+    for (filter, expected) in map_cases {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, *expected, ""),
+            "{filter}"
+        );
+    }
+
+    // Root-bound variable deletion keeps scalars, booleans, and null unchanged.
+    for (doc, expected) in [
+        ("null\n", "null\n"),
+        ("true\n", "true\n"),
+        ("42\n", "42\n"),
+        ("\"hi\"\n", "\"hi\"\n"),
+    ] {
+        for filter in [". as $y | del($y)", "del(. as $x | $x)"] {
+            let (out, err, code) = run(filter, doc)?;
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (0, expected, ""),
+                "{filter} on {doc:?}"
+            );
+        }
+    }
+
+    // Array elements, including stale index after an earlier shift.
+    for (filter, expected) in [
+        (".a[1] as $y | del(.a[0]) | del($y)", "{\"a\":[2]}\n"),
+        (".a[0] as $y | del($y)", "{\"a\":[2,3]}\n"),
+        (".a[1] as $y | del($y) | $y", "2\n"),
+    ] {
+        let (out, err, code) = run(filter, ARR)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected, ""),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Step 2: `del($y)` over anchored/aliased nodes matches yq's JSON and upholds ADR-0018 rule 4(a)
+/// in YAML (never emitting a dangling `*anc` that cannot be read back).
+#[test]
+fn bare_del_bound_variable_with_anchors_and_rule_4a_2643() -> Result<()> {
+    for (filter, expected_json) in [
+        (".a as $y | del($y)", "{\"d\":{\"b\":1},\"c\":{\"b\":1}}\n"),
+        (
+            ".a.b as $y | del($y)",
+            "{\"a\":{},\"d\":{},\"c\":{\"b\":1}}\n",
+        ),
+        (".d as $y | del($y)", "{\"a\":{\"b\":1},\"c\":{\"b\":1}}\n"),
+        (
+            ".d.b as $y | del($y)",
+            "{\"a\":{},\"d\":{},\"c\":{\"b\":1}}\n",
+        ),
+    ] {
+        let (out, err, code) = run(filter, ANC)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected_json, ""),
+            "JSON {filter}"
+        );
+
+        let (yaml_out, yaml_err, yaml_code) = run_yq_stdin_with_stderr(filter, ANC, &[])?;
+        assert_eq!((yaml_code, yaml_err.as_str()), (0, ""), "YAML {filter}");
+        if filter == ".a as $y | del($y)" {
+            assert!(
+                !yaml_out.contains("*anc"),
+                "ADR-0018 rule 4(a): dangling *anc in {yaml_out:?}"
+            );
+        }
+        // Every emitted YAML document must round-trip cleanly back to the same JSON value.
+        let (roundtrip, rt_err, rt_code) = run(".", &yaml_out)?;
+        assert_eq!(
+            (rt_code, roundtrip.as_str(), rt_err.as_str()),
+            (0, expected_json, ""),
+            "YAML round-trip {filter}: {yaml_out:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Step 3: variable-rooted path in a write's left side (`=`, `|=`, `+=`, `-=`, `*=`, `//=`)
+/// leaves the document unchanged in yq mode, while live siblings and non-var-rooted `as` paths
+/// still write.
+#[test]
+fn var_rooted_write_lhs_is_noop_in_yq_mode_2643() -> Result<()> {
+    let noops: &[&str] = &[
+        "(.a as $y | .c | $y.b) = 5",
+        "(.a as $y | .a | $y.b) = 5",
+        "(. as $y | $y.a) = 5",
+        "(. as $y | $y.a.b) = 5",
+        "(.a as $y | $y) = 5",
+        "(. as $y | $y) = 5",
+        "(.a as $y | $y.b) = 5",
+        "(.a as $y | .c | $y) = 5",
+        "(.a as $y | .c | $y | .b) = 5",
+        "(. as $y | $y | .a) = 5",
+        "(.a as $y | select(false) | $y.b) = 5",
+        "(.a as $y | .c | $y | key) = 5",
+        "(.a as $y | .c | $y.b) |= 5",
+        "(.a as $y | .c | $y.b) |= . + 10",
+        "(.a as $y | .a | $y.b) |= 5",
+        "(. as $y | $y.a) |= 5",
+        "(. as $y | $y.a.b) |= . + 10",
+        "(.a as $y | $y) |= 5",
+        "(. as $y | $y) |= 5",
+        "(.a as $y | $y.b) |= 5",
+        "(.a as $y | .c | $y | .b) |= 5",
+        "(. as $y | $y | .a) |= 5",
+        "(.a as $y | .c | $y.b) += 5",
+        "(. as $y | $y.a.b) += 5",
+        "(.a as $y | .c | $y.b) -= 1",
+        "(. as $y | $y.a.b) -= 1",
+        "(.a as $y | .c | $y.b) *= 2",
+        "(.a as $y | .c | $y.b) //= 5",
+        "(. as $y | $y.a) //= 5",
+        "(.a as $y | .c | $y.b) = (1, 2)",
+        "(.a as $y | .c | $y.b) = select(false)",
+        "(.a as $y | .c | $y | select(false) | .b) |= error(\"boom\")",
+    ];
+    for filter in noops {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, MAP_JSON, ""),
+            "{filter}"
+        );
+    }
+
+    // Outer binding written inside a construction leaves the document unchanged.
+    for (filter, expected) in [
+        (
+            ".a as $y | [$y.b = 5]",
+            "[{\"a\":{\"b\":1},\"c\":{\"b\":1}}]\n",
+        ),
+        (
+            ".a as $y | {\"k\": ($y.b = 5)}",
+            "{\"k\":{\"a\":{\"b\":1},\"c\":{\"b\":1}}}\n",
+        ),
+        (
+            ". as $y | [$y.a = 5]",
+            "[{\"a\":{\"b\":1},\"c\":{\"b\":1}}]\n",
+        ),
+    ] {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected, ""),
+            "{filter}"
+        );
+    }
+
+    // Array variable-rooted LHS writes leave the document unchanged.
+    for filter in [
+        "(.a as $y | .c | $y[0]) = 5",
+        "(.a as $y | .c | $y[1:]) = 5",
+        "(.a as $y | .c | $y[]) = 5",
+        "(.a as $y | .c | $y[] | select(. == 99)) |= error(\"boom\")",
+    ] {
+        let (out, err, code) = run(filter, ARR2)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, ARR2_JSON, ""),
+            "{filter}"
+        );
+    }
+
+    // Live sibling targets in commas and non-var-rooted `as` LHSs still write.
+    for (filter, expected) in [
+        ("(. as $y | .a) = 5", "{\"a\":5,\"c\":{\"b\":1}}\n"),
+        (
+            "(.a as $y | .c.b) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "((.a as $y | .c | $y.b), .c.b) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.c.b, (.a as $y | .c | $y.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "((. as $y | $y.a), .c.b) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.c.b, (. as $y | $y.a)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "((.a as $y | .c | $y.b), .c.b) |= 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | .c | ($y.b, .b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | .c | (($y | .b), .b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(.a as $y | .c | ($y.b, .b)) |= . + 10",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":11}}\n",
+        ),
+        (
+            "(. as $y | ($y.a, .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(. as $y | (.c.b, $y.a)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        (
+            "(. as $y | ($y, .c.b)) = 5",
+            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+    ] {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, expected, ""),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Step 3: LHS navigation errors, RHS errors, update-filter errors, and compound arithmetic errors
+/// still propagate on variable-rooted write targets, and YAML comments/flow style are preserved.
+#[test]
+fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
+    let exact_errors: &[(&str, &str, &str)] = &[
+        (
+            "(.a as $y | .c | $y.b) = error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | .c | $y.b) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        ("(. as $y | $y.a) = error(\"boom\")", MAP, "Error: boom\n"),
+        ("(. as $y | $y.a) |= error(\"boom\")", MAP, "Error: boom\n"),
+        ("(. as $y | $y) = error(\"boom\")", MAP, "Error: boom\n"),
+        ("(. as $y | $y) |= error(\"boom\")", MAP, "Error: boom\n"),
+        (
+            "(.a as $y | .c | $y | .b) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | .c | $y[error(\"boom\")]) = 5",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | .c | $y.missing) |= error(\"boom\")",
+            MAP,
+            "Error: boom\n",
+        ),
+        (
+            "(.a as $y | .c | $y[\"z\"][-5]) = 5",
+            MAP,
+            "Error: index [-5] out of range, array size is 0\n",
+        ),
+        (
+            "(.a as $y | .c | $y[-5]) = 5",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | .c | $y | .[-5]) = 5",
+            ARR2,
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            "(.a as $y | .c | $y[\"x\"]) = 5",
+            ARR2,
+            "Error: Cannot index array with string \"x\"\n",
+        ),
+        (
+            "(.a as $y | .c | $y[] | select(. == 2)) |= error(\"boom\")",
+            ARR2,
+            "Error: boom\n",
+        ),
+    ];
+    for (filter, doc, expected_err) in exact_errors {
+        let (out, err, code) = run(filter, doc)?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (1, "", *expected_err),
+            "{filter}"
+        );
+    }
+
+    // Compound assignment type errors propagate.
+    for filter in [
+        "(. as $y | $y.a.b) -= \"bad\"",
+        "(.a as $y | .c | $y.b) -= \"bad\"",
+    ] {
+        let (out, err, code) = run(filter, MAP)?;
+        assert_eq!(code, 1, "{filter}");
+        assert_eq!(out, "", "{filter}");
+        assert_ne!(err, "", "{filter}");
+    }
+
+    // YAML comments and flow style are preserved untouched.
+    let comment_doc = "# top\na: {b: 1} # a\nc: {b: 1} # c\n";
+    for filter in [
+        "(.a as $y | .c | $y.b) = 5",
+        "(. as $y | $y.a) = 5",
+        "(.a as $y | .c | $y.b) |= 5",
+    ] {
+        let (out, err, code) = run_yq_stdin_with_stderr(filter, comment_doc, &[])?;
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, comment_doc, ""),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// jq mode is strictly unaffected: every shape keeps jq 1.7.1's exact behavior.
+#[test]
+fn jq_mode_unchanged_2643() -> Result<()> {
+    for filter in [
+        ".a as $y | $y.b = 5",
+        ".a as $y | del($y)",
+        "(.a as $y | .c | $y.b) = 5",
+        "del(.a as $y | .c | $y)",
+        "(.a as $y | $y) = 5",
+        ".a as $y | path($y)",
+    ] {
+        let (out, err, code) = run_jq_stdin_with_stderr(filter, MAP_JSON, &["-c"])?;
+        assert_eq!(code, 5, "{filter}: {err}");
+        assert_eq!(out, "", "{filter}");
+        assert!(err.contains("Invalid path expression"), "{filter}: {err}");
+    }
+
+    // jq 1.7.1's own identity-bound variable rules stay intact.
+    let (out, err, code) = run_jq_stdin_with_stderr("(. as $y | $y.a) = 5", MAP_JSON, &["-c"])?;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "{\"a\":5,\"c\":{\"b\":1}}\n", "")
+    );
+    let (out, err, code) = run_jq_stdin_with_stderr(". as $y | path($y)", MAP_JSON, &["-c"])?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "[]\n", ""));
+    Ok(())
+}

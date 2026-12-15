@@ -53523,11 +53523,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Rc::new(vivified)
     });
 
-    // #8454: a built-collection-headed update target (alone or inside a top-level comma, e.g.
-    // `([.a[]] | .[0]) |= f`, `([.a[]][0], .k) |= f`) has no document path to mutate, but yq
-    // still runs `f` against each target node and propagates any error it raises.
+    // #8454 / #2643: a built-collection-headed or variable-rooted update target (alone or inside
+    // a top-level comma, e.g. `([.a[]] | .[0]) |= f`, `([.a[]][0], .k) |= f`,
+    // `(.a as $y | .c | $y.b) |= f`, `(. as $y | $y.a) |= f`) has no document path to mutate, but
+    // yq still runs `f` against each target node and propagates any error it raises.
     if S::TAG == EvalTag::Yq {
-        if let Err(esc) = run_yq_built_collection_update_filter(path_expr, filter_expr, &result) {
+        if let Err(esc) = run_yq_noop_target_update_filter(path_expr, filter_expr, &result) {
             return match esc {
                 EvalEscape::Error(_) if optional => QueryResult::None,
                 other => other.into(),
@@ -55802,17 +55803,15 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let only_existing_merge =
         only_existing_merge.filter(|_| rhs_values.len() == 1 && terminal.is_none());
 
-    // #8454: a built-collection-headed compound assignment (`([.a[]] | .[0]) -= "bad"`) has no
-    // document target in `yq_targets.paths`, but yq still evaluates the compound arithmetic
-    // against each built target and propagates any error it raises.
-    if S::TAG == EvalTag::Yq && yq_has_built_collection_head_member(path_expr) {
+    // #8454 / #2643: a built-collection-headed or variable-rooted compound assignment
+    // (`([.a[]] | .[0]) -= "bad"`, `(. as $y | $y.a.b) -= "bad"`) has no document target in
+    // `yq_targets.paths`, but yq still evaluates the compound arithmetic against each target and
+    // propagates any error it raises.
+    if S::TAG == EvalTag::Yq && yq_has_noop_write_member(path_expr) {
         if let (Some(targets), Some(rhs_value)) = (yq_targets.as_ref(), rhs_values.last()) {
-            if let Err(esc) = check_yq_built_collection_compound_assign(
-                arith_op,
-                path_expr,
-                rhs_value,
-                &targets.doc,
-            ) {
+            if let Err(esc) =
+                check_yq_noop_target_compound_assign(arith_op, path_expr, rhs_value, &targets.doc)
+            {
                 return match esc {
                     EvalEscape::Error(_) if optional => QueryResult::None,
                     other => other.into(),
@@ -63740,6 +63739,14 @@ pub(crate) struct Frame {
     register: Option<Rc<OwnedValue>>,
     register_loss: RegisterLoss,
     live_non_null: bool,
+    /// Whether this invocation is resolving a yq write target (`=`, `|=`, `op=`, `//=`) (#2643).
+    /// In yq, `X as $y` binds a copy, so `Expr::TrackedVar` never certifies as a live document
+    /// path when resolving a write target.
+    yq_write_target: bool,
+    /// Whether this yq write target may treat a `TrackedVar`-headed path as a validated no-op
+    /// (#2643): `yq_write_target` with no `parent`/`parent(n)` anywhere in the target expression
+    /// (since `$y | parent` / `$y[1:] | parent` climb back to the live document in yq).
+    yq_write_target_var_noop: bool,
 }
 
 /// Whether, and where, a branch's path register was lost (#3267) -- see
@@ -63795,6 +63802,8 @@ impl Frame {
             register: None,
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
+            yq_write_target: false,
+            yq_write_target_var_noop: false,
         }
     }
 
@@ -63808,6 +63817,8 @@ impl Frame {
             register: None,
             register_loss: RegisterLoss::Kept,
             live_non_null: false,
+            yq_write_target: false,
+            yq_write_target_var_noop: false,
         }
     }
 
@@ -63820,6 +63831,8 @@ impl Frame {
             register: None,
             register_loss: self.register_loss.clone(),
             live_non_null: false,
+            yq_write_target: self.yq_write_target,
+            yq_write_target_var_noop: self.yq_write_target_var_noop,
         }
     }
 
@@ -63850,6 +63863,8 @@ impl Frame {
             register: register.map(|value| Rc::new(value.clone())),
             register_loss: self.register_loss.clone(),
             live_non_null: false,
+            yq_write_target: self.yq_write_target,
+            yq_write_target_var_noop: self.yq_write_target_var_noop,
         }
     }
 
@@ -63905,6 +63920,8 @@ impl Frame {
             },
             register_loss: self.register_loss.clone(),
             live_non_null: path.depth() == 0 && self.live_non_null,
+            yq_write_target: self.yq_write_target,
+            yq_write_target_var_noop: self.yq_write_target_var_noop,
         }
     }
 
@@ -69371,6 +69388,22 @@ fn resolve_node_sink<'a, S: EvalSemantics>(
     keep: Keep,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
+    // #2643: in yq mode, an index/slice expression headed by a substituted bound variable
+    // (`$y[0]`, `$y[error("boom")]`, `$y[1:]`) writes only to `$y`'s copy, never the document.
+    if S::TAG == EvalTag::Yq
+        && frame.yq_write_target_var_noop
+        && trackable
+        && matches!(
+            unwrap_paren(expr),
+            Expr::IndexExpr { .. } | Expr::SliceExpr { .. }
+        )
+        && is_yq_tracked_var_headed_write(expr)
+    {
+        return match yq_var_write_target_check(expr, value) {
+            Ok(()) => ResolveFlow::Exhausted,
+            Err(esc) => ResolveFlow::Escaped(esc),
+        };
+    }
     match expr {
         // `None`: an ordinary pipe has no externally-known register to
         // inject (#2046) — see `resolve_seq_sink`'s own doc comment.
@@ -70470,7 +70503,10 @@ fn resolve_node_eager<'a, S: EvalSemantics>(
         // shared with `resolves_to_register`'s identical arm so the two
         // can't silently diverge.
         Expr::TrackedVar(marker) => {
-            if trackable && marker_identical::<S>(marker, value, frame) {
+            if trackable
+                && !(S::TAG == EvalTag::Yq && frame.yq_write_target)
+                && marker_identical::<S>(marker, value, frame)
+            {
                 Ok(vec![PathBranch::new(
                     PathPrefix::root(),
                     Cow::Borrowed(value),
@@ -96863,6 +96899,18 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             Demand::Stop => ResolveFlow::Stopped,
         };
     }
+    // #2643: in yq mode, a write target headed by a bound variable (`TrackedVar`) addresses `$v`'s
+    // detached copy rather than the document. Validate the remaining stages for errors and emit no
+    // document target.
+    if S::TAG == EvalTag::Yq
+        && frame.yq_write_target_var_noop
+        && branch.trackable
+        && stage_index < flat.len()
+    {
+        if let Some(flow) = try_resolve_yq_var_write_stages(&flat[stage_index..], &branch.value) {
+            return flow;
+        }
+    }
     // #4461 at a yq bound stage (#8438): yq reads a slice's bounds against the value it slices, so
     // the yq parser makes `E[S:T]` the stage `E | .[S:T]`, and the target the slice resolver would
     // ask first is the stage's input. A `del()` of a position the document does not hold looks at
@@ -97671,7 +97719,7 @@ fn resolve_terminal<'a, S: EvalSemantics>(
     // rule -- the write-side callers (`=`, `|=`, `del()`) want every branch
     // and have nothing to stop for.
     let mut kept: Vec<PathBranch<'a>> = Vec::new();
-    let flow = resolve_terminal_sink::<S>(expr, input, near_iterate, untracked, &mut |b| {
+    let flow = resolve_terminal_sink::<S>(expr, input, near_iterate, untracked, false, &mut |b| {
         kept.push(b);
         Demand::Continue
     });
@@ -97701,6 +97749,7 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     input: &'a OwnedValue,
     near_iterate: bool,
     mut untracked: Untracked,
+    yq_write_target: bool,
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> Result<(), EvalEscape> {
     let violation: StashedVerdict<ResolveFlow> = StashedVerdict::new();
@@ -97710,6 +97759,12 @@ fn resolve_terminal_sink<'a, S: EvalSemantics>(
     // always fully trackable (the untracked marker, #843, exists only for
     // the value `resolve_catch` synthesizes for a `catch` handler).
     let mut frame = Frame::enter(expr);
+    if S::TAG == EvalTag::Yq && yq_write_target {
+        frame.yq_write_target = true;
+        frame.yq_write_target_var_noop = !any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Builtin(Builtin::Parent | Builtin::ParentN(_)))
+        });
+    }
     // #8718: in yq mode with active aliases, track the resolver's position from the document root
     // so `..`/`...` stop at untouched alias nodes and `select`/`if` conditions read alias-node
     // semantics directly during path resolution.
@@ -99349,11 +99404,197 @@ fn yq_has_built_collection_head_member(path_expr: &Expr) -> bool {
     }
 }
 
-/// Run `filter_expr` against every target produced by built-collection-headed member(s) of
-/// `path_expr`, discarding outputs and propagating the first escape (#8454).
+/// Whether every subexpression in `expr` is admitted for a yq variable-rooted write target
+/// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`, and `#6821`
+/// drain prefixes, excluding `parent`/`parent(n)` (which can climb back to the live document) and
+/// jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`, `getpath`, `to_entries`, `map`).
+fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
+    !search_subexpr(expr, &mut |node| {
+        if let Some(prefix) = is_yq_var_stage_once_prefix(node) {
+            return if is_yq_var_write_subexpr(prefix) {
+                Visit::Skip
+            } else {
+                Visit::Found
+            };
+        }
+        match node {
+            Expr::Identity
+            | Expr::Field(_)
+            | Expr::Index { .. }
+            | Expr::IndexExpr { .. }
+            | Expr::Slice { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Iterate
+            | Expr::Literal(_)
+            | Expr::Var(_)
+            | Expr::TrackedVar(_)
+            | Expr::Paren(_)
+            | Expr::Optional(_)
+            | Expr::Pipe(_)
+            | Expr::Comma(_)
+            | Expr::As { .. }
+            | Expr::Array(_)
+            | Expr::Object(_)
+            | Expr::Arithmetic { .. }
+            | Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Alternative(..)
+            | Expr::Not
+            | Expr::Negate(_)
+            | Expr::Error(_)
+            | Expr::Builtin(
+                Builtin::Empty
+                | Builtin::Length
+                | Builtin::Keys
+                | Builtin::KeysUnsorted
+                | Builtin::ToString
+                | Builtin::Type
+                | Builtin::Key
+                | Builtin::Select(_),
+            ) => Visit::Descend,
+            _ => Visit::Found,
+        }
+    })
+}
+
+/// Whether `expr` is headed by a substituted [`Expr::TrackedVar`] and every subexpression stays
+/// within [`is_yq_var_write_subexpr`] (#2643).
+#[inline(never)]
+fn is_yq_tracked_var_headed_write(expr: &Expr) -> bool {
+    fn has_tracked_var_head(expr: &Expr) -> bool {
+        match unwrap_paren(expr) {
+            Expr::TrackedVar(_) => true,
+            Expr::Optional(inner) => has_tracked_var_head(inner),
+            Expr::Pipe(stages) => stages.first().is_some_and(has_tracked_var_head),
+            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+                has_tracked_var_head(target)
+            }
+            _ => false,
+        }
+    }
+    has_tracked_var_head(expr) && is_yq_var_write_subexpr(expr)
+}
+
+/// Whether `stages` (a pipe tail in [`resolve_seq_stage`]) is headed by a [`Expr::TrackedVar`] and
+/// every stage stays within [`is_yq_var_write_subexpr`] (#2643).
+fn is_yq_tracked_var_headed_write_stages(stages: &[Expr]) -> bool {
+    let Some(first) = stages.first() else {
+        return false;
+    };
+    is_yq_tracked_var_headed_write(first) && stages[1..].iter().all(is_yq_var_write_subexpr)
+}
+
+/// Validate a yq variable-rooted write target for read/index/slice/explicit errors without emitting
+/// any document path (#2643).
 #[cold]
 #[inline(never)]
-fn run_yq_built_collection_update_filter(
+fn yq_var_write_target_check(expr: &Expr, input: &OwnedValue) -> Result<(), EvalEscape> {
+    if let Err(Pathless::Raises(e)) = yq_pathless_walk::<YqSemantics>(expr, input, false) {
+        return Err(e.into());
+    }
+    let (_, escape) = eval_owned_multi_keep_partial::<YqSemantics>(expr, input);
+    match escape {
+        Some(esc) => Err(esc),
+        None => Ok(()),
+    }
+}
+
+/// If `tail` (the remaining pipe stages in [`resolve_seq_stage`]) is a yq variable-rooted write
+/// target (either directly `$v...` or preceded by `#6821`'s synthetic drain prefix), validate it
+/// for errors and return `Some(ResolveFlow)` with zero emitted document targets (#2643).
+#[cold]
+#[inline(never)]
+fn try_resolve_yq_var_write_stages(tail: &[Expr], value: &OwnedValue) -> Option<ResolveFlow> {
+    if is_yq_tracked_var_headed_write_stages(tail) {
+        let tail_expr: Cow<'_, Expr> = if tail.len() == 1 {
+            Cow::Borrowed(&tail[0])
+        } else {
+            Cow::Owned(Expr::Pipe(tail.to_vec().into()))
+        };
+        return Some(match yq_var_write_target_check(&tail_expr, value) {
+            Ok(()) => ResolveFlow::Exhausted,
+            Err(esc) => ResolveFlow::Escaped(esc),
+        });
+    }
+    if let Some(prefix) = (tail.len() >= 2)
+        .then(|| is_yq_var_stage_once_prefix(&tail[0]))
+        .flatten()
+    {
+        let after = &tail[1..];
+        if is_yq_var_write_subexpr(prefix) && is_yq_tracked_var_headed_write_stages(after) {
+            let (_, esc) = eval_owned_multi_keep_partial::<YqSemantics>(prefix, value);
+            if let Some(esc) = esc {
+                return Some(ResolveFlow::Escaped(esc));
+            }
+            let after_expr: Cow<'_, Expr> = if after.len() == 1 {
+                Cow::Borrowed(&after[0])
+            } else {
+                Cow::Owned(Expr::Pipe(after.to_vec().into()))
+            };
+            return Some(
+                match yq_var_write_target_check(&after_expr, &OwnedValue::Null) {
+                    Ok(()) => ResolveFlow::Exhausted,
+                    Err(esc) => ResolveFlow::Escaped(esc),
+                },
+            );
+        }
+    }
+    None
+}
+
+/// Whether `expr` is a single yq write target rooted at a bound variable (either an outer
+/// substituted [`Expr::TrackedVar`] or an inner `as` binding inside the LHS) whose steps all stay
+/// inside the variable's copy (#2643).
+#[inline(never)]
+fn is_yq_var_rooted_write_member(expr: &Expr) -> bool {
+    fn is_var_rooted_in(expr: &Expr, bound_vars: &[&str]) -> bool {
+        match unwrap_paren(expr) {
+            Expr::TrackedVar(_) => true,
+            Expr::Var(name) => bound_vars.contains(&name.as_str()),
+            Expr::Optional(inner) => is_var_rooted_in(inner, bound_vars),
+            Expr::IndexExpr { target, .. } | Expr::SliceExpr { target, .. } => {
+                is_var_rooted_in(target, bound_vars)
+            }
+            Expr::As { var, body, .. } => {
+                let mut next = bound_vars.to_vec();
+                next.push(var.as_str());
+                is_var_rooted_in(body, &next)
+            }
+            Expr::Pipe(stages) => stages
+                .iter()
+                .any(|stage| is_var_rooted_in(stage, bound_vars)),
+            Expr::Comma(items) => {
+                !items.is_empty() && items.iter().all(|item| is_var_rooted_in(item, bound_vars))
+            }
+            _ => false,
+        }
+    }
+    is_var_rooted_in(expr, &[]) && is_yq_var_write_subexpr(expr)
+}
+
+/// Whether `expr` is a single yq write target that leaves the document unchanged because its head
+/// is either a built collection (#8454) or a bound variable (#2643).
+fn is_yq_noop_write_member(expr: &Expr) -> bool {
+    is_yq_built_collection_head_member(expr) || is_yq_var_rooted_write_member(expr)
+}
+
+/// Whether `path_expr` is or contains (in a top-level comma) a built-collection-headed (#8454) or
+/// variable-rooted (#2643) write member.
+#[inline(never)]
+fn yq_has_noop_write_member(path_expr: &Expr) -> bool {
+    match unwrap_paren(path_expr) {
+        Expr::Comma(members) => members.iter().any(yq_has_noop_write_member),
+        _ => is_yq_noop_write_member(path_expr),
+    }
+}
+
+/// Run `filter_expr` against every target produced by built-collection-headed (#8454) or
+/// variable-rooted (#2643) member(s) of `path_expr`, discarding outputs and propagating the first
+/// escape.
+#[cold]
+#[inline(never)]
+fn run_yq_noop_target_update_filter(
     path_expr: &Expr,
     filter_expr: &Expr,
     doc: &OwnedValue,
@@ -99361,11 +99602,11 @@ fn run_yq_built_collection_update_filter(
     match unwrap_paren(path_expr) {
         Expr::Comma(members) => {
             for member in members {
-                run_yq_built_collection_update_filter(member, filter_expr, doc)?;
+                run_yq_noop_target_update_filter(member, filter_expr, doc)?;
             }
             return Ok(());
         }
-        _ if !is_yq_built_collection_head_member(path_expr) => return Ok(()),
+        _ if !is_yq_noop_write_member(path_expr) => return Ok(()),
         _ => {}
     }
     let (targets, escape) = eval_owned_multi_keep_partial::<YqSemantics>(path_expr, doc);
@@ -99381,10 +99622,11 @@ fn run_yq_built_collection_update_filter(
     Ok(())
 }
 
-/// Propagate compound-assignment arithmetic errors on built-collection-headed targets (#8454).
+/// Propagate compound-assignment arithmetic errors on built-collection-headed (#8454) or
+/// variable-rooted (#2643) targets.
 #[cold]
 #[inline(never)]
-fn check_yq_built_collection_compound_assign(
+fn check_yq_noop_target_compound_assign(
     op: ArithOp,
     path_expr: &Expr,
     rhs_value: &OwnedValue,
@@ -99396,7 +99638,7 @@ fn check_yq_built_collection_compound_assign(
         right: Box::new(owned_to_expr(rhs_value)),
         settle: ArithSettleMemo::default(),
     };
-    run_yq_built_collection_update_filter(path_expr, &arith_filter, doc)
+    run_yq_noop_target_update_filter(path_expr, &arith_filter, doc)
 }
 
 /// The members a failed write target `expr` is recovered from (#4360): `expr` itself, or the members
@@ -99797,9 +100039,14 @@ fn resolve_dynamic_indexes_sink<S: EvalSemantics>(
     };
 
     if trailing.is_empty() {
-        return resolve_terminal_sink::<S>(expr, input, false, untracked, &mut |b| {
-            sink(assemble_one_branch(&b))
-        });
+        return resolve_terminal_sink::<S>(
+            expr,
+            input,
+            false,
+            untracked,
+            S::TAG == EvalTag::Yq && !defer_trailing_iterate,
+            &mut |b| sink(assemble_one_branch(&b)),
+        );
     }
     trailing.reverse();
 
@@ -99807,7 +100054,7 @@ fn resolve_dynamic_indexes_sink<S: EvalSemantics>(
         1 => flat.into_iter().next().expect("len checked"),
         _ => Expr::Pipe(flat.into()),
     };
-    resolve_terminal_sink::<S>(&reduced_expr, input, true, untracked, &mut |b| {
+    resolve_terminal_sink::<S>(&reduced_expr, input, true, untracked, false, &mut |b| {
         sink(append_trailing(assemble_one_branch(&b), &trailing))
     })
 }
