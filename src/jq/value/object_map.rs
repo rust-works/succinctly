@@ -960,7 +960,7 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
     /// caller must establish it the same way.
     #[inline]
     #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub(crate) fn get_index_mut_unsourced(&mut self, index: usize) -> Option<(&String, &mut V)> {
+    pub(crate) fn get_index_mut_unsourced(&mut self, index: usize) -> Option<(&str, &mut V)> {
         debug_assert!(
             self.extra.is_none(),
             "get_index_mut_unsourced on an object with shadows or a source handle"
@@ -1096,32 +1096,6 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
                 entry,
                 extra: &mut self.extra,
             }),
-        }
-    }
-
-    /// Extend `self` with all entries from `other`, preserving inline/shared [`SharableString`]
-    /// keys without converting them to heap `String`s.
-    #[inline]
-    #[cfg_attr(any(test, feature = "share-stats"), track_caller)]
-    pub fn extend_from_map(&mut self, other: Self) {
-        let dst = &mut **self;
-        match Rc::try_unwrap(other.into_parts().0) {
-            Ok(other_map) => {
-                let fields = other_map.into_fields();
-                dst.reserve(fields.len());
-                for (k, v) in fields {
-                    dst.insert_shared(k, v);
-                }
-            }
-            Err(shared) => {
-                note_forced_copy!(ObjectUnwrap);
-                dst.reserve(shared.len());
-                for i in 0..shared.len() {
-                    if let (Some(k), Some((_, v))) = (shared.key_at(i), shared.get_index(i)) {
-                        dst.insert_shared(k.clone(), v.clone());
-                    }
-                }
-            }
         }
     }
 
@@ -1588,7 +1562,10 @@ impl<V: Teardown + Clone> ObjectMapOf<V> {
         let (other_map, _extra) = other.into_parts();
         match Rc::try_unwrap(other_map) {
             Ok(owned_other) => target.extend_from_field_map(owned_other),
-            Err(shared_other) => target.extend_from_field_map_ref(&shared_other),
+            Err(shared_other) => {
+                note_forced_copy!(ObjectUnwrap);
+                target.extend_from_field_map_ref(&shared_other);
+            }
         }
     }
 }
@@ -2677,7 +2654,7 @@ mod tests {
         *map.get_index_mut_unsourced(1).expect("in bounds").1 = 20;
         assert_eq!(map.get_index_mut_unsourced(2), None);
         let (key, value) = map.get_index_mut(1).expect("in bounds");
-        assert_eq!((key.as_str(), *value), ("b", 20));
+        assert_eq!((key, *value), ("b", 20));
         assert!(map.extra.is_none());
         map.assert_invariants();
     }

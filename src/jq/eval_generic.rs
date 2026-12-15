@@ -47,7 +47,7 @@ use super::deferred_bind::{
     deferred_bind_cursor, deferred_bind_reads, deferred_bind_reads_yq, mentions_var, DeferredReads,
 };
 use super::document::{
-    checked_cursors_key, checked_cursors_key_lazy, checked_cursors_key_shared, checked_member_key,
+    checked_cursors_key, checked_cursors_key_lazy, checked_cursors_key_shared,
     checked_member_key_shared, child_tail_gap_ok, collapsed_fields_if, container_tail_gap_ok,
     effective_fields_checked, effective_fields_checked_collapsing, effective_fields_checked_iter,
     effective_fields_with_raw_last, effective_len_checked, effective_value_cursors_checked,

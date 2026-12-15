@@ -20696,7 +20696,7 @@ fn eval_owned_door_arm<S: EvalSemantics>(
                 OwnedValue::array_from(
                     fields
                         .keys()
-                        .map(|k| OwnedValue::String(k.clone().into()))
+                        .map(|k| OwnedValue::String(k.into()))
                         .collect(),
                 )
             }
@@ -22804,7 +22804,7 @@ fn add_owned_array_homogeneous_jq(items: &[OwnedValue]) -> Option<OwnedValue> {
             for item in &items[first_idx..] {
                 if let OwnedValue::Object(m) = item {
                     for (k, v) in m {
-                        merged.insert(k.clone(), v.clone());
+                        merged.insert_shared(SharableString::from(k), v.clone());
                     }
                 }
             }
@@ -47596,10 +47596,7 @@ pub(crate) fn yq_iterate_steps_from_owned(
     match target {
         Some(OwnedValue::Array(_)) => Some(YqIterateSteps::Array(prefix)),
         Some(OwnedValue::Object(map)) => {
-            let keys = map
-                .keys()
-                .map(|k| OwnedValue::String(k.clone().into()))
-                .collect();
+            let keys = map.keys().map(|k| OwnedValue::String(k.into())).collect();
             Some(YqIterateSteps::Object(prefix, keys))
         }
         _ => Some(YqIterateSteps::Empty),
@@ -51409,7 +51406,7 @@ fn yq_del_walk_error_at(
             OwnedValue::Object(map) => {
                 if let Some(prefix) = prefix {
                     for (k, v) in map {
-                        prefix.push(Expr::Field(k.clone()));
+                        prefix.push(Expr::Field(k.to_owned()));
                         let res = yq_del_walk_error_at(doc, v, rest, Some(prefix));
                         prefix.pop();
                         if res.is_some() {
@@ -61642,7 +61639,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                             for (key, value) in map.iter_mut() {
                                 let child = outer
                                     .as_ref()
-                                    .map(|pos| pos.child(OwnedValue::String(key.clone().into())));
+                                    .map(|pos| pos.child(OwnedValue::String(key.into())));
                                 let step = {
                                     let _arm = yq_update_self_delete::Guard::enter();
                                     update_path_steps_impl::<S>(
@@ -61656,7 +61653,7 @@ fn update_path_steps_impl<S: EvalSemantics>(
                                     )?
                                 };
                                 if step == UpdateStep::SelfDeleted {
-                                    removed.get_or_insert_with(Vec::new).push(key.clone());
+                                    removed.get_or_insert_with(Vec::new).push(key.to_owned());
                                 }
                             }
                             if let Some(removed) = removed {
@@ -108953,7 +108950,7 @@ fn eval_owned_map_values_door<S: EvalSemantics>(
                     if !owned_door_answer_leaves(&v) {
                         return None;
                     }
-                    out.insert(k.clone(), v);
+                    out.insert_shared(SharableString::from(k), v);
                 }
             }
             Some(OwnedValue::Object(out.into()))
@@ -126513,8 +126510,8 @@ fn yq_del_walk_recursive_descent(
                         let merged_keys = yq_del_merged_keys_at(doc, path);
                         let keys: Vec<String> = map
                             .keys()
-                            .filter(|k| !merged_keys.iter().any(|mk| mk == k.as_str()))
-                            .cloned()
+                            .filter(|k| !merged_keys.iter().any(|mk| mk == *k))
+                            .map(str::to_owned)
                             .collect();
                         for k in keys.into_iter().rev() {
                             let mut p = path.clone();
@@ -126575,7 +126572,7 @@ fn yq_del_walk_recursive_descent(
                         }
                         OwnedValue::Object(map) => {
                             let entries: Vec<(String, OwnedValue)> =
-                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
                             for (k, item) in entries.into_iter().rev() {
                                 let mut child_orig = origin.clone();
                                 child_orig.push(YqDelPathStep::Field(k.clone()));
@@ -126659,7 +126656,7 @@ fn yq_del_walk_recursive_descent(
                         }
                         OwnedValue::Object(map) => {
                             let entries: Vec<(String, OwnedValue)> =
-                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect();
                             for (k, item) in entries.into_iter().rev() {
                                 stack.push((
                                     YqDelNode::Detached {
@@ -128940,7 +128937,7 @@ fn delete_at_path_tracked(
                 }
                 OwnedValue::Object(map) => {
                     if let Some(p) = cur_path.as_deref() {
-                        map.retain(|k, _| int_mapping_keys::is_int_key(p, k.as_str()));
+                        map.retain(|k, _| int_mapping_keys::is_int_key(p, k));
                     } else {
                         map.clear();
                     }

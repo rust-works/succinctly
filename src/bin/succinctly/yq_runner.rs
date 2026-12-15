@@ -9138,28 +9138,26 @@ fn explode_default_merge_at_node(
     let merge_tree = tree.field("<<");
     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
     let meta = tree.meta().clone();
-    let entries: Vec<(&String, &OwnedValue)> = map.occurrences().collect();
-    let Some(merge_idx) = entries.iter().rposition(|(k, _)| k.as_str() == "<<") else {
+    let entries: Vec<(&str, &OwnedValue)> = map.occurrences().collect();
+    let Some(merge_idx) = entries.iter().rposition(|(k, _)| *k == "<<") else {
         return Ok(());
     };
     let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
     for (idx, &(k, _)) in entries.iter().enumerate() {
-        last_idx.insert(k.as_str(), idx);
+        last_idx.insert(k, idx);
     }
-    let later_own: std::collections::BTreeSet<&str> = entries[merge_idx + 1..]
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .collect();
+    let later_own: std::collections::BTreeSet<&str> =
+        entries[merge_idx + 1..].iter().map(|(k, _)| *k).collect();
     let mut new_map = ObjectMap::with_capacity(map.len());
     let mut new_fields: IndexMap<String, CommentTree> = IndexMap::new();
     let mut new_keys: IndexMap<String, succinctly::jq::eval_generic::KeyMeta> = IndexMap::new();
-    let mut put = |k: &String,
+    let mut put = |k: &str,
                    v: &OwnedValue,
                    field_tree: CommentTree,
                    from_tree: &CommentTree,
                    strip_key_anchors: bool| {
-        new_map.insert(k.clone(), v.clone());
-        new_fields.insert(k.clone(), field_tree);
+        new_map.insert_shared(succinctly::jq::SharableString::from(k), v.clone());
+        new_fields.insert(k.to_owned(), field_tree);
         new_keys.shift_remove(k);
         if let Some(km) = from_tree.key_meta(k) {
             let kept = if strip_key_anchors {
@@ -9168,12 +9166,12 @@ fn explode_default_merge_at_node(
                 Some(km.clone())
             };
             if let Some(kept) = kept {
-                new_keys.insert(k.clone(), kept);
+                new_keys.insert(k.to_owned(), kept);
             }
         }
     };
     for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
-        if k.as_str() != "<<" && last_idx.get(k.as_str()) == Some(&idx) {
+        if k != "<<" && last_idx.get(k) == Some(&idx) {
             put(k, v, tree.field(k).clone(), tree, false);
         }
     }
@@ -9181,7 +9179,7 @@ fn explode_default_merge_at_node(
     for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
         let is_last = src_idx + 1 == source_count;
         for (sk, sv) in src_map {
-            if is_last && later_own.contains(sk.as_str()) {
+            if is_last && later_own.contains(sk) {
                 continue;
             }
             let mut copied_tree = src_tree.field(sk).clone();
@@ -9191,7 +9189,7 @@ fn explode_default_merge_at_node(
     }
     for (offset, &(k, v)) in entries[merge_idx + 1..].iter().enumerate() {
         let idx = merge_idx + 1 + offset;
-        if last_idx.get(k.as_str()) == Some(&idx) {
+        if last_idx.get(k) == Some(&idx) {
             put(k, v, tree.field(k).clone(), tree, false);
         }
     }
@@ -9259,33 +9257,32 @@ fn explode_default_merges_for_json(
                 if let Some(merge_val) = map.get("<<") {
                     let merge_tree = tree.field("<<");
                     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
-                    let entries: Vec<(&String, &OwnedValue)> = map.occurrences().collect();
-                    if let Some(merge_idx) = entries.iter().rposition(|(k, _)| k.as_str() == "<<") {
+                    let entries: Vec<(&str, &OwnedValue)> = map.occurrences().collect();
+                    if let Some(merge_idx) = entries.iter().rposition(|(k, _)| *k == "<<") {
                         let mut last_idx: IndexMap<&str, usize> = IndexMap::new();
                         for (idx, &(k, _)) in entries.iter().enumerate() {
-                            last_idx.insert(k.as_str(), idx);
+                            last_idx.insert(k, idx);
                         }
-                        let later_own: std::collections::BTreeSet<&str> = entries[merge_idx + 1..]
-                            .iter()
-                            .map(|(k, _)| k.as_str())
-                            .collect();
+                        let later_own: std::collections::BTreeSet<&str> =
+                            entries[merge_idx + 1..].iter().map(|(k, _)| *k).collect();
                         let mut new_map = ObjectMap::with_capacity(map.len());
                         for (idx, &(k, v)) in entries[..merge_idx].iter().enumerate() {
-                            if k.as_str() != "<<" && last_idx.get(k.as_str()) == Some(&idx) {
+                            if k != "<<" && last_idx.get(k) == Some(&idx) {
                                 let mut cloned = v.clone();
                                 explode_default_merges_for_json(
                                     &mut cloned,
                                     tree.field(k),
                                     anchors,
                                 )?;
-                                new_map.insert(k.clone(), cloned);
+                                new_map
+                                    .insert_shared(succinctly::jq::SharableString::from(k), cloned);
                             }
                         }
                         let source_count = sources.len();
                         for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
                             let is_last = src_idx + 1 == source_count;
                             for (sk, sv) in src_map {
-                                if is_last && later_own.contains(sk.as_str()) {
+                                if is_last && later_own.contains(sk) {
                                     continue;
                                 }
                                 let mut cloned = sv.clone();
@@ -9294,19 +9291,23 @@ fn explode_default_merges_for_json(
                                     src_tree.field(sk),
                                     anchors,
                                 )?;
-                                new_map.insert(sk.clone(), cloned);
+                                new_map.insert_shared(
+                                    succinctly::jq::SharableString::from(sk),
+                                    cloned,
+                                );
                             }
                         }
                         for (offset, &(k, v)) in entries[merge_idx + 1..].iter().enumerate() {
                             let idx = merge_idx + 1 + offset;
-                            if last_idx.get(k.as_str()) == Some(&idx) {
+                            if last_idx.get(k) == Some(&idx) {
                                 let mut cloned = v.clone();
                                 explode_default_merges_for_json(
                                     &mut cloned,
                                     tree.field(k),
                                     anchors,
                                 )?;
-                                new_map.insert(k.clone(), cloned);
+                                new_map
+                                    .insert_shared(succinctly::jq::SharableString::from(k), cloned);
                             }
                         }
                         *map = new_map;
@@ -12243,13 +12244,13 @@ fn apply_compound_op_owned(
             (OwnedValue::Object(l), OwnedValue::Object(r)) => {
                 let mut merged = l.clone();
                 for (key, value) in r {
-                    merged.insert(key.clone(), value.clone());
+                    merged.insert_shared(succinctly::jq::SharableString::from(key), value.clone());
                 }
                 Some(OwnedValue::Object(merged))
             }
-            (OwnedValue::String(l), OwnedValue::String(r)) => {
-                Some(OwnedValue::String(format!("{}{}", **l, **r).into()))
-            }
+            (OwnedValue::String(l), OwnedValue::String(r)) => Some(OwnedValue::String(
+                format!("{}{}", l.as_str(), r.as_str()).into(),
+            )),
             _ => Some(OwnedValue::Int(as_int(left)?.wrapping_add(as_int(rhs)?))),
         },
         AssignOp::Sub => Some(OwnedValue::Int(as_int(left)?.wrapping_sub(as_int(rhs)?))),
@@ -12504,8 +12505,8 @@ fn resolve_compound_alias_writes(
                     };
                     for (key, _) in read_fields {
                         let mut full = target.clone();
-                        full.push(PathStep::Key(key.clone()));
-                        let field = src_fields.and_then(|fields| fields.get(key.as_str()));
+                        full.push(PathStep::Key(key.to_owned()));
+                        let field = src_fields.and_then(|fields| fields.get(key));
                         let (field_source, clear_if_none) = match field {
                             Some(f) if contains_alias_mark(f) => (Some(f.clone()), false),
                             _ => (None, true),
