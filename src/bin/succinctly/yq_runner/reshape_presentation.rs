@@ -412,14 +412,21 @@ fn pure_tail_stage(expr: &Expr) -> bool {
         && !succinctly::jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Load(..)))
 }
 
-/// Index `k` where a pipe `parts` splits into a navigation construction (`parts[..=k]`) followed
-/// by one or more pure supported stages (`parts[k + 1..]`, #5469), without allocating or cloning.
+/// Index `k` where a pipe `parts` splits into a `keys`-bearing navigation construction
+/// (`parts[..=k]`) followed by one or more pure supported stages (`parts[k + 1..]`, #5469),
+/// without allocating or cloning. Non-`keys` staged constructions (`[.] | .[0]`,
+/// `{"a": .a} | .b = 1`) stay on their existing routes (#7081, #865).
 fn staged_navigation_construction_split(parts: &[Expr]) -> Option<usize> {
     if parts.len() < 2 {
         return None;
     }
     let k = parts.iter().position(|part| !static_path(part))?;
-    if k + 1 >= parts.len() || !navigation_construction(&parts[k]) {
+    if k + 1 >= parts.len()
+        || !navigation_construction(&parts[k])
+        || !succinctly::jq::walk::contains_builtin(&parts[k], |b| {
+            matches!(b, Builtin::Keys | Builtin::KeysUnsorted)
+        })
+    {
         return None;
     }
     parts[k + 1..].iter().all(pure_tail_stage).then_some(k)
@@ -868,6 +875,20 @@ fn collect_construction_reads(
     }
 }
 
+/// Standalone foot comments attached to the last key of a mapping (`# doc foot` directly under
+/// the final entry of a root mapping replaced by `. |= keys` / `. = keys`, #5469).
+fn last_mapping_key_foot<C: DocumentCursor>(node: &C) -> Vec<String> {
+    if !node.document_has_standalone_comments() {
+        return Vec::new();
+    }
+    let Some(fields) = node.value().as_object_listed() else {
+        return Vec::new();
+    };
+    DistinctKeyCursors::new(&fields, COLLAPSE)
+        .last()
+        .map_or_else(Vec::new, |(_, cursor)| cursor.foot_comment_raw())
+}
+
 /// Evaluate a `keys`-bearing write RHS against the live document cursor `root` (starting at
 /// `base_steps` — the target path for `|=`, or `[]` for `=`), returning `(value, tree,
 /// explicit_flow)` when safe to substitute.
@@ -897,6 +918,12 @@ fn keys_rhs_pair<C: DocumentCursor>(
         let (value, mut tree) = node_keys_pair(&source)?;
         if has_complex_key(&value) {
             return None;
+        }
+        if target_steps.is_empty() && source_steps.is_empty() {
+            let foot = last_mapping_key_foot(&source);
+            if !foot.is_empty() {
+                *tree.meta_mut() = tree.meta().with_head_foot(Vec::new(), foot);
+            }
         }
         if flow {
             tree.meta_mut().style = "flow";
@@ -1054,6 +1081,25 @@ fn invalidate_overlays_for_stage(
     }
 }
 
+/// Whether `expr` may yield zero outputs (so an enclosing `. |= (expr)` would keep the original
+/// document untouched, making any inner `KeysWriteOverlay` unsafe to apply by value match, #5469).
+fn may_yield_empty(expr: &Expr) -> bool {
+    succinctly::jq::walk::any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(Builtin::Select(_) | Builtin::Empty)
+                | Expr::If { .. }
+                | Expr::Try { .. }
+                | Expr::Optional(_)
+                | Expr::Iterate
+                | Expr::RecursiveDescent
+                | Expr::RecursiveDescentWithKeys
+                | Expr::FuncCall { .. }
+                | Expr::DefCall { .. }
+        )
+    })
+}
+
 /// Resolve a single write stage (`Expr::Update` or `Expr::Assign`) whose RHS computes `keys` of
 /// an untouched document node (#5469), returning the rewritten stage and its overlay(s).
 fn resolve_single_keys_write<C: DocumentCursor>(
@@ -1084,7 +1130,7 @@ fn resolve_single_keys_write<C: DocumentCursor>(
                         }],
                     ));
                 }
-                if prior_modified.is_empty() {
+                if prior_modified.is_empty() && !may_yield_empty(filter) {
                     let (rewritten, overlays) = resolve_keys_writes(filter, root, has_aliases)?;
                     return Some((
                         Expr::Update {

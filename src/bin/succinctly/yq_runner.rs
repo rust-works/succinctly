@@ -19852,6 +19852,12 @@ fn apply_keys_write_overlays(
         {
             meta.style = "";
         }
+        let overlay_foot = overlay.tree.meta().foot_comment();
+        if !overlay_foot.is_empty() {
+            let mut foot = overlay_foot.to_vec();
+            foot.extend(meta.foot_comment().iter().cloned());
+            meta = meta.with_head_foot_of(meta.head_comment().to_vec(), foot, &meta);
+        }
         let mut overlaid = overlay.tree.clone();
         *overlaid.meta_mut() = meta;
         *target = overlaid;

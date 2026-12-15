@@ -147,6 +147,18 @@ fn test_keys_write_root_and_merge_keys_5469() -> Result<()> {
             &[][..],
             "# doc head\n---\n- &k a\n- 'q'\n# doc foot\n",
         ),
+        (
+            "# doc head\n---\n&k a: 1\n'q': 2\n\n# doc foot\n",
+            ". |= keys",
+            &[][..],
+            "# doc head\n---\n- &k a\n- 'q'\n# doc foot\n",
+        ),
+        (
+            "b: 1\nc:\n  &k x: 1\n# doc foot\n",
+            ". = (.c | keys)",
+            &[][..],
+            "- &k x\n",
+        ),
         (DOC_FULL, ". = (.c | keys)", &[][..], FULL_KEYS_RESOLVED),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, args)?;
@@ -274,11 +286,27 @@ fn test_keys_write_self_anchor_alias_and_target_metadata_5469() -> Result<()> {
         ("{}\n", ". |= keys", "[]\n"),
         ("c: [a, b]\n", ".c |= keys", "c: [0, 1]\n"),
         ("c:\n  - a\n  - b\n", ".c |= keys", "c:\n  - 0\n  - 1\n"),
-        // Identity-update wrapper stays intact when inner filter yields empty (yq v4.53.3).
+        // Identity-update wrapper stays intact when inner filter yields empty, and never applies
+        // an inner `keys` overlay onto an untouched document even when values match (yq v4.53.3).
         (
             "c:\n  &k a: 1\n  'q': 2\n",
             ". |= (select(false) | .c |= keys)",
             "c:\n  &k a: 1\n  'q': 2\n",
+        ),
+        (
+            "c:\n  &k a: 1\n  'q': 2\nd:\n  - a\n  - q\n",
+            ". |= (select(false) | .d = (.c | keys))",
+            "c:\n  &k a: 1\n  'q': 2\nd:\n  - a\n  - q\n",
+        ),
+        (
+            "c:\n  - &a 0 # comment\n  - 1\ne: *a\n",
+            ". |= (select(false) | .c |= keys)",
+            "c:\n  - &a 0 # comment\n  - 1\ne: *a\n",
+        ),
+        (
+            "x: 1\nc:\n  - &a 0 # comment\n  - 1\ne: *a\n---\nx: 2\nc:\n  a: 1\n  q: 2\n",
+            ". |= (select(.x == 2) | .c |= keys)",
+            "x: 1\nc:\n  - &a 0 # comment\n  - 1\ne: *a\n---\nx: 2\nc:\n  - a\n  - q\n",
         ),
         // Later overwrite / delete-then-overwrite invalidates earlier key-node overlay even when
         // the newly written value equals the old `keys` result.
