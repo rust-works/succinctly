@@ -782,9 +782,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// Whether a directive other than `%YAML` was skipped (#6342): `%TAG` and the rest are not
     /// set aside by yq's slurp, so go-yaml sees them and wants a `---` after them.
     saw_non_header_directive: bool,
-    /// The named handles (`!e!`) a `%TAG` directive declared for the document being read, with
-    /// their prefixes (#7234): a tag written with one is the verbatim tag the prefix makes, as
-    /// go-yaml resolves it. The directives of a run wait in `pending_tag_prefixes` until the
+    /// The handles (`!`, `!!`, or `!e!`) a `%TAG` directive declared for the document being read,
+    /// with their prefixes (#7234, #7363): a tag written with one is resolved through its prefix,
+    /// as go-yaml resolves it. The directives of a run wait in `pending_tag_prefixes` until the
     /// document they belong to starts, and a document that follows one with directives has none.
     tag_prefixes: Vec<(String, String)>,
     /// The handles of the `%TAG` directives met since the last document started.
@@ -10753,9 +10753,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         if self.yq_mode {
             self.check_yq_tag_handle(written, start)?;
         }
-        // #7234: a tag written with a named handle the document's `%TAG` declared is the tag the
-        // prefix makes, which go-yaml resolves before yq sees it. The writers drop the directive,
-        // so such a tag must not keep its handle (#8757): yq mode refuses one it cannot resolve.
+        // #7234, #7363: a tag written with a handle (`!`, `!!`, or `!name!`) the document's `%TAG`
+        // declared is the tag the prefix makes, which go-yaml resolves before yq sees it. The
+        // writers drop the directive, so such a tag must not keep its handle (#8757): yq mode
+        // refuses one it cannot resolve.
         match self.resolve_declared_handle(written) {
             Some(Ok(resolved)) => Ok(spell_resolved_tag(&resolved)),
             Some(Err(reason)) if self.yq_mode => Err(YamlError::InvalidTag {
@@ -10782,15 +10783,20 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         Err(YamlError::InvalidTag { offset, reason })
     }
 
-    /// The URI a tag written with a named handle this document declared stands for: the prefix and
-    /// the suffix, each with its `%XX` escapes decoded. `None` for every other tag: a verbatim one,
-    /// `!`, `!!` and a handle no directive declared (the primary and secondary handles keep their
-    /// own meaning), and an empty suffix. An escape go-yaml refuses is the error.
+    /// The URI a tag written with a handle (`!`, `!!`, or `!name!`) this document's `%TAG`
+    /// declared stands for (#7234, #7363, #8757): the prefix and the suffix, each with its `%XX`
+    /// escapes decoded. `None` for every other tag: a verbatim one (`!<...>`), the non-specific
+    /// tag `!`, a handle no directive declared, and a handle with an empty suffix. An escape
+    /// go-yaml refuses is the error.
     fn resolve_declared_handle(&self, tag: &str) -> Option<Result<Vec<u8>, &'static str>> {
         if self.tag_prefixes.is_empty() {
             return None;
         }
-        let len = tag_handle_len(tag.as_bytes()).filter(|&len| len > 2)?;
+        let len = match tag_handle_len(tag.as_bytes()) {
+            Some(len) => len,
+            None if tag.starts_with('!') && !is_verbatim_tag(tag.as_bytes(), 0) => 1,
+            None => return None,
+        };
         let (handle, suffix) = tag.split_at(len);
         if suffix.is_empty() {
             return None;
@@ -12749,9 +12755,9 @@ fn tag_handle_len(tag: &[u8]) -> Option<usize> {
     (rest.get(word) == Some(&b'!')).then_some(word + 2)
 }
 
-/// The named handle and prefix a `%TAG` directive line declares (#7234), `line` starting at its `%`.
-/// `None` for any other directive, for the primary and secondary handles (`!`, `!!`) and for a line
-/// that is not well formed, which yq's check refuses where it matters.
+/// The handle (`!`, `!!`, or `!name!`) and prefix a `%TAG` directive line declares
+/// (#7234, #7363), `line` starting at its `%`. `None` for any other directive and for a line that
+/// is not well formed, which yq's check refuses where it matters.
 fn tag_directive_handle(line: &[u8]) -> Option<(String, String)> {
     let blanks = |from: &[u8]| {
         from.iter()
@@ -12772,12 +12778,16 @@ fn tag_directive_handle(line: &[u8]) -> Option<(String, String)> {
         .iter()
         .take_while(|&&b| is_word(b))
         .count();
-    // The handle is `!word!`: both bangs, and a word between them.
-    if word == 0 || rest.get(word + 1) != Some(&b'!') {
+    // The handle is `!`, `!!`, or `!word!`.
+    let handle_len = if rest.get(word + 1) == Some(&b'!') {
+        word + 2
+    } else if word == 0 {
+        1
+    } else {
         return None;
-    }
-    let handle = core::str::from_utf8(&rest[..word + 2]).ok()?;
-    let after = &rest[word + 2..];
+    };
+    let handle = core::str::from_utf8(&rest[..handle_len]).ok()?;
+    let after = &rest[handle_len..];
     if blanks(after) == 0 {
         return None;
     }
@@ -14321,7 +14331,8 @@ mod tests {
         assert!(result.is_ok(), "two documents should parse: {result:?}");
     }
 
-    /// #7234: the named handle and prefix a `%TAG` line declares, and none for anything else.
+    /// #7234, #7363: the handle (`!`, `!!`, or `!name!`) and prefix a `%TAG` line declares, and
+    /// none for anything else.
     #[test]
     fn tag_directive_handle_reads_a_named_handle_and_its_prefix_7234() {
         let some = |line: &[u8]| tag_directive_handle(line);
@@ -14333,16 +14344,31 @@ mod tests {
             some(b"%TAG \t!a-b_1!   p://x/y # c"),
             Some(("!a-b_1!".to_string(), "p://x/y".to_string()))
         );
-        // Declared all the same, though a prefix with an escape resolves nothing.
         assert_eq!(
             some(b"%TAG !e! a%20b"),
             Some(("!e!".to_string(), "a%20b".to_string()))
         );
+        assert_eq!(
+            some(b"%TAG ! tag:p.com,2000:\n---"),
+            Some(("!".to_string(), "tag:p.com,2000:".to_string()))
+        );
+        assert_eq!(
+            some(b"%TAG !! tag:q.com,2000:\n---"),
+            Some(("!!".to_string(), "tag:q.com,2000:".to_string()))
+        );
+        assert_eq!(
+            some(b"%TAG ! !my-"),
+            Some(("!".to_string(), "!my-".to_string()))
+        );
         for not in [
-            &b"%TAG ! tag:e.com,2000:"[..],
-            b"%TAG !! tag:e.com,2000:",
+            &b"%TAG ! "[..],
+            b"%TAG !! ",
             b"%TAG !e! ",
             b"%TAG !e!tag:x",
+            b"%TAG !tag:x",
+            b"%TAG !!tag:x",
+            b"%TAG !foo tag:x",
+            b"%TAG !!! tag:x",
             b"%TAG",
             b"%TAGX !e! x",
             b"%YAML 1.1",
@@ -14353,8 +14379,8 @@ mod tests {
     }
 
     /// #7234, #8757: a tag written with a declared handle is the tag its prefix makes, with the
-    /// escapes of both decoded and what go-yaml encodes written encoded; the primary and secondary
-    /// handles keep their text.
+    /// escapes of both decoded and what go-yaml encodes written encoded; handles without a
+    /// directive keep their default meaning.
     #[test]
     fn declared_handles_resolve_per_document_7234() {
         let doc = b"%TAG !e! tag:e.com,2000:\n%TAG !f! a%20b:\n---\na: !e!x 1\nb: !e!a%20b 2\n\
@@ -14371,6 +14397,78 @@ mod tests {
                 "!<tag:e.com,2000:p%21q>"
             ]
         );
+    }
+
+    /// #7363: `%TAG !` and `%TAG !!` resolve the primary and secondary handles per document,
+    /// leaving bare `!` (non-specific) and verbatim `!<...>` untouched, and resetting at the
+    /// next document boundary.
+    #[test]
+    fn primary_and_secondary_tag_handles_resolve_per_document_7363() {
+        let doc = b"%TAG !! tag:q.com,2000:\n---\n\
+            a: !!str 2\nb: !!foo 1\nc: !!a%20b 3\nd: !!a!b 4\ne: !!!x 5\n\
+            f: !local 6\ng: ! 7\nh: !<tag:yaml.org,2002:str> 8\n\
+            ---\n\
+            a: !!str 2\n\
+            ...\n\
+            %TAG ! tag:p.com,2000:\n---\n\
+            a: !x 1\nb: !str 2\nc: !a/b!c 3\nd: ! 4\ne: !!str 5\nf: !<!bar> 6\ng: !<foo> 7\n\
+            ...\n\
+            %TAG ! tag:yaml.org,2002:\n---\n\
+            a: !str 2\nb: !int \"3\"\nc: !s%74r 4\nd: ! 5\n\
+            ...\n\
+            %TAG ! !my-\n%TAG !! !\n---\n\
+            a: !x 1\nb: !!str 2\n";
+        let index = build_semi_index_yq(doc).unwrap();
+        let tags: Vec<&str> = index.tags.values().map(String::as_str).collect();
+        assert_eq!(
+            tags,
+            [
+                "!<tag:q.com,2000:str>",
+                "!<tag:q.com,2000:foo>",
+                "!<tag:q.com,2000:a%20b>",
+                "!<tag:q.com,2000:a%21b>",
+                "!<tag:q.com,2000:%21x>",
+                "!local",
+                "!",
+                "!!str",
+                "!!str",
+                "!<tag:p.com,2000:x>",
+                "!<tag:p.com,2000:str>",
+                "!<tag:p.com,2000:a/b%21c>",
+                "!",
+                "!!str",
+                "!bar",
+                "!<foo>",
+                "!!str",
+                "!!int",
+                "!!str",
+                "!",
+                "!my-x",
+                "!str",
+            ]
+        );
+    }
+
+    /// #7363: a malformed escape under a declared `!` or `!!` handle is refused in yq mode and
+    /// kept as written in library mode, matching named handles (#8757).
+    #[test]
+    fn yq_mode_refuses_a_bad_escape_under_redefined_primary_or_secondary_handle_7363() {
+        for (directive, tag) in [
+            ("%TAG ! tag:p.com,2000:", "!a%zz"),
+            ("%TAG !! tag:q.com,2000:", "!!a%FF"),
+        ] {
+            let doc = alloc::format!("{directive}\n---\na: {tag} 1\n");
+            assert!(
+                matches!(
+                    build_semi_index_yq(doc.as_bytes()),
+                    Err(YamlError::InvalidTag { .. })
+                ),
+                "{doc:?}"
+            );
+            let index = build_semi_index(doc.as_bytes()).unwrap();
+            let tags: Vec<&str> = index.tags.values().map(String::as_str).collect();
+            assert_eq!(tags, [tag]);
+        }
     }
 
     /// #8757: an escape go-yaml refuses in a resolved tag is refused in yq mode, where keeping the
