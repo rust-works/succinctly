@@ -15635,12 +15635,12 @@ fn expr_has_slice(expr: &Expr) -> bool {
     })
 }
 
-/// Whether `exprs` has any nested `Expr::Pipe` stage (excluding dotless-bracket markers, #8053)
-/// that `yq_flatten_keeping_dotless` can flatten (#8495).
+/// Whether `exprs` has any nested `Expr::Pipe` stage (excluding dotless-bracket sentinels, #8053,
+/// #8933) that `yq_flatten_keeping_dotless` can flatten (#8495).
 fn yq_pipe_has_flattenable_stage(exprs: &[Expr]) -> bool {
     exprs.iter().any(|stage| {
         let inner = unwrap_paren(stage);
-        inner.yq_dotless_bracket().is_none() && matches!(inner, Expr::Pipe(_))
+        !inner.is_yq_dotless_sentinel() && matches!(inner, Expr::Pipe(_))
     })
 }
 
@@ -34134,7 +34134,14 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                 let mut united: Vec<YqContextItem<V>> = Vec::new();
                 for branch in branches {
                     let mut flat: Vec<Expr> = Vec::new();
-                    yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                    if context.is_empty() {
+                        super::eval::yq_flatten_keeping_dotless(
+                            core::slice::from_ref(branch),
+                            &mut flat,
+                        );
+                    } else {
+                        yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                    }
                     united.extend(collect_yq_context_with_positions::<S, V>(
                         &flat,
                         &context,
@@ -34187,19 +34194,31 @@ fn collect_yq_context_with_positions<S: EvalSemantics, V: DocumentValue>(
                     keep_positions,
                 );
             }
-            Some((at, _))
-                if stages[at + 1..].iter().any(stage_builds_a_slice)
-                    || (keep_positions == KeepPositions::SlicesAndAbsent
-                        && head_can_need_absent_position(&stages[at + 1..])) =>
+            Some((at, kind))
+                if {
+                    let next = if matches!(kind, YqListStage::OnceBranch) {
+                        at + 2
+                    } else {
+                        at + 1
+                    };
+                    stages[next..].iter().any(stage_builds_a_slice)
+                        || (keep_positions == KeepPositions::SlicesAndAbsent
+                            && head_can_need_absent_position(&stages[next..]))
+                } =>
             {
+                let next = if matches!(kind, YqListStage::OnceBranch) {
+                    at + 2
+                } else {
+                    at + 1
+                };
                 // Non-union list stage (`Collect`, `Binary`, `Alternative`, `Boolean`, `Fold`,
-                // `Scope`, ...) followed by a slice-bearing or absent-capable suffix (e.g.
-                // `([1, 2, 3] | .[1:][], .b[2:][]) | parent` or `((.a, .b) // .d) | .c | (key,
-                // path)` under `--eval-all`): run up through `at` via the context list walk, then
-                // continue collecting with `keep_positions` (#8460, #4931).
-                let mid = collect_yq_context::<S, V>(&stages[..=at], inputs, optional, cur)?;
+                // `Scope`, `OnceBranch`, ...) followed by a slice-bearing or absent-capable suffix
+                // (e.g. `([1, 2, 3] | .[1:][], .b[2:][]) | parent` or `((.a, .b) // .d) | .c |
+                // (key, path)` under `--eval-all`): run up through `next` via the context list
+                // walk, then continue collecting with `keep_positions` (#8460, #4931).
+                let mid = collect_yq_context::<S, V>(&stages[..next], inputs, optional, cur)?;
                 return collect_yq_context_with_positions::<S, V>(
-                    &stages[at + 1..],
+                    &stages[next..],
                     &mid,
                     optional,
                     cur,
@@ -34761,6 +34780,11 @@ enum YqListStage<'a> {
     /// once, so `[.l[].a[.i]] as $v | $v` and `. as $d | $d.l[].a[.i]` evaluate once per bound
     /// value rather than once per context entry.
     BoundVar,
+    /// Synthetic `#8933` drain `reduce` + `if` pair emitted by `parser::yq_var_stage_once` for a
+    /// variable/`env` stage with leading dotless non-slice bracket(s): evaluate the prefix once
+    /// over the whole context list, then run the chosen branch once (splatting when empty or
+    /// indexing when non-empty) rather than folding one seed per document.
+    OnceBranch,
     /// An `as` binding ([`Expr::As`]) over a context list of several entries (#8497): synthetic
     /// `%key context` bindings read the fan-out's first node across the whole list, and user `as`
     /// bindings under `EvaluateTogether` evaluate their source once over the whole list and run
@@ -35018,6 +35042,16 @@ fn yq_list_stage_over(
             found = Some((i, YqListStage::AsTogether));
             break;
         }
+        // #8933: synthetic drain `reduce` + `if` pair emitted by `parser::yq_var_stage_once` for a
+        // variable/`env` stage with leading dotless non-slice bracket(s); stands ahead of
+        // `YqListStage::Fold` so `--eval-all` runs the chosen branch once rather than once per
+        // document seed.
+        if (several || together)
+            && super::eval::match_yq_var_stage_once_branch(&stages[i..]).is_some()
+        {
+            found = Some((i, YqListStage::OnceBranch));
+            break;
+        }
         // #8497: resolve computed index keys over the whole context list (all entries when
         // `together`, or the first entry otherwise) before `Assign`/`Update`/`Delete` run.
         if several && yq_stage_needs_list_key_resolution(stage, together) {
@@ -35143,7 +35177,10 @@ fn yq_list_stage_over(
         && head_can_yield_absent(&stages[..at])
         && !matches!(
             kind,
-            YqListStage::BoundVar | YqListStage::AsTogether | YqListStage::IndexKeys
+            YqListStage::BoundVar
+                | YqListStage::OnceBranch
+                | YqListStage::AsTogether
+                | YqListStage::IndexKeys
         )
         && !(matches!(kind, YqListStage::Union | YqListStage::Scope(..))
             && stages[..at].iter().all(yq_stage_steps_position))
@@ -35366,7 +35403,11 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         return eval_yq_context_pipe::<S, V>(stages, inputs, optional, cur, sink);
     }
 
-    let rest = &stages[at + 1..];
+    let rest = if matches!(kind, YqListStage::OnceBranch) {
+        &stages[at + 2..]
+    } else {
+        &stages[at + 1..]
+    };
     // #8076: a stage after this one that reads where a node stands declines every scope the
     // stages up to this one hold, as one after the scope itself does in `yq_list_stage`.
     let declined = ScopesDeclined::raise(yq_reads_node_position(rest));
@@ -35492,7 +35533,17 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             let mut united: Vec<YqContextItem<V>> = Vec::new();
             for (i, branch) in branches.iter().enumerate() {
                 let mut flat: Vec<Expr> = Vec::new();
-                yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                if context.is_empty() {
+                    // #8053, #8933: keep dotless-bracket sentinels when flattening union branches
+                    // over an empty context so `reemit_over_empty_context_list` splats `$y[-5]` /
+                    // `$y[$i]` instead of lowering them to `$y | .[-5]`.
+                    super::eval::yq_flatten_keeping_dotless(
+                        core::slice::from_ref(branch),
+                        &mut flat,
+                    );
+                } else {
+                    yq_flatten_pipe_stages(core::slice::from_ref(branch), &mut flat);
+                }
                 // Same as `eval_each_generic`'s own `Comma` arm: a branch that
                 // escapes ends the union, and the branches after it are not
                 // evaluated -- with the whole union's result discarded, per
@@ -35765,6 +35816,59 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                     at_doc_root,
                 },
             )]
+        }
+        YqListStage::OnceBranch => {
+            let Some(branch) = super::eval::match_yq_var_stage_once_branch(&stages[at..]) else {
+                unreachable!("OnceBranch requires a #8933 pair"); // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage_over selects OnceBranch only when match_yq_var_stage_once_branch is Some (#8933)"
+            };
+            let mut prefix_flat: Vec<Expr> = Vec::new();
+            yq_flatten_pipe_stages(core::slice::from_ref(branch.prefix), &mut prefix_flat);
+            let prefix_items =
+                match collect_yq_context::<S, V>(&prefix_flat, &context, optional, cur) {
+                    Ok(items) => items,
+                    Err(control) => return Flow::Escaped(control),
+                };
+            let (chosen, seed) = if prefix_items.is_empty() {
+                (
+                    branch.else_branch,
+                    YqContextItem::new(
+                        YqContextNode::Owned(OwnedValue::Null),
+                        YqContextTag::fresh(),
+                    ),
+                )
+            } else if branch.needs_first_node {
+                let first_val =
+                    match generic_item_into_owned::<_, S>(prefix_items[0].to_generic_item()) {
+                        Ok(v) => v,
+                        Err(control) => return Flow::Escaped(control),
+                    };
+                (
+                    branch.then_branch,
+                    YqContextItem::new(
+                        YqContextNode::Owned(OwnedValue::Array(vec![first_val].into())),
+                        YqContextTag::fresh(),
+                    ),
+                )
+            } else {
+                (
+                    branch.then_branch,
+                    YqContextItem::new(
+                        YqContextNode::Owned(OwnedValue::Null),
+                        YqContextTag::fresh(),
+                    ),
+                )
+            };
+            let mut chosen_flat: Vec<Expr> = Vec::new();
+            yq_flatten_pipe_stages(core::slice::from_ref(chosen), &mut chosen_flat);
+            match collect_yq_context::<S, V>(
+                &chosen_flat,
+                core::slice::from_ref(&seed),
+                optional,
+                cur,
+            ) {
+                Ok(items) => items,
+                Err(control) => return Flow::Escaped(control),
+            }
         }
         YqListStage::AsTogether => {
             let Expr::As {

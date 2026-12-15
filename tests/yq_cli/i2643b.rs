@@ -711,14 +711,12 @@ fn var_rooted_write_lhs_errors_and_yaml_comments_2643() -> Result<()> {
             ARR2,
             "Error: index [-5] out of range, array size is 2\n",
         ),
-        // Note: in yq v4.53.3 `select(false) | $y[-5]` evaluates the bracket index against the
-        // empty context and splats `$y[]` so `|=` reaches `Error: boom`; succinctly lowers
-        // `$y[-5]` to `$y | .[-5]` and raises out-of-range first (both exit 1; documented in
-        // `docs/compliance/yq/limitations.md`).
+        // `#8933`: `select(false) | $y[-5]` evaluates the bracket index against the empty context
+        // and splats `$y[]`, so `|=` reaches `Error: boom` as in yq v4.53.3.
         (
             "(.a as $y | select(false) | $y[-5]) |= error(\"boom\")",
             ARR2,
-            "Error: index [-5] out of range, array size is 2\n",
+            "Error: boom\n",
         ),
         (
             "(.a as $y | .a[] | $y[-5]) = 5",

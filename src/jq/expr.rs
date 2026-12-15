@@ -5147,6 +5147,34 @@ impl Expr {
         }
     }
 
+    /// A yq dotless computed-key bracket (`$v[$i]`, `{"a": 1}[$k]`, `($y.b)[.x]`), as the yq
+    /// parser marks it (#8933): the `IndexExpr` (or `Optional(IndexExpr)`) alone in a 1-stage
+    /// `Pipe`, keeping it distinct from a dotted or post-field `IndexExpr` (`$v.[$i]`, `$v.b[$i]`).
+    pub(crate) fn yq_dotless_index_expr_of(index_expr: Self) -> Self {
+        Self::Pipe(vec![index_expr].into())
+    }
+
+    /// The `IndexExpr` (or `Optional(IndexExpr)`) of a stage [`Self::yq_dotless_index_expr_of`]
+    /// marked, or `None` for any other stage (#8933).
+    pub(crate) fn yq_dotless_index_expr(&self) -> Option<&Self> {
+        fn is_index_expr(expr: &Expr) -> bool {
+            match expr {
+                Expr::Optional(inner) => is_index_expr(inner),
+                other => matches!(other, Expr::IndexExpr { .. }),
+            }
+        }
+        match self {
+            Self::Pipe(stages) if stages.len() == 1 && is_index_expr(&stages[0]) => stages.first(),
+            _ => None,
+        }
+    }
+
+    /// Whether `self` is a 1-stage `Pipe` dotless-bracket sentinel ([`Self::yq_dotless_bracket`] or
+    /// [`Self::yq_dotless_index_expr`], #8053, #8933).
+    pub(crate) fn is_yq_dotless_sentinel(&self) -> bool {
+        self.yq_dotless_bracket().is_some() || self.yq_dotless_index_expr().is_some()
+    }
+
     /// Chain multiple expressions together.
     pub fn pipe(exprs: Vec<Self>) -> Self {
         if exprs.len() == 1 {

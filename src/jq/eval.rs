@@ -9462,6 +9462,20 @@ const REEMIT_MAX_COPIED_NODES: usize = 1_000_000;
 /// outputs to, collected (#8044). Its `\u{1}` keeps it out of any name a program can spell.
 const REEMIT_SOURCE_VAR: &str = "\u{1}reemit-source";
 
+/// The target of a marked dotless computed-key bracket (`$v[$i]`, `{"a": 1, "b": 2}[$k]`, #8933),
+/// or `None` for an unmarked `IndexExpr` (`$v.[$i]`, `$v.b[$i]`) or any other expression.
+fn yq_dotless_index_target(expr: &Expr) -> Option<&Expr> {
+    let inner = expr.yq_dotless_index_expr()?;
+    match super::eval_generic::strip_parens(inner) {
+        Expr::IndexExpr { target, .. } => Some(target),
+        Expr::Optional(opt) => match super::eval_generic::strip_parens(opt) {
+            Expr::IndexExpr { target, .. } => Some(target),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// [`yq_empty_context_reemit`] of `expr` inside the bindings `bound` names: the variables an `as`
 /// of the rewrite binds around it, because that binding's source re-emits (#8044). A reference to
 /// one is a value whatever the context holds (yq's `getVariableOperator` reads the variable, not
@@ -9471,7 +9485,19 @@ fn yq_empty_context_reemit_in(expr: &Expr, scope: ReemitScope<'_>) -> Option<Exp
     if scope.budget.exhausted.get() {
         return None;
     }
-    match super::eval_generic::strip_parens(expr) {
+    let stripped = super::eval_generic::strip_parens(expr);
+    // #8933: a dotless computed-key bracket (`$v[$i]`, `{"a": 1, "b": 2}[$k]`) on an empty context
+    // evaluates its key list as `[]` in yq without running the key, and splats its target. Stands
+    // before `Expr::Pipe` because the sentinel is a 1-stage `Pipe`, and keeps dotted/post-field
+    // `IndexExpr`s (`$v.[$i]`, `$v.b[$i]`, `{"a": 1}.[$k]`) indexing.
+    if let Some(target) = yq_dotless_index_target(stripped) {
+        if !scope.input_empty || yq_write_rhs::active() {
+            return None;
+        }
+        let head = yq_empty_context_reemit_in(target, scope)?;
+        return Some(Expr::pipe(vec![head, Expr::Iterate.optional()]));
+    }
+    match stripped {
         lit @ Expr::Literal(_) => Some(lit.clone()),
         // #8112: a variable bound outside the expression is a value, as a literal is.
         outer @ (Expr::TrackedVar(_) | Expr::DeferredVar(_)) if reemit_outer_value(outer) => {
@@ -9858,7 +9884,11 @@ pub(crate) fn yq_stage_can_reemit_in(expr: &Expr, arrays: bool) -> bool {
 /// ([`ReemitScope::nested`], #8075).
 fn stage_can_reemit_in(expr: &Expr, arrays: bool, vars: bool, nested: bool) -> bool {
     let inner = |expr: &Expr| stage_can_reemit_in(expr, arrays, vars, true);
-    match super::eval_generic::strip_parens(expr) {
+    let stripped = super::eval_generic::strip_parens(expr);
+    if let Some(target) = yq_dotless_index_target(stripped) {
+        return stage_can_reemit_in(target, arrays, vars, nested);
+    }
+    match stripped {
         Expr::Literal(_) => true,
         Expr::Array(_) => arrays,
         // #8112: a variable bound outside the stage is its value, as a literal is. Like a
@@ -10131,12 +10161,13 @@ fn yq_later_stage_declines_reemit(stage: &Expr) -> bool {
     }
 }
 
-/// [`super::eval_generic::yq_flatten_pipe_stages`], keeping each dotless bracket the parser marked
-/// (#8053, [`Expr::yq_dotless_bracket`]) as the stage it is instead of flattening its pipe away.
+/// [`super::eval_generic::yq_flatten_pipe_stages`], keeping each dotless bracket sentinel the
+/// parser marked (#8053, #8933, [`Expr::is_yq_dotless_sentinel`]) as the stage it is instead of
+/// flattening its pipe away.
 pub(crate) fn yq_flatten_keeping_dotless(stages: &[Expr], out: &mut Vec<Expr>) {
     for stage in stages {
         match unwrap_paren(stage) {
-            marked if marked.yq_dotless_bracket().is_some() => out.push(marked.clone()),
+            marked if marked.is_yq_dotless_sentinel() => out.push(marked.clone()),
             Expr::Pipe(inner) => yq_flatten_keeping_dotless(inner, out),
             other => out.push(other.clone()),
         }
@@ -10215,7 +10246,25 @@ fn yq_dotless_splat_is_empty(head: &Expr, after: &[Expr]) -> bool {
         .first()
         .and_then(Expr::yq_dotless_bracket)
         .is_some_and(|bracket| !dotless_bracket_slices(bracket));
-    splats && holds_nothing(head)
+    if splats && holds_nothing(head) {
+        return true;
+    }
+    // #8933: a computed-key dotless splat (`[1, 2][$i]`, `$empty[$i]`) rewrites to
+    // `Pipe([inner, Optional(Iterate), ...])`; if `inner` holds nothing, the splat is empty too.
+    matches!(
+        unwrap_paren(head),
+        Expr::Pipe(stages)
+            if matches!(
+                stages.as_slice(),
+                [inner, tail @ ..]
+                    if !tail.is_empty()
+                        && tail.iter().all(|s| matches!(
+                            s,
+                            Expr::Optional(i) if matches!(i.as_ref(), Expr::Iterate)
+                        ))
+                        && holds_nothing(inner)
+            )
+    )
 }
 
 /// [`yq_stage_navigates`], reading a dotless bracket the parser marked (#8053) as the bracket.
@@ -54909,6 +54958,17 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err((_, EvalEscape::Error(_))) if optional => return Err(QueryResult::None),
                 Err((_, escape)) => return Err(escape.into()),
             };
+            // #8933: a variable-rooted write target whose LHS produced zero document paths AND
+            // zero detached variable-copy targets (e.g. `($y[-5]) = error("rhs")` after an empty
+            // prefix when `$y` is `[]` or a scalar, or `($y.b) = error("rhs")` on `{}`) leaves
+            // the document unchanged without evaluating the RHS, matching yq v4.53.3 (unless
+            // `#8935` queued absent `//` left paths to vivify).
+            if paths.is_empty()
+                && alt_vivify_paths.is_empty()
+                && yq_var_write_has_no_targets(path_expr, &pristine, write_target)
+            {
+                return Err(QueryResult::Owned(pristine));
+            }
             (pristine, paths)
         }
     };
@@ -97838,8 +97898,21 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
     sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
 ) -> ResolveFlow {
     let mut flat = Vec::new();
-    for e in exprs {
-        push_path_components(&mut flat, e);
+    for (i, e) in exprs.iter().enumerate() {
+        // #8933: keep `TrackedVar`-headed yq write stages intact so `push_path_components` does
+        // not flatten stage boundaries or strip dotless-bracket sentinels (`$y.missing |
+        // $y["missing"]`, `.c | $y.missing | $y["missing"]`) before Pass 2 (`DontAutoCreate`),
+        // unless a later stage is outside `is_yq_var_write_subexpr` (e.g. `$v.missing | parent`,
+        // #8934) which must stay flattened and refuse loudly.
+        if S::TAG == EvalTag::Yq
+            && frame.yq_write_target.is_write()
+            && is_yq_tracked_var_headed_write(e)
+            && exprs[i + 1..].iter().all(is_yq_var_write_subexpr)
+        {
+            flat.push(e.clone());
+        } else {
+            push_path_components(&mut flat, e);
+        }
     }
 
     // Everything after the last computed key, Comma, or bare iterate keeps
@@ -97950,7 +98023,45 @@ fn resolve_seq_from_seed<'a, S: EvalSemantics>(
         Cow::Borrowed(input) if seed.path.depth() == 0 => Some(*input),
         _ => None,
     };
-    resolve_seq_stage::<S>(&flat, last_dynamic, 0, seed, frame, keep, input, sink)
+    // #8933: a single-valued yq navigation prefix (e.g. `.sc.x` on scalar `sc: 5`) is not wrapped
+    // by `#6821`'s parser rewrite, so in a write LHS (`(.a as $y | .sc.x | $y[-5]) |= ...` or
+    // `((.sc.x | $y[-5]) // .c[0]) = 5`) it may emit zero branches and never reach the trailing
+    // `$y`-headed stage. Only pay the counter when a `TrackedVar`-headed stage stands after stage 0.
+    let may_reemit_var_tail = S::TAG == EvalTag::Yq
+        && frame.yq_write_target.is_write()
+        && exprs.len() >= 2
+        && exprs[1..].iter().any(is_yq_tracked_var_headed_write);
+    if !may_reemit_var_tail {
+        return resolve_seq_stage::<S>(&flat, last_dynamic, 0, seed, frame, keep, input, sink);
+    }
+    let seed_value = seed.value.as_ref().clone();
+    let mut emitted = false;
+    let flow = {
+        let mut counting = |b: PathBranch<'a>| -> Demand {
+            emitted = true;
+            sink(b)
+        };
+        resolve_seq_stage::<S>(
+            &flat,
+            last_dynamic,
+            0,
+            seed,
+            frame,
+            keep,
+            input,
+            &mut counting,
+        )
+    };
+    if !emitted && matches!(flow, ResolveFlow::Exhausted) {
+        return try_reemit_yq_var_write_after_empty_prefix(
+            exprs,
+            &seed_value,
+            frame.yq_write_target,
+            sink,
+        )
+        .unwrap_or(flow);
+    }
+    flow
 }
 
 /// Out-of-line empty-context tail evaluation for [`resolve_seq_stage`] (#8458),
@@ -100643,6 +100754,26 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
                 Visit::Found
             };
         }
+        if let Expr::Pipe(stages) = node {
+            let mut i = 0;
+            while i < stages.len() {
+                if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..]) {
+                    if !is_yq_var_write_subexpr(branch.prefix)
+                        || !is_yq_var_write_subexpr(branch.then_branch)
+                        || !is_yq_var_write_subexpr(branch.else_branch)
+                    {
+                        return Visit::Found;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if !is_yq_var_write_subexpr(&stages[i]) {
+                    return Visit::Found;
+                }
+                i += 1;
+            }
+            return Visit::Skip;
+        }
         match node {
             Expr::Identity
             | Expr::Field(_)
@@ -100656,7 +100787,6 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
             | Expr::TrackedVar(_)
             | Expr::Paren(_)
             | Expr::Optional(_)
-            | Expr::Pipe(_)
             | Expr::Comma(_)
             | Expr::As { .. }
             | Expr::Array(_)
@@ -100765,6 +100895,152 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
     }
 }
 
+/// If `expr` is a `TrackedVar`-headed stage with leading non-slice dotless bracket(s)
+/// (`$y["missing"]`, `$y[0]`, `$y[$i]`, `($y.b)[-5]`, #8933), rewrite those leading dotless
+/// brackets to `.[]?` (keeping slices) for evaluation over an empty yq context. Unmarked
+/// `IndexExpr`s (`$y.[$i]`, `$y.b[$i]`) are never splatted.
+fn yq_splat_tracked_var_dotless_if_any(expr: &Expr) -> Option<Expr> {
+    enum Step {
+        Slice(Expr),
+        Splat,
+    }
+    fn is_iter(e: &Expr) -> bool {
+        match e {
+            Expr::Optional(inner) => is_iter(inner),
+            other => matches!(other, Expr::Iterate),
+        }
+    }
+    fn peel(expr: &Expr, steps: &mut Vec<Step>, has_non_slice: &mut bool) -> Option<Expr> {
+        if let Some(target) = yq_dotless_index_target(expr) {
+            let base = peel(target, steps, has_non_slice)?;
+            steps.push(Step::Splat);
+            *has_non_slice = true;
+            return Some(base);
+        }
+        match expr {
+            Expr::TrackedVar(_) => Some(expr.clone()),
+            Expr::Paren(inner) => {
+                let mut inner_steps = Vec::new();
+                let mut inner_non_slice = false;
+                if let Some(base) = peel(inner, &mut inner_steps, &mut inner_non_slice) {
+                    if inner_steps.is_empty() {
+                        return Some(expr.clone());
+                    }
+                    steps.extend(inner_steps);
+                    *has_non_slice |= inner_non_slice;
+                    return Some(base);
+                }
+                if is_yq_tracked_var_headed_write(inner) {
+                    return Some(expr.clone());
+                }
+                None
+            }
+            Expr::Pipe(stages) if !stages.is_empty() => {
+                if !stages[1..]
+                    .iter()
+                    .all(|s| s.yq_dotless_bracket().is_some() || is_iter(s))
+                {
+                    return None;
+                }
+                let base = peel(&stages[0], steps, has_non_slice)?;
+                for s in &stages[1..] {
+                    if let Some(bracket) = s.yq_dotless_bracket() {
+                        if dotless_bracket_slices(bracket) {
+                            steps.push(Step::Slice(bracket.clone()));
+                        } else {
+                            steps.push(Step::Splat);
+                            *has_non_slice = true;
+                        }
+                    } else {
+                        steps.push(Step::Splat);
+                    }
+                }
+                Some(base)
+            }
+            _ => None,
+        }
+    }
+    let mut steps = Vec::new();
+    let mut has_non_slice = false;
+    let unwrapped = unwrap_paren(expr);
+    if unwrapped.yq_dotless_index_expr().is_some() {
+        let base = peel(unwrapped, &mut steps, &mut has_non_slice)?;
+        if !has_non_slice {
+            return None;
+        }
+        let mut out = vec_with_capacity(steps.len() + 1);
+        out.push(base);
+        for step in steps {
+            match step {
+                Step::Slice(s) => out.push(s),
+                Step::Splat => out.push(Expr::Iterate.optional()),
+            }
+        }
+        return Some(Expr::pipe(out));
+    }
+    match unwrapped {
+        Expr::Pipe(stages) if !stages.is_empty() => {
+            let base = peel(&stages[0], &mut steps, &mut has_non_slice)?;
+            let mut consumed = 1;
+            while let Some(stage) = stages.get(consumed) {
+                if let Some(bracket) = stage.yq_dotless_bracket() {
+                    if dotless_bracket_slices(bracket) {
+                        steps.push(Step::Slice(bracket.clone()));
+                    } else {
+                        steps.push(Step::Splat);
+                        has_non_slice = true;
+                    }
+                    consumed += 1;
+                } else if is_iter(stage) {
+                    steps.push(Step::Splat);
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            if !has_non_slice {
+                return None;
+            }
+            let mut out = vec_with_capacity(steps.len() + (stages.len() - consumed) + 1);
+            out.push(base);
+            for step in steps {
+                match step {
+                    Step::Slice(s) => out.push(s),
+                    Step::Splat => out.push(Expr::Iterate.optional()),
+                }
+            }
+            out.extend_from_slice(&stages[consumed..]);
+            Some(Expr::pipe(out))
+        }
+        other => {
+            let base = peel(other, &mut steps, &mut has_non_slice)?;
+            if !has_non_slice {
+                return None;
+            }
+            let mut out = vec_with_capacity(steps.len() + 1);
+            out.push(base);
+            for step in steps {
+                match step {
+                    Step::Slice(s) => out.push(s),
+                    Step::Splat => out.push(Expr::Iterate.optional()),
+                }
+            }
+            Some(Expr::pipe(out))
+        }
+    }
+}
+
+/// Evaluate a `TrackedVar`-headed write stage over an empty yq Pass 2 context (#6821, #8933):
+/// leading non-slice dotless brackets splat `$v` instead of indexing; all other `$v` shapes
+/// evaluate normally with `OwnedValue::Null` as input.
+fn eval_yq_dont_auto_create_empty_var_stage(stage: &Expr, out: &mut Vec<OwnedValue>) {
+    if let Some(splatted) = yq_splat_tracked_var_dotless_if_any(stage) {
+        eval_yq_dont_auto_create(&splatted, &OwnedValue::Null, out);
+    } else {
+        eval_yq_dont_auto_create(stage, &OwnedValue::Null, out);
+    }
+}
+
 /// Evaluate `stages` under yq plain-assignment Pass 2 (`DontAutoCreate: true`, #2643) starting
 /// from `initial` (which may be empty for a nested pipe inside an empty context).
 #[cold]
@@ -100774,25 +101050,58 @@ fn eval_yq_dont_auto_create_pipe(
     mut current: Vec<OwnedValue>,
     out: &mut Vec<OwnedValue>,
 ) {
-    for stage in stages {
+    let mut i = 0;
+    while i < stages.len() {
+        if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..]) {
+            let mut prefix_vals = Vec::new();
+            if current.is_empty() {
+                eval_yq_dont_auto_create_empty(branch.prefix, &mut prefix_vals);
+            } else {
+                for v in &current {
+                    eval_yq_dont_auto_create(branch.prefix, v, &mut prefix_vals);
+                }
+            }
+            let mut next = Vec::new();
+            if prefix_vals.is_empty() {
+                eval_yq_dont_auto_create(branch.else_branch, &OwnedValue::Null, &mut next);
+            } else {
+                let input = if branch.needs_first_node {
+                    OwnedValue::Array(vec![prefix_vals[0].clone()].into())
+                } else {
+                    OwnedValue::Null
+                };
+                eval_yq_dont_auto_create(branch.then_branch, &input, &mut next);
+            }
+            current = next;
+            i += 2;
+            continue;
+        }
+        let stage = &stages[i];
         if is_yq_var_stage_once_prefix(stage).is_some() {
             // #6821 drain prefix: Pass 1 already validated errors; clear `current` so the
             // following `$v`-headed stage runs once.
             current.clear();
+            i += 1;
             continue;
         }
         if is_yq_tracked_var_headed_write(stage) {
-            // #6821: yq's `GET_VARIABLE` emits `$v` once regardless of whether the preceding stage
-            // produced 0 or N outputs.
+            // #6821, #8933: yq's `GET_VARIABLE` emits `$v` once regardless of whether the
+            // preceding stage produced 0 or N outputs; when empty, leading dotless brackets splat.
             let mut next = Vec::new();
-            eval_yq_dont_auto_create(stage, &OwnedValue::Null, &mut next);
+            if current.is_empty() {
+                eval_yq_dont_auto_create_empty_var_stage(stage, &mut next);
+            } else {
+                eval_yq_dont_auto_create(stage, &current[0], &mut next);
+            }
             current = next;
+            i += 1;
             continue;
         }
         if current.is_empty() {
             let mut next = Vec::new();
             eval_yq_dont_auto_create_empty(stage, &mut next);
             current = next;
+            i += 1;
             continue;
         }
         let mut next = Vec::new();
@@ -100800,19 +101109,21 @@ fn eval_yq_dont_auto_create_pipe(
             eval_yq_dont_auto_create(stage, v, &mut next);
         }
         current = next;
+        i += 1;
     }
     out.extend(current);
 }
 
 /// Evaluate `expr` over an empty yq context under plain-assignment Pass 2 (`DontAutoCreate: true`,
-/// #2643): `$v`-headed subexpressions still emit once via `#6821` `GET_VARIABLE`, nested commas
-/// and pipes propagate that re-seeding, and `//` runs its per-output check over whatever `left`
-/// produced (emitting nothing when `left` itself yields zero outputs on the empty context).
+/// #2643): `$v`-headed subexpressions still emit once via `#6821` `GET_VARIABLE` (splatting
+/// leading dotless brackets per `#8933`), nested commas and pipes propagate that re-seeding, and
+/// `//` runs its per-output check over whatever `left` produced (emitting nothing when `left`
+/// itself yields zero outputs on the empty context).
 #[cold]
 #[inline(never)]
 fn eval_yq_dont_auto_create_empty(expr: &Expr, out: &mut Vec<OwnedValue>) {
     if is_yq_tracked_var_headed_write(expr) {
-        eval_yq_dont_auto_create(expr, &OwnedValue::Null, out);
+        eval_yq_dont_auto_create_empty_var_stage(expr, out);
         return;
     }
     match expr {
@@ -101244,7 +101555,117 @@ fn try_resolve_yq_var_write_stages<'a>(
             ));
         }
     }
+    if let Some(branch) = match_yq_var_stage_once_branch(tail) {
+        let rest = &tail[2..];
+        if is_yq_var_write_subexpr(branch.prefix)
+            && is_yq_tracked_var_headed_write(branch.else_branch)
+            && is_yq_var_write_subexpr(branch.then_branch)
+            && rest.iter().all(is_yq_var_write_subexpr)
+        {
+            // #8933: drain `prefix` on `value` for errors and branch on whether it produced any
+            // output: empty context takes the splatted `else_branch`; non-empty takes `then_branch`.
+            let (prefix_vals, esc) =
+                eval_owned_multi_keep_partial::<YqSemantics>(branch.prefix, value);
+            if let Some(esc) = esc {
+                return Some(ResolveFlow::Escaped(esc));
+            }
+            let (chosen, branch_input) = if prefix_vals.is_empty() {
+                (branch.else_branch, OwnedValue::Null)
+            } else if branch.needs_first_node {
+                (
+                    branch.then_branch,
+                    OwnedValue::Array(vec![prefix_vals[0].clone()].into()),
+                )
+            } else {
+                (branch.then_branch, OwnedValue::Null)
+            };
+            let combined: Cow<'_, Expr> = if rest.is_empty() {
+                Cow::Borrowed(chosen)
+            } else {
+                let mut stages = vec_with_capacity(rest.len() + 1);
+                stages.push(chosen.clone());
+                stages.extend_from_slice(rest);
+                Cow::Owned(Expr::Pipe(stages.into()))
+            };
+            let mode = yq_headed_tracked_var_mode(branch.else_branch, write_target);
+            // Pass 1 validates errors against `combined` (using the Pass 1 branch choice). Under
+            // `DontAutoCreate` (plain `=`), Pass 2 must re-evaluate the full `tail` from `value`
+            // so a prefix like `select(true) | $y.missing` that yielded `[null]` in Pass 1 but
+            // empties under `DontAutoCreate` still takes `branch.else_branch` (splatting `$y`)
+            // instead of sticking to `branch.then_branch` (#8933).
+            if let Err(Pathless::Raises(e)) =
+                yq_pathless_walk::<YqSemantics>(&combined, &branch_input, false)
+            {
+                return Some(ResolveFlow::Escaped(e.into()));
+            }
+            let (values, escape) =
+                eval_owned_multi_keep_partial::<YqSemantics>(&combined, &branch_input);
+            if let Some(esc) = escape {
+                return Some(ResolveFlow::Escaped(esc));
+            }
+            let delivered = if mode == YqVarNoop::DontAutoCreate {
+                let mut pass2 = Vec::new();
+                eval_yq_dont_auto_create_pipe(tail, vec![value.clone()], &mut pass2);
+                pass2
+            } else {
+                values
+            };
+            for val in delivered {
+                if sink(PathBranch::yq_var_noop(val, mode)) == Demand::Stop {
+                    return Some(ResolveFlow::Stopped);
+                }
+            }
+            return Some(ResolveFlow::Exhausted);
+        }
+    }
     None
+}
+
+/// Fallback for [`resolve_seq_from_seed`] (#8933): when a yq write LHS pipe with an unrewritten
+/// single-valued prefix (e.g. `.sc.x | $y[-5]` over scalar `sc: 5`) emitted zero branches, check
+/// whether the prefix ahead of the last `TrackedVar`-headed stage genuinely evaluated to empty;
+/// if so, re-emit that variable-headed tail (splatting leading non-slice dotless brackets).
+#[cold]
+#[inline(never)]
+fn try_reemit_yq_var_write_after_empty_prefix<'a>(
+    exprs: &[Expr],
+    seed_value: &OwnedValue,
+    write_target: YqWriteTarget,
+    sink: &mut dyn FnMut(PathBranch<'a>) -> Demand,
+) -> Option<ResolveFlow> {
+    let at = (1..exprs.len()).rev().find(|&i| {
+        is_yq_tracked_var_headed_write(&exprs[i])
+            && exprs[..i].iter().all(is_yq_var_write_subexpr)
+            && exprs[i + 1..].iter().all(is_yq_var_write_subexpr)
+    })?;
+    let prefix_expr: Cow<'_, Expr> = if at == 1 {
+        Cow::Borrowed(&exprs[0])
+    } else {
+        Cow::Owned(Expr::Pipe(exprs[..at].to_vec().into()))
+    };
+    let (prefix_vals, esc) = eval_owned_multi_keep_partial::<YqSemantics>(&prefix_expr, seed_value);
+    if let Some(esc) = esc {
+        return Some(ResolveFlow::Escaped(esc));
+    }
+    if !prefix_vals.is_empty() {
+        return None;
+    }
+    let head = yq_splat_tracked_var_dotless_if_any(&exprs[at]).unwrap_or_else(|| exprs[at].clone());
+    let tail_expr = if at + 1 == exprs.len() {
+        head
+    } else {
+        let mut stages = vec_with_capacity(exprs.len() - at);
+        stages.push(head);
+        stages.extend_from_slice(&exprs[at + 1..]);
+        Expr::Pipe(stages.into())
+    };
+    let mode = yq_headed_tracked_var_mode(&exprs[at], write_target);
+    Some(emit_yq_var_noop_values(
+        &tail_expr,
+        &OwnedValue::Null,
+        mode,
+        sink,
+    ))
 }
 
 /// Fast syntactic precheck for whether `expr` may produce a yq variable-rooted write target
@@ -101297,6 +101718,36 @@ fn run_yq_built_collection_update_filter(
         }
     }
     Ok(())
+}
+
+/// Whether a yq write target that resolved to zero document paths produced zero variable-copy
+/// (`yq_var_noop`) targets too (and did not recover a pathless/computed sibling), meaning yq
+/// leaves the document unchanged without evaluating the assignment's RHS (#8933).
+#[cold]
+#[inline(never)]
+fn yq_var_write_has_no_targets(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+    write_target: YqWriteTarget,
+) -> bool {
+    if !yq_may_have_var_write_target(path_expr) || yq_has_built_collection_head_member(path_expr) {
+        return false;
+    }
+    let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+    let mut saw_branch = false;
+    let res = resolve_terminal_sink::<YqSemantics>(
+        path_expr,
+        doc,
+        false,
+        Untracked::KeepInOrder,
+        write_target,
+        None,
+        &mut |_branch| {
+            saw_branch = true;
+            Demand::Stop
+        },
+    );
+    res.is_ok() && !saw_branch
 }
 
 /// Collect every winning [`PathBranch::yq_var_noop`] target value produced by `path_expr` under
@@ -124479,8 +124930,20 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
             } else {
                 yq_del_var_slot_reader_tail_split(stages, bound_vars).unwrap_or(stages.len())
             };
-            stages[..prefix_len].iter().enumerate().all(|(i, stage)| {
-                if let Some(input) = stages[..prefix_len]
+            let mut i = 0;
+            while i < prefix_len {
+                if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..prefix_len]) {
+                    if !yq_del_walk_admitted_in(branch.prefix, bound_vars, in_subexpr)
+                        || !yq_del_walk_admitted_in(branch.then_branch, bound_vars, in_subexpr)
+                        || !yq_del_walk_admitted_in(branch.else_branch, bound_vars, in_subexpr)
+                    {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                let stage = &stages[i];
+                let ok = if let Some(input) = stages[..prefix_len]
                     .get(i + 1)
                     .filter(|next| yq_stage_starts_with_once_target(next, bound_vars))
                     .and_then(|_| is_yq_var_stage_once_prefix(stage))
@@ -124488,8 +124951,13 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
                     yq_del_walk_admitted_in(input, bound_vars, in_subexpr)
                 } else {
                     yq_del_walk_admitted_in(stage, bound_vars, in_subexpr)
+                };
+                if !ok {
+                    return false;
                 }
-            })
+                i += 1;
+            }
+            true
         }
         Expr::Comma(branches) => branches
             .iter()
@@ -124525,6 +124993,92 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
         }
         _ => false,
     }
+}
+
+/// Synthetic `#8933` drain `reduce` + `if` pair emitted by `parser::yq_var_stage_once` for a
+/// variable/`env` stage with leading non-slice dotless bracket(s).
+pub(super) struct YqVarStageOnceBranch<'a> {
+    pub(super) prefix: &'a Expr,
+    pub(super) needs_first_node: bool,
+    pub(super) then_branch: &'a Expr,
+    pub(super) else_branch: &'a Expr,
+}
+
+/// Match the synthetic `#8933` drain `reduce` + `if` pair emitted by `parser::yq_var_stage_once`:
+/// - bool drain: `reduce PREFIX as $_ (false; true) | if . then THEN else ELSE end`
+/// - first-node drain: `reduce PREFIX as $_ ([]; if length == 0 then [$_] else . end) | if length
+///   > 0 then THEN else ELSE end`
+pub(super) fn match_yq_var_stage_once_branch(stages: &[Expr]) -> Option<YqVarStageOnceBranch<'_>> {
+    if stages.len() < 2 {
+        return None;
+    }
+    let Expr::Reduce {
+        input,
+        patterns,
+        init,
+        update,
+    } = unwrap_paren(&stages[0])
+    else {
+        return None;
+    };
+    if !matches!(patterns.as_slice(), [Pattern::Var(name)] if name == "_") {
+        return None;
+    }
+    let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = unwrap_paren(&stages[1])
+    else {
+        return None;
+    };
+    let is_bool_drain = matches!(init.as_ref(), Expr::Literal(Literal::Bool(false)))
+        && matches!(update.as_ref(), Expr::Literal(Literal::Bool(true)))
+        && matches!(cond.as_ref(), Expr::Identity);
+    if is_bool_drain {
+        return Some(YqVarStageOnceBranch {
+            prefix: input,
+            needs_first_node: false,
+            then_branch,
+            else_branch,
+        });
+    }
+    let is_first_node_drain = matches!(
+        init.as_ref(),
+        Expr::Array(inner) if matches!(inner.as_ref(), Expr::Comma(items) if items.is_empty())
+    ) && matches!(
+        update.as_ref(),
+        Expr::If {
+            cond: ucond,
+            then_branch: uthen,
+            else_branch: uelse,
+        } if matches!(
+            ucond.as_ref(),
+            Expr::Compare {
+                op: CompareOp::Eq,
+                left,
+                right,
+            } if matches!(left.as_ref(), Expr::Builtin(Builtin::Length))
+                && matches!(right.as_ref(), Expr::Literal(Literal::Int(0)))
+        ) && matches!(
+            uthen.as_ref(),
+            Expr::Array(inner) if matches!(inner.as_ref(), Expr::Var(name) if name == "_")
+        ) && matches!(uelse.as_ref(), Expr::Identity)
+    ) && matches!(
+        cond.as_ref(),
+        Expr::Compare {
+            op: CompareOp::Gt,
+            left,
+            right,
+        } if matches!(left.as_ref(), Expr::Builtin(Builtin::Length))
+            && matches!(right.as_ref(), Expr::Literal(Literal::Int(0)))
+    );
+    is_first_node_drain.then_some(YqVarStageOnceBranch {
+        prefix: input,
+        needs_first_node: true,
+        then_branch,
+        else_branch,
+    })
 }
 
 /// Match the synthetic `reduce PREFIX as $_ (null; null)` drain prefix emitted by
@@ -124613,7 +125167,10 @@ fn yq_del_var_slot_reader_tail_split(stages: &[Expr], bound_vars: &[&str]) -> Op
     let starts_with_var = yq_del_expr_starts_with_var(&stages[0], bound_vars)
         || (split >= 2
             && is_yq_var_stage_once_prefix(&stages[0]).is_some()
-            && yq_del_expr_starts_with_var(&stages[1], bound_vars));
+            && yq_del_expr_starts_with_var(&stages[1], bound_vars))
+        || (split >= 2
+            && match_yq_var_stage_once_branch(&stages[..split])
+                .is_some_and(|b| yq_del_expr_starts_with_var(b.else_branch, bound_vars)));
     starts_with_var.then_some(split)
 }
 
@@ -125902,7 +126459,36 @@ fn yq_del_walk_expr_inner(
         Expr::Pipe(stages) => {
             let mut current = nodes;
             let mut prev_was_key = false;
-            for (i, stage) in stages.iter().enumerate() {
+            let mut i = 0;
+            while i < stages.len() {
+                if let Some(branch) = match_yq_var_stage_once_branch(&stages[i..]) {
+                    let prefix_nodes =
+                        yq_del_walk_expr_inner(branch.prefix, current, doc, optional, mode)?;
+                    let (chosen, seed) = if prefix_nodes.is_empty() {
+                        (
+                            branch.else_branch,
+                            vec![YqDelNode::parentless(OwnedValue::Null)],
+                        )
+                    } else if branch.needs_first_node {
+                        let first_val = prefix_nodes[0].value(doc).clone();
+                        (
+                            branch.then_branch,
+                            vec![YqDelNode::parentless(OwnedValue::Array(
+                                vec![first_val].into(),
+                            ))],
+                        )
+                    } else {
+                        (
+                            branch.then_branch,
+                            vec![YqDelNode::parentless(OwnedValue::Null)],
+                        )
+                    };
+                    current = yq_del_walk_expr_inner(chosen, seed, doc, optional, mode)?;
+                    prev_was_key = false;
+                    i += 2;
+                    continue;
+                }
+                let stage = &stages[i];
                 if let Some(input) = stages
                     .get(i + 1)
                     .and_then(|_| is_yq_var_stage_once_prefix(stage))
@@ -125910,6 +126496,7 @@ fn yq_del_walk_expr_inner(
                     let _ = yq_del_walk_expr_inner(input, current, doc, optional, mode)?;
                     current = vec![YqDelNode::parentless(OwnedValue::Null)];
                     prev_was_key = false;
+                    i += 1;
                     continue;
                 }
                 if current.is_empty() {
@@ -125939,10 +126526,12 @@ fn yq_del_walk_expr_inner(
                             .collect();
                     }
                     prev_was_key = true;
+                    i += 1;
                     continue;
                 }
                 prev_was_key = false;
                 current = yq_del_walk_expr_inner(stage, current, doc, optional, mode)?;
+                i += 1;
             }
             Ok(current)
         }
