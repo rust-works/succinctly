@@ -4431,8 +4431,11 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
     // A nested pipe is the same stages spliced in (`A | (B | $v)` is `A | B | $v`), so the variable
     // is found wherever it stands; a pipe with none is returned as it was parsed.
     if !stages
-        .iter()
-        .any(|stage| has_flat_once_stage(stage, env_args_pseudo))
+        .windows(2)
+        .any(|pair| super::eval::match_yq_var_stage_once_branch(pair).is_some())
+        && !stages
+            .iter()
+            .any(|stage| has_flat_once_stage(stage, env_args_pseudo))
     {
         return Expr::pipe(stages);
     }

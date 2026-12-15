@@ -277,6 +277,26 @@ fn empty_context_var_bracket_reads_on_arrays_8933() -> Result<()> {
             ARR2,
             "[1,2]\n",
         ),
+        (
+            ".a as $y | .c | map(select(false) | $y[-5])",
+            "a: [1, 2]\nc: []\n",
+            "[]\n",
+        ),
+        (
+            ".a as $y | .c | map(select(false) | $y[-5])",
+            "a: [1, 2]\nc: {}\n",
+            "{}\n",
+        ),
+        (
+            ".a as $y | .c | map(select(false) | $y[-5])",
+            "a: [1, 2]\nc: null\n",
+            "[]\n",
+        ),
+        (
+            ".a as $y | .c | map(select(false) | $y[-5])",
+            "a: [1, 2]\nc: 5\n",
+            "5\n",
+        ),
         (".a as $y | .c | map(select(. > 3) | $y[0])", ARR2, "[1]\n"),
         (
             ".a as $y | .c | map(select(. > 10) | $y[-5])",
@@ -418,6 +438,11 @@ fn empty_context_var_bracket_reads_on_arrays_8933() -> Result<()> {
         (
             "0 as $i | .a as $y | select(false) | $y[$i].b[-5]",
             "a: [{b: [1, 2]}, {b: [3, 4]}]\n",
+            "Error: index [-5] out of range, array size is 2\n",
+        ),
+        (
+            ".a as $y | .c | map(select(. > 3) | $y[-5])",
+            ARR2,
             "Error: index [-5] out of range, array size is 2\n",
         ),
     ];
