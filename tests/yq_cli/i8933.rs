@@ -277,6 +277,24 @@ fn empty_context_var_bracket_reads_on_arrays_8933() -> Result<()> {
             ARR2,
             "[1,2]\n",
         ),
+        (".a as $y | .c | map(select(. > 3) | $y[0])", ARR2, "[1]\n"),
+        (
+            ".a as $y | .c | map(select(. > 10) | $y[-5])",
+            ARR2,
+            "[1,2]\n",
+        ),
+        (
+            ".a as $y | .c | map(select(. > 3) | $y[. - 4])",
+            "a: [10, 20]\nc: [3, 4]\n",
+            "[10]\n",
+        ),
+        (".a as $y | .c[] | (select(false) | $y[-5])", ARR2, "1\n2\n"),
+        (".a as $y | .c[] | (select(. > 3) | $y[0])", ARR2, "1\n"),
+        (
+            ".a as $y | .c[] | (select(. > 10) | $y[-5])",
+            ARR2,
+            "1\n2\n",
+        ),
         (".a as $y | select(false) | ($y[-5], 9)", ARR2, "1\n2\n9\n"),
         (".a as $y | select(false) | $y[0] + 1", ARR2, "2\n3\n"),
         (
@@ -587,6 +605,26 @@ fn empty_context_var_bracket_writes_and_del_8933() -> Result<()> {
             "{\"a\":[],\"c\":[3,4]}\n",
         ),
         (
+            "(.a as $y | select(false) | $y[-5]) = error(\"rhs\")",
+            "a: 5\nc: [3, 4]\n",
+            "{\"a\":5,\"c\":[3,4]}\n",
+        ),
+        (
+            "(.a as $y | select(false) | $y[-5]) += error(\"rhs\")",
+            "a: []\nc: [3, 4]\n",
+            "{\"a\":[],\"c\":[3,4]}\n",
+        ),
+        (
+            "(.a as $y | select(false) | $y[-5]) += error(\"rhs\")",
+            "a: 5\nc: [3, 4]\n",
+            "{\"a\":5,\"c\":[3,4]}\n",
+        ),
+        (
+            "(.a as $y | select(false) | $y.b) = error(\"rhs\")",
+            "a: {}\nc: [3, 4]\n",
+            "{\"a\":{},\"c\":[3,4]}\n",
+        ),
+        (
             "(.a as $y | select(false) | $y[-5]) |= error(\"rhs\")",
             "a: []\nc: [3, 4]\n",
             "{\"a\":[],\"c\":[3,4]}\n",
@@ -818,6 +856,28 @@ fn multidoc_yaml_presentation_and_jq_unchanged_8933() -> Result<()> {
         &["--eval-all", "-o=json", "-I=0"],
     )?;
     assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n2\n3\n4\n", ""));
+
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        ".a as $y | select(di == 1) | $y[0]",
+        multidoc,
+        &["--eval-all", "-o=json", "-I=0"],
+    )?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n3\n", ""));
+
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        ".a as $y | select(di == 9) | $y[-5]",
+        multidoc,
+        &["--eval-all", "-o=json", "-I=0"],
+    )?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "1\n2\n3\n4\n", ""));
+
+    let ea_dyn = "a: [10, 20]\nc: [{k: 1}]\n---\na: [30, 40]\nc: [{k: 0}]\n";
+    let (out, err, code) = run_yq_stdin_with_stderr(
+        ".a as $y | .c[] | $y[.k]",
+        ea_dyn,
+        &["--eval-all", "-o=json", "-I=0"],
+    )?;
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "20\n40\n", ""));
 
     // No-op write preserves YAML comments and flow style
     let commented = "# head\na: [1, 2] # keep\nc: [3, 4]\n";

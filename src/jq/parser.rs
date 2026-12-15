@@ -4028,9 +4028,14 @@ fn has_flat_once_stage(expr: &Expr, env_args_pseudo: bool) -> bool {
     match expr {
         Expr::Paren(inner) => has_flat_once_stage(inner, env_args_pseudo),
         marked if marked.is_yq_dotless_sentinel() => yq_stage_head_once(marked, env_args_pseudo),
-        Expr::Pipe(stages) => stages
-            .iter()
-            .any(|stage| has_flat_once_stage(stage, env_args_pseudo)),
+        Expr::Pipe(stages) => {
+            stages
+                .windows(2)
+                .any(|pair| super::eval::match_yq_var_stage_once_branch(pair).is_some())
+                || stages
+                    .iter()
+                    .any(|stage| has_flat_once_stage(stage, env_args_pseudo))
+        }
         other => {
             yq_stage_head_once(other, env_args_pseudo)
                 || yq_once_wrapper_splits(other, env_args_pseudo)
@@ -4439,13 +4444,38 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
     // is left alone, with the bound node's position and its path context as they were.
     let Some(at) = (1..flat.len()).rev().find(|&i| {
         (yq_stage_head_once(&flat[i], env_args_pseudo)
-            || yq_once_wrapper_splits(&flat[i], env_args_pseudo))
+            || yq_once_wrapper_splits(&flat[i], env_args_pseudo)
+            || super::eval::match_yq_var_stage_once_branch(&flat[i..]).is_some())
             && !flat[..i].iter().all(yq_stage_single_valued)
     }) else {
         return Expr::pipe(stages);
     };
     let mut prefix = flat;
     let mut rest = prefix.split_off(at);
+    // #8933: an inner once-branch (`map(select(false) | $y[-5])`, `.c[] | (select(false) |
+    // $y[-5])`) already wrapped its own prefix in `Reduce(inner_prefix) | If(...)`; splice the
+    // outer `prefix` ahead of `inner_prefix` so the whole pipeline is drained once.
+    if super::eval::match_yq_var_stage_once_branch(&rest).is_some() {
+        let Expr::Reduce {
+            input,
+            patterns,
+            init,
+            update,
+        } = super::eval::unwrap_paren(&rest[0]).clone()
+        else {
+            unreachable!("match_yq_var_stage_once_branch matches only Expr::Reduce at index 0");
+            // patchcov: coverage tolerate-line reason="unreachable: match_yq_var_stage_once_branch matches Expr::Reduce at index 0 (#8933)"
+        };
+        prefix.push(*input);
+        let drained_prefix = Box::new(yq_var_stage_once(prefix, env_args_pseudo));
+        rest[0] = Expr::Reduce {
+            input: drained_prefix,
+            patterns,
+            init,
+            update,
+        };
+        return Expr::pipe(rest);
+    }
     // A `with_dtf` whose once-stage comes after other stages (#8028) is cut there: the stages
     // before it join the prefix, which runs over every node, and the rest is the once-stage.
     if let Some((before, after)) = yq_once_wrapper_split(&rest[0], env_args_pseudo) {

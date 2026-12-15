@@ -54958,6 +54958,13 @@ fn yq_prepare_assign_targets<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err((_, EvalEscape::Error(_))) if optional => return Err(QueryResult::None),
                 Err((_, escape)) => return Err(escape.into()),
             };
+            // #8933: a variable-rooted write target whose LHS produced zero document paths AND
+            // zero detached variable-copy targets (e.g. `($y[-5]) = error("rhs")` after an empty
+            // prefix when `$y` is `[]` or a scalar, or `($y.b) = error("rhs")` on `{}`) leaves
+            // the document unchanged without evaluating the RHS, matching yq v4.53.3.
+            if paths.is_empty() && yq_var_write_has_no_targets(path_expr, &pristine, write_target) {
+                return Err(QueryResult::Owned(pristine));
+            }
             (pristine, paths)
         }
     };
@@ -101679,6 +101686,35 @@ fn run_yq_built_collection_update_filter(
     Ok(())
 }
 
+/// Whether a yq write target that resolved to zero document paths produced zero variable-copy
+/// (`yq_var_noop`) targets too (and did not recover a pathless/computed sibling), meaning yq
+/// leaves the document unchanged without evaluating the assignment's RHS (#8933).
+#[cold]
+#[inline(never)]
+fn yq_var_write_has_no_targets(
+    path_expr: &Expr,
+    doc: &OwnedValue,
+    write_target: YqWriteTarget,
+) -> bool {
+    if !yq_may_have_var_write_target(path_expr) || yq_has_built_collection_head_member(path_expr) {
+        return false;
+    }
+    let _iso = alias_identity::isolate_subexpr::<YqSemantics>();
+    let mut saw_branch = false;
+    let res = resolve_terminal_sink::<YqSemantics>(
+        path_expr,
+        doc,
+        false,
+        Untracked::KeepInOrder,
+        write_target,
+        &mut |_branch| {
+            saw_branch = true;
+            Demand::Stop
+        },
+    );
+    res.is_ok() && !saw_branch
+}
+
 /// Collect every winning [`PathBranch::yq_var_noop`] target value produced by `path_expr` under
 /// yq write-target resolution (honoring `//`, `,`, `as`, `select`, and trailing pipe stages)
 /// (#2643). Splits top-level commas so an unrelated built-collection or `#4360` computed sibling
@@ -124926,18 +124962,18 @@ fn yq_del_walk_admitted_in(expr: &Expr, bound_vars: &[&str], in_subexpr: bool) -
 
 /// Synthetic `#8933` drain `reduce` + `if` pair emitted by `parser::yq_var_stage_once` for a
 /// variable/`env` stage with leading non-slice dotless bracket(s).
-struct YqVarStageOnceBranch<'a> {
-    prefix: &'a Expr,
-    needs_first_node: bool,
-    then_branch: &'a Expr,
-    else_branch: &'a Expr,
+pub(super) struct YqVarStageOnceBranch<'a> {
+    pub(super) prefix: &'a Expr,
+    pub(super) needs_first_node: bool,
+    pub(super) then_branch: &'a Expr,
+    pub(super) else_branch: &'a Expr,
 }
 
 /// Match the synthetic `#8933` drain `reduce` + `if` pair emitted by `parser::yq_var_stage_once`:
 /// - bool drain: `reduce PREFIX as $_ (false; true) | if . then THEN else ELSE end`
 /// - first-node drain: `reduce PREFIX as $_ ([]; if length == 0 then [$_] else . end) | if length
 ///   > 0 then THEN else ELSE end`
-fn match_yq_var_stage_once_branch(stages: &[Expr]) -> Option<YqVarStageOnceBranch<'_>> {
+pub(super) fn match_yq_var_stage_once_branch(stages: &[Expr]) -> Option<YqVarStageOnceBranch<'_>> {
     if stages.len() < 2 {
         return None;
     }
