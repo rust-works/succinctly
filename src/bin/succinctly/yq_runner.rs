@@ -8682,6 +8682,39 @@ enum TreeStep<'a> {
     Index(usize),
 }
 
+/// Like [`OwnedValue::identical`], while treating a plain `Int(n)` and a canonical decimal
+/// `NumberLiteral(Int(n), "n")` as identical (#8742): YAML reads canonical integers as `Int`,
+/// whereas the JSON re-index bridge between pipe stages re-parses them as `NumberLiteral`, so a
+/// variable bound before a pipe stage can hold `Int(1)` while the anchor in the result holds
+/// `NumberLiteral(Int(1), "1")` even though both render as `1`.
+fn values_render_identically(a: &OwnedValue, b: &OwnedValue) -> bool {
+    fn at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) -> bool {
+        assert_value_tree_depth(depth);
+        match (a, b) {
+            (OwnedValue::Int(n), OwnedValue::NumberLiteral(NumberRepr::Int(m), text))
+            | (OwnedValue::NumberLiteral(NumberRepr::Int(m), text), OwnedValue::Int(n)) => {
+                n == m && text.as_bytes() == n.to_string().as_bytes()
+            }
+            (OwnedValue::Array(a), OwnedValue::Array(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| at_depth(x, y, depth + 1))
+            }
+            (OwnedValue::Object(a), OwnedValue::Object(b)) => {
+                a.occurrence_len() == b.occurrence_len()
+                    && a.occurrences()
+                        .zip(b.occurrences())
+                        .all(|((ka, va), (kb, vb))| ka == kb && at_depth(va, vb, depth + 1))
+            }
+            (OwnedValue::Array(_) | OwnedValue::Object(_), _)
+            | (_, OwnedValue::Array(_) | OwnedValue::Object(_)) => false,
+            _ => a.identical(b),
+        }
+    }
+    at_depth(a, b, 0)
+}
+
 /// What an anchor name stands for in [`scan_anchor_soundness`]: a value node,
 /// or (#2598) a mapping key, whose value is the key's own text.
 #[derive(Clone, Copy)]
@@ -8694,7 +8727,7 @@ impl Declared<'_> {
     /// Whether an alias at `value` would read back as this declaration.
     fn identical(&self, value: &OwnedValue) -> bool {
         match self {
-            Self::Node(node) => node.identical(value),
+            Self::Node(node) => values_render_identically(node, value),
             // An alias to a key reads back as the key node's own scalar, so
             // `&k 1: x` / `b: *k` is the integer `1`, not the string "1".
             Self::Key(text) => match value {
@@ -8716,9 +8749,11 @@ impl Declared<'_> {
             Self::Node(OwnedValue::Array(_) | OwnedValue::Object(_)) => false,
             Self::Node(scalar) => {
                 scalar.to_json() == key
-                    || resolve_plain_sourced(key, false)
-                        .to_owned_value(std::borrow::Cow::Borrowed(key))
-                        .identical(scalar)
+                    || values_render_identically(
+                        &resolve_plain_sourced(key, false)
+                            .to_owned_value(std::borrow::Cow::Borrowed(key)),
+                        scalar,
+                    )
             }
             Self::Key(text) => *text == key,
         }
@@ -35356,5 +35391,67 @@ mod tests {
         ])));
         assert!(!generic_result_has_top_level_string(&R::LazyIndexRange(3)));
         assert!(!generic_result_has_top_level_string(&R::None));
+    }
+
+    #[test]
+    fn values_render_identically_matches_canonical_int_literals_8742() {
+        let lit_int = |n: i64, s: &str| OwnedValue::NumberLiteral(NumberRepr::Int(n), s.into());
+        let lit_flt = |f: f64, s: &str| OwnedValue::NumberLiteral(NumberRepr::Float(f), s.into());
+        assert!(values_render_identically(
+            &OwnedValue::Int(1),
+            &lit_int(1, "1")
+        ));
+        assert!(values_render_identically(
+            &lit_int(-7, "-7"),
+            &OwnedValue::Int(-7)
+        ));
+        assert!(!values_render_identically(
+            &OwnedValue::Int(1),
+            &lit_int(1, "0x1")
+        ));
+        assert!(!values_render_identically(
+            &OwnedValue::Int(1),
+            &lit_int(1, "01")
+        ));
+        assert!(!values_render_identically(
+            &OwnedValue::Int(1),
+            &lit_int(1, "+1")
+        ));
+        assert!(!values_render_identically(
+            &OwnedValue::Int(1),
+            &lit_flt(1.0, "1.0")
+        ));
+        assert!(!values_render_identically(
+            &OwnedValue::Int(1),
+            &OwnedValue::Float(1.0)
+        ));
+        assert!(values_render_identically(
+            &OwnedValue::Float(f64::NAN),
+            &OwnedValue::Float(f64::NAN)
+        ));
+        let arr_int = OwnedValue::Array(vec![OwnedValue::Int(1)].into());
+        let arr_lit = OwnedValue::Array(vec![lit_int(1, "1")].into());
+        assert!(values_render_identically(&arr_int, &arr_lit));
+        assert!(!values_render_identically(&arr_int, &OwnedValue::Int(1)));
+        let obj_int =
+            OwnedValue::Object(IndexMap::from_iter([("a".to_string(), OwnedValue::Int(1))]).into());
+        let obj_lit =
+            OwnedValue::Object(IndexMap::from_iter([("a".to_string(), lit_int(1, "1"))]).into());
+        assert!(values_render_identically(&obj_int, &obj_lit));
+        let obj_ab = OwnedValue::Object(
+            IndexMap::from_iter([
+                ("a".to_string(), OwnedValue::Int(1)),
+                ("b".to_string(), OwnedValue::Int(2)),
+            ])
+            .into(),
+        );
+        let obj_ba = OwnedValue::Object(
+            IndexMap::from_iter([
+                ("b".to_string(), OwnedValue::Int(2)),
+                ("a".to_string(), OwnedValue::Int(1)),
+            ])
+            .into(),
+        );
+        assert!(!values_render_identically(&obj_ab, &obj_ba));
     }
 }
