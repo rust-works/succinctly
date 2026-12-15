@@ -6516,6 +6516,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     // became an alias node at all before #372, and was swallowed
                     // into the plain scalar below.
                     self.parse_alias()?;
+                    self.reject_content_after_inline_value()?;
                 }
                 Some(b'-') if self.is_ws_break_or_eoi_at(self.pos + 1) => {
                     // Block sequence indicator inline with a compact mapping's own
@@ -6925,6 +6926,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             // Check for alias - this IS the value
             if self.peek() == Some(b'*') {
                 self.parse_alias()?;
+                self.reject_content_after_inline_value()?;
                 return Ok(());
             }
 
@@ -7412,6 +7414,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // arm is the alias that is the whole key, with its `:` (if any)
                 // on a later line.
                 self.parse_alias()?;
+                self.reject_content_after_inline_value()?;
             }
             Some(b'"') => {
                 // Double-quoted key
@@ -7792,6 +7795,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 // Alias as value
                 self.attach_mapping_value_head(self.bp_pos, indent);
                 self.parse_alias()?;
+                self.reject_content_after_inline_value()?;
             }
             _ => {
                 self.attach_mapping_value_head(self.bp_pos, indent);
@@ -7916,7 +7920,9 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
 
         // Check for alias - this IS the value (no value follows)
         if self.peek() == Some(b'*') {
-            return self.parse_alias();
+            self.parse_alias()?;
+            self.reject_content_after_inline_value()?;
+            return Ok(());
         }
 
         // A flow collection reached here may turn out to be an implicit
@@ -12318,6 +12324,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                     self.close_deeper_indents(indent);
                     self.attach_document_root_node(indent);
                     self.parse_alias()?;
+                    self.reject_content_after_inline_value()?;
                 }
             }
             // #4259: a block scalar whose header sits on a line of its own, below the `-` or
