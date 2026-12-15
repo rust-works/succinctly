@@ -100011,12 +100011,24 @@ fn yq_del_branches_with_empty_context_stops<'a, S: EvalSemantics>(
     if !members(expr, &mut targets) {
         return Ok(None);
     }
+    for target in &mut targets {
+        if let Some(rewritten) = yq_slot_keeping_del_target(target.as_ref()) {
+            *target = Cow::Owned(rewritten);
+        }
+    }
     let missing_iterated = missing_iterated
         && !super::eval_generic::update_order_is_seen(expr)
         && targets
             .iter()
             .any(|t| yq_del_target_iterates_missing_key(t, input));
+    let has_other_and_parentless = targets
+        .iter()
+        .any(|t| del_target_shape(t) == DelTargetShape::Other)
+        && targets
+            .iter()
+            .any(|t| del_target_shape(t) == DelTargetShape::Parentless);
     if !missing_iterated
+        && !has_other_and_parentless
         && !targets.iter().any(|t| {
             yq_del_target_ends_in_constant(t)
                 || yq_del_target_ends_once(t)

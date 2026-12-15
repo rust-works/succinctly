@@ -285,6 +285,11 @@ fn test_del_comma_inside_pipe_8267() -> Result<()> {
         (top_doc, "del(line, (.top | (.a, (.e[] | 1 + 1 | tostring))))", kept_top),
         (top_doc, "del(line, (.top | (.a, (.e[] | 1 | select(false)))))", no_top_a),
         (top_doc, "del(.top | (line, .a, (.e[] | 1)))", kept_top),
+        (top_doc, "del(.b, (.top | (line, .a, (.e[] | 1))))", kept_top),
+        (top_missing, "del(.top | (line, .a, (.e[] | 1)))", r#"{"b":2}"#),
+        (top_missing, "del(.b, (.top | (line, .a, (.e[] | 1))))", r#"{"b":2}"#),
+        (top_doc, "del(.top | ((.e[] | 1), line))", r#"{"b":2}"#),
+        (top_doc, "del(.top | ((.e[] | 1), .a, line))", r#"{"b":2}"#),
         (nested_doc, "del(.top | (.sub | (.a, (.e[] | 1))))", r#"{"top":{"sub":{"a":1,"e":[]}},"b":2}"#),
         (nested_doc, "del(line, (.top | (.sub | (.a, (.e[] | 1)))))", r#"{"top":{"sub":{"a":1,"e":[]}},"b":2}"#),
         // Fan-out prefix before comma inside pipe.
@@ -489,6 +494,9 @@ fn test_del_keeps_the_refusal_beside_a_new_stop_8267() -> Result<()> {
         ".b as $v | del(line, .a, ($v | [.]))",
         "([1, 2][0]) as $v | del(line, .a, ($v | [.]))",
         ".b as $v | del(line, .a, (.e[] | 1 | (false // ($v | [.]))))",
+        // Non-empty `Other` binary ops with `key` still refuse safely on the `line` fallback.
+        "del(line, .a, (.c[] | (key == 3)))",
+        "del(line, .a, (.c[] | (1 + key)))",
         // Blocker 3 fallback refusal: `IndexExpr` over re-emitting target on RHS of `//`.
         r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2})["k" + ""])))"#,
         r#"del(line, .a, (.e[] | (false // ({"a": 1} + {"k": 2})["k" + ""]?)))"#,
