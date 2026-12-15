@@ -20534,8 +20534,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let alias_rebased;
     let rebased_groups;
     let cleared_merges;
-    // #2427: a comma whose results' origins are read is evaluated whole, as the M2 route does.
-    let comma_branches = comma_branches.filter(|_| !dom_reads_origins(cursor.document_index()));
+    // #2427: a comma whose results' origins are read keeps its branches apart only when each
+    // branch's origin is known from its text (`.name, "x"`); any other is evaluated whole on the
+    // route that reads each result's origin, as the M2 route does.
+    let branch_origins = dom_reads_origins(cursor.document_index()).then(|| {
+        comma_branches
+            .as_ref()
+            .and_then(|branches| dom_branch_origins(branches, cursor.document_index()))
+    });
+    let comma_branches = comma_branches.filter(|_| !matches!(branch_origins, Some(None)));
+    let branch_origins = branch_origins.flatten();
     let mut docs = match comma_branches {
         None => {
             let self_del_guard = presentation_sync_ctx
@@ -20567,7 +20575,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                         let origin = origins.next();
                         let pairs = convert(sink, result)?;
                         if let Some(origin) = origin {
-                            converted_origins.extend(core::iter::repeat_n(origin, pairs.len()));
+                            converted_origins.extend(core::iter::repeat(origin).take(pairs.len()));
                         }
                         converted.extend(pairs);
                     }
@@ -20589,8 +20597,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 .is_some()
                 .then(jq::yq_self_delete_log::enter);
             let mut all: Vec<ResultWithComments> = Vec::new();
+            let mut all_origins: Vec<jq::ResultOrigin> = Vec::new();
             let mut failed = false;
-            for branch in branches {
+            for (at, branch) in branches.into_iter().enumerate() {
                 let _ = jq::yq_self_delete_log::take();
                 let reports = sink.report_count();
                 let branch_result = eval_with_cursor_using::<YqSemantics, _>(branch, cursor);
@@ -20599,6 +20608,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 if sink.report_count() != reports {
                     failed = true;
                     break;
+                }
+                if let Some(origins) = &branch_origins {
+                    all_origins.extend(core::iter::repeat(origins[at]).take(converted.len()));
                 }
                 all.extend(converted);
                 if sink.halted().is_some() {
@@ -20610,6 +20622,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             cleared_merges = alias_identity::cleared_merges();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
+            if branch_origins.is_some() {
+                set_last_dom_origins(if failed { Vec::new() } else { all_origins });
+            }
             Ok(if failed { Vec::new() } else { all })
         }
     };
@@ -24306,10 +24321,33 @@ fn generic_results_with_origins<C: DocumentCursor + Copy>(
 /// results' origins, in the order of its results.
 struct DomOrigins {
     file: usize,
-    /// The origins of the results the last evaluation of a document answered.
-    last: Vec<jq::ResultOrigin>,
-    /// One entry per document with results, as `evaluate_yaml_direct_filtered` answers them.
-    documents: Vec<Vec<jq::ResultOrigin>>,
+    /// The documents' origins, filed so far, then those of the last evaluation of a document
+    /// (from `filed` on), not yet paired with its results.
+    origins: FileOrigins,
+    /// Where the last evaluation's origins start in `origins.flat`, or `None` when it read none.
+    last: Option<usize>,
+}
+
+/// The origins of every result of one file's documents, all in one vector: one allocation per file,
+/// not per document, which a stream of small documents would pay for in memory (#2427).
+#[derive(Default)]
+struct FileOrigins {
+    flat: Vec<jq::ResultOrigin>,
+    /// Each document with results, in order: where its origins start in `flat` and how many there
+    /// are, `u32::MAX` for a document whose origins were not read.
+    documents: Vec<(u32, u32)>,
+}
+
+impl FileOrigins {
+    /// The origins of the `position`th document with results, if they were read.
+    fn document(&self, position: usize) -> Option<&[jq::ResultOrigin]> {
+        let &(start, len) = self.documents.get(position)?;
+        if len == u32::MAX {
+            return None;
+        }
+        let start = start as usize;
+        self.flat.get(start..start + len as usize)
+    }
 }
 
 thread_local! {
@@ -24326,20 +24364,20 @@ impl DomOriginsScope {
         DOM_ORIGINS.with(|origins| {
             *origins.borrow_mut() = Some(DomOrigins {
                 file,
-                last: Vec::new(),
-                documents: Vec::new(),
+                origins: FileOrigins::default(),
+                last: None,
             });
         });
         Self
     }
 
     /// The origins of each document of the file with results.
-    fn take_documents(&self) -> Vec<Vec<jq::ResultOrigin>> {
+    fn take_documents() -> FileOrigins {
         DOM_ORIGINS.with(|origins| {
             origins
                 .borrow_mut()
                 .as_mut()
-                .map(|origins| std::mem::take(&mut origins.documents))
+                .map(|origins| std::mem::take(&mut origins.origins))
                 .unwrap_or_default()
         })
     }
@@ -24362,35 +24400,81 @@ fn dom_reads_origins(document: Option<usize>) -> bool {
     })
 }
 
+/// The origin of every result of each top-level comma branch of `expr` over `document`, where each
+/// branch's is known from its text (#2427): a branch whose results are all nodes of the document
+/// has the document's own, one whose results are all built with no document has document and
+/// file 0 (`"x"` in a later file is still file 0 in yq). `None` when any branch is neither, whose
+/// results' origins only the evaluation knows (`.a + 1` takes the literal's when `.a` is null).
+fn dom_branch_origins(
+    branches: &[&Expr],
+    document: Option<usize>,
+) -> Option<Vec<jq::ResultOrigin>> {
+    let file = DOM_ORIGINS.with(|origins| origins.borrow().as_ref().map(|origins| origins.file))?;
+    branches
+        .iter()
+        .map(|branch| {
+            if crate::cli::yq_result_document::results_are_input_documents(branch) {
+                Some(jq::ResultOrigin {
+                    document: document.unwrap_or(0),
+                    file,
+                })
+            } else if crate::cli::yq_result_document::results_have_no_document(branch) {
+                Some(jq::ResultOrigin {
+                    document: 0,
+                    file: 0,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Files the origins of the results a document's evaluation answered: `results` of them, or none
 /// when they cannot be paired with the results (the caller then separates as before).
 fn file_dom_origins(local_document: usize, results: usize) {
     DOM_ORIGINS.with(|origins| {
         if let Some(origins) = origins.borrow_mut().as_mut() {
-            let last = std::mem::take(&mut origins.last);
-            let paired = if last.len() == results {
-                last
-            } else if origins.file == 0 && local_document == 0 {
-                vec![
+            let first_document = origins.file == 0 && local_document == 0;
+            let file = &mut origins.origins;
+            let start = origins.last.take().unwrap_or(file.flat.len());
+            let read = file.flat.len() - start;
+            let paired = if read == results {
+                true
+            } else if first_document {
+                file.flat.truncate(start);
+                file.flat.resize(
+                    start + results,
                     jq::ResultOrigin {
                         document: 0,
                         file: 0,
-                    };
-                    results
-                ]
+                    },
+                );
+                true
             } else {
-                Vec::new()
+                file.flat.truncate(start);
+                false
             };
-            origins.documents.push(paired);
+            let entry = match (u32::try_from(start), u32::try_from(results)) {
+                (Ok(start), Ok(len)) if paired && len != u32::MAX => (start, len),
+                _ => {
+                    file.flat.truncate(start);
+                    (0, u32::MAX)
+                }
+            };
+            file.documents.push(entry);
         }
     });
 }
 
-/// Records the origins of the results the DOM route converted from one evaluation.
-fn set_last_dom_origins(last: Vec<jq::ResultOrigin>) {
+/// Records the origins of the results the DOM route converted from one evaluation, replacing any
+/// an earlier evaluation of the same document recorded.
+fn set_last_dom_origins(last: impl IntoIterator<Item = jq::ResultOrigin>) {
     DOM_ORIGINS.with(|origins| {
         if let Some(origins) = origins.borrow_mut().as_mut() {
-            origins.last = last;
+            let start = *origins.last.get_or_insert(origins.origins.flat.len());
+            origins.origins.flat.truncate(start);
+            origins.origins.flat.extend(last);
         }
     });
 }
@@ -27924,7 +28008,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         // gate below.
         let mut all_results: Vec<Vec<Vec<ResultWithComments>>> = Vec::new();
         // #2427: each file's documents' result origins, where they are read.
-        let mut all_origins: Vec<Vec<Vec<jq::ResultOrigin>>> = Vec::new();
+        let mut all_origins: Vec<FileOrigins> = Vec::new();
         let mut global_doc_index: usize = 0;
         'collect: for (bytes, format, _, after_bom, file_index) in &input_sources {
             enter_gathered_front_matter(*file_index);
@@ -27971,7 +28055,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             all_origins.push(
                 dom_origins
                     .as_ref()
-                    .map(DomOriginsScope::take_documents)
+                    .map(|_| DomOriginsScope::take_documents())
                     .unwrap_or_default(),
             );
             // halt/halt_error (#791) outranks evaluating any further
@@ -28030,14 +28114,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 output_basis_format(&args, &input_files, source_format),
             );
 
-            let mut file_origins = all_origins.get_mut(file_idx).map(std::mem::take);
+            let file_origins = all_origins.get_mut(file_idx).map(std::mem::take);
             for (document_position, results) in doc_results.into_iter().enumerate() {
                 // #2427: each result is separated by its own document and file, as yq's printer
                 // separates it, where the route read them.
                 let origins = file_origins
-                    .as_mut()
-                    .and_then(|origins| origins.get_mut(document_position))
-                    .map(std::mem::take)
+                    .as_ref()
+                    .and_then(|origins| origins.document(document_position))
                     .filter(|origins| origins.len() == results.len())
                     .filter(|_| {
                         per_result_origin
@@ -28045,7 +28128,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             && !output_config.no_doc
                             && front_matter_body.is_none()
                     });
-                let mut origins = origins.map(Vec::into_iter);
+                let mut origins = origins.map(|origins| origins.iter().copied());
                 // Add document separator in YAML mode for multi-doc,
                 // between YAML-resolved documents only, not before the
                 // first one (`any_yaml_doc_output`, see this loop's own

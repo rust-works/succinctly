@@ -300,54 +300,207 @@ const ORIGIN_FILES: &[(&str, &str)] = &[
 /// of results the same way. A failure prints nothing of its document (#2392), a lazy `map` that
 /// fails while draining included (#8522), and `-e` reads the results as before.
 #[rustfmt::skip]
-const ORIGIN_ROWS: &[(&[&str], &[&str], &str, &str, i32)] = &[
+/// Files, flags, filter, expected stdout and exit code.
+type OriginRow = (&'static [&'static str], &'static [&'static str], &'static str, &'static str, i32);
+
+const ORIGIN_ROWS: &[OriginRow] = &[
     (&["m3"], &[], ".zz // 9", "9\n9\n9\n", 0),
     (&["m3"], &[], ".z // \"x\"", "x\nx\nx\n", 0),
     (&["m3"], &[], ".z + 1", "1\n1\n1\n", 0),
     (&["m3"], &[], "del(.a) | head_comment", "\n\n\n", 0),
-    (&["m3"], &[], ".a, \"x\"", "1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
-    (&["m3"], &[], ".a, head_comment", "1\n\n---\n5\n---\n\n---\n7\n---\n\n", 0),
-    (&["m3"], &[], ".. | alias", "\n1\nx\n\n---\n5\ny\n---\n\n---\n7\nz\n", 0),
+    (
+        &["m3"],
+        &[],
+        ".a, \"x\"",
+        "1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n",
+        0,
+    ),
+    (
+        &["m3"],
+        &[],
+        ".a, head_comment",
+        "1\n\n---\n5\n---\n\n---\n7\n---\n\n",
+        0,
+    ),
+    (
+        &["m3"],
+        &[],
+        ".. | alias",
+        "\n1\nx\n\n---\n5\ny\n---\n\n---\n7\nz\n",
+        0,
+    ),
     (&["l3"], &[], ".l | map(.) | length", "2\n1\n---\n0\n", 0),
     (&["l3"], &[], ".l | map(.)", "[1, 2]\n[3]\n---\n[]\n", 0),
-    (&["x1", "m3"], &[], "(.a, \"x\")", "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
+    (
+        &["x1", "m3"],
+        &[],
+        "(.a, \"x\")",
+        "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n",
+        0,
+    ),
     (&["x1", "m3"], &[], ".zz // 9", "9\n9\n9\n9\n", 0),
     (&["x1", "x2"], &[], ".x, 1", "1\n1\n---\n2\n1\n", 0),
     (&["m3"], &[], ".a // \"d\"", "1\n---\n5\n---\n7\n", 0),
-    (&["m3"], &[], ".. | select(tag == \"!!int\")", "1\n---\n5\n---\n7\n", 0),
-    (&["m3"], &["ea"], ".a + 1", "2\n2\n2\n---\n6\n6\n6\n---\n8\n8\n8\n", 0),
-    (&["a2d"], &["ea"], ".a | .[] | . + 1", "2\n3\n---\n6\n7\n", 0),
-    (&["x1", "x2"], &["ea"], ".x, .x", "1\n---\n2\n1\n---\n2\n", 0),
-    (&["x1", "x2"], &["ea"], ".x + 1", "2\n2\n---\n3\n---\n3\n", 0),
-    (&["m3"], &["ea"], ".a, .a", "1\n---\n5\n---\n7\n---\n1\n---\n5\n---\n7\n", 0),
-    (&["x1", "m3"], &["-0"], ".a, \"x\"", "null\0x\0---\n1\0x\0---\n5\0---\nx\0---\n7\0---\nx\0", 0),
-    (&["x1", "m3"], &["-C"], ".a, \"x\"", "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
-    (&["x1", "m3"], &["-P"], ".a, \"x\"", "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n", 0),
-    (&["x1", "m3"], &["-N"], ".a, \"x\"", "null\nx\n1\nx\n5\nx\n7\nx\n", 0),
-    (&["x1", "m3"], &["-o=json"], ".a, \"x\"", "null\n\"x\"\n1\n\"x\"\n5\n\"x\"\n7\n\"x\"\n", 0),
-    (&["m3"], &["ea", "-0"], ".a + 1", "2\02\02\0---\n6\06\06\0---\n8\08\08\0", 0),
+    (
+        &["m3"],
+        &[],
+        ".. | select(tag == \"!!int\")",
+        "1\n---\n5\n---\n7\n",
+        0,
+    ),
+    (
+        &["m3"],
+        &["ea"],
+        ".a + 1",
+        "2\n2\n2\n---\n6\n6\n6\n---\n8\n8\n8\n",
+        0,
+    ),
+    (
+        &["a2d"],
+        &["ea"],
+        ".a | .[] | . + 1",
+        "2\n3\n---\n6\n7\n",
+        0,
+    ),
+    (
+        &["x1", "x2"],
+        &["ea"],
+        ".x, .x",
+        "1\n---\n2\n1\n---\n2\n",
+        0,
+    ),
+    (
+        &["x1", "x2"],
+        &["ea"],
+        ".x + 1",
+        "2\n2\n---\n3\n---\n3\n",
+        0,
+    ),
+    (
+        &["m3"],
+        &["ea"],
+        ".a, .a",
+        "1\n---\n5\n---\n7\n---\n1\n---\n5\n---\n7\n",
+        0,
+    ),
+    (
+        &["x1", "m3"],
+        &["-0"],
+        ".a, \"x\"",
+        "null\0x\0---\n1\0x\0---\n5\0---\nx\0---\n7\0---\nx\0",
+        0,
+    ),
+    (
+        &["x1", "m3"],
+        &["-C"],
+        ".a, \"x\"",
+        "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n",
+        0,
+    ),
+    (
+        &["x1", "m3"],
+        &["-P"],
+        ".a, \"x\"",
+        "null\nx\n---\n1\nx\n---\n5\n---\nx\n---\n7\n---\nx\n",
+        0,
+    ),
+    (
+        &["x1", "m3"],
+        &["-N"],
+        ".a, \"x\"",
+        "null\nx\n1\nx\n5\nx\n7\nx\n",
+        0,
+    ),
+    (
+        &["x1", "m3"],
+        &["-o=json"],
+        ".a, \"x\"",
+        "null\n\"x\"\n1\n\"x\"\n5\n\"x\"\n7\n\"x\"\n",
+        0,
+    ),
+    (
+        &["m3"],
+        &["ea", "-0"],
+        ".a + 1",
+        "2\x002\x002\0---\n6\x006\x006\0---\n8\x008\x008\0",
+        0,
+    ),
     (&["cm"], &[], ".a, \"x\"", "1\nx\n---\n5\n---\nx\n", 0),
-    (&["cm"], &[], "(.b, \"x\")", "&k {p: 1}\nx\n---\nq\n---\nx\n", 0),
+    (
+        &["cm"],
+        &[],
+        "(.b, \"x\")",
+        "&k {p: 1}\nx\n---\nq\n---\nx\n",
+        0,
+    ),
     (&["cm"], &[], ".b // \"d\"", "&k {p: 1}\n---\nq\n", 0),
-    (&["cm"], &[], ".. | alias", "\n1\n\n1\nk\n\n---\n5\nq\n\n1\n2\n", 0),
-    (&["cm", "m3"], &[], ".b, 1", "&k {p: 1}\n1\n---\nq\n---\n1\n---\nx\n1\n---\ny\n---\n1\n---\nz\n---\n1\n", 0),
+    (
+        &["cm"],
+        &[],
+        ".. | alias",
+        "\n1\n\n1\nk\n\n---\n5\nq\n\n1\n2\n",
+        0,
+    ),
+    (
+        &["cm", "m3"],
+        &[],
+        ".b, 1",
+        "&k {p: 1}\n1\n---\nq\n---\n1\n---\nx\n1\n---\ny\n---\n1\n---\nz\n---\n1\n",
+        0,
+    ),
     (&["cm"], &[], ".c | map(.)", "- 1\n[1, 2]\n", 0),
     (&["op"], &[], ".opt // \"d\"", "x\nd\n---\nz\n", 0),
     (&["op"], &["-e"], ".opt // \"d\"", "x\nd\n---\nz\n", 0),
     (&["op"], &["-e"], ".opt // false", "x\nfalse\n---\nz\n", 0),
-    (&["op"], &["-e"], ".missing, false", "null\nfalse\n---\nnull\n---\nfalse\n---\nnull\n---\nfalse\n", 1),
-    (&["em"], &[], "map(.)", "- a: {b: 1}\n---\n[]\n---\n{}\n---\n5\n", 0),
+    (
+        &["op"],
+        &["-e"],
+        ".missing, false",
+        "null\nfalse\n---\nnull\n---\nfalse\n---\nnull\n---\nfalse\n",
+        1,
+    ),
+    (
+        &["em"],
+        &[],
+        "map(.)",
+        "- a: {b: 1}\n---\n[]\n---\n{}\n---\n5\n",
+        0,
+    ),
     (&["em"], &[], "map(.) | length", "1\n0\n0\n1\n", 0),
-    (&["em"], &[], "map(.a.b)", "- 1\n---\n[]\n---\n{}\n---\n5\n", 0),
+    (
+        &["em"],
+        &[],
+        "map(.a.b)",
+        "- 1\n---\n[]\n---\n{}\n---\n5\n",
+        0,
+    ),
     (&["op"], &[], ".name, \"x\", error(\"boom\")", "", 1),
-    (&["op"], &[], "select(.opt) | (.name, \"x\")", "n0\nx\nx\n---\nn2\n---\nx\n", 0),
+    (
+        &["op"],
+        &[],
+        "select(.opt) | (.name, \"x\")",
+        "n0\nx\nx\n---\nn2\n---\nx\n",
+        0,
+    ),
     (&["lz"], &[], "\"x\", map(.a.b)", "x\n- 1\n", 1),
     (&["lz"], &[], "map(.a.b), \"x\"", "- 1\nx\n", 1),
     (&["lz"], &["-0"], "\"x\", map(.a.b)", "x\0- 1\0", 1),
-    (&["lz"], &["-C"], "\"x\", map(.a.b)", "x\n-\u{1b}[95m 1\u{1b}[0m\n", 1),
+    (
+        &["lz"],
+        &["-C"],
+        "\"x\", map(.a.b)",
+        "x\n-\u{1b}[95m 1\u{1b}[0m\n",
+        1,
+    ),
     (&["ta"], &[], ".a = 1 | length", "1\n1\n", 0),
     (&["ta"], &[], "del(.x) | length", "1\n1\n", 0),
-    (&["ta"], &[], "sort_keys(.) | (length, .a)", "1\n1\n1\n---\n2\n", 0),
+    (
+        &["ta"],
+        &[],
+        "sort_keys(.) | (length, .a)",
+        "1\n1\n1\n---\n2\n",
+        0,
+    ),
     (&["em"], &[], "map(.) | document_index", "0\n1\n2\n3\n", 0),
 ];
 
@@ -425,4 +578,101 @@ fn a_colored_render_separates_each_result_in_order_2427() -> Result<()> {
         assert_eq!(strip(&stdout), expected, "{flags:?}");
     }
     Ok(())
+}
+
+/// Runs each `(files, filter, stdout, exit code)` row over the named fixtures.
+fn run_origin_rows(files: &[(&str, &str)], rows: &[(&[&str], &str, &str, i32)]) -> Result<()> {
+    let fixtures: Vec<(&str, NamedTempFile)> = files
+        .iter()
+        .map(|(name, body)| {
+            let mut file = tempfile::Builder::new().suffix(".yaml").tempfile()?;
+            write!(file, "{body}")?;
+            Ok((*name, file))
+        })
+        .collect::<Result<_>>()?;
+    for (names, filter, expected, code) in rows {
+        let paths: Vec<&std::path::Path> = names
+            .iter()
+            .map(|name| {
+                fixtures
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, file)| file.path())
+                    .expect("fixture")
+            })
+            .collect();
+        let (stdout, stderr, status) = run_yq_files(filter, &paths, &[])?;
+        assert_eq!(
+            (stdout.as_str(), status),
+            (*expected, *code),
+            "{names:?} {filter}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// The two ADR-0030 P3a origin rules the per-result separator made visible, each captured from yq
+/// v4.53.3 (main printed `0`, `---`, `0`, ... and `2`, `---`, `1`, ... for these):
+///
+/// - `map` over an empty container answers the container itself (yq's `mapOperator` copies a
+///   candidate with nothing to splat), so the result keeps its document: `[]` and `{}` read their
+///   own `document_index`, and an empty root is not separated from a later document's;
+/// - a stage that returns the node it is given (`sort_keys`, `del`, an assignment) at a document's
+///   root leaves a root, whose replacement (`length`) has no parent and so document 0: no `---`.
+#[test]
+fn the_p3a_rules_keep_the_node_or_the_root_2427() -> Result<()> {
+    run_origin_rows(
+        &[
+            ("kp", "a: 1\nb: 2\n---\na: 3\n---\n[1]\n"),
+            ("em", "- a: {b: 1}\n---\n[]\n---\n{}\n---\n5\n"),
+        ],
+        &[
+            (&["em"], "map(.) | document_index", "0\n1\n2\n3\n", 0),
+            (&["em"], "map_values(.) | document_index", "0\n1\n2\n3\n", 0),
+            (&["kp"], "map(.)", "- 1\n- 2\n- 3\n[1]\n", 0),
+            (&["kp"], "sort_keys(.) | length", "2\n1\n1\n", 0),
+            (&["kp"], "del(.b) | length", "1\n1\n", 1),
+        ],
+    )
+}
+
+/// Origins that depend on the data are read from each result, and a top-level comma whose branches'
+/// origins follow from their text is separated without it; all captured from yq v4.53.3.
+/// `.score + 1` takes `.score`'s document, but the fresh `1`'s where `.score` is null; `.opt // "d"`
+/// is the document's node or the fresh literal; `"x"` is document 0 and file 0 in every file.
+#[test]
+fn data_dependent_and_classified_comma_origins_2427() -> Result<()> {
+    run_origin_rows(
+        &[
+            ("n", "score: 1\n---\nx: 2\n---\nx: 3\n---\nscore: 4\n"),
+            (
+                "s",
+                "score: 1\nopt: o\n---\nscore: 2\n---\nscore: 3\nopt: p\n---\nscore: 4\n---\nscore: 5\n",
+            ),
+            ("f1", "a: 1\n---\na: 2\n"),
+            ("f2", "a: 3\n---\na: 4\n"),
+        ],
+        &[
+            (&["n"], ".score + 1", "2\n1\n1\n---\n5\n", 0),
+            (
+                &["n"],
+                ".score, \"x\"",
+                "1\nx\n---\nnull\n---\nx\n---\nnull\n---\nx\n---\n4\n---\nx\n",
+                0,
+            ),
+            (&["s"], ".opt // \"d\"", "o\nd\n---\np\n---\nd\nd\n", 0),
+            (
+                &["f1", "f2"],
+                ".a, \"x\"",
+                "1\nx\n---\n2\n---\nx\n---\n3\nx\n---\n4\n---\nx\n",
+                0,
+            ),
+            (
+                &["f1", "f2"],
+                "\"x\", .a, (.a + 1)",
+                "x\n1\n2\nx\n---\n2\n3\n---\nx\n---\n3\n---\n4\nx\n---\n4\n---\n5\n",
+                0,
+            ),
+        ],
+    )
 }
