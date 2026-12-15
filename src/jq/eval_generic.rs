@@ -32953,6 +32953,10 @@ struct YqContextItem<V: DocumentValue> {
     /// `yq_bind_slot`s without disturbing `tag.detached` (`NodeOrigin::detached` for
     /// `document_index` / `file_index` / `filename`, #8454).
     bind_slot_detached: bool,
+    /// Per-item `int_mapping_keys` override for constructed/navigated owned items carried through
+    /// `eval_yq_context_pipe` (`Union`, `Collect`, `Binary`, `BuiltOnce`, #8726). `None` inherits
+    /// the ambient table (or the item's own YAML cursor when `node` is a YAML cursor).
+    int_keys: Option<crate::jq::eval::int_mapping_keys::Snapshot>,
 }
 
 impl<V: DocumentValue> YqContextItem<V> {
@@ -32961,6 +32965,7 @@ impl<V: DocumentValue> YqContextItem<V> {
             node,
             tag,
             bind_slot_detached: false,
+            int_keys: None,
         }
     }
 
@@ -34709,6 +34714,10 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 };
             let flow = {
                 let _handed_off = ReemitSuppressed::raise(owner.is_some());
+                let _item_int_keys = item
+                    .int_keys
+                    .as_ref()
+                    .map(crate::jq::eval::int_mapping_keys::enter_snapshot);
                 run_yq_stages_over_item_cached::<S, V>(
                     active_rest,
                     item,
@@ -34847,6 +34856,26 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             } else {
                 KeepPositions::None
             };
+            let int_keys_active =
+                S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_scope();
+            let union_pre_table = int_keys_active.then(|| match context.as_slice() {
+                [only] => only
+                    .int_keys
+                    .clone()
+                    .unwrap_or_else(crate::jq::eval::int_mapping_keys::take_snapshot),
+                _ => crate::jq::eval::int_mapping_keys::take_snapshot(),
+            });
+            let (union_pre_doc, inherited_int_keys) = match context.as_slice() {
+                [only] if int_keys_active => (
+                    match &only.node {
+                        YqContextNode::Owned(d) => Some(d),
+                        YqContextNode::OwnedWithId(pair) => Some(&pair.0),
+                        _ => None,
+                    },
+                    only.int_keys.as_ref(),
+                ),
+                _ => (None, None),
+            };
             let mut united: Vec<YqContextItem<V>> = Vec::new();
             for (i, branch) in branches.iter().enumerate() {
                 let mut flat: Vec<Expr> = Vec::new();
@@ -34873,6 +34902,35 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                                 }
                             }
                         }
+                        if int_keys_active {
+                            if !crate::jq::eval::int_mapping_keys::stage_keeps_root(branch) {
+                                let branch_snap =
+                                    crate::jq::eval::int_mapping_keys::snapshot_after_stage(
+                                        union_pre_table.as_ref(),
+                                        branch,
+                                        union_pre_doc,
+                                    );
+                                for item in &mut branch_items {
+                                    if matches!(
+                                        item.node,
+                                        YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                                    ) && item.int_keys.is_none()
+                                    {
+                                        item.int_keys = Some(branch_snap.clone());
+                                    }
+                                }
+                            } else if let Some(inherited) = inherited_int_keys {
+                                for item in &mut branch_items {
+                                    if matches!(
+                                        item.node,
+                                        YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                                    ) && item.int_keys.is_none()
+                                    {
+                                        item.int_keys = Some(inherited.clone());
+                                    }
+                                }
+                            }
+                        }
                         united.extend(branch_items);
                     }
                     Err(control) => return Flow::Escaped(control),
@@ -34881,10 +34939,42 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
             united
         }
         YqListStage::Collect => {
+            let int_keys_active =
+                S::TAG == EvalTag::Yq && crate::jq::eval::int_mapping_keys::has_scope();
+            let collect_pre_table = int_keys_active.then(|| match context.as_slice() {
+                [only] => only
+                    .int_keys
+                    .clone()
+                    .unwrap_or_else(crate::jq::eval::int_mapping_keys::take_snapshot),
+                _ => crate::jq::eval::int_mapping_keys::take_snapshot(),
+            });
+            let collect_pre_doc = match context.as_slice() {
+                [only] if int_keys_active => match &only.node {
+                    YqContextNode::Owned(d) => Some(d),
+                    YqContextNode::OwnedWithId(pair) => Some(&pair.0),
+                    _ => None,
+                },
+                _ => None,
+            };
             match collect_together::<S, V>(&stages[at], &context, optional, cur) {
                 Ok(mut item) => {
-                    if S::TAG == EvalTag::Yq && matches!(item.node, YqContextNode::Owned(_)) {
-                        item.bind_slot_detached = true;
+                    if S::TAG == EvalTag::Yq {
+                        if matches!(item.node, YqContextNode::Owned(_)) {
+                            item.bind_slot_detached = true;
+                        }
+                        if int_keys_active
+                            && matches!(
+                                item.node,
+                                YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                            )
+                        {
+                            item.int_keys =
+                                Some(crate::jq::eval::int_mapping_keys::snapshot_after_stage(
+                                    collect_pre_table.as_ref(),
+                                    &stages[at],
+                                    collect_pre_doc,
+                                ));
+                        }
                     }
                     vec![item]
                 }
@@ -34894,9 +34984,19 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::Binary => match cross_together::<S, V>(&stages[at], &context, optional, cur) {
             Ok(mut items) => {
                 if S::TAG == EvalTag::Yq {
+                    let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
+                        .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
                     for item in &mut items {
                         if matches!(item.node, YqContextNode::Owned(_)) {
                             item.bind_slot_detached = true;
+                        }
+                        if matches!(
+                            item.node,
+                            YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                        ) {
+                            if let Some(ref empty) = empty_int {
+                                item.int_keys = Some(empty.clone());
+                            }
                         }
                     }
                 }
@@ -34935,9 +35035,19 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         YqListStage::BuiltOnce => match built_once::<S, V>(&stages[at], optional) {
             Ok(mut items) => {
                 if S::TAG == EvalTag::Yq {
+                    let empty_int = crate::jq::eval::int_mapping_keys::has_scope()
+                        .then(crate::jq::eval::int_mapping_keys::empty_snapshot);
                     for item in &mut items {
                         if matches!(item.node, YqContextNode::Owned(_)) {
                             item.bind_slot_detached = true;
+                        }
+                        if matches!(
+                            item.node,
+                            YqContextNode::Owned(_) | YqContextNode::OwnedWithId(_)
+                        ) {
+                            if let Some(ref empty) = empty_int {
+                                item.int_keys = Some(empty.clone());
+                            }
                         }
                     }
                 }

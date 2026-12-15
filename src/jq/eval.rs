@@ -5281,14 +5281,34 @@ pub mod int_mapping_keys {
     }
 
     /// Opaque `O(1)` snapshot of the currently installed `int_mapping_keys` table so push-based
-    /// pipe drivers (`eval_each_pipe`, `eval_each_pipe_generic_stages`) transition relative to the
-    /// pre-stage table even while a nested pipe stage holds inner guards on the stack (#8726).
+    /// pipe drivers (`eval_each_pipe`, `eval_each_pipe_generic_stages`, `eval_yq_context_pipe`)
+    /// transition relative to the pre-stage table even while a nested pipe stage holds inner
+    /// guards on the stack or union branches fan out into distinct context items (#8726).
+    #[derive(Clone)]
     pub(crate) struct Snapshot(Option<Rc<IntKeyTable>>);
 
     /// Capture an `O(1)` [`Snapshot`] of the currently installed `int_mapping_keys` table.
     #[inline(always)]
     pub(crate) fn take_snapshot() -> Snapshot {
         Snapshot(snapshot())
+    }
+
+    /// An empty scoped [`Snapshot`] representing a constructed value with no int-keyed entries.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn empty_snapshot() -> Snapshot {
+        Snapshot(Some(Rc::new(IntKeyTable::default())))
+    }
+
+    /// Install `snap` as the active `int_mapping_keys` table until the returned [`Guard`] drops.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter_snapshot(snap: &Snapshot) -> Guard {
+        let next = snap.0.clone();
+        let next_state = state_of(&next);
+        let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
+        STATE.with(|s| s.set(next_state));
+        Guard { prev }
     }
 
     /// Shift all entries under `prefix` + `step` down to root from `snap` (or the live table when
@@ -5717,6 +5737,31 @@ pub mod int_mapping_keys {
         }
     }
 
+    /// Compute the post-`stage` [`Snapshot`] relative to `snap` (or the live table when `snap` is
+    /// `None`) for a non-root-preserving stage (`{"0": 2}`, `{0: 1}`, `[., {"0": 2}]`, `.m[0]`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn snapshot_after_stage(
+        snap: Option<&Snapshot>,
+        stage: &Expr,
+        doc: Option<&OwnedValue>,
+    ) -> Snapshot {
+        let entries = if let Some(Snapshot(src)) = snap {
+            let src_entries: &[Vec<OwnedValue>] =
+                src.as_ref().map_or(&[], |table| table.entries.as_slice());
+            entries_for_expr(stage, doc, src_entries)
+        } else {
+            TABLE.with(|t| {
+                let borrow = t.borrow();
+                let src_entries: &[Vec<OwnedValue>] = borrow
+                    .as_ref()
+                    .map_or(&[], |table| table.entries.as_slice());
+                entries_for_expr(stage, doc, src_entries)
+            })
+        };
+        Snapshot(Some(Rc::new(IntKeyTable::from_entries(entries, None))))
+    }
+
     /// Transition `int_mapping_keys` past a pipe `stage` relative to `snap` (or the live table
     /// when `snap` is `None`): keeps the live table when `stage` stays at the current root, builds
     /// an exact child table for object/array constructions and static paths, and clears it for any
@@ -5731,20 +5776,7 @@ pub mod int_mapping_keys {
         if !has_scope() || stage_keeps_root(stage) {
             return None;
         }
-        let entries = if let Some(Snapshot(src)) = snap {
-            let src_entries: &[Vec<OwnedValue>] =
-                src.as_ref().map_or(&[], |table| table.entries.as_slice());
-            entries_for_expr(stage, doc, src_entries)
-        } else {
-            TABLE.with(|t| {
-                let borrow = t.borrow();
-                let src_entries: &[Vec<OwnedValue>] = borrow
-                    .as_ref()
-                    .map_or(&[], |table| table.entries.as_slice());
-                entries_for_expr(stage, doc, src_entries)
-            })
-        };
-        Some(enter(entries))
+        Some(enter_snapshot(&snapshot_after_stage(snap, stage, doc)))
     }
 
     /// Transition `int_mapping_keys` past a pipe `stage` that produced an owned/computed value.
@@ -6213,10 +6245,27 @@ pub mod int_mapping_keys {
     }
 
     /// No-op snapshot for `no_std` builds.
+    #[derive(Clone)]
     pub(crate) struct Snapshot;
 
     #[inline(always)]
     pub(crate) fn take_snapshot() -> Snapshot {
+        Snapshot
+    }
+
+    pub(crate) fn empty_snapshot() -> Snapshot {
+        Snapshot
+    }
+
+    pub(crate) fn enter_snapshot(_snap: &Snapshot) -> Guard {
+        Guard
+    }
+
+    pub(crate) fn snapshot_after_stage(
+        _snap: Option<&Snapshot>,
+        _stage: &Expr,
+        _doc: Option<&OwnedValue>,
+    ) -> Snapshot {
         Snapshot
     }
 
