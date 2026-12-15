@@ -101247,8 +101247,12 @@ fn recoverable_write_members(expr: &Expr) -> Option<&[Expr]> {
         _ => core::slice::from_ref(expr),
     };
     let fans_out = |member: &Expr| {
-        any_subexpr(member, &mut |node| {
-            matches!(node, Expr::Comma(_) | Expr::Iterate | Expr::Slice { .. })
+        search_subexpr(member, &mut |node| match node {
+            // An array constructor (`[1, 2]`, `[.[]]`) collects its inner expression into a single
+            // array value rather than fanning out (#8934).
+            Expr::Array(_) => Visit::Skip,
+            Expr::Comma(_) | Expr::Iterate | Expr::Slice { .. } => Visit::Found,
+            _ => Visit::Descend,
         })
     };
     members

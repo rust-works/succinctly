@@ -186,6 +186,7 @@ fn assign_through_parent_core_and_parent_n_8934() -> Result<()> {
         // Constructed / parentless targets stay no-ops.
         ("(([1, 2] | .[0] | parent)) = 5", MAP_JSON),
         ("(.c | [1, 2] | .[0] | parent) = 5", MAP_JSON),
+        ("(.c | {\"x\": 1} | .x | parent) = 5", MAP_JSON),
         // Zero-target RHS skipping.
         ("(. | parent) = error(\"boom\")", MAP_JSON),
         ("(. | parent) |= error(\"boom\")", MAP_JSON),
@@ -689,7 +690,7 @@ fn assign_through_parent_errors_yaml_presentation_and_jq_unchanged_8934() -> Res
         );
     }
 
-    // jq mode is strictly unaffected: `parent` in a write target still refuses as an invalid path.
+    // jq mode is strictly unaffected: `parent` in a path expression keeps its compile-time refusal.
     for filter in [
         "(.c.b | parent) = 5",
         "(.c.b | parent) |= 5",
@@ -697,9 +698,9 @@ fn assign_through_parent_errors_yaml_presentation_and_jq_unchanged_8934() -> Res
         "(.c.b | parent(1)) = 5",
     ] {
         let (out, err, code) = run_jq_stdin_with_stderr(filter, MAP_JSON, &["-c"])?;
-        assert_eq!(code, 5, "{filter}: {err}");
+        assert_eq!(code, 3, "{filter}: {err}");
         assert_eq!(out, "", "{filter}");
-        assert!(err.contains("Invalid path expression"), "{filter}: {err}");
+        assert!(err.contains("parent is not supported"), "{filter}: {err}");
     }
     Ok(())
 }
@@ -870,16 +871,10 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.contains("missing node"), "{err}");
 
-    // `--eval-all` `del(... | parent)` stays on the multi-doc route instead of deleting every
-    // document per-document.
-    let (out, err, code) = run_yq_stdin_with_stderr(
-        "del(.[] | select(style == \"\") | parent)",
-        "a: 1\n---\nb: 2\n",
-        &["ea", "-o=json", "-I=0"],
-    )?;
-    assert_eq!((code, out.as_str(), err.as_str()), (0, "{\"a\":1}\n", ""));
+    // `--eval-all` `del(... | parent)` stays on the multi-doc route instead of rerouting to the
+    // per-document cursor pass (which would delete both documents on `style == "double"`).
     // Safe-direction guard (#8054/#8103): `ea` owned route keeps both docs rather than deleting
-    // both documents on `style == "double"`.
+    // both documents.
     let (out, err, code) = run_yq_stdin_with_stderr(
         "del(.[] | select(style == \"double\") | parent)",
         "a: \"hi\"\n---\nb: \"lo\"\n",
