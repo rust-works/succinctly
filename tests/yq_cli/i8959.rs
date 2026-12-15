@@ -217,6 +217,53 @@ fn computed_union_multidoc_and_multifile_8959() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn computed_union_absent_branch_and_slice_flow_style_8959() -> Result<()> {
+    let doc_a = "a:\n  b: 1\n  c: 2\n";
+    let absent_rows: &[(&str, &str)] = &[
+        (
+            "((.a | del(.b)), (.missing | . + (key | length))) | [., line]",
+            "[{\"c\":2},2]\n[7,0]\n",
+        ),
+        (
+            "(select(false), (.a.missing | . + (key | length))) | [., line]",
+            "[7,0]\n",
+        ),
+        (
+            "((.a | del(.b)), (.a.missing | . + (key | length))) | [., line] | select(.[0] | kind == \"scalar\")",
+            "[7,0]\n",
+        ),
+        (
+            "(select(false), (.a.missing | parent | del(.b))) | [key, path, line]",
+            "[\"a\",[\"a\"],2]\n",
+        ),
+        (
+            "(select(false), (.a.missing | parent | del(.b))) | [(. | del(.missing)), line]",
+            "[{\"c\":2},2]\n",
+        ),
+        (
+            "(select(false), (.a.missing | select(key == \"missing\") | . + 1)) | [., line]",
+            "[1,0]\n",
+        ),
+    ];
+    check(doc_a, absent_rows)?;
+    check_ea(doc_a, absent_rows)?;
+
+    let doc_flow = "a:\n  - {}\n  - {}\n";
+    let flow_rows: &[(&str, &str)] = &[
+        (
+            ".a[1:] | [.[] | (., . + {\"k\": 1}) | (style, .)]",
+            "[\"flow\",\"\",{},{\"k\":1}]\n",
+        ),
+        (
+            ".a[1:][0] + {\"k\": 1} | [style, line, .]",
+            "[\"\",3,{\"k\":1}]\n",
+        ),
+    ];
+    check(doc_flow, flow_rows)?;
+    check_ea(doc_flow, flow_rows)
+}
+
 /// `succinctly jq` keeps jq 1.7.1's element-major order and is unaffected.
 #[test]
 fn jq_mode_stays_element_major_8959() -> Result<()> {

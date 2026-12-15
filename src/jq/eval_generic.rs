@@ -34561,12 +34561,21 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
     let mid: Cow<'_, [YqContextItem<V>]> = if leave_at == 0 {
         Cow::Borrowed(inputs)
     } else {
+        let prefix = &stages[..leave_at];
+        let prefix_keep = if !keep_positions.tracks_slices()
+            && head_can_need_absent_position(prefix)
+            && stages.iter().any(needs_path_context)
+        {
+            KeepPositions::SlicesAndAbsent
+        } else {
+            keep_positions
+        };
         Cow::Owned(collect_yq_context_with_positions::<S, V>(
-            &stages[..leave_at],
+            prefix,
             inputs,
             optional,
             cur,
-            keep_positions,
+            prefix_keep,
         )?)
     };
     let leaving = &stages[leave_at];
@@ -38357,9 +38366,15 @@ fn yq_cross_result_identity<V: DocumentValue>(
         id.meta & META_UNPLACED
     } else {
         let mut keeps = stage_keeps_node_metadata(stage);
+        let style_cursor = id.meta_cursor.or_else(|| {
+            if id.ancestors.is_empty() {
+                id.base
+            } else {
+                None
+            }
+        });
         if keeps & META_STYLE != 0
-            && id.ancestors.is_empty()
-            && id.base.is_some_and(|c| {
+            && style_cursor.is_some_and(|c| {
                 stage_clears_empty_flow_style(stage, NodeShape::of_document(&c.value()), output)
             })
         {
