@@ -23,6 +23,13 @@ const BARE_DASH: &str = "a:\n  -\n    k: v # on k\n  - # dash comment\n    p: q\
 /// Root sequence with head and foot comments.
 const ROOT_SEQ: &str = "# doc head\n- 1 # one\n# h2\n- 2\n- 3\n# doc foot\n";
 
+/// Sequence with `<<` merge keys referencing anchors inside and outside the slice.
+const MERGE_SEQ: &str =
+    "base: &b {p: 1}\na:\n  - <<: *b\n    q: 2\n  - &m {r: 3}\n  - <<: *m\n    s: 4\n";
+
+/// Alias sequence item carrying a comment directly after `-`.
+const DASH_ALIAS: &str = "a:\n  - &one {p: 1} # line of one\n  - # d2\n    *one\n  - 3\n";
+
 fn assert_yaml_and_roundtrip(
     doc: &str,
     filter: &str,
@@ -94,6 +101,36 @@ fn write_into_slice_or_collected_seq_keeps_presentation_and_anchor_soundness_848
     for filter in ["[.a[]] | .[0].p = 2", ".a[0:] | .[0].p = 2"] {
         assert_yaml_and_roundtrip(SEQ, filter, nested_anchor_yaml, nested_anchor_json)?;
     }
+
+    // Dash-wrapper comment on an alias sequence item (`- # d2\n  *one`) stays above the item
+    // whether `*one` survives or expands soundly.
+    assert_yaml_and_roundtrip(
+        DASH_ALIAS,
+        ".a[0:] | .[2] = 9",
+        "- &one {p: 1} # line of one\n# d2\n- *one\n- 9\n",
+        "[{\"p\":1},{\"p\":1},9]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        DASH_ALIAS,
+        ".a[1:] | .[1] = 9",
+        "# d2\n- p: 1\n- 9\n",
+        "[{\"p\":1},9]\n",
+    )?;
+
+    // Merge-key slice writes: `<<: *b` outside the slice expands soundly, `<<: *m` folds when
+    // `&m` is unchanged and expands soundly when `&m` diverges after the write.
+    assert_yaml_and_roundtrip(
+        MERGE_SEQ,
+        ".a[0:] | .[0].q = 9",
+        "- p: 1\n  q: 9\n- &m {r: 3}\n- !!merge <<: *m\n  s: 4\n",
+        "[{\"p\":1,\"q\":9},{\"r\":3},{\"r\":3,\"s\":4}]\n",
+    )?;
+    assert_yaml_and_roundtrip(
+        MERGE_SEQ,
+        ".a[1:] | .[0].r = 9",
+        "- &m {r: 9}\n- r: 3\n  s: 4\n",
+        "[{\"r\":9},{\"r\":3,\"s\":4}]\n",
+    )?;
 
     Ok(())
 }
@@ -190,6 +227,20 @@ fn write_operators_chained_writes_and_collected_shapes_8484() -> Result<()> {
         // Root replacement to a bare scalar and missing trailing nav
         (SEQ, ".a[1:] | . = 5", "5\n"),
         (SEQ, r#".a[1:] | .[0] = "w" | .[99]"#, "null\n"),
+        // Outer `as` binding referenced in write RHS, and `select(false)` inside `|=`
+        (
+            SEQ,
+            ".k as $v | .a[1:] | .[0] = $v",
+            "# head of two\n- 1 # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        (
+            SEQ,
+            r#".a[1:] | .[0] |= (select(false) | . = "w")"#,
+            "# head of two\n- two # line of two\n- p: 1\n  # line of alias\n- !!str 3 # tagged\n- [3, 4]\n# foot of a\n",
+        ),
+        // Trailing static nav to a bare scalar keeps its source spelling (`0x1F`, `~`)
+        ("a:\n  - 0\n  - 0x1F\n  - 2\n", ".a[1:] | .[1] = 9 | .[0]", "0x1F\n"),
+        ("a:\n  - 0\n  - ~\n  - 2\n", ".a[1:] | .[1] = 9 | .[0]", "~\n"),
         // Overwriting tagged scalar keeps core tag for same type, drops for different type
         (
             SEQ,

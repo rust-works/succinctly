@@ -633,11 +633,14 @@ fn node_pair_as<C: DocumentCursor>(
             }
         }
         // #4231, #8484: a sequence item's `- # comment` above a nested value rides on the dash
-        // wrapper, which a walk of the element cursor alone does not attach.
-        if !node.is_alias() {
-            if let Some(comment) = node.dash_wrapper_comment() {
-                tree = attach_dash_comment(tree, &value, comment);
-            }
+        // wrapper, which a walk of the element cursor alone does not attach. On an alias item
+        // (`- # d2\n  *one`), the comment sits above the item rather than inside the target.
+        if let Some(comment) = node.dash_wrapper_comment() {
+            tree = if node.is_alias() {
+                attach_dash_comment(tree, &OwnedValue::Null, comment)
+            } else {
+                attach_dash_comment(tree, &value, comment)
+            };
         }
     }
     Ok((value, tree))

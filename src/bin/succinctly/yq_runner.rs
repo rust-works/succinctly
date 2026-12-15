@@ -19691,10 +19691,11 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 *sub.meta_mut() = sub.meta().with_head_foot(Vec::new(), Vec::new());
             }
             if unwrap_bare_scalars && !matches!(nv, OwnedValue::Object(_) | OwnedValue::Array(_)) {
-                sub = CommentTree::leaf(NodeMeta::from_comment_and_style(
-                    sub.own().map(str::to_string),
-                    "",
-                ));
+                let spelling = sub.meta().spelling().map(str::to_string);
+                sub = CommentTree::leaf(
+                    NodeMeta::from_comment_and_style(sub.own().map(str::to_string), "")
+                        .with_spelling(spelling),
+                );
             }
             finalize_doc(&mut nv, &mut sub);
             out.push((nv, sub));
