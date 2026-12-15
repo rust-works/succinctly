@@ -5308,7 +5308,7 @@ pub mod int_mapping_keys {
         let next_state = state_of(&next);
         let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
         STATE.with(|s| s.set(next_state));
-        Guard { prev }
+        Guard(prev)
     }
 
     /// Shift all entries under `prefix` + `step` down to root from `snap` (or the live table when
