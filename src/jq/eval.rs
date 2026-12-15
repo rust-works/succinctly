@@ -53512,6 +53512,20 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Err((_, EvalEscape::Error(_))) if optional => return QueryResult::None,
         Err((_, escape)) => return escape.into(),
     };
+    // #8934: when a `|=` path navigated through a missing step before a `select(...)` dropped
+    // every target (e.g. `(.c.missing | parent | select(length == 2)) |= 5`), yq still vivifies
+    // the missing steps it walked.
+    if S::TAG == EvalTag::Yq
+        && !skip_absent_paths
+        && paths.is_empty()
+        && !yq_may_have_noop_write_target(path_expr)
+    {
+        if let Some(FilteredCreation::Created(doc)) =
+            yq_filtered_target_creation::<S>(path_expr, &result)
+        {
+            return QueryResult::Owned(doc);
+        }
+    }
     // #2855: drop any resolved path that doesn't already exist, before the
     // write loop below ever runs -- only `sort_keys(f)` sets this (see
     // `eval_update_no_vivify`'s own doc comment for why). Checked only up
@@ -97775,6 +97789,15 @@ fn resolve_seq_stage<'a, S: EvalSemantics>(
             };
             return emit_yq_var_noop_values(&tail_expr, &branch.value, branch.yq_var_noop, sink);
         }
+        // #8934: `parent` / `parent(n)` directly on a variable-copy branch (`($v | parent)`) can
+        // climb back to the live document in yq; refuse loudly rather than returning empty and
+        // letting `//` write a fallback target.
+        if matches!(
+            unwrap_paren(&tail[0]),
+            Expr::Builtin(Builtin::Parent | Builtin::ParentN(_))
+        ) {
+            return ResolveFlow::Escaped(EvalError::invalid_path_expression(&branch.value).into());
+        }
     }
     // #2643: in yq mode, a write target headed by a bound variable (`TrackedVar`) addresses `$v`'s
     // detached copy rather than the document. Validate the remaining stages for errors and emit
@@ -100350,10 +100373,9 @@ fn yq_has_built_collection_head_member(path_expr: &Expr) -> bool {
 }
 
 /// Whether every subexpression in `expr` is admitted for a yq variable-rooted write target
-/// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`,
-/// `parent`/`parent(n)` over the variable's detached copy (#8934), and `#6821` drain prefixes,
-/// excluding jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`, `getpath`,
-/// `to_entries`, `map`).
+/// (#2643): yq-grammar navigation, constructors, literals, operators, `as`, `select`, and `#6821`
+/// drain prefixes, excluding `parent`/`parent(n)` (which can climb back to the live document) and
+/// jq-only constructs (`def`, `last`, `reduce`, `foreach`, `try`, `getpath`, `to_entries`, `map`).
 fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
     !search_subexpr(expr, &mut |node| {
         if let Some(prefix) = is_yq_var_stage_once_prefix(node) {
@@ -100397,8 +100419,6 @@ fn is_yq_var_write_subexpr(expr: &Expr) -> bool {
                 | Builtin::ToString
                 | Builtin::Type
                 | Builtin::Key
-                | Builtin::Parent
-                | Builtin::ParentN(_)
                 | Builtin::Select(_),
             ) => Visit::Descend,
             _ => Visit::Found,
@@ -100493,108 +100513,10 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
 #[inline(never)]
 fn eval_yq_dont_auto_create_pipe(
     stages: &[Expr],
-    initial: Vec<OwnedValue>,
+    mut current: Vec<OwnedValue>,
     out: &mut Vec<OwnedValue>,
 ) {
-    let mut tracked = Vec::new();
-    let seeded: Vec<(OwnedValue, Vec<OwnedValue>)> =
-        initial.into_iter().map(|v| (v, Vec::new())).collect();
-    eval_yq_dont_auto_create_pipe_tracked(stages, seeded, &mut tracked);
-    out.extend(tracked.into_iter().map(|(v, _)| v));
-}
-
-/// Inner worker for [`eval_yq_dont_auto_create_pipe`] that carries each value's ancestor stack
-/// through field/index steps so `parent` / `parent(n)` over a variable's detached copy yields the
-/// right truthiness under `//` (#8934).
-#[cold]
-#[inline(never)]
-fn eval_yq_dont_auto_create_pipe_tracked(
-    stages: &[Expr],
-    mut current: Vec<(OwnedValue, Vec<OwnedValue>)>,
-    out: &mut Vec<(OwnedValue, Vec<OwnedValue>)>,
-) {
-    fn flatten_stages<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
-        match unwrap_paren(expr) {
-            Expr::Pipe(inner) => inner.iter().for_each(|s| flatten_stages(s, out)),
-            other => out.push(other),
-        }
-    }
-    fn eval_index_expr_tracked(
-        target: &Expr,
-        key: &Expr,
-        input: &OwnedValue,
-        ancestors: &[OwnedValue],
-        key_ctx: &OwnedValue,
-        out: &mut Vec<(OwnedValue, Vec<OwnedValue>)>,
-    ) {
-        let mut targets: Vec<(OwnedValue, Vec<OwnedValue>)> = Vec::new();
-        match unwrap_paren(target) {
-            Expr::Optional(inner) => {
-                eval_index_expr_tracked(inner, key, input, ancestors, key_ctx, out);
-                return;
-            }
-            Expr::Pipe(inner) => {
-                eval_yq_dont_auto_create_pipe_tracked(
-                    inner,
-                    vec![(input.clone(), ancestors.to_vec())],
-                    &mut targets,
-                );
-            }
-            Expr::IndexExpr {
-                target: inner_target,
-                key: inner_key,
-            } => {
-                eval_index_expr_tracked(
-                    inner_target,
-                    inner_key,
-                    input,
-                    ancestors,
-                    key_ctx,
-                    &mut targets,
-                );
-            }
-            Expr::Field(_) | Expr::Index { .. } => {
-                let mut vals = Vec::new();
-                eval_yq_dont_auto_create(target, input, &mut vals);
-                for v in vals {
-                    let mut anc = ancestors.to_vec();
-                    anc.push(input.clone());
-                    targets.push((v, anc));
-                }
-            }
-            _ => {
-                let mut vals = Vec::new();
-                eval_yq_dont_auto_create(target, input, &mut vals);
-                let preserve_anc = matches!(unwrap_paren(target), Expr::Identity);
-                for v in vals {
-                    let anc = if preserve_anc {
-                        ancestors.to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    targets.push((v, anc));
-                }
-            }
-        }
-        if targets.is_empty() {
-            return;
-        }
-        let (keys, _) = eval_owned_multi_keep_partial::<YqSemantics>(key, key_ctx);
-        for (t, t_anc) in &targets {
-            for k in &keys {
-                if let Some(val) = yq_dont_auto_create_index_step(t, k) {
-                    let mut child_anc = t_anc.clone();
-                    child_anc.push(t.clone());
-                    out.push((val, child_anc));
-                }
-            }
-        }
-    }
-    let mut flat = Vec::new();
     for stage in stages {
-        flatten_stages(stage, &mut flat);
-    }
-    for stage in flat {
         if is_yq_var_stage_once_prefix(stage).is_some() {
             // #6821 drain prefix: Pass 1 already validated errors; clear `current` so the
             // following `$v`-headed stage runs once.
@@ -100603,90 +100525,23 @@ fn eval_yq_dont_auto_create_pipe_tracked(
         }
         if is_yq_tracked_var_headed_write(stage) {
             // #6821: yq's `GET_VARIABLE` emits `$v` once regardless of whether the preceding stage
-            // produced 0 or N outputs. Preserve the bound container as parent when `stage` is an
-            // index expression (`$y[0] | parent`, `$y[.k] | parent`, `$y.sub[0] | parent(2)`,
-            // #8934).
-            let key_ctx = current
-                .first()
-                .map_or(&OwnedValue::Null, |(v, _)| v)
-                .clone();
-            if let Expr::IndexExpr { target, key } = unwrap_paren(stage) {
-                let mut next = Vec::new();
-                eval_index_expr_tracked(target, key, &key_ctx, &[], &key_ctx, &mut next);
-                current = next;
-                continue;
-            }
-            let mut vals = Vec::new();
-            eval_yq_dont_auto_create(stage, &key_ctx, &mut vals);
-            current = vals.into_iter().map(|v| (v, Vec::new())).collect();
+            // produced 0 or N outputs.
+            let mut next = Vec::new();
+            eval_yq_dont_auto_create(stage, &OwnedValue::Null, &mut next);
+            current = next;
             continue;
         }
         if current.is_empty() {
-            let mut vals = Vec::new();
-            eval_yq_dont_auto_create_empty(stage, &mut vals);
-            current = vals.into_iter().map(|v| (v, Vec::new())).collect();
+            let mut next = Vec::new();
+            eval_yq_dont_auto_create_empty(stage, &mut next);
+            current = next;
             continue;
         }
-        match unwrap_paren(stage) {
-            Expr::Identity => {}
-            Expr::Builtin(Builtin::Parent) => {
-                let mut next = Vec::new();
-                for (_, mut ancestors) in current {
-                    if let Some(parent_val) = ancestors.pop() {
-                        next.push((parent_val, ancestors));
-                    }
-                }
-                current = next;
-            }
-            Expr::Builtin(Builtin::ParentN(n_expr)) => {
-                let mut next = Vec::new();
-                for (val, ancestors) in current {
-                    let (counts, _) = eval_owned_multi_keep_partial::<YqSemantics>(n_expr, &val);
-                    for n_val in counts {
-                        let Ok(hops) = classify_parent_n::<YqSemantics>(&n_val, ancestors.len())
-                        else {
-                            continue;
-                        };
-                        if hops == 0 {
-                            next.push((val.clone(), ancestors.clone()));
-                        } else if hops <= ancestors.len() {
-                            let new_len = ancestors.len() - hops;
-                            next.push((ancestors[new_len].clone(), ancestors[..new_len].to_vec()));
-                        }
-                    }
-                }
-                current = next;
-            }
-            Expr::IndexExpr { target, key } => {
-                let mut next = Vec::new();
-                for (val, ancestors) in &current {
-                    eval_index_expr_tracked(target, key, val, ancestors, val, &mut next);
-                }
-                current = next;
-            }
-            Expr::Field(_) | Expr::Index { .. } => {
-                let mut next = Vec::new();
-                for (val, ancestors) in current {
-                    let mut step_vals = Vec::new();
-                    eval_yq_dont_auto_create(stage, &val, &mut step_vals);
-                    for child in step_vals {
-                        let mut child_anc = ancestors.clone();
-                        child_anc.push(val.clone());
-                        next.push((child, child_anc));
-                    }
-                }
-                current = next;
-            }
-            _ => {
-                let mut next = Vec::new();
-                for (val, _) in current {
-                    let mut step_vals = Vec::new();
-                    eval_yq_dont_auto_create(stage, &val, &mut step_vals);
-                    next.extend(step_vals.into_iter().map(|v| (v, Vec::new())));
-                }
-                current = next;
-            }
+        let mut next = Vec::new();
+        for v in &current {
+            eval_yq_dont_auto_create(stage, v, &mut next);
         }
+        current = next;
     }
     out.extend(current);
 }
@@ -100902,6 +100757,61 @@ fn yq_parent_walk_step<S: EvalSemantics>(current: &OwnedValue, step: &Expr) -> O
     }
 }
 
+/// Vivify the missing path steps `tail` walked below a `parent` target into `val` (#8934) so
+/// downstream `select(...)`, `//`, and navigation observe the exact vivified ancestor yq builds
+/// while walking down before `parent` climbs back up.
+fn yq_vivify_parent_tail<S: EvalSemantics>(
+    val: &mut OwnedValue,
+    tail: &[Expr],
+) -> Result<(), EvalError> {
+    let Some((first, rest)) = tail.split_first() else {
+        return Ok(());
+    };
+    match unwrap_path_component(first).0 {
+        Expr::Identity => yq_vivify_parent_tail::<S>(val, rest),
+        Expr::Slice { .. } => Ok(()),
+        Expr::Field(name) => {
+            if matches!(val, OwnedValue::Null) {
+                *val = OwnedValue::object();
+            }
+            match val {
+                OwnedValue::Object(map) => {
+                    let entry = map.entry(name.clone()).or_insert(OwnedValue::Null);
+                    yq_vivify_parent_tail::<S>(entry, rest)
+                }
+                OwnedValue::Array(items) => {
+                    if let Some(idx) = yq_field_name_as_index::<S>(name) {
+                        let slot = write_index(items, idx, S::TAG == EvalTag::Yq)?;
+                        yq_vivify_parent_tail::<S>(slot, rest)?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        Expr::Index { idx, key } => {
+            if matches!(val, OwnedValue::Null) {
+                *val = OwnedValue::array();
+            }
+            match val {
+                OwnedValue::Array(items) => {
+                    let slot = write_index(items, *idx, S::TAG == EvalTag::Yq)?;
+                    yq_vivify_parent_tail::<S>(slot, rest)
+                }
+                OwnedValue::Object(map) => {
+                    if let Some(text) = yq_literal_index_text::<S>(*idx, key.as_ref()) {
+                        let entry = map.entry(text).or_insert(OwnedValue::Null);
+                        yq_vivify_parent_tail::<S>(entry, rest)?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Resolve yq `parent` / `parent(n)` in a write target (`=`, `|=`, `op=`, `//=`, key rename)
 /// (#8934). Kept out-of-line so [`resolve_node_sink`]'s stack frame stays flat (ADR-0025).
 #[cold]
@@ -100948,36 +100858,31 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
         prefix_values.push(next);
     }
 
-    let mut emit_hops = |hops: usize| -> Demand {
+    let mut emit_hops = |hops: usize| -> Result<Demand, EvalError> {
         let mut target_steps = steps.clone();
         for _ in 0..hops {
             if !yq_pop_parent_step(&mut target_steps) {
-                return Demand::Continue;
+                return Ok(Demand::Continue);
             }
         }
         let mut target_val = prefix_values[target_steps.len()].clone();
-        // #8934: when traversing through a missing or `null` ancestor, yq vivifies that ancestor
-        // into the container kind required by the child step (`{}` for a field, `[]` for an
-        // index), so `//` and `select(...)` observe a truthy container rather than `null`.
-        if hops > 0 && matches!(target_val, OwnedValue::Null) {
-            if let Some(child_step) = steps.get(target_steps.len()) {
-                match unwrap_path_component(child_step).0 {
-                    Expr::Field(_) => target_val = OwnedValue::object(),
-                    Expr::Index { .. } => target_val = OwnedValue::array(),
-                    _ => {}
-                }
-            }
+        // #8934: when traversing through missing or `null` descendants before climbing back up,
+        // vivify the walked tail into `target_val` so `//`, `select(...)`, and downstream
+        // navigation observe the exact vivified ancestor shape yq built.
+        if hops > 0 {
+            yq_vivify_parent_tail::<S>(&mut target_val, &steps[target_steps.len()..])?;
         }
-        sink(PathBranch::absolute(
+        Ok(sink(PathBranch::absolute(
             PathPrefix::from_components(target_steps),
             Cow::Owned(target_val),
-        ))
+        )))
     };
 
     let Some(n_expr) = n_expr else {
         return match emit_hops(1) {
-            Demand::Continue => ResolveFlow::Exhausted,
-            Demand::Stop => ResolveFlow::Stopped,
+            Ok(Demand::Continue) => ResolveFlow::Exhausted,
+            Ok(Demand::Stop) => ResolveFlow::Stopped,
+            Err(e) => ResolveFlow::Escaped(e.into()),
         };
     };
 
@@ -100988,8 +100893,10 @@ fn resolve_yq_parent_write_sink<'a, S: EvalSemantics>(
             Ok(h) => h,
             Err(e) => return ResolveFlow::Escaped(e.into()),
         };
-        if emit_hops(hops) == Demand::Stop {
-            return ResolveFlow::Stopped;
+        match emit_hops(hops) {
+            Ok(Demand::Continue) => {}
+            Ok(Demand::Stop) => return ResolveFlow::Stopped,
+            Err(e) => return ResolveFlow::Escaped(e.into()),
         }
     }
     match escape {

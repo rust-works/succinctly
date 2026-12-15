@@ -179,10 +179,6 @@ fn assign_through_parent_core_and_parent_n_8934() -> Result<()> {
             "(.missing.deep? | parent) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":1},\"missing\":5}\n",
         ),
-        // Variable-copy `($y.b | parent) = 5` leaves the document unchanged.
-        ("(.a as $y | ($y.b | parent)) = 5", MAP_JSON),
-        ("(.a as $y | ($y.b | parent)) |= 5", MAP_JSON),
-        ("(. as $y | ($y.a | parent)) = 5", MAP_JSON),
         // Constructed / parentless targets stay no-ops.
         ("(([1, 2] | .[0] | parent)) = 5", MAP_JSON),
         ("(.c | [1, 2] | .[0] | parent) = 5", MAP_JSON),
@@ -739,64 +735,75 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
             "(.a | (. | select(style == \"double\"))) = 5",
             "{\"a\":5,\"b\":2}\n",
         ),
-        // Variable-rooted and built-collection `parent` under `//`: detached truthy targets
-        // suppress fallback to `.c.b` while empty/past-root targets fall through.
-        (MAP, "(.a as $y | (($y.b | parent) // .c.b)) = 5", MAP_JSON),
-        (
-            MAP,
-            "(.a as $y | (($y.b | parent(0)) // .c.b)) = 5",
-            MAP_JSON,
-        ),
-        (
-            MAP,
-            "(.a as $y | (($y.b | parent(99)) // .c.b)) = 5",
-            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
-        ),
-        (
-            MAP,
-            "(.a as $y | (($y.missing | parent) // .c.b)) = 5",
-            "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
-        ),
-        (
-            MAP,
-            "(.a as $y | (($y.missing | parent) // .c.b)) |= 5",
-            MAP_JSON,
-        ),
-        (
-            "a: [1, 2]\nc: {b: 1}\n",
-            "(.a as $y | (($y[0] | parent) // .c.b)) = 5",
-            "{\"a\":[1,2],\"c\":{\"b\":1}}\n",
-        ),
-        (
-            "a: {b: 1}\nk: b\nc: {b: 1}\n",
-            "(.a as $y | (($y[.k] | parent) // .c.b)) = 5",
-            "{\"a\":{\"b\":1},\"k\":\"b\",\"c\":{\"b\":1}}\n",
-        ),
-        (
-            "a: {sub: [10, 20]}\nc: {b: 1}\n",
-            "(.a as $y | (($y.sub[0] | parent(2)) // .c.b)) = 5",
-            "{\"a\":{\"sub\":[10,20]},\"c\":{\"b\":1}}\n",
-        ),
-        (
-            "a: {b: {d: 1}}\nc: {b: 1}\n",
-            "(.a as $y | (($y.b.d | parent) // .c.b)) = 5",
-            "{\"a\":{\"b\":{\"d\":1}},\"c\":{\"b\":1}}\n",
-        ),
-        (
-            "a: {b: {d: 1}}\nc: {b: 1}\n",
-            "(.a as $y | (($y.b.d | parent(2)) // .c.b)) = 5",
-            "{\"a\":{\"b\":{\"d\":1}},\"c\":{\"b\":1}}\n",
-        ),
-        (
-            "a: null\nc: {b: 1}\n",
-            "(.a as $y | (($y.b | parent) // .c.b)) = 5",
-            "{\"a\":null,\"c\":{\"b\":5}}\n",
-        ),
+        // Built-collection `parent` under `//`: detached truthy targets suppress fallback to
+        // `.c.b` while past-root targets fall through.
         (MAP, "(([1, 2] | .[0] | parent) // .c.b) = 5", MAP_JSON),
         (
             MAP,
             "(([1, 2] | .[0] | parent(2)) // .c.b) = 5",
             "{\"a\":{\"b\":1},\"c\":{\"b\":5}}\n",
+        ),
+        // Vivified missing descendants below `parent` / `parent(n)` are visible to downstream
+        // `select(...)`, and filtered-out targets still vivify the missing steps yq walked.
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.c.missing | parent | select(length == 2)) = 5",
+            "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}],\"missing\":null}}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.c.missing | parent | select(length == 3)) = 5",
+            "{\"a\":1,\"c\":5}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.c.missing | parent | select(has(\"missing\"))) = 5",
+            "{\"a\":1,\"c\":5}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.missing[2] | parent | select(length == 0)) = 5",
+            "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}]},\"missing\":[null,null,null]}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.missing[2] | parent | select(length == 3)) = 5",
+            "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}]},\"missing\":5}\n",
+        ),
+        (
+            "{}\n",
+            "(.missing.sub | parent | select(length == 0)) = 5",
+            "{\"missing\":{\"sub\":null}}\n",
+        ),
+        (
+            "{}\n",
+            "(.missing.sub | parent | select(length == 1)) = 5",
+            "{\"missing\":5}\n",
+        ),
+        (
+            "{}\n",
+            "(.missing.sub | parent(2) | select(length == 1)) = 5",
+            "5\n",
+        ),
+        (
+            "{}\n",
+            "(.missing.sub | parent(2) | select(length == 0)) = 5",
+            "{\"missing\":{\"sub\":null}}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.c.missing | parent | select(length == 3)) |= 5",
+            "{\"a\":1,\"c\":5}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.c.missing | parent | select(length == 2)) |= 5",
+            "{\"a\":1,\"c\":{\"b\":2,\"d\":[1,{\"e\":3}],\"missing\":null}}\n",
+        ),
+        (
+            "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n",
+            "(.c.b | parent | select(length == 2)) = 5",
+            "{\"a\":1,\"c\":5}\n",
         ),
         // Alias slice after `parent` uses the absolute path frame.
         (
@@ -885,16 +892,25 @@ fn assign_through_parent_review_regressions_8934() -> Result<()> {
         (0, "{\"a\":\"hi\"}\n{\"b\":\"lo\"}\n", "")
     );
 
-    // Variable-rooted and built-collection `parent` still propagate RHS/update errors, and
-    // non-numeric `parent("x")` after a missing `.[]` still raises an error.
-    for filter in [
-        "(.a as $y | ($y.b | parent)) = error(\"boom\")",
-        "(.a as $y | ($y.b | parent)) |= error(\"boom\")",
-        "([1, 2] | .[0] | parent) = error(\"boom\")",
-        "([1, 2] | .[0] | parent) |= error(\"boom\")",
-        "(.missing[] | parent(\"x\")) = 5",
+    // Variable-rooted `parent`/`parent(n)` keeps a loud refusal rather than silently writing
+    // wrong targets under `//`, built-collection `parent` propagates RHS/update errors, negative
+    // index on a missing array errors, and non-numeric `parent("x")` after missing `.[]` errors.
+    let nested_doc = "a: 1\nc:\n  b: 2\n  d: [1, {e: 3}]\n";
+    for (doc, filter) in [
+        (nested_doc, "((.c as $v | ($v.b | parent(2))) // .a) = 9"),
+        (nested_doc, "((.c as $v | ($v.missing | parent)) // .a) = 9"),
+        (nested_doc, "((.c as $v | ($v | parent)) // .a) = 9"),
+        (nested_doc, "(.missing[-1] | parent | select(false)) = 5"),
+        (MAP, "(.a as $y | ($y.b | parent)) = 5"),
+        (MAP, "(.a as $y | ($y.b | parent)) |= 5"),
+        (MAP, "(. as $y | ($y.a | parent)) = 5"),
+        (MAP, "(.a as $y | ($y.b | parent)) = error(\"boom\")"),
+        (MAP, "(.a as $y | ($y.b | parent)) |= error(\"boom\")"),
+        (MAP, "([1, 2] | .[0] | parent) = error(\"boom\")"),
+        (MAP, "([1, 2] | .[0] | parent) |= error(\"boom\")"),
+        (MAP, "(.missing[] | parent(\"x\")) = 5"),
     ] {
-        let (out, err, code) = run(filter, MAP)?;
+        let (out, err, code) = run(filter, doc)?;
         assert_eq!(code, 1, "{filter}");
         assert_eq!(out, "", "{filter}");
         assert_ne!(err, "", "{filter}");
