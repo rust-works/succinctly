@@ -22357,6 +22357,42 @@ fn split_keys_then_meta_writes(expr: &Expr) -> Option<(Option<Expr>, Expr)> {
     Some((nav, pipe_of(tail)))
 }
 
+/// A top-level pipe of a construction and trailing identity stages without them (`[.a] | .` is
+/// `[.a]`, #5429), or `None` for any other shape. Identity returns its input, so the results are
+/// the same values; only the route that prints them changes. The stage before the tail must build a
+/// collection (a collect, or `+` of two), so that a write is never moved into tail position, where
+/// #8059 decides it differently.
+fn without_identity_tail(expr: &Expr) -> Option<Expr> {
+    fn is_identity(stage: &Expr) -> bool {
+        match stage {
+            Expr::Identity => true,
+            Expr::Paren(inner) => is_identity(inner),
+            _ => false,
+        }
+    }
+    fn is_construction(stage: &Expr) -> bool {
+        match stage {
+            Expr::Array(_) => true,
+            Expr::Paren(inner) => is_construction(inner),
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => is_construction(left) && is_construction(right),
+            _ => false,
+        }
+    }
+    let Expr::Pipe(stages) = expr else {
+        return None;
+    };
+    let kept = stages.len() - stages.iter().rev().take_while(|s| is_identity(s)).count();
+    if kept != 1 || kept == stages.len() || !is_construction(&stages[0]) {
+        return None;
+    }
+    Some(stages[0].clone())
+}
+
 /// `NAV | [.[] | key]` as `[NAV | .[] | key]` for a static navigation `NAV` (#5450): the same
 /// listing, with the navigation inside the array, where the cursor reaches the key nodes and they
 /// keep the quoting, `~` spelling and anchor they were written with (`[.a[] | key]` already does).
@@ -28636,6 +28672,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
     // `--eval-all`, where an array collects every document's results into one (#4380).
     if !args.eval_all {
+        // #5429: `X | .` is `X`, and taking it as `X` takes `X`'s route: `[.[]] | .` streams its
+        // nodes with their presentation as `[.[]]` does, instead of building each one's tree.
+        if let Some(stripped) = without_identity_tail(&program.expr) {
+            program.expr = stripped;
+        }
         if let Some(folded) = fold_nav_into_key_array(&program.expr) {
             program.expr = folded;
         }

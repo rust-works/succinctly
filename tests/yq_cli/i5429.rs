@@ -275,6 +275,63 @@ fn test_spelling_and_style_survive_a_bound_copy_5429() -> Result<()> {
     Ok(())
 }
 
+/// Each spelling alone in its document, where no other byte of the text marks it as presentation:
+/// yq v4.53.3 keeps every one through a copy, a bound copy and a concatenation, so nothing may
+/// decide from the document's text that it has no presentation to keep.
+#[test]
+fn test_a_spelling_alone_in_its_document_survives_a_copy_5429() -> Result<()> {
+    for (spelled, printed) in [
+        (
+            "True", "- True
+",
+        ),
+        (
+            "FALSE", "- FALSE
+",
+        ),
+        (
+            "", "-
+",
+        ),
+        (
+            "0x1F", "- 0x1F
+",
+        ),
+        (
+            "1e3", "- 1e3
+",
+        ),
+        (
+            "+5", "- +5
+",
+        ),
+        (
+            ".inf", "- .inf
+",
+        ),
+        (
+            "0o17", "- 0o17
+",
+        ),
+        (
+            "'x'", "- 'x'
+",
+        ),
+    ] {
+        let doc = format!("a: {spelled}\n");
+        let twice = format!("{printed}{printed}");
+        check(
+            &doc,
+            &[
+                ("[.a] | .", printed),
+                (".a as $x | [$x]", printed),
+                ("[.a] + [.a]", &twice),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// ADR-0030 P2 point 7: yq keeps a node's presentation through arithmetic whose result is a copy of
 /// the left operand, and clears it for `tostring` and `length`.
 #[test]
