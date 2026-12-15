@@ -23,6 +23,7 @@ const DOC_SELF_ANCHOR: &str = "c:\n  &k key: 1\n  *k : 2\n  plain: 3\n";
 #[test]
 fn test_keys_write_and_assign_preserves_key_node_presentation_5469() -> Result<()> {
     let want_full = format!("b: &a xy\nc:\n{FULL_KEYS_ALIAS}");
+    let want_with_d = format!("b: &a xy\nc:\n{FULL_KEYS_ALIAS}d: 1\n");
     for (filter, args, want) in [
         (".c |= keys", &[][..], want_full.as_str()),
         (".c = (.c | keys)", &[][..], want_full.as_str()),
@@ -49,11 +50,7 @@ fn test_keys_write_and_assign_preserves_key_node_presentation_5469() -> Result<(
             &[][..],
             "b: &a xy\nc: [&k !!str key, !foo bar, !!merge <<, \"<<\", !!str 1, 'q', \"dq\", *a, plain]\n",
         ),
-        (
-            ".c |= keys | .d = 1",
-            &[][..],
-            &format!("b: &a xy\nc:\n{FULL_KEYS_ALIAS}d: 1\n"),
-        ),
+        (".c |= keys | .d = 1", &[][..], want_with_d.as_str()),
         (".c |= keys | .c[0]", &[][..], "key\n"),
         // Anchor soundness (rule 4(a)): `b: &a` is outside the extracted `.c` or deleted by
         // `del(.b)`, so `*a` resolves to `xy` while every other key keeps its node.
@@ -277,23 +274,82 @@ fn test_keys_write_self_anchor_alias_and_target_metadata_5469() -> Result<()> {
         ("{}\n", ". |= keys", "[]\n"),
         ("c: [a, b]\n", ".c |= keys", "c: [0, 1]\n"),
         ("c:\n  - a\n  - b\n", ".c |= keys", "c:\n  - 0\n  - 1\n"),
+        // Identity-update wrapper stays intact when inner filter yields empty (yq v4.53.3).
+        (
+            "c:\n  &k a: 1\n  'q': 2\n",
+            ". |= (select(false) | .c |= keys)",
+            "c:\n  &k a: 1\n  'q': 2\n",
+        ),
+        // Later overwrite / delete-then-overwrite invalidates earlier key-node overlay even when
+        // the newly written value equals the old `keys` result.
+        (
+            "c:\n  &k a: 1\n  'q': 2\n",
+            ".c |= keys | .c = [\"a\", \"q\"]",
+            "c:\n  - a\n  - q\n",
+        ),
+        (
+            "c:\n  &k a: 1\n  'q': 2\n",
+            ".c |= (keys | . style = \"flow\") | .c = [\"a\", \"q\"]",
+            "c:\n  - a\n  - q\n",
+        ),
+        (
+            "c:\n  &k a: 1\n  'q': 2\n",
+            ".c |= keys | del(.c) | .c = [\"a\", \"q\"]",
+            "c:\n  - a\n  - q\n",
+        ),
+        // `.c = keys` when `.c` already exists: RHS `keys` reads root `.`, not `.c`.
+        (
+            "&r a: 1\n'c':\n  x: 2\n",
+            ".c = keys",
+            "&r a: 1\n'c':\n  - &r a\n  - 'c'\n",
+        ),
+        // Conflicting prior write on `.c` declines the pristine-cursor rewrite so `"x"` is kept.
+        (
+            "c:\n  &k a: 1\n  'q': 2\n",
+            ".c.x = 1 | .c |= keys",
+            "c:\n  - a\n  - q\n  - x\n",
+        ),
+        // Alias target is declined by `resolve_keys_writes`: keeps documented rule-4(b) rebinding
+        // (`limitations.md`) without duplicating `&k`.
+        (
+            "a: &a\n  &k x: 1\nb: *a\n",
+            ".b |= keys",
+            "a: &a\n  &k x: 1\nb:\n  - x\n",
+        ),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!((stdout.as_str(), code), (want, 0), "{filter}: {stderr:?}");
     }
-    // Non-string keys under `-o=json`.
-    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
-        ".c |= keys",
-        "c:\n  1: a\n  &k x: 2\n  true: 3\n  1.5: 4\n  \"2\": 5\n",
-        &["-o=json", "-I0"],
-    )?;
-    assert_eq!(
-        (stdout.as_str(), code),
-        ("{\"c\":[1,\"x\",true,1.5,\"2\"]}\n", 0),
-        "{stderr:?}"
-    );
-    // Missing or scalar target still fails as before; vivification (#2481) is preserved.
-    for (doc, filter) in [("a: 1\n", ".c |= keys"), ("c: 1\n", ".c |= keys")] {
+    // JSON value checks: non-string keys, earlier rewrite kept after later overwrite of `.c`,
+    // conflicting prior write, and `(.c |= keys) | .c` on alias-free/merge-free YAML.
+    for (doc, filter, want) in [
+        (
+            "c:\n  1: a\n  &k x: 2\n  true: 3\n  1.5: 4\n  \"2\": 5\n",
+            ".c |= keys",
+            "{\"c\":[1,\"x\",true,1.5,\"2\"]}\n",
+        ),
+        (
+            DOC_MERGE_ANCHOR,
+            ".c |= keys | .d = .c | .c = 1",
+            "{\"a\":{\"p\":1},\"c\":1,\"d\":[\"<<\",\"k\"]}\n",
+        ),
+        (
+            "c:\n  &k a: 1\n  'q': 2\n",
+            ".c.x = 1 | .c |= keys",
+            "{\"c\":[\"a\",\"q\",\"x\"]}\n",
+        ),
+        ("c:\n  1: a\n  true: 3\n", "(.c |= keys) | .c", "[1,true]\n"),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I0"])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "{filter}: {stderr:?}");
+    }
+    // Missing, null, scalar, or aliased-read targets still fail; vivification (#2481) is preserved.
+    for (doc, filter) in [
+        ("a: 1\n", ".c |= keys"),
+        ("c: null\n", ".c |= keys"),
+        ("c: 1\n", ".c |= keys"),
+        ("a: &a\n  &k x: 1\nb: *a\n", "[.b | keys] | .[0]"),
+    ] {
         let (stdout, _, code) = run_yq_stdin_with_stderr(filter, doc, &[])?;
         assert_eq!((stdout.as_str(), code), ("", 1), "{filter} on {doc:?}");
     }

@@ -18437,6 +18437,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
         || cursor.index().has_aliases()
         || (!succinctly::yaml::merge_anchor_to_spec()
             && succinctly::yaml::may_hold_merge_keys(cursor))
+        || jq::walk::contains_builtin(expr, |b| matches!(b, Builtin::Keys | Builtin::KeysUnsorted))
     {
         split_trailing_static_nav(expr)
     } else {
@@ -19444,6 +19445,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 {
                     if results[0].0 == traced {
                         results[0].1 = tree;
+                        if holds_write(expr) {
+                            reconciles = true;
+                        }
                     }
                 }
             }
