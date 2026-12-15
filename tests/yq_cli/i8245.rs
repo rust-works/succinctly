@@ -125,27 +125,28 @@ fn an_error_in_a_branch_still_raises_8245() -> Result<()> {
     Ok(())
 }
 
-/// (filter, succinctly's `-o json -I0` stdout, yq's) over [`XS`]: every other shape keeps the
-/// answer it had, also where yq places the computed values too. A literal stands nowhere in both.
+/// (filter, succinctly's `-o json -I0` stdout, yq's) over [`XS`]: the first four shapes were
+/// previously left unplaced after #8245 and now match yq v4.53.3 since #8959; a literal stands
+/// nowhere in both.
 const KEPT: &[(&str, &str, &str)] = &[
     (
         "[.x[0][] | (., . + 1) | select(path | length > 0)]",
-        "[1,2,3]\n",
+        "[1,2,3,2,3,4]\n",
         "[1,2,3,2,3,4]\n",
     ),
     (
         "[.x[0][] | (., . + 1) | tostring | path]",
-        "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[],[],[]]\n",
+        "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[\"x\",0,0],[\"x\",0,1],[\"x\",0,2]]\n",
         "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[\"x\",0,0],[\"x\",0,1],[\"x\",0,2]]\n",
     ),
     (
         "[.x[0][] | (., . + 1) | (path, key)]",
-        "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[],[],[],0,1,2]\n",
+        "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],0,1,2,0,1,2]\n",
         "[[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],[\"x\",0,0],[\"x\",0,1],[\"x\",0,2],0,1,2,0,1,2]\n",
     ),
     (
         "[.x[0][] | select(. > 1) | (., . + 1) | path]",
-        "[[\"x\",0,1],[\"x\",0,2],[],[]]\n",
+        "[[\"x\",0,1],[\"x\",0,2],[\"x\",0,1],[\"x\",0,2]]\n",
         "[[\"x\",0,1],[\"x\",0,2],[\"x\",0,1],[\"x\",0,2]]\n",
     ),
     (
