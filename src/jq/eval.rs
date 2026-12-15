@@ -52649,17 +52649,21 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
     {
         return None;
     }
+    fn push_child<'a>(
+        next: &mut Vec<(Slot<'a>, Vec<Slot<'a>>)>,
+        child: Slot<'a>,
+        ancestors: &[Slot<'a>],
+        parent: &Slot<'a>,
+    ) {
+        let mut anc = ancestors.to_vec();
+        anc.push(parent.clone());
+        next.push((child, anc));
+    }
     let mut current: Vec<(Slot<'_>, Vec<Slot<'_>>)> = vec![(Slot::Found(pristine), Vec::new())];
     let mut creates = false;
     for stage in nav {
         let mut next: Vec<(Slot<'_>, Vec<Slot<'_>>)> = Vec::new();
         for (slot, ancestors) in &current {
-            let push_child =
-                |next: &mut Vec<(Slot<'_>, Vec<Slot<'_>>)>, child: Slot<'_>, parent: &Slot<'_>| {
-                    let mut anc = ancestors.clone();
-                    anc.push(parent.clone());
-                    next.push((child, anc));
-                };
             match (&**stage, slot) {
                 (Expr::Identity, Slot::Found(v)) => {
                     next.push((Slot::Found(v), ancestors.clone()));
@@ -52669,21 +52673,21 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                         Some(child) => Slot::Found(child),
                         None => Slot::Missing,
                     };
-                    push_child(&mut next, child, slot);
+                    push_child(&mut next, child, ancestors, slot);
                 }
                 (Expr::Index { idx, key: None }, Slot::Found(OwnedValue::Array(items))) => {
                     let child = match usize::try_from(*idx).ok().and_then(|at| items.get(at)) {
                         Some(child) => Slot::Found(child),
                         None => Slot::Missing,
                     };
-                    push_child(&mut next, child, slot);
+                    push_child(&mut next, child, ancestors, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(OwnedValue::Null)) => {
-                    push_child(&mut next, Slot::Missing, slot);
+                    push_child(&mut next, Slot::Missing, ancestors, slot);
                 }
                 // A scalar of any kind (a number keeps its source text in a `NumberLiteral`).
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Dead) => {
-                    push_child(&mut next, Slot::Dead, slot);
+                    push_child(&mut next, Slot::Dead, ancestors, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Found(v))
                     if !matches!(
@@ -52691,19 +52695,19 @@ fn yq_filtered_target_creation<S: EvalSemantics>(
                         OwnedValue::Null | OwnedValue::Array(_) | OwnedValue::Object(_)
                     ) =>
                 {
-                    push_child(&mut next, Slot::Dead, slot);
+                    push_child(&mut next, Slot::Dead, ancestors, slot);
                 }
                 (Expr::Field(_) | Expr::Index { key: None, .. }, Slot::Missing) => {
-                    push_child(&mut next, Slot::Missing, slot);
+                    push_child(&mut next, Slot::Missing, ancestors, slot);
                 }
                 (Expr::Iterate, Slot::Found(OwnedValue::Array(items))) => {
                     for item in items {
-                        push_child(&mut next, Slot::Found(item), slot);
+                        push_child(&mut next, Slot::Found(item), ancestors, slot);
                     }
                 }
                 (Expr::Iterate, Slot::Found(OwnedValue::Object(map))) => {
                     for item in map.values() {
-                        push_child(&mut next, Slot::Found(item), slot);
+                        push_child(&mut next, Slot::Found(item), ancestors, slot);
                     }
                 }
                 // #6902: yq turns the missing or `null` step an iteration reaches into `[]`
