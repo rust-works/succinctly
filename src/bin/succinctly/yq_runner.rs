@@ -14022,10 +14022,7 @@ fn copy_spellings_recursive(source: &CommentTree, written: &OwnedValue, target: 
             CommentTree::Object(_, dst_fields, _),
         ) => {
             for (key, val) in vals {
-                if let (Some(src), Some(dst)) = (
-                    src_fields.get(key.as_str()),
-                    dst_fields.get_mut(key.as_str()),
-                ) {
+                if let (Some(src), Some(dst)) = (src_fields.get(key), dst_fields.get_mut(key)) {
                     copy_spellings_recursive(src, val, dst);
                 }
             }
