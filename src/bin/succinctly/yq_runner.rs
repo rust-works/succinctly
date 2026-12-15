@@ -15149,15 +15149,83 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
         }
         _ => false,
     };
-    // A value derived from a node keeps that node's slot as a `del()` target in yq (#4476):
-    // `tostring`, `length`, `tojson`, `type`, `not`, `@json`.
+    let explicit_tags = cursor.index().has_explicit_tags();
+    // A value derived from a node keeps that node's slot (or detaches cleanly) as a `del()`
+    // target in yq (#4476): `tostring`, `length`, `tojson`, `type`, `not`, formats, arithmetic,
+    // comparisons, boolean ops, `map`/`filter`, and pure deriving builtins.
+    let has_unowned_subexpr = |expr: &Expr| {
+        jq::walk::any_subexpr(expr, &mut |sub| match sub {
+            Expr::FuncCall { .. }
+            | Expr::DefCall { .. }
+            | Expr::Builtin(Builtin::EvalExpr(..) | Builtin::Load(..)) => true,
+            Expr::Builtin(Builtin::Tag | Builtin::Type) => explicit_tags,
+            _ => false,
+        })
+    };
     let is_deriving = |stage: &Expr| {
-        matches!(
-            strip_parens(stage),
+        let unwrapped = strip_parens(stage);
+        if matches!(
+            unwrapped,
             Expr::Builtin(Builtin::ToString | Builtin::Length | Builtin::ToJson | Builtin::Type)
                 | Expr::Not
-                | Expr::Format(FormatType::Json | FormatType::YqJson(_) | FormatType::YqYaml(_))
-        )
+                | Expr::Format(_)
+        ) {
+            return true;
+        }
+        deleting
+            && !selects_by_node_metadata(unwrapped)
+            && !jq::walk::uses_cursor_metadata_builtins(unwrapped)
+            && !has_unowned_subexpr(unwrapped)
+            && matches!(
+                unwrapped,
+                Expr::Arithmetic { .. }
+                    | Expr::Compare { .. }
+                    | Expr::Negate(_)
+                    | Expr::And(..)
+                    | Expr::Or(..)
+                    | Expr::Builtin(
+                        Builtin::Map(_)
+                            | Builtin::Filter(_)
+                            | Builtin::Upcase
+                            | Builtin::Downcase
+                            | Builtin::Trim
+                            | Builtin::ToNumber
+                            | Builtin::Sort
+                            | Builtin::SortBy(_)
+                            | Builtin::Reverse
+                            | Builtin::Unique
+                            | Builtin::UniqueBy(_)
+                            | Builtin::ToEntries
+                            | Builtin::FromEntries
+                            | Builtin::FromJson
+                            | Builtin::FromYaml
+                            | Builtin::Any
+                            | Builtin::All
+                            | Builtin::AnyC(..)
+                            | Builtin::AllC(..)
+                            | Builtin::ToUnix
+                            | Builtin::Shuffle
+                            | Builtin::TextCodec(_)
+                            | Builtin::Split(_)
+                            | Builtin::Join(_)
+                            | Builtin::Has(_)
+                            | Builtin::Contains(_)
+                            | Builtin::Test(_)
+                            | Builtin::TestFlags(..)
+                            | Builtin::Match(_)
+                            | Builtin::MatchFlags(..)
+                            | Builtin::Capture(_)
+                            | Builtin::CaptureFlags(..)
+                            | Builtin::Sub(..)
+                            | Builtin::SubFlags(..)
+                            | Builtin::Pick(_)
+                            | Builtin::Omit(_)
+                            | Builtin::GroupBy(_)
+                            | Builtin::Keys
+                            | Builtin::KeysUnsorted
+                            | Builtin::WithEntries(_)
+                    )
+            )
     };
     let opens_tail = |stage: &Expr| is_reader(stage) || is_deriving(stage);
     // The tail starts at a reader or a deriving stage and holds those and the `select`s that test
@@ -15184,7 +15252,6 @@ fn cursor_metadata_target<W: AsRef<[u64]> + Clone>(
     // `first(..)` of navigation and readers (`first(.a, line)`, `.b | (style, .)`) -- selects
     // nothing, and the evaluator takes its fresh node as yq does. A condition with an effect of its
     // own (`input`, `debug`, `halt`) is not run twice: the target runs as written.
-    let explicit_tags = cursor.index().has_explicit_tags();
     let mut effectful = false;
     // `eval(..)` runs its program detached from the document, so even the cursor answers
     // `eval("style")` with `""`: a target whose selection holds one refuses.

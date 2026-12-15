@@ -3387,6 +3387,8 @@ yq's derived value keeps its source's slot (`del(.b | tostring)` deletes `.b`, `
 tostring)` empties `.arr`, [#4476](https://github.com/rust-works/succinctly/issues/4476)): those
 stages answer every node, so the rewrite cannot hide a type error.
 A `select(...)` stage hands its input on with its slot, so one between the navigation and the deriving stage does not change that (`del(.arr[] | select(. > 1) | tostring)` deletes the elements it kept), and a target that selects nothing is a navigation with no match (`del(.a | select(false), 1)` leaves the document, as in yq; #4476, `tests/yq_cli/i4476.rs`).
+The in-place `del()` walker now also evaluates `..` and `...` (stopping at alias nodes), root-preserving `select(...)` before deriving stages, arithmetic, comparisons, `and`/`or`, `map(...)`, `filter(...)`, formats, and pure `Keeps`/`Detaches` deriving builtins directly against live slots while preserving runtime and type errors (`del(.. | select(type == "!!int") | tostring)`, `del(.. | tostring)`, `del(select(.a) | tostring)`, `del(.b + 1)`, `del(.arr[] | select(. > 1) | . + 1)`, `del(.arr[] | select(. > 1) | map(.))`, `del(.a | tostring | select(true))`; #4476, `tests/yq_cli/i4476b.rs`).
+Deriving targets routed through a metadata selection (`del(.. | select(style == "double") | . + "z")`, `del(.. | select(style == "double") | map(.))`) resolve the navigation on the cursor and evaluate the deriving tail in place as well.
 yq's node metadata readers (`line`, `column`, `kind`, `style`, `tag`, `anchor`, `alias`, the comment readers, `path`, `document_index`, `file_index`, `filename`) answer a fresh node that keeps its input's parent and key, so after a step down they are deriving stages too (`del(.b | line)` deletes `.b`, `del(.c[] | kind)` empties `.c`), and so is `key`, whose key node stands in the same slot ([#8020](https://github.com/rust-works/succinctly/issues/8020), `tests/yq_cli/i8020.rs`).
 At the root a reader's answer is a node of its own with no parent, not the document: it is a parentless target, so `del(line)` and `del(.a, line)` keep the document and `del(line, .a)` deletes `.a`, as in yq.
 A `select` after a parentless target hands that node on, so the pipe is still parentless (`del(.a, (1 | select(true)))` and `del(.a, (line | select(true)))` keep the document, `del((1 | select(true)), .a)` deletes `.a`).
@@ -3421,16 +3423,10 @@ That is still open ([#8103](https://github.com/rust-works/succinctly/issues/8103
 A key rename through a reader's answer (`(.a | line | key) = 9`) renames `.a`'s key in yq and writes nothing in `succinctly yq`, as before (the safe direction).
 yq's `..` stops at an alias, where the owned walk goes on through the anchor's copy and the alias redirect would delete from the anchor's node, so on a document with aliases a reader after a `..` is resolved on the cursor, whose `..` stops as yq's does: `del(.e | .. | line)` on `d: &x {p: 1, q: 2}` / `e: *x` deletes `e`, as in yq (`del(.e | ..)` itself still empties `d` there, an older divergence).
 `parent` is not one of them: yq answers the parent node itself, so `del(.c[0] | parent)` deletes `.c` and `del(.b | parent)` deletes the whole document (`(.b | parent) = 5` prints `5`), where `succinctly yq` leaves the document unchanged: still open, in the safe direction.
-Any other target -- arithmetic
-(`del(.a, .b + 1)`, an error in yq when the types differ, which the rewrite would turn into a delete),
-a derived document root (`del(.. | tostring)` is `{}` in yq: the root has no parent; a comma group with a root member is refused whole), a bound variable
-(`del(.a, (.b as $y | $y))`), a builtin -- still refuses, because succinctly's
-"untracked" is wider than yq's "has no path". yq's `$var` keeps node identity, so
-`del(.a as $y | $y)` deletes `.a`
-([#2643](https://github.com/rust-works/succinctly/issues/2643)); yq's `tojson` and `tostring`
-keep their input's path, so `del(.a | tojson)` and `del(.b | tostring)` delete the slot. Ordering
-the rest would turn those refusals into silently dropped deletes. `del(.x[], 1)` on `{"x": null}`
-vivifies `.x` to `[]` before the loop stops, as yq's matching pass does.
+Any remaining target outside the in-place `del()` walker -- such as in-place mutating builtins (`flatten`, `map_values`, `array_to_map`), string interpolation, `try`/`catch`, `if`, or user `def` calls -- still refuses, because succinctly's "untracked" is wider than yq's "has no path".
+Since [#4476](https://github.com/rust-works/succinctly/issues/4476) and [#8454](https://github.com/rust-works/succinctly/issues/8454), arithmetic (`del(.a, .b + 1)`), comparisons, `and`/`or`, `..`/`...` through `select(...)` and deriving stages (`del(.. | tostring)`), `map(...)`/`filter(...)`, `pick`/`omit`, pure `CreateReplacement` builtins, and bound `$var` slots (`del(.a, (.b as $y | $y))`) walk in place and match yq (including propagating type errors when operands differ).
+Ordering the unadmitted cases would turn those refusals into silently dropped deletes or skipped in-place mutations.
+`del(.x[], 1)` on `{"x": null}` vivifies `.x` to `[]` before the loop stops, as yq's matching pass does.
 
 The one untracked target succinctly does skip is a `null`/`true`/`false` literal
 identical to its input ([#3207](https://github.com/rust-works/succinctly/issues/3207)).

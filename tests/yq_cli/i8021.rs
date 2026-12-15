@@ -116,16 +116,18 @@ fn test_del_stop_in_place_keeps_the_file_8021() -> Result<()> {
     Ok(())
 }
 
-/// Shapes the rule leaves alone. A target that is not a path or a parentless value keeps its
-/// refusal (yq deletes `.b` there, as its derived value keeps the slot). `succinctly jq` is
-/// unchanged: jq's pipe yields nothing after an empty stage, so `.a` goes.
+/// Derived arithmetic target after the parentless stop now deletes `.b` as in yq v4.53.3 (#4476).
+/// `succinctly jq` is unchanged: jq's pipe yields nothing after an empty stage, so `.a` goes.
 #[test]
 fn test_del_shapes_left_alone_8021() -> Result<()> {
     let (stdout, code) = run(
         &["yq", "-o=json", "-I0", "del(.a, (.e[] | 1), (.b + 1))"],
         MAP,
     )?;
-    assert_eq!((stdout.as_str(), code), ("", 1));
+    assert_eq!(
+        (stdout.as_str(), code),
+        ("{\"a\":1,\"e\":[],\"o\":{},\"c\":[1,2]}\n", 0)
+    );
     let (stdout, code) = run(
         &["jq", "-c", "del(.a, (.e[] | 1))"],
         r#"{"a":1,"e":[],"b":2}"#,
