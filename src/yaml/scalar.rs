@@ -885,8 +885,9 @@ pub fn yq_tagged_no_match(text: &str, tag: &str) -> Option<bool> {
 /// (`!!binary`, `!!set`, `!!foo`, `!!str:`) on any scalar (#6299), which is its
 /// text in yq whatever the text would resolve to untagged. (The function sees
 /// the text and the tag, not the quoting, so it says `Str` for a quoted scalar
-/// too, which it is anyway.) The verbatim spelling of a core tag is that tag.
-/// A `%TAG !!` directive that redefines the secondary handle is not seen here.
+/// too, which it is anyway.) The verbatim spelling of a core tag is that tag, and any
+/// `%TAG` redefinition of `!`, `!!`, or `!name!` has already been resolved by the parser
+/// before the tag reaches this function (#7234, #7363).
 ///
 /// Divergence from `yq`: content that cannot be coerced to the forced numeric
 /// type (`!!int "abc"`, `!!int -0x2A`) resolves to [`Str`](ResolvedScalar::Str)
