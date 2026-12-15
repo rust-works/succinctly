@@ -92,6 +92,9 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// Head/line/foot comments, keyed by the BP position of the owning node.
     /// See [`NodeComments`].
     comments: BTreeMap<usize, NodeComments>,
+    /// Index in the first document root's `head` comments where its attached block joins the
+    /// detached block(s) above it with no line break (#7089): see [`SemiIndex::first_doc_head_glue`].
+    first_doc_head_glue: Option<usize>,
     /// Line starts for line/column lookup (built lazily on first use).
     /// Only needed by `to_line_column()` and `to_offset()` (used by the
     /// `yq-locate` CLI and the `at_position` jq builtin).
@@ -556,6 +559,7 @@ impl YamlIndex<Vec<u64>> {
                 .any(|c| !c.head.is_empty() || !c.foot.is_empty()),
             has_line_comments: semi.comments.values().any(|c| !c.line.is_empty()),
             comments: semi.comments,
+            first_doc_head_glue: semi.first_doc_head_glue,
             lines: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
@@ -641,6 +645,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             // in this codebase today; a future caller that needs it can be
             // given an explicit parameter then.
             comments: BTreeMap::new(),
+            first_doc_head_glue: None,
             has_standalone_comments: false,
             has_line_comments: false,
             lines: OnceCell::new(),
@@ -1222,6 +1227,17 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     pub fn get_head_comments(&self, bp_pos: usize) -> &[(u32, u32)] {
         self.comments.get(&bp_pos).map_or(&[], |c| &c.head)
+    }
+
+    /// Index in [`Self::get_head_comments`] for `bp_pos` where the attached root block joins the
+    /// detached document-head block(s) above it with no line break (#7089), if any.
+    #[inline]
+    pub(crate) fn head_comment_glue_at(&self, bp_pos: usize) -> Option<usize> {
+        if bp_pos == FIRST_DOCUMENT_BP {
+            self.first_doc_head_glue
+        } else {
+            None
+        }
     }
 
     /// Get the standalone `#` comment lines directly below a BP position:

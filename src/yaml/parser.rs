@@ -289,6 +289,10 @@ pub struct SemiIndex {
     /// Text offset of the `|`/`>` of every block scalar that holds NEL, LS or PS (#6369), sorted.
     /// Almost always empty. See the `Parser` field of the same name.
     pub unicode_block_scalars: Vec<usize>,
+    /// Index in the first document root's `head` comments where its attached block joins the
+    /// detached block(s) above it with no line break (#7089), for a scalar or flow-collection root
+    /// read without a header (`yq_no_head`).
+    pub first_doc_head_glue: Option<usize>,
 }
 
 /// Where yq's `line` and `column` place a null that stands for no text: an empty document (#8618),
@@ -813,6 +817,9 @@ struct Parser<'a, const HAS_CR: bool> {
     /// With [`Self::yq_no_head`], the first document's `---` line holds a comment, which
     /// [`Self::record_marker_comment`] recorded (#8201).
     first_marker_comment: bool,
+    /// Index in the first document root's `head` comments where its attached block joins the
+    /// detached block(s) above it with no line break (#7089): see [`SemiIndex::first_doc_head_glue`].
+    first_doc_head_glue: Option<usize>,
 }
 
 impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
@@ -928,6 +935,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
             first_marker_line_is_text: false,
             first_document_marker: core::cell::OnceCell::new(),
             first_marker_comment: false,
+            first_doc_head_glue: None,
             #[cfg(debug_assertions)]
             wrapper_slots: Vec::with_capacity(estimated_opens),
             #[cfg(debug_assertions)]
@@ -1361,7 +1369,10 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
         let mut follows_foot_at = None;
         if let Some(&(_, last_end)) = self.pending_head_lines.last() {
             if self.blank_line_between(last_end as usize, start as usize)
-                && self.pending_block.column <= self.pending_block.prev_indent
+                && (self.pending_block.column <= self.pending_block.prev_indent
+                    || (self.yq_no_head
+                        && !self.saw_head_foot_node
+                        && !self.first_document_marker_leads()))
             {
                 // Exactly one blank line: go-yaml keeps a run with two or more together (measured).
                 // A CRLF ending a standalone comment line is a blank line of its own to go-yaml (#5053), but a
@@ -1684,9 +1695,26 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 return;
             }
         }
-        let pending = &mut self.pending_head_lines;
         match next {
-            Some((bp, _)) => self.comments.entry(bp).or_default().head.append(pending),
+            Some((bp, _)) => {
+                // Behind a byte-order mark (or `--header-preprocess=false`), a scalar or
+                // flow-collection root opening at the document's own bp joins its own attached
+                // head block directly onto the detached document-head block(s) above it with no
+                // line break (#7089): go-yaml puts the detached block(s) on the document node and
+                // the attached block on the root content node, and yq concatenates the two
+                // (`# c1` / blank / `# c2` / `5` or `{a: 1}` -> `# c1# c2`).
+                let glue_root_head = self.yq_no_head
+                    && !detached_forward
+                    && self.documents_started == 1
+                    && !self.saw_head_foot_node
+                    && bp == root
+                    && !self.first_document_marker_leads();
+                let head = &mut self.comments.entry(bp).or_default().head;
+                if glue_root_head && !head.is_empty() {
+                    self.first_doc_head_glue = Some(head.len());
+                }
+                head.append(&mut self.pending_head_lines);
+            }
             // Nothing follows and nothing precedes it closely enough, so the
             // block belongs to the document root -- as its *foot* normally,
             // but as its *head* when the document never opened a node at all
@@ -11014,6 +11042,7 @@ impl<'a, const HAS_CR: bool> Parser<'a, HAS_CR> {
                 listed.dedup();
                 listed
             },
+            first_doc_head_glue: self.first_doc_head_glue,
         })
     }
 
