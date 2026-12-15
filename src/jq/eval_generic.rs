@@ -35802,9 +35802,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         }
         YqListStage::OnceBranch => {
             let Some(branch) = super::eval::match_yq_var_stage_once_branch(&stages[at..]) else {
-                unreachable!(
-                    "yq_list_stage_over selects only a #8933 once-branch pair as OnceBranch"
-                ) // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage_over selects OnceBranch only when match_yq_var_stage_once_branch is Some (#8933)"
+                unreachable!("OnceBranch requires a #8933 pair"); // patchcov: coverage tolerate-line reason="unreachable: yq_list_stage_over selects OnceBranch only when match_yq_var_stage_once_branch is Some (#8933)"
             };
             let mut prefix_flat: Vec<Expr> = Vec::new();
             yq_flatten_pipe_stages(core::slice::from_ref(branch.prefix), &mut prefix_flat);
@@ -35830,7 +35828,7 @@ fn eval_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
                 (
                     branch.then_branch,
                     YqContextItem::new(
-                        YqContextNode::Owned(OwnedValue::Array(vec![first_val])),
+                        YqContextNode::Owned(OwnedValue::Array(vec![first_val].into())),
                         YqContextTag::fresh(),
                     ),
                 )

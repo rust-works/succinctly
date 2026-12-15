@@ -4456,25 +4456,23 @@ fn yq_var_stage_once(stages: Vec<Expr>, env_args_pseudo: bool) -> Expr {
     // $y[-5])`) already wrapped its own prefix in `Reduce(inner_prefix) | If(...)`; splice the
     // outer `prefix` ahead of `inner_prefix` so the whole pipeline is drained once.
     if super::eval::match_yq_var_stage_once_branch(&rest).is_some() {
-        let Expr::Reduce {
+        if let Expr::Reduce {
             input,
             patterns,
             init,
             update,
         } = super::eval::unwrap_paren(&rest[0]).clone()
-        else {
-            unreachable!("match_yq_var_stage_once_branch matches only Expr::Reduce at index 0");
-            // patchcov: coverage tolerate-line reason="unreachable: match_yq_var_stage_once_branch matches Expr::Reduce at index 0 (#8933)"
-        };
-        prefix.push(*input);
-        let drained_prefix = Box::new(yq_var_stage_once(prefix, env_args_pseudo));
-        rest[0] = Expr::Reduce {
-            input: drained_prefix,
-            patterns,
-            init,
-            update,
-        };
-        return Expr::pipe(rest);
+        {
+            prefix.push(*input);
+            let drained_prefix = Box::new(yq_var_stage_once(prefix, env_args_pseudo));
+            rest[0] = Expr::Reduce {
+                input: drained_prefix,
+                patterns,
+                init,
+                update,
+            };
+            return Expr::pipe(rest);
+        }
     }
     // A `with_dtf` whose once-stage comes after other stages (#8028) is cut there: the stages
     // before it join the prefix, which runs over every node, and the rest is the once-stage.
