@@ -100934,7 +100934,7 @@ fn yq_splat_tracked_var_dotless_if_any(expr: &Expr) -> Option<Expr> {
                         steps.push(Step::Slice(bracket.clone()));
                     } else {
                         steps.push(Step::Splat);
-                        *has_non_slice = true;
+                        has_non_slice = true;
                     }
                     consumed += 1;
                 } else if is_iter(stage) {
@@ -101012,7 +101012,7 @@ fn eval_yq_dont_auto_create_pipe(
                 eval_yq_dont_auto_create(branch.else_branch, &OwnedValue::Null, &mut next);
             } else {
                 let input = if branch.needs_first_node {
-                    OwnedValue::Array(vec![prefix_vals[0].clone()])
+                    OwnedValue::Array(vec![prefix_vals[0].clone()].into())
                 } else {
                     OwnedValue::Null
                 };
@@ -101520,7 +101520,7 @@ fn try_resolve_yq_var_write_stages<'a>(
             } else if branch.needs_first_node {
                 (
                     branch.then_branch,
-                    OwnedValue::Array(vec![prefix_vals[0].clone()]),
+                    OwnedValue::Array(vec![prefix_vals[0].clone()].into()),
                 )
             } else {
                 (branch.then_branch, OwnedValue::Null)
@@ -126402,7 +126402,9 @@ fn yq_del_walk_expr_inner(
                         let first_val = prefix_nodes[0].value(doc).clone();
                         (
                             branch.then_branch,
-                            vec![YqDelNode::parentless(OwnedValue::Array(vec![first_val]))],
+                            vec![YqDelNode::parentless(OwnedValue::Array(
+                                vec![first_val].into(),
+                            ))],
                         )
                     } else {
                         (
