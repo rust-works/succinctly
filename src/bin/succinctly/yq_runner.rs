@@ -15147,7 +15147,10 @@ fn propagate_appended_copy_presentation(
                     let Some(read) = static_nav_steps(item) else {
                         return;
                     };
-                    // An absent node (`.x = [.b, .zz]`) is a `null` with nothing to copy.
+                    // An absent node (`.x = [.b, .zz]`) adds no item in yq mode.
+                    if owned_value_at(pristine_value, &meta_path_of(&read)).is_none() {
+                        continue;
+                    }
                     sources.push(node_at(&read));
                     reads.push(read);
                 }
