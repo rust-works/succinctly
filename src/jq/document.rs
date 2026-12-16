@@ -507,6 +507,14 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         true
     }
 
+    /// Whether this cursor's whole document may hold presentation that a copied node carries and
+    /// its value does not (ADR-0030 P2, #5429): [`may_hold_presentation`](Self::may_hold_presentation)
+    /// for every node at once. `true` unless the format can tell, and never wrongly `false`.
+    #[inline]
+    fn document_may_hold_presentation(&self) -> bool {
+        true
+    }
+
     /// Whether this format has delimiter checks to run at all (#2640).
     ///
     /// `true` for a format that overrides any of

@@ -633,11 +633,14 @@ pub(super) fn node_pair_pruned<C: DocumentCursor>(
     let element = node
         .document_parent()
         .is_some_and(|parent| parent.value().as_array().is_some());
-    node_pair_with(
-        node,
-        element,
-        to_owned_with_comments_pruned::<_, YqSemantics>,
-    )
+    // A `- # comment` above a block collection is put on its first member, which a collapsed
+    // (silent) tree has no node for: that element is walked whole.
+    let convert = if element && node.dash_wrapper_comment().is_some() {
+        to_owned_with_comments::<_, YqSemantics>
+    } else {
+        to_owned_with_comments_pruned::<_, YqSemantics>
+    };
+    node_pair_with(node, element, convert)
 }
 
 fn node_pair_with<C: DocumentCursor>(

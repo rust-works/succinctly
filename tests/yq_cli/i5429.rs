@@ -332,6 +332,51 @@ fn test_a_spelling_alone_in_its_document_survives_a_copy_5429() -> Result<()> {
     Ok(())
 }
 
+/// An empty value inside a flow mapping that spans lines, whose punctuation (`{`, `,`, `}`) is on
+/// lines other than the value's own: yq v4.53.3 prints the empty null as `-` on every one.
+#[test]
+fn test_an_empty_value_in_a_multi_line_flow_mapping_survives_a_copy_5429() -> Result<()> {
+    for (doc, all) in [
+        ("a: {\n  x: 1,\n  y: ,\n  z: 3\n}\n", "- 1\n-\n- 3\n"),
+        ("a: {\n  x: 1,\n  y: }\n", "- 1\n-\n"),
+        ("a: {\n  x: 1,\n  y: , z: 3\n}\n", "- 1\n-\n- 3\n"),
+        ("a: {\n  x: 1,\n  y\n}\n", "- 1\n-\n"),
+    ] {
+        check(doc, &[(".a.y as $x | [$x]", "-\n"), ("[.a[]] + []", all)])?;
+    }
+    Ok(())
+}
+
+/// A long array of nodes is read against the whole document first, which must count every
+/// spelling a node's own lines would: a `True` and an empty item after a hundred plain items.
+#[test]
+fn test_a_long_copy_keeps_a_spelling_the_document_holds_once_5429() -> Result<()> {
+    let doc: String = (0..100).map(|i| format!("- {i}\n")).collect::<String>() + "- True\n-\n- x\n";
+    for filter in [". as $r | [$r[]]", "[.[]] + []"] {
+        let (stdout, code) = run_yq_stdin(filter, &doc, &[])?;
+        assert_eq!(code, 0, "`{filter}`");
+        assert!(
+            stdout.ends_with("- 99\n- True\n-\n- x\n"),
+            "`{filter}`: {stdout}"
+        );
+    }
+    Ok(())
+}
+
+/// A `- # comment` above a block mapping item stays on the dash's line, as yq prints it, when the
+/// item is copied through a variable (the tree of an item with nothing else to say is collapsed,
+/// and the comment needs its first member).
+#[test]
+fn test_a_dash_comment_stays_on_the_dash_through_a_copy_5429() -> Result<()> {
+    check(
+        "a:\n  - # on dash\n    b: 1\n",
+        &[
+            (".a[0] as $x | [$x]", "- # on dash\n  b: 1\n"),
+            ("[.a[]] + []", "- # on dash\n  b: 1\n"),
+        ],
+    )
+}
+
 /// ADR-0030 P2 point 7: yq keeps a node's presentation through arithmetic whose result is a copy of
 /// the left operand, and clears it for `tostring` and `length`.
 #[test]

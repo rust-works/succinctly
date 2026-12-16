@@ -6896,31 +6896,46 @@ impl<V: DocumentValue> LazySeq<V> {
     #[cold]
     #[inline(never)]
     fn materialize_atomic_stamped<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
-        let refs: Option<Vec<Option<SrcRef>>> = if self.instructions.is_none()
-            && self.pending.is_empty()
-        {
-            match &self.source {
-                LazySource::Cursors { cursors, next, .. } => {
-                    Some(cursors[*next..].iter().map(stamp_cursor).collect())
+        let refs: Option<Vec<Option<SrcRef>>> =
+            if self.instructions.is_none() && self.pending.is_empty() {
+                match &self.source {
+                    LazySource::Cursors { cursors, next, .. } => {
+                        let cursors = &cursors[*next..];
+                        if plain_document(cursors.len(), cursors.first()) {
+                            return self.materialize_atomic_plain::<S>();
+                        }
+                        Some(cursors.iter().map(stamp_cursor).collect())
+                    }
+                    LazySource::Mixed(elems) => {
+                        let elems = elems.as_slice();
+                        if plain_document(elems.len(), first_cursor(elems)) {
+                            return self.materialize_atomic_plain::<S>();
+                        }
+                        Some(elems.iter().map(stamp_elem).collect())
+                    }
+                    _ => None,
                 }
-                LazySource::Mixed(elems) => Some(elems.as_slice().iter().map(stamp_elem).collect()),
-                _ => None,
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         match refs {
             Some(refs) => self
                 .materialize_atomic_plain::<S>()
                 .map(|value| with_elem_sources(value, refs)),
             None => {
                 let items = self.drain_atomic()?;
-                let refs = items.iter().map(stamp_elem).collect();
                 let mut out = vec_with_capacity(items.len());
                 for item in &items {
                     out.push(lazy_elem_to_owned::<_, S>(item).map_err(Control::Error)?);
                 }
-                Ok(with_elem_sources(OwnedValue::array_from(out), refs))
+                let value = OwnedValue::array_from(out);
+                if plain_document(items.len(), first_cursor(&items)) {
+                    return Ok(value);
+                }
+                Ok(with_elem_sources(
+                    value,
+                    items.iter().map(stamp_elem).collect(),
+                ))
             }
         }
     }
@@ -6986,6 +7001,28 @@ impl<V: DocumentValue> LazySeq<V> {
         }
         Ok(OwnedValue::array_from(out))
     }
+}
+
+/// How many elements an array may have before [`plain_document`] asks the whole document first.
+/// Below it each element's own lines are read, which a small copy out of a large document wants;
+/// above it one reading of the document, kept on its index, spares a plain one every per-element
+/// query.
+const PER_NODE_PRESENTATION_MAX: usize = 64;
+
+/// Whether an array of `len` elements whose first document node is `first` comes from a document
+/// with no presentation anywhere (ADR-0030 P2, #5429), so that no element is stamped and no table
+/// of handles is built. Only asked of an array longer than [`PER_NODE_PRESENTATION_MAX`].
+fn plain_document<C: DocumentCursor>(len: usize, first: Option<&C>) -> bool {
+    len > PER_NODE_PRESENTATION_MAX
+        && first.is_some_and(|cursor| !cursor.document_may_hold_presentation())
+}
+
+/// The first element of `elems` that is a document node.
+fn first_cursor<V: DocumentValue>(elems: &[LazyElem<V>]) -> Option<&V::Cursor> {
+    elems.iter().find_map(|elem| match elem {
+        LazyElem::Cursor(cursor) => Some(cursor),
+        LazyElem::Owned(_) => None,
+    })
 }
 
 /// The handle of the document node `cursor` stands on, under the open presentation gate

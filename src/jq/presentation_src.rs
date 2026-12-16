@@ -25,7 +25,7 @@ use super::value::SrcRef;
 
 /// Whether `text` may spell presentation that a copied node carries and its value does not.
 ///
-/// That is a mark byte: a comment (`#`), quoting (`'`, `"`), a flow collection (`[`, `{`), a block
+/// That is a mark byte: a comment (`#`), quoting (`'`, `"`), a flow collection (`[`, `{`, `]`, `}`), a block
 /// scalar (`|`, `>`), an anchor or alias (`&`, `*`), a tag (`!`), an explicit key or a directive
 /// (`?`, `%`), a merge key (`<`), a document marker (`--`); a spelling the value does not keep
 /// (`~`, an `N` before `u` for `Null`/`NULL`, a `T` before `r` and an `F` before `a` for
@@ -89,6 +89,8 @@ fn is_mark(b: u8, next: u8) -> bool {
         | (b == b'"')
         | (b == b'[')
         | (b == b'{')
+        | (b == b']')
+        | (b == b'}')
         | (b == b'|')
         | (b == b'>')
         | (b == b'&')
@@ -312,6 +314,8 @@ mod tests {
             b"a: \"x\"",
             b"a: [1]",
             b"a: {b: 1}",
+            b"y: }",
+            b"1]",
             b"a: |\n  x\n",
             b"a: >\n  x\n",
             b"a: &x 1",
