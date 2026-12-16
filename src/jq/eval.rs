@@ -5792,7 +5792,7 @@ pub mod alias_identity {
                             push(Expr::Index { idx, key: None }, Some(item.clone()));
                         }
                     }
-                    (Expr::Iterate, None | Some(OwnedValue::Null)) => return None,
+                    (Expr::Iterate, None | Some(OwnedValue::Null | OwnedValue::SpelledScalar(crate::jq::ScalarKind::Null, _))) => return None,
                     // Nothing to iterate on a scalar.
                     (Expr::Iterate, Some(_)) => {}
                     (_, node) => {
@@ -15591,7 +15591,7 @@ fn owned_scalar_lookup_swallowed<S: EvalSemantics>(
 /// gate above and the document walks' owned arm (`swallowed_path_leaf`), so the two
 /// cannot disagree about it (#4227).
 pub(crate) fn is_owned_lookup_scalar(value: &OwnedValue) -> bool {
-    is_owned_scalar(value) && !matches!(value, OwnedValue::Null)
+    is_owned_scalar(value) && !value.is_null()
 }
 
 /// Whether an owned `value` has no members to list, so a swallowed `.[]` over it
@@ -18104,6 +18104,7 @@ pub(crate) fn classify_limit_n<S: EvalSemantics>(n_value: OwnedValue) -> LimitN 
         OwnedValue::Int(_)
         | OwnedValue::NumberLiteral(NumberRepr::Int(_), _)
         | OwnedValue::Null
+        | OwnedValue::SpelledScalar(ScalarKind::Null, _)
         | OwnedValue::Bool(_) => LimitN::Unlimited,
         // `$n == 0.0` (including `-0.0`, which compares equal to `0.0`
         // under IEEE 754) takes the `$n == 0` branch; NaN satisfies neither
@@ -18187,7 +18188,7 @@ pub(crate) fn classify_nth_n<S: EvalSemantics>(n_owned: OwnedValue) -> Result<us
         // number, so they take that branch; a string, array or object sorts above, so the guard
         // passes and `limit($n + 1; g)` raises on the addition (#5309), as `classify_limit_n`'s
         // `-1` does for `limit`.
-        OwnedValue::Null | OwnedValue::Bool(_) => {
+        OwnedValue::Null | OwnedValue::Bool(_) | OwnedValue::SpelledScalar(..) => {
             Err(EvalError::new("nth doesn't support negative indices"))
         }
         other => Err(EvalError::binary_op(
@@ -21252,7 +21253,7 @@ pub(crate) fn eval_owned_map_projection<S: EvalSemantics>(
         let mut at = item;
         for step in steps {
             at = match (step, at) {
-                (_, OwnedValue::Null) => NULL_VALUE,
+                (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => NULL_VALUE,
                 (StepKey::Field(name), OwnedValue::Object(map)) => {
                     map.get(name.as_ref()).unwrap_or(NULL_VALUE)
                 }
@@ -21433,7 +21434,7 @@ fn owned_static_read<'v>(path: &[&Expr], input: &'v OwnedValue) -> Option<&'v Ow
     let mut at = input;
     for stage in path {
         at = match (static_step(stage)?, at) {
-            (_, OwnedValue::Null) => NULL_VALUE,
+            (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => NULL_VALUE,
             (StepKey::Field(name), OwnedValue::Object(map)) => {
                 map.get(name.as_ref()).unwrap_or(NULL_VALUE)
             }
@@ -23123,7 +23124,7 @@ fn fixed_path_del_shape(expr: &Expr, input: &OwnedValue) -> Option<FixedPathDel>
         // and no path remains.
         Expr::Optional(inner)
             if matches!(unwrap_paren(inner), Expr::Field(_))
-                && !matches!(input, OwnedValue::Null | OwnedValue::Object(_)) =>
+                && !(input.is_null() || matches!(input, OwnedValue::Object(_))) =>
         {
             Some(FixedPathDel::Input)
         }
@@ -28325,7 +28326,7 @@ fn owned_assign_step<S: EvalSemantics>(
             // `x` too, so the state takes the operand's own handle. A fold that adds or defaults
             // its loop element onto a `null` start thereby keeps the element (`add` is
             // `reduce .[] as $x (null; . + $x)`), where the evaluator route rebuilds it.
-            OwnedAssignRhs::Combine(ArithOp::Add, right) if matches!(state, OwnedValue::Null) => {
+            OwnedAssignRhs::Combine(ArithOp::Add, right) if state.is_null() => {
                 *state = right;
                 Some(Ok(()))
             }
@@ -29054,7 +29055,7 @@ fn owned_state_length_direct<S: EvalSemantics>(
         _ => return None,
     };
     let count = |value: &OwnedValue| match value {
-        OwnedValue::Null => Some(OwnedValue::Int(0)),
+        OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _) => Some(OwnedValue::Int(0)),
         other => eval_owned_count_door::<S>(length, other),
     };
     let borrowed = reads.iter().try_fold(state, |at, read| {
@@ -29172,7 +29173,7 @@ fn owned_assign_step_child<'v>(
         (StepKey::Field(name), OwnedValue::Object(map)) => {
             Some(map.get(name.as_ref()).unwrap_or(&OwnedValue::Null))
         }
-        (StepKey::Field(_) | StepKey::Index(0), OwnedValue::Null) => Some(&OwnedValue::Null),
+        (StepKey::Field(_) | StepKey::Index(0), OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => Some(&OwnedValue::Null),
         (StepKey::Index(idx), OwnedValue::Array(items)) => {
             let idx = usize::try_from(*idx).ok()?;
             (idx <= items.len()).then(|| items.get(idx).unwrap_or(&OwnedValue::Null))
@@ -31584,7 +31585,7 @@ fn merge_existing_at_depth(
             // `n`: only write if the existing value is already null. `?`
             // never blocks here — it only blocks brand-new positions, and
             // `existing` is already known to be present.
-            if flags.only_new && !matches!(existing, OwnedValue::Null) {
+            if flags.only_new && !existing.is_null() {
                 existing
             } else if flags.only_existing {
                 merge_leaf(existing, only_existing_shell(incoming, flags, depth), flags)
@@ -31677,7 +31678,7 @@ fn merge_object_fields(
                 left.has_copied_merge() && right.has_copied_merge()
             }
             (Some(existing), Some(incoming)) => {
-                if flags.only_new && !matches!(existing, OwnedValue::Null) {
+                if flags.only_new && !existing.is_null() {
                     left.has_copied_merge()
                 } else if flags.only_existing
                     && (matches!(incoming, OwnedValue::Object(_))
@@ -35126,7 +35127,7 @@ fn in_verdict<S: EvalSemantics>(
         // type -- matches `builtin_has`'s own `(StandardJson::Null, _)`
         // short-circuit (#908 review; confirmed against jq 1.7.1:
         // `"a" | in(null)` is `false`, not an error).
-        (_, OwnedValue::Null) => Some(false),
+        (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => Some(false),
         // Real yq never raises a type-mismatch error here either --
         // see `builtin_has`'s matching arm (#917) for the
         // real-yq-verified rationale. jq keeps erroring.
@@ -36516,6 +36517,9 @@ pub(crate) fn yq_extremum_index<T: core::borrow::Borrow<OwnedValue>>(
     let mut best = 0;
     for (at, element) in items.iter().enumerate().skip(1) {
         let (pick, element) = (items[best].borrow(), element.borrow());
+        // ADR-0028: a spelled null takes part as a null; the winner keeps its spelling.
+        let (pick, element) = (pick.canonical(), element.canonical());
+        let (pick, element): (&OwnedValue, &OwnedValue) = (&pick, &element);
         match (pick, element) {
             (_, OwnedValue::Array(_)) => {
                 return Err(EvalError::new("arrays not yet supported for comparison"))
@@ -142924,7 +142928,7 @@ fn validate_transpose_array_rows<S: EvalSemantics>(
                 width = width.max(cells.len());
                 held = held.saturating_add(cells.len());
             }
-            OwnedValue::Null => {}
+            OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _) => {}
             other => {
                 return Err(EvalError::cannot_index(
                     other.type_name(),

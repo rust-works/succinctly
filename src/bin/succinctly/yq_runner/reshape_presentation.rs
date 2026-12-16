@@ -2710,7 +2710,7 @@ fn trace_at_depth(
                     // #6674: an item that passes is kept as it is, with its own tree; one that
                     // fails is dropped. A test with no single answer is the plain route's.
                     let keep = evaluated(cond, item)?;
-                    if matches!(keep, OwnedValue::Null | OwnedValue::Bool(false)) {
+                    if !keep.is_truthy() {
                         first_dropped |= i == 0;
                         continue;
                     }
@@ -2814,7 +2814,7 @@ fn trace_at_depth(
                 loaded
             };
             let targets = collect_write_targets(expr, Some(value))?;
-            let base = if matches!(value, OwnedValue::Null) {
+            let base = if value.is_null() {
                 // A null input has no mapping to write into: the write makes one.
                 empty_object()
             } else {
@@ -3439,7 +3439,7 @@ fn merge_tree(
     // #7070: a null right operand (`.a + null`, `.a + .absent`, `.a * null`) leaves the left node as it
     // is, and yq answers that node itself, so it keeps its flow style and comments (`['dog']`, not a
     // block sequence). A scalar has no collection style to lose, and is the plain case below.
-    if matches!(rv, OwnedValue::Null)
+    if rv.is_null()
         && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
         && result == lv
     {

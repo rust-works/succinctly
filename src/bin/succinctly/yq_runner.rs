@@ -7887,7 +7887,7 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
     };
     match step {
         PathStep::Key(k) => {
-            if matches!(node, OwnedValue::Null) {
+            if node.is_null() {
                 *node = OwnedValue::Object(IndexMap::new().into());
             }
             let OwnedValue::Object(fields) = node else {
@@ -7899,7 +7899,7 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
             set_owned_at(fields.get_mut(k.as_str())?, rest, new)
         }
         PathStep::Index(i) => {
-            if matches!(node, OwnedValue::Null) {
+            if node.is_null() {
                 *node = OwnedValue::Array(Vec::new().into());
             }
             let OwnedValue::Array(items) = node else {
@@ -7923,7 +7923,7 @@ fn set_owned_at(node: &mut OwnedValue, path: &[PathStep], new: OwnedValue) -> Op
 fn del_owned_at(node: &mut OwnedValue, path: &[PathStep]) -> Option<()> {
     let (step, rest) = path.split_first()?;
     match (node, step) {
-        (OwnedValue::Null, _) => Some(()),
+        (OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _), _) => Some(()),
         (OwnedValue::Object(fields), PathStep::Key(k)) if rest.is_empty() => {
             fields.shift_remove(k.as_str());
             Some(())
@@ -8104,7 +8104,7 @@ fn reconcile_presentation_at_depth(
                     let carried = pristine_keys
                         .get(k)
                         .filter(|_| !fresh_write && !recreated)
-                        .and_then(|meta| meta.carried_over(matches!(r_v, OwnedValue::Null), true));
+                        .and_then(|meta| meta.carried_over(r_v.is_null(), true));
                     if let Some(meta) = carried {
                         key_comments.insert(k.to_owned(), meta);
                     }
@@ -14512,7 +14512,7 @@ fn path_through_slices(
                 }
             };
             let bound = |name: &str| match bounds.get(name) {
-                Some(OwnedValue::Null) => Some(None),
+                Some(OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _)) => Some(None),
                 Some(v) => int(v).map(Some),
                 None => None,
             };
@@ -22283,7 +22283,7 @@ fn replay_seq_reshape_stage(stage: &Expr, val: OwnedValue, tree: CommentTree) ->
             let [cond_val] = cond_vals.as_slice() else {
                 return SeqReshapeStep::Decline;
             };
-            if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
+            if !cond_val.is_truthy() {
                 SeqReshapeStep::FilteredOut
             } else {
                 SeqReshapeStep::Next((val, tree))
@@ -22369,7 +22369,7 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
                 }
                 None => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
             },
-            OwnedValue::Null => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
+            OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _) => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
             _ => SeqReshapeStep::Decline,
         }
     }
@@ -22389,7 +22389,7 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
                     None => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
                 }
             }
-            OwnedValue::Null => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
+            OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _) => SeqReshapeStep::Next((OwnedValue::Null, CommentTree::empty())),
             _ => SeqReshapeStep::Decline,
         }
     }
@@ -22407,7 +22407,7 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
             let [cond_val] = cond_vals.as_slice() else {
                 return SeqReshapeStep::Decline;
             };
-            if matches!(cond_val, OwnedValue::Null | OwnedValue::Bool(false)) {
+            if !cond_val.is_truthy() {
                 SeqReshapeStep::FilteredOut
             } else {
                 SeqReshapeStep::Next((val, tree))
@@ -25792,7 +25792,7 @@ fn write_result<W: Write>(
         // so the header's own line break already ends it. Guard both arms on empty `body` and
         // `trailing` so `-i --unwrapScalar=false` over `# h\n!!null\n# c` / `# h\n&a\n# c` keeps
         // its final line break.
-        let empty_unwrapped_scalar = ((matches!(value, OwnedValue::Null)
+        let empty_unwrapped_scalar = ((value.is_null()
             && comments.meta().spelling() == Some(""))
             || matches!(value, OwnedValue::String(s) if s.is_empty()))
             && body.is_empty()
@@ -29880,7 +29880,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             // `null`. The list is not evaluated first, as it is for the shapes above: the filter
             // would run twice, and a `system` or `debug` in it act twice, for an answer the plain
             // route gives in any case, an error included.
-            if matches!(all_docs.as_slice(), [(OwnedValue::Null, ..)]) {
+            if matches!(all_docs.as_slice(), [(OwnedValue::Null | OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _), ..)]) {
                 eval_all_per_document = true;
             } else {
                 let reported = sink.report_count();
