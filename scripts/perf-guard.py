@@ -433,6 +433,13 @@ QUERIES = [
     # 39.6M for the commit before #7743). A `--jsonargs` word takes the same route and cannot be a
     # row here: a word comes after the program, where a row has only its files.
     ("argjson_objects", "none", "-", "jq", "$v | length"),
+    # #8972: selective yq `=` creating a new field on a subset of records. No row above runs a
+    # yq-mode plain assignment (`=`), so #8466's Pass-2 LHS re-read (which gated on
+    # `needs_path_prepass`, cloning and re-evaluating the whole LHS even when `select(.active)` is
+    # disjoint from the created `.y`) passed the guard at +0.0% while costing +10-17% on this
+    # shape. Reuses the synthetic `records-doc` fixture (`4,500` records, ~290 KB, 1 rep) with
+    # `-o json -I 0` so output formatting does not dilute the evaluator's write/reread work.
+    ("doc_yq_assign_select", "records-doc", "290kb", "yq", "(.users[] | select(.active)).y = 1"),
 ]
 
 # Per-query extra CLI flags, inserted between the mode (`jq`/`yq`) and the
@@ -476,6 +483,8 @@ QUERY_FLAGS = {
     "fold_bound_getpath": ["-n"],
     # #7881: the value under test is the flag's own argument.
     "argjson_objects": ["-n", "--argjson", "v", ARGJSON_OBJECTS_TEXT],
+    # #8972: compact JSON output so formatting does not dilute the selective `=` write cost.
+    "doc_yq_assign_select": ["-o", "json", "-I", "0"],
 }
 
 # Rows whose fixture is the base `users`/2mb document's records, one compact
