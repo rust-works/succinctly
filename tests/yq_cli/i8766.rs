@@ -50,12 +50,13 @@ fn nav_then_write_or_reshape_reads_back_whole_8766() -> Result<()> {
     let updated_obj = format!(r#"{{"x":{updated}}}"#);
     let updated_p = r#"{"q":2,"r":3,"z":3,"p":99}"#;
 
-    let cases: [(&str, &str); 25] = [
+    let cases: [(&str, &str); 26] = [
         (".a[0] | .z = 9", updated),
         (".a[0] | .z |= 9", updated),
         (".a[0] | del(.z)", deleted),
         (".a[0] | sort_keys(.)", unchanged),
-        (r#".a[0] | pick(["z", "<<"])"#, picked),
+        (r#"(.a[0] | map_values(.)) | pick(["z", "<<"])"#, picked),
+        (r#".a[0] | pick(keys)"#, unchanged),
         (".a[0] | with(.z; . = 9)", updated),
         (r#".a[0] | omit(["z"])"#, deleted),
         (".a[0] | map_values(.)", unchanged),
@@ -105,9 +106,14 @@ fn nav_then_write_or_reshape_reads_back_whole_8766() -> Result<()> {
         assert_eq!(yq(&out, ".", JSON)?.trim_end(), r#"{"r":3,"z":3}"#);
     }
 
-    // `pick(["p", "z"])` matches pinned yq v4.53.3 (`{"z":3}`).
+    // `pick(["p", "z"])` and `pick(["z", "<<"])` match pinned yq v4.53.3 (`{"z":3}`): plain
+    // `<<: *mid` is tagged `!!merge`, not `!!str`, so `"<<"` does not match it (#8262).
     assert_eq!(
         yq(CHAIN, r#".a[0] | pick(["p", "z"])"#, JSON)?.trim_end(),
+        r#"{"z":3}"#
+    );
+    assert_eq!(
+        yq(CHAIN, r#".a[0] | pick(["z", "<<"])"#, JSON)?.trim_end(),
         r#"{"z":3}"#
     );
     Ok(())

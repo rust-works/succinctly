@@ -539,8 +539,8 @@ use super::expr::{
     Expr, FormatType, FuncDefBound, FuncDefData, Libm1, Libm2, Libm3, Literal, LoadKind,
     LuaOptions, MergeFlags, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Origin, Param, Pattern,
     PatternEntry, PipeStages, PureArgRoute, SharedArg, SliceBoundKey, StageClass, StringPart,
-    TailPlan, TextCodec, Tracked, XmlOptions, YqAsWithOuter, YqBindSlot, YqBindStep, YqOuterDoc,
-    YqOutputEncoder,
+    TailPlan, TextCodec, Tracked, XmlOptions, YqAsWithOuter, YqBindSlot, YqBindStep,
+    YqConstructedNodes, YqOuterDoc, YqOutputEncoder,
 };
 use super::value::FieldMap;
 use super::value::{
@@ -6888,27 +6888,39 @@ pub mod alias_identity {
 pub mod int_mapping_keys {
     use alloc::rc::Rc;
     use alloc::string::{String, ToString};
+    use alloc::vec;
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
     use indexmap::IndexMap;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use super::alias_identity;
     use super::{
         arith_combine, get_value_at_path, literal_to_owned, push_path_components, unwrap_paren,
         unwrap_path_component, vec_with_capacity, ArithOp, AssignOp, Builtin, Expr, NumberRepr,
-        ObjectKey, OwnedValue, RemovalOp, YqSemantics,
+        ObjectKey, OwnedValue, RemovalOp, YqMatchNode, YqScalarNode, YqSemantics,
     };
+
+    /// Ordered `(display_key, YqMatchNode)` list for one YAML mapping (#8262).
+    pub type MapKeyNodeList = Vec<(String, YqMatchNode<'static>)>;
+    /// Mapping paths paired with their [`MapKeyNodeList`] (#8262).
+    pub type MapKeyNodeEntries = Vec<(Vec<OwnedValue>, MapKeyNodeList)>;
 
     #[derive(Clone, Default)]
     pub(super) struct IntKeyTable {
         entries: Vec<Vec<OwnedValue>>,
         by_path: HashSet<Vec<u8>>,
+        key_nodes: MapKeyNodeEntries,
+        key_nodes_by_path: HashMap<Vec<u8>, usize>,
         owner_node_id: Option<usize>,
     }
 
     impl IntKeyTable {
-        fn from_entries(entries: Vec<Vec<OwnedValue>>, owner_node_id: Option<usize>) -> Self {
+        fn from_parts(
+            entries: Vec<Vec<OwnedValue>>,
+            key_nodes: MapKeyNodeEntries,
+            owner_node_id: Option<usize>,
+        ) -> Self {
             let mut by_path = HashSet::with_capacity(entries.len());
             let mut deduped = vec_with_capacity(entries.len());
             for entry in entries {
@@ -6918,11 +6930,33 @@ pub mod int_mapping_keys {
                     }
                 }
             }
+            let mut kn_by_path = HashMap::with_capacity(key_nodes.len());
+            let mut kn_deduped: MapKeyNodeEntries = vec_with_capacity(key_nodes.len());
+            for (path, list) in key_nodes {
+                if list.is_empty() {
+                    continue;
+                }
+                if let Some(key) = alias_identity::position_key(&path) {
+                    if let Some(&existing) = kn_by_path.get(&key) {
+                        kn_deduped[existing].1 = list;
+                    } else {
+                        let idx = kn_deduped.len();
+                        kn_by_path.insert(key, idx);
+                        kn_deduped.push((path, list));
+                    }
+                }
+            }
             Self {
                 entries: deduped,
                 by_path,
+                key_nodes: kn_deduped,
+                key_nodes_by_path: kn_by_path,
                 owner_node_id,
             }
+        }
+
+        fn from_entries(entries: Vec<Vec<OwnedValue>>, owner_node_id: Option<usize>) -> Self {
+            Self::from_parts(entries, Vec::new(), owner_node_id)
         }
 
         fn insert(&mut self, entry: Vec<OwnedValue>) {
@@ -6930,6 +6964,33 @@ pub mod int_mapping_keys {
                 if self.by_path.insert(key) {
                     self.entries.push(entry);
                 }
+            }
+        }
+
+        fn set_key_nodes(&mut self, path: Vec<OwnedValue>, list: MapKeyNodeList) {
+            let Some(key) = alias_identity::position_key(&path) else {
+                return;
+            };
+            if list.is_empty() {
+                if self.key_nodes_by_path.contains_key(&key) {
+                    let kept: MapKeyNodeEntries = self
+                        .key_nodes
+                        .iter()
+                        .filter(|(p, _)| p.as_slice() != path.as_slice())
+                        .cloned()
+                        .collect();
+                    let entries = core::mem::take(&mut self.entries);
+                    let owner = self.owner_node_id;
+                    *self = Self::from_parts(entries, kept, owner);
+                }
+                return;
+            }
+            if let Some(&idx) = self.key_nodes_by_path.get(&key) {
+                self.key_nodes[idx].1 = list;
+            } else {
+                let idx = self.key_nodes.len();
+                self.key_nodes_by_path.insert(key, idx);
+                self.key_nodes.push((path, list));
             }
         }
 
@@ -6946,36 +7007,64 @@ pub mod int_mapping_keys {
                 .entries
                 .iter()
                 .any(|entry| entry.len() > prefix.len() && entry[..prefix.len()] == prefix[..]);
-            if had_under {
+            let had_kn_under = self
+                .key_nodes
+                .iter()
+                .any(|(path, _)| path.len() >= prefix.len() && path[..prefix.len()] == prefix[..]);
+            if had_under || had_kn_under {
                 let owner = self.owner_node_id;
-                let kept: Vec<Vec<OwnedValue>> = self
-                    .entries
-                    .iter()
-                    .filter(|entry| {
-                        entry.len() <= prefix.len() || entry[..prefix.len()] != prefix[..]
-                    })
-                    .cloned()
-                    .collect();
-                *self = Self::from_entries(kept, owner);
+                let kept: Vec<Vec<OwnedValue>> = if had_under {
+                    self.entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.len() <= prefix.len() || entry[..prefix.len()] != prefix[..]
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    core::mem::take(&mut self.entries)
+                };
+                let kept_kn: MapKeyNodeEntries = if had_kn_under {
+                    self.key_nodes
+                        .iter()
+                        .filter(|(path, _)| {
+                            path.len() < prefix.len() || path[..prefix.len()] != prefix[..]
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    core::mem::take(&mut self.key_nodes)
+                };
+                *self = Self::from_parts(kept, kept_kn, owner);
             }
         }
     }
 
     const STATE_NONE: u8 = 0;
-    const STATE_EMPTY: u8 = 1;
-    const STATE_NONEMPTY: u8 = 2;
+    const STATE_SCOPE: u8 = 1;
+    const STATE_INT_ENTRIES: u8 = 2;
+    const STATE_KEY_NODES: u8 = 4;
 
     thread_local! {
         static TABLE: RefCell<Option<Rc<IntKeyTable>>> = const { RefCell::new(None) };
         static STATE: Cell<u8> = const { Cell::new(STATE_NONE) };
+        static EVAL_ALL_KEY_NODES: RefCell<Vec<Snapshot>> = const { RefCell::new(Vec::new()) };
     }
 
     #[inline(always)]
     fn state_of(table: &Option<Rc<IntKeyTable>>) -> u8 {
         match table {
             None => STATE_NONE,
-            Some(t) if t.entries.is_empty() => STATE_EMPTY,
-            Some(_) => STATE_NONEMPTY,
+            Some(t) => {
+                let mut mask = STATE_SCOPE;
+                if !t.entries.is_empty() {
+                    mask |= STATE_INT_ENTRIES;
+                }
+                if !t.key_nodes.is_empty() {
+                    mask |= STATE_KEY_NODES;
+                }
+                mask
+            }
         }
     }
 
@@ -6988,7 +7077,19 @@ pub mod int_mapping_keys {
     /// Whether the currently installed table holds at least one int-keyed mapping entry.
     #[inline(always)]
     pub(crate) fn has_entries() -> bool {
-        STATE.with(Cell::get) == STATE_NONEMPTY
+        (STATE.with(Cell::get) & STATE_INT_ENTRIES) != 0
+    }
+
+    /// Whether the currently installed table holds at least one mapping key-node list (#8262).
+    #[inline(always)]
+    pub(crate) fn has_key_nodes() -> bool {
+        (STATE.with(Cell::get) & STATE_KEY_NODES) != 0
+    }
+
+    /// Whether the currently installed table holds either int-key entries or key-node lists.
+    #[inline(always)]
+    pub(crate) fn has_any_entries() -> bool {
+        (STATE.with(Cell::get) & (STATE_INT_ENTRIES | STATE_KEY_NODES)) != 0
     }
 
     /// Whether the currently installed scope already tracks the document cursor at `node_id`.
@@ -7033,11 +7134,93 @@ pub mod int_mapping_keys {
 
     /// Install `entries` tagged with `owner_node_id` for the duration of the returned [`Guard`].
     pub fn enter_for_node(entries: Vec<Vec<OwnedValue>>, owner_node_id: Option<usize>) -> Guard {
-        let next = Some(Rc::new(IntKeyTable::from_entries(entries, owner_node_id)));
+        enter_for_node_with_key_nodes(entries, Vec::new(), owner_node_id)
+    }
+
+    /// Install both int-key `entries` and mapping `key_nodes` tagged with `owner_node_id` (#8262).
+    pub fn enter_for_node_with_key_nodes(
+        entries: Vec<Vec<OwnedValue>>,
+        key_nodes: MapKeyNodeEntries,
+        owner_node_id: Option<usize>,
+    ) -> Guard {
+        let next = Some(Rc::new(IntKeyTable::from_parts(
+            entries,
+            key_nodes,
+            owner_node_id,
+        )));
         let next_state = state_of(&next);
         let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
         STATE.with(|s| s.set(next_state));
         Guard(prev)
+    }
+
+    /// Build a [`Snapshot`] holding only `key_nodes` (for per-document `--eval-all` items, #8262).
+    #[cold]
+    #[inline(never)]
+    pub fn snapshot_from_key_nodes(key_nodes: MapKeyNodeEntries) -> Snapshot {
+        Snapshot(Some(Rc::new(IntKeyTable::from_parts(
+            Vec::new(),
+            key_nodes,
+            None,
+        ))))
+    }
+
+    /// RAII guard restoring per-document `--eval-all` key-node snapshots on drop (#8262).
+    #[must_use]
+    pub struct EvalAllKeyNodesGuard(Vec<Snapshot>);
+
+    impl Drop for EvalAllKeyNodesGuard {
+        fn drop(&mut self) {
+            let prev = core::mem::take(&mut self.0);
+            EVAL_ALL_KEY_NODES.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+
+    /// Install per-document key-node snapshots for an `--eval-all` run (#8262).
+    #[cold]
+    #[inline(never)]
+    pub fn enter_eval_all_doc_key_nodes(snaps: Vec<Snapshot>) -> EvalAllKeyNodesGuard {
+        let prev =
+            EVAL_ALL_KEY_NODES.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), snaps));
+        EvalAllKeyNodesGuard(prev)
+    }
+
+    /// Read the per-document key-node snapshot at `index`, if installed for `--eval-all` (#8262).
+    pub(crate) fn eval_all_doc_key_node(index: usize) -> Option<Snapshot> {
+        EVAL_ALL_KEY_NODES.with(|cell| cell.borrow().get(index).cloned())
+    }
+
+    /// Look up the recorded mapping key-node list at the current root (`[]`), if any (#8262).
+    #[inline(always)]
+    pub(crate) fn root_key_nodes() -> Option<MapKeyNodeList> {
+        if !has_key_nodes() {
+            return None;
+        }
+        root_key_nodes_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn root_key_nodes_slow() -> Option<MapKeyNodeList> {
+        TABLE.with(|t| {
+            let borrow = t.borrow();
+            let table = borrow.as_ref()?;
+            let &idx = table.key_nodes_by_path.get(&[][..])?;
+            Some(table.key_nodes[idx].1.clone())
+        })
+    }
+
+    /// Replace the recorded key-node list at the current root (`[]`) after `omit`/`pick` (#8262).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn replace_root_key_nodes(next_list: MapKeyNodeList) {
+        if !has_scope() {
+            return;
+        }
+        mutate_table(|table| {
+            table.set_key_nodes(Vec::new(), next_list);
+            table.owner_node_id = None;
+        });
     }
 
     /// Whether `stage` keeps or mutates the current document at its own root coordinates, so the
@@ -7054,6 +7237,8 @@ pub mod int_mapping_keys {
                 | Builtin::Del(_)
                 | Builtin::DelPaths(_)
                 | Builtin::SetPath(_, _)
+                | Builtin::Omit(_)
+                | Builtin::Pick(_)
                 | Builtin::Debug
                 | Builtin::DebugMsg(_),
             ) => true,
@@ -7079,7 +7264,7 @@ pub mod int_mapping_keys {
     /// transition relative to the pre-stage table even while a nested pipe stage holds inner
     /// guards on the stack or union branches fan out into distinct context items (#8726).
     #[derive(Clone)]
-    pub(crate) struct Snapshot(Option<Rc<IntKeyTable>>);
+    pub struct Snapshot(Option<Rc<IntKeyTable>>);
 
     /// Capture an `O(1)` [`Snapshot`] of the currently installed `int_mapping_keys` table.
     #[inline(always)]
@@ -7115,8 +7300,8 @@ pub mod int_mapping_keys {
         step: &OwnedValue,
     ) -> Guard {
         let need = prefix.len() + 1;
-        let shift_from = |table: &IntKeyTable| -> Vec<Vec<OwnedValue>> {
-            table
+        let shift_from = |table: &IntKeyTable| -> (Vec<Vec<OwnedValue>>, MapKeyNodeEntries) {
+            let entries = table
                 .entries
                 .iter()
                 .filter(|entry| {
@@ -7125,16 +7310,32 @@ pub mod int_mapping_keys {
                         && &entry[prefix.len()] == step
                 })
                 .map(|entry| entry[need..].to_vec())
-                .collect()
+                .collect();
+            let key_nodes = table
+                .key_nodes
+                .iter()
+                .filter(|(path, _)| {
+                    path.len() >= need
+                        && path[..prefix.len()] == prefix[..]
+                        && &path[prefix.len()] == step
+                })
+                .map(|(path, list)| (path[need..].to_vec(), list.clone()))
+                .collect();
+            (entries, key_nodes)
         };
-        let shifted = if let Some(Snapshot(src)) = snap {
-            src.as_deref().map_or_else(Vec::new, shift_from)
-        } else if has_entries() {
-            TABLE.with(|t| t.borrow().as_deref().map_or_else(Vec::new, shift_from))
+        let (shifted, shifted_kn) = if let Some(Snapshot(src)) = snap {
+            src.as_deref()
+                .map_or_else(|| (Vec::new(), Vec::new()), shift_from)
+        } else if has_any_entries() {
+            TABLE.with(|t| {
+                t.borrow()
+                    .as_deref()
+                    .map_or_else(|| (Vec::new(), Vec::new()), shift_from)
+            })
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        enter(shifted)
+        enter_for_node_with_key_nodes(shifted, shifted_kn, None)
     }
 
     /// Shift all entries under `prefix` + `step` down to root (for `map`, `map_values`, `.[]`,
@@ -7531,6 +7732,182 @@ pub mod int_mapping_keys {
         }
     }
 
+    /// Shift `src_key_nodes` under a static path `src` down to `prefix` (#8262).
+    fn shift_key_nodes_under(
+        src_key_nodes: &[(Vec<OwnedValue>, MapKeyNodeList)],
+        src: &[OwnedValue],
+        prefix: &[OwnedValue],
+        out: &mut MapKeyNodeEntries,
+    ) {
+        for (path, list) in src_key_nodes {
+            if path.len() >= src.len() && path[..src.len()] == src[..] {
+                let mut moved = vec_with_capacity(prefix.len() + path.len() - src.len());
+                moved.extend_from_slice(prefix);
+                moved.extend_from_slice(&path[src.len()..]);
+                out.push((moved, list.clone()));
+            }
+        }
+    }
+
+    /// Collect mapping key-node lists for a constructed or navigated expression (#8262).
+    fn collect_expr_key_nodes(
+        expr: &Expr,
+        doc: Option<&OwnedValue>,
+        src_key_nodes: &[(Vec<OwnedValue>, MapKeyNodeList)],
+        prefix: &mut Vec<OwnedValue>,
+        out: &mut MapKeyNodeEntries,
+    ) {
+        let expr = last_branch_expr(expr);
+        match expr {
+            Expr::Object(entries) => {
+                let mut list: MapKeyNodeList = Vec::new();
+                let mut has_non_default = false;
+                for entry in entries {
+                    let (key_text, node) = match &entry.key {
+                        ObjectKey::Literal(s) => (
+                            s.clone(),
+                            YqMatchNode::Scalar(
+                                YqScalarNode::of_document(s, None, false).into_owned(),
+                            ),
+                        ),
+                        ObjectKey::Expr(k) => match eval_pure_object_key(k, doc) {
+                            Some(val) => {
+                                let Some(node) =
+                                    YqMatchNode::of_owned(&val).map(YqMatchNode::into_owned)
+                                else {
+                                    continue;
+                                };
+                                let key_text = match &val {
+                                    OwnedValue::String(s) => s.to_string(),
+                                    OwnedValue::Int(n) => n.to_string(),
+                                    OwnedValue::NumberLiteral(_, raw) => raw.to_string(),
+                                    OwnedValue::Bool(b) => {
+                                        if *b {
+                                            String::from("true")
+                                        } else {
+                                            String::from("false")
+                                        }
+                                    }
+                                    OwnedValue::Null => String::from("null"),
+                                    _ => continue,
+                                };
+                                (key_text, node)
+                            }
+                            None => continue,
+                        },
+                        ObjectKey::Bare => continue,
+                    };
+                    if !node.is_default_str(&key_text) {
+                        has_non_default = true;
+                    }
+                    prefix.push(OwnedValue::String(key_text.clone().into()));
+                    collect_expr_key_nodes(&entry.value, doc, src_key_nodes, prefix, out);
+                    prefix.pop();
+                    list.push((key_text, node));
+                }
+                if has_non_default {
+                    out.push((prefix.clone(), list));
+                }
+            }
+            Expr::Array(inner) => {
+                let items: &[Expr] = match unwrap_paren(inner) {
+                    Expr::Comma(items) => items.as_slice(),
+                    Expr::Builtin(Builtin::Empty) => &[],
+                    single => core::slice::from_ref(single),
+                };
+                for (i, item) in items.iter().enumerate() {
+                    prefix.push(OwnedValue::Int(i as i64));
+                    collect_expr_key_nodes(item, doc, src_key_nodes, prefix, out);
+                    prefix.pop();
+                }
+            }
+            _ => {
+                if !src_key_nodes.is_empty() {
+                    if let Some(src) = static_steps_opt(expr, doc) {
+                        shift_key_nodes_under(src_key_nodes, &src, prefix, out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute the mapping key-node entries describing the output of `stage` (#8262).
+    fn key_nodes_for_expr(
+        stage: &Expr,
+        doc: Option<&OwnedValue>,
+        src_key_nodes: &[(Vec<OwnedValue>, MapKeyNodeList)],
+    ) -> MapKeyNodeEntries {
+        let stage = last_branch_expr(stage);
+        match stage {
+            Expr::Object(_) | Expr::Array(_) => {
+                let mut out = Vec::new();
+                let mut prefix = Vec::new();
+                collect_expr_key_nodes(stage, doc, src_key_nodes, &mut prefix, &mut out);
+                out
+            }
+            Expr::Arithmetic {
+                op: ArithOp::Add | ArithOp::Mul(_),
+                left,
+                ..
+            } if matches!(unwrap_paren(left), Expr::Identity) => src_key_nodes.to_vec(),
+            Expr::Pipe(stages) if !stages.is_empty() => {
+                if !src_key_nodes.is_empty() {
+                    if let Some(src) = static_steps_opt(stage, doc) {
+                        let mut out = Vec::new();
+                        shift_key_nodes_under(src_key_nodes, &src, &[], &mut out);
+                        return out;
+                    }
+                }
+                let mut cur_kn = src_key_nodes.to_vec();
+                let mut cur_doc = doc.cloned();
+                for sub in stages {
+                    match unwrap_paren(sub) {
+                        Expr::Assign { path, value } => {
+                            let mut table = IntKeyTable::from_parts(Vec::new(), cur_kn, None);
+                            let rhs_rel =
+                                key_nodes_for_expr(value, cur_doc.as_ref(), &table.key_nodes);
+                            if let Some(target) = static_steps_opt(path, cur_doc.as_ref()) {
+                                table.drop_strictly_under(&target);
+                                for (rel_path, list) in rhs_rel {
+                                    let mut moved =
+                                        vec_with_capacity(target.len() + rel_path.len());
+                                    moved.extend_from_slice(&target);
+                                    moved.extend_from_slice(&rel_path);
+                                    table.set_key_nodes(moved, list);
+                                }
+                            }
+                            cur_kn = table.key_nodes;
+                            cur_doc = None;
+                        }
+                        Expr::CompoundAssign { .. } => {
+                            cur_doc = None;
+                        }
+                        _ if stage_keeps_root(sub) => {}
+                        _ => {
+                            let next_doc = cur_doc.as_ref().and_then(|d| {
+                                let steps = static_steps_opt(sub, Some(d))?;
+                                get_value_at_path(d, &steps)
+                            });
+                            cur_kn = key_nodes_for_expr(sub, cur_doc.as_ref(), &cur_kn);
+                            cur_doc = next_doc;
+                        }
+                    }
+                }
+                cur_kn
+            }
+            _ => {
+                if !src_key_nodes.is_empty() {
+                    if let Some(src) = static_steps_opt(stage, doc) {
+                        let mut out = Vec::new();
+                        shift_key_nodes_under(src_key_nodes, &src, &[], &mut out);
+                        return out;
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
     /// Compute the post-`stage` [`Snapshot`] relative to `snap` (or the live table when `snap` is
     /// `None`) for a non-root-preserving stage (`{"0": 2}`, `{0: 1}`, `[., {"0": 2}]`, `.m[0]`).
     #[cold]
@@ -7540,20 +7917,33 @@ pub mod int_mapping_keys {
         stage: &Expr,
         doc: Option<&OwnedValue>,
     ) -> Snapshot {
-        let entries = if let Some(Snapshot(src)) = snap {
+        let (entries, key_nodes) = if let Some(Snapshot(src)) = snap {
             let src_entries: &[Vec<OwnedValue>] =
                 src.as_ref().map_or(&[], |table| table.entries.as_slice());
-            entries_for_expr(stage, doc, src_entries)
+            let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] =
+                src.as_ref().map_or(&[], |table| table.key_nodes.as_slice());
+            (
+                entries_for_expr(stage, doc, src_entries),
+                key_nodes_for_expr(stage, doc, src_kn),
+            )
         } else {
             TABLE.with(|t| {
                 let borrow = t.borrow();
                 let src_entries: &[Vec<OwnedValue>] = borrow
                     .as_ref()
                     .map_or(&[], |table| table.entries.as_slice());
-                entries_for_expr(stage, doc, src_entries)
+                let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
+                    .as_ref()
+                    .map_or(&[], |table| table.key_nodes.as_slice());
+                (
+                    entries_for_expr(stage, doc, src_entries),
+                    key_nodes_for_expr(stage, doc, src_kn),
+                )
             })
         };
-        Snapshot(Some(Rc::new(IntKeyTable::from_entries(entries, None))))
+        Snapshot(Some(Rc::new(IntKeyTable::from_parts(
+            entries, key_nodes, None,
+        ))))
     }
 
     /// Transition `int_mapping_keys` past a pipe `stage` relative to `snap` (or the live table
@@ -7619,15 +8009,21 @@ pub mod int_mapping_keys {
                 return;
             };
             let target_doc = pre_target.or(self.pre_target.as_ref());
-            let child_entries = TABLE.with(|t| {
+            let (child_entries, child_kn) = TABLE.with(|t| {
                 let borrow = t.borrow();
                 let cur: &[Vec<OwnedValue>] = borrow
                     .as_ref()
                     .map_or(&[], |table| table.entries.as_slice());
+                let cur_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
+                    .as_ref()
+                    .map_or(&[], |table| table.key_nodes.as_slice());
                 if stage_keeps_root(filter_expr) {
-                    cur.to_vec()
+                    (cur.to_vec(), cur_kn.to_vec())
                 } else {
-                    entries_for_expr(filter_expr, target_doc, cur)
+                    (
+                        entries_for_expr(filter_expr, target_doc, cur),
+                        key_nodes_for_expr(filter_expr, target_doc, cur_kn),
+                    )
                 }
             });
             let mut next = (*prev).clone();
@@ -7645,6 +8041,15 @@ pub mod int_mapping_keys {
                 }
                 next.insert(full);
             }
+            for (rel_path, list) in child_kn {
+                let mut full = vec_with_capacity(prefix.len() + rel_path.len());
+                full.extend_from_slice(&prefix);
+                full.extend_from_slice(&rel_path);
+                for sib in alias_identity::sibling_paths_for(post_doc, &full) {
+                    next.set_key_nodes(sib, list.clone());
+                }
+                next.set_key_nodes(full, list);
+            }
             restore(Some(Rc::new(next)));
         }
     }
@@ -7655,31 +8060,46 @@ pub mod int_mapping_keys {
     #[inline(never)]
     pub(crate) fn enter_subpath_expr(path: &Expr, doc: &OwnedValue) -> SubpathGuard {
         let prefix = alias_identity::concrete_steps(path, doc);
-        let shifted = if has_entries() {
-            prefix.as_ref().map(|prefix| {
-                TABLE.with(|t| {
-                    t.borrow()
-                        .as_ref()
-                        .map(|table| {
-                            table
-                                .entries
-                                .iter()
-                                .filter(|entry| {
-                                    entry.len() > prefix.len()
-                                        && entry[..prefix.len()] == prefix[..]
-                                })
-                                .map(|entry| entry[prefix.len()..].to_vec())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default()
+        let (shifted_vec, shifted_kn) = if has_any_entries() {
+            prefix
+                .as_ref()
+                .map(|prefix| {
+                    TABLE.with(|t| {
+                        t.borrow()
+                            .as_ref()
+                            .map(|table| {
+                                let entries = table
+                                    .entries
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.len() > prefix.len()
+                                            && entry[..prefix.len()] == prefix[..]
+                                    })
+                                    .map(|entry| entry[prefix.len()..].to_vec())
+                                    .collect::<Vec<_>>();
+                                let kn = table
+                                    .key_nodes
+                                    .iter()
+                                    .filter(|(p, _)| {
+                                        p.len() >= prefix.len() && p[..prefix.len()] == prefix[..]
+                                    })
+                                    .map(|(p, list)| (p[prefix.len()..].to_vec(), list.clone()))
+                                    .collect::<MapKeyNodeEntries>();
+                                (entries, kn)
+                            })
+                            .unwrap_or_default()
+                    })
                 })
-            })
+                .unwrap_or_default()
         } else {
-            None
+            (Vec::new(), Vec::new())
         };
-        let shifted_vec = shifted.unwrap_or_default();
         let pre_target = prefix.as_ref().and_then(|p| get_value_at_path(doc, p));
-        let next = Some(Rc::new(IntKeyTable::from_entries(shifted_vec, None)));
+        let next = Some(Rc::new(IntKeyTable::from_parts(
+            shifted_vec,
+            shifted_kn,
+            None,
+        )));
         let next_state = state_of(&next);
         let prev = TABLE.with(|t| core::mem::replace(&mut *t.borrow_mut(), next));
         STATE.with(|s| s.set(next_state));
@@ -7700,14 +8120,15 @@ pub mod int_mapping_keys {
         }
         mutate_table(|table| {
             let next_entries = entries_for_expr(filter_expr, Some(pre_doc), &table.entries);
-            *table = IntKeyTable::from_entries(next_entries, None);
+            let next_kn = key_nodes_for_expr(filter_expr, Some(pre_doc), &table.key_nodes);
+            *table = IntKeyTable::from_parts(next_entries, next_kn, None);
         });
     }
 
     /// Whether `(container, key)` names an int-keyed mapping entry (undeletable in yq).
     #[inline(always)]
     pub(crate) fn is_int_key(container: &[OwnedValue], key: &str) -> bool {
-        if STATE.with(Cell::get) != STATE_NONEMPTY {
+        if !has_entries() {
             return false;
         }
         is_int_key_slow(container, key)
@@ -7732,11 +8153,11 @@ pub mod int_mapping_keys {
         })
     }
 
-    /// Rebase tracked int-keyed mapping entries past `ops`.
+    /// Rebase tracked int-keyed mapping entries and key-node lists past `ops`.
     #[cold]
     #[inline(never)]
     pub(crate) fn rebase(ops: &[RemovalOp]) {
-        if ops.is_empty() || !has_entries() {
+        if ops.is_empty() || !has_any_entries() {
             return;
         }
         let next = TABLE.with(|t| {
@@ -7748,7 +8169,35 @@ pub mod int_mapping_keys {
                     rebased.push(moved);
                 }
             }
-            Some(Rc::new(IntKeyTable::from_entries(rebased, None)))
+            let mut rebased_kn: MapKeyNodeEntries = vec_with_capacity(table.key_nodes.len());
+            for (path, list) in &table.key_nodes {
+                let mut cur_path = path.clone();
+                let mut cur_list = list.clone();
+                let mut alive = true;
+                for op in ops {
+                    match op {
+                        RemovalOp::ObjectKeys(container, keys)
+                            if container.as_slice() == cur_path.as_slice() =>
+                        {
+                            cur_list.retain(|(d, _)| !keys.iter().any(|k| k == d));
+                        }
+                        _ => {
+                            match alias_identity::rebase_path(&cur_path, core::slice::from_ref(op))
+                            {
+                                Some(moved) => cur_path = moved,
+                                None => {
+                                    alive = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if alive && !cur_list.is_empty() {
+                    rebased_kn.push((cur_path, cur_list));
+                }
+            }
+            Some(Rc::new(IntKeyTable::from_parts(rebased, rebased_kn, None)))
         });
         if let Some(next) = next {
             let next_state = state_of(&Some(Rc::clone(&next)));
@@ -7807,11 +8256,28 @@ pub mod int_mapping_keys {
             mirrored.extend(alias_identity::sibling_paths_for(pre, entry));
         }
         mutate_table(|table| {
-            for entry in created {
+            let mut note_one = |entry: Vec<OwnedValue>| {
+                if let Some((OwnedValue::String(key_text), parent)) = entry.split_last() {
+                    if let Some(pkey) = alias_identity::position_key(parent) {
+                        let node = YqMatchNode::Scalar(
+                            YqScalarNode::of_document(key_text.as_str(), Some("!!int"), true)
+                                .into_owned(),
+                        );
+                        if let Some(&idx) = table.key_nodes_by_path.get(&pkey) {
+                            table.key_nodes[idx].1.push((key_text.to_string(), node));
+                        } else {
+                            table
+                                .set_key_nodes(parent.to_vec(), vec![(key_text.to_string(), node)]);
+                        }
+                    }
+                }
                 table.insert(entry);
+            };
+            for entry in created {
+                note_one(entry);
             }
             for entry in mirrored {
-                table.insert(entry);
+                note_one(entry);
             }
         });
     }
@@ -7822,6 +8288,7 @@ pub mod int_mapping_keys {
     pub(crate) struct SubtreeAssignPlan {
         targets: Vec<Vec<OwnedValue>>,
         rhs_relative: Vec<Vec<OwnedValue>>,
+        rhs_key_nodes: MapKeyNodeEntries,
     }
 
     /// Prepare a [`SubtreeAssignPlan`] against `pre` before `fork_rhs_over_paths` mutates it.
@@ -7842,19 +8309,26 @@ pub mod int_mapping_keys {
         if targets.is_empty() {
             return None;
         }
-        let rhs_relative = TABLE.with(|t| {
+        let (rhs_relative, rhs_key_nodes) = TABLE.with(|t| {
             let borrow = t.borrow();
             let src_entries: &[Vec<OwnedValue>] = borrow
                 .as_ref()
                 .map_or(&[], |table| table.entries.as_slice());
-            entries_for_expr(value_expr, Some(pre), src_entries)
+            let src_kn: &[(Vec<OwnedValue>, MapKeyNodeList)] = borrow
+                .as_ref()
+                .map_or(&[], |table| table.key_nodes.as_slice());
+            (
+                entries_for_expr(value_expr, Some(pre), src_entries),
+                key_nodes_for_expr(value_expr, Some(pre), src_kn),
+            )
         });
-        if !has_entries() && rhs_relative.is_empty() {
+        if !has_any_entries() && rhs_relative.is_empty() && rhs_key_nodes.is_empty() {
             return None;
         }
         Some(SubtreeAssignPlan {
             targets,
             rhs_relative,
+            rhs_key_nodes,
         })
     }
 
@@ -7877,6 +8351,15 @@ pub mod int_mapping_keys {
                             table.insert(sib);
                         }
                         table.insert(moved);
+                    }
+                    for (rel_path, list) in &self.rhs_key_nodes {
+                        let mut moved = vec_with_capacity(target.len() + rel_path.len());
+                        moved.extend_from_slice(target);
+                        moved.extend_from_slice(rel_path);
+                        for sib in alias_identity::sibling_paths_for(post, &moved) {
+                            table.set_key_nodes(sib, list.clone());
+                        }
+                        table.set_key_nodes(moved, list.clone());
                     }
                 }
                 table.owner_node_id = None;
@@ -7975,13 +8458,23 @@ pub mod int_mapping_keys {
 /// every hook is a no-op (matching [`alias_identity`]).
 #[cfg(not(feature = "std"))]
 pub mod int_mapping_keys {
+    use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::{Expr, OwnedValue, RemovalOp};
+    use super::{Expr, OwnedValue, RemovalOp, YqMatchNode};
+
+    /// Ordered `(display_key, YqMatchNode)` list for one YAML mapping (#8262).
+    pub type MapKeyNodeList = Vec<(String, YqMatchNode<'static>)>;
+    /// Mapping paths paired with their [`MapKeyNodeList`] (#8262).
+    pub type MapKeyNodeEntries = Vec<(Vec<OwnedValue>, MapKeyNodeList)>;
 
     /// No-op RAII guard for `no_std` builds.
     #[must_use]
     pub struct Guard;
+
+    /// No-op RAII guard for `--eval-all` key-node snapshots on `no_std` builds.
+    #[must_use]
+    pub struct EvalAllKeyNodesGuard;
 
     /// No-op subpath RAII guard for `no_std` builds.
     #[must_use]
@@ -8022,6 +8515,16 @@ pub mod int_mapping_keys {
     }
 
     #[inline(always)]
+    pub(crate) fn has_key_nodes() -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_any_entries() -> bool {
+        false
+    }
+
+    #[inline(always)]
     pub(crate) fn is_scoped_to_node(_node_id: usize) -> bool {
         false
     }
@@ -8034,13 +8537,40 @@ pub mod int_mapping_keys {
         Guard
     }
 
+    pub fn enter_for_node_with_key_nodes(
+        _entries: Vec<Vec<OwnedValue>>,
+        _key_nodes: MapKeyNodeEntries,
+        _owner_node_id: Option<usize>,
+    ) -> Guard {
+        Guard
+    }
+
+    pub fn snapshot_from_key_nodes(_key_nodes: MapKeyNodeEntries) -> Snapshot {
+        Snapshot
+    }
+
+    pub fn enter_eval_all_doc_key_nodes(_snaps: Vec<Snapshot>) -> EvalAllKeyNodesGuard {
+        EvalAllKeyNodesGuard
+    }
+
+    pub(crate) fn eval_all_doc_key_node(_index: usize) -> Option<Snapshot> {
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn root_key_nodes() -> Option<MapKeyNodeList> {
+        None
+    }
+
+    pub(crate) fn replace_root_key_nodes(_next_list: MapKeyNodeList) {}
+
     pub(crate) fn stage_keeps_root(_stage: &Expr) -> bool {
         true
     }
 
     /// No-op snapshot for `no_std` builds.
     #[derive(Clone)]
-    pub(crate) struct Snapshot;
+    pub struct Snapshot;
 
     #[inline(always)]
     pub(crate) fn take_snapshot() -> Snapshot {
@@ -10495,7 +11025,7 @@ fn string_interpolation_needs_path_context(parts: &[StringPart]) -> bool {
 }
 
 /// Evaluate a single expression against a JSON value.
-fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+pub(crate) fn eval_single<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     expr: &Expr,
     value: StandardJson<'a, W>,
     optional: bool,
@@ -19464,7 +19994,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && int_keys_comma.is_none()
         && !int_mapping_keys::stage_keeps_root(first);
     let int_keys_pre_doc = ((int_keys_stage_leaves || int_keys_comma.is_some())
-        && int_mapping_keys::has_entries())
+        && int_mapping_keys::has_any_entries())
     // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
@@ -49439,7 +49969,7 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && int_keys_comma.is_none()
         && !int_mapping_keys::stage_keeps_root(first);
     let int_keys_pre_doc = ((int_keys_stage_leaves || int_keys_comma.is_some())
-        && int_mapping_keys::has_entries())
+        && int_mapping_keys::has_any_entries())
     // STYLE-0012: best-effort snapshot for int_mapping_keys path resolution; errors are discarded via .ok().
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
@@ -49761,7 +50291,7 @@ impl YqIterateSteps {
 fn yq_iterate_child_steps<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: &StandardJson<'_, W>,
 ) -> YqIterateSteps {
-    if !int_mapping_keys::has_entries() {
+    if !int_mapping_keys::has_any_entries() {
         return YqIterateSteps::Empty;
     }
     match value {
@@ -49793,7 +50323,7 @@ pub(crate) fn yq_iterate_steps_from_owned(
 ) -> Option<YqIterateSteps> {
     let prefix = match unwrap_paren(stage) {
         Expr::Iterate => {
-            if !int_mapping_keys::has_entries() {
+            if !int_mapping_keys::has_any_entries() {
                 return Some(YqIterateSteps::Empty);
             }
             Vec::new()
@@ -49803,7 +50333,7 @@ pub(crate) fn yq_iterate_steps_from_owned(
             if prefix_stages.is_empty() || !matches!(unwrap_paren(last), Expr::Iterate) {
                 return None;
             }
-            if !int_mapping_keys::has_entries() {
+            if !int_mapping_keys::has_any_entries() {
                 return Some(YqIterateSteps::Empty);
             }
             let prefix_expr = Expr::Pipe(prefix_stages.to_vec().into());
@@ -49839,7 +50369,7 @@ fn yq_stage_iterate_steps<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             if prefix_stages.is_empty() || !matches!(unwrap_paren(last), Expr::Iterate) {
                 return None;
             }
-            if !int_mapping_keys::has_entries() {
+            if !int_mapping_keys::has_any_entries() {
                 return Some(YqIterateSteps::Empty);
             }
             // STYLE-0012: best-effort snapshot for int_mapping_keys iterate shifting; errors surface during evaluation.
@@ -56478,7 +57008,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         && (paths.len() > 1
             || pre.is_some()
             || yq_self_delete_log::is_recording()
-            || int_mapping_keys::has_entries()))
+            || int_mapping_keys::has_any_entries()))
     .then(DeleteRemovals::default);
     let mut untouched = true;
     let mut last_rebased_idx = 0usize;
@@ -56611,7 +57141,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         if idx + 1 < paths.len() {
                             rebase_remaining_update_paths(&mut paths[idx + 1..], &step_ops);
                         }
-                        if int_mapping_keys::has_entries() {
+                        if int_mapping_keys::has_any_entries() {
                             int_mapping_keys::rebase(&step_ops);
                         }
                         if let Some(prev) = pre.as_mut() {
@@ -126633,7 +127163,7 @@ fn delete_redirected_paths(
                 return Ok(OwnedValue::Null);
             }
             let mut log = (alias_identity::active()
-                || (yq_mode && int_mapping_keys::has_entries()))
+                || (yq_mode && int_mapping_keys::has_any_entries()))
             .then(DeleteRemovals::default);
             let mut doc =
                 delete_trie_apply_recording(doc, &trie, DELETE_TRIE_ROOT, yq_mode, log.as_mut())?;
@@ -132414,7 +132944,7 @@ fn yq_del_walk_on_owned<'a, W: Clone + AsRef<[u64]>>(
         }
     }
     let trie = builder.finish();
-    let mut log = int_mapping_keys::has_entries().then(DeleteRemovals::default);
+    let mut log = int_mapping_keys::has_any_entries().then(DeleteRemovals::default);
     match delete_trie_apply_recording(result, &trie, DELETE_TRIE_ROOT, true, log.as_mut()) {
         Ok(doc) => {
             if let Some(log) = log {
@@ -132795,7 +133325,8 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         drop(resolved);
         drop(chains);
         let yq_mode = S::TAG == EvalTag::Yq;
-        let mut log = (yq_mode && int_mapping_keys::has_entries()).then(DeleteRemovals::default);
+        let mut log =
+            (yq_mode && int_mapping_keys::has_any_entries()).then(DeleteRemovals::default);
         return match delete_trie_apply_recording(
             result,
             &trie,
@@ -132932,7 +133463,7 @@ fn del_on_owned<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 _ => {}
             }
         }
-        if S::TAG == EvalTag::Yq && (del_pre.is_some() || int_mapping_keys::has_entries()) {
+        if S::TAG == EvalTag::Yq && (del_pre.is_some() || int_mapping_keys::has_any_entries()) {
             if del_pre.is_some() {
                 if let Some(container) = extract_merge_delete_container(effective_path) {
                     clear_merge_keys_at(&mut result, container, &mut del_ops);
@@ -140240,7 +140771,7 @@ fn delpaths_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         }
                     }
                     collect_delpath_removals(pre, path, &mut ops);
-                } else if int_mapping_keys::has_entries() {
+                } else if int_mapping_keys::has_any_entries() {
                     collect_delpath_removals(&v, path, &mut ops);
                 }
                 v = if path.is_empty() {
@@ -142650,6 +143181,32 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let lowered_keys = if S::TAG == EvalTag::Yq {
+        yq_lower_omit_keys_meta(keys_expr)
+    } else {
+        Cow::Borrowed(keys_expr)
+    };
+    let keys_expr = lowered_keys.as_ref();
+
+    // In yq mode on an object, match mapping keys by tag and text (#8262), consulting
+    // `int_mapping_keys::root_key_nodes()` for rebuilt mappings (`|=`, `--eval-all`, post-write).
+    if S::TAG == EvalTag::Yq {
+        if let StandardJson::Object(fields) = &value {
+            let arg_nodes = match eval_yq_owned_key_nodes::<W, S>(keys_expr, &value, optional) {
+                Ok(nodes) => nodes,
+                Err(res) => return res,
+            };
+            if yq_update_target_is_alias::active() {
+                return if optional {
+                    QueryResult::None
+                } else {
+                    QueryResult::Error(EvalError::new("pick: input must be an object or array"))
+                };
+            }
+            return yq_owned_object_pick::<W, S>(fields, &arg_nodes, optional);
+        }
+    }
+
     // Evaluate the keys expression to get the array of keys.
     //
     // #1755: to_owned, not to_owned_lossy -- an undecodable keys value
@@ -142671,11 +143228,18 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         QueryResult::Owned(v) => v,
         QueryResult::ManyOwned(v) if !v.is_empty() => v.into_iter().next().unwrap(),
         QueryResult::ManyOwned(_) => {
-            return QueryResult::Error(EvalError::new("pick: keys expression produced no output"))
+            if S::TAG == EvalTag::Yq {
+                OwnedValue::Array(ArrayVec::new())
+            } else {
+                return QueryResult::Error(EvalError::new(
+                    "pick: keys expression produced no output",
+                ));
+            }
         }
         QueryResult::Error(e) => return QueryResult::Error(e),
         QueryResult::Break(label) => return QueryResult::Break(label),
         QueryResult::Halt(code) => return QueryResult::Halt(code),
+        QueryResult::None if S::TAG == EvalTag::Yq => OwnedValue::Array(ArrayVec::new()),
         QueryResult::None if optional => return QueryResult::None,
         QueryResult::None => {
             return QueryResult::Error(EvalError::new("pick: keys expression produced no output"))
@@ -142684,16 +143248,42 @@ fn builtin_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             to_owned_or_suppress!(&v.into_iter().next().unwrap(), optional)
         }
         QueryResult::Many(_) => {
-            return QueryResult::Error(EvalError::new("pick: keys expression produced no output"))
+            if S::TAG == EvalTag::Yq {
+                OwnedValue::Array(ArrayVec::new())
+            } else {
+                return QueryResult::Error(EvalError::new(
+                    "pick: keys expression produced no output",
+                ));
+            }
         }
         // Same "take the first output, ignore the rest" policy as
         // `Many`/`ManyOwned` above; the trailing control is dropped.
         QueryResult::Partial(vs, _control) => vs.into_iter().next().unwrap(),
     };
 
-    // Keys must be an array
-    let keys = match &keys_owned {
-        OwnedValue::Array(arr) => arr,
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return if optional {
+            QueryResult::None
+        } else {
+            QueryResult::Error(EvalError::new("pick: input must be an object or array"))
+        };
+    }
+
+    // Keys must be an array in jq mode. In yq mode, yq iterates `keysNode.Content`: a scalar has
+    // no keys (empty list -> `{}` / `[]`), and a mapping's keys and values both act as keys (#8262).
+    let map_keys: Vec<OwnedValue>;
+    let keys: &[OwnedValue] = match &keys_owned {
+        OwnedValue::Array(arr) => &arr[..],
+        OwnedValue::Object(map) if S::TAG == EvalTag::Yq => {
+            let mut flat = vec_with_capacity(map.len() * 2);
+            for (k, v) in map {
+                flat.push(OwnedValue::String(k.into()));
+                flat.push(v.clone());
+            }
+            map_keys = flat;
+            &map_keys
+        }
+        _ if S::TAG == EvalTag::Yq => &[],
         _ if optional => return QueryResult::None,
         _ => return QueryResult::Error(EvalError::new("pick: argument must be an array of keys")),
     };
@@ -142973,6 +143563,18 @@ impl<'a> YqScalarNode<'a> {
         self.tag == "!!merge"
     }
 
+    /// This scalar's YAML tag (e.g. `!!str`, `!!int`, `!foo`).
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// This scalar's text value.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// Whether yq's guess for a custom tag (`guessTagFromCustomType`, which parses the text as a
     /// YAML document) may not be what a plain scalar spelled that way resolves to: the text could
     /// read as a collection, a comment, an alias or a tag (`!foo "a: b"`, `!foo "# c"`).
@@ -142996,22 +143598,1095 @@ impl<'a> YqScalarNode<'a> {
         self.text == "<<"
     }
 
+    /// Parse a custom-tagged scalar's text as YAML to mirror yq's `guessTagFromCustomType`
+    /// when the text may read as a collection, comment, quote, tag, or invalid YAML (#8262).
+    #[cold]
+    #[inline(never)]
+    fn guess_tag_from_custom_text(text: &str) -> Option<Cow<'static, str>> {
+        let bytes = text.as_bytes();
+        if crate::yaml::validate::validate(bytes).is_err() {
+            return None;
+        }
+        let index = crate::yaml::YamlIndex::build_yq(bytes).ok()?;
+        let root = index.root(bytes);
+        let node = match root.value() {
+            crate::yaml::YamlValue::Sequence(docs) => match docs.uncons_cursor() {
+                Some((doc, _)) => doc,
+                None => return Some(Cow::Borrowed("!!null")),
+            },
+            _ => root,
+        };
+        if let Some(tag) = node
+            .explicit_tag()
+            .filter(|t| !crate::yaml::is_non_specific_tag(t))
+        {
+            return Some(Cow::Owned(crate::yaml::reported_tag(tag)));
+        }
+        match node.value() {
+            crate::yaml::YamlValue::Mapping(_) => Some(Cow::Borrowed("!!map")),
+            crate::yaml::YamlValue::Sequence(_) => Some(Cow::Borrowed("!!seq")),
+            crate::yaml::YamlValue::Null => Some(Cow::Borrowed("!!null")),
+            crate::yaml::YamlValue::Alias { .. } | crate::yaml::YamlValue::Error(_) => None,
+            crate::yaml::YamlValue::String(s) => {
+                if s.is_unquoted() {
+                    let decoded = s.as_str().ok()?;
+                    Some(Cow::Borrowed(crate::yaml::go_yaml_resolved_tag(&decoded)))
+                } else {
+                    Some(Cow::Borrowed("!!str"))
+                }
+            }
+        }
+    }
+
     /// yq's `guessTagFromCustomType`: a custom tag stands for what its text resolves to.
-    fn guessed_tag(&self) -> &str {
+    fn guessed_tag(&self) -> Cow<'_, str> {
         if self.tag.starts_with("!!") || self.text.is_empty() {
-            &self.tag
+            Cow::Borrowed(&self.tag)
+        } else if !self.guess_is_uncertain() {
+            Cow::Borrowed(crate::yaml::go_yaml_resolved_tag(&self.text))
         } else {
-            crate::yaml::go_yaml_resolved_tag(&self.text)
+            Self::guess_tag_from_custom_text(&self.text).unwrap_or(Cow::Borrowed(&self.tag))
         }
     }
 
     /// yq's `recursiveNodeEqual(self, other)` for two scalars: the same (guessed) tag, and then
     /// the same text, unless `self` is tagged `!!null`, which matches any `!!null` node.
     #[must_use]
-    pub fn matches(&self, other: &YqScalarNode<'_>) -> bool {
+    pub fn matches(&self, other: &Self) -> bool {
         self.guessed_tag() == other.guessed_tag()
             && (self.tag == "!!null" || self.text == other.text)
     }
+}
+
+/// A YAML node as yq's `recursiveNodeEqual` compares it for `omit` and `pick` (#8262).
+///
+/// Extends [`YqScalarNode`] with sequences, mappings, and unexploded aliases (which never match
+/// any node, not even another alias).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum YqMatchNode<'a> {
+    /// A scalar node with tag and text.
+    Scalar(YqScalarNode<'a>),
+    /// A sequence node compared element-by-element.
+    Seq(Vec<Self>),
+    /// A mapping node compared entry-by-entry in document order.
+    Map(Vec<(Self, Self)>),
+    /// An unexploded alias node (`*a`), which matches nothing in yq.
+    Alias,
+}
+
+impl<'a> YqMatchNode<'a> {
+    /// Build a [`YqMatchNode`] from an [`OwnedValue`], bounding recursion depth (#8262).
+    #[must_use]
+    pub fn of_owned(value: &'a OwnedValue) -> Option<Self> {
+        Self::of_owned_at_depth(value, 0)
+    }
+
+    fn of_owned_at_depth(value: &'a OwnedValue, depth: usize) -> Option<Self> {
+        if depth >= 64 {
+            return None;
+        }
+        match value {
+            OwnedValue::Array(items) => {
+                let mut out = vec_with_capacity(items.len());
+                for item in items {
+                    out.push(Self::of_owned_at_depth(item, depth + 1)?);
+                }
+                Some(Self::Seq(out))
+            }
+            OwnedValue::Object(map) => {
+                let mut out = vec_with_capacity(map.len());
+                for (k, v) in map.occurrences() {
+                    let kn = Self::Scalar(YqScalarNode::of_document(k, None, false));
+                    let vn = Self::of_owned_at_depth(v, depth + 1)?;
+                    out.push((kn, vn));
+                }
+                Some(Self::Map(out))
+            }
+            other => YqScalarNode::of_owned(other).map(Self::Scalar),
+        }
+    }
+
+    /// Convert to an owned `'static` node.
+    #[must_use]
+    pub fn into_owned(self) -> YqMatchNode<'static> {
+        match self {
+            Self::Scalar(s) => YqMatchNode::Scalar(s.into_owned()),
+            Self::Seq(items) => YqMatchNode::Seq(items.into_iter().map(Self::into_owned).collect()),
+            Self::Map(entries) => YqMatchNode::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect(),
+            ),
+            Self::Alias => YqMatchNode::Alias,
+        }
+    }
+
+    /// Whether this node is a `!!merge` scalar (`<<`).
+    #[must_use]
+    pub fn is_merge(&self) -> bool {
+        matches!(self, Self::Scalar(s) if s.is_merge())
+    }
+
+    /// Whether this node is a plain `!!str` scalar whose text equals `display`.
+    #[must_use]
+    pub fn is_default_str(&self, display: &str) -> bool {
+        matches!(self, Self::Scalar(s) if s.tag == "!!str" && s.text == display)
+    }
+
+    /// yq's `recursiveNodeEqual(self, other)` across scalars, sequences, mappings, and aliases.
+    #[must_use]
+    pub fn matches(&self, other: &YqMatchNode<'_>) -> bool {
+        match (self, other) {
+            (Self::Scalar(a), YqMatchNode::Scalar(b)) => a.matches(b),
+            (Self::Seq(a), YqMatchNode::Seq(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.matches(y))
+            }
+            (Self::Map(a), YqMatchNode::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|((ak, av), (bk, bv))| ak.matches(bk) && av.matches(bv))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Convert a parsed [`crate::yaml::YamlCursor`] into a [`YqMatchNode`] (#8262).
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_match_node_of_yaml_cursor<W: AsRef<[u64]> + Clone>(
+    cursor: crate::yaml::YamlCursor<'_, W>,
+    depth: usize,
+) -> Option<YqMatchNode<'static>> {
+    if depth >= 64 {
+        return None;
+    }
+    if cursor.is_alias() {
+        return Some(YqMatchNode::Alias);
+    }
+    let explicit_tag = cursor.explicit_tag();
+    match cursor.value() {
+        crate::yaml::YamlValue::Sequence(mut elems) => {
+            let mut out = Vec::new();
+            while let Some((item, rest)) = elems.uncons_cursor() {
+                out.push(yq_match_node_of_yaml_cursor(item, depth + 1)?);
+                elems = rest;
+            }
+            Some(YqMatchNode::Seq(out))
+        }
+        crate::yaml::YamlValue::Mapping(fields) => {
+            let mut listed = fields.listed();
+            let mut out = Vec::new();
+            while let Some((field, rest)) = listed.uncons() {
+                let k = yq_match_node_of_yaml_cursor(field.key_cursor(), depth + 1)?;
+                let v = yq_match_node_of_yaml_cursor(field.value_cursor(), depth + 1)?;
+                out.push((k, v));
+                listed = rest;
+            }
+            Some(YqMatchNode::Map(out))
+        }
+        crate::yaml::YamlValue::Null => Some(YqMatchNode::Scalar(
+            YqScalarNode::of_document("null", explicit_tag, true).into_owned(),
+        )),
+        crate::yaml::YamlValue::String(s) => {
+            let plain = s.is_unquoted();
+            let text = s.as_str().ok()?;
+            Some(YqMatchNode::Scalar(
+                YqScalarNode::of_document(&text, explicit_tag, plain).into_owned(),
+            ))
+        }
+        crate::yaml::YamlValue::Alias { .. } => Some(YqMatchNode::Alias),
+        crate::yaml::YamlValue::Error(_) => None,
+    }
+}
+
+/// Parse a YAML or JSON string into a [`YqMatchNode`] preserving tags, spellings, and aliases
+/// for `from_yaml` / `from_json` inside `omit`/`pick` keys (#8262).
+#[cold]
+#[inline(never)]
+pub(crate) fn yq_match_node_from_text(text: &str, json_mode: bool) -> Option<YqMatchNode<'static>> {
+    if text.is_empty() {
+        return None;
+    }
+    let header_preprocess =
+        !json_mode && YQ_HEADER_PREPROCESS.load(core::sync::atomic::Ordering::Relaxed);
+    let glued = header_preprocess
+        .then(|| crate::yaml::glue_after_leading_marker_text(text.as_bytes()))
+        .flatten();
+    let bytes: &[u8] = glued.as_deref().unwrap_or(text.as_bytes());
+    let index = if json_mode {
+        crate::yaml::YamlIndex::build(bytes).ok()?
+    } else if !header_preprocess {
+        crate::yaml::YamlIndex::build_yq_controls_no_head(bytes).ok()?
+    } else {
+        crate::yaml::YamlIndex::build_yq(bytes).ok()?
+    };
+    let root = index.root(bytes);
+    let first = match root.value() {
+        crate::yaml::YamlValue::Sequence(docs) => docs.uncons_cursor()?.0,
+        _ => root,
+    };
+    yq_match_node_of_yaml_cursor(first, 0)
+}
+
+/// Extract the top-level key-argument items (`keysNode.Content`) from a [`YqMatchNode`] (#8262).
+///
+/// A sequence yields its elements, a mapping yields alternating keys and values, and a scalar or
+/// alias yields nothing.
+pub(crate) fn yq_match_node_to_arg_list(node: YqMatchNode<'static>) -> Vec<YqMatchNode<'static>> {
+    match node {
+        YqMatchNode::Seq(items) => items,
+        YqMatchNode::Map(entries) => {
+            let mut out = vec_with_capacity(entries.len() * 2);
+            for (k, v) in entries {
+                out.push(k);
+                out.push(v);
+            }
+            out
+        }
+        YqMatchNode::Scalar(_) | YqMatchNode::Alias => Vec::new(),
+    }
+}
+
+/// Resolve a slice `(start, end)` against a vector of length `len` using jq/yq slice rules.
+pub(crate) fn yq_slice_range(len: usize, start: Option<i64>, end: Option<i64>) -> (usize, usize) {
+    let len_i = i64::try_from(len).unwrap_or(i64::MAX);
+    let clamp = |opt: Option<i64>, default: usize| -> usize {
+        match opt {
+            None => default,
+            Some(i) if i < 0 => usize::try_from(len_i.saturating_add(i).max(0)).unwrap_or(0),
+            Some(i) => usize::try_from(i).unwrap_or(len).min(len),
+        }
+    };
+    let s = clamp(start, 0);
+    let e = clamp(end, len);
+    if s >= e {
+        (0, 0)
+    } else {
+        (s, e)
+    }
+}
+
+/// Convert a [`YqConstructedNodes`] paired with its [`OwnedValue`] into a [`YqMatchNode`] (#8262).
+fn yq_constructed_to_match_node(
+    tree: &YqConstructedNodes,
+    val: &OwnedValue,
+) -> Option<YqMatchNode<'static>> {
+    match tree {
+        YqConstructedNodes::Match(node) => Some((**node).clone()),
+        YqConstructedNodes::Seq(elem_nodes) => {
+            let OwnedValue::Array(arr) = val else {
+                return None;
+            };
+            let mut out = vec_with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let node = match elem_nodes.get(i).and_then(Option::as_ref) {
+                    Some(sub) => yq_constructed_to_match_node(sub, item),
+                    None => YqMatchNode::of_owned(item).map(YqMatchNode::into_owned),
+                };
+                if let Some(n) = node {
+                    out.push(n);
+                }
+            }
+            Some(YqMatchNode::Seq(out))
+        }
+        YqConstructedNodes::Map(entries) => {
+            let OwnedValue::Object(map) = val else {
+                return None;
+            };
+            let mut out = vec_with_capacity(map.len());
+            for (k, v) in map.occurrences() {
+                let kn =
+                    YqMatchNode::Scalar(YqScalarNode::of_document(k, None, false).into_owned());
+                let vn = entries
+                    .iter()
+                    .rev()
+                    .find(|(ek, _)| ek == k)
+                    .and_then(|(_, sub)| yq_constructed_to_match_node(sub, v))
+                    .or_else(|| YqMatchNode::of_owned(v).map(YqMatchNode::into_owned))?;
+                out.push((kn, vn));
+            }
+            Some(YqMatchNode::Map(out))
+        }
+        YqConstructedNodes::Node { .. } => YqMatchNode::of_owned(val).map(YqMatchNode::into_owned),
+    }
+}
+
+/// Evaluate a single key expression in yq owned mode (`eval.rs`) into a [`YqMatchNode`] (#8262).
+///
+/// Preserves tag and text across `TrackedVar` constructed bindings, `keys`, slices, `+`,
+/// `from_yaml`, `from_json`, and object/array constructions.
+#[cold]
+#[inline(never)]
+fn eval_yq_owned_match_node<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+    depth: usize,
+) -> Result<Option<YqMatchNode<'static>>, QueryResult<'a, W>> {
+    if depth >= 32 {
+        return eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional);
+    }
+    match unwrap_paren(expr) {
+        Expr::Optional(inner) => eval_yq_owned_match_node::<W, S>(inner, value, true, depth + 1),
+        Expr::Comma(parts) => {
+            for part in parts {
+                if let Some(node) =
+                    eval_yq_owned_match_node::<W, S>(part, value, optional, depth + 1)?
+                {
+                    return Ok(Some(node));
+                }
+            }
+            Ok(None)
+        }
+        Expr::TrackedVar(tv) => {
+            if let Some(BindOrigin::Constructed(tree)) = &tv.node {
+                if let Some(node) = yq_constructed_to_match_node(tree, &tv.value) {
+                    return Ok(Some(node));
+                }
+            }
+            Ok(YqMatchNode::of_owned(&tv.value).map(YqMatchNode::into_owned))
+        }
+        Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted) => {
+            if let StandardJson::Object(fields) = value {
+                let checked = match effective_fields_checked(fields, S::COLLAPSE_DUPLICATE_KEYS) {
+                    Ok(f) => f,
+                    Err(e) => return Err(QueryResult::Error(e)),
+                };
+                let recorded = int_mapping_keys::root_key_nodes();
+                let mut occ: BTreeMap<String, usize> = BTreeMap::new();
+                let mut out = vec_with_capacity(checked.len());
+                for field in &checked {
+                    let Some((key, _)) = key_display_string_kind(&field.key) else {
+                        return Err(QueryResult::Error(fields.malformed_member_error()));
+                    };
+                    let node = lookup_recorded_key_node(recorded.as_deref(), &key, &mut occ);
+                    out.push(node);
+                }
+                return Ok(Some(YqMatchNode::Seq(out)));
+            }
+            eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional)
+        }
+        Expr::Array(inner) => {
+            let mut branches = Vec::new();
+            collect_comma_branches_eval(inner, &mut branches);
+            let mut out = Vec::new();
+            for branch in branches {
+                if matches!(unwrap_paren(branch), Expr::Builtin(Builtin::Empty)) {
+                    continue;
+                }
+                eval_yq_owned_match_stream::<W, S>(branch, value, optional, depth + 1, &mut out)?;
+            }
+            Ok(Some(YqMatchNode::Seq(out)))
+        }
+        Expr::SliceExpr { target, start, end } => {
+            let Some(YqMatchNode::Seq(items)) =
+                eval_yq_owned_match_node::<W, S>(target, value, optional, depth + 1)?
+            else {
+                return eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional);
+            };
+            let lo = eval_yq_owned_slice_bound::<W, S>(start.as_deref(), value, optional)?;
+            let hi = eval_yq_owned_slice_bound::<W, S>(end.as_deref(), value, optional)?;
+            let (a, b) = yq_slice_range(items.len(), lo, hi);
+            Ok(Some(YqMatchNode::Seq(items[a..b].to_vec())))
+        }
+        Expr::IndexExpr { target, key } => {
+            let Some(base) = eval_yq_owned_match_node::<W, S>(target, value, optional, depth + 1)?
+            else {
+                return eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional);
+            };
+            if let Some(step) = eval_yq_owned_index_step::<W, S>(key, value, optional)? {
+                return Ok(Some(yq_match_node_step(base, step)));
+            }
+            eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional)
+        }
+        Expr::Object(entries) => {
+            let mut out = vec_with_capacity(entries.len());
+            for entry in entries {
+                let kn = match &entry.key {
+                    ObjectKey::Literal(s) => {
+                        YqMatchNode::Scalar(YqScalarNode::of_document(s, None, false).into_owned())
+                    }
+                    ObjectKey::Expr(k) => {
+                        match eval_yq_owned_match_node::<W, S>(k, value, optional, depth + 1)? {
+                            Some(n) => n,
+                            None => continue,
+                        }
+                    }
+                    ObjectKey::Bare => {
+                        return eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional);
+                    }
+                };
+                let Some(vn) =
+                    eval_yq_owned_match_node::<W, S>(&entry.value, value, optional, depth + 1)?
+                else {
+                    continue;
+                };
+                out.push((kn, vn));
+            }
+            Ok(Some(YqMatchNode::Map(out)))
+        }
+        Expr::Arithmetic {
+            op: ArithOp::Add,
+            left,
+            right,
+        } => {
+            let l = eval_yq_owned_match_node::<W, S>(left, value, optional, depth + 1)?;
+            let r = eval_yq_owned_match_node::<W, S>(right, value, optional, depth + 1)?;
+            if let (Some(YqMatchNode::Seq(mut lv)), Some(YqMatchNode::Seq(rv))) = (l, r) {
+                lv.extend(rv);
+                return Ok(Some(YqMatchNode::Seq(lv)));
+            }
+            eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional)
+        }
+        Expr::Pipe(stages) if !stages.is_empty() => {
+            eval_yq_owned_match_pipe::<W, S>(stages, value, optional, depth + 1)
+        }
+        _ => eval_yq_owned_match_node_fallback::<W, S>(expr, value, optional),
+    }
+}
+
+fn collect_comma_branches_eval<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match unwrap_paren(expr) {
+        Expr::Comma(parts) => {
+            for p in parts {
+                collect_comma_branches_eval(p, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn eval_yq_owned_slice_bound<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    bound: Option<&Expr>,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+) -> Result<Option<i64>, QueryResult<'a, W>> {
+    let Some(b) = bound else {
+        return Ok(None);
+    };
+    let owned = match eval_single::<W, S>(b, value.clone(), optional) {
+        QueryResult::One(v) => match to_owned::<S, _>(&v) {
+            Ok(o) => o,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::OneCursor(c) => match to_owned::<S, _>(&c.value()) {
+            Ok(o) => o,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::Owned(v) => v,
+        QueryResult::ManyOwned(v) if !v.is_empty() => v.into_iter().next().unwrap(),
+        QueryResult::Many(v) if !v.is_empty() => {
+            match to_owned::<S, _>(&v.into_iter().next().unwrap()) {
+                Ok(o) => o,
+                Err(e) => return Err(suppress_or_raise(e, optional)),
+            }
+        }
+        QueryResult::Partial(vs, _) if !vs.is_empty() => vs.into_iter().next().unwrap(),
+        QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+        QueryResult::Break(l) => return Err(QueryResult::Break(l)),
+        QueryResult::Halt(c) => return Err(QueryResult::Halt(c)),
+        _ => return Ok(None),
+    };
+    match owned {
+        OwnedValue::Int(i) | OwnedValue::NumberLiteral(NumberRepr::Int(i), _) => Ok(Some(i)),
+        OwnedValue::Float(f) | OwnedValue::NumberLiteral(NumberRepr::Float(f), _)
+            if f.is_finite() =>
+        {
+            Ok(Some(f as i64))
+        }
+        OwnedValue::Null => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+fn yq_match_node_step(node: YqMatchNode<'static>, step: OwnedValue) -> YqMatchNode<'static> {
+    match (node, step) {
+        (
+            YqMatchNode::Seq(items),
+            OwnedValue::Int(idx) | OwnedValue::NumberLiteral(NumberRepr::Int(idx), _),
+        ) => {
+            let slot = if idx < 0 {
+                usize::try_from(idx.unsigned_abs())
+                    .ok()
+                    .and_then(|a| items.len().checked_sub(a))
+            } else {
+                usize::try_from(idx).ok()
+            };
+            slot.and_then(|i| items.into_iter().nth(i))
+                .unwrap_or_else(|| {
+                    YqMatchNode::Scalar(
+                        YqScalarNode::of_document("null", Some("!!null"), true).into_owned(),
+                    )
+                })
+        }
+        (YqMatchNode::Map(entries), OwnedValue::String(name)) => {
+            let target = YqMatchNode::Scalar(YqScalarNode::of_document(&name, None, false));
+            entries
+                .into_iter()
+                .find(|(k, _)| k.matches(&target))
+                .map(|(_, v)| v)
+                .unwrap_or_else(|| {
+                    YqMatchNode::Scalar(
+                        YqScalarNode::of_document("null", Some("!!null"), true).into_owned(),
+                    )
+                })
+        }
+        _ => YqMatchNode::Scalar(
+            YqScalarNode::of_document("null", Some("!!null"), true).into_owned(),
+        ),
+    }
+}
+
+fn eval_yq_owned_index_step<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    key: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+) -> Result<Option<OwnedValue>, QueryResult<'a, W>> {
+    let owned = match eval_single::<W, S>(key, value.clone(), optional) {
+        QueryResult::One(v) => match to_owned::<S, _>(&v) {
+            Ok(o) => o,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::OneCursor(c) => match to_owned::<S, _>(&c.value()) {
+            Ok(o) => o,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::Owned(v) => v,
+        QueryResult::ManyOwned(v) if !v.is_empty() => v.into_iter().next().unwrap(),
+        QueryResult::Many(v) if !v.is_empty() => {
+            match to_owned::<S, _>(&v.into_iter().next().unwrap()) {
+                Ok(o) => o,
+                Err(e) => return Err(suppress_or_raise(e, optional)),
+            }
+        }
+        QueryResult::Partial(vs, _) if !vs.is_empty() => vs.into_iter().next().unwrap(),
+        QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+        QueryResult::Break(l) => return Err(QueryResult::Break(l)),
+        QueryResult::Halt(c) => return Err(QueryResult::Halt(c)),
+        _ => return Ok(None),
+    };
+    Ok(Some(owned))
+}
+
+fn eval_yq_owned_match_stream<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    branch: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+    depth: usize,
+    out: &mut Vec<YqMatchNode<'static>>,
+) -> Result<(), QueryResult<'a, W>> {
+    // Handle `[$l[] | select(...)]` and multi-output branches while preserving `YqMatchNode`s.
+    let peel_dotless = |st: &Expr| {
+        let s = unwrap_paren(st);
+        s.yq_dotless_bracket().map_or(s, unwrap_paren)
+    };
+    if let Expr::Pipe(stages) = unwrap_paren(branch) {
+        if let Some(iter_pos) = stages
+            .iter()
+            .position(|st| matches!(peel_dotless(st), Expr::Iterate))
+        {
+            let prefix_items = if iter_pos == 0 {
+                match eval_yq_owned_match_node::<W, S>(&Expr::Identity, value, optional, depth + 1)?
+                {
+                    Some(YqMatchNode::Seq(items)) => Some(items),
+                    _ => None,
+                }
+            } else {
+                let prefix_expr = if iter_pos == 1 {
+                    stages[0].clone()
+                } else {
+                    Expr::Pipe(stages[..iter_pos].to_vec().into())
+                };
+                match eval_yq_owned_match_node::<W, S>(&prefix_expr, value, optional, depth + 1)? {
+                    Some(YqMatchNode::Seq(items)) => Some(items),
+                    _ => None,
+                }
+            };
+            if let Some(items) = prefix_items {
+                let tail = &stages[iter_pos + 1..];
+                if tail.is_empty() {
+                    out.extend(items);
+                    return Ok(());
+                }
+                if tail
+                    .iter()
+                    .all(|st| matches!(unwrap_paren(st), Expr::Builtin(Builtin::Select(_))))
+                {
+                    let owned_base = if iter_pos == 0 {
+                        eval_single::<W, S>(&Expr::Identity, value.clone(), optional)
+                    } else {
+                        let prefix_expr = if iter_pos == 1 {
+                            stages[0].clone()
+                        } else {
+                            Expr::Pipe(stages[..iter_pos].to_vec().into())
+                        };
+                        eval_single::<W, S>(&prefix_expr, value.clone(), optional)
+                    };
+                    let owned_arr = match owned_base {
+                        QueryResult::Owned(OwnedValue::Array(arr)) => Some(arr),
+                        QueryResult::One(v) => match to_owned::<S, _>(&v) {
+                            Ok(OwnedValue::Array(arr)) => Some(arr),
+                            Ok(_) => None,
+                            Err(e) => return Err(suppress_or_raise(e, optional)),
+                        },
+                        QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+                        QueryResult::Break(l) => return Err(QueryResult::Break(l)),
+                        QueryResult::Halt(c) => return Err(QueryResult::Halt(c)),
+                        _ => None,
+                    };
+                    if let Some(arr) = owned_arr {
+                        if arr.len() == items.len() {
+                            let tail_expr = if tail.len() == 1 {
+                                tail[0].clone()
+                            } else {
+                                Expr::Pipe(tail.to_vec().into())
+                            };
+                            for (node, elem_val) in items.into_iter().zip(arr.iter()) {
+                                let reindexed = match elem_val.reindexed::<S>() {
+                                    Ok(doc) => doc,
+                                    Err(e) => return Err(suppress_or_raise(e, optional)),
+                                };
+                                match eval_single::<Vec<u64>, S>(
+                                    &tail_expr,
+                                    reindexed.root().value(),
+                                    optional,
+                                ) {
+                                    QueryResult::None => {}
+                                    QueryResult::ManyOwned(vs) if vs.is_empty() => {}
+                                    QueryResult::Many(vs) if vs.is_empty() => {}
+                                    QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+                                    QueryResult::Break(l) => return Err(QueryResult::Break(l)),
+                                    QueryResult::Halt(c) => return Err(QueryResult::Halt(c)),
+                                    _ => out.push(node),
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Single-valued structured expressions keep their exact `YqMatchNode`.
+    fn is_single_pipe(stages: &[Expr]) -> bool {
+        !stages.iter().any(|st| {
+            let s = unwrap_paren(st);
+            let peeled = s.yq_dotless_bracket().map_or(s, unwrap_paren);
+            match peeled {
+                Expr::Iterate | Expr::Comma(_) | Expr::Builtin(Builtin::Select(_)) => true,
+                Expr::Pipe(inner) => !is_single_pipe(inner),
+                _ => false,
+            }
+        })
+    }
+    if match unwrap_paren(branch) {
+        Expr::TrackedVar(_)
+        | Expr::Array(_)
+        | Expr::Object(_)
+        | Expr::SliceExpr { .. }
+        | Expr::IndexExpr { .. }
+        | Expr::Arithmetic {
+            op: ArithOp::Add, ..
+        }
+        | Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted) => true,
+        Expr::Pipe(stages) => is_single_pipe(stages),
+        _ => false,
+    } {
+        if let Some(node) = eval_yq_owned_match_node::<W, S>(branch, value, optional, depth + 1)? {
+            out.push(node);
+        }
+        return Ok(());
+    }
+    // Multi-output fallback (e.g. `.[]`, `select(...)`).
+    match eval_single::<W, S>(branch, value.clone(), optional) {
+        QueryResult::One(v) => match to_owned::<S, _>(&v) {
+            Ok(o) => {
+                if let Some(n) = YqMatchNode::of_owned(&o) {
+                    out.push(n.into_owned());
+                }
+            }
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::OneCursor(c) => match to_owned::<S, _>(&c.value()) {
+            Ok(o) => {
+                if let Some(n) = YqMatchNode::of_owned(&o) {
+                    out.push(n.into_owned());
+                }
+            }
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::Owned(o) => {
+            if let Some(n) = YqMatchNode::of_owned(&o) {
+                out.push(n.into_owned());
+            }
+        }
+        QueryResult::ManyOwned(vs) => {
+            for o in &vs {
+                if let Some(n) = YqMatchNode::of_owned(o) {
+                    out.push(n.into_owned());
+                }
+            }
+        }
+        QueryResult::Many(vs) => {
+            for v in &vs {
+                match to_owned::<S, _>(v) {
+                    Ok(o) => {
+                        if let Some(n) = YqMatchNode::of_owned(&o) {
+                            out.push(n.into_owned());
+                        }
+                    }
+                    Err(e) => return Err(suppress_or_raise(e, optional)),
+                }
+            }
+        }
+        QueryResult::Partial(vs, _) => {
+            for o in &vs {
+                if let Some(n) = YqMatchNode::of_owned(o) {
+                    out.push(n.into_owned());
+                }
+            }
+        }
+        QueryResult::None => {}
+        QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+        QueryResult::Break(l) => return Err(QueryResult::Break(l)),
+        QueryResult::Halt(c) => return Err(QueryResult::Halt(c)),
+    }
+    Ok(())
+}
+
+fn eval_yq_owned_match_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    stages: &[Expr],
+    value: &StandardJson<'a, W>,
+    optional: bool,
+    depth: usize,
+) -> Result<Option<YqMatchNode<'static>>, QueryResult<'a, W>> {
+    let (head, rest) = stages.split_first().unwrap();
+    let mut cur = match eval_yq_owned_match_node::<W, S>(head, value, optional, depth + 1)? {
+        Some(n) => n,
+        None => return Ok(None),
+    };
+    for stage in rest {
+        let mut s = unwrap_paren(stage);
+        let stage_opt = match s {
+            Expr::Optional(inner) => {
+                s = unwrap_paren(inner);
+                true
+            }
+            _ => optional,
+        };
+        if let Some(bracket) = s.yq_dotless_bracket().or_else(|| s.yq_dotless_index_expr()) {
+            s = unwrap_paren(bracket);
+        }
+        match s {
+            Expr::Identity => {}
+            Expr::Slice { start, end, .. } => {
+                let YqMatchNode::Seq(items) = cur else {
+                    return eval_yq_owned_match_node_fallback::<W, S>(
+                        &Expr::Pipe(stages.to_vec().into()),
+                        value,
+                        optional,
+                    );
+                };
+                let (a, b) = yq_slice_range(items.len(), *start, *end);
+                cur = YqMatchNode::Seq(items[a..b].to_vec());
+            }
+            Expr::SliceExpr { target, start, end }
+                if matches!(unwrap_paren(target), Expr::Identity) =>
+            {
+                let YqMatchNode::Seq(items) = cur else {
+                    return eval_yq_owned_match_node_fallback::<W, S>(
+                        &Expr::Pipe(stages.to_vec().into()),
+                        value,
+                        optional,
+                    );
+                };
+                let lo = eval_yq_owned_slice_bound::<W, S>(start.as_deref(), value, stage_opt)?;
+                let hi = eval_yq_owned_slice_bound::<W, S>(end.as_deref(), value, stage_opt)?;
+                let (a, b) = yq_slice_range(items.len(), lo, hi);
+                cur = YqMatchNode::Seq(items[a..b].to_vec());
+            }
+            Expr::Index { idx, .. } => {
+                cur = yq_match_node_step(cur, OwnedValue::Int(*idx));
+            }
+            Expr::Field(name) => {
+                cur = yq_match_node_step(cur, OwnedValue::String(name.clone().into()));
+            }
+            Expr::IndexExpr { target, key } if matches!(unwrap_paren(target), Expr::Identity) => {
+                if let Some(step) = eval_yq_owned_index_step::<W, S>(key, value, stage_opt)? {
+                    cur = yq_match_node_step(cur, step);
+                } else {
+                    return eval_yq_owned_match_node_fallback::<W, S>(
+                        &Expr::Pipe(stages.to_vec().into()),
+                        value,
+                        optional,
+                    );
+                }
+            }
+            Expr::Builtin(Builtin::Keys | Builtin::KeysUnsorted) => match cur {
+                YqMatchNode::Map(entries) => {
+                    cur = YqMatchNode::Seq(entries.into_iter().map(|(k, _)| k).collect());
+                }
+                YqMatchNode::Seq(items) => {
+                    cur = YqMatchNode::Seq(
+                        (0..items.len())
+                            .map(|i| {
+                                let text = i.to_string();
+                                YqMatchNode::Scalar(
+                                    YqScalarNode::of_document(&text, Some("!!int"), true)
+                                        .into_owned(),
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+                _ => {
+                    return eval_yq_owned_match_node_fallback::<W, S>(
+                        &Expr::Pipe(stages.to_vec().into()),
+                        value,
+                        optional,
+                    );
+                }
+            },
+            Expr::Builtin(Builtin::FromYaml) => {
+                let YqMatchNode::Scalar(ref sc) = cur else {
+                    return eval_yq_owned_match_node_fallback::<W, S>(
+                        &Expr::Pipe(stages.to_vec().into()),
+                        value,
+                        optional,
+                    );
+                };
+                if sc.tag != "!!str" {
+                    continue;
+                }
+                match yq_match_node_from_text(&sc.text, false) {
+                    Some(parsed) => cur = parsed,
+                    None => {
+                        return eval_yq_owned_match_node_fallback::<W, S>(
+                            &Expr::Pipe(stages.to_vec().into()),
+                            value,
+                            optional,
+                        );
+                    }
+                }
+            }
+            Expr::Builtin(Builtin::FromJson) => {
+                let YqMatchNode::Scalar(ref sc) = cur else {
+                    return eval_yq_owned_match_node_fallback::<W, S>(
+                        &Expr::Pipe(stages.to_vec().into()),
+                        value,
+                        optional,
+                    );
+                };
+                if sc.tag != "!!str" {
+                    continue;
+                }
+                match yq_match_node_from_text(&sc.text, true) {
+                    Some(parsed) => cur = parsed,
+                    None => {
+                        return eval_yq_owned_match_node_fallback::<W, S>(
+                            &Expr::Pipe(stages.to_vec().into()),
+                            value,
+                            optional,
+                        );
+                    }
+                }
+            }
+            _ => {
+                return eval_yq_owned_match_node_fallback::<W, S>(
+                    &Expr::Pipe(stages.to_vec().into()),
+                    value,
+                    optional,
+                );
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn eval_yq_owned_match_node_fallback<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+) -> Result<Option<YqMatchNode<'static>>, QueryResult<'a, W>> {
+    let owned = match eval_single::<W, S>(expr, value.clone(), optional) {
+        QueryResult::One(v) => match to_owned::<S, _>(&v) {
+            Ok(o) => o,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::OneCursor(c) => match to_owned::<S, _>(&c.value()) {
+            Ok(o) => o,
+            Err(e) => return Err(suppress_or_raise(e, optional)),
+        },
+        QueryResult::Owned(v) => v,
+        QueryResult::ManyOwned(v) if !v.is_empty() => v.into_iter().next().unwrap(),
+        QueryResult::ManyOwned(_) | QueryResult::None => return Ok(None),
+        QueryResult::Many(v) if !v.is_empty() => {
+            match to_owned::<S, _>(&v.into_iter().next().unwrap()) {
+                Ok(o) => o,
+                Err(e) => return Err(suppress_or_raise(e, optional)),
+            }
+        }
+        QueryResult::Many(_) => return Ok(None),
+        QueryResult::Partial(vs, _) if !vs.is_empty() => vs.into_iter().next().unwrap(),
+        QueryResult::Partial(_, _) => return Ok(None),
+        QueryResult::Error(e) => return Err(QueryResult::Error(e)),
+        QueryResult::Break(l) => return Err(QueryResult::Break(l)),
+        QueryResult::Halt(c) => return Err(QueryResult::Halt(c)),
+    };
+    Ok(YqMatchNode::of_owned(&owned).map(YqMatchNode::into_owned))
+}
+
+/// Evaluate `omit`/`pick` keys in yq owned mode (`eval.rs`) into a list of [`YqMatchNode`]s (#8262).
+#[cold]
+#[inline(never)]
+pub(crate) fn eval_yq_owned_key_nodes<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    keys_expr: &Expr,
+    value: &StandardJson<'a, W>,
+    optional: bool,
+) -> Result<Vec<YqMatchNode<'static>>, QueryResult<'a, W>> {
+    match eval_yq_owned_match_node::<W, S>(keys_expr, value, optional, 0)? {
+        Some(node) => Ok(yq_match_node_to_arg_list(node)),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Look up the `YqMatchNode` for occurrence `occ[display]` of `display` in `recorded`, falling
+/// back to a plain `!!str` scalar of `display` (#8262).
+fn lookup_recorded_key_node(
+    recorded: Option<&[(String, YqMatchNode<'static>)]>,
+    display: &str,
+    occ: &mut BTreeMap<String, usize>,
+) -> YqMatchNode<'static> {
+    let want_occ = {
+        let entry = occ.entry(display.to_string()).or_insert(0);
+        let cur = *entry;
+        *entry += 1;
+        cur
+    };
+    if let Some(list) = recorded {
+        let mut seen = 0usize;
+        for (name, node) in list {
+            if name == display {
+                if seen == want_occ {
+                    return node.clone();
+                }
+                seen += 1;
+            }
+        }
+    }
+    YqMatchNode::Scalar(YqScalarNode::of_document(display, None, false).into_owned())
+}
+
+/// yq `pick` on an owned `StandardJson::Object`, matching each field by its [`YqMatchNode`]
+/// (tag + text, #8262) and keeping duplicate picked keys in order.
+#[cold]
+#[inline(never)]
+fn yq_owned_object_pick<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    fields: &crate::json::light::JsonFields<'a, W>,
+    arg_nodes: &[YqMatchNode<'static>],
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let copied_merge = fields.has_resolvable_merge_key();
+    let checked = match effective_fields_checked(fields, S::COLLAPSE_DUPLICATE_KEYS) {
+        Ok(f) => f,
+        Err(e) => return QueryResult::Error(e),
+    };
+    let recorded = int_mapping_keys::root_key_nodes();
+    let mut occ: BTreeMap<String, usize> = BTreeMap::new();
+    let mut resolved_fields = vec_with_capacity(checked.len());
+    for field in &checked {
+        let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
+            return QueryResult::Error(fields.malformed_member_error());
+        };
+        let node = lookup_recorded_key_node(recorded.as_deref(), &key, &mut occ);
+        resolved_fields.push((key, is_fallback, node, field));
+    }
+    let mut result = super::eval_generic::ObjectBuilder::new();
+    let mut picked_key_nodes: int_mapping_keys::MapKeyNodeList = Vec::new();
+    let track_key_nodes = int_mapping_keys::has_scope();
+    for arg in arg_nodes {
+        let mut found = None;
+        let mut collide_key: Option<&str> = None;
+        for (resolved, is_fallback, key_node, field) in &resolved_fields {
+            if !key_node.matches(arg) {
+                continue;
+            }
+            match found {
+                None => found = Some((resolved, *is_fallback, key_node, field)),
+                Some((_, first_is_fallback, _, _)) if first_is_fallback || *is_fallback => {
+                    collide_key = Some(resolved.as_ref());
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(key) = collide_key {
+            return QueryResult::Error(EvalError::colliding_display_key(key));
+        }
+        if let Some((key, _, key_node, field)) = found {
+            let owned = to_owned_or_suppress!(&field.value, optional);
+            result.push::<S>(key.to_string(), owned);
+            if track_key_nodes {
+                picked_key_nodes.push((key.to_string(), key_node.clone()));
+            }
+        }
+    }
+    if copied_merge && result.map().contains_key("<<") {
+        result.set_copied_merge();
+    }
+    if track_key_nodes {
+        int_mapping_keys::replace_root_key_nodes(picked_key_nodes);
+    }
+    QueryResult::Owned(OwnedValue::Object(result.finish()))
+}
+
+/// yq `omit` on an owned `StandardJson::Object`, matching each field by its [`YqMatchNode`]
+/// (tag + text, #8262).
+#[cold]
+#[inline(never)]
+fn yq_owned_object_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    fields: &crate::json::light::JsonFields<'a, W>,
+    arg_nodes: &[YqMatchNode<'static>],
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let copied_merge = fields.has_resolvable_merge_key();
+    let checked = match effective_fields_checked(fields, S::COLLAPSE_DUPLICATE_KEYS) {
+        Ok(f) => f,
+        Err(e) => return QueryResult::Error(e),
+    };
+    let recorded = int_mapping_keys::root_key_nodes();
+    let mut occ: BTreeMap<String, usize> = BTreeMap::new();
+    let mut result = super::eval_generic::ObjectBuilder::new();
+    let mut guard = DisplayKeyGuard::default();
+    let mut kept_key_nodes: int_mapping_keys::MapKeyNodeList = Vec::new();
+    let track_key_nodes = int_mapping_keys::has_scope();
+    for field in &checked {
+        let Some((key, is_fallback)) = key_display_string_kind(&field.key) else {
+            return QueryResult::Error(fields.malformed_member_error());
+        };
+        let key_node = lookup_recorded_key_node(recorded.as_deref(), &key, &mut occ);
+        if !arg_nodes.iter().any(|arg| arg.matches(&key_node)) {
+            if !guard.check(result.map(), &key, is_fallback) {
+                return QueryResult::Error(EvalError::colliding_display_key(&key));
+            }
+            let owned = to_owned_or_suppress!(&field.value, optional);
+            result.push::<S>(key.to_string(), owned);
+            if track_key_nodes {
+                kept_key_nodes.push((key.to_string(), key_node));
+            }
+        }
+    }
+    if copied_merge && result.map().contains_key("<<") {
+        result.set_copied_merge();
+    }
+    if track_key_nodes {
+        int_mapping_keys::replace_root_key_nodes(kept_key_nodes);
+    }
+    QueryResult::Owned(OwnedValue::Object(result.finish()))
 }
 
 fn is_omit_key_meta_assign(e: &Expr) -> bool {
@@ -143134,6 +144809,40 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Cow::Borrowed(keys_expr)
     };
     let keys_expr = lowered_keys.as_ref();
+    if S::TAG == EvalTag::Yq {
+        let arg_nodes = match eval_yq_owned_key_nodes::<W, S>(keys_expr, &value, optional) {
+            Ok(nodes) => nodes,
+            Err(res) => return res,
+        };
+        // #8266: yq's `omitOperator` leaves an alias node alone (its kind is neither mapping nor
+        // sequence), so `.r |= omit([0])` over `r: *b` keeps every item (after evaluating
+        // `keys_expr`).
+        if yq_update_target_is_alias::active() {
+            return yq_omit_unchanged::<W>(value);
+        }
+        return match &value {
+            StandardJson::Object(fields) => {
+                yq_owned_object_omit::<W, S>(fields, &arg_nodes, optional)
+            }
+            StandardJson::Array(elements) => {
+                let arr: Vec<_> = (*elements).collect();
+                let mut kept = vec_with_capacity(arr.len());
+                for (index, elem) in arr.iter().enumerate() {
+                    let text = index.to_string();
+                    let idx_node =
+                        YqMatchNode::Scalar(YqScalarNode::of_document(&text, Some("!!int"), true));
+                    if !arg_nodes.iter().any(|arg| arg.matches(&idx_node)) {
+                        match to_owned::<S, _>(elem) {
+                            Ok(v) => kept.push(v),
+                            Err(e) => return suppress_or_raise(e, optional),
+                        }
+                    }
+                }
+                QueryResult::Owned(OwnedValue::array_from(kept))
+            }
+            _ => yq_omit_unchanged::<W>(value),
+        };
+    }
     // Evaluate the keys expression to get the array of keys to omit.
     //
     // #1755: to_owned, not to_owned_lossy -- an undecodable keys value

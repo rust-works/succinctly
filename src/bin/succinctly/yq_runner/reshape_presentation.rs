@@ -58,10 +58,9 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::SortBy(f)) => supported(f) || sort_key_filter(f),
         Expr::Builtin(Builtin::Sort | Builtin::Flatten | Builtin::Pivot) => true,
         Expr::Builtin(Builtin::FlattenDepth(depth)) => is_closed_literal(depth),
-        // Paths given as a literal for `pick`; `omit` also replays pure computed keys such as
-        // `omit([(length - 1)])`, `omit([])`, and styled key literals (#8266).
-        Expr::Builtin(Builtin::Pick(paths)) => is_closed_literal(paths),
-        Expr::Builtin(Builtin::Omit(paths)) => {
+        // Paths given as a literal or pure computed keys (such as `[(length - 1)]`, `[]`,
+        // non-array/mapping keys, and styled key literals) for `pick` and `omit` (#8266, #8262).
+        Expr::Builtin(Builtin::Pick(paths) | Builtin::Omit(paths)) => {
             is_closed_literal(paths) || omit_keys_supported(paths)
         }
         // #5439: `load("f.yaml")` of a literal name is the file's document with its own presentation,
@@ -3005,15 +3004,28 @@ fn flatten_pairs(
 /// yq prints twice and a mapping cannot hold, is the plain route's).
 fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
     let (value, tree) = input;
-    let OwnedValue::Array(keys) = evaluated(keys, &OwnedValue::Null)? else {
-        return None;
+    let lowered = yq_lower_omit_keys_meta(keys);
+    let keys_owned = evaluated(&lowered, value)?;
+    let map_keys: Vec<OwnedValue>;
+    let keys: &[OwnedValue] = match &keys_owned {
+        OwnedValue::Array(arr) => &arr[..],
+        OwnedValue::Object(map) => {
+            let mut flat = Vec::with_capacity(map.len() * 2);
+            for (k, v) in map {
+                flat.push(OwnedValue::String(k.into()));
+                flat.push(v.clone());
+            }
+            map_keys = flat;
+            &map_keys
+        }
+        _ => &[],
     };
     match value {
         OwnedValue::Object(members) => {
             let mut picked = IndexMap::new();
             let mut fields = IndexMap::new();
             let mut key_metas = IndexMap::new();
-            for key in &keys {
+            for key in keys {
                 // The first member whose key node matches the listed one (#8262).
                 let Some(wanted) = YqScalarNode::of_owned(key) else {
                     continue;
@@ -3044,7 +3056,7 @@ fn pick_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithCommen
         OwnedValue::Array(items) => {
             let mut picked = Vec::new();
             let mut children = Vec::new();
-            for index in &keys {
+            for index in keys {
                 let (OwnedValue::Int(index) | OwnedValue::NumberLiteral(NumberRepr::Int(index), _)) =
                     index
                 else {

@@ -228,7 +228,7 @@ pub use eval::yq_parse_int64;
 pub use eval::{yq_lower_omit_keys_meta, yq_omit_sequence_index};
 // #8262: how yq's `omit`/`pick` match a mapping key, shared with the CLI's comment-keeping route.
 #[doc(hidden)]
-pub use eval::YqScalarNode;
+pub use eval::{YqMatchNode, YqScalarNode};
 // #8020: whether a yq `select` condition can read a node differently on the owned value.
 #[doc(hidden)]
 pub use eval::{
@@ -245,7 +245,7 @@ pub use eval::int_mapping_keys;
 #[doc(hidden)]
 pub use eval::yq_unread_rhs_write;
 #[doc(hidden)]
-pub use eval_generic::collect_int_mapping_keys;
+pub use eval_generic::{collect_int_mapping_keys, collect_map_key_nodes};
 #[doc(hidden)]
 pub use glob::yq_match_key;
 // #6560: the CLI's switch for reading `$ENV` once; `std` only, like the `thread_local!` behind it.

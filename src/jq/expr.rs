@@ -330,13 +330,18 @@ impl Tracked {
     }
 }
 
-/// Sparse tree of document node origins inside a yq constructed array or object (#8266),
-/// so `as`-bound constructions (`[.i] as $l`, `{"k": .i} as $m`, `[$k] as $l`) preserve
-/// the document node identity of their cursor-backed leaves for `omit(...)`.
+/// Sparse tree of document node origins inside a yq constructed array or object (#8266).
+///
+/// Carries document node identity and tag/text across `as`-bound constructions (`[.i] as $l`,
+/// `{"k": .i} as $m`, `[$k] as $l`, `.l[1:] as $k`) for `omit`/`pick`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YqConstructedNodes {
     /// A document node `(node_id, document_token)`.
     Node { node: usize, document: usize },
+    /// A pre-resolved yq match node (tag + text, collection, or alias) carried across
+    /// computed bindings (`from_yaml`, `.l[1:]`, `keys[1:]`, `$l + [...]`) and into `eval.rs`
+    /// (#8262).
+    Match(Box<super::eval::YqMatchNode<'static>>),
     /// A constructed sequence whose elements may carry document node origins.
     Seq(Vec<Option<Self>>),
     /// A constructed mapping whose entries may carry document node origins.

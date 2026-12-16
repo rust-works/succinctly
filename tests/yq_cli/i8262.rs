@@ -9,9 +9,11 @@ use std::process::{Command, Stdio};
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use crate::run_yq_stdin;
+use crate::{run_jq_stdin, run_yq_stdin};
 
 const JSON: &[&str] = &["-o=json", "-I0"];
+const EA_JSON: &[&str] = &["ea", "-o=json", "-I0"];
+const SPEC_JSON: &[&str] = &["--yaml-fix-merge-anchor-to-spec", "-o=json", "-I0"];
 
 /// The issue's rows.
 #[test]
@@ -145,27 +147,63 @@ fn the_first_output_of_the_argument_8262() -> Result<()> {
     Ok(())
 }
 
-/// A non-list or empty keys expression keeps every member for `omit` (matching yq v4.53.3 since
-/// #8266), stays refused for `pick`, and an error still surfaces.
+/// A non-list, empty, or mapping keys expression follows yq's `keysNode.Content` for both `omit`
+/// and `pick` (matching yq v4.53.3), while scalar/alias `pick` targets and key errors still error.
 #[test]
 fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
-    let doc = "m: {0x0: a, k: b}\n";
+    let doc =
+        "m: {0x0: a, \"0x0\": b, 1: c, k: d}\ns: [10, 20, 30]\nbase: &b {0x0: a, k: d}\nr: *b\n";
     for (filter, expected) in [
-        (".m | omit(\"k\")", "{\"0x0\":\"a\",\"k\":\"b\"}\n"),
-        (".m | omit(empty)", "{\"0x0\":\"a\",\"k\":\"b\"}\n"),
-        (".m | omit(\"k\")?", "{\"0x0\":\"a\",\"k\":\"b\"}\n"),
-        (".m | omit(empty)?", "{\"0x0\":\"a\",\"k\":\"b\"}\n"),
+        (
+            ".m | omit(\"k\")",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
+        ),
+        (
+            ".m | omit(empty)",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
+        ),
+        (
+            ".m | omit(\"k\")?",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
+        ),
+        (
+            ".m | omit(empty)?",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"k\":\"d\"}\n",
+        ),
+        (".m | pick(\"k\")", "{}\n"),
+        (".m | pick(1)", "{}\n"),
+        (".m | pick(null)", "{}\n"),
+        (".m | pick({})", "{}\n"),
+        (".m | pick(empty)", "{}\n"),
+        (".m | pick(select(false))", "{}\n"),
+        (".m | pick(\"k\")?", "{}\n"),
+        (".m | pick(empty)?", "{}\n"),
+        (
+            ".m | pick({\"0x0\": 0x0})",
+            "{\"0x0\":\"b\",\"0x0\":\"a\"}\n",
+        ),
+        (".s | pick(\"k\")", "[]\n"),
+        (".s | pick(1)", "[]\n"),
+        (".s | pick(null)", "[]\n"),
+        (".s | pick(select(false))", "[]\n"),
+        (".s | pick({\"0\": 1})", "[10,20]\n"),
+        (
+            ".m | pick([(\"k\" | . style = \"double\")])",
+            "{\"k\":\"d\"}\n",
+        ),
+        (".m | pick([(\"k\" | . alias = \"x\")])", "{}\n"),
+        (".base |= pick([0x0]) | .r", "{\"0x0\":\"a\"}\n"),
     ] {
         let got = run_yq_stdin(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
     }
     for (filter, expected) in [
-        (
-            ".m | pick(\"k\")",
-            "Error: pick: argument must be an array of keys\n",
-        ),
         (".m | omit(error(\"boom\"))", "Error: boom\n"),
         (".m | pick(error(\"boom\"))", "Error: boom\n"),
+        (
+            ".m | pick([(\"k\" | . style = \"bogus\")])",
+            "Error: unknown style bogus\n",
+        ),
     ] {
         let (stdout, stderr, code) =
             crate::run_yq_stdin_with_stderr(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
@@ -176,6 +214,10 @@ fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
         );
         assert_ne!(code, 0, "{filter}");
     }
+    for filter in [".r | pick([0x0])", ".r |= pick([0x0])", "5 | pick(\"k\")"] {
+        let (_, code) = run_yq_stdin(filter, doc, JSON)?;
+        assert_ne!(code, 0, "{filter}");
+    }
     for filter in [
         "[.m | omit(error(\"x\"))?] | .[]",
         "[.m | pick(error(\"x\"))?] | .[]",
@@ -183,20 +225,93 @@ fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
         let got = run_yq_stdin(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
         assert_eq!(got, (String::new(), 0), "{filter}");
     }
+    // jq mode keeps rejecting non-array / empty `pick` arguments.
+    let (_, code) = run_jq_stdin(".m | pick(\"k\")", "{\"m\":{\"k\":1}}", &["-c"])?;
+    assert_ne!(code, 0, "jq pick(\"k\") must stay an error");
+    let (_, code) = run_jq_stdin(".m | pick(empty)", "{\"m\":{\"k\":1}}", &["-c"])?;
+    assert_ne!(code, 0, "jq pick(empty) must stay an error");
     Ok(())
 }
 
-/// A list computed from the document holds nodes that lost their spelling (`TRUE` hands on as
-/// `true`), so it keeps the string match: the bool matches no key.
+/// Key lists computed from the document (slices, `keys`, `+`, `from_yaml`, `from_json`,
+/// variable arrays, and `select`-filtered streams) preserve tag and spelling (#8262).
 #[test]
-fn a_computed_list_keeps_the_old_meaning_8262() -> Result<()> {
-    let doc = "m: {true: v0, k: v1}\nl: [x, TRUE]\n";
+fn computed_key_lists_preserve_tags_and_spellings_8262() -> Result<()> {
+    let doc = "m: {true: v0, TRUE: v1, 0x0: a, \"0x0\": b, 1: c, \"1\": d, 1.0: f, k: v2}\n\
+         l: [x, TRUE, 0x0, \"1\"]\n";
     for (filter, expected) in [
         (
             ".l[1:] as $k | .m | omit($k)",
-            "{\"true\":\"v0\",\"k\":\"v1\"}\n",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
         ),
-        (".l[1:] as $k | .m | pick($k)", "{}\n"),
+        (
+            ".l[1:] as $k | .m | pick($k)",
+            "{\"TRUE\":\"v1\",\"0x0\":\"a\",\"1\":\"d\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit($l[1:])",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit($l[-2:])",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"b\",\"1\":\"c\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit($l[:2])",
+            "{\"true\":\"v0\",\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit($l[10:])",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit($l[0:0])",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".m | omit(keys | .[1:3])",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".m | omit(keys[1:3])",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".m | omit([keys[2]])",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l[1] as $a | .l[2] as $b | .m | omit([$a, $b])",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l[2] as $a | .m | omit([$a, \"k\"])",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit($l + [\"k\"])",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1.0\":\"f\"}\n",
+        ),
+        (
+            ".m | omit([0x0] + [\"k\"])",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"1.0\":\"f\"}\n",
+        ),
+        (
+            ".m | omit(\"[0x0, \\\"1\\\"]\" | from_yaml)",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"b\",\"1\":\"c\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".m | omit(\"[1.0, 0]\" | from_json)",
+            "{\"true\":\"v0\",\"TRUE\":\"v1\",\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l as $l | .m | omit([$l[] | select(. != \"x\")])",
+            "{\"true\":\"v0\",\"0x0\":\"b\",\"1\":\"c\",\"1.0\":\"f\",\"k\":\"v2\"}\n",
+        ),
+        (
+            ".l as $l | .m | pick($l)",
+            "{\"TRUE\":\"v1\",\"0x0\":\"a\",\"1\":\"d\"}\n",
+        ),
     ] {
         let got = run_yq_stdin(filter, doc, JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
@@ -295,6 +410,249 @@ fn the_comment_keeping_route_skips_what_matches_no_key_8262() -> Result<()> {
         ),
     ] {
         let got = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+    Ok(())
+}
+
+/// Mappings rebuilt before `omit`/`pick` (`|=`, post-write, chained calls, constructed int keys,
+/// and `--eval-all` / `ea`) keep each key's original tag and text (#8262).
+#[test]
+fn rebuilt_mappings_keep_key_tag_and_text_8262() -> Result<()> {
+    let doc = "m: {0x0: a, \"0x0\": b, 1: c, \"1\": d}\nl: [x, 0x0, \"1\"]\n";
+    for (filter, expected) in [
+        (
+            ".m |= omit([0x0])",
+            "{\"m\":{\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".m |= omit([\"0x0\"])",
+            "{\"m\":{\"0x0\":\"a\",\"1\":\"c\",\"1\":\"d\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".m |= pick([0x0])",
+            "{\"m\":{\"0x0\":\"a\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".m |= pick([\"0x0\"])",
+            "{\"m\":{\"0x0\":\"b\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".x = 1 | .m | omit([0x0])",
+            "{\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\"}\n",
+        ),
+        (
+            ".m.z = 9 | .m | omit([0x0])",
+            "{\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"z\":9}\n",
+        ),
+        (
+            ".m |= (.z = 9 | omit([0x0]))",
+            "{\"m\":{\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"z\":9},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".m |= (omit([0x0]) | omit([\"0x0\"]))",
+            "{\"m\":{\"1\":\"c\",\"1\":\"d\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".m |= (pick([0x0, \"0x0\"]) | omit([0x0]))",
+            "{\"m\":{\"0x0\":\"b\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".m |= omit(keys | .[0:1])",
+            "{\"m\":{\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".l[1:] as $k | .m |= omit($k)",
+            "{\"m\":{\"0x0\":\"b\",\"1\":\"c\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        (
+            ".l[1:] as $k | .m |= pick($k)",
+            "{\"m\":{\"0x0\":\"a\",\"1\":\"d\"},\"l\":[\"x\",0,\"1\"]}\n",
+        ),
+        ("{0: \"a\", \"1\": \"b\"} | omit([0])", "{\"1\":\"b\"}\n"),
+        (
+            "{0: \"a\", \"1\": \"b\"} | omit([\"0\"])",
+            "{\"0\":\"a\",\"1\":\"b\"}\n",
+        ),
+        (
+            ".m[2] = \"e\" | .m | omit([2])",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\"}\n",
+        ),
+        (
+            ".m[2] = \"e\" | .m | omit([\"2\"])",
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"1\":\"c\",\"1\":\"d\",\"2\":\"e\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+
+    let ea_docs = "m: {0x0: a, \"0x0\": b, k: c}\n---\nm: {0x0: d, \"0x0\": e, k: f}\n";
+    for (filter, expected) in [
+        (
+            ".m | omit([0x0])",
+            "{\"0x0\":\"b\",\"k\":\"c\"}\n{\"0x0\":\"e\",\"k\":\"f\"}\n",
+        ),
+        (".m | pick([0x0])", "{\"0x0\":\"a\"}\n{\"0x0\":\"d\"}\n"),
+        (
+            ".m |= omit([0x0])",
+            "{\"m\":{\"0x0\":\"b\",\"k\":\"c\"}}\n{\"m\":{\"0x0\":\"e\",\"k\":\"f\"}}\n",
+        ),
+        (
+            ".m | omit([(keys | .[0])])",
+            "{\"0x0\":\"b\",\"k\":\"c\"}\n{\"0x0\":\"e\",\"k\":\"f\"}\n",
+        ),
+        (
+            ".m | pick([(keys | .[0])])",
+            "{\"0x0\":\"a\"}\n{\"0x0\":\"d\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, ea_docs, EA_JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "ea {filter}");
+    }
+    Ok(())
+}
+
+/// Mappings with `<<` merge keys (plain and quoted, default and `--yaml-fix-merge-anchor-to-spec`),
+/// alias keys, collection keys, and uncertain custom-tagged keys match yq v4.53.3 (#8262).
+#[test]
+fn merge_alias_collection_and_custom_keys_8262() -> Result<()> {
+    let merge_doc = "base: &b\n  k: 1\nm:\n  <<: *b\n  0x0: a\n  \"0x0\": b\n  z: 2\n";
+    for (filter, flags, expected) in [
+        (
+            ".m | omit([\"<<\"])",
+            JSON,
+            "{\"k\":1,\"0x0\":\"b\",\"z\":2}\n",
+        ),
+        (".m | pick([\"<<\"])", JSON, "{}\n"),
+        (
+            ".m | omit([0x0])",
+            JSON,
+            "{\"k\":1,\"0x0\":\"b\",\"z\":2}\n",
+        ),
+        (
+            ".m | omit([\"0x0\"])",
+            JSON,
+            "{\"k\":1,\"0x0\":\"a\",\"z\":2}\n",
+        ),
+        (".m | omit(keys)", JSON, "{}\n"),
+        (".m | pick(keys)", JSON, "{\"k\":1,\"0x0\":\"b\",\"z\":2}\n"),
+        (
+            ".m | omit(keys | .[0:1])",
+            JSON,
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"z\":2}\n",
+        ),
+        (
+            ".m | omit([0x0])",
+            SPEC_JSON,
+            "{\"k\":1,\"0x0\":\"b\",\"z\":2}\n",
+        ),
+        (
+            ".m | omit([\"z\"])",
+            SPEC_JSON,
+            "{\"k\":1,\"0x0\":\"a\",\"0x0\":\"b\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, merge_doc, flags)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter} {flags:?}");
+    }
+
+    // Quoted `<<` is tagged `!!str`, so `omit(["<<"])` removes it and `pick(["<<"])` keeps it.
+    let quoted_merge = "b: &b {x: 1}\nn:\n  \"<<\": *b\n  0x0: a\n  \"0x0\": b\n  c: 2\n";
+    for (filter, flags, expected) in [
+        (".n | omit([\"c\"])", JSON, "{\"x\":1,\"0x0\":\"b\"}\n"),
+        (
+            ".n | omit([0x0])",
+            JSON,
+            "{\"x\":1,\"0x0\":\"b\",\"c\":2}\n",
+        ),
+        (
+            ".n | omit([\"0x0\"])",
+            JSON,
+            "{\"x\":1,\"0x0\":\"a\",\"c\":2}\n",
+        ),
+        (
+            ".n | omit([\"<<\"])",
+            JSON,
+            "{\"0x0\":\"a\",\"0x0\":\"b\",\"c\":2}\n",
+        ),
+        (".n | pick([\"<<\"])", JSON, "{\"x\":1}\n"),
+        (
+            ".n | omit([\"c\"])",
+            SPEC_JSON,
+            "{\"<<\":{\"x\":1},\"0x0\":\"a\",\"0x0\":\"b\"}\n",
+        ),
+        (
+            ".n | omit([0x0])",
+            SPEC_JSON,
+            "{\"<<\":{\"x\":1},\"0x0\":\"b\",\"c\":2}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, quoted_merge, flags)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter} {flags:?}");
+    }
+
+    // Alias keys never match any listed key (not even another reference to the same anchor).
+    let alias_doc = "a: &ak k\nm:\n  *ak : va\n  k: vb\n  0x0: vc\n";
+    for (filter, expected) in [
+        (".m | omit([\"k\"])", "{\"k\":\"va\",\"0x0\":\"vc\"}\n"),
+        (".m | pick([\"k\"])", "{\"k\":\"vb\"}\n"),
+        (
+            ".a as $x | .m | omit([$x])",
+            "{\"k\":\"va\",\"0x0\":\"vc\"}\n",
+        ),
+        (".m | omit([0x0])", "{\"k\":\"va\",\"k\":\"vb\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, alias_doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+
+    // Collection keys match recursively by tag and text (`recursiveNodeEqual`).
+    let coll_doc =
+        "m:\n  ? [1, 0x0]\n  : v1\n  ? [1, \"0x0\"]\n  : v2\n  ? {a: 1}\n  : v3\n  k: v4\n";
+    for (filter, expected) in [
+        (
+            ".m | omit([[1, 0x0]])",
+            "{\"\":\"v2\",\"\":\"v3\",\"k\":\"v4\"}\n",
+        ),
+        (
+            ".m | omit([[1, \"0x0\"]])",
+            "{\"\":\"v1\",\"\":\"v3\",\"k\":\"v4\"}\n",
+        ),
+        (
+            ".m | omit([{\"a\": 1}])",
+            "{\"\":\"v1\",\"\":\"v2\",\"k\":\"v4\"}\n",
+        ),
+        (
+            ".m | pick([[1, 0x0], \"k\"])",
+            "{\"\":\"v1\",\"k\":\"v4\"}\n",
+        ),
+        (".m | pick([{\"a\": 1}])", "{\"\":\"v3\"}\n"),
+    ] {
+        let got = run_yq_stdin(filter, coll_doc, JSON)?;
+        assert_eq!(got, (expected.to_string(), 0), "{filter}");
+    }
+
+    // Uncertain custom-tagged keys follow yq's `guessTagFromCustomType` YAML re-parse.
+    let custom_doc = "m:\n  !foo \"a: b\": v1\n  !foo \"# c\": v2\n  !foo \"[1]\": v3\n  \
+                      !foo \"\": v4\n  !foo \" 1 \": v5\n  !foo \"\\\"1\\\"\": v6\n  \
+                      !foo \"*x\": v7\n  k: v8\n";
+    for (filter, expected) in [
+        (
+            ".m | omit([null])",
+            "{\"a: b\":\"v1\",\"[1]\":\"v3\",\"\":\"v4\",\" 1 \":\"v5\",\"\\\"1\\\"\":\"v6\",\"*x\":\"v7\",\"k\":\"v8\"}\n",
+        ),
+        (".m | pick([null])", "{}\n"),
+        (
+            ".m | omit([\"\\\"1\\\"\"])",
+            "{\"a: b\":\"v1\",\"# c\":\"v2\",\"[1]\":\"v3\",\"\":\"v4\",\" 1 \":\"v5\",\"*x\":\"v7\",\"k\":\"v8\"}\n",
+        ),
+        (
+            ".m | omit([\" 1 \", \"\", \"*x\"])",
+            "{\"a: b\":\"v1\",\"# c\":\"v2\",\"[1]\":\"v3\",\"\":\"v4\",\" 1 \":\"v5\",\"\\\"1\\\"\":\"v6\",\"*x\":\"v7\",\"k\":\"v8\"}\n",
+        ),
+    ] {
+        let got = run_yq_stdin(filter, custom_doc, JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
     }
     Ok(())
