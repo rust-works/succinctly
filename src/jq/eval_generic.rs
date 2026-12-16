@@ -34045,20 +34045,36 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     FirstLeave::Identity(c) => match owned_identity_materialize::<V, S>(item) {
                         Ok(o) => {
                             match owned_identity_leaving_cursor::<S, V>(first, c, &o, optional) {
-                                Ok(id) => eval_owned_identity_pipe::<S, V>(
-                                    rest.stages(),
-                                    Cow::Owned(o),
+                                Ok(id) => {
+                                    // #8454, #9008: when `first` builds a detached value
+                                    // (`{"a": 9}`, `[1, 2]`, `1`, ...), detach outer live
+                                    // `YqBindSlot`s in `rest` here at the boundary so any inner
+                                    // `as $w` inside `rest` still binds live slots on the new
+                                    // value while outer variables stay detached.
+                                    let id_rest_stages = if S::TAG == EvalTag::Yq
+                                        && !yq_stage_keeps_doc_for_bind_slot(first)
                                     {
-                                        let id = id.unwrap_or_else(OwnedIdentity::detached);
-                                        if S::TAG == EvalTag::Jq {
-                                            id.with_jq_ext()
-                                        } else {
-                                            id
-                                        }
-                                    },
-                                    optional,
-                                    &mut *snk,
-                                ),
+                                        owned_rest
+                                            .as_ref()
+                                            .map_or_else(|| rest.stages(), RestPipe::stages)
+                                    } else {
+                                        rest.stages()
+                                    };
+                                    eval_owned_identity_pipe::<S, V>(
+                                        id_rest_stages,
+                                        Cow::Owned(o),
+                                        {
+                                            let id = id.unwrap_or_else(OwnedIdentity::detached);
+                                            if S::TAG == EvalTag::Jq {
+                                                id.with_jq_ext()
+                                            } else {
+                                                id
+                                            }
+                                        },
+                                        optional,
+                                        &mut *snk,
+                                    )
+                                }
                                 Err(e) => Flow::Escaped(Control::Error(e)),
                             }
                         }
@@ -57190,9 +57206,6 @@ fn rebase_yq_stage_for_owned_id<'e, V: DocumentValue>(
     if !may_delete_var(stage_expr) {
         return Cow::Borrowed(stage_expr);
     }
-    if id.is_unplaced() {
-        return rebase_yq_bind_slots_unplaced(stage_expr);
-    }
     match id
         .path()
         .ok()
@@ -70169,13 +70182,10 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
             } else {
                 id.base.or(id.anchor)
             };
-            let id_path = (!id.is_unplaced())
-                .then(|| {
-                    id.path()
-                        .ok()
-                        .and_then(|p| yq_bind_steps_from_owned_path(&p))
-                })
-                .flatten();
+            let id_path = id
+                .path()
+                .ok()
+                .and_then(|p| yq_bind_steps_from_owned_path(&p));
             // When `id` itself is already an unplaced construction (`{"a": 9, "b": 2}`), a
             // direct navigation off it (`.a as $w`) inherits `unplaced: true` from `id` rather
             // than detaching from a placed parent; passing `None` lets the static-nav fallback
@@ -72038,7 +72048,20 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
         // before it was already delivered" contract `Flow::Escaped` states
         // elsewhere in this file), and only then report the stage's own
         // escape, if it had one.
-        let cont = continue_owned_identity_items::<S, V>(rest, out, optional, tail.reborrow());
+        let detached_rest = if S::TAG == EvalTag::Yq
+            && (matches!(
+                strip_parens(stage),
+                Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Literal(_)
+            ) || (!id.is_unplaced()
+                && !out.is_empty()
+                && out.iter().all(|(_, vid)| vid.is_unplaced())))
+        {
+            rebase_yq_stages_unplaced(rest)
+        } else {
+            None
+        };
+        let next_rest = detached_rest.as_deref().unwrap_or(rest);
+        let cont = continue_owned_identity_items::<S, V>(next_rest, out, optional, tail.reborrow());
         match cont {
             Flow::Exhausted => {}
             other => return other,
@@ -73002,6 +73025,13 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
             // #3805: a `?//` in the stage's own expression re-invokes `emit`
             // after a stop, or retries past it silently, so the verdict is a
             // stash a retry can supersede.
+            let detached_rest = if S::TAG == EvalTag::Yq && !yq_stage_keeps_doc_for_bind_slot(stage)
+            {
+                rebase_yq_stages_unplaced(rest)
+            } else {
+                None
+            };
+            let next_rest = detached_rest.as_deref().unwrap_or(rest);
             let downstream = StashedVerdict::<Flow>::new();
             let mut emit = |output: OwnedValue| -> Demand {
                 downstream.begin();
@@ -73028,7 +73058,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             );
                         }
                         eval_owned_identity_stages::<S, V>(
-                            rest,
+                            next_rest,
                             Cow::Owned(output),
                             oid,
                             optional,
@@ -73057,7 +73087,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                             );
                         }
                         eval_owned_identity_stages::<S, V>(
-                            rest,
+                            next_rest,
                             Cow::Owned(output),
                             oid,
                             optional,

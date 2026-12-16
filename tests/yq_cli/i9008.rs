@@ -391,6 +391,21 @@ fn chained_whole_array_and_collected_seq_bindings_after_write_9008() -> Result<(
             "[.a[1], .a[2]] as $s | {\"a\": 9, \"b\": 2} | ($s as $w | del($w) | [., path])",
             "[{\"a\":9,\"b\":2},[]]\n",
         ),
+        (
+            WITH_NULL,
+            ".a as $v | {\"a\": 9, \"b\": 2} | del($v) | [., path]",
+            "[{\"a\":9,\"b\":2},[]]\n",
+        ),
+        (
+            WITH_NULL,
+            ".b | {\"a\": 9, \"b\": 2} | .a as $w | {\"a\": 9, \"b\": 2} | del($w) | [., path]",
+            "[{\"a\":9,\"b\":2},[]]\n",
+        ),
+        (
+            WITH_NULL,
+            ".b | {\"a\": {\"c\": 1}, \"b\": 2} | .a.c as $w | .a | del($w) | [., path]",
+            "[{},[\"a\"]]\n",
+        ),
     ] {
         let (stdout, stderr, code) = json(filter, doc)?;
         assert_eq!(
