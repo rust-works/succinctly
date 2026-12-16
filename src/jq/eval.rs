@@ -2455,6 +2455,9 @@ pub mod alias_identity {
         wrote: core::cell::Cell<bool>,
         /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
         rebased: bool,
+        /// Whether a write dropped or regrouped an anchor it replaced ([`detach_replaced`],
+        /// #9000), so the end-of-pipe sync must read these groups and not the document's.
+        detached: bool,
         /// Post-evaluation paths of mappings whose `<<` merge slots were deleted (`del(.y["<<"])`,
         /// #8721), so the CLI presentation pass clears their merge records even when every merged
         /// key had a local override.
@@ -2517,6 +2520,7 @@ pub mod alias_identity {
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
                 rebased: false,
+                detached: false,
                 cleared_merges: Vec::new(),
                 external_groups: Vec::new(),
                 external_by_member: std::collections::HashMap::new(),
@@ -2550,6 +2554,32 @@ pub mod alias_identity {
             }
             self.external_groups = external_groups;
             self
+        }
+
+        /// This table with its alias groups replaced and everything else kept (#9000).
+        fn with_groups(
+            &self,
+            groups: Vec<AliasGroup>,
+            orig_defs: Vec<Vec<OwnedValue>>,
+            external_groups: Vec<Vec<Vec<OwnedValue>>>,
+        ) -> Self {
+            let table = Self::from_groups(groups).with_external_groups(external_groups);
+            Self {
+                orig_defs,
+                merged: self.merged.clone(),
+                merged_mappings: self.merged_mappings.clone(),
+                merged_by_member: self.merged_by_member.clone(),
+                merged_prefixes: self.merged_prefixes.clone(),
+                pristine: self.pristine.clone(),
+                wrote: self.wrote.clone(),
+                rebased: self.rebased,
+                detached: true,
+                cleared_merges: self.cleared_merges.clone(),
+                // Recorded by this write's redirect, and still naming the groups it named: new
+                // groups are appended.
+                external_written: RefCell::new(self.external_written.borrow().clone()),
+                ..table
+            }
         }
 
         /// Rebase every tracked anchor, alias and merged-member position past the simultaneous
@@ -2743,6 +2773,7 @@ pub mod alias_identity {
             table.orig_defs = new_orig_defs;
             table.wrote.set(true);
             table.rebased = true;
+            table.detached = self.detached;
             table.cleared_merges = new_cleared;
             table
         }
@@ -3191,6 +3222,122 @@ pub mod alias_identity {
                 })
                 .unwrap_or_default()
         })
+    }
+
+    /// One anchor's definition path and the paths of its aliases.
+    pub type AliasGroup = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>);
+
+    /// The installed table's alias groups when a write replaced an anchor (`detach_replaced`,
+    /// #9000), for [`sync_aliased_paths`](super::sync_aliased_paths) to read in place of the
+    /// document's own; `None` when no write did.
+    pub fn detached_groups() -> Option<Vec<AliasGroup>> {
+        if !HAS_TABLE.with(std::cell::Cell::get) {
+            return None;
+        }
+        TABLE.with(|t| {
+            t.borrow()
+                .as_ref()
+                .filter(|table| table.detached)
+                .map(|table| table.groups.clone())
+        })
+    }
+
+    /// Called for a write that edits no node it reads (`.a = [1] + .a`, `.a |= reverse`), before
+    /// it is mirrored (#9000). Where such a write replaced a container *above* an anchor, what now
+    /// stands at the anchor's position is a different node: the anchored one is as it was, so
+    /// nothing is copied from that position into the aliases, in this write or a later one. The
+    /// aliases outside the replaced container still name one node between them.
+    ///
+    /// `targets` are the paths the write named, already redirected. A write *at* the anchor or
+    /// below it edits the node, and is mirrored as ever. A target that is not a chain of keys and
+    /// indices (a slice) is left alone.
+    pub(crate) fn detach_replaced(pre: &OwnedValue, post: &OwnedValue, targets: &[Expr]) {
+        if active() {
+            let targets = targets
+                .iter()
+                .filter_map(super::static_delete_path)
+                .collect();
+            detach_replaced_at(pre, post, targets);
+        }
+    }
+
+    /// [`detach_replaced`] for targets already spelled as path steps (`setpath`).
+    pub(crate) fn detach_replaced_at(
+        pre: &OwnedValue,
+        post: &OwnedValue,
+        mut targets: Vec<Vec<OwnedValue>>,
+    ) {
+        if !active() {
+            return;
+        }
+        let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
+            return;
+        };
+        // `.a[-1]` names the position a group's path spells from the front.
+        for target in &mut targets {
+            for at in 0..target.len() {
+                let OwnedValue::Int(idx @ ..0) = target[at] else {
+                    continue;
+                };
+                if let Some(OwnedValue::Array(items)) = get_value_at_path(pre, &target[..at]) {
+                    target[at] = OwnedValue::Int(idx + items.len() as i64);
+                }
+            }
+        }
+        // As keys, so that a wide write over many anchors asks each path once per step.
+        let targets: std::collections::HashSet<Vec<u8>> = targets
+            .iter()
+            .filter_map(|target| position_key(target))
+            .collect();
+        // Whether the write named a position above `position`, or `position` itself too.
+        let written = |position: &[OwnedValue], itself: bool| {
+            let mut key = Vec::new();
+            for step in position {
+                if targets.contains(&key) {
+                    return true;
+                }
+                if push_step_key(&mut key, step).is_none() {
+                    return false;
+                }
+            }
+            itself && targets.contains(&key)
+        };
+        // A write at an anchor edits its node; only one above it can replace it.
+        let replaced: Vec<bool> = table
+            .groups
+            .iter()
+            .map(|(def, _)| {
+                written(def, false)
+                    && !matches!(
+                        (get_value_at_path(pre, def), get_value_at_path(post, def)),
+                        (Some(before), Some(after)) if before.identical(&after)
+                    )
+            })
+            .collect();
+        if !replaced.contains(&true) {
+            return;
+        }
+        let mut groups = vec_with_capacity(table.groups.len());
+        let mut orig_defs = vec_with_capacity(table.groups.len());
+        let mut external_groups = table.external_groups.clone();
+        for (at, (def, aliases)) in table.groups.iter().enumerate() {
+            if !replaced[at] {
+                groups.push((def.clone(), aliases.clone()));
+                orig_defs.push(table.orig_defs[at].clone());
+                continue;
+            }
+            // With the anchored node gone, the aliases the write left alone are equals (#8281).
+            let kept: Vec<Vec<OwnedValue>> = aliases
+                .iter()
+                .filter(|alias| !written(alias, true))
+                .cloned()
+                .collect();
+            if kept.len() >= 2 {
+                external_groups.push(kept);
+            }
+        }
+        let next = table.with_groups(groups, orig_defs, external_groups);
+        TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
     /// Post-evaluation paths of mappings whose `<<` merge slots were deleted (`del(.y["<<"])`,
@@ -6543,6 +6690,23 @@ pub mod alias_identity {
     /// Always empty without `std`.
     pub fn cleared_merges() -> Vec<Vec<OwnedValue>> {
         Vec::new()
+    }
+
+    /// One anchor's definition path and the paths of its aliases (`no_std` stand-in).
+    pub type AliasGroup = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>);
+
+    /// Always `None` without `std`.
+    pub fn detached_groups() -> Option<Vec<AliasGroup>> {
+        None
+    }
+
+    pub(crate) fn detach_replaced(_pre: &OwnedValue, _post: &OwnedValue, _targets: &[Expr]) {}
+
+    pub(crate) fn detach_replaced_at(
+        _pre: &OwnedValue,
+        _post: &OwnedValue,
+        _targets: Vec<Vec<OwnedValue>>,
+    ) {
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -55575,6 +55739,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         original.as_ref(),
         yq_assign_detach(value_expr, &reread),
+        edits_no_node(value_expr),
         |value| value,
         |result, path, value, is_last_path| {
             let value = if is_last_path {
@@ -56531,6 +56696,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             ));
         }
         if body_removals.is_empty() {
+            if update_replaces_nodes(filter_expr) {
+                alias_identity::detach_replaced(pre, &result, remaining);
+            }
             alias_identity::mirror_after_write(pre, &mut result);
         } else {
             alias_identity::mirror_and_rebase_after_del(pre, &mut result, &body_removals);
@@ -59456,6 +59624,8 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     optional: bool,
     original: Option<&OwnedValue>,
     detach: Detach<'_>,
+    // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
+    replaces: bool,
     mut prepare: impl FnMut(OwnedValue) -> State,
     mut write_one: impl FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape>,
 ) -> QueryResult<'a, W> {
@@ -59533,6 +59703,9 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
             }
         }
         if let Some(pre) = &pre {
+            if replaces {
+                alias_identity::detach_replaced(pre, &result, paths);
+            }
             alias_identity::mirror_after_write(pre, &mut result);
         }
         docs.push(result);
@@ -59574,6 +59747,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     yq_targets: Option<YqAssignTargets>,
     detach: Detach<'_>,
     only_existing_merge: Option<MergeFlags>,
+    replaces: bool,
     mut build_filter: impl FnMut(OwnedValue) -> Expr,
 ) -> QueryResult<'a, W> {
     let (rhs_values, terminal) = match normalize_rhs_values_for_fork::<W, S>(
@@ -59619,6 +59793,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         original.as_ref(),
         detach,
+        replaces,
         // The right side is kept beside its filter only for that merge.
         |rhs_value| {
             let kept = only_existing_merge.map(|_| rhs_value.clone());
@@ -59779,6 +59954,7 @@ fn eval_compound_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         yq_targets,
         yq_assign_detach(value_expr, &reread),
         only_existing_merge,
+        edits_no_node(value_expr),
         move |rhs_value| Expr::Arithmetic {
             op: arith_op,
             left: Box::new(Expr::Identity),
@@ -59864,6 +60040,7 @@ fn eval_alternative_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         yq_targets,
         yq_assign_detach(value_expr, &reread),
         None,
+        edits_no_node(value_expr),
         |rhs_value| {
             Expr::Alternative(
                 Box::new(Expr::Identity),
@@ -60626,6 +60803,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         optional,
         None,
         Detach::Off,
+        false,
         |value| (value, Vec::<(Expr, String)>::new()),
         |result, path, (value, pending), is_last_path| {
             let (text, _) = rename_key_text::<S>(value)?;
@@ -63103,6 +63281,44 @@ fn contains_del(stage: &Expr) -> bool {
         Expr::Paren(inner) | Expr::Optional(inner) => contains_del(inner),
         Expr::Pipe(stages) => stages.iter().any(contains_del),
         _ => false,
+    }
+}
+
+/// Whether `expr`, read as the right side of a write, leaves every node it reads as it was
+/// (#9000): it holds no write, and no call that might hold one. What such a right side puts at a
+/// path is a new node there, not an edit of the one that stood at it.
+fn edits_no_node(expr: &Expr) -> bool {
+    !any_subexpr(expr, &mut |e| {
+        is_assignment_expr(e)
+            || matches!(
+                e,
+                Expr::Builtin(
+                    Builtin::Del(_)
+                        | Builtin::SetPath(..)
+                        | Builtin::DelPaths(_)
+                        | Builtin::SortKeys(_)
+                        | Builtin::SortKeysOneLevel
+                        | Builtin::Explode
+                ) | Expr::FuncCall { .. }
+                    | Expr::DefCall { .. }
+            )
+    })
+}
+
+/// [`edits_no_node`] for an update filter, where a write to `.` itself (the body of
+/// `with(P; . = X)`) replaces the node at the target just as the same write to `P` does.
+fn update_replaces_nodes(filter: &Expr) -> bool {
+    match filter {
+        Expr::Paren(inner) => update_replaces_nodes(inner),
+        Expr::Assign { path, value }
+        | Expr::CompoundAssign { path, value, .. }
+        | Expr::AlternativeAssign { path, value }
+            if is_root_path(path) =>
+        {
+            edits_no_node(value)
+        }
+        Expr::Update { path, filter } if is_root_path(path) => update_replaces_nodes(filter),
+        _ => edits_no_node(filter),
     }
 }
 
@@ -124422,7 +124638,7 @@ fn builtin_setpath<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     QueryResult::Error(EvalError::path_must_be_array())
                 };
             };
-            setpath_write::<W, S, false>(&value, path, new_val, optional)
+            setpath_write::<W, S, false>(&value, path, new_val, false, optional)
         },
     )
 }
@@ -124432,6 +124648,8 @@ fn setpath_write<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics, const YQ_SETPATH
     value: &StandardJson<'a, W>,
     mut path: crate::jq::ArrayOf<OwnedValue>,
     new_val: OwnedValue,
+    // Whether the value argument edits no node it reads ([`edits_no_node`], #9000).
+    replaces: bool,
     optional: bool,
 ) -> QueryResult<'a, W> {
     // #1953: a non-decode-failure to_owned error respects
@@ -124447,6 +124665,10 @@ fn setpath_write<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics, const YQ_SETPATH
     match set_value_at_path_impl::<S, YQ_SETPATH>(owned, &path, new_val) {
         Ok(mut result) => {
             if let Some(pre) = &pre {
+                if replaces {
+                    let target = path.iter().cloned().collect();
+                    alias_identity::detach_replaced_at(pre, &result, vec![target]);
+                }
                 alias_identity::mirror_after_write(pre, &mut result);
             }
             QueryResult::Owned(result)
@@ -124528,7 +124750,9 @@ fn builtin_setpath_yq<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return partial(Vec::new(), control);
     }
     match values.pop() {
-        Some(new_val) => setpath_write::<W, S, true>(&value, path, new_val, optional),
+        Some(new_val) => {
+            setpath_write::<W, S, true>(&value, path, new_val, edits_no_node(val_expr), optional)
+        }
         None => QueryResult::None,
     }
 }
@@ -219552,6 +219776,7 @@ mod capacity_refusals_uncatchable_8370 {
             &root,
             huge_path,
             OwnedValue::Int(1),
+            false,
             true,
         );
         assert!(

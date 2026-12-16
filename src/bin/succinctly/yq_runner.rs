@@ -23925,6 +23925,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     let alias_rebased;
     let rebased_groups;
     let cleared_merges;
+    // #9000: a write that replaced a container above an anchor took that anchor's group apart.
+    let detached_groups;
     // #2427: a comma whose results' origins are read keeps its branches apart only when each
     // branch's origin is known from its text (`.name, "x"`); any other is evaluated whole on the
     // route that reads each result's origin, as the M2 route does.
@@ -23950,6 +23952,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            detached_groups = alias_identity::detached_groups();
             *self_del_batches.borrow_mut() = jq::yq_self_delete_log::take();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
@@ -24011,6 +24014,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             alias_rebased = alias_identity::was_rebased();
             rebased_groups = alias_identity::rebased_groups();
             cleared_merges = alias_identity::cleared_merges();
+            detached_groups = alias_identity::detached_groups();
             drop(self_del_guard);
             drop(alias_identity_guard.take());
             if branch_origins.is_some() {
@@ -24137,7 +24141,11 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             if let Ok(docs) = &mut docs {
                 for (value, _comments) in docs.iter_mut() {
                     sync_merged_members(value, pristine, merged);
-                    sync_aliased_paths(value, pristine, groups);
+                    sync_aliased_paths(
+                        value,
+                        pristine,
+                        detached_groups.as_deref().unwrap_or(groups),
+                    );
                 }
             }
         }
