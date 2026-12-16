@@ -37668,7 +37668,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
         return eval_yq_context_pipe::<S, V>(rest, context, optional, cur, sink);
     };
     let resolved_keys = match &first_keys.node {
-        YqContextNode::Cursor(c) if c.is_alias() => None,
+        YqContextNode::Cursor(c) if yq_unexploded_alias(c) => None,
         YqContextNode::Cursor(c) => {
             let v = c.value();
             if let Some(elems) = v.as_array() {
@@ -37679,7 +37679,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                 };
                 let mut kept = vec_with_capacity(items.len());
                 for item in items {
-                    if item.is_alias() {
+                    if yq_unexploded_alias(&item) {
                         continue;
                     }
                     // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
@@ -37696,14 +37696,14 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                 };
                 let mut kept = vec_with_capacity(members.len() * 2);
                 for member in members {
-                    if !member.key_cursor.is_alias() {
+                    if !yq_unexploded_alias(&member.key_cursor) {
                         // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
                         match to_owned_cursor::<S, _>(&member.key_cursor) {
                             Ok(owned) => kept.push(owned),
                             Err(e) => return Flow::Escaped(Control::Error(e)),
                         }
                     }
-                    if !member.value_cursor.is_alias() {
+                    if !yq_unexploded_alias(&member.value_cursor) {
                         // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
                         match to_owned_cursor::<S, _>(&member.value_cursor) {
                             Ok(owned) => kept.push(owned),
@@ -62800,7 +62800,7 @@ fn yq_cursor_scalar_node<S: EvalSemantics, C: DocumentCursor>(
 ) -> Result<Option<crate::jq::YqScalarNode<'static>>, EvalError> {
     use crate::jq::YqScalarNode;
     let value = cursor.value();
-    if cursor.is_alias() || value.is_array() || value.as_object().is_some() {
+    if yq_unexploded_alias(cursor) || value.is_array() || value.as_object().is_some() {
         return Ok(None);
     }
     if let Some(text) = cursor.plain_scalar_source(&value) {
@@ -63251,7 +63251,7 @@ fn resolve_yq_omit_bindings_for_cursor<'e, S: EvalSemantics, C: DocumentCursor>(
                 for branch in branches {
                     if matches!(
                         resolve_yq_binding_node::<C>(branch, anchor),
-                        Some(ResolvedBinding::Cursor(bc)) if bc.is_alias()
+                        Some(ResolvedBinding::Cursor(bc)) if yq_unexploded_alias(&bc)
                     ) {
                         changed = true;
                         out.push(Expr::Builtin(Builtin::Empty));
@@ -63273,16 +63273,16 @@ fn resolve_yq_omit_bindings_for_cursor<'e, S: EvalSemantics, C: DocumentCursor>(
             }
             _ => match resolve_yq_binding_node::<C>(keys, anchor)? {
                 ResolvedBinding::Cursor(kc) => {
-                    if kc.is_alias() {
+                    if yq_unexploded_alias(&kc) {
                         return Some(Expr::Array(Box::new(Expr::Builtin(Builtin::Empty))));
                     }
                     let items = kc.value().as_array()?.collect_cursors_checked().ok()?;
-                    if !items.iter().any(DocumentCursor::is_alias) {
+                    if !items.iter().any(yq_unexploded_alias) {
                         return None;
                     }
                     let mut kept = Vec::new();
                     for item in &items {
-                        if item.is_alias() {
+                        if yq_unexploded_alias(item) {
                             continue;
                         }
                         if let Ok(owned) = to_owned_cursor::<S, _>(item) {
@@ -63304,7 +63304,9 @@ fn resolve_yq_omit_bindings_for_cursor<'e, S: EvalSemantics, C: DocumentCursor>(
                             Some(YqConstructedNodes::Node { node, document })
                                 if *document == anchor.document_token() =>
                             {
-                                anchor.at_node_id(*node).is_some_and(|c| c.is_alias())
+                                anchor
+                                    .at_node_id(*node)
+                                    .is_some_and(|c| yq_unexploded_alias(&c))
                             }
                             _ => false,
                         };
@@ -63380,7 +63382,7 @@ fn yq_keyed_arg_nodes<S: EvalSemantics, V: DocumentValue>(
         GenericResult::OneCursor(c) => {
             // #8266: an alias used as the whole keys list has empty `Content` in yq and matches
             // nothing.
-            if c.is_alias() {
+            if yq_unexploded_alias(&c) {
                 return Some(Vec::new());
             }
             cursor_nodes(&c.value().as_array()?.collect_cursors_checked().ok()?)
@@ -63705,7 +63707,7 @@ fn yq_omit_object_binding_arg_nodes<S: EvalSemantics, V: DocumentValue>(
         }
         other => match resolve_yq_binding_node::<V::Cursor>(other, cursor)? {
             ResolvedBinding::Cursor(kc) => {
-                if kc.is_alias() {
+                if yq_unexploded_alias(&kc) {
                     return Some(Vec::new());
                 }
                 let v = kc.value();
@@ -63768,7 +63770,7 @@ fn yq_omit_seq_cursor_arg_nodes<S: EvalSemantics, C: DocumentCursor>(
     c: &C,
     out: &mut Vec<Option<crate::jq::YqScalarNode<'static>>>,
 ) -> Result<(), EvalError> {
-    if c.is_alias() {
+    if yq_unexploded_alias(c) {
         return Ok(());
     }
     let v = c.value();
@@ -63826,7 +63828,7 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
         return None;
     }
     let cursor = cursor?;
-    let alias = cursor.is_alias();
+    let alias = yq_unexploded_alias(cursor);
     if !alias && !value.is_array() {
         return None;
     }
