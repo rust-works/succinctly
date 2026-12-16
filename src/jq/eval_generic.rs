@@ -38158,12 +38158,12 @@ fn yq_item_with_created_field<S: EvalSemantics, V: DocumentValue>(
     let owned = match &item.node {
         YqContextNode::Owned(v) => match v {
             OwnedValue::Object(map) if map.get(name).is_none() => Some(v.clone()),
-            OwnedValue::Null => Some(OwnedValue::object_from([])),
+            v if v.is_null() => Some(OwnedValue::object_from([])),
             _ => None,
         },
         YqContextNode::OwnedWithId(pair) => match &pair.0 {
             OwnedValue::Object(map) if map.get(name).is_none() => Some(pair.0.clone()),
-            OwnedValue::Null => Some(OwnedValue::object_from([])),
+            v if v.is_null() => Some(OwnedValue::object_from([])),
             _ => None,
         },
         YqContextNode::Cursor(c) => owned_if_missing(&c.value()),
@@ -54758,7 +54758,9 @@ pub(crate) fn yq_owned_key_read<S: EvalSemantics>(
                 None => yq_key_read_created(value.clone(), name),
             }
         }
-        OwnedValue::Null => yq_key_read_created(OwnedValue::Object(IndexMap::new().into()), name),
+        other if other.is_null() => {
+            yq_key_read_created(OwnedValue::Object(IndexMap::new().into()), name)
+        }
         _ => YqKeyRead::AsIs,
     }
 }
@@ -55300,7 +55302,7 @@ fn path_context_step_bool_null_key<S: EvalSemantics, V: DocumentValue>(
         }
         PathNode::Absent => Some(push_absent(out)),
         PathNode::Owned(v, _) => match &**v {
-            OwnedValue::Null => Some(push_absent(out)),
+            v if v.is_null() => Some(push_absent(out)),
             OwnedValue::Object(map) => {
                 if let Some(child) = map.get(text.as_str()) {
                     out.push(PathContextPos {

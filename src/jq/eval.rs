@@ -652,7 +652,7 @@ pub(crate) fn yq_empty_operand_output(
     // `None` (the other operand was empty too) counts as null here for
     // `==`/`!=` and is what flips `<=`/`>=` to `true` -- the two rows the
     // single-empty rule cannot derive (inconsistency 3 above).
-    let other_is_null = matches!(other, None | Some(OwnedValue::Null));
+    let other_is_null = other.map_or(true, OwnedValue::is_null);
     // The operators that answer nothing are named once, by the predicate that also skips their
     // right operand (#6982).
     if yq_empty_left_skips_right(op) {
@@ -1002,7 +1002,8 @@ fn yq_recursive_node_equal<S: EvalSemantics>(a: &OwnedValue, b: &OwnedValue, dep
                         .is_some_and(|bv| yq_recursive_node_equal::<S>(v, bv, depth + 1))
                 })
         }
-        (OwnedValue::Null, OwnedValue::Null) => true,
+        // A null is a null however it was spelled (#2802).
+        (a, b) if a.is_null() && b.is_null() => true,
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
         (OwnedValue::String(x), OwnedValue::String(y)) => x == y,
         // Two numbers are one tag (int or float) and one spelling. The spelling is
@@ -40293,6 +40294,7 @@ fn yq_stringify_scalar_or_empty<S: EvalSemantics>(value: &OwnedValue) -> String 
             }
         }
         OwnedValue::Null => "null".to_string(),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         // String is handled by the caller before reaching here; Array/Object
         // stringify to "" (#1109).
         _ => String::new(),
@@ -41918,7 +41920,7 @@ pub(crate) fn is_yq_null_slice(value: &OwnedValue) -> bool {
 /// Whether yq's `-e` reads a result held as a value alone as no match: `null`, `false`, or the
 /// slice of a `!!null` node (#8219).
 pub fn yq_owned_no_match(value: &OwnedValue) -> bool {
-    matches!(value, OwnedValue::Null | OwnedValue::Bool(false)) || is_yq_null_slice(value)
+    !value.is_truthy() || is_yq_null_slice(value)
 }
 
 /// Record that an encoder encoded `value` (#6923), read from the node [`set_output_encoder_node`]
@@ -42084,7 +42086,7 @@ fn format_lua_commented(
         }
         fn scalar(&mut self, value: &OwnedValue) {
             match value {
-                OwnedValue::Null => self.out.push_str("nil"),
+                v if v.is_null() => self.out.push_str("nil"),
                 OwnedValue::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
                 OwnedValue::String(s) => self.string(s),
                 // A computed number is its own text (`+Inf`, `-Inf`, `NaN`); only a document's `.inf` and
@@ -42331,7 +42333,7 @@ fn format_toml_commented(
     fn scalar(value: &OwnedValue) -> String {
         match value {
             OwnedValue::String(s) => go_quote(s),
-            OwnedValue::Null => "\"\"".to_string(),
+            other if other.is_null() => "\"\"".to_string(),
             other => props_value_to_string(other, false),
         }
     }
@@ -42357,7 +42359,7 @@ fn format_toml_commented(
         assert_value_tree_depth(depth);
         let parts: Vec<String> = entries
             .iter()
-            .filter(|(_, value)| !matches!(value, OwnedValue::Null))
+            .filter(|(_, value)| !value.is_null())
             .map(|(name, value)| format!("{} = {}", key(name), inline(value, depth + 1)))
             .collect();
         format!("{{ {} }}", parts.join(", "))
@@ -42397,7 +42399,7 @@ fn format_toml_commented(
             }
         }
         fn attribute(&mut self, name: &str, value: &OwnedValue, comments: &EncoderComments) {
-            if matches!(value, OwnedValue::Null) {
+            if value.is_null() {
                 return;
             }
             self.wrote_root_attr = true;
@@ -42502,8 +42504,9 @@ fn format_toml_commented(
             // Not `is_attribute`: yq's `encodeSeparateMapping` does not count a `null` as an attribute, while
             // its `isTomlAttribute` (the root's partition) does -- two predicates in yq, ported as they are.
             let has_attrs = entries.values().any(|value| match value {
-                OwnedValue::Null | OwnedValue::Object(_) => false,
+                OwnedValue::Object(_) => false,
                 OwnedValue::Array(items) => !is_tables(items),
+                other if other.is_null() => false,
                 _ => true,
             });
             if has_attrs || entries.is_empty() {
@@ -53437,7 +53440,7 @@ pub(crate) fn is_yq_slice_empty_container_scalar(target: &OwnedValue) -> bool {
 /// `cannot index array with 'a'`) -- out of this predicate's scope, #1181
 /// left that undecided pending its own follow-up.
 fn is_yq_field_index_noop_scalar(target: &OwnedValue) -> bool {
-    !is_owned_container(target) && !matches!(target, OwnedValue::Null)
+    !is_owned_container(target) && !target.is_null()
 }
 
 /// The outcome of walking a resolved static path against `set_path`'s own
@@ -99704,8 +99707,8 @@ impl<'a, S: EvalSemantics> PathRecurseWalk<'_, 'a, '_, S> {
 /// from the matcher without a test noticing.
 fn type_filter_keeps(builtin: &Builtin, value: &OwnedValue) -> Option<bool> {
     Some(match builtin {
-        Builtin::Values => !matches!(value, OwnedValue::Null),
-        Builtin::Nulls => matches!(value, OwnedValue::Null),
+        Builtin::Values => !value.is_null(),
+        Builtin::Nulls => value.is_null(),
         Builtin::Booleans => matches!(value, OwnedValue::Bool(_)),
         Builtin::Numbers => matches!(
             value,
@@ -143085,7 +143088,7 @@ pub(crate) fn transpose_into_owned<S: EvalSemantics>(
                     col.push(OwnedValue::Null);
                 }
             }
-            OwnedValue::Null => {
+            other if other.is_null() => {
                 for col in &mut extra_cols {
                     col.push(OwnedValue::Null);
                 }
