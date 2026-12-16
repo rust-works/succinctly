@@ -1366,6 +1366,8 @@ separate from this:
   flag variants, and typed/duplicate-key reshapes that cannot be represented faithfully by the
   text-keyed side-tree still fall back to metadata-free output. This is a scoped
   provenance fix, not evaluator-wide node identity.
+  A write of scalar arithmetic (`.x = .k + .f`, `.k += .f`, `.k |= . + 1.5`) writes the node yq computes on a copy of the left operand, retagged, and so does an entry carried on by `. OP literal` stages (`[.k + .f | . + 1]`, [#9037](https://github.com/rust-works/succinctly/issues/9037)).
+  Such a node is still bare in a construction after a write (`del(.s) | [.k + .f]`), in `map` over a construction (`[.k] | map(. + 1.5)`) and under a compound write onto a node an earlier stage computed (`.x = .a + .b | .x += 1`), and arithmetic on the document root drops the header yq keeps (`. + 1` over `# top` / `---` / `5`).
 - **`|=` with a constructed mapping** (`.m |= {"a": 7}`) matches pristine metadata by key, so the key
   keeps its quoting where yq's fresh node has none. A value's quoting and comment are carried the same way
   (`a: "x" # cm`), so this is the existing key-matching approximation (#870), not a new one.
