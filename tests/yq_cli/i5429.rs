@@ -642,3 +642,136 @@ fn test_a_mapping_opening_line_comment_on_a_copied_first_value_5429() -> Result<
         ],
     )
 }
+
+/// Filler mapping entries, 32 bytes each, then one entry whose length makes the text exactly `at`
+/// bytes long: what follows starts at byte `at` (the YAML index reads presentation in 4 KB
+/// blocks, so 4095, 4096 and 4097 put a mark on either side of the first block boundary).
+fn entries_to(at: usize) -> String {
+    let mut text = String::new();
+    let mut i = 0;
+    while at - text.len() >= 96 {
+        text.push_str(&format!("f{i:04}: {}\n", "x".repeat(24)));
+        i += 1;
+    }
+    let rest = at - text.len();
+    text.push_str(&format!("z: {}\n", "x".repeat(rest - 4)));
+    text
+}
+
+/// [`entries_to`] for sequence items, with the index the next item will have.
+fn items_to(at: usize) -> (String, usize) {
+    let mut text = String::new();
+    let mut i = 0;
+    while at - text.len() >= 96 {
+        text.push_str(&format!("- f{i:04} {}\n", "x".repeat(23)));
+        i += 1;
+    }
+    let rest = at - text.len();
+    text.push_str(&format!("- z{}\n", "x".repeat(rest - 4)));
+    (text, i + 1)
+}
+
+/// Plain entries after the node, so that the document spans blocks no mark is in.
+fn plain_tail(item: bool) -> String {
+    (0..400)
+        .map(|i| {
+            if item {
+                format!("- t{i:04} plain\n")
+            } else {
+                format!("t{i:04}: plain value\n")
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn test_a_mark_on_a_block_boundary_reaches_its_node_5429() -> Result<()> {
+    for at in [4095, 4096, 4097] {
+        // A head comment starting at the byte, and a line comment ending the line there.
+        let head = format!(
+            "{}# head\nk: v # line\n{}",
+            entries_to(at),
+            plain_tail(false)
+        );
+        check(
+            &head,
+            &[
+                (".k as $x | {\"v\": $x}", "v: v # line\n"),
+                ("{\"v\": .k} | .", "v: v # line\n"),
+                ("[.k]", "- v # line\n"),
+            ],
+        )?;
+        let line = format!("{}k: v # line\n{}", entries_to(at - 5), plain_tail(false));
+        check(
+            &line,
+            &[
+                (".k as $x | {\"v\": $x}", "v: v # line\n"),
+                ("{\"v\": .k} | .", "v: v # line\n"),
+            ],
+        )?;
+        // The key in the block before its quoted value.
+        let split = format!("{}k:\n  'v'\n{}", entries_to(at - 3), plain_tail(false));
+        check(
+            &split,
+            &[(".k as $x | {\"v\": $x}", "v: 'v'\n"), ("[.k]", "- 'v'\n")],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_head_comment_in_the_block_before_its_item_5429() -> Result<()> {
+    // `# head` ends on the last byte of the first block and its item opens the next.
+    let (items, at) = items_to(4096 - 7);
+    let text = format!("{items}# head\n- v\n{}", plain_tail(true));
+    check(
+        &text,
+        &[
+            (&format!(".[{at}] as $x | [$x]"), "# head\n- v\n"),
+            (&format!(".[{at}] as $x | {{\"k\": $x}}"), "k: v\n# head\n"),
+            (&format!("[.[{at}]]"), "# head\n- v\n"),
+        ],
+    )?;
+    // A blank line, or more than a block of them, parts the comment from the item in yq.
+    for blank in [1, 5000] {
+        let (items, at) = items_to(4000);
+        let text = format!(
+            "{items}# head\n{}- v\n{}",
+            "\n".repeat(blank),
+            plain_tail(true)
+        );
+        check(&text, &[(&format!(".[{at}] as $x | [$x]"), "- v\n")])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_an_empty_value_in_a_flow_mapping_blocks_after_its_brace_5429() -> Result<()> {
+    // The `{` is blocks before `e: ,`, whose own lines hold nothing to read.
+    let entries: String = (0..600).map(|i| format!("  a{i:04}: 1,\n")).collect();
+    let text = format!(
+        "big: {{\n{entries}  e: ,\n  q: 'x'\n}}\n{}",
+        plain_tail(false)
+    );
+    check(
+        &text,
+        &[
+            ("{\"e\": .big.e, \"q\": .big.q}", "e:\nq: 'x'\n"),
+            ("[.big.e, .big.q]", "-\n- 'x'\n"),
+        ],
+    )
+}
+
+#[test]
+fn test_a_header_comment_leaves_the_rest_of_the_document_plain_5429() -> Result<()> {
+    // The common shape: one comment at the top, plain entries after it.
+    let users: String = (0..2000)
+        .map(|i| format!("  - name: n{i}\n    email: e{i}@x.org\n"))
+        .collect();
+    let text = format!("# generated users file\nusers:\n{users}");
+    let (stdout, code) = run_yq_stdin("[.users[] | {\"n\": .name}] | .[1999]", &text, &[])?;
+    assert_eq!((stdout.as_str(), code), ("n: n1999\n", 0));
+    let (stdout, code) = run_yq_stdin(".users[1500] as $u | {\"e\": $u.email}", &text, &[])?;
+    assert_eq!((stdout.as_str(), code), ("e: e1500@x.org\n", 0));
+    Ok(())
+}
