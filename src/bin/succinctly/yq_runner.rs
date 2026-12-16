@@ -13534,12 +13534,18 @@ impl<'e> UnbindState<'_, 'e> {
                 .position(|(_, aliases)| aliases.contains(source)),
             Rebound::Built => None,
         };
-        for (_, aliases) in &mut self.alias_groups {
-            aliases.retain(|alias| !targets.contains(alias));
+        for (idx, (_, aliases)) in self.alias_groups.iter_mut().enumerate() {
+            if Some(idx) != joins {
+                aliases.retain(|alias| !targets.contains(alias));
+            }
         }
         if let Some(group) = joins {
             let (anchor, aliases) = &mut self.alias_groups[group];
-            aliases.extend(targets.iter().filter(|t| *t != anchor).cloned());
+            for target in targets {
+                if target != anchor && !aliases.contains(target) {
+                    aliases.push(target.clone());
+                }
+            }
         }
     }
 
