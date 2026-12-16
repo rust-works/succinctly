@@ -30452,7 +30452,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                     !(S::TAG == EvalTag::Yq
                         && (previous.was_detached()
                             || ambient_origin_detached()
-                            || may_delete_var(body)))
+                            || may_need_var_slot(body)))
                         && body_reads().is_some()
                 },
             )
@@ -30523,7 +30523,7 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
                         } else {
                             origin
                         };
-                        let yq_bind_slot = if S::TAG == EvalTag::Yq && may_delete_var(body) {
+                        let yq_bind_slot = if S::TAG == EvalTag::Yq && may_need_var_slot(body) {
                             yq_bind_slot_from_origin(expr, origin.as_ref(), cursor.as_ref())
                         } else {
                             None
@@ -30680,7 +30680,7 @@ fn yq_each_as_over_list<S: EvalSemantics, V: DocumentValue>(
      -> Flow {
         let _body_alias = alias_scope.enter_body();
         let substituted = if reads_var.reads {
-            let yq_bind_slot = if S::TAG == EvalTag::Yq && may_delete_var(body) {
+            let yq_bind_slot = if S::TAG == EvalTag::Yq && may_need_var_slot(body) {
                 yq_bind_slot_from_origin(source, origin.as_ref(), Some(&root))
             } else {
                 None
@@ -30959,7 +30959,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
             PathNode::Absent => (OwnedValue::Null, None),
         };
         let _body_alias = alias_scope.enter_body();
-        let yq_bind_slot = if may_delete_var(body) {
+        let yq_bind_slot = if may_need_var_slot(body) {
             yq_bind_slot_from_origin(source, origin.as_ref(), Some(&root))
         } else {
             None
@@ -38580,7 +38580,8 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
                     .map_err(Flow::Escaped)?;
                 let tail_expr = Expr::pipe(tail.to_vec());
                 let yq_bind_slot =
-                    if S::TAG == EvalTag::Yq && !from_empty_reemit && may_delete_var(&tail_expr) {
+                    if S::TAG == EvalTag::Yq && !from_empty_reemit && may_need_var_slot(&tail_expr)
+                    {
                         let base_cursor = bound_item.cursor();
                         let s_origin = slot_origin();
                         yq_bind_slot_from_origin(bind_expr, s_origin.as_ref(), base_cursor.as_ref())
@@ -38602,7 +38603,8 @@ fn as_together<S: EvalSemantics, V: DocumentValue>(
         }
         let bound_val =
             generic_item_into_owned::<_, S>(bound_item.to_generic_item()).map_err(Flow::Escaped)?;
-        let yq_bind_slot = if S::TAG == EvalTag::Yq && !from_empty_reemit && may_delete_var(body) {
+        let yq_bind_slot = if S::TAG == EvalTag::Yq && !from_empty_reemit && may_need_var_slot(body)
+        {
             let base_cursor = bound_item.cursor();
             let s_origin = slot_origin();
             yq_bind_slot_from_origin(bind_expr, s_origin.as_ref(), base_cursor.as_ref())
@@ -57125,11 +57127,17 @@ fn cursor_parent_and_slot<C: DocumentCursor>(
     Ok(scan_for_slot(c, &parent)?.map(|slot| (parent, slot)))
 }
 
-/// Whether `expr` contains a `del(...)` builtin anywhere (fast static precheck so yq bind-slot
-/// tracking and rebasing pay nothing on queries without `del`, #8454).
+/// Whether `expr` contains a `del(...)` builtin anywhere (#8454), or a plain `=` while an alias
+/// table is installed and nothing has been written yet, whose `$v` right side is told an alias
+/// node or a copy by its slot (#9009): a fast static precheck so yq bind-slot tracking and
+/// rebasing pay nothing on other queries.
 #[inline(never)]
-pub(crate) fn may_delete_var(expr: &Expr) -> bool {
-    any_subexpr(expr, &mut |e| matches!(e, Expr::Builtin(Builtin::Del(_))))
+pub(crate) fn may_need_var_slot(expr: &Expr) -> bool {
+    let assigns =
+        super::eval::alias_identity::active() && super::eval::alias_identity::nothing_written();
+    any_subexpr(expr, &mut |e| {
+        matches!(e, Expr::Builtin(Builtin::Del(_))) || (assigns && matches!(e, Expr::Assign { .. }))
+    })
 }
 
 /// Convert a document cursor into its static path of `Field` / `Index` steps from the document
@@ -57172,7 +57180,7 @@ fn rebase_yq_stage_for_owned_id<'e, V: DocumentValue>(
     stage_expr: &'e Expr,
     id: &OwnedIdentity<V>,
 ) -> Cow<'e, Expr> {
-    if !may_delete_var(stage_expr) {
+    if !may_need_var_slot(stage_expr) {
         return Cow::Borrowed(stage_expr);
     }
     if id.is_unplaced() {
@@ -57220,7 +57228,7 @@ fn rebase_yq_del_for_cursor_cold<'e, C: DocumentCursor>(
     expr: &'e Expr,
     cursor: Option<&C>,
 ) -> Cow<'e, Expr> {
-    if !may_delete_var(expr) {
+    if !may_need_var_slot(expr) {
         return Cow::Borrowed(expr);
     }
     let Some(c) = cursor.filter(|c| c.document_parent().is_some()) else {
@@ -71298,7 +71306,7 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
         // question about what the user wrote.
         let yq_bind_slot = if S::TAG == EvalTag::Yq
             && !from_empty_reemit
-            && (may_delete_var(body) || rest.iter().any(may_delete_var))
+            && (may_need_var_slot(body) || rest.iter().any(may_need_var_slot))
         {
             let base_cursor = id.base.or(id.anchor);
             let id_path = (!id.is_unplaced())

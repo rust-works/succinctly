@@ -2401,7 +2401,7 @@ pub mod alias_identity {
         propagate_merged_members, push_path_components, remove_existing_at_path,
         reorder_merged_mappings, replace_existing_at_path, unwrap_path_component,
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
-        NumberRepr, ObjectMap, OwnedValue, RemovalOp,
+        NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
     use alloc::rc::Rc;
     use alloc::vec::Vec;
@@ -5737,11 +5737,12 @@ pub mod alias_identity {
     }
 
     /// Where a written value's node comes from, as far as the filter spells it.
-    enum ValueSource<'e> {
+    enum ValueSource {
         /// A node the value builds: it is no alias.
         Built,
-        /// The node the path expression reads (if it names one position).
-        Read(&'e Expr),
+        /// The node read from this position of the document the write starts from, or `None`
+        /// where the filter does not name one position.
+        Read(Option<Vec<OwnedValue>>),
     }
 
     /// Bring the alias table in line with the nodes this write puts at `paths` (resolved and
@@ -5760,19 +5761,22 @@ pub mod alias_identity {
     /// - `|=` hands its filter the target's own node, so only a built node replaces it
     ///   (`.c |= {..}`); `.c |= .` and `.c |= . + {}` (which yq discards) keep the alias.
     ///
-    /// A value read through a variable or a function is not told apart, and leaves the table as
-    /// it was (#9009).
-    pub(crate) fn sever_rebound(paths: &[Expr], doc: &OwnedValue, rebind: Rebind<'_>) {
+    /// A variable is read at the slot it was bound from (#9009) in the filter's first write
+    /// (`first`: nothing was written before this write resolved its targets) over the document
+    /// as read, where nothing can have moved that slot since the binding; `select` passes its
+    /// node on. A value whose position the filter does not name leaves the table as it was.
+    pub(crate) fn sever_rebound(paths: &[Expr], doc: &OwnedValue, rebind: Rebind<'_>, first: bool) {
         let Some(Some(next)) = with_table(|table| {
+            let slots = first && table.pristine.as_ref() == Some(doc);
             // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
             // `Some(Some(to))`: it links each target into the group `to`.
             let effect = match rebind {
                 Rebind::Update(filter) => {
-                    matches!(value_source(filter), ValueSource::Built).then_some(None)
+                    matches!(value_source(filter, doc, slots), ValueSource::Built).then_some(None)
                 }
-                Rebind::Assign(value) => match value_source(value) {
+                Rebind::Assign(value) => match value_source(value, doc, slots) {
                     ValueSource::Built => Some(None),
-                    ValueSource::Read(source) => concrete_steps(source, doc)
+                    ValueSource::Read(at) => at
                         .and_then(|steps| position_key(&steps))
                         .map(|key| table.link_of(&key)),
                 },
@@ -5811,33 +5815,78 @@ pub mod alias_identity {
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
-    /// Where `expr`'s output node comes from: see [`ValueSource`]. yq's `+`, `*` and `//` hand on
-    /// their left node (`. + {}` is the node it was given), and of several outputs a built one
-    /// decides (`(.c, {..})` replaces the alias, as yq does).
-    fn value_source(expr: &Expr) -> ValueSource<'_> {
+    /// Where `expr`'s output node comes from, over `doc`: see [`ValueSource`]. yq's `+`, `*` and
+    /// `//` hand on their left node (`. + {}` is the node it was given), and of several outputs a
+    /// built one decides (`(.c, {..})` replaces the alias, as yq does).
+    fn value_source(expr: &Expr, doc: &OwnedValue, slots: bool) -> ValueSource {
         match expr {
-            Expr::Paren(inner) => value_source(inner),
-            Expr::As { body, .. } => value_source(body),
-            Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => value_source(left),
-            Expr::Comma(parts) if parts.iter().any(builds) => ValueSource::Built,
-            Expr::Pipe(stages) => {
-                let mut stages = stages
+            Expr::Paren(inner) => value_source(inner, doc, slots),
+            Expr::As { body, .. } => value_source(body, doc, slots),
+            Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => {
+                value_source(left, doc, slots)
+            }
+            Expr::Comma(parts) if parts.iter().any(|part| builds(part, doc, slots)) => {
+                ValueSource::Built
+            }
+            // A variable reads the node at the slot it was bound from (#9009).
+            Expr::TrackedVar(marker) => ValueSource::Read(match &marker.yq_bind_slot {
+                Some(YqBindSlot::Live(steps)) if slots => steps
                     .iter()
-                    .filter(|stage| !matches!(stage, Expr::Identity));
-                // A pipe that ends in a construction, or that only walks into a closed literal
-                // (`{"x": {..}} | .x`), builds its node; any other is read as one path.
-                let last_builds = stages.clone().next_back().is_some_and(builds);
-                let walks_a_literal = stages.next().is_some_and(is_closed_literal)
-                    && stages.all(|stage| {
-                        matches!(
-                            unwrap_path_component(stage).0,
-                            Expr::Field(_) | Expr::Index { .. }
-                        )
-                    });
-                if last_builds || walks_a_literal {
-                    ValueSource::Built
-                } else {
-                    ValueSource::Read(expr)
+                    .map(|step| match step {
+                        YqBindStep::Field(name) => Some(OwnedValue::String(name.as_str().into())),
+                        YqBindStep::Index(idx) => i64::try_from(*idx).ok().map(OwnedValue::Int),
+                    })
+                    .collect(),
+                _ => None,
+            }),
+            Expr::Pipe(stages) => {
+                let mut flat = Vec::new();
+                flatten_stages(stages, &mut flat);
+                let spelled = flat.len();
+                // `select` hands on the node it was given (#9009).
+                while flat.len() > 1
+                    && matches!(
+                        unwrap_paren(flat[flat.len() - 1]),
+                        Expr::Builtin(Builtin::Select(_))
+                    )
+                {
+                    flat.pop();
+                }
+                match flat.as_slice() {
+                    [] => ValueSource::Read(concrete_steps(expr, doc)),
+                    [only] => value_source(only, doc, slots),
+                    // `[x][0]` is `x`'s own node (#9009), for an `x` with one output.
+                    [Expr::Array(inner), Expr::Index { idx: 0, key: None }]
+                        if !matches!(unwrap_paren(inner), Expr::Comma(_))
+                            && !any_subexpr(inner, &mut |e| {
+                                matches!(e, Expr::Builtin(Builtin::Select(_)))
+                            }) =>
+                    {
+                        value_source(inner, doc, slots)
+                    }
+                    [first, rest @ ..] => {
+                        // A pipe that ends in a construction, or that only walks into a closed
+                        // literal (`{"x": {..}} | .x`), builds its node; any other is read as one
+                        // path.
+                        let last_builds =
+                            rest.last().is_some_and(|stage| builds(stage, doc, slots));
+                        let walks_a_literal = is_closed_literal(first)
+                            && rest.iter().all(|stage| {
+                                matches!(
+                                    unwrap_path_component(stage).0,
+                                    Expr::Field(_) | Expr::Index { .. }
+                                )
+                            });
+                        if last_builds || walks_a_literal {
+                            ValueSource::Built
+                        } else if flat.len() == spelled {
+                            ValueSource::Read(concrete_steps(expr, doc))
+                        } else {
+                            let read =
+                                Expr::Pipe(flat.iter().map(|&stage| stage.clone()).collect());
+                            ValueSource::Read(concrete_steps(&read, doc))
+                        }
+                    }
                 }
             }
             Expr::Literal(_)
@@ -5850,12 +5899,23 @@ pub mod alias_identity {
             | Expr::And(..)
             | Expr::Or(..)
             | Expr::Not => ValueSource::Built,
-            _ => ValueSource::Read(expr),
+            _ => ValueSource::Read(concrete_steps(expr, doc)),
         }
     }
 
-    fn builds(expr: &Expr) -> bool {
-        matches!(value_source(expr), ValueSource::Built)
+    /// The stages of a pipe, nested pipes flattened and `.` dropped.
+    fn flatten_stages<'e>(stages: &'e [Expr], out: &mut Vec<&'e Expr>) {
+        for stage in stages {
+            match stage {
+                Expr::Pipe(inner) => flatten_stages(inner, out),
+                Expr::Identity => {}
+                _ => out.push(stage),
+            }
+        }
+    }
+
+    fn builds(expr: &Expr, doc: &OwnedValue, slots: bool) -> bool {
+        matches!(value_source(expr, doc, slots), ValueSource::Built)
     }
 
     /// Whether `expr` builds a value that reads nothing from its input: a literal, or a
@@ -6995,7 +7055,13 @@ pub mod alias_identity {
     }
 
     /// No alias is tracked without a table, so none is detached.
-    pub(crate) fn sever_rebound(_paths: &[Expr], _doc: &OwnedValue, _rebind: Rebind<'_>) {}
+    pub(crate) fn sever_rebound(
+        _paths: &[Expr],
+        _doc: &OwnedValue,
+        _rebind: Rebind<'_>,
+        _first: bool,
+    ) {
+    }
 
     pub(crate) fn mirror_and_rebase_after_del(
         _pre: &OwnedValue,
@@ -17238,7 +17304,7 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 )
             } else {
                 let yq_bind_slot =
-                    if S::TAG == EvalTag::Yq && super::eval_generic::may_delete_var(body) {
+                    if S::TAG == EvalTag::Yq && super::eval_generic::may_need_var_slot(body) {
                         super::eval_generic::yq_bind_slot_from_origin(
                             expr,
                             origin.as_ref(),
@@ -55856,6 +55922,9 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return QueryResult::Error(e);
         }
     }
+    // #9009: whether this is the filter's first write, asked before resolving its targets marks
+    // the table written.
+    let first_write = alias_identity::nothing_written();
     // #2481: create the target path(s) on a working copy before the right
     // side runs, so it reads yq's already-mutated document.
     let noop = yq_pathless_noop::enter(true);
@@ -55971,6 +56040,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         &paths,
         &pristine,
         alias_identity::Rebind::Assign(value_expr),
+        first_write,
     );
     let assign_int_plan = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
         .then(|| int_mapping_keys::prepare_subtree_assign(&pristine, &paths, value_expr))
@@ -56565,7 +56635,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
     // #9004: `.c |= {..}` rebinds an alias target with a new node, which detaches it.
     if S::TAG == EvalTag::Yq {
-        alias_identity::sever_rebound(&paths, &result, alias_identity::Rebind::Update(filter_expr));
+        alias_identity::sever_rebound(
+            &paths,
+            &result,
+            alias_identity::Rebind::Update(filter_expr),
+            false,
+        );
     }
 
     // yq's slice-assignment no-op (#1101, generalized to any chain depth by
@@ -69593,7 +69668,7 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
 #[cold]
 #[inline(never)]
 fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Expr> {
-    if !super::eval_generic::may_delete_var(filter_expr) {
+    if !super::eval_generic::may_need_var_slot(filter_expr) {
         return Cow::Borrowed(filter_expr);
     }
     let Some(prefix) = yq_static_steps_of_path(path) else {
@@ -109081,7 +109156,7 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         let substituted_body = if reads_var.reads {
             let yq_bind_slot = if S::TAG == EvalTag::Yq
                 && !from_empty_reemit
-                && super::eval_generic::may_delete_var(body)
+                && super::eval_generic::may_need_var_slot(body)
             {
                 super::eval_generic::yq_bind_slot_from_origin(
                     expr,
@@ -132696,7 +132771,7 @@ fn builtin_del<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // #8454: when `del($v)` runs on a non-root cursor (e.g. `.a.b as $v | .a | del($v)` on JSON
     // input), rebase any live yq variable delete slots inside `path_expr` relative to the cursor.
     // Note: `path_expr` is already the unwrapped argument of `Builtin::Del`, so check
-    // `has_live_yq_bind_slot(path_expr)` rather than `may_delete_var(path_expr)`.
+    // `has_live_yq_bind_slot(path_expr)` rather than `may_need_var_slot(path_expr)`.
     let rebased_path: Cow<'_, Expr> = if S::TAG == EvalTag::Yq && has_live_yq_bind_slot(path_expr) {
         match standard_json_node_cursor(&value) {
             Some(c) if c.document_parent().is_some() => {
