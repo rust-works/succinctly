@@ -30024,14 +30024,23 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    // #8210 (yq union/with_dtf) and #8611 Decision D2-b (jq position extensions): one shared
-    // out-of-line branch keeps `each_as_generic`'s debug stack frame at or below ADR-0025's floor.
-    if (S::TAG == EvalTag::Yq && cursor.is_some() && outer.is_none())
+    // #8210 (yq union/with_dtf), #8488 (yq slice binds, including shadowed `YqAsWithOuter`), and
+    // #8611 Decision D2-b (jq position extensions): one shared out-of-line branch keeps
+    // `each_as_generic`'s debug stack frame at or below ADR-0025's floor.
+    if (S::TAG == EvalTag::Yq && cursor.is_some())
         || (S::TAG == EvalTag::Jq && expr_uses_jq_position_ext(body))
     {
-        if let Some(flow) =
-            each_as_mode_ext::<S, V>(whole, expr, var, body, &value, optional, cursor, sink)
-        {
+        if let Some(flow) = each_as_mode_ext::<S, V>(
+            whole,
+            expr,
+            var,
+            body,
+            outer.is_some(),
+            &value,
+            optional,
+            cursor,
+            sink,
+        ) {
             return flow;
         }
     }
@@ -30492,7 +30501,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<Flow> {
     if !(expr_has_slice(source) || stage_builds_a_slice(source))
         || !path_context_is_navigational(source)
-        || !super::eval::as_body_reads_var(body, var).reads
+        || !super::eval::as_body_reads_var_for::<S>(body, var).reads
         || update_order_is_seen(source)
     {
         return None;
@@ -30626,6 +30635,7 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
     expr: &Expr,
     var: &str,
     body: &Expr,
+    has_outer: bool,
     value: &V,
     optional: bool,
     cursor: Option<V::Cursor>,
@@ -30633,10 +30643,12 @@ fn each_as_mode_ext<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<Flow> {
     if S::TAG == EvalTag::Yq {
         let root = cursor?;
-        if let Some(flow) =
-            yq_each_as_over_list::<S, V>(expr, var, body, value, optional, root, sink)
-        {
-            return Some(flow);
+        if !has_outer {
+            if let Some(flow) =
+                yq_each_as_over_list::<S, V>(expr, var, body, value, optional, root, sink)
+            {
+                return Some(flow);
+            }
         }
         return yq_each_as_slice::<S, V>(expr, var, body, value, optional, root, sink);
     }
@@ -59599,7 +59611,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             if S::TAG == EvalTag::Yq
                 && at.jq_meta.is_some()
                 && at.prefetch.is_some()
-                && expr_reads_any_node_metadata(body)
+                && expr_reads_any_yq_node_getter(body)
                 && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)
@@ -59608,7 +59620,7 @@ fn path_context_resolve_constants<S: EvalSemantics>(
             if S::TAG == EvalTag::Yq
                 && at.jq_meta.is_some()
                 && at.prefetch.is_some()
-                && expr_reads_any_node_metadata(&b.body)
+                && expr_reads_any_yq_node_getter(&b.body)
                 && owned_identity_pipe_supported(core::slice::from_ref(expr)) =>
         {
             prefetched_literal(at.prefetch.expect("checked")(expr)?)

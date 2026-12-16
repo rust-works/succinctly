@@ -327,6 +327,17 @@ fn map_entries_var_and_collected_slices_keep_element_metadata_8488() -> Result<(
             ".a[1:] | .[] | . as $x | $x | [key, line, line_comment]",
             "[0,6,\"line of two\"]\n[1,7,\"line of alias\"]\n[2,8,\"tagged\"]\n[3,9,\"\"]\n",
         ),
+        // Shadowed slice bindings interacting with `Expr::YqAsWithOuter` (#8963 + #8488).
+        (
+            SEQ,
+            "1 as $s | .a[1:] as $s | $s | .[] | [key, line, line_comment]",
+            "[0,6,\"line of two\"]\n[1,7,\"line of alias\"]\n[2,8,\"tagged\"]\n[3,9,\"\"]\n",
+        ),
+        (
+            SEQ,
+            ".a[1:] as $s | .missing as $s | $s | .[] | [key, line, line_comment]",
+            "[0,6,\"line of two\"]\n[1,7,\"line of alias\"]\n[2,8,\"tagged\"]\n[3,9,\"\"]\n",
+        ),
         // Collected sequences of slices `[.a[1:], .a[2:]]`.
         (
             SEQ,
