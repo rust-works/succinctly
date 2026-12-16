@@ -3090,6 +3090,10 @@ pub mod alias_identity {
         /// with zero `Rc` drop glue (#8281).
         static PIPE_SAVED_STACK: RefCell<Vec<Option<Rc<AliasTable>>>> =
             const { RefCell::new(Vec::new()) };
+        /// Out-of-line stack backing [`PreDescend`] so pipe frames carry only a 4-byte `u32`
+        /// handle instead of an `Option<OwnedValue>` pre-stage snapshot (#8281).
+        static PRE_DESCEND_STACK: RefCell<Vec<Option<Rc<AliasTable>>>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     const LOAD_INACTIVE: u32 = u32::MAX;
@@ -3572,7 +3576,7 @@ pub mod alias_identity {
     /// Re-publishes `loaded` to an outer waiting pipe when a stage finishes without consuming it
     /// (#8281).
     #[inline(always)]
-    pub(crate) fn republish_loaded(loaded: LoadedTable) {
+    fn republish_loaded(loaded: LoadedTable) {
         if accepting_loaded() && !matches!(loaded, LoadedTable::None) {
             republish_loaded_slow(loaded);
         }
@@ -3582,6 +3586,12 @@ pub mod alias_identity {
     #[inline(never)]
     fn republish_loaded_slow(loaded: LoadedTable) {
         PENDING_LOADED.with(|p| *p.borrow_mut() = loaded);
+    }
+
+    /// Whether a branching construct must report which branch produced an output (#8281).
+    #[inline(always)]
+    pub(crate) fn observing_branch() -> bool {
+        accepting_loaded() && active()
     }
 
     /// Exports the currently installed `TABLE` to an enclosing waiting pipe if that pipe has not
@@ -3657,17 +3667,30 @@ pub mod alias_identity {
         });
     }
 
-    /// RAII capture for one pipe stage that may yield a freshly loaded YAML document or branch
-    /// between root-preserving and root-replacing outputs (#8281). Stored as a 4-byte `u32` stack
-    /// handle so hot frames carry zero `Rc` drop glue.
+    /// RAII capture for one pipe stage that may yield a loaded document or branch (#8281).
+    ///
+    /// Stored as a 4-byte `u32` stack handle so hot frames carry zero `Rc` drop glue.
     #[must_use]
     pub(crate) struct LoadStageCapture(u32);
 
     impl LoadStageCapture {
+        pub(crate) const INACTIVE: Self = Self(LOAD_INACTIVE);
+
         #[inline(always)]
         pub(crate) fn enter(want: bool) -> Self {
             if want {
                 Self(load_capture_push_slow())
+            } else {
+                Self(LOAD_INACTIVE)
+            }
+        }
+
+        /// Enters capture when `stage` may yield a loaded document or branch across roots (#8281).
+        #[inline(always)]
+        pub(crate) fn enter_for_stage(stage: &Expr, rest: &[Expr]) -> Self {
+            // Fast O(1) check avoids walking `rest` on ordinary yq pipe stages.
+            if stage_may_yield_loaded(stage) || (active() && stage_may_branch_alias_root(stage)) {
+                enter_for_stage_slow(rest)
             } else {
                 Self(LOAD_INACTIVE)
             }
@@ -3690,7 +3713,7 @@ pub mod alias_identity {
         /// Takes the stage's published table and temporarily restores the outer
         /// `LOAD_CONSUMER_DEPTH` while downstream stages run on one streamed item (#8281).
         #[inline(always)]
-        pub(crate) fn pause_for_downstream(&self) -> (LoadedTable, CapturePause) {
+        fn pause_for_downstream(&self) -> (LoadedTable, CapturePause) {
             if self.0 != LOAD_INACTIVE {
                 (load_capture_pause_slow(), CapturePause(true))
             } else {
@@ -3707,6 +3730,16 @@ pub mod alias_identity {
             } else {
                 LoadedTable::None
             }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_for_stage_slow(rest: &[Expr]) -> LoadStageCapture {
+        if accepting_loaded() || (!rest.is_empty() && stages_may_write_alias(rest)) {
+            LoadStageCapture(load_capture_push_slow())
+        } else {
+            LoadStageCapture(LOAD_INACTIVE)
         }
     }
 
@@ -3823,17 +3856,12 @@ pub mod alias_identity {
             }
         }
 
-        #[inline(always)]
-        pub(crate) fn is_active(&self) -> bool {
-            S::TAG == super::EvalTag::Yq && self.0 != LOAD_INACTIVE
-        }
-
         /// Temporarily restores the enclosing pipe's `LOAD_CONSUMER_DEPTH` while a streaming
         /// operator pushes a finished output to its downstream `sink`, then re-suppresses for any
         /// remaining operand evaluation (#8281).
         #[inline(always)]
         pub(crate) fn unsuppress(&self) -> UnsuppressLoaded {
-            if self.is_active() {
+            if S::TAG == super::EvalTag::Yq && self.0 != LOAD_INACTIVE {
                 UnsuppressLoaded(unsuppress_loaded_push_slow(self.0))
             } else {
                 UnsuppressLoaded(LOAD_INACTIVE)
@@ -3910,6 +3938,74 @@ pub mod alias_identity {
         });
         LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
         PENDING_LOADED.with(|p| *p.borrow_mut() = frame.saved_pending);
+    }
+
+    /// Out-of-line precomputed descended `AliasTable` for static nav pipe stages (#8281).
+    ///
+    /// Keeps `Option<OwnedValue>` pre-stage snapshots off hot pipe stack frames by storing only
+    /// a 4-byte `u32` handle on the stack.
+    #[must_use]
+    pub(crate) struct PreDescend(u32);
+
+    impl PreDescend {
+        pub(crate) const NONE: Self = Self(LOAD_INACTIVE);
+
+        /// Whether `stage` needs a pre-stage snapshot to descend the active `AliasTable` (#8281).
+        #[inline(always)]
+        pub(crate) fn needed(stage: &Expr, rest: &[Expr]) -> bool {
+            !rest.is_empty() && active() && pre_descend_needed_slow(stage, rest)
+        }
+
+        /// Computes and stores the descended table for `stage` against `pre_doc` (#8281).
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn push(stage: &Expr, pre_doc: Option<&OwnedValue>) -> Self {
+            let next = descend_active_table_for_stage(stage, pre_doc);
+            let idx = PRE_DESCEND_STACK.with(|s| {
+                let mut stack = s.borrow_mut();
+                let idx = stack.len() as u32;
+                stack.push(next);
+                idx
+            });
+            Self(idx)
+        }
+
+        fn peek(&self) -> Option<Option<Rc<AliasTable>>> {
+            if self.0 == LOAD_INACTIVE {
+                return None;
+            }
+            Some(PRE_DESCEND_STACK.with(|s| s.borrow()[self.0 as usize].clone()))
+        }
+    }
+
+    impl Drop for PreDescend {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if self.0 != LOAD_INACTIVE {
+                let idx = self.0;
+                self.0 = LOAD_INACTIVE;
+                pre_descend_pop_slow(idx);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pre_descend_needed_slow(stage: &Expr, rest: &[Expr]) -> bool {
+        !stage_keeps_alias_root(stage)
+            && is_static_nav_stage(stage)
+            && nav_stage_needs_pre_doc(stage)
+            && (accepting_loaded() || stages_may_write_alias(rest))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pre_descend_pop_slow(idx: u32) {
+        PRE_DESCEND_STACK.with(|s| {
+            let mut stack = s.borrow_mut();
+            debug_assert_eq!(stack.len(), idx as usize + 1);
+            stack.pop().expect("balanced pre-descend stack");
+        });
     }
 
     /// Saves the active `TABLE` once on the first transition in a pipe and restores it on drop,
@@ -4038,6 +4134,7 @@ pub mod alias_identity {
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
                 stage_may_yield_loaded_scoped(body, scope)
             }
+            Expr::YqAsWithOuter(b) => stage_may_yield_loaded_scoped(&b.body, scope),
             Expr::FuncDef {
                 name,
                 params,
@@ -4136,6 +4233,7 @@ pub mod alias_identity {
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
                 stage_keeps_alias_root_scoped(body, scope)
             }
+            Expr::YqAsWithOuter(b) => stage_keeps_alias_root_scoped(&b.body, scope),
             Expr::FuncDef {
                 name,
                 params,
@@ -4209,6 +4307,7 @@ pub mod alias_identity {
             Expr::As { body, .. } | Expr::AsPattern { body, .. } => {
                 stage_always_keeps_alias_root_scoped(body, scope)
             }
+            Expr::YqAsWithOuter(b) => stage_always_keeps_alias_root_scoped(&b.body, scope),
             Expr::FuncDef {
                 name,
                 params,
@@ -4299,10 +4398,11 @@ pub mod alias_identity {
         stages.iter().any(expr_may_write_alias)
     }
 
-    /// Whether `expr` may preserve root coordinates on at least one runtime branch while
-    /// performing an alias-sensitive write or deletion (e.g. `(. // {}) | .b = 2`,
-    /// `(if c then . else {} end) | .b = 2`, `({}, .) | .b.d = 9`), so the CLI should install the
-    /// outer document's `AliasTable` for the evaluator's scoped redirect/mirror passes (#8281).
+    /// Whether `expr` may keep root coordinates on some branch while performing a write (#8281).
+    ///
+    /// Covers branching queries such as `(. // {}) | .b = 2`, `(if c then . else {} end) | .b = 2`,
+    /// and `({}, .) | .b.d = 9`, so the CLI installs the outer document's `AliasTable` for scoped
+    /// redirect and mirror passes.
     pub fn is_branching_alias_write(expr: &Expr) -> bool {
         stage_keeps_alias_root(expr) && expr_may_write_alias(expr)
     }
@@ -4390,41 +4490,64 @@ pub mod alias_identity {
         with_table(|table| descend_table_for_stage(table, stage, pre_doc)).flatten()
     }
 
-    /// Computes and installs the `AliasTable` guard for stages following `stage` (#8281).
-    #[inline(always)]
-    pub(crate) fn transition_after_stage(
-        loaded: LoadedTable,
-        stage: &Expr,
-        pre_doc: Option<&OwnedValue>,
-    ) -> PipeGuard {
-        let mut guard = PipeGuard::new();
-        if !matches!(loaded, LoadedTable::None) || active() {
-            apply_stage_transition_slow(&mut guard, loaded, stage, pre_doc);
+    /// Finishes capture for the last stage of a pipe, re-publishing or clearing pending (#8281).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish_last_stage(capture: LoadStageCapture, produced_value: bool) {
+        let loaded = capture.finish();
+        if produced_value {
+            republish_loaded(loaded);
+        } else {
+            clear_pending_loaded();
         }
+    }
+
+    /// Finishes capture for a non-final stage and installs the downstream [`PipeGuard`] (#8281).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish_and_transition(
+        capture: LoadStageCapture,
+        stage: &Expr,
+        pre_descend: &PreDescend,
+    ) -> PipeGuard {
+        let loaded = capture.finish();
+        let mut guard = PipeGuard::new();
+        apply_stage_transition_pre(&mut guard, loaded, stage, pre_descend);
         guard
     }
 
-    /// Applies the `AliasTable` transition for stages following `stage` onto an iterative
-    /// [`PipeGuard`] (#8281).
-    #[inline(always)]
-    pub(crate) fn apply_stage_transition(
-        guard: &mut PipeGuard,
-        loaded: LoadedTable,
-        stage: &Expr,
-        pre_doc: Option<&OwnedValue>,
-    ) {
-        if !matches!(loaded, LoadedTable::None) || active() {
-            apply_stage_transition_slow(guard, loaded, stage, pre_doc);
-        }
-    }
-
+    /// Finishes capture for a non-final stage and updates an iterative [`PipeGuard`] (#8281).
     #[cold]
     #[inline(never)]
-    fn apply_stage_transition_slow(
+    pub(crate) fn finish_and_apply(
+        guard: &mut PipeGuard,
+        capture: LoadStageCapture,
+        stage: &Expr,
+        pre_descend: &PreDescend,
+    ) {
+        let loaded = capture.finish();
+        apply_stage_transition_pre(guard, loaded, stage, pre_descend);
+    }
+
+    /// Pauses capture for one streamed item and installs its downstream [`PipeGuard`] (#8281).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pause_and_transition(
+        capture: &LoadStageCapture,
+        stage: &Expr,
+        pre_descend: &PreDescend,
+    ) -> (CapturePause, PipeGuard) {
+        let (loaded, pause) = capture.pause_for_downstream();
+        let mut guard = PipeGuard::new();
+        apply_stage_transition_pre(&mut guard, loaded, stage, pre_descend);
+        (pause, guard)
+    }
+
+    fn apply_stage_transition_pre(
         guard: &mut PipeGuard,
         loaded: LoadedTable,
         stage: &Expr,
-        pre_doc: Option<&OwnedValue>,
+        pre_descend: &PreDescend,
     ) {
         match loaded {
             LoadedTable::Table(table) => guard.replace(Some(table)),
@@ -4433,7 +4556,10 @@ pub mod alias_identity {
                 if !active() || stage_keeps_alias_root(stage) {
                     return;
                 }
-                let next = descend_active_table_for_stage(stage, pre_doc);
+                let next = match pre_descend.peek() {
+                    Some(precomputed) => precomputed,
+                    None => descend_active_table_for_stage(stage, None),
+                };
                 guard.replace(next);
             }
         }
@@ -12081,6 +12207,18 @@ fn eval_comma<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_array_construction_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    inner: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
+    eval_array_construction::<W, S>(inner, value, optional)
+}
+
 /// Evaluate array construction.
 fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     inner: &Expr,
@@ -12088,7 +12226,9 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+        return eval_array_construction_suppressed::<W, S>(inner, value, optional);
+    }
     // #8002: in yq a collect's body is a pipe over its input like any other, so a literal or
     // `error` after a stage that matched nothing still runs once: `[.[] | select(false) | 3]` is
     // `[3]` over a computed array as over the document (#6943).
@@ -12521,6 +12661,18 @@ fn object_depth_first<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     })
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_object_construction_with_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    entries: &[super::expr::ObjectEntry],
+    eval_operand: &mut ObjectSlotEvaluator<'_>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
+    eval_object_construction_with::<W, S>(entries, eval_operand, optional)
+}
+
 /// [`eval_object_construction`] over [`build_object_entries`]'s
 /// pluggable operand evaluator -- see that function for why there are two
 /// strategies (#2473). Only the fan-out's inputs change; the escape-to-result
@@ -12532,7 +12684,9 @@ fn eval_object_construction_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+        return eval_object_construction_with_suppressed::<W, S>(entries, eval_operand, optional);
+    }
     let route = yq_object_route::<S>(entries);
     if route == ObjectRoute::Union {
         return eval_object_collect::<W, S>(entries, eval_operand, optional);
@@ -15502,20 +15656,15 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 if S::TAG == EvalTag::Yq {
                     alias_identity::clear_pending_loaded();
                 }
+                let branch_val = value.clone();
                 #[cfg(feature = "std")]
-                let flow = if S::TAG == EvalTag::Yq
-                    && alias_identity::accepting_loaded()
-                    && alias_identity::active()
-                {
-                    eval_each::<W, S>(e, value.clone(), optional, &mut |item| {
-                        alias_identity::finish_branch_output(e);
-                        sink(item)
-                    })
+                let flow = if S::TAG == EvalTag::Yq && alias_identity::observing_branch() {
+                    eval_each_branch_observed::<W, S>(e, branch_val, optional, sink)
                 } else {
-                    eval_each::<W, S>(e, value.clone(), optional, sink)
+                    eval_each::<W, S>(e, branch_val, optional, sink)
                 };
                 #[cfg(not(feature = "std"))]
-                let flow = eval_each::<W, S>(e, value.clone(), optional, sink);
+                let flow = eval_each::<W, S>(e, branch_val, optional, sink);
                 match flow {
                     Flow::Exhausted => {}
                     stopped_or_escaped => return stopped_or_escaped,
@@ -15625,19 +15774,9 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // (#1481).
         Expr::Compare { op, left, right } => {
             #[cfg(feature = "std")]
-            let suppress = alias_identity::SuppressLoaded::<S>::enter();
-            #[cfg(feature = "std")]
-            let mut restored_sink;
-            #[cfg(feature = "std")]
-            let sink: &mut dyn FnMut(Item<'a, W>) -> Demand = if suppress.is_active() {
-                restored_sink = |item| {
-                    let _unsuppress = suppress.unsuppress();
-                    sink(item)
-                };
-                &mut restored_sink
-            } else {
-                sink
-            };
+            if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+                return eval_each_suppressed::<W, S>(expr, value, optional, sink);
+            }
             binary_fanout_each::<_, S>(
                 |operand, operand_sink| {
                     eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
@@ -15665,19 +15804,9 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             op, left, right, ..
         } => {
             #[cfg(feature = "std")]
-            let suppress = alias_identity::SuppressLoaded::<S>::enter();
-            #[cfg(feature = "std")]
-            let mut restored_sink;
-            #[cfg(feature = "std")]
-            let sink: &mut dyn FnMut(Item<'a, W>) -> Demand = if suppress.is_active() {
-                restored_sink = |item| {
-                    let _unsuppress = suppress.unsuppress();
-                    sink(item)
-                };
-                &mut restored_sink
-            } else {
-                sink
-            };
+            if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+                return eval_each_suppressed::<W, S>(expr, value, optional, sink);
+            }
             binary_fanout_each::<_, S>(
                 |operand, operand_sink| {
                     eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
@@ -16149,6 +16278,62 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_each_branch_observed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    branch: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    eval_each::<W, S>(branch, value, optional, &mut |item| {
+        alias_identity::finish_branch_output(branch);
+        sink(item)
+    })
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_each_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
+) -> Flow {
+    let suppress = alias_identity::SuppressLoaded::<S>::enter();
+    let mut restored_sink = |item| {
+        let _unsuppress = suppress.unsuppress();
+        sink(item)
+    };
+    eval_each::<W, S>(expr, value, optional, &mut restored_sink)
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_single_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    expr: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
+    eval_single::<W, S>(expr, value, optional)
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn pre_descend_json<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    stage: &Expr,
+    value: &StandardJson<'_, W>,
+) -> alias_identity::PreDescend {
+    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `stage` runs.
+    let pre_doc = to_owned::<S, _>(value).ok();
+    alias_identity::PreDescend::push(stage, pre_doc.as_ref())
+}
+
 /// `any(f)`/`all(f)`/`any_c`/`all_c` delivery for [`eval_each`]: passes straight through in jq
 /// mode and delegates to [`drain_yq_any_all_probe`] in yq mode (ADR-0025, #7180).
 #[inline]
@@ -16415,20 +16600,15 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         if S::TAG == EvalTag::Yq {
             alias_identity::clear_pending_loaded();
         }
+        let branch_val = value.clone();
         #[cfg(feature = "std")]
-        let flow = if S::TAG == EvalTag::Yq
-            && alias_identity::accepting_loaded()
-            && alias_identity::active()
-        {
-            eval_each::<W, S>(branch, value.clone(), optional, &mut |item| {
-                alias_identity::finish_branch_output(branch);
-                sink(item)
-            })
+        let flow = if S::TAG == EvalTag::Yq && alias_identity::observing_branch() {
+            eval_each_branch_observed::<W, S>(branch, branch_val, optional, sink)
         } else {
-            eval_each::<W, S>(branch, value.clone(), optional, sink)
+            eval_each::<W, S>(branch, branch_val, optional, sink)
         };
         #[cfg(not(feature = "std"))]
-        let flow = eval_each::<W, S>(branch, value.clone(), optional, sink);
+        let flow = eval_each::<W, S>(branch, branch_val, optional, sink);
         match flow {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
@@ -16491,14 +16671,8 @@ fn each_try<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     #[cfg(feature = "std")]
-    let try_flow = if S::TAG == EvalTag::Yq
-        && alias_identity::accepting_loaded()
-        && alias_identity::active()
-    {
-        eval_each::<W, S>(expr, value, optional, &mut |item| {
-            alias_identity::finish_branch_output(expr);
-            sink(item)
-        })
+    let try_flow = if S::TAG == EvalTag::Yq && alias_identity::observing_branch() {
+        eval_each_branch_observed::<W, S>(expr, value, optional, sink)
     } else {
         eval_each::<W, S>(expr, value, optional, sink)
     };
@@ -18245,14 +18419,8 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
                 alias_identity::clear_pending_loaded();
             }
             #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq
-                && alias_identity::accepting_loaded()
-                && alias_identity::active()
-            {
-                return eval_each::<W, S>(right, value, optional, &mut |out| {
-                    alias_identity::finish_branch_output(right);
-                    sink(out)
-                });
+            if S::TAG == EvalTag::Yq && alias_identity::observing_branch() {
+                return eval_each_branch_observed::<W, S>(right, value, optional, sink);
             }
             eval_each::<W, S>(right, value, optional, sink)
         }
@@ -18269,6 +18437,22 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
 /// them eagerly and so could not interleave. One definition rather than the
 /// same closure twice (the #106 rule); `eval_generic.rs` carries the mirror
 /// `boolean_operand_bits_generic`.
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn boolean_operand_bits_suppressed<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    operand: &Expr,
+    value: StandardJson<'_, W>,
+    optional: bool,
+    bit_sink: &mut dyn FnMut(bool) -> Demand,
+) -> Flow {
+    let suppress = alias_identity::SuppressLoaded::<S>::enter();
+    boolean_operand_bits::<W, S>(operand, value, optional, &mut |truthy| {
+        let _unsuppress = suppress.unsuppress();
+        bit_sink(truthy)
+    })
+}
+
 fn boolean_operand_bits<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     operand: &Expr,
     value: StandardJson<'_, W>,
@@ -18276,16 +18460,14 @@ fn boolean_operand_bits<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     bit_sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
     #[cfg(feature = "std")]
-    let suppress = alias_identity::SuppressLoaded::<S>::enter();
+    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+        return boolean_operand_bits_suppressed::<W, S>(operand, value, optional, bit_sink);
+    }
     let escape = StashedEscape::new();
     let flow = eval_each::<W, S>(operand, value, optional, &mut |item| {
         escape.begin();
         match item.truthiness() {
-            Ok(truthy) => {
-                #[cfg(feature = "std")]
-                let _unsuppress = suppress.unsuppress();
-                bit_sink(truthy)
-            }
+            Ok(truthy) => bit_sink(truthy),
             // #7449: a token the index could not read has no truthiness.
             Err(e) => escape.stop(Control::Error(e)),
         }
@@ -19186,24 +19368,17 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         None => RestPipe::of_tail(tail.rest()),
     };
     #[cfg(feature = "std")]
-    let alias_want_downstream = S::TAG == EvalTag::Yq
-        && (alias_identity::accepting_loaded() || alias_identity::stages_may_write_alias(rest));
+    let alias_pre = if S::TAG == EvalTag::Yq && alias_identity::PreDescend::needed(first, rest) {
+        pre_descend_json::<W, S>(first, &value)
+    } else {
+        alias_identity::PreDescend::NONE
+    };
     #[cfg(feature = "std")]
-    let alias_pre_doc = (alias_want_downstream
-        && alias_identity::active()
-        && !alias_identity::stage_keeps_alias_root(first)
-        && alias_identity::is_static_nav_stage(first)
-        && alias_identity::nav_stage_needs_pre_doc(first))
-    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `first` runs.
-    .then(|| to_owned::<S, _>(&value).ok())
-    .flatten();
-    #[cfg(feature = "std")]
-    let loaded_capture = alias_identity::LoadStageCapture::enter(
-        alias_want_downstream
-            && (alias_identity::stage_may_yield_loaded(first)
-                || (alias_identity::active()
-                    && alias_identity::stage_may_branch_alias_root(first))),
-    );
+    let loaded_capture = if S::TAG == EvalTag::Yq {
+        alias_identity::LoadStageCapture::enter_for_stage(first, rest)
+    } else {
+        alias_identity::LoadStageCapture::INACTIVE
+    };
     #[cfg(feature = "std")]
     let need_alias_step =
         S::TAG == EvalTag::Yq && (loaded_capture.is_active() || alias_identity::active());
@@ -19214,13 +19389,7 @@ fn eval_each_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             item_idx += 1;
             #[cfg(feature = "std")]
             let (_capture_pause, loaded_alias_guard) = if need_alias_step {
-                let (loaded_table, pause) = loaded_capture.pause_for_downstream();
-                let guard = alias_identity::transition_after_stage(
-                    loaded_table,
-                    first,
-                    alias_pre_doc.as_ref(),
-                );
-                (pause, guard)
+                alias_identity::pause_and_transition(&loaded_capture, first, &alias_pre)
             } else {
                 (
                     alias_identity::CapturePause::INACTIVE,
@@ -29895,6 +30064,20 @@ fn yq_prefixed_int_arith(
     }))
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_arithmetic_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    op: ArithOp,
+    left: &Expr,
+    right: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
+    eval_arithmetic::<W, S>(op, left, right, value, optional)
+}
+
 /// Evaluate arithmetic operations.
 fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     op: ArithOp,
@@ -29904,7 +30087,9 @@ fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+        return eval_arithmetic_suppressed::<W, S>(op, left, right, value, optional);
+    }
     eval_binary_fanout::<W, S>(
         left,
         right,
@@ -31044,6 +31229,20 @@ fn mod_floats<S: EvalSemantics>(
     }
 }
 
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn eval_compare_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
+    op: CompareOp,
+    left: &Expr,
+    right: &Expr,
+    value: StandardJson<'a, W>,
+    optional: bool,
+) -> QueryResult<'a, W> {
+    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
+    eval_compare::<W, S>(op, left, right, value, optional)
+}
+
 /// Evaluate comparison operations.
 fn eval_compare<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     op: CompareOp,
@@ -31053,7 +31252,9 @@ fn eval_compare<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+        return eval_compare_suppressed::<W, S>(op, left, right, value, optional);
+    }
     eval_binary_fanout::<W, S>(
         left,
         right,
@@ -32565,9 +32766,15 @@ fn eval_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     let alias_scope = alias_identity::Scope::<S>::enter();
     let cond_result = {
+        let cond_val = value.clone();
         #[cfg(feature = "std")]
-        let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
-        eval_single::<W, S>(cond, value.clone(), optional)
+        if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+            eval_single_suppressed::<W, S>(cond, cond_val, optional)
+        } else {
+            eval_single::<W, S>(cond, cond_val, optional)
+        }
+        #[cfg(not(feature = "std"))]
+        eval_single::<W, S>(cond, cond_val, optional)
     };
     eval_fanout::<_, S>(cond_result, |truthy| {
         let _branch = alias_scope.enter_body();
@@ -49132,50 +49339,37 @@ fn eval_pipe<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     .then(|| to_owned::<S, _>(&value).ok())
     .flatten();
     #[cfg(feature = "std")]
-    let alias_want_downstream = S::TAG == EvalTag::Yq
-        && (alias_identity::accepting_loaded()
-            || (!rest.is_empty() && alias_identity::stages_may_write_alias(rest)));
+    let alias_pre = if S::TAG == EvalTag::Yq && alias_identity::PreDescend::needed(first, rest) {
+        pre_descend_json::<W, S>(first, &value)
+    } else {
+        alias_identity::PreDescend::NONE
+    };
     #[cfg(feature = "std")]
-    let alias_pre_doc = (alias_want_downstream
-        && !rest.is_empty()
-        && alias_identity::active()
-        && !alias_identity::stage_keeps_alias_root(first)
-        && alias_identity::is_static_nav_stage(first)
-        && alias_identity::nav_stage_needs_pre_doc(first))
-    // STYLE-0012: best-effort snapshot for alias table descent; decode errors surface when `first` runs.
-    .then(|| to_owned::<S, _>(&value).ok())
-    .flatten();
-    #[cfg(feature = "std")]
-    let loaded_capture = alias_identity::LoadStageCapture::enter(
-        alias_want_downstream
-            && (alias_identity::stage_may_yield_loaded(first)
-                || (alias_identity::active()
-                    && alias_identity::stage_may_branch_alias_root(first))),
-    );
+    let loaded_capture = if S::TAG == EvalTag::Yq {
+        alias_identity::LoadStageCapture::enter_for_stage(first, rest)
+    } else {
+        alias_identity::LoadStageCapture::INACTIVE
+    };
 
     // Evaluate first expression
     let result = eval_single::<W, S>(first, value, optional);
 
     #[cfg(feature = "std")]
-    let loaded_alias_guard =
-        if S::TAG == EvalTag::Yq && (loaded_capture.is_active() || alias_identity::active()) {
-            let loaded_table = loaded_capture.finish();
-            if rest.is_empty() {
-                if query_result_produced_value(&result) {
-                    alias_identity::republish_loaded(loaded_table);
-                } else {
-                    alias_identity::clear_pending_loaded();
-                }
-                return result;
-            }
-            alias_identity::transition_after_stage(loaded_table, first, alias_pre_doc.as_ref())
-        } else {
-            drop(loaded_capture);
-            if rest.is_empty() {
-                return result;
-            }
-            alias_identity::PipeGuard::new()
-        };
+    let loaded_alias_guard = if S::TAG == EvalTag::Yq
+        && (loaded_capture.is_active() || alias_identity::active())
+    {
+        if rest.is_empty() {
+            alias_identity::finish_last_stage(loaded_capture, query_result_produced_value(&result));
+            return result;
+        }
+        alias_identity::finish_and_transition(loaded_capture, first, &alias_pre)
+    } else {
+        drop(loaded_capture);
+        if rest.is_empty() {
+            return result;
+        }
+        alias_identity::PipeGuard::new()
+    };
     #[cfg(not(feature = "std"))]
     if rest.is_empty() {
         return result;
@@ -108241,9 +108435,15 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let source_scope = yq_as_source_scope::<S>();
     let source_outputs = |source: &Expr| {
         // Evaluate the expression to get the value to bind
+        let src_val = value.clone();
         #[cfg(feature = "std")]
-        let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
-        let bound_result = eval_single::<W, S>(source, value.clone(), optional);
+        let bound_result = if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+            eval_single_suppressed::<W, S>(source, src_val, optional)
+        } else {
+            eval_single::<W, S>(source, src_val, optional)
+        };
+        #[cfg(not(feature = "std"))]
+        let bound_result = eval_single::<W, S>(source, src_val, optional);
 
         // Get all values from the expression. A `Partial` (#400, #494) still has
         // its produced prefix bound and run through the body below — jq's
@@ -143059,9 +143259,15 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let alias_scope = alias_identity::Scope::<S>::enter();
     // Evaluate the expression to get the value to destructure
     let bound_result = {
+        let src_val = value.clone();
         #[cfg(feature = "std")]
-        let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
-        eval_single::<W, S>(expr, value.clone(), optional)
+        if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
+            eval_single_suppressed::<W, S>(expr, src_val, optional)
+        } else {
+            eval_single::<W, S>(expr, src_val, optional)
+        }
+        #[cfg(not(feature = "std"))]
+        eval_single::<W, S>(expr, src_val, optional)
     };
 
     // A `Partial` bind expression (#400, #494) still has its produced prefix
