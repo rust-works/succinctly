@@ -217,7 +217,8 @@ When `.x = load("f.yaml")` embeds a loaded `&a` that shadows an outer anchor of 
 An alias with no declaration of its name emitted before it is dropped, so that node prints as its value ([#8285](https://github.com/rust-works/succinctly/issues/8285), ADR-0018: yq's output there does not read back).
 `-S -n 'load("z.yaml")'` over `z: &a 1` / `a: *a` prints `a: 1` / `z: &a 1`, not `a: *a` above its anchor.
 `load("f.yaml") | pick(["c"])` over `b: &a 1` / `c: *a` prints `c: 1`, where yq prints `c: *a` with no anchor, and `pick(["c", "b"])` prints `c: 1` / `b: &a 1`, where yq writes the alias first.
-A program with an arithmetic operator or an op-assignment (`+`, `*`, `*+`, `+=`, ...), and a loaded file or output that declares an anchor name twice, keeps every alias as before, since yq's `+` on an alias node leaves it as it was: `load("f.yaml") * {"c": 2}` still prints `c: *a` here, where yq prints `c: 2`.
+Anchor soundness also runs after arithmetic or merge operators (`+`, `*`, `*=`, `+=`, `|=` with `+`) and over loaded documents that redeclare an anchor name ([#8273](https://github.com/rust-works/succinctly/issues/8273)): `load("f.yaml") * {"c": 2}`, `load("f.yaml") | .c = 2 | .z = 1 + 1`, and `load("m.yaml") | .c = 2` drop their stale aliases and match yq.
+Where an operator detaches alias identity before a write (such as `(load("f1.yaml") + {"z": 1}) | .b.q = 9` over `a: &x {p: 1, q: 2}` / `b: *x`), `succinctly yq` drops the stale `*x` and prints `b:` with `p: 1` / `q: 9`, whereas yq prints `b: *x` (which reads back with `q: 2`, silently discarding the write — a permitted divergence under [ADR-0018](../../adrs/adr-0018.md)).
 
 The same soundness gate also governs `.c = .b`-style plain assignments
 (split out of #1351 as [#2497](https://github.com/rust-works/succinctly/issues/2497)):

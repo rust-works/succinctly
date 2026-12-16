@@ -23459,8 +23459,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // What the trees a replay below read said, where it gave the result a tree with an `*alias`
     // mark (#8273).
     let mut replay_origin: Option<ReplayOrigin> = None;
-    // Whether a replay below produced a tree carrying a `<<: *anchor` merge record (#8281).
-    let mut replay_has_merge = false;
+    // Whether a replay below produced a tree carrying an `*alias` mark or a `<<: *anchor` merge
+    // record that needs anchor/merge soundness validation when the outer input has no aliases
+    // (#8273, #8281).
+    let mut replay_needs_soundness = false;
 
     // Resolve every `PATH <slot> = value` / `PATH <slot> |= filter` (#798)
     // in `expr` before evaluation begins, starting from the pristine
@@ -24061,20 +24063,24 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     .and_then(|input| reshape_presentation::trace(expr, input));
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
-                        // #8273: the replay keeps the marks of the trees it read, a `load`ed
-                        // file's among them, past the writes after them. Not after an operator:
-                        // yq's `+` on an alias node (`.c |= . + 0`) leaves it as it was, which
-                        // main prints, where the value here changed.
-                        if holds_alias_mark(&tree) && !computes(expr) {
-                            let mut sources: Vec<ResultWithComments> = loaded_files(expr)
-                                .iter()
-                                .filter_map(|name| load_document_pair(name))
-                                .collect();
-                            sources.extend(input.iter().cloned());
-                            replay_origin = ReplayOrigin::new(&sources, &tree);
-                        }
-                        if holds_merge_record(&tree) {
-                            replay_has_merge = true;
+                        // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
+                        // records from a `load`ed or `env` document even when the outer input has
+                        // no aliases; run anchor/merge soundness whenever the replayed tree holds
+                        // either. `ReplayOrigin` is still consulted for key aliases when no
+                        // arithmetic/merge operator ran and no anchor name is redeclared.
+                        if need_comments && !has_aliases {
+                            let has_alias = holds_alias_mark(&tree);
+                            if has_alias && !computes(expr) {
+                                let mut sources: Vec<ResultWithComments> = loaded_files(expr)
+                                    .iter()
+                                    .filter_map(|name| load_document_pair(name))
+                                    .collect();
+                                sources.extend(input.iter().cloned());
+                                replay_origin = ReplayOrigin::new(&sources, &tree);
+                            }
+                            if has_alias || holds_merge_record(&tree) {
+                                replay_needs_soundness = true;
+                            }
                         }
                         results[0].1 = tree;
                         reconciles = true;
@@ -24402,24 +24408,19 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     // `&anchor`/`*alias` syntax, and default-mode JSON merge expansion (#8740, #8262) needs `*alias`
     // marks preserved on navigated/omitted subtrees whose anchor lies outside the result.
     if need_comments {
-        if has_aliases || writes_alias(expr) {
-            if let Ok(docs) = &mut docs {
+        if let Ok(docs) = &mut docs {
+            if has_aliases || writes_alias(expr) {
                 for (value, comments) in docs.iter_mut() {
                     settle(value, comments, None);
                 }
-            }
-        } else if let (Some(origin), Ok(docs)) = (&replay_origin, &mut docs) {
-            // #8273: a replay that kept the marks of a tree it read, whose own aliases a write may have
-            // replaced: `load("f") | .c = 2` over `b: &a 1` / `c: *a` kept `c: *a`.
-            for (value, comments) in docs.iter_mut() {
-                settle(value, comments, Some(origin));
-            }
-        } else if replay_has_merge {
-            // #8281: validate recorded `<<: *anchor` merges on a replayed loaded document so sound
-            // merges fold to `!!merge <<: *anchor` even when the outer input has no aliases.
-            if let Ok(docs) = &mut docs {
+            } else if replay_needs_soundness {
+                // #8273, #8281: validate `*alias` marks (consulting `replay_origin` for key
+                // aliases when available, and falling back to full anchor soundness after
+                // arithmetic/merge operators or redeclared anchors) and recorded `<<: *anchor`
+                // merges on a replayed document even when the outer input has no aliases.
+                let origin = replay_origin.as_ref();
                 for (value, comments) in docs.iter_mut() {
-                    settle(value, comments, None);
+                    settle(value, comments, origin);
                 }
             }
         }
