@@ -218855,7 +218855,7 @@ mod yq_assign_reread_gate_8972 {
             "(.items[] | select(.meta.active)).y = 1",
             "(.items[] | select(.meta.y == 1)).y = 9",
             "(.items[] | select(.a[0] == 1)).y = 1",
-            "(.items[] | select(.a | (0 - .) > 0 and (. + 1 != null or . == 2))).y = 1",
+            "(.items[] | select(.a | ((0 - .) > 0 and (. + 1 != null or . == 2)))).y = 1",
             "(.items[] | select(.a | (.b | .c)?)).y = 1",
             "(.items[] | select(true)).y = 1",
             "(.items[] | select(.active) | select(.enabled)).y = 1",
@@ -218875,7 +218875,7 @@ mod yq_assign_reread_gate_8972 {
         // Exercise `Expr::Negate` (produced by jq-mode unary `-`; yq has no unary `-`).
         for src in [
             "(.items[] | select(-(.score) < 0)).y = 1",
-            "(.items[] | select(.a | -(.) > 0)).y = 1",
+            "(.items[] | select(.a | (-(.) > 0 and (. + 1 != null or . == 2)))).y = 1",
         ] {
             let Expr::Assign { path, .. } = crate::jq::parse(src).expect("jq filter parses") else {
                 panic!("expected Assign for {src:?}");
