@@ -103,6 +103,17 @@ fn disjoint_selective_assign_matches_yq_8972() -> Result<()> {
         )],
     )?;
     check(
+        "items: [null]\n",
+        &[("(.items[] | select(.active)).y = 1", "{\"items\":[null]}\n")],
+    )?;
+    check(
+        "a: [{active: false}, {active: true}]\n",
+        &[(
+            "(.a[-1] | select(.active)).y = 1",
+            "{\"a\":[{\"active\":false},{\"active\":true,\"y\":1}]}\n",
+        )],
+    )?;
+    check(
         "items: [null, {active: true}]\n",
         &[(
             "(.items[] | select(.active == null)).y = 1",
@@ -308,10 +319,10 @@ fn aliased_documents_keep_reread_8972() -> Result<()> {
     Ok(())
 }
 
-/// Pure static commas skip Pass 2 while preserving exact yq v4.53.3 output, including overlapping
-/// paths, negative indices, and iterators.
+/// Fixed-position static commas skip Pass 2, while commas with `Iterate`, `Slice`, or negative
+/// indices fall back to Pass 2 — all preserving exact yq v4.53.3 output.
 #[test]
-fn pure_static_commas_match_yq_8972() -> Result<()> {
+fn static_and_length_dependent_commas_match_yq_8972() -> Result<()> {
     check(
         "z: 1\n",
         &[
@@ -320,6 +331,7 @@ fn pure_static_commas_match_yq_8972() -> Result<()> {
             ("(.a.b, .a) = 1", "{\"z\":1,\"a\":1}\n"),
             ("(.a[0], .a[1]) = 1", "{\"z\":1,\"a\":[1,1]}\n"),
             ("(.a[1], .a[0]) = 1", "{\"z\":1,\"a\":[1,1]}\n"),
+            ("(.a[0], .a[2]) = 1", "{\"z\":1,\"a\":[1,null,1]}\n"),
             (
                 "(.a.b, .a.c) = (.a | keys)",
                 "{\"z\":1,\"a\":{\"b\":[\"b\",\"c\"],\"c\":[\"b\",\"c\"]}}\n",
@@ -329,11 +341,15 @@ fn pure_static_commas_match_yq_8972() -> Result<()> {
     check(
         "a: [10]\n",
         &[
-            ("(.a[2], .a[-1]) = 9", "{\"a\":[10,null,9]}\n"),
-            ("(.a[-1], .a[2]) = 9", "{\"a\":[10,null,9]}\n"),
-            ("(.a[], .a[2]) = 9", "{\"a\":[9,9,9]}\n"),
+            ("(.a[], .a[2]) = 1", "{\"a\":[1,1,1]}\n"),
             ("(.a[2], .a[]) = 9", "{\"a\":[9,9,9]}\n"),
+            ("(.a[-1], .a[2]) = 1", "{\"a\":[10,null,1]}\n"),
+            ("(.a[2], .a[-1]) = 1", "{\"a\":[10,null,1]}\n"),
         ],
+    )?;
+    check(
+        "a: [10, 20]\n",
+        &[("(.a[0:2], .a[3]) = 1", "{\"a\":[10,20,null,1]}\n")],
     )
 }
 

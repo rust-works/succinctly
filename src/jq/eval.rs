@@ -56507,6 +56507,20 @@ fn cond_disjoint_from_field(expr: &Expr, write_key: &str) -> bool {
     }
 }
 
+/// Whether `expr` is a fixed-position static path (only `Identity`, non-negative-indexed
+/// `Field`, and non-negative plain `Index`, through `Pipe`/`Paren`/`Optional`): no `Iterate`,
+/// no `Slice`, and no negative index that array padding by a sibling comma branch could shift.
+fn is_fixed_static_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity => true,
+        Expr::Field(name) => !yq_field_name_as_index::<YqSemantics>(name).is_some_and(|i| i < 0),
+        Expr::Index { idx, key: None } => *idx >= 0,
+        Expr::Pipe(stages) => stages.iter().all(is_fixed_static_path),
+        Expr::Paren(inner) | Expr::Optional(inner) => is_fixed_static_path(inner),
+        _ => false,
+    }
+}
+
 /// Whether a yq plain-assignment (`=`) LHS expression can resolve to different targets on yq's
 /// Pass 2 re-read over the Pass-1-vivified document (#8466, #8972).
 ///
@@ -56514,8 +56528,9 @@ fn cond_disjoint_from_field(expr: &Expr, write_key: &str) -> bool {
 /// since an alias can mirror a created field onto another node read by a disjoint key). Strictly
 /// conservative — returns `false` only when Pass 1's mutations are provably invisible to Pass 2:
 /// 1. Static paths (`!needs_path_prepass(expr)`), whose resolution never inspects the document.
-/// 2. Pure static commas (`(.a.b, .c)`), where [`resolve_dynamic_indexes_with`]'s member-by-member
-///    fast path emits each static member verbatim without inspecting the document.
+/// 2. Fixed-position static commas (`(.a.b, .c)`, `(.a[0], .a[2])`) where every branch is a
+///    fixed-position chain of `Identity`, non-negative `Field`, and non-negative plain `Index`
+///    (no `Iterate`, `Slice`, or negative index that sibling padding could shift).
 /// 3. Linear navigation + `select(...)` pipelines (e.g. `(.items[] | select(.active)).y`) where
 ///    every other stage is plain navigation (`Field`, plain `Index`, `Iterate`, optionally with
 ///    `?`) and every `select(cond)` is followed by a non-integer `Field(write_key)` whose name is
@@ -56525,7 +56540,7 @@ fn yq_assign_lhs_may_need_reread(path_expr: &Expr) -> bool {
         return false;
     }
     if let Expr::Comma(members) = unwrap_paren(path_expr) {
-        return members.is_empty() || members.iter().any(needs_path_prepass);
+        return members.is_empty() || members.iter().any(|m| !is_fixed_static_path(m));
     }
     let mut stages: Vec<&Expr> = Vec::new();
     flatten_pipe_parens(path_expr, &mut stages);
@@ -218820,14 +218835,14 @@ mod yq_assign_reread_gate_8972 {
             // Plain static paths.
             ".a.b = 1",
             ".items[].y = 1",
-            // Pure static commas.
+            // Fixed-position static commas (no Iterate, Slice, or negative Index).
             "(.a.b, .c) = 1",
             "(.a, .a.b) = 1",
             "(.a.b, .a) = 1",
             "(.a[0], .a[1]) = 1",
             "(.a[1], .a[0]) = 1",
-            "(.a[-1], .a[2]) = 9",
-            "(.a[], .a[2]) = 9",
+            "(.a[0], .a[2]) = 1",
+            "((. | .a), (.b.c)?) = 1",
             // Disjoint selective assignments.
             "(.items[] | select(.active)).y = 1",
             "(.items[] | select(.active) | .y) = 1",
@@ -218897,7 +218912,14 @@ mod yq_assign_reread_gate_8972 {
             "(.items[] | select(.active)).y[(. | length)] = 1",
             ".zz[(.zz | length)] = 1",
             "(.items[0:2] | select(.active)).y = 1",
-            // Commas with any dynamic branch.
+            // Commas with any dynamic, iterating, sliced, float-key, or negative-index branch.
+            "(.a[-1], .a[2]) = 1",
+            "(.a[2], .a[-1]) = 1",
+            "(.a[], .a[2]) = 1",
+            "(.a[2], .a[]) = 1",
+            "(.a[0:2], .a[3]) = 1",
+            "(.a.\"-1\", .a[2]) = 1",
+            "(.a[0.5], .b) = 1",
             "(.a, (.b | select(.a == null))) = 1",
             "(.a, (select(has(\"a\")) | .z)) = 9",
             "(.zz[(.zz | length)], .b) = 1",
