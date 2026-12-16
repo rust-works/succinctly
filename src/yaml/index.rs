@@ -1503,7 +1503,14 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
                 if flow || marked.len() > PRESENTATION_REACH_MAX {
                     return None;
                 }
+                // The bounds below are found by binary search, which needs every open's text
+                // position in order: the compact encoding is only built for such positions.
+                // An explicit key with no value (`? k`) has the parser place its null out of
+                // order, and its index keeps the dense encoding: there the windows are read.
                 let opens = self.bp.total_ones();
+                if !self.open_positions.is_compact() || self.open_positions.len() != opens {
+                    return None;
+                }
                 // The first open index whose text position satisfies `holds`, which is monotone;
                 // an open with no position comes before every one that has one.
                 let first_open = |holds: &dyn Fn(usize) -> bool| {
@@ -1964,6 +1971,44 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn an_explicit_key_leaves_every_window_to_be_read_5429() {
+        // A key with no value (`? k`) has the parser place its null out of text order, so the
+        // index keeps its positions dense and unsorted, which the reach's binary search cannot
+        // read: every node must then answer what its window does (#9003 review).
+        let plain = |from: usize, to: usize| -> String {
+            (from..to)
+                .map(|i| format!("k{i:04}: val{i:04}\n"))
+                .collect()
+        };
+        for (n, key) in [
+            (200, "? expl_key\n"),
+            (250, "? expl_key\n"),
+            (400, "? expl_key\n"),
+            (400, "? a\n: b\n"),
+            (400, "? [x, y]\n: z\n"),
+            (400, "---\n? q\n---\n"),
+        ] {
+            let text = format!(
+                "{}{key}target: !!str 7 # IMPORTANT\n{}",
+                plain(0, n),
+                plain(n, 2 * n)
+            );
+            let text = text.as_bytes();
+            let Ok(index) = YamlIndex::build(text) else {
+                continue;
+            };
+            for bp_pos in (0..index.bp().len()).filter(|&at| index.bp().is_open(at)) {
+                if index.window_may_hold_presentation(text, bp_pos) {
+                    assert!(
+                        index.may_hold_presentation(text, bp_pos),
+                        "{n} {key:?}: node at {bp_pos}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

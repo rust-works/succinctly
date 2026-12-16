@@ -775,3 +775,32 @@ fn test_a_header_comment_leaves_the_rest_of_the_document_plain_5429() -> Result<
     assert_eq!((stdout.as_str(), code), ("e: e1500@x.org\n", 0));
     Ok(())
 }
+
+#[test]
+fn test_an_explicit_key_does_not_hide_a_later_mark_5429() -> Result<()> {
+    // A key with no value (`? expl_key`) keeps the index's positions out of text order, which the
+    // check that passes a plain node by its position cannot read: the bound node's tag and comment
+    // were dropped (#9003 review). Captured from yq v4.53.3 at each padding.
+    for n in [200, 250, 400] {
+        let plain = |from: usize, to: usize| -> String {
+            (from..to)
+                .map(|i| format!("k{i:04}: val{i:04}\n"))
+                .collect()
+        };
+        for key in ["? expl_key\n", "? a\n: b\n", "? [x, y]\n: z\n"] {
+            let text = format!(
+                "{}{key}target: !!str 7 # IMPORTANT\n{}",
+                plain(0, n),
+                plain(n, 2 * n)
+            );
+            check(
+                &text,
+                &[
+                    (".target as $x | [$x]", "- !!str 7 # IMPORTANT\n"),
+                    (".target as $x | {\"v\": $x}", "v: !!str 7 # IMPORTANT\n"),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
