@@ -72,6 +72,7 @@ use input_decode::{TranscodeOptions, TranscodedInput};
 use succinctly::text::stream_region::{current_region, StreamRegion};
 mod reshape_presentation;
 mod source_positions;
+mod source_presentation;
 
 /// yq's diagnostics carry no `(at <file>:<line>)` marker, so the yq paths have
 /// no location to report — unlike jq, whose marker names the input value (#355).
@@ -22356,6 +22357,42 @@ fn split_keys_then_meta_writes(expr: &Expr) -> Option<(Option<Expr>, Expr)> {
     Some((nav, pipe_of(tail)))
 }
 
+/// A top-level pipe of a construction and trailing identity stages without them (`[.a] | .` is
+/// `[.a]`, #5429), or `None` for any other shape. Identity returns its input, so the results are
+/// the same values; only the route that prints them changes. The stage before the tail must build a
+/// collection (a collect, or `+` of two), so that a write is never moved into tail position, where
+/// #8059 decides it differently.
+fn without_identity_tail(expr: &Expr) -> Option<Expr> {
+    fn is_identity(stage: &Expr) -> bool {
+        match stage {
+            Expr::Identity => true,
+            Expr::Paren(inner) => is_identity(inner),
+            _ => false,
+        }
+    }
+    fn is_construction(stage: &Expr) -> bool {
+        match stage {
+            Expr::Array(_) => true,
+            Expr::Paren(inner) => is_construction(inner),
+            Expr::Arithmetic {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => is_construction(left) && is_construction(right),
+            _ => false,
+        }
+    }
+    let Expr::Pipe(stages) = expr else {
+        return None;
+    };
+    let kept = stages.len() - stages.iter().rev().take_while(|s| is_identity(s)).count();
+    if kept != 1 || kept == stages.len() || !is_construction(&stages[0]) {
+        return None;
+    }
+    Some(stages[0].clone())
+}
+
 /// `NAV | [.[] | key]` as `[NAV | .[] | key]` for a static navigation `NAV` (#5450): the same
 /// listing, with the navigation inside the array, where the cursor reaches the key nodes and they
 /// keep the quoting, `~` spelling and anchor they were written with (`[.a[] | key]` already does).
@@ -23451,6 +23488,12 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         None => None,
     };
 
+    // ADR-0030 P2 (#5429): a read printed as YAML keeps, on each array element the evaluator
+    // copied from a node, that node's presentation, resolved from the handle the element carries.
+    // A write reconciles its own presentation by position and is not given handles; nor is a run
+    // whose output is no YAML.
+    let _presentation_gate = (need_comments && presentation_sync_ctx.is_none())
+        .then(|| jq::presentation_src::enter(DocumentCursor::document_token(&cursor)));
     // Whether a result's tree is reconciled against the document's (a write, #739, or the replay of
     // an entries operator below), and so can hold a comment a write moved off its line (#7230).
     let mut reconciles = presentation_sync_ctx.is_some();
@@ -23723,6 +23766,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
         }
     };
 
+    // ADR-0030 P2 (#5429): a built value with the presentation its arrays' handles resolve to, under
+    // the gate opened above; any other value as `no_comments` gives it.
+    let with_source_presentation = |v: OwnedValue| match _presentation_gate
+        .as_ref()
+        .and_then(|_| source_presentation::tree_of(&v, &cursor))
+    {
+        Some(tree) => (v, tree),
+        None => no_comments(v),
+    };
+
     // Convert GenericResult to Vec<ResultWithComments>
     //
     // `One`/`Many` (as opposed to `OneCursor`/`ManyCursor`) only ever arise
@@ -23884,8 +23937,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 sink.report(DiagStyle::Yq, &e, &no_location());
                 Ok(vec![])
             }
-            GenericResult::Owned(v) => Ok(vec![no_comments(v)]),
-            GenericResult::ManyOwned(vs) => Ok(vs.into_iter().map(no_comments).collect()),
+            GenericResult::Owned(v) => Ok(vec![with_source_presentation(v)]),
+            GenericResult::ManyOwned(vs) => {
+                Ok(vs.into_iter().map(with_source_presentation).collect())
+            }
             GenericResult::Break(label) | GenericResult::Partial(_, jq::Control::Break(label)) => {
                 sink.report_break(DiagStyle::Yq, &label, &no_location());
                 Ok(vec![])
@@ -28617,6 +28672,15 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // #5450: `.a | [.[] | key]` is `[.a[] | key]`, whose key nodes keep their presentation. Not under
     // `--eval-all`, where an array collects every document's results into one (#4380).
     if !args.eval_all {
+        // #5429: `X | .` is `X`, and taking it as `X` takes `X`'s route: `[.[]] | .` streams its
+        // nodes with their presentation as `[.[]]` does, instead of building each one's tree. Only
+        // for YAML output, the one that prints presentation: JSON is printed faster from the
+        // built value.
+        if matches!(args.output_format, OutputFormat::Yaml | OutputFormat::Auto) {
+            if let Some(stripped) = without_identity_tail(&program.expr) {
+                program.expr = stripped;
+            }
+        }
         if let Some(folded) = fold_nav_into_key_array(&program.expr) {
             program.expr = folded;
         }

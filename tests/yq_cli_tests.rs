@@ -59118,9 +59118,11 @@ mod issue_2091_def_and_binder_wrapped_writes {
     /// positive here is data loss, not a wasted snapshot.
     #[test]
     fn test_yaml_def_map_body_is_not_treated_as_assign_2091() -> Result<()> {
+        // Each prints as its body does outside a `def` (`map(.)`, `[.]`), with the nodes'
+        // presentation since ADR-0030 P2 (#5429).
         for (filter, expected) in [
-            ("def f: map(.); f", "- 1\n- 1\n"),
-            ("def f: [.]; f", "- a: 1\n  b: 1\n"),
+            ("def f: map(.); f", "- &x 1 # c\n- *x\n"),
+            ("def f: [.]; f", "- a: &x 1 # c\n  b: *x\n"),
         ] {
             let (output, code) = run_yq_stdin(filter, DOC, &["--jq-extensions"])?;
             assert_eq!(code, 0, "{filter}");

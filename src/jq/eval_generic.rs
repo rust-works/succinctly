@@ -136,7 +136,7 @@ use super::tail_call::{
 use super::value::FieldMap;
 use super::value::{
     jq_literal_int_to_f64, owned_value_eq, subarray_indices, NodeSource, NumberRepr, ObjectMapOf,
-    OwnedValue, SharableString, Teardown,
+    OwnedValue, SharableString, SrcRef, Teardown,
 };
 use super::walk::any_subexpr;
 
@@ -6882,6 +6882,65 @@ impl<V: DocumentValue> LazySeq<V> {
     /// `[1,2,"x"]|map(.+1)` prints nothing to stdout, only the stderr
     /// diagnostic).
     pub fn materialize_atomic<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
+        // ADR-0030 P2 (#5429): under the presentation gate each element copied from a node keeps
+        // that node's handle, which the yq printer resolves to its tag, comment, anchor and quoting.
+        if S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open() {
+            return self.materialize_atomic_stamped::<S>();
+        }
+        self.materialize_atomic_plain::<S>()
+    }
+
+    /// [`Self::materialize_atomic`] under the presentation gate (ADR-0030 P2, #5429): the same
+    /// array, with the handle of each element's node beside it. Out of line, so the ungated build
+    /// is as it was.
+    #[cold]
+    #[inline(never)]
+    fn materialize_atomic_stamped<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
+        let refs: Option<Vec<Option<SrcRef>>> =
+            if self.instructions.is_none() && self.pending.is_empty() {
+                match &self.source {
+                    LazySource::Cursors { cursors, next, .. } => {
+                        let cursors = &cursors[*next..];
+                        if plain_document(cursors.len(), cursors.first()) {
+                            return self.materialize_atomic_plain::<S>();
+                        }
+                        Some(cursors.iter().map(stamp_cursor).collect())
+                    }
+                    LazySource::Mixed(elems) => {
+                        let elems = elems.as_slice();
+                        if plain_document(elems.len(), first_cursor(elems)) {
+                            return self.materialize_atomic_plain::<S>();
+                        }
+                        Some(elems.iter().map(stamp_elem).collect())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        match refs {
+            Some(refs) => self
+                .materialize_atomic_plain::<S>()
+                .map(|value| with_elem_sources(value, refs)),
+            None => {
+                let items = self.drain_atomic()?;
+                let mut out = vec_with_capacity(items.len());
+                for item in &items {
+                    out.push(lazy_elem_to_owned::<_, S>(item).map_err(Control::Error)?);
+                }
+                let value = OwnedValue::array_from(out);
+                if plain_document(items.len(), first_cursor(&items)) {
+                    return Ok(value);
+                }
+                Ok(with_elem_sources(
+                    value,
+                    items.iter().map(stamp_elem).collect(),
+                ))
+            }
+        }
+    }
+
+    fn materialize_atomic_plain<S: EvalSemantics>(self) -> Result<OwnedValue, Control> {
         // #2575 Phase 2b: an instruction-free `Cursors` source has no stage
         // to run and nothing buffered in `pending` (a stage is the only
         // thing that ever populates it), so `drain_atomic`'s own
@@ -6942,6 +7001,91 @@ impl<V: DocumentValue> LazySeq<V> {
         }
         Ok(OwnedValue::array_from(out))
     }
+}
+
+/// How many elements an array may have before [`plain_document`] asks the whole document first.
+/// Below it each element's own lines are read, which a small copy out of a large document wants;
+/// above it one reading of the document, kept on its index, spares a plain one every per-element
+/// query.
+const PER_NODE_PRESENTATION_MAX: usize = 64;
+
+/// Whether an array of `len` elements whose first document node is `first` comes from a document
+/// with no presentation anywhere (ADR-0030 P2, #5429), so that no element is stamped and no table
+/// of handles is built. Only asked of an array longer than [`PER_NODE_PRESENTATION_MAX`].
+fn plain_document<C: DocumentCursor>(len: usize, first: Option<&C>) -> bool {
+    len > PER_NODE_PRESENTATION_MAX
+        && first.is_some_and(|cursor| !cursor.document_may_hold_presentation())
+}
+
+/// The first element of `elems` that is a document node.
+fn first_cursor<V: DocumentValue>(elems: &[LazyElem<V>]) -> Option<&V::Cursor> {
+    elems.iter().find_map(|elem| match elem {
+        LazyElem::Cursor(cursor) => Some(cursor),
+        LazyElem::Owned(_) => None,
+    })
+}
+
+/// The handle of the document node `cursor` stands on, under the open presentation gate
+/// (ADR-0030 P2, #5429); `None` where the gate is closed or the node is of another document.
+fn stamp_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    if !cursor.may_hold_presentation() {
+        return None;
+    }
+    crate::jq::presentation_src::stamp(cursor.document_token(), cursor.node_id())
+}
+
+/// [`stamp_cursor`] for a pending element: a computed one names no node.
+fn stamp_elem<V: DocumentValue>(elem: &LazyElem<V>) -> Option<SrcRef> {
+    match elem {
+        LazyElem::Cursor(cursor) => stamp_cursor(cursor),
+        LazyElem::Owned(_) => None,
+    }
+}
+
+/// `value`, an array built from elements `refs` names one for one, with those handles beside it
+/// (ADR-0030 P2, #5429). A built array is no node of any document, so its handle carries no
+/// origin (document and file 0, as yq's built node has none) and no node of its own: only the
+/// per-element table, which every mutation of the array clears with the handle.
+fn with_elem_sources(value: OwnedValue, refs: Vec<Option<SrcRef>>) -> OwnedValue {
+    if refs.iter().all(Option::is_none) {
+        return value;
+    }
+    match value {
+        OwnedValue::Array(arr) if arr.len() == refs.len() => OwnedValue::Array(
+            arr.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(refs.into()))),
+        ),
+        other => other,
+    }
+}
+
+/// The per-element handles of a built array (ADR-0030 P2, #5429), one for each element, `None`
+/// for an element that names no node.
+fn elem_sources(arr: &super::value::ArrayVec) -> Vec<Option<SrcRef>> {
+    match arr.source().and_then(|src| src.elems.as_deref()) {
+        Some(elems) if elems.len() == arr.len() => elems.to_vec(),
+        _ => alloc::vec![None; arr.len()],
+    }
+}
+
+/// Whether either array carries a source handle (ADR-0030 P2, #5429).
+#[inline]
+pub(crate) fn either_has_source(a: &super::value::ArrayVec, b: &super::value::ArrayVec) -> bool {
+    a.source().is_some() || b.source().is_some()
+}
+
+/// `a + b` for two arrays at least one of which carries per-element handles (ADR-0030 P2,
+/// #5429): the concatenation, with each element's handle beside it. Out of line: only a yq run
+/// under the presentation gate reaches it.
+#[cold]
+#[inline(never)]
+pub(crate) fn concat_with_elem_sources(
+    mut a: super::value::ArrayVec,
+    b: super::value::ArrayVec,
+) -> OwnedValue {
+    let mut refs = elem_sources(&a);
+    refs.extend(elem_sources(&b));
+    a.extend(b);
+    with_elem_sources(OwnedValue::Array(a), refs)
 }
 
 /// An object construction whose values are still document nodes (#4044).
