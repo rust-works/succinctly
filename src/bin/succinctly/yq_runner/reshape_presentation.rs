@@ -216,9 +216,9 @@ fn arithmetic_tag(
         let repeat = matches!(op, ArithOp::Mul(_)) && left.style.is_empty();
         return match right.tag() {
             Some(tag) if is_custom_tag(tag) => Some(tag.to_string()),
-            right_tag => left_tag
-                .or(right_tag.filter(|_| repeat))
-                .map(|_| STR.to_string()),
+            right_tag => {
+                (left_tag.is_some() || (repeat && right_tag.is_some())).then(|| STR.to_string())
+            }
         };
     }
     match left_tag {
