@@ -714,9 +714,7 @@ DEFAULT_THRESHOLD = 5.0
 # that noise allows; they are there for a larger cost per record: about 1,000 instructions added
 # to `path_mode::route`, which they pay once per record, moves them +10.48% / +6.16% / +2.83%.
 QUERY_THRESHOLDS = {
-    "users_del_select": 12.0,
     "users_path_walk": 18.0,
-    "users_update_select": 12.0,
     "seq_name_bad_last": 3.0,
     "seq_keys_bad_last": 10.0,
     "nd_id": 2.0,
@@ -746,9 +744,7 @@ QUERY_THRESHOLDS = {
 # `ONE_OFF_GRACE_MERGES` merges past that pull request's merge, which leaves the pull request's
 # own runs, the merge queue behind it and the follow-up that removes the entry room to pass.
 ONE_OFF_UNTIL = {
-    "users_del_select": 8915,
     "users_path_walk": 8917,
-    "users_update_select": 8915,
     "seq_keys_bad_last": 8917,
     "nd_obj_interp": 8917,
     "nd_obj_interp_def": 8917,
