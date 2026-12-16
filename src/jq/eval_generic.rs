@@ -30887,22 +30887,23 @@ fn yq_each_as_collected_seq<S: EvalSemantics, V: DocumentValue>(
         Ok(pair) => pair,
         Err(ctrl) => return Some(Flow::Escaped(ctrl)),
     };
-    let origin = members
-        .as_deref()
-        .and_then(SliceMembers::to_bind)
-        .map(|bm| BindOrigin::Owned {
-            base: None,
-            chain: Vec::new(),
-            key_node: false,
-            exact: false,
-            root: fresh_owned_root(),
-            navigated: false,
-            unplaced: true,
-            meta: META_UNPLACED,
-            slice_members: Some(Box::new(bm)),
-            meta_node: None,
-        })
-        .or_else(|| Some(unplaced_bind_origin()));
+    let origin = Some(
+        members
+            .as_deref()
+            .and_then(SliceMembers::to_bind)
+            .map_or_else(unplaced_bind_origin, |bm| BindOrigin::Owned {
+                base: None,
+                chain: Vec::new(),
+                key_node: false,
+                exact: false,
+                root: fresh_owned_root(),
+                navigated: false,
+                unplaced: true,
+                meta: META_UNPLACED,
+                slice_members: Some(Box::new(bm)),
+                meta_node: None,
+            }),
+    );
     let outer_origin = node_origin::current();
     let outer_at_root = crate::jq::eval::yq_owned_at_doc_root::active();
     let alias_scope = super::eval::alias_identity::Scope::<S>::enter();
@@ -61130,10 +61131,8 @@ fn eval_yq_collected_seq_at<S: EvalSemantics, V: DocumentValue>(
                                 slots.push(SliceSlot::None);
                             }
                             PathNode::Absent => {
-                                if !super::eval::yq_read_only_context::active() {
-                                    values.push(OwnedValue::Null);
-                                    slots.push(SliceSlot::None);
-                                }
+                                values.push(OwnedValue::Null);
+                                slots.push(SliceSlot::None);
                             }
                         }
                     }
@@ -70160,7 +70159,11 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
             && !from_empty_reemit
             && (may_delete_var(body) || rest.iter().any(may_delete_var))
         {
-            let base_cursor = id.base.or(id.anchor);
+            let base_cursor = if id.is_unplaced() {
+                None
+            } else {
+                id.base.or(id.anchor)
+            };
             let id_path = (!id.is_unplaced())
                 .then(|| {
                     id.path()

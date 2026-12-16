@@ -13,6 +13,10 @@ use crate::run_yq_stdin_with_stderr;
 /// Minimal sequence fixture from the #9008 issue report.
 const BASIC: &str = "a:\n  - 10\n  - 20\n  - 30\n";
 
+/// Fixture with a sequence, a `null` field, and a sibling scalar for collected-sequence absent
+/// element and detached `del($w)` regression coverage.
+const WITH_NULL: &str = "a:\n  - 10\n  - 20\n  - 30\nn: null\nb: 1\n";
+
 /// Rich fixture with anchor, head/line/foot comments, tagged scalar, double-quoted scalar, and
 /// alias.
 const RICH: &str = "k: 1\na:\n  - 0\n  # head of one\n  - &one {p: 1} # line of one\n  # foot of one\n\n  - !!str 7 # tagged\n  - \"dq\" # quoted\n  - *one # line of alias\nc: x\n";
@@ -336,6 +340,37 @@ fn chained_whole_array_and_collected_seq_bindings_after_write_9008() -> Result<(
             "[20,3]\n",
         ),
         (BASIC, "[.a[1:], .missing] as $s | $s", "[[20,30]]\n"),
+        (
+            WITH_NULL,
+            "[.a[1:], .a[99]] as $s | $s",
+            "[[20,30],null]\n",
+        ),
+        (
+            WITH_NULL,
+            "[.a[1:], .n[99]] as $s | $s",
+            "[[20,30],null]\n",
+        ),
+        (WITH_NULL, "[.a[1:], .n.sub] as $s | $s", "[[20,30]]\n"),
+        (
+            WITH_NULL,
+            ".a as $v | {\"a\": 9, \"b\": 2} | ($v as $w | del($w) | [., path])",
+            "[{\"a\":9,\"b\":2},[]]\n",
+        ),
+        (
+            WITH_NULL,
+            ".b | {\"a\": 9, \"b\": 2} | (.a as $w | del($w) | [., path])",
+            "[{\"b\":2},[]]\n",
+        ),
+        (
+            WITH_NULL,
+            ".a[1:] as $s | {\"a\": 9, \"b\": 2} | ($s as $w | del($w) | [., path])",
+            "[{\"a\":9,\"b\":2},[]]\n",
+        ),
+        (
+            WITH_NULL,
+            ".a[1:] as $s | .a[1] = 99 | .b | {\"a\": 9, \"b\": 2} | (.a as $w | del($w) | [., path])",
+            "[{\"b\":2},[]]\n",
+        ),
     ] {
         let (stdout, stderr, code) = json(filter, doc)?;
         assert_eq!(
