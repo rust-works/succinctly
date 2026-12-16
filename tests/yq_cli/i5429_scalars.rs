@@ -34,6 +34,9 @@ fn test_arithmetic_on_a_bound_scalar_keeps_its_node_5429() -> Result<()> {
             (".s as $v | [$v + \"\"]", "- 'q' # s\n"),
             (".n as $v | [($v + 0) | .]", "- 5 # n\n"),
             (".n as $v | [$v + 0, $v]", "- 5 # n\n- 5 # n\n"),
+            // A mapping entry built from the result keeps it too (#9003's entry stamps).
+            (".n as $v | {\"k\": ($v + 0)}", "k: 5 # n\n"),
+            (".a as $v | {\"k\": ($v + \"\")}", "k: &x !!str hi # c\n"),
             (".n as $v | [$v, $v + 0]", "- 5 # n\n- 5 # n\n"),
             (".n as $v | [$v + (0, 0)]", "- 5 # n\n- 5 # n\n"),
             (".n as $v | [[$v + 0]]", "- - 5 # n\n"),
@@ -196,6 +199,7 @@ fn test_a_null_left_operand_lends_the_node_yq_copies_5429() -> Result<()> {
         &[
             (".z as $v | [$v + null]", "- null\n"),
             (".z as $v | [$v - null]", "- null\n"),
+            (".z as $v | [$v + {}]", "- {}\n"),
             (".w as $v | [$v + null]", "- null\n"),
             (".z as $v | .w as $u | [$v + $u]", "- null # w\n"),
             (".z as $v | [$v - .w]", "- null # w\n"),

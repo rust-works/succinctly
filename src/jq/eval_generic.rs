@@ -41962,13 +41962,19 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
                 Ok(v) => v,
                 Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
             };
-            let right_val = right_node.map(|_| inner_val.clone());
+            // Cloned only when there is a right node to compare the result with.
+            let right_val = right_node.flatten().map(|_| inner_val.clone());
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    let item = match (right_node, &right_val) {
-                        (Some(node), Some(right_val)) => result_keeping_node(node, right_val, v),
-                        _ => result_keeping_node(left_node, &outer_val, v),
+                    // A null left with a literal or collection right operand keeps no node: the
+                    // left one is never lent for `+`/`-` (`[$v + null]` is a plain `- null`).
+                    let item = match (right_node, right_val) {
+                        (Some(Some(node)), Some(right_val)) => {
+                            result_keeping_node(Some(node), &right_val, v)
+                        }
+                        (Some(_), _) => GenericItem::Owned(v),
+                        (None, _) => result_keeping_node(left_node, &outer_val, v),
                     };
                     sink.push(item)
                 }
