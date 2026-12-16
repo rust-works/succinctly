@@ -14743,7 +14743,10 @@ fn propagate_assign_copied_presentation(
                 .iter()
                 .filter_map(|steps| {
                     let read = owned_value_at(value, &meta_path_of(steps))?;
-                    Some(comment_tree_at_path_mut(tree, steps).map(|node| (node.clone(), read)))
+                    Some(
+                        comment_tree_at_path_mut(tree, steps)
+                            .map(|node| (copy_source(node, steps), read)),
+                    )
                 })
                 .collect();
             let has_matching_target = |srcs: &[(CommentTree, &OwnedValue)]| {
@@ -14758,7 +14761,10 @@ fn propagate_assign_copied_presentation(
                     .iter()
                     .filter_map(|steps| {
                         let read = owned_value_at(pristine_value, &meta_path_of(steps))?;
-                        Some(comment_tree_at_path(pristine, steps).map(|node| (node.clone(), read)))
+                        Some(
+                            comment_tree_at_path(pristine, steps)
+                                .map(|node| (copy_source(node, steps), read)),
+                        )
                     })
                     .collect();
             }
@@ -14810,7 +14816,22 @@ fn propagate_assign_copied_presentation(
                                 };
                                 copied = Some((copied_node(meta, source, read, old), *read));
                             }
-                            if let Some((copy, _)) = copied {
+                            if let Some((mut copy, _)) = copied {
+                                // A sequence item takes the head comment of the item it copies
+                                // (#9041); a mapping value's head is its key's, which stays.
+                                let head = sources
+                                    .iter()
+                                    .rev()
+                                    .map(|(source, _)| source.meta().head_comment())
+                                    .find(|head| !head.is_empty())
+                                    .unwrap_or_default();
+                                if !head.is_empty()
+                                    && matches!(path_steps.last(), Some(TreeStep::Index(_)))
+                                {
+                                    let foot = copy.meta().foot_comment().to_vec();
+                                    *copy.meta_mut() =
+                                        copy.meta().with_head_foot(head.to_vec(), foot);
+                                }
                                 *target = copy;
                             }
                         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
@@ -14990,6 +15011,18 @@ fn scalar_arithmetic_node(
             Some((owned_value_at(value, &meta_path_of(&steps))?.clone(), node))
         }),
     }
+}
+
+/// The node a copy reads at `steps`: the head comment of a mapping value is its key's, which a copy
+/// does not take (#9041), so only a sequence item's stays.
+fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
+    let mut node = node.clone();
+    if !matches!(steps.last(), Some(TreeStep::Index(_))) && !node.meta().head_comment().is_empty() {
+        *node.meta_mut() = node
+            .meta()
+            .with_head_foot(Vec::new(), node.meta().foot_comment().to_vec());
+    }
+    node
 }
 
 /// Advance the tracked pre-stage `(cur_value, cur_tree)` past one stage of a copy chain (#7070),
