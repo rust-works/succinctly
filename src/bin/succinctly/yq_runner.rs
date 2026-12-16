@@ -14636,9 +14636,10 @@ fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
 /// A scalar's quoting and an explicit tag, and a container's tag, are copied by
 /// [`copied_scalar_presentation`] and [`copied_container_tag`] (#5257).
 ///
-/// Not copied here: the node's own head and foot lines, and an anchor declaration, which the
-/// target never takes ([`propagate_assign_alias_marks`] owns every alias mark, so the copy
-/// carries none).
+/// A sequence item also takes the head and foot lines of the node it copies, and a mapping value
+/// the lines above a deferred value it copies ([`copy_source`], #9041). Never copied: an anchor
+/// declaration, which the target never takes ([`propagate_assign_alias_marks`] owns every alias
+/// mark, so the copy carries none).
 ///
 /// The copy is made only when the finished value at the target equals the value at the source:
 /// a source a later stage rewrites (`.c = .b | .b = 5`) has presentation that no longer
@@ -14743,7 +14744,10 @@ fn propagate_assign_copied_presentation(
                 .iter()
                 .filter_map(|steps| {
                     let read = owned_value_at(value, &meta_path_of(steps))?;
-                    Some(comment_tree_at_path_mut(tree, steps).map(|node| (node.clone(), read)))
+                    Some(
+                        comment_tree_at_path_mut(tree, steps)
+                            .map(|node| (copy_source(node, steps), read)),
+                    )
                 })
                 .collect();
             let has_matching_target = |srcs: &[(CommentTree, &OwnedValue)]| {
@@ -14758,7 +14762,10 @@ fn propagate_assign_copied_presentation(
                     .iter()
                     .filter_map(|steps| {
                         let read = owned_value_at(pristine_value, &meta_path_of(steps))?;
-                        Some(comment_tree_at_path(pristine, steps).map(|node| (node.clone(), read)))
+                        Some(
+                            comment_tree_at_path(pristine, steps)
+                                .map(|node| (copy_source(node, steps), read)),
+                        )
                     })
                     .collect();
             }
@@ -14810,7 +14817,36 @@ fn propagate_assign_copied_presentation(
                                 };
                                 copied = Some((copied_node(meta, source, read, old), *read));
                             }
-                            if let Some((copy, _)) = copied {
+                            if let Some((mut copy, _)) = copied {
+                                // A sequence item takes the head and foot comments of the item it
+                                // copies, each only where the copy has one (#9041); a mapping
+                                // value's are its key's, which stay.
+                                if matches!(path_steps.last(), Some(TreeStep::Index(_))) {
+                                    let last = |lines: fn(&NodeMeta) -> &[String]| {
+                                        sources
+                                            .iter()
+                                            .rev()
+                                            .map(|(source, _)| lines(source.meta()))
+                                            .find(|lines| !lines.is_empty())
+                                    };
+                                    let head = last(NodeMeta::head_comment)
+                                        .unwrap_or_else(|| copy.meta().head_comment())
+                                        .to_vec();
+                                    let foot = last(NodeMeta::foot_comment)
+                                        .unwrap_or_else(|| copy.meta().foot_comment())
+                                        .to_vec();
+                                    *copy.meta_mut() = copy.meta().with_head_foot(head, foot);
+                                } else if let Some(value_head) = sources
+                                    .iter()
+                                    .rev()
+                                    .map(|(source, _)| source.meta().value_head())
+                                    .find(|lines| !lines.is_empty())
+                                {
+                                    // A mapping value takes the lines above a deferred scalar or
+                                    // flow value it copies.
+                                    *copy.meta_mut() =
+                                        copy.meta().with_value_head(value_head.to_vec());
+                                }
                                 *target = copy;
                             }
                         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
@@ -14990,6 +15026,25 @@ fn scalar_arithmetic_node(
             Some((owned_value_at(value, &meta_path_of(&steps))?.clone(), node))
         }),
     }
+}
+
+/// The node a copy reads at `steps` (#9041). A mapping value's head and foot comments are its
+/// key's, which a copy does not take, but the lines between the key and a scalar or flow value
+/// deferred below it are the value's own (#8783): a copied item takes them as its head, and a
+/// mapping value as its own deferred head. A block value's lines are its first entry's already.
+fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
+    let mut node = node.clone();
+    let meta = node.meta();
+    if matches!(steps.last(), Some(TreeStep::Index(_)))
+        || meta.head_comment().is_empty()
+            && meta.foot_comment().is_empty()
+            && meta.value_head().is_empty()
+    {
+        return node;
+    }
+    let value_head = meta.value_head().to_vec();
+    *node.meta_mut() = meta.with_head_foot(value_head.clone(), Vec::new());
+    node
 }
 
 /// Advance the tracked pre-stage `(cur_value, cur_tree)` past one stage of a copy chain (#7070),
