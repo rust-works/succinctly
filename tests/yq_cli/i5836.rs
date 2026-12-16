@@ -468,3 +468,54 @@ fn an_alias_node_stays_an_alias_and_other_string_nodes_are_their_text_5836() -> 
     }
     Ok(())
 }
+
+/// (filter, stdout under `-n -o=json -I=0`), each from yq v4.53.3: a string with a line break inside
+/// a collection, or at the root while scalars stay wrapped, is a block scalar where go-yaml allows one.
+const BLOCK_ROWS: &[(&str, &str)] = &[
+    (r#""a\nb" | to_yaml(10)"#, r#""|-\n  a\n  b\n""#),
+    (
+        r#"{"k": ["a\nb"]} | to_yaml(10)"#,
+        r#""k:\n  - |-\n    a\n    b\n""#,
+    ),
+    (r#"["a\nb"] | @yaml"#, r#""- |-\n  a\n  b\n""#),
+    (r#"{"k": "a\nb"} | to_yaml"#, r#""k: |-\n  a\n  b\n""#),
+    (r#"[["a\nb\n"]] | @yaml"#, r#""- - |\n    a\n    b\n""#),
+    (
+        r#"{"k": ["a\n\n"], "z": 1} | @yaml"#,
+        r#""k:\n  - |+\n    a\n\nz: 1\n""#,
+    ),
+    (
+        r#"[{"j": "p\nq", "k": "r\ns"}] | to_yaml"#,
+        r#""- j: |-\n    p\n    q\n  k: |-\n    r\n    s\n""#,
+    ),
+    (r#"[" a\nb"] | to_yaml"#, r#""- |2-\n   a\n  b\n""#),
+    (r#"["a \nb"] | @yaml"#, r#""- \"a \\nb\"\n""#),
+    (r#"["a\rb"] | @yaml"#, r#""- \"a\\rb\"\n""#),
+    (r#"["a\nb"] | to_yaml(4)"#, r#""- |-\n  a\n  b\n""#),
+    (
+        r#"{"k": {"j": "a\nb"}} | to_yaml(4)"#,
+        r#""k:\n    j: |-\n        a\n        b\n""#,
+    ),
+    (r#"["a\nb"] | tostring"#, r#""- |-\n  a\n  b""#),
+    (r#"["a\n\n"] | tostring"#, r#""- |+\n  a""#),
+    (r#""a\nb" | @yaml"#, r#""|-\n  a\n  b\n""#),
+    (r#""a\nb" | to_yaml(4)"#, r#""|-\n    a\n    b\n""#),
+    (
+        r#"["a\nb"] | @yaml | @yaml"#,
+        r#""|\n  - |-\n    a\n    b\n""#,
+    ),
+];
+
+#[test]
+fn the_encoder_writes_a_string_with_a_line_break_as_a_block_scalar_5836() -> Result<()> {
+    for (filter, out) in BLOCK_ROWS {
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, "", &["-n", "-o=json", "-I=0"])?;
+        assert_eq!(
+            (stdout.trim_end_matches('\n'), stderr.as_str(), code),
+            (*out, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}

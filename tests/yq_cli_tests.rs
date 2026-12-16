@@ -61455,8 +61455,8 @@ mod yaml_format_block_style_1183 {
         check_on(
             "null\n",
             &[
-                // yq keeps a multi-line string as a literal block (`|-`): #3587.
-                (r#""x\ny" | @yaml"#, r#""\"x\\ny\"\n""#),
+                // A multi-line string is a literal block, as in yq (#5836).
+                (r#""x\ny" | @yaml"#, r#""|-\n  x\n  y\n""#),
                 // yq tags a root computed float (`!!float 2`) but not a
                 // document-sourced `!!float 2` scalar (#1090's test); an
                 // `OwnedValue::Float` cannot tell them apart, so the root
