@@ -7512,8 +7512,8 @@ A write wrapped in `//` (`with(.a; del(.x) // 1)`, `with(.a; (.z = 1) // 2)`) is
 `mapping values are not allowed in this context` since #4463) (the general
 minimal-validation trade-off of semi-indexing, not specific to the builtin).
 
-`to_yaml` is the `@yaml` encoder, so it has `@yaml`'s gaps (a multi-line string is double-quoted,
-not a literal block; a container the filter builds is block; see the `@yaml` table below), and
+`to_yaml` is the `@yaml` encoder, so it has `@yaml`'s gaps (a container the filter builds is block and carries no source
+style; see the `@yaml` table below), and
 `to_json` of a string holding a backslash-`u` escape in a filter literal differs because filter
 literals are unescaped here (`"\u0001"`) where yq keeps the backslash. `to_json`/`to_yaml` print
 the same bytes as `@json`/`@yaml` plus yq's indent and trailing line break; `tojson` is
@@ -8405,15 +8405,16 @@ A string node that is an alias is still `*name`, as the unwrapped root is the al
 A string inside a collection (`["<<"] | @yaml`) is quoted as before.
 So is every string under `--unwrapScalar=false` and `-o=json`, which write no unwrapped scalar.
 That checked 1,820 rows against yq v4.53.3 (27 strings, 14 filters, 5 flag sets) and 84 rows over document nodes (aliases, anchors, tags, comments, block scalars).
-A multi-line string, at the top level of those two modes or inside a collection, is a literal block in yq and a double-quoted string here, as the table below says.
-A string encoded twice under `--unwrapScalar=false` still differs the same way.
+A multi-line string, at the top level of those two modes or inside a collection, is written as yq writes it, a literal block where go-yaml allows one (`tests/yq_cli/i5836.rs`).
+Where the block needs an indentation indicator, the number written is the one that reads back: `|2-` for a string starting with a tab, where yq writes none, and the column of the content under a `- ` at a wider indent, where yq writes the indent.
+A string copied from a double-quoted node is written as a block too, where yq keeps the double quotes, as the table below says.
 Captured live (v4.53.3):
 
-| filter                                         | real yq           | succinctly yq | why                                                                                                                                                                                                      |
-|------------------------------------------------|-------------------|---------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `a: {b: 1}` then `[.a] \| @yaml`               | `- {b: 1}\n`      | `- b: 1\n`    | an owned value carries no source style (#739, #865)                                                                                                                                                      |
-| `"x\ny" \| @yaml` under `--unwrapScalar=false` | `\|-\n  x\n  y\n` | `"x\ny"\n`    | a line break is double-quoted, not a literal block (the computed-value streamer; #3587 closed the JSON route); with `--unwrapScalar` on, the default, a top-level string is its own text in both (#5836) |
-| `2.0*1 \| @yaml`                               | `!!float 2\n`     | `2\n`         | yq tags a computed float but not a document-sourced `!!float 2` (the #1090 test); an owned float cannot tell them apart                                                                                  |
+| filter                           | real yq       | succinctly yq       | why                                                                                                                     |
+|----------------------------------|---------------|---------------------|-------------------------------------------------------------------------------------------------------------------------|
+| `a: {b: 1}` then `[.a] \| @yaml` | `- {b: 1}\n`  | `- b: 1\n`          | an owned value carries no source style (#739, #865)                                                                     |
+| `a: "x\ny"` then `[.a] \| @yaml` | `- "x\ny"\n`  | `- \|-\n  x\n  y\n` | an owned value carries no source style, so the copy is written by its content (#739, #865)                              |
+| `2.0*1 \| @yaml`                 | `!!float 2\n` | `2\n`               | yq tags a computed float but not a document-sourced `!!float 2` (the #1090 test); an owned float cannot tell them apart |
 
 ## A write that selects by node metadata, only where the document is the write's input ([#5479](https://github.com/rust-works/succinctly/issues/5479))
 
