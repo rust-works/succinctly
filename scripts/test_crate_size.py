@@ -105,11 +105,15 @@ class WiringTests(unittest.TestCase):
     def test_the_crate_ships_neither_tests_nor_benches(self):
         include = self.include_list()
         self.assertIn("/src/**/*", include)
+        self.assertIn("!/src/**/tests.rs", include)
+        self.assertIn("!/src/**/test_support.rs", include)
         for pattern in include:
             with self.subTest(pattern=pattern):
-                # Anchored: a bare `README.md` also matched every `docs/**/README.md`.
-                self.assertTrue(pattern.startswith("/"), pattern)
-                self.assertFalse(re.match(r"/?(tests|benches)\b", pattern), pattern)
+                # Anchored (with optional `!` negation): a bare `README.md` also matched
+                # every `docs/**/README.md`.
+                self.assertTrue(pattern.lstrip("!").startswith("/"), pattern)
+                if not pattern.startswith("!"):
+                    self.assertFalse(re.match(r"/?(tests|benches)\b", pattern), pattern)
 
     def test_the_checked_features_build_the_binary(self):
         # `[[bin]]` has `required-features = ["cli"]`: a packaged build without `cli` compiles only
