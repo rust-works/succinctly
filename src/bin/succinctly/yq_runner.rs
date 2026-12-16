@@ -26370,7 +26370,9 @@ fn emit_yaml_value_at_depth(
         }
     }
     match value {
-        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all).
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all). Nothing at all
+        // cannot be an item of a flow collection, where it would drop the item on reading back.
+        OwnedValue::SpelledScalar(_, text) if text.is_empty() && in_flow => "null".to_string(),
         OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(b) => b.to_string(),

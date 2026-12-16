@@ -420,3 +420,39 @@ fn test_rows_review_found_read_a_spelled_null_as_yq_2802() -> Result<()> {
     }
     Ok(())
 }
+
+/// A write keyed by a null spells the key as the document did, and an empty value in a block
+/// mapping that an encoder writes is `k:` alone. Captured from yq v4.53.3.
+#[test]
+fn test_a_null_key_write_and_an_encoded_empty_value_2802() -> Result<()> {
+    for (spelling, key) in [("~", "~"), ("Null", "Null"), ("NULL", "NULL"), ("", "''")] {
+        let document = format!("a: {spelling}\n");
+        let head = if spelling.is_empty() {
+            "a:\n".to_string()
+        } else {
+            document.clone()
+        };
+        for (filter, stdout) in [
+            (".a as $k | .x | .[$k] = 1", format!("{key}: 1\n")),
+            (".a as $k | .x.[$k] = 1", format!("{head}x:\n  {key}: 1\n")),
+            (".a as $k | .x[$k] |= 1", format!("{head}x:\n  {key}: 1\n")),
+            (
+                ".a as $k | .x[$k].y = 1",
+                format!("{head}x:\n  {key}:\n    y: 1\n"),
+            ),
+            (".a as $k | .x[$k]", "null\n".to_string()),
+        ] {
+            let (out, code) = run_yq_stdin(filter, &document, &[])?;
+            assert_eq!((out, code), (stdout, 0), "{filter} on {document:?}");
+        }
+    }
+    for (filter, stdout) in [
+        ("{\"k\": .a} | to_yaml", "k:\n\n"),
+        ("{\"k\": .a, \"j\": 1} | to_yaml", "k:\nj: 1\n\n"),
+        ("[{\"k\": .a}] | @yaml", "- k:\n\n"),
+    ] {
+        let (out, code) = run_yq_stdin(filter, "a:\n", &[])?;
+        assert_eq!((out.as_str(), code), (stdout, 0), "{filter}");
+    }
+    Ok(())
+}

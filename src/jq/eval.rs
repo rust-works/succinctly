@@ -50929,6 +50929,14 @@ pub(crate) fn yq_non_numeric_mapping_key_text<S: EvalSemantics>(
         OwnedValue::Bool(true) => Some("true"),
         OwnedValue::Bool(false) => Some("false"),
         OwnedValue::Null => Some("null"),
+        // ADR-0028: a spelled null keys a mapping by its own text (`~: 1`, `'': 1`).
+        OwnedValue::SpelledScalar(ScalarKind::Null, text) => Some(match &**text {
+            "~" => "~",
+            "Null" => "Null",
+            "NULL" => "NULL",
+            "" => "",
+            _ => "null",
+        }),
         OwnedValue::Array(_) | OwnedValue::Object(_) => Some(""),
         _ => None,
     }
@@ -143634,8 +143642,8 @@ impl<'a> YqScalarNode<'a> {
                 "!!float",
                 Cow::Owned(numeric_display_string::<YqSemantics>(value)),
             ),
-            // A document's spelled `null`/bool (ADR-0028): nothing builds one yet, and a value
-            // that lost its spelling is no node to compare.
+            // A document's spelled `null` (ADR-0028) is the node with that text.
+            OwnedValue::SpelledScalar(ScalarKind::Null, text) => ("!!null", Cow::Borrowed(&**text)),
             OwnedValue::SpelledScalar(..) | OwnedValue::Array(_) | OwnedValue::Object(_) => {
                 return None
             }

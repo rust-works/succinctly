@@ -1110,7 +1110,13 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
 ) -> core::fmt::Result {
     assert_value_tree_depth(depth);
     match value {
-        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all).
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all). Nothing at all
+        // cannot be an item of a flow collection, where it would drop the item on reading back.
+        OwnedValue::SpelledScalar(_, text)
+            if text.is_empty() && indent_spaces == 0 && depth > 0 =>
+        {
+            out.write_str("null")
+        }
         OwnedValue::SpelledScalar(_, text) => out.write_str(text),
         OwnedValue::Null => out.write_str("null"),
         OwnedValue::Bool(true) => out.write_str("true"),
@@ -1284,7 +1290,9 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                             sort_keys,
                             depth + 1,
                         )?;
-                    } else {
+                    } else if !matches!(val, OwnedValue::SpelledScalar(_, text) if text.is_empty())
+                    {
+                        // ADR-0028: an empty value is `k:` alone, with no space after it.
                         out.write_char(' ')?;
                         let child_indent = deeper_indent(indent, indent_spaces, unit);
                         if let Some(scalar) =
