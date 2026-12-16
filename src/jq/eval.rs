@@ -3318,9 +3318,10 @@ pub mod alias_identity {
         pub merged: Vec<MergedMember>,
     }
 
+    /// What the end-of-pipe syncs read in place of the document's own tables.
+    ///
     /// The installed table's alias groups and merged members when a write replaced an anchor or a
-    /// merge source (`detach_replaced`), for the end-of-pipe syncs to read in place of the
-    /// document's own; `None` when no write did.
+    /// merge source (`detach_replaced`); `None` when no write did.
     pub fn detached_tables() -> Option<DetachedTables> {
         if !HAS_TABLE.with(std::cell::Cell::get) {
             return None;
