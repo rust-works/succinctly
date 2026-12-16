@@ -15053,11 +15053,16 @@ fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
     }
 }
 
-/// Gives the elements a lone write appends from document nodes those nodes' presentation (#8711):
+/// Gives the elements a write appends from document nodes those nodes' presentation (#8711):
 /// `.a += .c`, `.a += [.b, .c]` and their `.a = .a + ...` forms. yq appends a clone of each node, so
 /// quoting and comments come with it. A node appended by itself, not as an item of a sequence, takes
 /// the quote style of the target's first item (#7070); a number or boolean keeps its own, where yq
 /// would quote it into a string.
+///
+/// #8793: a sequence a lone assignment builds from document nodes (`.x = [.b, .b]`) is their clones
+/// too, from its first slot, and so is each element of a pipe of appends (`.a += .c | .a += .b`),
+/// after what the sequence held before its stage. In a pipe no stage may read or write a node
+/// another stage writes, so every read is the node as the document had it.
 fn propagate_appended_copy_presentation(
     expr: &Expr,
     value: &OwnedValue,
@@ -15065,40 +15070,50 @@ fn propagate_appended_copy_presentation(
     pristine: &CommentTree,
     tree: &mut CommentTree,
 ) {
-    let (path_expr, right) = match strip_parens(expr) {
-        Expr::CompoundAssign {
-            path,
-            op: AssignOp::Add,
-            value: right,
-        } => (path.as_ref(), right.as_ref()),
-        Expr::Assign { path, value: sum } => match strip_parens(sum) {
-            Expr::Arithmetic {
-                op: ArithOp::Add,
-                left,
-                right,
-                ..
-            } if same_static_node(path, left, pristine_value) => (path.as_ref(), right.as_ref()),
+    let stages: Vec<&Expr> = match strip_parens(expr) {
+        Expr::Pipe(parts) => parts.iter().map(strip_parens).collect(),
+        lone => vec![lone],
+    };
+    let lone = stages.len() == 1;
+    // Each stage's target, right side, and whether it writes the sequence from its first slot.
+    let mut writes = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let write = match stage {
+            Expr::CompoundAssign {
+                path,
+                op: AssignOp::Add,
+                value: right,
+            } => (path.as_ref(), right.as_ref(), false),
+            Expr::Assign { path, value: sum } => match strip_parens(sum) {
+                Expr::Arithmetic {
+                    op: ArithOp::Add,
+                    left,
+                    right,
+                    ..
+                } if same_static_node(path, left, pristine_value) => {
+                    (path.as_ref(), right.as_ref(), false)
+                }
+                built @ Expr::Array(_) => (path.as_ref(), built, true),
+                _ => return,
+            },
             _ => return,
-        },
-        _ => return,
-    };
-    let resolved_path = resolve_static_steps(path_expr, pristine_value, true);
-    let resolved_right = resolve_static_steps(right, pristine_value, true);
-    let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
-    let right = strip_parens(resolved_right.as_ref().unwrap_or(right));
-    let Some(steps) = static_nav_steps(path_expr) else {
+        };
+        writes.push(write);
+    }
+    // A negative index or a spelled key names a node of the document as each stage finds it,
+    // which only the first stage sees as it was.
+    let resolved: Vec<_> = writes
+        .iter()
+        .map(|&(path, right, _)| {
+            (
+                resolve_static_steps(path, pristine_value, true),
+                resolve_static_steps(right, pristine_value, true),
+            )
+        })
+        .collect();
+    if !lone && resolved.iter().any(|(p, r)| p.is_some() || r.is_some()) {
         return;
-    };
-    let at = meta_path_of(&steps);
-    let (Some(OwnedValue::Array(old)), Some(OwnedValue::Array(new))) = (
-        owned_value_at(pristine_value, &at),
-        owned_value_at(value, &at),
-    ) else {
-        return;
-    };
-    let Some(added) = new.get(old.len()..) else {
-        return;
-    };
+    }
     // The head and foot comments of a mapping's value are its key's, which yq does not clone.
     let node_at = |read: &[TreeStep<'_>]| {
         let value = owned_value_at(pristine_value, &meta_path_of(read))?;
@@ -15108,87 +15123,189 @@ fn propagate_appended_copy_presentation(
         }
         Some((value, node))
     };
-    // Each appended element's value and node, and whether it was appended by itself.
-    let (sources, alone): (Vec<(&OwnedValue, CommentTree)>, bool) = match right {
-        Expr::Array(items) => {
-            let Some(reads) = static_nav_targets(items, false) else {
-                return;
-            };
-            let Some(sources) = reads.iter().map(|read| node_at(read)).collect() else {
-                return;
-            };
-            (sources, false)
-        }
-        _ => {
-            // Of a comma, yq appends what its last result leaves.
-            let Some((read, node)) = static_nav_targets(right, false)
-                .and_then(|reads| reads.last().and_then(|read| node_at(read)))
-            else {
-                return;
-            };
-            match read {
-                OwnedValue::Array(items) => (
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| (item, node.at_index(i).clone()))
-                        .collect(),
-                    false,
-                ),
-                _ => (vec![(read, node)], true),
-            }
-        }
-    };
-    if sources.len() != added.len() || sources.iter().zip(added).any(|((v, _), a)| *v != a) {
-        return;
-    }
-    let target = comment_tree_at_path(pristine, &steps);
-    // A comment inside a flow collection cannot be written on its element's line.
-    let flow = !old.is_empty() && target.is_some_and(|target| target.style() == "flow");
-    // No node for the target is a sequence with nothing to say: its first item is plain.
-    let first_style =
-        (!old.is_empty()).then(|| target.map_or("", |target| target.at_index(0).meta().style));
-    // A sequence with no presentation of its own has no item nodes, nor may its parents.
-    for depth in 0..=steps.len() {
-        let prefix = &steps[..depth];
-        let (Some(node), Some(held)) = (
-            comment_tree_at_path_or_create_mut(tree, prefix),
-            owned_value_at(value, &meta_path_of(prefix)),
-        ) else {
+    // Each stage's target, the reads it copies, each appended element's value and node, whether
+    // it was appended by itself, and whether it writes from the first slot.
+    let mut plans = Vec::with_capacity(writes.len());
+    for (&(path_expr, right, from_start), (resolved_path, resolved_right)) in
+        writes.iter().zip(&resolved)
+    {
+        let path_expr = resolved_path.as_ref().unwrap_or(path_expr);
+        let right = strip_parens(resolved_right.as_ref().unwrap_or(right));
+        let Some(steps) = static_nav_steps(path_expr) else {
             return;
         };
-        unfold_members(node, held);
-    }
-    let mut steps = steps;
-    for (slot, (read, mut copy)) in (old.len()..).zip(sources) {
-        strip_anchor_marks(&mut copy);
-        if alone {
-            match (read, first_style) {
-                (OwnedValue::String(_), Some(style)) => {
-                    // yq writes the restyled string with no `!!str` of its own.
-                    if copy.meta().tag() == Some("!!str") {
-                        let meta = copy.take_meta();
-                        *copy.meta_mut() = meta.with_tag(None);
+        // A literal item (`.x = [.b, 1]`) has no node to copy, so its slot stays as it is.
+        let (reads, sources, alone): (_, Vec<Option<(&OwnedValue, CommentTree)>>, _) = match right {
+            Expr::Array(items) => {
+                let mut reads = Vec::new();
+                let mut sources = Vec::new();
+                for item in comma_items(items) {
+                    if matches!(item, Expr::Literal(_)) {
+                        sources.push(None);
+                        continue;
                     }
-                    copy.meta_mut().style = style;
+                    let Some(read) = static_nav_steps(item) else {
+                        return;
+                    };
+                    // An absent node (`.x = [.b, .zz]`) is a `null` with nothing to copy.
+                    sources.push(node_at(&read));
+                    reads.push(read);
                 }
-                // yq writes a mapping appended by itself in block style, its comment elsewhere.
-                (OwnedValue::Object(_), _) => {
-                    copy.meta_mut().style = "";
-                    copy.meta_mut().comment = None;
+                (reads, sources, false)
+            }
+            _ => {
+                // Of a comma, yq appends what its last result leaves.
+                let Some(mut reads) = static_nav_targets(right, false) else {
+                    return;
+                };
+                let Some(read) = reads.pop() else {
+                    return;
+                };
+                let Some((read_value, node)) = node_at(&read) else {
+                    return;
+                };
+                let (sources, alone) = match read_value {
+                    OwnedValue::Array(items) => (
+                        items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, item)| Some((item, node.at_index(i).clone())))
+                            .collect(),
+                        false,
+                    ),
+                    _ => (vec![Some((read_value, node))], true),
+                };
+                (vec![read], sources, alone)
+            }
+        };
+        plans.push((steps, reads, sources, alone, from_start));
+    }
+    if !lone {
+        let overlaps = |a: &[TreeStep<'_>], b: &[TreeStep<'_>]| {
+            let (a, b) = (meta_path_of(a), meta_path_of(b));
+            a.starts_with(&b) || b.starts_with(&a)
+        };
+        for (steps, ..) in &plans {
+            for (other, reads, ..) in &plans {
+                let unrelated = !overlaps(steps, other);
+                if !(unrelated || meta_path_of(steps) == meta_path_of(other))
+                    || reads.iter().any(|read| overlaps(read, steps))
+                {
+                    return;
                 }
-                _ => {}
             }
         }
-        if flow {
-            copy.meta_mut().comment = None;
+    }
+    // Where each stage's elements go: after what its sequence held before it, or from the start.
+    let mut held: Vec<(Vec<MetaPathStep>, usize)> = Vec::new();
+    let mut slotted = Vec::with_capacity(plans.len());
+    for (steps, _, sources, alone, from_start) in plans {
+        let at = meta_path_of(&steps);
+        let earlier = held.iter().any(|(path, _)| *path == at);
+        let start = if from_start {
+            0
+        } else if let Some((_, len)) = held.iter().find(|(path, _)| *path == at) {
+            *len
+        } else {
+            let Some(OwnedValue::Array(old)) = owned_value_at(pristine_value, &at) else {
+                return;
+            };
+            old.len()
+        };
+        let end = start + sources.len();
+        match held.iter_mut().find(|(path, _)| *path == at) {
+            Some((_, len)) => *len = end,
+            None => held.push((at, end)),
         }
-        fit_copy_to_value(&mut copy, read);
-        steps.push(TreeStep::Index(slot));
-        if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
-            *node = copy;
+        slotted.push((steps, start, sources, alone, from_start, earlier));
+    }
+    for (at, len) in &held {
+        if !matches!(owned_value_at(value, at), Some(OwnedValue::Array(new)) if new.len() == *len) {
+            return;
         }
-        steps.pop();
+    }
+    for (steps, start, sources, alone, from_start, earlier) in slotted {
+        let at = meta_path_of(&steps);
+        let Some(OwnedValue::Array(new)) = owned_value_at(value, &at) else {
+            return;
+        };
+        let added = &new[start..start + sources.len()];
+        if sources
+            .iter()
+            .zip(added)
+            .any(|(source, a)| source.as_ref().is_some_and(|(v, _)| *v != a))
+        {
+            return;
+        }
+        // The sequence as this stage finds it: the document's, or what an earlier stage wrote.
+        let found = if earlier {
+            comment_tree_at_path(tree, &steps)
+        } else {
+            comment_tree_at_path(pristine, &steps)
+        };
+        // A comment inside a flow collection cannot be written on its element's line. A sequence
+        // written from its first slot over a flow one stays flow (`.f = [.b]` over `f: ['p']`).
+        let flow = if from_start {
+            comment_tree_at_path(tree, &steps).is_some_and(|node| node.style() == "flow")
+        } else {
+            start > 0 && found.is_some_and(|target| target.style() == "flow")
+        };
+        // No node for the target is a sequence with nothing to say: its first item is plain.
+        let first_style = (!from_start && start > 0)
+            .then(|| found.map_or("", |target| target.at_index(0).meta().style));
+        // A sequence with no presentation of its own has no item nodes, nor may its parents.
+        for depth in 0..=steps.len() {
+            let prefix = &steps[..depth];
+            let (Some(node), Some(held)) = (
+                comment_tree_at_path_or_create_mut(tree, prefix),
+                owned_value_at(value, &meta_path_of(prefix)),
+            ) else {
+                return;
+            };
+            unfold_members(node, held);
+        }
+        let mut steps = steps;
+        for (slot, source) in (start..).zip(sources) {
+            let Some((read, mut copy)) = source else {
+                continue;
+            };
+            strip_anchor_marks(&mut copy);
+            if alone {
+                match (read, first_style) {
+                    (OwnedValue::String(_), Some(style)) => {
+                        // yq writes the restyled string with no `!!str` of its own.
+                        if copy.meta().tag() == Some("!!str") {
+                            let meta = copy.take_meta();
+                            *copy.meta_mut() = meta.with_tag(None);
+                        }
+                        copy.meta_mut().style = style;
+                    }
+                    // yq writes a mapping appended by itself in block style, its comment elsewhere.
+                    (OwnedValue::Object(_), _) => {
+                        copy.meta_mut().style = "";
+                        copy.meta_mut().comment = None;
+                    }
+                    _ => {}
+                }
+            }
+            if flow {
+                copy.meta_mut().comment = None;
+            }
+            fit_copy_to_value(&mut copy, read);
+            steps.push(TreeStep::Index(slot));
+            if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
+                *node = copy;
+            }
+            steps.pop();
+        }
+    }
+}
+
+/// The items of a construction's comma (`[.b, 1, (.c, .d)]`), in order, parentheses dropped.
+fn comma_items(expr: &Expr) -> Vec<&Expr> {
+    match strip_parens(expr) {
+        Expr::Comma(items) => items.iter().flat_map(comma_items).collect(),
+        item => vec![item],
     }
 }
 
@@ -21729,14 +21846,10 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &seq_tree,
                 &mut comments,
             );
-            propagate_appended_copy_presentation(
-                pass_expr,
-                &value,
-                &seq_val,
-                &seq_tree,
-                &mut comments,
-            );
         }
+        // After a stage-by-stage reconcile too (#8793): it checks each appended slot against the
+        // finished value, so it only ever replaces a slot holding the copy it describes.
+        propagate_appended_copy_presentation(pass_expr, &value, &seq_val, &seq_tree, &mut comments);
         if !pristine_var_copies.is_empty() {
             apply_pristine_var_copies(
                 pristine_var_copies,
@@ -24362,14 +24475,16 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     pristine,
                     comments,
                 );
-                propagate_appended_copy_presentation(
-                    pass_expr,
-                    value,
-                    pristine_value,
-                    pristine,
-                    comments,
-                );
             }
+            // After a stage-by-stage reconcile too (#8793): it checks each appended slot against
+            // the finished value, so it only ever replaces a slot holding the copy it describes.
+            propagate_appended_copy_presentation(
+                pass_expr,
+                value,
+                pristine_value,
+                pristine,
+                comments,
+            );
             if !pristine_var_copies.is_empty() {
                 apply_pristine_var_copies(
                     pristine_var_copies,
