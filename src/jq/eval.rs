@@ -2463,6 +2463,9 @@ pub mod alias_identity {
         /// #8721), so the CLI presentation pass clears their merge records even when every merged
         /// key had a local override.
         cleared_merges: Vec<Vec<OwnedValue>>,
+        /// Mappings that merged a replaced source and now hold its members for the other
+        /// mappings that merged it (#9001): replacing one of them replaces their home.
+        lent: Vec<Vec<OwnedValue>>,
         /// External-anchor sibling groups retained when descending into a subtree that holds 2+
         /// aliases of an anchor defined outside the subtree (#8281). Every member is an alias
         /// (none is the anchor definition), so direct replacement/deletion of any member rebinds
@@ -2523,6 +2526,7 @@ pub mod alias_identity {
                 rebased: false,
                 detached: false,
                 cleared_merges: Vec::new(),
+                lent: Vec::new(),
                 external_groups: Vec::new(),
                 external_by_member: std::collections::HashMap::new(),
                 external_written: RefCell::new(Vec::new()),
@@ -2557,25 +2561,29 @@ pub mod alias_identity {
             self
         }
 
-        /// This table with its alias groups replaced and everything else kept (#9000).
-        fn with_groups(
+        /// This table with its alias groups and merge tables replaced and everything else kept
+        /// (#9000, #9001).
+        fn with_replaced(
             &self,
             groups: Vec<AliasGroup>,
             orig_defs: Vec<Vec<OwnedValue>>,
             external_groups: Vec<Vec<Vec<OwnedValue>>>,
+            merged: Vec<MergedMember>,
+            merged_mappings: Vec<MergedMapping>,
+            lent: Vec<Vec<OwnedValue>>,
         ) -> Self {
-            let table = Self::from_groups(groups).with_external_groups(external_groups);
+            let table = Self::from_groups(groups)
+                .with_external_groups(external_groups)
+                .with_merged(merged)
+                .with_merged_mappings(merged_mappings);
             Self {
                 orig_defs,
-                merged: self.merged.clone(),
-                merged_mappings: self.merged_mappings.clone(),
-                merged_by_member: self.merged_by_member.clone(),
-                merged_prefixes: self.merged_prefixes.clone(),
                 pristine: self.pristine.clone(),
                 wrote: self.wrote.clone(),
                 rebased: self.rebased,
                 detached: true,
                 cleared_merges: self.cleared_merges.clone(),
+                lent,
                 // Recorded by this write's redirect, and still naming the groups it named: new
                 // groups are appended.
                 external_written: RefCell::new(self.external_written.borrow().clone()),
@@ -2776,6 +2784,11 @@ pub mod alias_identity {
             table.rebased = true;
             table.detached = self.detached;
             table.cleared_merges = new_cleared;
+            table.lent = self
+                .lent
+                .iter()
+                .filter_map(|p| rebase_path(p, ops))
+                .collect();
             table
         }
 
@@ -3296,10 +3309,19 @@ pub mod alias_identity {
     /// One anchor's definition path and the paths of its aliases.
     pub type AliasGroup = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>);
 
-    /// The installed table's alias groups when a write replaced an anchor (`detach_replaced`,
-    /// #9000), for [`sync_aliased_paths`](super::sync_aliased_paths) to read in place of the
+    /// What is left of a document's alias groups and merged members once a write has replaced a
+    /// container above an anchor or a merge source (#9000, #9001).
+    pub struct DetachedTables {
+        /// The alias groups.
+        pub groups: Vec<AliasGroup>,
+        /// The merged members.
+        pub merged: Vec<MergedMember>,
+    }
+
+    /// The installed table's alias groups and merged members when a write replaced an anchor or a
+    /// merge source (`detach_replaced`), for the end-of-pipe syncs to read in place of the
     /// document's own; `None` when no write did.
-    pub fn detached_groups() -> Option<Vec<AliasGroup>> {
+    pub fn detached_tables() -> Option<DetachedTables> {
         if !HAS_TABLE.with(std::cell::Cell::get) {
             return None;
         }
@@ -3307,7 +3329,10 @@ pub mod alias_identity {
             t.borrow()
                 .as_ref()
                 .filter(|table| table.detached)
-                .map(|table| table.groups.clone())
+                .map(|table| DetachedTables {
+                    groups: table.groups.clone(),
+                    merged: table.merged.clone(),
+                })
         })
     }
 
@@ -3321,8 +3346,9 @@ pub mod alias_identity {
     /// below it edits the node, and is mirrored as ever. A target that is not a chain of keys,
     /// indices and iterations (a slice) is left alone.
     pub(crate) fn detach_replaced(pre: &OwnedValue, post: &OwnedValue, targets: &[Expr]) {
-        // With no anchor left to replace, the targets are not spelled out.
-        if with_table(|table| !table.groups.is_empty()) == Some(true) {
+        // With no anchor or merge source left to replace, the targets are not spelled out.
+        let tracks = |table: &AliasTable| !table.groups.is_empty() || !table.merged.is_empty();
+        if with_table(tracks) == Some(true) {
             let targets = targets
                 .iter()
                 .flat_map(|target| written_positions(pre, target))
@@ -3421,18 +3447,33 @@ pub mod alias_identity {
             itself && targets.contains(&key)
         };
         // A write at an anchor edits its node; only one above it can replace it.
+        let changed = |node: &[OwnedValue]| {
+            !matches!(
+                (get_value_at_path(pre, node), get_value_at_path(post, node)),
+                (Some(before), Some(after)) if before.identical(&after)
+            )
+        };
+        let is_replaced = |node: &[OwnedValue]| written(node, false) && changed(node);
+        // The same for the mapping a merged member's value or write home stands in, which for a
+        // lent one is also replaced by a write at it: it only holds the node for the others.
+        let lent: HashSet<Vec<u8>> = table.lent.iter().filter_map(|m| position_key(m)).collect();
+        let home_replaced = |home: &[OwnedValue]| {
+            home.split_last().is_some_and(|(_, source)| {
+                let is_lent = position_key(source).is_some_and(|key| lent.contains(&key));
+                written(source, is_lent) && changed(source)
+            })
+        };
         let replaced: Vec<bool> = table
             .groups
             .iter()
-            .map(|(def, _)| {
-                written(def, false)
-                    && !matches!(
-                        (get_value_at_path(pre, def), get_value_at_path(post, def)),
-                        (Some(before), Some(after)) if before.identical(&after)
-                    )
-            })
+            .map(|(def, _)| is_replaced(def))
             .collect();
-        if !replaced.contains(&true) {
+        let merge_replaced = table.merged.iter().any(|m| {
+            home_replaced(&m.render_home)
+                || home_replaced(&m.write_home)
+                || m.fallbacks.iter().any(|home| home_replaced(home))
+        });
+        if !replaced.contains(&true) && !merge_replaced {
             return;
         }
         let mut groups = vec_with_capacity(table.groups.len());
@@ -3454,7 +3495,82 @@ pub mod alias_identity {
                 external_groups.push(kept);
             }
         }
-        let next = table.with_groups(groups, orig_defs, external_groups);
+        // A member merged from a replaced mapping keeps the value of the node that left. The
+        // mappings that merged it still share that node, so the first of them left alone becomes
+        // its home, which every member that read or wrote the old place now names (#9001).
+        let mut homes: std::collections::HashMap<Vec<u8>, Vec<OwnedValue>> =
+            std::collections::HashMap::new();
+        let mut now_lent = table.lent.clone();
+        let mut lent_keys = lent.clone();
+        for member in &table.merged {
+            if !home_replaced(&member.render_home) || written(&member.member, true) {
+                continue;
+            }
+            let Some(node) = position_key(&member.render_home) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(first) = homes.entry(node) {
+                first.insert(member.member.clone());
+                if let Some((_, mapping)) = member.member.split_last() {
+                    if position_key(mapping).is_some_and(|key| lent_keys.insert(key)) {
+                        now_lent.push(mapping.to_vec());
+                    }
+                }
+            }
+        }
+        // Where a home is now; `None` when no mapping is left that holds its node.
+        let rehome = |home: &Vec<OwnedValue>| {
+            if home_replaced(home) {
+                homes.get(&position_key(home)?).cloned()
+            } else {
+                Some(home.clone())
+            }
+        };
+        let mut merged = vec_with_capacity(table.merged.len());
+        for member in &table.merged {
+            let moved = home_replaced(&member.render_home);
+            if moved && written(&member.member, true) {
+                continue;
+            }
+            let Some(render_home) = rehome(&member.render_home) else {
+                continue;
+            };
+            let write_home = rehome(&member.write_home).unwrap_or_else(|| member.member.clone());
+            // The home itself, with nowhere else to write, is an ordinary member from here on.
+            if moved && render_home == member.member && write_home == member.member {
+                continue;
+            }
+            merged.push(MergedMember {
+                member: member.member.clone(),
+                write_home,
+                render_home,
+                fallbacks: member.fallbacks.iter().filter_map(&rehome).collect(),
+            });
+        }
+        // A replaced source orders and adds no more keys, as one a `del` removed (#8482).
+        let mut merged_mappings = table.merged_mappings.clone();
+        for slot in merged_mappings.iter_mut().flat_map(|mm| &mut mm.slots) {
+            let MergedSlot::Merge(sources) = slot else {
+                continue;
+            };
+            for source in sources {
+                let Some(path) = source.path.as_deref().filter(|path| is_replaced(path)) else {
+                    continue;
+                };
+                if let Some(OwnedValue::Object(entries)) = get_value_at_path(pre, path).as_ref() {
+                    source.keys = entries.keys().map(str::to_owned).collect();
+                }
+                source.path = None;
+            }
+        }
+        let next = table.with_replaced(
+            groups,
+            orig_defs,
+            external_groups,
+            merged,
+            merged_mappings,
+            now_lent,
+        );
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
@@ -6968,8 +7084,16 @@ pub mod alias_identity {
     /// One anchor's definition path and the paths of its aliases (`no_std` stand-in).
     pub type AliasGroup = (Vec<OwnedValue>, Vec<Vec<OwnedValue>>);
 
+    /// What is left of a document's tables (`no_std` stand-in).
+    pub struct DetachedTables {
+        /// The alias groups.
+        pub groups: Vec<AliasGroup>,
+        /// The merged members.
+        pub merged: Vec<super::MergedMember>,
+    }
+
     /// Always `None` without `std`.
-    pub fn detached_groups() -> Option<Vec<AliasGroup>> {
+    pub fn detached_tables() -> Option<DetachedTables> {
         None
     }
 

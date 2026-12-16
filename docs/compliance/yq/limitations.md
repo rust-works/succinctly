@@ -138,6 +138,12 @@ Four shapes still differ, each because succinctly follows a node by its position
 - a new node equal to the one it replaces is not told apart from it (`.s = {"a": {"n": 1}} | .q.n = 3` over `s: {a: &p {n: 1}, b: *p}` writes the new `.s.a` too, yq writes only `q`);
 - a right side that holds any write keeps the older rule, which copies what stands at the anchor's position (`.items = [{"n": 5}] + (.items | .[0].n = 9)`).
 
+A `<<` merge source replaced the same way leaves the members it merged as they were, and the mappings that merged it still share its node ([#9001](https://github.com/rust-works/succinctly/issues/9001)).
+Two shapes still differ:
+
+- after that, deleting the first mapping that merged the source (`.w = {} | del(.l[0]) | .l[1].n = 3` over `w: {k: &x {n: 1}}` and `l: [{<<: *x}, {<<: *x}, {<<: *x}]`) ends the sharing between the rest: yq writes 3 into both, succinctly into `.l[1]` only;
+- with two sources of a key merged in opposite orders (`b: {<<: [*a, *z]}`, `c: {<<: [*z, *a]}`), a write through the member whose replaced source the other mapping displays can also reach the surviving source.
+
 The redirect is gated on structural identity: it applies only while the alias position
 still holds the anchor's value, so a position rebound earlier in the pipe (`.b = 5 | .b.p =
 9`) is written positionally, as yq treats a rebound position.
