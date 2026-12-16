@@ -931,11 +931,21 @@ scripts/ab-cli.py --before ./succ-base --control --corpus ~/wrk/bench-scratch/my
 scripts/ab-cli.py --before ./succ-base --after ./succ-head --corpus ~/wrk/bench-scratch/mycorpus
 ```
 
-Run `--control` before trusting any result. It times the baseline binary against a copy of
-itself, so whatever it reports is noise by construction, and that is the bar a real delta has
-to clear — an idle M4 Pro reads +0.09% median with a per-row range of -1.8%..+1.5%. Without
+Run `--control` before trusting any result. It times the baseline binary against itself
+(two copies of it), so whatever it reports is noise by construction, and that is the bar a real
+delta has to clear — an idle M4 Pro reads +0.09% median with a per-row range of -1.8%..+1.5%. Without
 that number, #332's +1.1% median across 22 workloads was arguable; with it, the consistent
 sign was decisive, and the fix was restructured before merge.
+
+**Both sides run from copies made at the start of the run** (#7389). On terminus (WSL2) a
+binary that had just been copied started about 12% faster than the same bytes in a file that
+`strip` had rewritten in place minutes earlier, so an A/B of two binaries built at different
+times compared their ages: `--control`, which copied only one side, read -12% there, and a
+startup-scale A/B in #7384 read -4.6% where the same pair read -2.9% from fresh copies. The
+harness therefore copies `--before` and `--after` into one temporary directory and times only
+those copies, under their own file names (the multi-call binary dispatches on it). `TMPDIR`
+chooses the directory, which must allow execution. A probe that times binaries itself has to
+do the same.
 
 **When the cost is memory, time peak RSS too.** `scripts/rss-ab.py` applies the same
 interleave, exit-code and identity gates, and reports min-of-N wall *and* peak RSS for a

@@ -182,6 +182,66 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("median of medians", out)
 
 
+class FreshCopyTests(unittest.TestCase):
+    """#7389: a binary's file age moves its startup time, so both sides run from copies
+    made at the start of the run, never from the files the caller named."""
+
+    setUp = GateTests.setUp
+    binary = GateTests.binary
+    run_harness = GateTests.run_harness
+
+    def recording_binary(self, name, directory, log):
+        """A binary that appends the path it was run as to `log`."""
+        (self.dir / directory).mkdir(exist_ok=True)
+        body = f"import sys\nopen({str(log)!r}, 'a').write(sys.argv[0] + '\\n')\n" + GOOD
+        return self.binary(os.path.join(directory, name), body)
+
+    def assert_ran_only_copies(self, log, originals, name):
+        ran = set(log.read_text().splitlines())
+        self.assertEqual(len(ran), 2, f"one path per side: {ran}")
+        self.assertTrue(ran.isdisjoint(originals), f"an original was run: {ran}")
+        self.assertEqual({os.path.basename(p) for p in ran}, {name},
+                         "the multi-call binary dispatches on its file name")
+        self.assertEqual(len({len(p) for p in ran}), 1, "both argv[0]s have one length")
+        for path in ran:
+            self.assertFalse(os.path.exists(path), "the copy is removed after the run")
+
+    def test_both_sides_run_from_fresh_copies_under_their_own_names(self):
+        log = self.dir / "ran"
+        before = self.recording_binary("sjq", "old", log)
+        after = self.recording_binary("sjq", "new", log)
+        code, out = self.run_harness("--before", before, "--after", after)
+        self.assertEqual(code, 0)
+        self.assert_ran_only_copies(log, {before, after}, "sjq")
+        self.assertIn(f"before={before}", out, "the report names the caller's files")
+        self.assertIn(f"after ={after}", out)
+
+    def test_a_control_run_times_two_copies_not_the_original_against_one(self):
+        log = self.dir / "ran"
+        before = self.recording_binary("succinctly", "old", log)
+        code, out = self.run_harness("--before", before, "--control")
+        self.assertEqual(code, 0)
+        # The gate runs one side only under --control; timing runs both.
+        self.assert_ran_only_copies(log, {before}, "succinctly")
+        self.assertIn(f"after ={before}  (copy of --before: noise floor)", out)
+
+    def test_the_copies_are_removed_when_the_run_is_refused(self):
+        log = self.dir / "ran"
+        before = self.recording_binary("succinctly", "old", log)
+        after = self.binary("after", DIFFERENT_OUTPUT)
+        code, _out = self.run_harness("--before", before, "--after", after)
+        self.assertIn("differ", code)
+        for path in log.read_text().splitlines():
+            self.assertNotEqual(path, before)
+            self.assertFalse(os.path.exists(path))
+
+    def test_a_missing_binary_is_named(self):
+        before = self.binary("before", GOOD)
+        code, _out = self.run_harness("--before", before, "--after", str(self.dir / "nope"))
+        self.assertIn("cannot copy", code)
+        self.assertIn("nope", code)
+
+
 class BusyProcessTests(unittest.TestCase):
     """#3695: the idleness probe must match the build or benchmark *process*, not any
     command line that mentions a build tool. These start real processes (an idle program
