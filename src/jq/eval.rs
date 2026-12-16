@@ -6464,6 +6464,78 @@ pub mod alias_identity {
         with_table(|table| table.slice_eligible(prefix, doc)).unwrap_or(false)
     }
 
+    /// Whether a member that the first slice of `path` selects holds, or is, an alias or merged
+    /// member, so an update body could leave the slice copy through it (#8139). Only those
+    /// targets take the per-target slice-body route, which re-reads the whole document for each:
+    /// a slice of plain members over a document with an unrelated alias keeps the direct route,
+    /// whose writes stay in the copy either way. Anything this walk does not resolve answers
+    /// `true`, leaving the decision to the route itself.
+    pub(crate) fn slice_members_may_leave_copy(path: &Expr, doc: &OwnedValue) -> bool {
+        with_table(|table| {
+            let mut components = Vec::new();
+            push_path_components(&mut components, path);
+            let mut node = Some(doc);
+            let mut prefix = Vec::new();
+            let mut at = 0;
+            loop {
+                if (0..=prefix.len()).any(|cut| {
+                    table.anchor_for(&prefix[..cut]).is_some()
+                        || table.merged_at(doc, &prefix[..cut]).is_some()
+                }) {
+                    return true;
+                }
+                let Some(component) = components.get(at) else {
+                    return true;
+                };
+                if matches!(unwrap_path_component(component).0, Expr::Slice { .. }) {
+                    break;
+                }
+                let Some(step) = resolve_step_for_container(component, node, true) else {
+                    return true;
+                };
+                node = child(node, &step);
+                prefix.push(step);
+                at += 1;
+            }
+            let Some(OwnedValue::Array(items)) = node else {
+                return true;
+            };
+            let (mut offset, mut len) = (0, items.len());
+            while let Some((Expr::Slice { start, end, .. }, _)) =
+                components.get(at).map(unwrap_path_component)
+            {
+                let range = crate::jq::slice::literal_slice_range(*start, *end, len);
+                offset += range.start;
+                len = range.len();
+                at += 1;
+            }
+            let mut members = match components.get(at).map(|c| unwrap_path_component(c).0) {
+                Some(Expr::Index { idx, key: None }) => {
+                    let Some(rel) = array_slot(len, *idx) else {
+                        return false;
+                    };
+                    offset + rel..offset + rel + 1
+                }
+                None | Some(Expr::Iterate) => offset..offset + len,
+                Some(_) => return true,
+            };
+            let mut position = prefix;
+            members.any(|member| {
+                let Ok(member) = i64::try_from(member) else {
+                    return true;
+                };
+                position.push(OwnedValue::Int(member));
+                let leaves = match position_key(&position) {
+                    Some(key) => table.affects_alias_or_merge_key(&key),
+                    None => true,
+                };
+                position.pop();
+                leaves
+            })
+        })
+        .unwrap_or(false)
+    }
+
     /// Resolves a write path into the concrete container/slot path it replaces, or `None` for
     /// slice-copy writes (which discard their result) and non-concrete paths (#8139).
     fn concrete_rebuilt_path(expr: &Expr, doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
@@ -7649,6 +7721,10 @@ pub mod alias_identity {
     pub(crate) fn mirror_pad(_pre: &OwnedValue, _post: &mut OwnedValue) {}
 
     pub(crate) fn can_collapse_slice_at(_prefix: &[OwnedValue], _doc: &OwnedValue) -> bool {
+        false
+    }
+
+    pub(crate) fn slice_members_may_leave_copy(_path: &Expr, _doc: &OwnedValue) -> bool {
         false
     }
 
@@ -57574,6 +57650,7 @@ fn eval_update_default_step<S: EvalSemantics>(
         && alias_identity::active()
         && expr_contains_slice(path)
         && yq_slice_update_body_has_write(filter_expr)
+        && alias_identity::slice_members_may_leave_copy(path, result)
     {
         if let Some(prev) = pre.as_mut() {
             if idx > *last_rebased_idx {
@@ -59245,6 +59322,16 @@ fn eval_yq_slice_update_body<S: EvalSemantics>(
             continue;
         };
         let mut state = SliceCopyState::new(copy_val);
+        // A member that neither is nor holds an alias or merged member keeps every write in the
+        // slice's copy: run the body on it alone, for its errors, without the whole-document
+        // passes below, which made `.s[0:][] |= f` quadratic in the sequence's length.
+        if !alias_identity::slice_members_may_leave_copy(
+            &rebuild_slice_steps(slice_steps.clone()),
+            doc,
+        ) {
+            let _ = eval_copy_step::<S>(&mut state.val, filter_expr, false)?;
+            continue;
+        }
         let _ = apply_slice_body_stage::<S>(doc, &slice_steps, &mut state, filter_expr, false)?;
     }
     Ok(Some(UpdateStep::Wrote))

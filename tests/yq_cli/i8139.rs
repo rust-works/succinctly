@@ -770,3 +770,42 @@ fn test_slice_alias_review_regressions_8139() -> Result<()> {
         ),
     ])
 }
+
+/// An update whose body writes changes nothing through a slice's plain members, as in yq: those
+/// writes stay in the slice's copy, beside an alias member whose write reaches the anchor. Plain
+/// members skip the slice-body route's whole-document passes, which made these updates quadratic
+/// in the sequence's length.
+#[test]
+fn test_update_of_a_slice_of_plain_members_changes_nothing_8139() -> Result<()> {
+    const PLAIN: &str =
+        "x: &x {a: 0}\nr: *x\ns:\n  - {a: 0, b: v0}\n  - {a: 1, b: v1}\n  - {a: 2, b: v2}\n";
+    const MIXED: &str = "x: &x {a: 0}\ns: [*x, {a: 5}, {a: 6}]\n";
+    const MIXED_A1: &str = "x: &x {a: 1}\ns: [*x, {a: 5}, {a: 6}]\n";
+    const SCALAR: &str = "x: &x {a: 0}\ns: [*x, 5]\n";
+    const SCALAR_A1: &str = "x: &x {a: 1}\ns: [*x, 5]\n";
+    check(&[
+        (".s[1:][] |= (.a = 1)", PLAIN, &[], PLAIN),
+        (".s[1:] |= (.[0].a = 1)", PLAIN, &[], PLAIN),
+        (".s[1:][].a = 1", PLAIN, &[], PLAIN),
+        (".s[0:][] |= (.a = 1)", MIXED, &[], MIXED_A1),
+        (".s[0:] |= (.[].a = 1)", MIXED, &[], MIXED_A1),
+        (".s[0:][] |= (.a = 1)", SCALAR, &[], SCALAR_A1),
+        (".s[1:][] |= (.a = 1)", SCALAR, &[], SCALAR),
+    ])
+}
+
+/// Not yq's answers, recorded in docs/compliance/yq/limitations.md: a slice-update body stage that
+/// is not a write, `select`, `if` or comma runs on the slice's copy only, where yq writes `x.a: 9`
+/// through the alias member for both. Pinned, so a change shows.
+#[test]
+fn test_unmodelled_slice_update_body_writes_nothing_through_the_alias_8139() -> Result<()> {
+    const M: &str = "x: &x {a: 1}\ns: [*x]\n";
+    for filter in [
+        ".s[0:1] |= map(.a = 9)",
+        ".s[0:1] |= (. as $v | .[0].a = 9)",
+    ] {
+        let (out, code) = run_yq_stdin(filter, M, &[])?;
+        assert_eq!((out.as_str(), code), (M, 0), "{filter}");
+    }
+    Ok(())
+}
