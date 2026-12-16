@@ -19650,26 +19650,182 @@ fn any_safe_comma_write(
     })
 }
 
-/// Whether an `as` binding needs live cursor or slice provenance preserved in `body` (#9008).
-///
-/// [`evaluate_alias_write_remainder`] substitutes `$var` via `substitute_vars_yq` (which drops
-/// `BindOrigin::Node` and `BindSliceMembers`) and re-indexes the written document into a fresh
-/// cursor, stripping original line/column/comment/anchor metadata and YAML presentation.
-fn as_needs_live_cursor_origin(source: &Expr, var: &str, body: &Expr) -> bool {
-    let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
-    if !uses_var {
-        return false;
+/// Whether `body` references `$var` inside the target path of a write, `del`, `setpath`, or
+/// `delpaths` stage (where [`evaluate_alias_write_remainder`] must keep literal substitution so
+/// static write-target analysis still recognizes the target path).
+fn var_in_write_target_path(body: &Expr, var: &str) -> bool {
+    let has_var =
+        |e: &Expr| jq::walk::any_subexpr(e, &mut |n| matches!(n, Expr::Var(v) if v == var));
+    jq::walk::any_subexpr(body, &mut |e| match e {
+        Expr::Assign { path, .. }
+        | Expr::Update { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => has_var(path),
+        Expr::Builtin(Builtin::Del(path) | Builtin::SetPath(path, _) | Builtin::DelPaths(path)) => {
+            has_var(path)
+        }
+        _ => false,
+    })
+}
+
+/// Resolves pre-write bound document nodes `(document_token, node_id)` against the original YAML
+/// document while [`evaluate_alias_write_remainder`] runs a post-write tail against a reindexed
+/// cursor (#9008).
+struct PreWriteYamlResolver {
+    document_token: usize,
+    bytes: Vec<u8>,
+    index: std::cell::OnceCell<Option<YamlIndex<Vec<u64>>>>,
+    seq_elems: std::cell::RefCell<HashMap<usize, Vec<usize>>>,
+    emitted: std::cell::RefCell<Vec<(usize, usize)>>,
+}
+
+impl PreWriteYamlResolver {
+    fn new(document_token: usize, bytes: Vec<u8>) -> Self {
+        Self {
+            document_token,
+            bytes,
+            index: std::cell::OnceCell::new(),
+            seq_elems: std::cell::RefCell::new(HashMap::new()),
+            emitted: std::cell::RefCell::new(Vec::new()),
+        }
     }
-    let has_slice = |expr: &Expr| {
-        jq::walk::any_subexpr(expr, &mut |e| {
-            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
-        })
-    };
-    has_slice(source)
-        || matches!(strip_parens(source), Expr::Array(_))
-        || has_slice(body)
-        || reads_node_context(body)
-        || jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Kind | Builtin::Type))
+
+    fn cursor_at(&self, node: usize) -> Option<YamlCursor<'_, Vec<u64>>> {
+        let index = self.index.get_or_init(|| {
+            let mut idx = build_yq_source(&self.bytes, false).ok()?;
+            idx.render_merges_through_aliases_only();
+            note_synthesized_empty(&mut idx);
+            Some(idx)
+        });
+        let idx = index.as_ref()?;
+        idx.root(&self.bytes).at_node_id(node)
+    }
+
+    fn clear_emitted(&self) {
+        self.emitted.borrow_mut().clear();
+    }
+
+    fn take_emitted(&self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut *self.emitted.borrow_mut())
+    }
+}
+
+impl jq::ExternalCursorResolver for PreWriteYamlResolver {
+    fn owns_document(&self, document: usize) -> bool {
+        document == self.document_token
+    }
+
+    fn path(&self, document: usize, node: usize) -> Result<Option<Vec<OwnedValue>>, EvalError> {
+        if document != self.document_token {
+            return Ok(None);
+        }
+        let Some(cursor) = self.cursor_at(node) else {
+            return Ok(None);
+        };
+        jq::cursor_yq_path(&cursor).map(Some)
+    }
+
+    fn seq_element(&self, document: usize, seq_node: usize, index: usize) -> Option<usize> {
+        if document != self.document_token {
+            return None;
+        }
+        if let Some(elem) = self
+            .seq_elems
+            .borrow()
+            .get(&seq_node)
+            .and_then(|v| v.get(index).copied())
+        {
+            return Some(elem);
+        }
+        let cursor = self.cursor_at(seq_node)?;
+        let YamlValue::Sequence(mut elems) = cursor.value() else {
+            return None;
+        };
+        let mut ids = Vec::new();
+        while let Some((elem, rest)) = elems.uncons_cursor() {
+            ids.push(DocumentCursor::node_id(&elem));
+            elems = rest;
+        }
+        let result = ids.get(index).copied();
+        self.seq_elems.borrow_mut().insert(seq_node, ids);
+        result
+    }
+
+    fn step_component(
+        &self,
+        document: usize,
+        node: usize,
+        component: &OwnedValue,
+    ) -> Option<jq::ExternalStep> {
+        if document != self.document_token {
+            return None;
+        }
+        let cursor = self.cursor_at(node)?;
+        jq::step_yq_cursor_external(cursor, component)
+    }
+
+    fn eval_meta(
+        &self,
+        document: usize,
+        node: usize,
+        builtin: &Builtin,
+    ) -> Result<Option<OwnedValue>, EvalError> {
+        if document != self.document_token {
+            return Ok(None);
+        }
+        let Some(cursor) = self.cursor_at(node) else {
+            return Ok(None);
+        };
+        jq::eval_yq_node_builtin(builtin, cursor)
+    }
+
+    fn is_unexploded_alias(&self, document: usize, node: usize) -> bool {
+        if document != self.document_token {
+            return false;
+        }
+        self.cursor_at(node)
+            .is_some_and(|cursor| jq::is_yq_unexploded_alias(&cursor))
+    }
+
+    fn note_emitted(&self, document: usize, node: usize) {
+        if document == self.document_token {
+            self.emitted.borrow_mut().push((document, node));
+        }
+    }
+}
+
+/// Re-attach pre-write YAML presentation (`CommentTree`) onto emitted outputs that came from a
+/// pre-write bound node resolved via [`PreWriteYamlResolver`] (#9008).
+fn attach_pre_write_comments<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    emitted: &[(usize, usize)],
+    res: &mut [ResultWithComments],
+    flags: AliasEvalFlags,
+) {
+    if !flags.need_comments || emitted.is_empty() {
+        return;
+    }
+    let doc_token = DocumentCursor::document_token(&cursor);
+    let mut res_idx = 0;
+    for &(doc, node_id) in emitted {
+        if doc != doc_token {
+            continue;
+        }
+        let Some(node_cursor) = DocumentCursor::at_node_id(&cursor, node_id) else {
+            continue;
+        };
+        let Ok((mut v, mut tree)) =
+            to_owned_with_comments::<_, YqSemantics>(&node_cursor.value(), Some(&node_cursor))
+        else {
+            continue;
+        };
+        tree = without_scalar_root_head_after_bom(&node_cursor, &v, tree);
+        if let Some(rel) = res[res_idx..].iter().position(|(rv, _)| *rv == v) {
+            finalize_written_doc(&mut v, &mut tree, flags);
+            res[res_idx + rel] = (v, tree);
+            res_idx += rel + 1;
+        }
+    }
 }
 
 /// Whether `expr` has a shape handled by [`evaluate_alias_write_remainder`] (or
@@ -19686,13 +19842,12 @@ fn has_alias_write_remainder_shape(
         return true;
     }
     let (defs, inner) = peel_and_expand(expr);
-    if let Some((source, var, body)) = match &*inner {
-        Expr::As { expr, var, body } => Some((expr.as_ref(), var.as_str(), body.as_ref())),
-        Expr::YqAsWithOuter(b) => Some((&b.expr, b.var.as_str(), &b.body)),
+    if let Some(body) = match &*inner {
+        Expr::As { body, .. } => Some(body.as_ref()),
+        Expr::YqAsWithOuter(b) => Some(&b.body),
         _ => None,
     } {
-        return !as_needs_live_cursor_origin(source, var, body)
-            && has_alias_write_remainder_shape(&wrap_func_defs(&defs, body.clone()), groups);
+        return has_alias_write_remainder_shape(&wrap_func_defs(&defs, body.clone()), groups);
     }
     if let Some(raw_branches) = top_level_comma_branches(&inner) {
         return any_safe_comma_write(&raw_branches, &defs, groups);
@@ -20403,10 +20558,99 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
                         if jq::walk::any_subexpr(p, &mut |pe| matches!(pe, Expr::Var(v) if v == var))
                 )
             });
-        if as_needs_live_cursor_origin(source, var, body)
-            || (!has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg)
-        {
+        if !has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg {
             return Ok(None);
+        }
+        // #9008: when `source` is a navigational, slice, or collected-sequence expression and
+        // `$var` is not used as a static write-target path component, preserve its live
+        // `BindOrigin`/`BindSliceMembers` across the alias-write re-indexing step via a scoped
+        // `PreWriteYamlResolver` so post-write reads of `$var` retain original line/column/
+        // comment/anchor/alias metadata while alias propagation and post-write cursor metadata
+        // remain intact.
+        if uses_var
+            && defs.is_empty()
+            && !holds_write(source)
+            && !var_in_write_target_path(body, var)
+        {
+            if let Some(eval_res) = jq::eval_yq_as_bind_origins(source, body, cursor) {
+                let bound_pairs = match eval_res {
+                    Ok(pairs) => pairs,
+                    Err(jq::Control::Error(e)) => {
+                        sink.report(DiagStyle::Yq, &e, &no_location());
+                        return Ok(Some(Vec::new()));
+                    }
+                    Err(jq::Control::Break(label)) => {
+                        sink.report_break(DiagStyle::Yq, &label, &no_location());
+                        return Ok(Some(Vec::new()));
+                    }
+                    Err(jq::Control::Halt(code)) => {
+                        sink.request_halt(code);
+                        return Ok(Some(Vec::new()));
+                    }
+                };
+                let reports_start = sink.report_count();
+                let mut out = Vec::new();
+                if bound_pairs.is_empty() {
+                    let sub_body = match outer {
+                        Some(outer_expr) => jq::substitute_var_expr_yq(body, var, outer_expr),
+                        None => body.clone(),
+                    };
+                    let res = evaluate_yaml_cursor_in_document(
+                        cursor,
+                        &sub_body,
+                        sink,
+                        flags.need_comments,
+                        flags.strip_style,
+                        flags.sort_keys,
+                    )?;
+                    if sink.report_count() != reports_start {
+                        return Ok(Some(Vec::new()));
+                    }
+                    out.extend(res);
+                    return Ok(Some(out));
+                }
+                let doc_token = DocumentCursor::document_token(&cursor);
+                let resolver = bound_pairs
+                    .iter()
+                    .any(|(_, o)| jq::yq_bind_origin_doc_token(o) == Some(doc_token))
+                    .then(|| {
+                        std::rc::Rc::new(PreWriteYamlResolver::new(
+                            doc_token,
+                            cursor.text().to_vec(),
+                        ))
+                    });
+                let _pre_write_guard = resolver.as_ref().map(|r| {
+                    jq::enter_external_cursor_resolver(
+                        std::rc::Rc::clone(r) as std::rc::Rc<dyn jq::ExternalCursorResolver>
+                    )
+                });
+                for (val, origin) in bound_pairs {
+                    if let Some(r) = &resolver {
+                        r.clear_emitted();
+                    }
+                    let sub_body = jq::substitute_bound_var_yq(source, body, var, &val, origin);
+                    let mut res = evaluate_yaml_cursor_in_document(
+                        cursor,
+                        &sub_body,
+                        sink,
+                        flags.need_comments,
+                        flags.strip_style,
+                        flags.sort_keys,
+                    )?;
+                    if sink.report_count() != reports_start {
+                        return Ok(Some(Vec::new()));
+                    }
+                    if let Some(r) = &resolver {
+                        let emitted = r.take_emitted();
+                        attach_pre_write_comments(cursor, &emitted, &mut res, flags);
+                    }
+                    out.extend(res);
+                    if sink.halted().is_some() {
+                        break;
+                    }
+                }
+                return Ok(Some(out));
+            }
         }
         let probed_source = if holds_write(source) {
             source.clone()

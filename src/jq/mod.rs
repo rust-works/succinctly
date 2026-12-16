@@ -207,6 +207,16 @@ pub use eval::{enter_yq_tail_write_scope, YqTailWriteScope};
 // #8963: CLI routes that peel outer yq `as` bindings stamp inner empty-LHS fallbacks lexically.
 #[doc(hidden)]
 pub use eval::{substitute_var_expr_yq, substitute_vars_yq};
+// #9008: preserve pre-write `as` bind origins and node metadata across alias-write re-indexing.
+#[doc(hidden)]
+pub use eval_generic::{
+    cursor_yq_path, eval_yq_as_bind_origins, eval_yq_node_builtin, is_yq_unexploded_alias,
+    step_yq_cursor_external, substitute_bound_var_yq, yq_bind_origin_doc_token,
+    ExternalCursorResolver, ExternalStep, YqBindOrigins,
+};
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use eval_generic::{enter_external_cursor_resolver, ExternalCursorResolverScope};
 // #7859: the CLI driver decides once per program whether any node can have an effect.
 #[doc(hidden)]
 pub use eval::enter_program_effects_scope;

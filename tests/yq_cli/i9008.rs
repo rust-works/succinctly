@@ -30,6 +30,18 @@ const MULTI: &str = "a:\n  - 10\n  - 20\n  - 30\n---\na:\n  - 100\n  - 200\n  - 
 /// Two-document rich fixture with aliases and line comments for multi-doc / `ea` coverage.
 const MULTI_RICH: &str = "a:\n  - &one {p: 1}\n  - two # c2\n  - *one # a1\n---\na:\n  - &two {p: 2}\n  - four # c4\n  - *two # a2\n";
 
+/// Aliased fixture for #1351 alias write propagation beside bound slices (#9008).
+const ALIAS_PROP: &str = "x: &x {p: 1, q: 2}\na: [0, *x, 2]\nb: *x\n";
+
+/// Block-style aliased fixture for bound-alias line metadata plus #1351 alias propagation (#9008).
+const ALIAS_PROP_BLOCK: &str = "x: &x\n  p: 1\n  q: 2\na:\n  - 0\n  - *x\n  - 2\nb: *x\n";
+
+/// Aliased fixture with commented live siblings for post-write live document metadata (#9008).
+const ALIAS_LIVE_META: &str = "x: &x {p: 1}\na:\n  - 10\n  - 20\n  - 30\n  - 40\n  - 50\nb:\n  k: 10 # lk\n  m: 20 # lm\nc: *x\n";
+
+/// Two-document string-sequence fixture for cross-doc `--eval-all` slice indexing (#9008).
+const MULTI_STR: &str = "a:\n  - x\n  - y\n  - z\n---\na:\n  - p\n  - q\n  - r\n";
+
 fn json(filter: &str, input: &str) -> Result<(String, String, i32)> {
     run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])
 }
@@ -471,6 +483,21 @@ fn multi_doc_and_eval_all_bound_slice_after_write_9008() -> Result<()> {
             ".a[1:] as $s | .a[1] = 99 | $s | .[1] | [., path, line, column]",
             "[{\"p\":1},[\"a\",1],4,5]\n[{\"p\":2},[\"a\",1],9,5]\n",
         ),
+        (
+            MULTI_STR,
+            "select(di == 0).a[1:] as $s | select(di == 1) | .a[0] = \"Z\" | $s[0] | [., line, path, di]",
+            "[\"y\",3,[\"a\",0],0]\n",
+        ),
+        (
+            MULTI_STR,
+            "select(di == 0).a[1:] as $s | select(di == 1) | .a[0] = \"Z\" | $s[1] | [., line, path, di]",
+            "[\"z\",4,[\"a\",1],0]\n",
+        ),
+        (
+            MULTI_STR,
+            "select(di == 0).a[1:] as $s | select(di == 1) | .a[0] = \"Z\" | $s[] | [., line, path, di]",
+            "[\"y\",3,[\"a\",0],0]\n[\"z\",4,[\"a\",1],0]\n",
+        ),
     ] {
         let (stdout, stderr, code) = json_ea(filter, doc)?;
         assert_eq!(
@@ -492,6 +519,7 @@ fn bound_slice_yaml_output_after_write_preserves_presentation_9008() -> Result<(
     assert!(dom_one.contains("&one {p: 1} # line of one\n"), "{dom_one}");
     for filter in [
         ".a[1:] as $s | .a[1] = 99 | $s | .[0]",
+        ".a[1:] as $s | .b = 1 | $s | .[0]",
         ".a[1:] as $s | {\"b\": 1} | $s | .[0]",
         ".a[1:] as $s | (.a[1] = 99 | .b = 1) | $s | .[0]",
         ".a as $s | .a[1] = 99 | $s[1:] | .[0]",
@@ -501,6 +529,75 @@ fn bound_slice_yaml_output_after_write_preserves_presentation_9008() -> Result<(
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
             (dom_one.as_str(), "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Bound slices and sequences on aliased documents preserve both #1351 alias write propagation and
+/// post-write live document metadata (`line`, `line_comment`, rebound slices) alongside pre-write
+/// `$s` metadata (#9008).
+#[test]
+fn bound_slice_keeps_alias_propagation_and_live_post_write_metadata_9008() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            ALIAS_PROP,
+            ".a[1:] as $s | .a[1].p = 9 | [.b.p, .x.p, ($s | length)]",
+            "[9,9,2]\n",
+        ),
+        (
+            ALIAS_PROP,
+            "[.a[0], .a[2]] as $s | .x.p = 9 | [.b.p, .a[1].p, ($s | length)]",
+            "[9,9,2]\n",
+        ),
+        (
+            ALIAS_PROP,
+            ".a[1:] as $s | .b.p = 9 | [.a[1].p, .x.p, ($s | length)]",
+            "[9,9,2]\n",
+        ),
+        // #8717 snapshots bound `$s[0]` at bind time while `.a[1]` and `.x` receive #1351 alias
+        // write propagation.
+        (
+            ALIAS_PROP,
+            ".a[1:] as $s | .b.p = 9 | [$s[0], .a[1], .x]",
+            "[{\"p\":1,\"q\":2},{\"p\":9,\"q\":2},{\"p\":9,\"q\":2}]\n",
+        ),
+        (
+            ALIAS_PROP_BLOCK,
+            ".b as $s | .x.p = 9 | [($s | line), .b.p, .a[1].p]",
+            "[8,9,9]\n",
+        ),
+        (
+            ALIAS_LIVE_META,
+            ".a[1:] as $s | .b.k = 99 | [(.b.m|line),(.b.m|line_comment),(.b.k|line),(.b.k|line_comment),($s[0]|line)]",
+            "[10,\"lm\",9,\"lk\",4]\n",
+        ),
+        (
+            ALIAS_LIVE_META,
+            ".b as $s | .b.k = 99 | [(.b.m|line),(.b.m|line_comment),(.b.k|line),(.b.k|line_comment),($s|line)]",
+            "[10,\"lm\",9,\"lk\",9]\n",
+        ),
+        (
+            ALIAS_LIVE_META,
+            ".a[1:3] as $s | .b.k = 99 | .a[2:4] as $s | $s | .[] | [., line, path]",
+            "[30,5,[\"a\",0]]\n[40,6,[\"a\",1]]\n",
+        ),
+        (
+            ALIAS_LIVE_META,
+            ".a[1:] as $s | .b.k = 99 | .a[2:4] as $t | [$s[0] | [., line], $t[0] | [., line]]",
+            "[[20,4],[30,5]]\n",
+        ),
+        (
+            ALIAS_LIVE_META,
+            ".a[1:] as $s | .a[1] = 99 | ($s[0], .a[1]) | [., line, path]",
+            "[20,4,[\"a\",0]]\n[99,4,[\"a\",1]]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
             "{filter}"
         );
     }
