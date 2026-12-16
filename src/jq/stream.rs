@@ -1110,15 +1110,8 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
 ) -> core::fmt::Result {
     assert_value_tree_depth(depth);
     match value {
-        OwnedValue::SpelledScalar(kind, _) => stream_owned_value_yaml_at_depth(
-            &kind.canonical(),
-            out,
-            indent,
-            indent_spaces,
-            unit,
-            sort_keys,
-            depth,
-        ),
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all).
+        OwnedValue::SpelledScalar(_, text) => out.write_str(text),
         OwnedValue::Null => out.write_str("null"),
         OwnedValue::Bool(true) => out.write_str("true"),
         OwnedValue::Bool(false) => out.write_str("false"),

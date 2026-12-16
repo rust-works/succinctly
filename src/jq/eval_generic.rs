@@ -872,7 +872,7 @@ fn to_owned_checked_at_depth<S: EvalSemantics, V: DocumentValue>(
         child_tail_gap_ok(last_elem.as_ref(), b']')?;
         Ok(OwnedValue::array_from(items))
     } else if value.is_null() {
-        Ok(OwnedValue::Null)
+        Ok(document_null_to_owned::<S, V>(value))
     } else if let Some(b) = value.as_bool() {
         Ok(OwnedValue::Bool(b))
     } else if let Some(i) = value.bridge_computed_int() {
@@ -1185,7 +1185,11 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
 ) -> Result<OwnedValue, EvalError> {
     // Check scalars in order of specificity.
     if value.is_null() {
-        Ok(OwnedValue::Null)
+        Ok(if keep {
+            document_null_to_owned::<S, V>(value)
+        } else {
+            OwnedValue::Null
+        })
     } else if let Some(b) = value.as_bool() {
         Ok(OwnedValue::Bool(b))
     } else if let Some(i) = value.bridge_computed_int() {
@@ -1257,6 +1261,17 @@ fn scalar_to_owned<S: EvalSemantics, V: DocumentValue>(
         // A genuinely unknown type: no format implements one today, so this
         // is exhaustiveness rather than a live path.
         Ok(OwnedValue::Null)
+    }
+}
+
+/// A document null as an owned value: yq mode keeps a spelling other than `null` (ADR-0028,
+/// #2802), jq mode and every other format read a plain `Null`.
+fn document_null_to_owned<S: EvalSemantics, V: DocumentValue>(value: &V) -> OwnedValue {
+    match value.null_spelling() {
+        Some(spelling) if S::TAG == EvalTag::Yq => {
+            OwnedValue::SpelledScalar(super::value::ScalarKind::Null, spelling.into())
+        }
+        _ => OwnedValue::Null,
     }
 }
 
@@ -5785,6 +5800,7 @@ fn source_spelling<C: DocumentCursor>(
         value,
         OwnedValue::Null
             | OwnedValue::Bool(_)
+            | OwnedValue::SpelledScalar(..)
             | OwnedValue::Int(_)
             | OwnedValue::NumberLiteral(..)
             | OwnedValue::Float(_)
@@ -5800,6 +5816,8 @@ fn source_spelling<C: DocumentCursor>(
     };
     let canonical = match value {
         OwnedValue::Null => source == "null",
+        // Built only for a spelling that is not the canonical one.
+        OwnedValue::SpelledScalar(..) => false,
         OwnedValue::Bool(b) => source == if *b { "true" } else { "false" },
         OwnedValue::Int(n) => {
             // A plain decimal with no sign or leading zero reads back as itself.

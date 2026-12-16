@@ -30425,6 +30425,7 @@ pub(crate) fn arith_combine<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = (left.into_canonical(), right.into_canonical());
     if S::TAG == EvalTag::Yq {
         if let Some(error) = yq_non_finite_operand_error(&left, &right) {
             return Err(error);
@@ -30872,6 +30873,7 @@ pub(crate) fn arith_add<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = (left.into_canonical(), right.into_canonical());
     match (left, right) {
         // String concatenation
         (OwnedValue::String(mut a), OwnedValue::String(b)) => {
@@ -31033,6 +31035,7 @@ fn arith_sub<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = (left.into_canonical(), right.into_canonical());
     match (left, right) {
         // null - x = x -- yq only (#1198, live-verified against yq v4.53.3
         // for every type: `null - 7`/`null - "a"`/`null - []`/`null - {}`
@@ -31252,6 +31255,7 @@ pub(super) fn arith_mul<S: EvalSemantics>(
     right: OwnedValue,
     flags: MergeFlags,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = (left.into_canonical(), right.into_canonical());
     match (left, right) {
         // Object recursive merge (yq's `*`/`*=` merge operator; also jq's
         // plain object multiply, which has always done the same thing).
@@ -31755,6 +31759,7 @@ fn arith_div<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = (left.into_canonical(), right.into_canonical());
     // `number_repr()` (#1199) peeks the computable value through a
     // reference, leaving `left`/`right` themselves owned and un-collapsed
     // for the rest of the function -- both `divisor_is_zero` (reached from
@@ -31819,6 +31824,7 @@ fn arith_mod<S: EvalSemantics>(
     left: OwnedValue,
     right: OwnedValue,
 ) -> Result<OwnedValue, EvalError> {
+    let (left, right) = (left.into_canonical(), right.into_canonical());
     // Same `number_repr()` peek as `arith_div` (#1199): `left`/`right`
     // stay owned and un-collapsed for both `divisor_is_zero`/`mod_floats`
     // (reached from inside an otherwise-successful numeric arm) and the
@@ -31951,6 +31957,9 @@ pub(crate) fn apply_compare_op<S: EvalSemantics>(
     left: &OwnedValue,
     right: &OwnedValue,
 ) -> bool {
+    // ADR-0028: yq compares a spelled null as a null.
+    let (left, right) = (left.canonical(), right.canonical());
+    let (left, right): (&OwnedValue, &OwnedValue) = (&left, &right);
     // #2483: yq mode only -- see `yq_null_ordering_is_false`.
     if let Some(result) = yq_null_ordering_is_false::<S>(op, left, right) {
         return result;
@@ -32072,6 +32081,9 @@ pub(crate) fn yq_ordering_refusal<S: EvalSemantics>(
     {
         return None;
     }
+    // ADR-0028: yq compares a spelled null as a null.
+    let (left, right) = (left.canonical(), right.canonical());
+    let (left, right): (&OwnedValue, &OwnedValue) = (&left, &right);
     let is_container = |v: &OwnedValue| matches!(v, OwnedValue::Array(_) | OwnedValue::Object(_));
     match left {
         OwnedValue::Array(_) => {
@@ -39814,7 +39826,8 @@ pub(crate) fn owned_to_string<S: EvalSemantics>(value: &OwnedValue) -> String {
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(true) => "true".to_string(),
         OwnedValue::Bool(false) => "false".to_string(),
-        OwnedValue::SpelledScalar(kind, _) => owned_to_string::<S>(&kind.canonical()),
+        // ADR-0028: built by yq mode alone, which prints the document's own text.
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
             numeric_display_string::<S>(value)
         }
@@ -40118,7 +40131,7 @@ fn stringify_for_format<S: EvalSemantics>(value: &OwnedValue) -> Option<String> 
             }
         }
         OwnedValue::Null => "null".to_string(),
-        OwnedValue::SpelledScalar(kind, _) => return stringify_for_format::<S>(&kind.canonical()),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Array(_) | OwnedValue::Object(_) if S::TAG != EvalTag::Yq => {
             owned_value_to_json::<S>(value)
         }
@@ -42954,7 +42967,7 @@ fn props_escape(text: &str, is_key: bool) -> String {
 /// string (a keyed value does, a top-level scalar does not).
 pub(super) fn props_value_to_string(value: &OwnedValue, escape: bool) -> String {
     match value {
-        OwnedValue::SpelledScalar(kind, _) => props_value_to_string(&kind.canonical(), escape),
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(true) => "true".to_string(),
         OwnedValue::Bool(false) => "false".to_string(),

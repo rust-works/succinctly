@@ -12583,6 +12583,29 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentValue for YamlValue<'a, W> {
     type Fields = YamlFields<'a, W>;
     type Elements = YamlElements<'a, W>;
 
+    fn null_spelling(&self) -> Option<&'static str> {
+        match self {
+            YamlValue::Null => Some(""),
+            YamlValue::String(
+                s @ YamlString::Unquoted {
+                    json_sourced: false,
+                    ..
+                },
+            ) => match &*s.as_str().ok()? {
+                "" => Some(""),
+                "~" => Some("~"),
+                "Null" => Some("Null"),
+                "NULL" => Some("NULL"),
+                _ => None,
+            },
+            // See `is_null`'s `Alias` arm below.
+            YamlValue::Alias { target, .. } => {
+                target.and_then(|t| t.resolve_alias_chain()?.null_spelling())
+            }
+            _ => None,
+        }
+    }
+
     fn is_null(&self) -> bool {
         match self {
             YamlValue::Null => true,

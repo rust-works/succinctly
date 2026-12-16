@@ -8393,6 +8393,11 @@ fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
     core_tag_of(a) == core_tag_of(b)
         && match (a, b) {
             (OwnedValue::Null, OwnedValue::Null) => true,
+            // ADR-0028: a plain null is what a route that rebuilds a spelled one answers, so
+            // the node is unchanged; two spellings are the same only when their text is.
+            (OwnedValue::Null, OwnedValue::SpelledScalar(..))
+            | (OwnedValue::SpelledScalar(..), OwnedValue::Null) => true,
+            (OwnedValue::SpelledScalar(_, x), OwnedValue::SpelledScalar(_, y)) => x == y,
             (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
             (OwnedValue::String(x), OwnedValue::String(y)) => x == y,
             (
@@ -16289,7 +16294,7 @@ fn anchor_or_alias_name(s: &str, kind: &str) -> Result<Option<String>, EvalError
 /// a quoted style (`a: !!int "5"`, #747) keeps rendering as it does today.
 fn plain_scalar_text(value: &OwnedValue) -> Option<String> {
     match value {
-        OwnedValue::SpelledScalar(kind, _) => plain_scalar_text(&kind.canonical()),
+        OwnedValue::SpelledScalar(_, text) => Some(text.to_string()),
         OwnedValue::Null => Some("null".to_string()),
         OwnedValue::Bool(b) => Some(b.to_string()),
         OwnedValue::Int(n) => Some(n.to_string()),
@@ -26349,15 +26354,8 @@ fn emit_yaml_value_at_depth(
         }
     }
     match value {
-        OwnedValue::SpelledScalar(kind, _) => emit_yaml_value_at_depth(
-            &kind.canonical(),
-            comments,
-            config,
-            indent,
-            in_flow,
-            depth,
-            owner_indent,
-        ),
+        // ADR-0028: the document's own spelling (`~`, `Null`, nothing at all).
+        OwnedValue::SpelledScalar(_, text) => text.to_string(),
         OwnedValue::Null => "null".to_string(),
         OwnedValue::Bool(b) => b.to_string(),
         OwnedValue::Int(n) => n.to_string(),
@@ -27493,6 +27491,9 @@ fn emit_tagged_scalar(
 fn spelling_names_value(spelling: &str, value: &OwnedValue) -> bool {
     match (resolve_plain_sourced(spelling, false), value) {
         (ResolvedScalar::Null, OwnedValue::Null) => true,
+        // ADR-0028: a spelled null names the spelling only while it is its own; another one
+        // (`.b = .a`) prints the value's text.
+        (ResolvedScalar::Null, OwnedValue::SpelledScalar(_, text)) => spelling == &**text,
         (ResolvedScalar::Bool(a), OwnedValue::Bool(b)) => a == *b,
         // A spelled integer is a literal (#2802); a bare `Int` is a computed one, which yq
         // prints canonically wherever it lands (`.a = (.f + 0)` over `a: 0x1f` is `a: 31`).

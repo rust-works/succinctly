@@ -5430,6 +5430,16 @@ impl OwnedValue {
         }
     }
 
+    /// [`canonical`](Self::canonical) by value, for an operator that computes with its operands
+    /// and so never needs the text.
+    #[inline]
+    pub(crate) fn into_canonical(self) -> Self {
+        match self {
+            Self::SpelledScalar(kind, _) => kind.canonical(),
+            other => other,
+        }
+    }
+
     /// Create a null value.
     pub fn null() -> Self {
         Self::Null
