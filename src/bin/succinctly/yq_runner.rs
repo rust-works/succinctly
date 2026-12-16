@@ -13428,6 +13428,14 @@ enum ResolvedRhs {
     },
 }
 
+/// What a plain `=` puts at its targets, for the unbinder's alias groups (#9009).
+enum Rebound {
+    /// A node the value builds: no alias.
+    Built,
+    /// The node at this position of the document.
+    Read(Vec<MetaPathStep>),
+}
+
 /// Outcome of resolving a bare variable or variable-rooted navigation (`$v`, `$d.b`, `$d.a[$i]`).
 enum VarNav {
     Absent,
@@ -13476,12 +13484,15 @@ impl<'e> UnbindState<'_, 'e> {
         })
     }
 
-    fn touches_alias_group(&self, written: &[MetaPathStep]) -> bool {
+    /// Whether `written` overlaps an anchor or an alias of the document; with `rebinds`, a write
+    /// of exactly one alias position is not counted: it replaces the alias node itself, which
+    /// reaches no other position (#9009).
+    fn touches_alias_group(&self, written: &[MetaPathStep], rebinds: bool) -> bool {
         self.alias_groups.iter().any(|(anchor, aliases)| {
             meta_paths_overlap(written, anchor)
-                || aliases
-                    .iter()
-                    .any(|alias| meta_paths_overlap(written, alias))
+                || aliases.iter().any(|alias| {
+                    !(rebinds && alias.as_slice() == written) && meta_paths_overlap(written, alias)
+                })
         })
     }
 
@@ -13489,10 +13500,56 @@ impl<'e> UnbindState<'_, 'e> {
     /// alias-group peers or `<<` merge targets, so any mutation on a merge-key document or
     /// overlapping an alias-group member bails out cleanly (#8742).
     fn ensure_can_mutate(&self, targets: &[Vec<MetaPathStep>]) -> Option<()> {
+        self.ensure_can_write(targets, false)
+    }
+
+    /// What the filter's first write, a plain `=` of `value_expr` (resolved to `rhs`), puts at
+    /// its targets, where the unbinder can tell it as the evaluator does (#9009): a closed
+    /// literal, or a static read (`.b`, `$x` bound to a node), which `alias_identity` also reads at
+    /// that position. `None` for anything else, and after an earlier write, where the evaluator
+    /// leaves a variable's alias link as it was.
+    fn rebound_of(&self, value_expr: &Expr, rhs: &Expr) -> Option<Rebound> {
+        if !self.mutated_paths.is_empty() {
+            return None;
+        }
+        let value = strip_parens(value_expr);
+        if is_closed_literal(value) {
+            return Some(Rebound::Built);
+        }
+        let reads = static_nav_steps(value).is_some() || matches!(value, Expr::Var(_));
+        reads
+            .then(|| static_nav_steps(rhs))
+            .flatten()
+            .map(|steps| Rebound::Read(meta_path_of(&steps)))
+    }
+
+    /// After a plain `=` that put `rebound` at `targets`, as `alias_identity::sever_rebound` does:
+    /// an alias target is detached, and a target that took an alias node joins its anchor's
+    /// group (#9009).
+    fn rebind_targets(&mut self, targets: &[Vec<MetaPathStep>], rebound: &Rebound) {
+        let joins = match rebound {
+            Rebound::Read(source) => self
+                .alias_groups
+                .iter()
+                .position(|(_, aliases)| aliases.contains(source)),
+            Rebound::Built => None,
+        };
+        for (_, aliases) in &mut self.alias_groups {
+            aliases.retain(|alias| !targets.contains(alias));
+        }
+        if let Some(group) = joins {
+            let (anchor, aliases) = &mut self.alias_groups[group];
+            aliases.extend(targets.iter().filter(|t| *t != anchor).cloned());
+        }
+    }
+
+    /// [`Self::ensure_can_mutate`] for a write that may replace an alias position whole: one whose
+    /// [`Rebound`] is known (`rebinds`).
+    fn ensure_can_write(&self, targets: &[Vec<MetaPathStep>], rebinds: bool) -> Option<()> {
         if self.bail_on_mutation
             || targets
                 .iter()
-                .any(|written| self.touches_alias_group(written))
+                .any(|written| self.touches_alias_group(written, rebinds))
         {
             return None;
         }
@@ -13994,7 +14051,11 @@ impl<'e> UnbindState<'_, 'e> {
                 Some(())
             }
             ResolvedRhs::Expr(rhs_expr) => {
-                self.ensure_can_mutate(&target_meta_paths)?;
+                let rebound = compound_op
+                    .is_none()
+                    .then(|| self.rebound_of(value_expr, &rhs_expr))
+                    .flatten();
+                self.ensure_can_write(&target_meta_paths, rebound.is_some())?;
                 let stage_expr = match compound_op {
                     None => Expr::Assign {
                         path: Box::new(resolved_path),
@@ -14009,6 +14070,9 @@ impl<'e> UnbindState<'_, 'e> {
                 self.advance_stage(&stage_expr, compound_op, &target_meta_paths)?;
                 if compound_op.is_none() {
                     self.advance_int_keys_for_set(&target_meta_paths);
+                }
+                if let Some(rebound) = &rebound {
+                    self.rebind_targets(&target_meta_paths, rebound);
                 }
                 for target in &target_meta_paths {
                     self.note_mutation(target);
