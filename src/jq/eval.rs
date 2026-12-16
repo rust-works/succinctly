@@ -58876,6 +58876,34 @@ fn apply_slice_body_stage<S: EvalSemantics>(
             }
             Ok(values.iter().any(OwnedValue::is_truthy))
         }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let (values, escape) = {
+                let _iso = alias_identity::isolate_subexpr::<S>();
+                eval_owned_multi_keep_partial::<S>(cond, &state.val)
+            };
+            if let Some(esc) = escape {
+                return match esc {
+                    EvalEscape::Error(ref e) if suppresses(e, optional) => Ok(false),
+                    other => Err(other),
+                };
+            }
+            let mut any_kept = false;
+            for v in values {
+                let branch = if v.is_truthy() {
+                    then_branch
+                } else {
+                    else_branch
+                };
+                if apply_slice_body_stage::<S>(doc, slice_steps, state, branch, optional)? {
+                    any_kept = true;
+                }
+            }
+            Ok(any_kept)
+        }
         Expr::Comma(branches) => {
             let mut any_kept = false;
             for branch in branches {

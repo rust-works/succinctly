@@ -749,5 +749,24 @@ fn test_slice_alias_review_regressions_8139() -> Result<()> {
             &[],
             "x: &x {a: 1, z: 3}\ns: [*x]\nt: *x\n",
         ),
+        (
+            ".s[0:1][0] |= ((.z = 3), (select(false) | .a = 9))",
+            D1,
+            &[],
+            "x: &x {a: 1, z: 3}\ns: [*x]\nt: *x\n",
+        ),
+        (".s[0:1][0] |= (select(false), select(false))", D1, &[], D1),
+        (
+            ".s[0:1][0] |= ((select(false) | .a = 9), (.z = 3), (.w = 4))",
+            D1,
+            &[],
+            "x: &x {a: 1, z: 3, w: 4}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0] |= ((select(true) | .a = 9), (.z = 3))",
+            D1,
+            &[],
+            "x: &x {a: 9, z: 3}\ns: [*x]\nt: *x\n",
+        ),
     ])
 }
