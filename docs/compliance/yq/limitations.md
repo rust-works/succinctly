@@ -8917,8 +8917,9 @@ These rows differ:
   These are `-i`, with and without `--eval-all`; `--split-exp`; `--doc`; and, without `--eval-all`, a `del()` of the root spelled with parentheses or a pipe (`del((.))`, `del(.|.)`).
   `-e` under an `-o=<format>` encoder reads it, and counts it as no match, as yq does ([#8177](https://github.com/rust-works/succinctly/issues/8177)).
   So `ea -i 'del(.)'` over three files and an empty fourth writes the first two to the first file, where yq writes three, and over one file and an empty one empties it, where yq keeps it.
-  `ea -i` with an empty first XML file stops with `YAML parse error: empty input`, and so does one whose first file is a comment that is not YAML text (`<!-- a: b: c -->`), where yq writes the results into it.
-  An empty first YAML file is written to, as yq writes it ([#8177](https://github.com/rust-works/succinctly/issues/8177)), with the presentation `--eval-all` keeps (comments and styles can differ).
+  `ea -i` with an empty first XML, TOML, properties, CSV or INI file stops with `YAML parse error: empty input`, where yq writes the results into it.
+  It also stops with a YAML parse error over a first file of those formats that may hold a comment (`#`, `;` or `<!--`) and is not also YAML text, rather than drop the comment (#4380).
+  Otherwise `ea -i` writes the first file as yq does, an empty YAML one included ([#8177](https://github.com/rust-works/succinctly/issues/8177)), with the presentation `--eval-all` keeps (comments and styles can differ).
   `-i` without `--eval-all` leaves an empty file among several as it was, where yq writes every result into the first file, and `--split-exp` names no file after it.
   Reading the `null` there would write files yq does not write: a comment-only file's comment is lost (yq writes `# c` above `a: 1` for `.a = 1`), `-o=xml` writes nothing for it where yq writes `null`, and `--split-exp '.a // "n"'` writes an empty line where yq writes `a: null`.
 - **The `null` of an empty, blank or comment-only file** ([#8162](https://github.com/rust-works/succinctly/issues/8162)) is not yq's node everywhere.

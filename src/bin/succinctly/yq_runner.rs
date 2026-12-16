@@ -1307,6 +1307,22 @@ fn refuse_yaml_complex_keys_for_inplace(
     })
 }
 
+/// Whether `raw`, the text of a transcoded input, holds what may be a comment in its format. A
+/// comment marker inside a string counts too.
+fn may_hold_comment(input: TranscodedInput, raw: &[u8]) -> bool {
+    let holds = |markers: &[u8]| raw.iter().any(|b| markers.contains(b));
+    match input {
+        TranscodedInput::Xml => raw.windows(4).any(|w| w == b"<!--"),
+        TranscodedInput::Toml => holds(b"#"),
+        TranscodedInput::Props => holds(b"#!"),
+        TranscodedInput::Ini => holds(b"#;"),
+        TranscodedInput::Base64
+        | TranscodedInput::Uri
+        | TranscodedInput::Csv
+        | TranscodedInput::Tsv => false,
+    }
+}
+
 /// Marker for [`refuse_yaml_complex_keys_for_inplace`]'s own error, so it can
 /// tell its refusal from a parse or nesting-depth error the walk also raises.
 #[derive(Debug)]
@@ -31193,9 +31209,21 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             original = glued;
                         }
                     }
-                    // #8177: an empty YAML first file holds no key to lose, and the walk refuses
-                    // it as empty input, where yq writes the run's results into it.
-                    if !(original.is_empty() && format == InputFormat::Yaml) {
+                    // #8177: two first files the walk would refuse, where yq writes the run's
+                    // results into them: an empty YAML one, and a transcoded one (TOML, XML, ...,
+                    // which reads as `Yaml` here too), whose text is not YAML and holds no complex
+                    // key. A transcoded file with no document, or that may hold a comment
+                    // `--eval-all` would drop (#4380), keeps the walk.
+                    let skip_walk = match transcoded_input() {
+                        Some(input) => {
+                            !may_hold_comment(input, &original)
+                                && input_sources
+                                    .first()
+                                    .is_some_and(|source| source.4 == 0 && !source.0.is_empty())
+                        }
+                        None => original.is_empty() && format == InputFormat::Yaml,
+                    };
+                    if !skip_walk {
                         refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
                     }
                 }
