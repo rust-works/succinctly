@@ -676,3 +676,209 @@ fn data_dependent_and_classified_comma_origins_2427() -> Result<()> {
         ],
     )
 }
+
+/// Fixtures for the `Partial + Halt` per-result-origin rows below (#8940, #2427).
+const PARTIAL_HALT_FILES: &[(&str, &str)] = &[
+    ("x1", "x: 1\n"),
+    ("m3", "a: 1\nb: x\n---\na: 5\nb: y\n---\na: 7\nb: z\n"),
+    (
+        "mlb",
+        "a: 1\nl:\n  - 1\n---\na: 5\nl: []\n---\na: 7\nl:\n  - 3\n",
+    ),
+    (
+        "mlb2",
+        "a: 1\nl:\n  - 1\n---\na: 5\nl:\n  - 2\n---\na: 7\nl:\n  - 3\n",
+    ),
+];
+
+/// `Partial + Halt` on the M2, DOM, and `--eval-all` per-result-origin routes (#8940, #2427).
+///
+/// `halt` and `halt_error` are `--jq-extensions` (yq v4.53.3 rejects them at lex time), so each
+/// row pins that the partial prefix emitted before the halt carries the exact `---` separators
+/// captured from yq v4.53.3 for the corresponding non-halting filter, stops evaluating later
+/// documents and files, and exits with the halt's code.
+#[rustfmt::skip]
+const PARTIAL_HALT_ROWS: &[OriginRow] = &[
+    // M2 route (`(.l | map(.)), (.a | select(...))` is M2-streamable and per-result-origin):
+    // doc 1 empty `map(.)` keeps doc 1 (`---` before `[]`), non-empty `map(.)` is fresh (no `---`).
+    (
+        &["mlb"],
+        &["--jq-extensions"],
+        "(.l | map(.)), (.a | select(if . == 5 then halt_error(3) else true end))",
+        "- 1\n1\n---\n[]\n",
+        3,
+    ),
+    (
+        &["mlb"],
+        &["--jq-extensions"],
+        "(.l | map(.)), (.a | select(if . == 5 then halt else true end))",
+        "- 1\n1\n---\n[]\n",
+        0,
+    ),
+    (
+        &["mlb2"],
+        &["--jq-extensions"],
+        "(.l | map(.)), (.a | select(if . == 5 then halt_error(3) else true end))",
+        "- 1\n1\n- 2\n",
+        3,
+    ),
+    (
+        &["mlb2", "mlb"],
+        &["--jq-extensions"],
+        "(.l | map(.)), (.a | select(if (file_index == 1) and (. == 5) then halt_error(3) else true end))",
+        "- 1\n1\n- 2\n---\n5\n---\n- 3\n---\n7\n---\n- 1\n---\n1\n---\n[]\n",
+        3,
+    ),
+    (
+        &["mlb2"],
+        &["--jq-extensions"],
+        "(.l | map(.)), (.l | map(select(if . == 2 then halt_error(3) else true end)))",
+        "- 1\n- 1\n- 2\n",
+        3,
+    ),
+    // DOM route: `-P` forces the same M2 filters onto DOM; literals/`if` take DOM directly
+    // (both `generic_results_with_origins` and `dom_branch_origins` + `Partial` inside a branch).
+    (
+        &["mlb"],
+        &["--jq-extensions", "-P"],
+        "(.l | map(.)), (.a | select(if . == 5 then halt_error(3) else true end))",
+        "- 1\n1\n---\n[]\n",
+        3,
+    ),
+    (
+        &["mlb2"],
+        &["--jq-extensions", "-P"],
+        "(.l | map(.)), (.a | select(if . == 5 then halt_error(3) else true end))",
+        "- 1\n1\n- 2\n",
+        3,
+    ),
+    (
+        &["mlb2", "mlb"],
+        &["--jq-extensions", "-P"],
+        "(.l | map(.)), (.a | select(if (file_index == 1) and (. == 5) then halt_error(3) else true end))",
+        "- 1\n1\n- 2\n---\n5\n---\n- 3\n---\n7\n---\n- 1\n---\n1\n---\n[]\n",
+        3,
+    ),
+    (
+        &["m3"],
+        &["--jq-extensions"],
+        ".a, \"x\", if .a == 5 then halt_error(3) else empty end",
+        "1\nx\n---\n5\n---\nx\n",
+        3,
+    ),
+    (
+        &["m3"],
+        &["--jq-extensions"],
+        ".a, \"x\", if .a == 5 then halt else empty end",
+        "1\nx\n---\n5\n---\nx\n",
+        0,
+    ),
+    (
+        &["x1", "m3"],
+        &["--jq-extensions"],
+        ".a, \"x\", if .a == 5 then halt_error(3) else empty end",
+        "null\nx\n---\n1\nx\n---\n5\n---\nx\n",
+        3,
+    ),
+    (
+        &["x1", "m3"],
+        &["--jq-extensions", "-0"],
+        ".a, \"x\", if .a == 5 then halt_error(3) else empty end",
+        "null\0x\0---\n1\0x\0---\n5\0---\nx\0",
+        3,
+    ),
+    (
+        &["m3"],
+        &["--jq-extensions"],
+        ".a, \"x\", (.[] | select(if . == \"y\" then halt_error(3) else true end))",
+        "1\nx\n1\nx\n---\n5\n---\nx\n---\n5\n",
+        3,
+    ),
+    (
+        &["mlb2"],
+        &["--jq-extensions"],
+        ".a, (.l | map(select(if . == 2 then halt_error(3) else true end)))",
+        "1\n- 1\n---\n5\n",
+        3,
+    ),
+    // `--eval-all` route: `Partial(prefix, Halt)` preserves per-result origins across multi-doc
+    // and multi-file streams, keeping consecutive same-origin results unseparated.
+    (
+        &["m3"],
+        &["ea", "--jq-extensions"],
+        "(.a, .b) | if . == \"y\" then halt_error(3) else . end",
+        "1\n---\n5\n---\n7\n---\nx\n",
+        3,
+    ),
+    (
+        &["m3"],
+        &["ea", "--jq-extensions"],
+        "(.a, \"x\") | if . == 7 then halt else . end",
+        "1\n---\n5\n",
+        0,
+    ),
+    (
+        &["m3"],
+        &["ea", "--jq-extensions"],
+        "(\"x\", .a) | if . == 7 then halt_error(3) else . end",
+        "x\nx\nx\n1\n---\n5\n",
+        3,
+    ),
+    (
+        &["x1", "m3"],
+        &["ea", "--jq-extensions"],
+        "(\"x\", .a) | if . == 7 then halt_error(3) else . end",
+        "x\nx\nx\nx\nnull\n---\n1\n---\n5\n",
+        3,
+    ),
+    (
+        &["x1", "m3"],
+        &["ea", "--jq-extensions"],
+        "(.a, .b) | if . == \"y\" then halt_error(3) else . end",
+        "null\n---\n1\n---\n5\n---\n7\n---\nnull\n---\nx\n",
+        3,
+    ),
+    (
+        &["x1", "m3"],
+        &["ea", "--jq-extensions", "-0"],
+        "(.a, .b) | if . == \"y\" then halt_error(3) else . end",
+        "null\0---\n1\0---\n5\0---\n7\0---\nnull\0---\nx\0",
+        3,
+    ),
+    (
+        &["m3"],
+        &["ea", "--jq-extensions"],
+        "(.a + 1) | if . == 8 then halt_error(3) else . end",
+        "2\n2\n2\n---\n6\n6\n6\n",
+        3,
+    ),
+];
+
+#[test]
+fn partial_halt_separates_each_result_by_its_own_origin_8940() -> Result<()> {
+    let fixtures: Vec<(&str, NamedTempFile)> = PARTIAL_HALT_FILES
+        .iter()
+        .map(|(name, body)| {
+            let mut file = tempfile::Builder::new().suffix(".yaml").tempfile()?;
+            write!(file, "{body}")?;
+            Ok((*name, file))
+        })
+        .collect::<Result<_>>()?;
+    let path = |name: &str| {
+        fixtures
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, file)| file.path())
+            .expect("fixture")
+    };
+    for (names, flags, filter, expected, code) in PARTIAL_HALT_ROWS {
+        let paths: Vec<&std::path::Path> = names.iter().map(|name| path(name)).collect();
+        let (stdout, stderr, status) = run_yq_files(filter, &paths, flags)?;
+        assert_eq!(
+            (stdout.as_str(), status),
+            (*expected, *code),
+            "{names:?} {flags:?} {filter}: {stderr}"
+        );
+    }
+    Ok(())
+}

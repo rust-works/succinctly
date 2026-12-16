@@ -39462,7 +39462,12 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
         Flow::Exhausted | Flow::Stopped { pending: None } => {
             return match items_to_generic_result::<_, S>(items) {
                 Ok(result) => result,
-                Err((prefix, control)) => partial_generic(prefix, control),
+                Err((prefix, control)) => {
+                    if let Some(origins) = origins.as_deref_mut() {
+                        origins.truncate(prefix.len());
+                    }
+                    partial_generic(prefix, control)
+                }
             };
         }
         Flow::Stopped {
@@ -39474,7 +39479,12 @@ pub(crate) fn eval_yq_documents_together<S: EvalSemantics, C: DocumentCursor>(
     for item in items {
         match generic_item_into_owned::<_, S>(item) {
             Ok(v) => owned.push(v),
-            Err(failure) => return partial_generic(owned, failure),
+            Err(failure) => {
+                if let Some(origins) = origins.as_deref_mut() {
+                    origins.truncate(owned.len());
+                }
+                return partial_generic(owned, failure);
+            }
         }
     }
     partial_generic(owned, control)
