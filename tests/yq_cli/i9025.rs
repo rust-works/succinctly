@@ -34,6 +34,29 @@ const ROWS: &[(&str, &str, &str)] = &[
     ("[.c + .s]", "- !!str 5a # c\n", "[\"5a\"]"),
 ];
 
+/// A core tag that names no type of the result is the result's too, except `!!timestamp`, which a
+/// duration moves.
+#[test]
+fn test_9025_other_core_tags_take_the_result_type() -> Result<()> {
+    let doc = "bin: !!binary aGVsbG8=\nmg: !!merge x\nst: !!set x\nts: !!timestamp 2020-01-01T00:00:00Z\n";
+    for (filter, want, json) in [
+        ("[.bin + \"x\"]", "- !!str aGVsbG8=x\n", "[\"aGVsbG8=x\"]"),
+        ("[.mg + \"y\"]", "- !!str xy\n", "[\"xy\"]"),
+        ("[.st + \"a\"]", "- !!str xa\n", "[\"xa\"]"),
+        (
+            "[.ts + \"1h\"]",
+            "- !!timestamp 2020-01-01T01:00:00Z\n",
+            "[\"2020-01-01T01:00:00Z\"]",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(out, want, "{filter}");
+        assert_eq!(read_back(&out)?, json, "{filter}: read-back");
+    }
+    Ok(())
+}
+
 /// Read `yaml` back as JSON, as the check that what was printed is the value computed.
 fn read_back(yaml: &str) -> Result<String> {
     let (out, code) = run_yq_stdin(".", yaml, &["-o=json", "-I0"])?;

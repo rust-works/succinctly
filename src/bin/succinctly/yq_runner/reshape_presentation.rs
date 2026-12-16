@@ -218,13 +218,10 @@ fn arithmetic_tag(
         };
     }
     match left_tag {
-        // A custom tag, and a core one that names no scalar type the result could have
-        // (`!!timestamp`), stay as they are.
-        Some(tag)
-            if is_custom_tag(tag) || !["!!int", "!!float", "!!str", "!!bool"].contains(&tag) =>
-        {
-            Some(tag.to_string())
-        }
+        // A custom tag stays, and so does `!!timestamp`, which a duration moves
+        // (`!!timestamp 2020-01-01T00:00:00Z + "1h"` is still one). Every other core tag is the
+        // result's type: `!!binary aGk= + "x"` and `!!merge x + "y"` are `!!str`.
+        Some(tag) if is_custom_tag(tag) || tag == "!!timestamp" => Some(tag.to_string()),
         Some(_) if *op == ArithOp::Div => Some("!!float".to_string()),
         Some(_) => Some(core_tag_of(result).to_string()),
         None => None,
