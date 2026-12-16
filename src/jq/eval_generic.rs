@@ -10582,8 +10582,14 @@ fn push_generic_document_validation_error<S: EvalSemantics, C: DocumentCursor>(
 /// only by [`push_generic_truthiness`] and [`retain_truthy_generic`]'s
 /// matching doc comments (#2665 item 3). `Err` for a token the index could
 /// not read (`tru`, `1.2.3`), which has no truthiness (#7449).
+///
+/// yq mode asks the node first (#8997, [`DocumentCursor::is_yq_truthy_node`]): an alias or a
+/// custom-tagged node is truthy to yq whatever it holds.
 #[inline]
-fn cursor_truthiness<C: DocumentCursor>(c: &C) -> Result<bool, EvalError> {
+fn cursor_truthiness<S: EvalSemantics, C: DocumentCursor>(c: &C) -> Result<bool, EvalError> {
+    if S::TAG == EvalTag::Yq && c.is_yq_truthy_node() {
+        return Ok(true);
+    }
     c.truthiness()
 }
 
@@ -10620,7 +10626,7 @@ fn for_each_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
             // same way it always has (see `StreamableValue::is_falsy`'s own
             // doc comment for the convention this parameter selects). A token
             // the index could not read raises (#7449).
-            push(push_or_control!(cursor_truthiness(&c)));
+            push(push_or_control!(cursor_truthiness::<S, _>(&c)));
         }
         GenericResult::Many(vs) => {
             for v in &vs {
@@ -10629,7 +10635,7 @@ fn for_each_generic_truthiness<V: DocumentValue, S: EvalSemantics>(
         }
         GenericResult::ManyCursor(cs) => {
             for c in &cs {
-                push(push_or_control!(cursor_truthiness(c)));
+                push(push_or_control!(cursor_truthiness::<S, _>(c)));
             }
         }
         // A lazy keys array, materialized or not, sorted or not, is
@@ -10759,7 +10765,7 @@ fn retain_truthy_generic<V: DocumentValue, S: EvalSemantics>(
             Ok(_) => GenericResult::None,
             Err(e) => GenericResult::Error(e),
         },
-        GenericResult::OneCursor(c) => match cursor_truthiness(&c) {
+        GenericResult::OneCursor(c) => match cursor_truthiness::<S, _>(&c) {
             Ok(true) => GenericResult::OneCursor(c),
             Ok(false) => GenericResult::None,
             Err(e) => GenericResult::Error(e),
@@ -10788,7 +10794,7 @@ fn retain_truthy_generic<V: DocumentValue, S: EvalSemantics>(
         GenericResult::ManyCursor(cs) => {
             let mut kept: Vec<V::Cursor> = Vec::new();
             for c in cs {
-                match cursor_truthiness(&c) {
+                match cursor_truthiness::<S, _>(&c) {
                     Ok(true) => kept.push(c),
                     Ok(false) => {}
                     // #7449: a token the index could not read raises. The kept
@@ -19387,7 +19393,7 @@ impl<C: DocumentCursor, S: EvalSemantics> DocNodes for CursorDocument<C, S> {
 
     fn truthy(&self, node: usize) -> Result<bool, EvalError> {
         let c = self.cursor(node)?;
-        if c.is_container() {
+        if c.is_container() || (S::TAG == EvalTag::Yq && c.is_yq_truthy_node()) {
             return Ok(true);
         }
         // What promoting it would read, decoded as promoting it decodes, without remembering it:
@@ -25370,7 +25376,7 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // `GenericResult::Error` -- see `partial_generic` above).
         Expr::Not => {
             let truthy = match cursor {
-                Some(c) => match cursor_truthiness(&c) {
+                Some(c) => match cursor_truthiness::<S, _>(&c) {
                     Ok(truthy) => truthy,
                     Err(e) => return GenericResult::Error(e),
                 },
@@ -27935,7 +27941,7 @@ fn recurse_cond_keeps_cursor<S: EvalSemantics, V: DocumentValue>(
     let mut unreadable: Option<EvalError> = None;
     let flow = eval_each_generic::<S, V>(cond, cursor.value(), false, Some(cursor), &mut |item| {
         verdicts += 1;
-        match pushed_item_truthiness(&item) {
+        match pushed_item_truthiness::<S, V>(&item) {
             Ok(truthy) => keep |= truthy,
             // #7449: a verdict on a token the index could not read raises.
             Err(e) => {
@@ -28476,10 +28482,10 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
         Expr::Literal(Literal::Null) => Some(false),
         // A token the index could not read has no verdict: the general route
         // raises it (#7449).
-        Expr::Identity => cursor_truthiness(cursor).ok(),
+        Expr::Identity => cursor_truthiness::<S, _>(cursor).ok(),
         Expr::Field(_) if S::TAG == EvalTag::Jq => {
             match resolve_direct_field_chain_jq::<V>(cond, DirectFieldTarget::Cursor(*cursor))? {
-                DirectFieldTarget::Cursor(tc) => cursor_truthiness(&tc).ok(),
+                DirectFieldTarget::Cursor(tc) => cursor_truthiness::<S, _>(&tc).ok(),
                 DirectFieldTarget::Null => Some(false),
             }
         }
@@ -28488,7 +28494,7 @@ fn direct_cond_verdict_with<S: EvalSemantics, V: DocumentValue>(
             _ if S::TAG == EvalTag::Jq => {
                 match resolve_direct_field_chain_jq::<V>(cond, DirectFieldTarget::Cursor(*cursor))?
                 {
-                    DirectFieldTarget::Cursor(tc) => cursor_truthiness(&tc).ok(),
+                    DirectFieldTarget::Cursor(tc) => cursor_truthiness::<S, _>(&tc).ok(),
                     DirectFieldTarget::Null => Some(false),
                 }
             }
@@ -34197,7 +34203,7 @@ fn step_yq_alternative_positioned<S: EvalSemantics, V: DocumentValue>(
         }
         let mut rights: Option<Vec<YqContextItem<V>>> = None;
         for mut left_item in lefts {
-            if generic_item_is_truthy::<V>(&left_item.to_generic_item()) {
+            if generic_item_is_truthy::<S, V>(&left_item.to_generic_item()) {
                 left_item.tag.together = false;
                 next.push(left_item);
                 continue;
@@ -37995,7 +38001,7 @@ fn boolean_together<S: EvalSemantics, V: DocumentValue>(
         read_operand_over_list::<S, V>(operand, context, optional, cur, KeepPositions::None)
             .map_err(Flow::Escaped)
     };
-    let truthy = |item: &YqContextItem<V>| generic_item_is_truthy::<V>(&item.to_generic_item());
+    let truthy = |item: &YqContextItem<V>| generic_item_is_truthy::<S, V>(&item.to_generic_item());
     // The owner of a boolean is its left node, or the right one when the left side is empty
     // (`getOwner`): the boolean keeps where that was read, unless it is detached, at document
     // root, or one of the list's own (#7191, #7180).
@@ -38086,7 +38092,7 @@ fn alternative_together<S: EvalSemantics, V: DocumentValue>(
     let mut rights: Option<Vec<YqContextItem<V>>> = None;
     let mut out: Vec<YqContextItem<V>> = Vec::new();
     for item in lefts {
-        if generic_item_is_truthy::<V>(&item.to_generic_item()) {
+        if generic_item_is_truthy::<S, V>(&item.to_generic_item()) {
             out.push(item);
             continue;
         }
@@ -40606,7 +40612,7 @@ fn each_alternative_generic<S: EvalSemantics, V: DocumentValue>(
             // cursor-backed truthiness check `cursor_truthiness`'s doc comment
             // claimed to cover but didn't actually reach).
             if let GenericItem::OneCursorValue(ref c, _) = item {
-                match cursor_truthiness(c) {
+                match cursor_truthiness::<S, _>(c) {
                     Ok(true) => {}
                     Ok(false) => return Demand::Continue,
                     Err(e) => return handle_flow(Flow::Escaped(Control::Error(e))),
@@ -40655,18 +40661,22 @@ fn each_alternative_generic<S: EvalSemantics, V: DocumentValue>(
 ///
 /// The yq-only routes ask this one: yq mode reads JSON through its YAML parser, whose cursors
 /// always have a truthiness, so [`pushed_item_truthiness`]'s `Err` cannot reach them.
-fn generic_item_is_truthy<V: DocumentValue>(item: &GenericItem<V>) -> bool {
-    pushed_item_truthiness(item).unwrap_or(true)
+fn generic_item_is_truthy<S: EvalSemantics, V: DocumentValue>(item: &GenericItem<V>) -> bool {
+    pushed_item_truthiness::<S, V>(item).unwrap_or(true)
 }
 
 /// [`generic_item_is_truthy`], with a cursor at a token the index could not read raising
 /// (#7449, [`cursor_truthiness`]).
-fn pushed_item_truthiness<V: DocumentValue>(item: &GenericItem<V>) -> Result<bool, EvalError> {
+fn pushed_item_truthiness<S: EvalSemantics, V: DocumentValue>(
+    item: &GenericItem<V>,
+) -> Result<bool, EvalError> {
     Ok(match item {
         // Falsy is `null` or `false`, which the value says without decoding a container (#2692's
         // rule for a cursor: reading truthiness decodes nothing).
         GenericItem::One(v) => !(v.is_null() || v.as_bool() == Some(false)), // patchcov: coverage tolerate-line reason="a document value pushed without a cursor: every left output the CLI's cursor route produces carries one, so only a caller driving this route without a cursor reaches this arm; it is the cursor arm below with the value's own null/false test (#2817)"
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => cursor_truthiness(c)?,
+        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+            cursor_truthiness::<S, _>(c)?
+        }
         GenericItem::Owned(o) => o.is_truthy(),
         GenericItem::LazyKeys { .. }
         | GenericItem::LazyIndexRange(_)
@@ -40701,7 +40711,7 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
         cursor,
         &mut |item: GenericItem<V>| {
             produced = true;
-            if generic_item_is_truthy::<V>(&item) {
+            if generic_item_is_truthy::<S, V>(&item) {
                 alias_scope.record_current();
                 let demand = sink.push(item);
                 outer_stopped |= demand == Demand::Stop;
@@ -60470,7 +60480,7 @@ fn any_all_generic<S: EvalSemantics, V: DocumentValue>(
             // `retain_truthy_generic` read truthiness under, so `any`/`all`
             // and `select`/`//`/`not` cannot drift on what truthy means
             // (#7449: an element the index could not read raises).
-            let truthy = match cursor_truthiness(&elem_cursor) {
+            let truthy = match cursor_truthiness::<S, _>(&elem_cursor) {
                 Ok(truthy) => truthy,
                 Err(e) => return GenericResult::Error(e),
             };
@@ -60493,7 +60503,7 @@ fn any_all_generic<S: EvalSemantics, V: DocumentValue>(
         match effective_value_cursors_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS, false) {
             Ok(cursors) => {
                 for value_cursor in cursors {
-                    let truthy = match cursor_truthiness(&value_cursor) {
+                    let truthy = match cursor_truthiness::<S, _>(&value_cursor) {
                         Ok(truthy) => truthy,
                         Err(e) => return GenericResult::Error(e),
                     };

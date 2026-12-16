@@ -1472,6 +1472,16 @@ pub trait DocumentCursor: Sized + Copy + Clone {
         Ok(!self.is_falsy())
     }
 
+    /// Whether yq reads this node as truthy whatever it holds (#8997).
+    ///
+    /// yq v4.53.3 reads a node as falsy only when its tag is `!!null`, or it is a `!!bool` that
+    /// is false. An alias node has no tag, and a node under any other tag is not one of the two,
+    /// so both are truthy. `false` means the value decides, as
+    /// [`truthiness`](Self::truthiness) does. Only yq mode asks.
+    fn is_yq_truthy_node(&self) -> bool {
+        false
+    }
+
     /// Whether [`stream_yaml_as_document`](Self::stream_yaml_as_document) writes this cursor as
     /// only the verbatim header the first document carries, so that header's own line break
     /// already ends the output and the caller's per-result terminator must not follow (#5721).
