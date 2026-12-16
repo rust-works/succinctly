@@ -1018,13 +1018,20 @@ pub(crate) fn yq_to_yaml_indent_width(indent: usize) -> usize {
     }
 }
 
+/// The width yq's YAML encoder writes for a requested indent `N`: [`yq_to_yaml_indent_width`] up
+/// to 9, and 2 past that. One definition for `to_yaml(N)` and for `tostring`, which reads `-I`
+/// (#9029).
+pub(crate) fn yq_encoder_indent_width(indent: usize) -> usize {
+    match yq_to_yaml_indent_width(indent) {
+        n if n > 9 => 2,
+        n => n,
+    }
+}
+
 /// [`owned_value_to_yaml_format`] with yq's `to_yaml(N)` indent (#4206). yq's encoder reads `0`
 /// as four spaces and `1` as two, takes `N` up to 9 as written, and past that writes 2.
 pub(crate) fn owned_value_to_yaml_format_indented(value: &OwnedValue, indent: usize) -> String {
-    let width = match yq_to_yaml_indent_width(indent) {
-        n if n > 9 => 2,
-        n => n,
-    };
+    let width = yq_encoder_indent_width(indent);
     let mut out = String::new();
     let written = match value {
         OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, width),
@@ -1077,7 +1084,8 @@ pub(crate) fn owned_container_to_yaml_string(value: &OwnedValue, flow: bool) -> 
     let written = if flow {
         stream_owned_value_yaml(value, &mut out, "", 0, ' ', false)
     } else {
-        stream_owned_value_yaml(value, &mut out, "", 2, ' ', false)
+        let width = super::eval::yq_tostring_indent();
+        stream_owned_value_yaml(value, &mut out, "", width, ' ', false)
     };
     // Writing to a `String` cannot fail.
     written.expect("writing to a String cannot fail");

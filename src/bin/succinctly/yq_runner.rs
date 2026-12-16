@@ -28896,6 +28896,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // result is written (`-o`, `-I`, `-r`, `-0`, `-C`, `-P`, `-N`) have no effect.
     // `eval-all` has a printer of its own and ignores it.
     let describes_nodes = args.debug_node_info && !args.eval_all;
+    // The printer takes 4 below; `tostring` keeps the run's own `-I`, as yq's does (#9029).
+    let encoder_indent = usize::from(args.indent);
     node_info::set_enabled(describes_nodes, args.pretty_print);
     if describes_nodes {
         args.output_format = OutputFormat::Yaml;
@@ -28960,6 +28962,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         properties_array_brackets: args.properties_array_brackets,
         csv_separator,
         unwrap_scalar,
+        indent: encoder_indent,
         // `to_xml` indents by two whatever `-I` says, as yq's does.
         xml: XmlOptions {
             indent: 2,
