@@ -2454,9 +2454,6 @@ pub mod alias_identity {
         /// Whether a write of the filter has run ([`mirror_after_write`]): a slice is collapsed
         /// only in the first (#8139).
         wrote: core::cell::Cell<bool>,
-        /// How many writes of the filter have run, so a variable bound since the last can trust
-        /// its slot (#9039).
-        writes: core::cell::Cell<u32>,
         /// Whether an earlier `del` or `delpaths` rebased the table's positions (#8762).
         rebased: bool,
         /// Whether a write dropped or regrouped an anchor it replaced ([`detach_replaced`],
@@ -2526,7 +2523,6 @@ pub mod alias_identity {
                 merged_prefixes: std::collections::HashSet::new(),
                 pristine: None,
                 wrote: core::cell::Cell::new(false),
-                writes: core::cell::Cell::new(0),
                 rebased: false,
                 detached: false,
                 cleared_merges: Vec::new(),
@@ -2584,7 +2580,6 @@ pub mod alias_identity {
                 orig_defs,
                 pristine: self.pristine.clone(),
                 wrote: self.wrote.clone(),
-                writes: self.writes.clone(),
                 rebased: self.rebased,
                 detached: true,
                 cleared_merges: self.cleared_merges.clone(),
@@ -2786,7 +2781,6 @@ pub mod alias_identity {
                 .with_merged_mappings(new_mappings);
             table.orig_defs = new_orig_defs;
             table.wrote.set(true);
-            table.writes.set(self.writes.get().saturating_add(1));
             table.rebased = true;
             table.detached = self.detached;
             table.cleared_merges = new_cleared;
@@ -3234,6 +3228,10 @@ pub mod alias_identity {
         /// Cached `TABLE.is_some()` so [`active`] is a single TLS byte load without a `RefCell`
         /// borrow (#8762).
         static HAS_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Every write's [`mirror_after_write`] or [`mirror_and_rebase_after_del`], in any table
+        /// (a navigated scope's too), so a variable bound since the last write can trust its
+        /// slot (#9039). It only ever grows: what counts is whether it moved.
+        static WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// Active alias-table isolation scopes (pushed only when `S::TAG == EvalTag::Yq &&
         /// active()`, keeping hot evaluator frames small and zero-cost for `JqSemantics`, #8762).
         static SCOPES: RefCell<Vec<ScopeFrame>> = const { RefCell::new(Vec::new()) };
@@ -5910,6 +5908,7 @@ pub mod alias_identity {
     /// pristine input of the whole pipe -- which is what makes the "was a copy
     /// before this write" test exact mid-pipe.
     pub(crate) fn mirror_after_write(pre: &OwnedValue, post: &mut OwnedValue) {
+        count_write();
         // Merged members first: a mapping that is itself aliased copies the member's new value
         // (and any updated merge key order or newly added source keys, #8482, #8721) on to its
         // alias slots in the pass after (#6785).
@@ -5922,7 +5921,6 @@ pub mod alias_identity {
                 propagate_anchor_writes(pre, post, &ext_groups);
             }
             table.wrote.set(true);
-            table.writes.set(table.writes.get().saturating_add(1));
             (
                 sources_changed,
                 super::added_own_key_updates(pre, post, &table.merged_mappings),
@@ -6255,6 +6253,7 @@ pub mod alias_identity {
             mirror_after_write(pre, post);
             return;
         }
+        count_write();
         if in_update_body() {
             return;
         }
@@ -6753,7 +6752,14 @@ pub mod alias_identity {
     /// How many writes of the filter have run, stamped on a variable's slot when it is bound
     /// (#9039).
     pub(crate) fn write_count() -> u32 {
-        with_table(|table| table.writes.get()).unwrap_or(0)
+        WRITES.with(core::cell::Cell::get)
+    }
+
+    /// A slot stamp no [`write_count`] matches: a binding whose stamp is lost (#9039).
+    pub(crate) const UNKNOWN_WRITES: u32 = u32::MAX;
+
+    fn count_write() {
+        WRITES.with(|writes| writes.set(writes.get().wrapping_add(1) % UNKNOWN_WRITES));
     }
 
     /// The right side a `*` merge with `?` (`flags.only_existing`) merges into the document at
@@ -7412,6 +7418,9 @@ pub mod alias_identity {
     pub(crate) fn write_count() -> u32 {
         0
     }
+
+    /// A slot stamp no [`write_count`] matches.
+    pub(crate) const UNKNOWN_WRITES: u32 = u32::MAX;
 
     /// Nothing is an alias without a table.
     pub(crate) fn only_existing_merge(
@@ -56596,10 +56605,14 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     skip_absent_paths: bool,
 ) -> QueryResult<'a, W> {
     // #9009: as in `eval_assign`, asked before this write's own targets mark the table.
-    let first_write = (
-        S::TAG == EvalTag::Yq && alias_identity::nothing_written(),
-        alias_identity::write_count(),
-    );
+    let first_write = if S::TAG == EvalTag::Yq {
+        (
+            alias_identity::nothing_written(),
+            alias_identity::write_count(),
+        )
+    } else {
+        (false, 0)
+    };
     if S::TAG == EvalTag::Yq {
         if let Some(e) = yq_metadata_builtin_as_assign_path_error(path_expr) {
             return QueryResult::Error(e);
@@ -130505,7 +130518,8 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                 })
                 .collect();
             Some(steps.map_or(YqBindSlot::Detached, |steps| {
-                YqBindSlot::Live(steps, alias_identity::write_count())
+                // The del walk does not carry the variable's own stamp (#9039).
+                YqBindSlot::Live(steps, alias_identity::UNKNOWN_WRITES)
             }))
         }
         YqDelNode::Detached { .. } => Some(YqBindSlot::Detached),
