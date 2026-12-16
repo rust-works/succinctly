@@ -57548,13 +57548,9 @@ fn eval_update_default_step<S: EvalSemantics>(
                 *last_rebased_idx = idx;
             }
         }
-        match eval_yq_slice_update_body::<S>(result, path, filter_expr) {
-            Ok(Some(step)) => {
-                *slice_handled = true;
-                return Ok(step);
-            }
-            Ok(None) => {}
-            Err(e) => return Err(e),
+        if let Some(step) = eval_yq_slice_update_body::<S>(result, path, filter_expr)? {
+            *slice_handled = true;
+            return Ok(step);
         }
     }
     // #6839: the body's own writes are relative to this target, not to the root. Only an update
@@ -57843,7 +57839,6 @@ fn owned_steps_to_expr(path: &[OwnedValue]) -> Option<Expr> {
 }
 
 /// Per-path rebuild and array-shift tracking for a slice target's detached copy (#8139).
-#[derive(Clone)]
 struct SliceCopyTrack {
     detached: bool,
     rebuilt: Vec<Vec<OwnedValue>>,
@@ -57977,7 +57972,6 @@ impl SliceCopyTrack {
 }
 
 /// Detached slice copy plus rebuild/shift metadata for one update target (#8139).
-#[derive(Clone)]
 struct SliceCopyState {
     val: OwnedValue,
     track: SliceCopyTrack,
@@ -58824,37 +58818,13 @@ fn apply_slice_body_stage<S: EvalSemantics>(
             Ok(values.iter().any(OwnedValue::is_truthy))
         }
         Expr::Comma(branches) => {
-            let mut base = state.clone();
-            let mut first_kept: Option<SliceCopyState> = None;
+            let mut any_kept = false;
             for branch in branches {
-                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
-                let mut branch_state = base.clone();
-                if apply_slice_body_stage::<S>(
-                    doc,
-                    slice_steps,
-                    &mut branch_state,
-                    branch,
-                    optional,
-                )? && first_kept.is_none()
-                {
-                    first_kept = Some(branch_state);
-                }
-                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
-                    if pre_doc.as_ref() != Some(&post_doc) {
-                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, &mut base);
-                        if let Some(kept) = first_kept.as_mut() {
-                            refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, kept);
-                        }
-                    }
+                if apply_slice_body_stage::<S>(doc, slice_steps, state, branch, optional)? {
+                    any_kept = true;
                 }
             }
-            match first_kept {
-                Some(kept) => {
-                    *state = kept;
-                    Ok(true)
-                }
-                None => Ok(false),
-            }
+            Ok(any_kept)
         }
         Expr::Pipe(stages) => {
             for stage in stages {
