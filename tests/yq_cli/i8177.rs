@@ -197,6 +197,13 @@ const TRANSCODED: &[(&str, &str, &str, &str)] = &[
     ("properties", "a = x: y: z\n", ".a = 1", "a = 1\n"),
     ("csv", "a,b\n1: 2: 3,4\n", ".[0].b = 5", "a,b\n1: 2: 3,5\n"),
     ("ini", "[s]\nk = v\n", ".s.k = 1", "[s]\nk = 1\n"),
+    // yq drops an INI file's comments too.
+    (
+        "ini",
+        "; keep\n[s] ; t\nk = v\n",
+        ".s.k = 1",
+        "[s]\nk = 1\n",
+    ),
 ];
 
 #[test]
@@ -233,7 +240,6 @@ fn eval_all_in_place_keeps_a_refused_file_with_a_comment_8177() -> Result<()> {
     for (ext, before) in [
         ("xml", "<!-- a: b: c -->\n<r>1</r>\n"),
         ("toml", "# keep\n[a]\nb = 1\n"),
-        ("ini", "; keep\n[s]\nk = v\n"),
         // An empty one is refused too: yq writes nothing where this would write `null`.
         ("xml", ""),
         ("toml", ""),

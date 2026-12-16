@@ -1315,8 +1315,9 @@ fn may_hold_comment(input: TranscodedInput, raw: &[u8]) -> bool {
         TranscodedInput::Xml => raw.windows(4).any(|w| w == b"<!--"),
         TranscodedInput::Toml => holds(b"#"),
         TranscodedInput::Props => holds(b"#!"),
-        TranscodedInput::Ini => holds(b"#;"),
-        TranscodedInput::Base64
+        // yq drops an INI file's comments itself.
+        TranscodedInput::Ini
+        | TranscodedInput::Base64
         | TranscodedInput::Uri
         | TranscodedInput::Csv
         | TranscodedInput::Tsv => false,
