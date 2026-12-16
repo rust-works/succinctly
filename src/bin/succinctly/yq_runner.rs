@@ -31179,7 +31179,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 && sink.report_count() == reports_before_eval_all
                 && !found_no_match(args.exit_status, any_truthy)
             {
-                if resolve_run_input_format(args.input_format, &input_files) != InputFormat::Json {
+                let format = resolve_run_input_format(args.input_format, &input_files);
+                if format != InputFormat::Json {
                     let mut original = std::fs::read(first)
                         .with_context(|| format!("failed to read file: {first}"))?;
                     let bom_len = front_matter::leading_bom_len(&original);
@@ -31192,7 +31193,11 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             original = glued;
                         }
                     }
-                    refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
+                    // #8177: an empty YAML first file holds no key to lose, and the walk refuses
+                    // it as empty input, where yq writes the run's results into it.
+                    if !(original.is_empty() && format == InputFormat::Yaml) {
+                        refuse_yaml_complex_keys_for_inplace(&original, first, after_bom)?;
+                    }
                 }
                 // #8172: a first file holding no document `--doc` selects keeps its bytes.
                 let first_holds_selected_doc = args.document.is_none()

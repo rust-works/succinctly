@@ -1560,7 +1560,6 @@ The rows are pinned in `tests/yq_cli/i8176.rs`.
 A kept document that is empty or holds only a comment prints as `null` (`yq ea 'del(.)'` over `# c` and `a: 1` prints `# c`, and `ea -i` writes `null` to the first file where yq keeps `# c`).
 The kept documents go through the `--eval-all` owned-value route, which writes no comment, anchor or flow style (#4380), and `ea -i` writes them to disk that way: `yq ea -i 'del(.)'` over `# lead` / `x: &a {p: 1}  # tail` / `y: *a` / `---` / `q: 1` writes `# lead`, `x: &a {p: 1} # tail` and `y: *a`, while `succinctly yq` writes `x:` / `  p: 1` / `y:` / `  p: 1`, with the anchor expanded and the comments gone.
 Still different: any other root-matching target keeps the per-document answer and deletes every document, so `yq ea 'del(select(true))'`, `del(., .a)`, `del(.c.x, .)` and `del(.. | .a, .)` keep documents that `succinctly yq` deletes.
-`yq ea -i 'del(.)'` over an empty first file and `a: 1` / `b: 2` in two more writes `a: 1` to the empty file, where `succinctly yq` stops on the empty input.
 The rows are pinned against yq v4.53.3 in `tests/yq_cli/i8105.rs`.
 
 ### `!=` reads its operands read-only under `--eval-all` ([#7179](https://github.com/rust-works/succinctly/issues/7179))
@@ -8162,7 +8161,6 @@ Still different:
   A comment-only text with a tab that yq fails to read is read as a `null` document too; disallowed control characters are now rejected at exit 1 as yq does ([#8804](https://github.com/rust-works/succinctly/issues/8804)).
 - Without `--eval-all`, a file that is a byte-order mark followed by comments or blank lines, and a CSV or TSV file with no record, are each a `null` document, where yq reads none among other files.
 - Under `--header-preprocess=false`, a later file of only a byte-order mark is no document, where yq reads one.
-- `ea -i` with an empty first file stops with `YAML parse error: empty input`, where yq writes the result into it.
 
 ### A write that changes the kind of a document root keeps its comments ([#4997](https://github.com/rust-works/succinctly/issues/4997))
 
@@ -8919,7 +8917,8 @@ These rows differ:
   These are `-i`, with and without `--eval-all`; `--split-exp`; `--doc`; and, without `--eval-all`, a `del()` of the root spelled with parentheses or a pipe (`del((.))`, `del(.|.)`).
   `-e` under an `-o=<format>` encoder reads it, and counts it as no match, as yq does ([#8177](https://github.com/rust-works/succinctly/issues/8177)).
   So `ea -i 'del(.)'` over three files and an empty fourth writes the first two to the first file, where yq writes three, and over one file and an empty one empties it, where yq keeps it.
-  `ea -i` with an empty first file stops with `YAML parse error: empty input`, and so does one whose first file is a comment that is not YAML text (`<!-- a: b: c -->`), where yq writes the results into it.
+  `ea -i` with an empty first XML file stops with `YAML parse error: empty input`, and so does one whose first file is a comment that is not YAML text (`<!-- a: b: c -->`), where yq writes the results into it.
+  An empty first YAML file is written to, as yq writes it ([#8177](https://github.com/rust-works/succinctly/issues/8177)), with the presentation `--eval-all` keeps (comments and styles can differ).
   `-i` without `--eval-all` leaves an empty file among several as it was, where yq writes every result into the first file, and `--split-exp` names no file after it.
   Reading the `null` there would write files yq does not write: a comment-only file's comment is lost (yq writes `# c` above `a: 1` for `.a = 1`), `-o=xml` writes nothing for it where yq writes `null`, and `--split-exp '.a // "n"'` writes an empty line where yq writes `a: null`.
 - **The `null` of an empty, blank or comment-only file** ([#8162](https://github.com/rust-works/succinctly/issues/8162)) is not yq's node everywhere.
