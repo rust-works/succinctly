@@ -6060,6 +6060,10 @@ pub mod alias_identity {
             Expr::Comma(parts) if parts.iter().any(|part| builds(part, doc, slots)) => {
                 ValueSource::Built
             }
+            // A variable bound to a construction is that new node (#9022).
+            Expr::TrackedVar(marker) if marker.yq_bind_slot == Some(YqBindSlot::Built) => {
+                ValueSource::Built
+            }
             // A variable reads the node at the slot it was bound from (#9009).
             Expr::TrackedVar(marker) => ValueSource::Read(match &marker.yq_bind_slot {
                 Some(YqBindSlot::Live(steps)) if slots => steps
@@ -69904,7 +69908,7 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
                 Some(YqBindSlot::Detached)
             }
         }
-        YqBindSlot::Detached | YqBindSlot::PlainAssignInner => None,
+        YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
     })
 }
 
@@ -69931,7 +69935,7 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
                 Some(YqBindSlot::Detached)
             }
         }
-        YqBindSlot::Detached | YqBindSlot::PlainAssignInner => None,
+        YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
     })
 }
 
@@ -69941,7 +69945,7 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
 pub(crate) fn rebase_yq_bind_slots_unplaced(expr: &Expr) -> Cow<'_, Expr> {
     rewrite_yq_bind_slots(expr, &|slot| match slot {
         YqBindSlot::Live(_) => Some(YqBindSlot::Detached),
-        YqBindSlot::Detached | YqBindSlot::PlainAssignInner => None,
+        YqBindSlot::Detached | YqBindSlot::PlainAssignInner | YqBindSlot::Built => None,
     })
 }
 
@@ -104458,7 +104462,7 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
         matches!(
             expr,
             Expr::TrackedVar(tv)
-                if tv.yq_bind_slot.is_none()
+                if tv.has_no_yq_slot()
                     && matches!(
                         &tv.node,
                         Some(BindOrigin::Owned {
@@ -105206,7 +105210,7 @@ fn del_target_shape(expr: &Expr) -> DelTargetShape {
             Parentless
         }
         Expr::TrackedVar(tv)
-            if tv.yq_bind_slot.is_none()
+            if tv.has_no_yq_slot()
                 && matches!(
                     &tv.node,
                     Some(BindOrigin::Owned {
@@ -108267,6 +108271,14 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
             .then(super::eval_generic::unplaced_bind_origin)
     });
     let yq_origin = YqVarOrigin::capture_for::<S>();
+    // #9022: a construction is no node of the document, which its unplaced node does not say.
+    let yq_bind_slot = yq_bind_slot.or_else(|| {
+        // A scalar from such a source stays the literal it is.
+        (S::TAG == EvalTag::Yq
+            && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
+            && is_construction(bind_expr))
+        .then_some(YqBindSlot::Built)
+    });
     substitute_bound_var_at(
         bind_expr,
         body,
@@ -108731,6 +108743,28 @@ fn substitute_var_for<S: EvalSemantics>(
         false,
         yq_fallback_for::<S>(None),
     )
+}
+
+/// Whether `expr` can only output a mapping or sequence it builds itself (#9022). yq's `+`, `*`
+/// and `//` hand on their left node, and `select` and `.` the node they are given.
+fn is_construction(expr: &Expr) -> bool {
+    match expr {
+        Expr::Object(_) | Expr::Array(_) => true,
+        Expr::Paren(inner) => is_construction(inner),
+        Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => is_construction(left),
+        Expr::Comma(parts) => parts.iter().all(is_construction),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .rev()
+            .find(|stage| {
+                !matches!(
+                    unwrap_paren(stage),
+                    Expr::Identity | Expr::Builtin(Builtin::Select(_))
+                )
+            })
+            .is_some_and(is_construction),
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // STYLE-0004: the bind's source, body, value and witnesses, plus the grammar width and the identity mode

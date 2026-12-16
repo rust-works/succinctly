@@ -95,6 +95,9 @@ pub(crate) enum YqBindSlot {
     /// Pass 2 (`DontAutoCreate: true`) re-binds `$y` fresh from the document, so stepping into a
     /// missing mapping key on `$y` yields zero results instead of `null`.
     PlainAssignInner,
+    /// Bound to a value its source expression constructed (`{"d": 1} as $x`), so it is no node of
+    /// the document: writing it over an alias replaces the alias (#9022).
+    Built,
 }
 
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and
@@ -144,6 +147,13 @@ pub struct Tracked {
     /// In yq mode, the bound node's concrete slot for `del($v)` (#8454). `None` when parentless
     /// or in jq mode.
     pub(crate) yq_bind_slot: Option<YqBindSlot>,
+}
+
+impl Tracked {
+    /// Whether the binding stands at no slot: none was recorded, or the value was constructed.
+    pub(crate) fn has_no_yq_slot(&self) -> bool {
+        matches!(self.yq_bind_slot, None | Some(YqBindSlot::Built))
+    }
 }
 
 /// `--eval-all` document identity `(file, document)` carried when a yq `as` outer fallback holds
