@@ -225,11 +225,12 @@ fn no_list_of_keys_is_unchanged_8262() -> Result<()> {
         let got = run_yq_stdin(filter, doc, &["--jq-extensions", "-o=json", "-I0"])?;
         assert_eq!(got, (String::new(), 0), "{filter}");
     }
-    // jq mode keeps rejecting non-array / empty `pick` arguments.
+    // jq mode keeps rejecting non-path `pick` strings and returns `null` for `pick(empty)`
+    // (verified live against jq 1.7.1).
     let (_, code) = run_jq_stdin(".m | pick(\"k\")", "{\"m\":{\"k\":1}}", &["-c"])?;
     assert_ne!(code, 0, "jq pick(\"k\") must stay an error");
-    let (_, code) = run_jq_stdin(".m | pick(empty)", "{\"m\":{\"k\":1}}", &["-c"])?;
-    assert_ne!(code, 0, "jq pick(empty) must stay an error");
+    let got = run_jq_stdin(".m | pick(empty)", "{\"m\":{\"k\":1}}", &["-c"])?;
+    assert_eq!(got, ("null\n".to_string(), 0), "jq pick(empty)");
     Ok(())
 }
 
