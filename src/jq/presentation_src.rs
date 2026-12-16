@@ -9,9 +9,10 @@
 //! asks [`stamp`] for each node's handle: O(1), the cursor's balanced-parentheses position. Nothing
 //! is resolved until output, where a node with nothing to say resolves to the empty tree.
 //!
-//! A document whose text cannot hold presentation ([`may_hold_presentation`]) is not stamped, so
-//! plain YAML builds no trees; the answer is kept on the document's index, so a `---` stream is
-//! read once. The filter may answer a false positive (time), never a false negative (presentation
+//! A node whose text cannot hold presentation ([`may_hold_presentation`]) is not stamped, so plain
+//! YAML builds no trees. The mark bytes are looked for once per document's index (a `---` stream
+//! is read once), and only a document with none has the copied node's own lines read for an empty
+//! value. The filter may answer a false positive (time), never a false negative (presentation
 //! dropped): it counts the spellings yq keeps that no mark byte announces, `True`/`FALSE` and the
 //! empty null of `a:`.
 //!
@@ -29,13 +30,15 @@ use super::value::SrcRef;
 /// scalar (`|`, `>`), an anchor or alias (`&`, `*`), a tag (`!`), an explicit key or a directive
 /// (`?`, `%`), a merge key (`<`), a document marker (`--`); a spelling the value does not keep
 /// (`~`, an `N` before `u` for `Null`/`NULL`, a `T` before `r` and an `F` before `a` for
-/// `True`/`TRUE`/`False`/`FALSE`); or an empty value ([`has_empty_value`]). Every other spelling
+/// `True`/`TRUE`/`False`/`FALSE`); or an empty value ([`empty_value_line_ends_at`]). Every other spelling
 /// yq keeps (`0x1F`, `1e3`, `+5`, `.inf`) the value itself keeps.
 pub fn may_hold_presentation(text: &[u8]) -> bool {
-    has_mark(text) || has_empty_value(text)
+    has_mark(text) || has_empty_value_in(text, 0, text.len())
 }
 
-fn has_mark(text: &[u8]) -> bool {
+/// Whether `text` holds a mark byte of [`may_hold_presentation`]'s, the part of it that is read
+/// once for a whole document.
+pub fn has_mark(text: &[u8]) -> bool {
     // A fixed-size block is tested without a branch per byte, which the compiler vectorizes
     // (about 0.1 ns a byte on an Apple M-series core). Each byte is tested with the one after it.
     const BLOCK: usize = 64;
@@ -55,8 +58,19 @@ fn has_mark(text: &[u8]) -> bool {
     (start..text.len()).any(|at| is_mark(text[at], text.get(at + 1).copied().unwrap_or(0)))
 }
 
-/// Whether byte `b`, followed by `next`, is one [`has_mark`] looks for. Bitwise on purpose: a
-/// short-circuiting `||` is a branch per byte, which the block loop must not have.
+/// Whether a line of `text` that ends in `from..to` holds an empty value
+/// ([`empty_value_line_ends_at`]): the part of [`may_hold_presentation`] read for one copied node,
+/// over the node's own lines, so a small copy out of a large plain document reads only its own.
+pub fn has_empty_value_in(text: &[u8], from: usize, to: usize) -> bool {
+    let to = to.min(text.len());
+    (from..to).any(|at| {
+        let after = text.get(at + 1).copied().unwrap_or(b'\n');
+        may_end_empty(text[at], after) && empty_value_line_ends_at(text, at + 1)
+    })
+}
+
+/// Whether byte `b`, followed by `next`, is one [`may_hold_presentation`] looks for. Bitwise on
+/// purpose: a short-circuiting `||` is a branch per byte, which the block loop must not have.
 #[inline(always)]
 #[allow(clippy::needless_bitwise_bool)]
 fn is_mark(b: u8, next: u8) -> bool {
@@ -81,56 +95,74 @@ fn is_mark(b: u8, next: u8) -> bool {
         | ((b == b'F') & (next == b'a'))
 }
 
-/// Whether block-style `text` (one with no mark byte, so no flow, quoting or comment) may hold an
-/// empty value: a line that ends in `:` (a key) or is only dashes (an item) and is not followed by
-/// a line indented past the key or the last dash, nor, for a key, by a `-` item at the key's own
-/// column, which is the key's sequence. Anything it is unsure of answers `true`.
-fn has_empty_value(text: &[u8]) -> bool {
-    let mut lines = text
-        .split(|&b| b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .filter(|line| line.iter().any(|&b| b != b' ' && b != b'\t'))
-        .peekable();
-    while let Some(line) = lines.next() {
-        let end = line.len()
-            - line
-                .iter()
-                .rev()
-                .take_while(|&&b| b == b' ' || b == b'\t')
-                .count();
-        let line = &line[..end];
-        // The column of the key or the item's content, past the dashes that open items on it.
-        let mut col = line.iter().take_while(|&&b| b == b' ').count();
-        let mut last_dash = None;
-        while line.get(col) == Some(&b'-') && matches!(line.get(col + 1), None | Some(b' ')) {
-            last_dash = Some(col);
-            col += 1;
-            col += line[col..].iter().take_while(|&&b| b == b' ').count();
-        }
-        let (column, key) = if col >= line.len() {
-            match last_dash {
-                Some(dash) => (dash, false),
-                None => continue,
-            }
-        } else if line.ends_with(b":") {
-            (col, true)
-        } else {
-            continue;
-        };
-        let Some(next) = lines.peek() else {
-            return true;
-        };
-        let indent = next.iter().take_while(|&&b| b == b' ').count();
-        let holds_value = indent > column
-            || (key
-                && indent == column
-                && next.get(indent) == Some(&b'-')
-                && matches!(next.get(indent + 1), None | Some(b' ')));
-        if !holds_value {
-            return true;
-        }
+/// Whether `b` is the last byte of a line, before `next`, that may end in an empty value: a `:`,
+/// a `-`, or trailing blanks (which [`empty_value_line_ends_at`] looks past).
+#[inline(always)]
+#[allow(clippy::needless_bitwise_bool)]
+fn may_end_empty(b: u8, next: u8) -> bool {
+    ((next == b'\n') | (next == b'\r')) & ((b == b':') | (b == b'-') | (b == b' ') | (b == b'\t'))
+}
+
+/// Whether the line of block-style `text` (one with no mark byte, so no flow, quoting or comment)
+/// that ends at `end` holds an empty value: it ends in `:` (a key) or is only dashes (an item),
+/// and no line indented past the key or the last dash follows, nor, for a key, a `-` item at the
+/// key's own column, which is the key's sequence. Anything it is unsure of answers `true`.
+fn empty_value_line_ends_at(text: &[u8], end: usize) -> bool {
+    let start = text[..end]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |at| at + 1);
+    let line = &text[start..end];
+    let line = &line[..line.len()
+        - line
+            .iter()
+            .rev()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r'))
+            .count()];
+    // The column of the key or the item's content, past the dashes that open items on it.
+    let mut col = line.iter().take_while(|&&b| b == b' ').count();
+    let mut last_dash = None;
+    while line.get(col) == Some(&b'-') && matches!(line.get(col + 1), None | Some(b' ')) {
+        last_dash = Some(col);
+        col += 1;
+        col += line[col..].iter().take_while(|&&b| b == b' ').count();
     }
-    false
+    let (column, key) = if col >= line.len() {
+        match last_dash {
+            Some(dash) => (dash, false),
+            None => return false,
+        }
+    } else if line.ends_with(b":") {
+        (col, true)
+    } else {
+        return false;
+    };
+    // The next line with anything on it.
+    let mut at = end;
+    let next = loop {
+        match text[at..].iter().position(|&b| b == b'\n') {
+            None => return true,
+            Some(nl) => {
+                let from = at + nl + 1;
+                let to = text[from..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(text.len(), |len| from + len);
+                let line = &text[from..to];
+                if line.iter().any(|&b| !matches!(b, b' ' | b'\t' | b'\r')) {
+                    break line;
+                }
+                at = to;
+            }
+        }
+    };
+    let indent = next.iter().take_while(|&&b| b == b' ').count();
+    let holds_value = indent > column
+        || (key
+            && indent == column
+            && next.get(indent) == Some(&b'-')
+            && matches!(next.get(indent + 1), None | Some(b' ' | b'\r')));
+    !holds_value
 }
 
 #[cfg(feature = "std")]

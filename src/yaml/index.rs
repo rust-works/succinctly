@@ -1434,13 +1434,33 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// assert_eq!(index.to_line_column(12, yaml), (2, 1));
     /// ```
     #[inline]
-    /// Whether `text`, this index's own, may hold presentation that a copied node carries and its
-    /// value does not ([`crate::jq::presentation_src::may_hold_presentation`]), read on the first
-    /// ask and kept with the index, so every document of a `---` stream shares one reading.
-    pub fn may_hold_presentation(&self, text: &[u8]) -> bool {
-        *self
-            .presentation_marks
-            .get_or_init(|| crate::jq::presentation_src::may_hold_presentation(text))
+    /// Whether the node at `bp_pos` of `text`, this index's own, may hold presentation that a
+    /// copied node carries and its value does not
+    /// ([`crate::jq::presentation_src::may_hold_presentation`], ADR-0030 P2, #5429). The mark
+    /// bytes are looked for once, on the first ask, and kept with the index, so every document of
+    /// a `---` stream shares one reading; a document with none has the node's own lines read for
+    /// an empty value, from the start of its line to the next node after it.
+    pub fn may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
+        use crate::jq::presentation_src::{has_empty_value_in, has_mark};
+        if *self.presentation_marks.get_or_init(|| has_mark(text)) {
+            return true;
+        }
+        let Some(start) = self.bp_to_text_pos(bp_pos) else {
+            return true;
+        };
+        let start = start.min(text.len());
+        let from = text[..start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |at| at + 1);
+        // The next node after this one's subtree, in document order, or the end of the text.
+        let to = self
+            .bp
+            .find_close(bp_pos)
+            .and_then(|close| self.text_pos_by_open_idx(self.bp.rank1(close + 1)))
+            .filter(|&to| to >= start)
+            .unwrap_or(text.len());
+        has_empty_value_in(text, from, to)
     }
 
     pub fn to_line_column(&self, offset: usize, text: &[u8]) -> (usize, usize) {

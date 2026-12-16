@@ -11526,7 +11526,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
 
     #[inline]
     fn may_hold_presentation(&self) -> bool {
-        self.index.may_hold_presentation(self.text)
+        self.index.may_hold_presentation(self.text, self.bp_pos)
     }
 
     #[inline]
