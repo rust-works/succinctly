@@ -287,7 +287,7 @@ A tag names a container's type, so a `!foo` mapping over a flow `{y: 2}` is a ch
 A flow container copied onto a scalar or flow target keeps the target's same-line comment (`c: [1] # tc`); a block copy has no line for it, and the comment is held for a later line as yq's encoder holds it ([#7230](https://github.com/rust-works/succinctly/issues/7230)).
 Swept against yq v4.53.3 over 459 source-by-target pairs of scalar and container styles, tags and comments.
 Still not copied, where yq copies them: the node's own head and foot lines, and an anchor declaration nested inside a copied container (yq prints the `&y` twice; the pass writes no anchor mark of its own, so only the alias marks of [#2505](https://github.com/rust-works/succinctly/issues/2505) reach the copy).
-Still different for a copy: a flow container copied over a block target whose key line carries a comment (`c: # tc` / `  - 9`; yq drops the comment, this prints `c: [1] # tc`), a literal or folded source written over a single-quoted target is `c: "q\n"` here and a multi-line single-quoted scalar in yq (the string emitter, not the copy), a custom-tagged target given a `!!str 5` source reads the text as `5` (an integer) in yq's `-o=json` and stays the string `"5"` here, and under `-P` a container copied onto a target that carries an anchor or tag prints `c: &t # sc` here where yq prints the comment and the tag on separate lines, which it cannot read back.
+Still different for a copy: a literal or folded source written over a single-quoted target is `c: "q\n"` here and a multi-line single-quoted scalar in yq (the string emitter, not the copy), a custom-tagged target given a `!!str 5` source reads the text as `5` (an integer) in yq's `-o=json` and stays the string `"5"` here, and under `-P` a container copied onto a target that carries an anchor or tag prints `c: &t # sc` here where yq prints the comment and the tag on separate lines, which it cannot read back.
 
 **Rule 4(b)**, on the same `propagate_assign_alias_marks` pass: a computed `value` side
 (`.c = (.b + 1)`) is not a static read of `.b`, so the pass leaves `.c` a plain scalar
@@ -7532,10 +7532,8 @@ print the floated comment on the key's line and the key's own comment on a line 
 the key's indent, as yq does). An explicit key under such an anchor keeps the floated comment
 too ([#4384](https://github.com/rust-works/succinctly/issues/4384)): a scalar, quoted, block-scalar
 or empty `? b # own` shows it ahead of its own on every route, and a key that is itself a
-collection (`? [1, 2]`) does not take it, as in yq, but still reads as `""`. Still different: a flow-valued or empty-valued key (yq moves both
-comments onto the next entry, `b: {c: 1}` / `d: 3 # floated` / `# own`; succinctly keeps the
-floated one on `b`'s line and drops the other), and a key whose value is
-`null`.
+collection (`? [1, 2]`) does not take it, as in yq, but still reads as `""`.
+Since [#8999](https://github.com/rust-works/succinctly/issues/8999), a key line comment whose value is a flow collection (empty or non-empty), an alias, or a scalar with its own line comment is held in go-yaml's `key_line_comment` slot on both routes — moving both comments onto the next eligible mapping entry (`b: {c: 1}` / `d: 3 # floated` / `# own`), or dropping them when nothing follows — matching yq v4.53.3.
 A node's tag and quoting style are lost only on the routes that rebuild a sequence or mapping from document nodes and keep none of its presentation, which
 [#5429](https://github.com/rust-works/succinctly/issues/5429) still tracks (a stage that reads into a built sequence, arithmetic on a bound scalar, a computed slice bound in a slice that is not the whole query, `map_values(select(...))`).
 Within a sequence built from nodes, a mapping with a repeated key (ADR-0027) keeps the comment of the occurrence yq reads and drops the earlier one's (`.m as $x | [$x]` over `a: 1 # first` / `a: 2 # second` prints `a: 1` where yq prints `a: 1 # first`), because the presentation tree is keyed by key text.
