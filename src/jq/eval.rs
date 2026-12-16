@@ -55798,13 +55798,12 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let yq_noop = S::TAG == EvalTag::Yq;
     // #9004: a target that ends at an alias is rebound by a new node, which detaches it, and
     // one that is written an alias node read from the document becomes an alias of its anchor.
-    if S::TAG == EvalTag::Yq {
-        alias_identity::sever_rebound(
-            &paths,
-            &pristine,
-            alias_identity::Rebind::Assign(value_expr),
-        );
-    }
+    // jq mode returned above, and never installs a table.
+    alias_identity::sever_rebound(
+        &paths,
+        &pristine,
+        alias_identity::Rebind::Assign(value_expr),
+    );
     let assign_int_plan = (S::TAG == EvalTag::Yq && int_mapping_keys::has_scope())
         .then(|| int_mapping_keys::prepare_subtree_assign(&pristine, &paths, value_expr))
         .flatten();
