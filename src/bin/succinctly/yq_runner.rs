@@ -3748,6 +3748,8 @@ fn evaluate_yaml_direct_filtered(
                     if !results.is_empty() {
                         file_dom_origins(local_idx, results.len());
                         doc_results.push(results);
+                    } else {
+                        clear_last_dom_origins();
                     }
                 }
 
@@ -24010,6 +24012,9 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                             converted_origins.extend(core::iter::repeat(origin).take(pairs.len()));
                         }
                         converted.extend(pairs);
+                        if sink.halted().is_some() {
+                            break;
+                        }
                     }
                     if sink.report_count() != reports {
                         converted.clear();
@@ -27781,13 +27786,20 @@ fn generic_results_with_origins<C: DocumentCursor + Copy>(
         Some(jq::Control::Halt(code)) => Some(code),
     };
     if results.len() > 1 {
-        results = results
-            .into_iter()
-            .map(GenericResult::settle_lazy_seq)
-            .collect();
-        if let Some(at) = results.iter().position(GenericResult::is_failure) {
-            return failed(results.swap_remove(at));
+        let mut settled = Vec::with_capacity(results.len());
+        for result in results {
+            let result = result.settle_lazy_seq();
+            match result {
+                GenericResult::Error(_) | GenericResult::Break(_) => return failed(result),
+                GenericResult::Halt(code) => {
+                    origins.truncate(settled.len());
+                    settled.push(GenericResult::Halt(code));
+                    return (settled, origins);
+                }
+                other => settled.push(other),
+            }
         }
+        results = settled;
     }
     if let Some(code) = halt {
         results.push(GenericResult::Halt(code));
@@ -27799,32 +27811,547 @@ fn generic_results_with_origins<C: DocumentCursor + Copy>(
 /// results' origins, in the order of its results.
 struct DomOrigins {
     file: usize,
-    /// The documents' origins, filed so far, then those of the last evaluation of a document
-    /// (from `filed` on), not yet paired with its results.
+    /// The documents' origins, filed so far.
     origins: FileOrigins,
-    /// Where the last evaluation's origins start in `origins.flat`, or `None` when it read none.
-    last: Option<usize>,
+    /// Reusable scratch buffer holding the last evaluation's origins before
+    /// [`file_dom_origins`] commits them into `origins`.
+    last: Vec<jq::ResultOrigin>,
+    /// Whether `last` was populated by the current document's evaluation.
+    has_last: bool,
 }
 
-/// The origins of every result of one file's documents, all in one vector: one allocation per file,
-/// not per document, which a stream of small documents would pay for in memory (#2427).
-#[derive(Default)]
+/// Tag byte for a document whose origins were not read (`None`).
+const ORIGIN_TAG_ABSENT: u8 = 0;
+/// Tag byte for a document with zero results.
+const ORIGIN_TAG_EMPTY: u8 = 1;
+/// Prefix tags `0x80..=0xBF` add `1..=64` to the decoder's `cur_doc`.
+const ORIGIN_TAG_SKIP_BASE: u8 = 0x80;
+const ORIGIN_TAG_SKIP_MAX: u8 = 0xBF;
+/// Prefix tag followed by a LEB128 `usize` setting `cur_doc` directly.
+const ORIGIN_TAG_SET_DOC: u8 = 0xC0;
+/// LEB128 `len` results, all with origin `(0, 0)`.
+const ORIGIN_TAG_ALL_ZERO: u8 = 0xC1;
+/// LEB128 `len` results, all with origin `(local_doc, file)`.
+const ORIGIN_TAG_ALL_LOCAL: u8 = 0xC2;
+/// LEB128 `len` followed by `len.div_ceil(8)` LSB-first bitmask bytes
+/// (bit 1 = `(local_doc, file)`, bit 0 = `(0, 0)`).
+const ORIGIN_TAG_BITMASK: u8 = 0xC3;
+/// LEB128 `len` results stored verbatim in `FileOrigins::extra` (lossless fallback).
+const ORIGIN_TAG_EXTRA: u8 = 0xC4;
+/// Inline tag (`2..=127`) + LEB128 `count` consecutive documents sharing that tag.
+const ORIGIN_TAG_REPEAT: u8 = 0xC5;
+
+fn write_origin_varint(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn read_origin_varint(bytes: &mut &[u8]) -> Option<usize> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        if shift >= usize::BITS {
+            return None;
+        }
+        value |= ((byte & 0x7f) as usize) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+}
+
+/// Compact byte-stream encoding of every result's origin across one file's documents (#2427,
+/// #8940).
+///
+/// Most results in document `d` of file `f` have origin either `(0, 0)` (fresh/detached) or
+/// `(d, f)` (a node of that document). Documents with 1..=6 such results pack into a single tag
+/// byte `2..=127` (`(1 << len) | mask`), and consecutive documents sharing the same inline tag
+/// run-length encode (`tail_run` / `ORIGIN_TAG_REPEAT`), keeping 600k-document streams to 0–1 MB
+/// instead of 24–40 MB. Any non-standard `(document, file)` pair or `usize` index beyond `u32`
+/// is preserved losslessly with no truncation.
 struct FileOrigins {
-    flat: Vec<jq::ResultOrigin>,
-    /// Each document with results, in order: where its origins start in `flat` and how many there
-    /// are, `u32::MAX` for a document whose origins were not read.
-    documents: Vec<(u32, u32)>,
+    file: usize,
+    bytes: Vec<u8>,
+    extra: Vec<jq::ResultOrigin>,
+    /// Next `local_document` that continues without a jump prefix (valid while `!next_doc_overflow`).
+    next_doc: usize,
+    /// Trailing run count of consecutive documents sharing `tail_tag` (`0` = no active run).
+    tail_count: usize,
+    /// Inline tag (`2..=127`) for the trailing run when `tail_count > 0`.
+    tail_tag: u8,
+    /// Set after recording `local_document == usize::MAX` so the next document emits `SET_DOC`.
+    next_doc_overflow: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<FileOrigins>() <= 80);
+
+impl Default for FileOrigins {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl FileOrigins {
-    /// The origins of the `position`th document with results, if they were read.
-    fn document(&self, position: usize) -> Option<&[jq::ResultOrigin]> {
-        let &(start, len) = self.documents.get(position)?;
-        if len == u32::MAX {
+    fn new(file: usize) -> Self {
+        Self {
+            file,
+            bytes: Vec::new(),
+            extra: Vec::new(),
+            next_doc: 0,
+            tail_count: 0,
+            tail_tag: 0,
+            next_doc_overflow: false,
+        }
+    }
+
+    fn advance_next_doc(&mut self, local_document: usize) {
+        match local_document.checked_add(1) {
+            Some(next) => {
+                self.next_doc = next;
+                self.next_doc_overflow = false;
+            }
+            None => {
+                self.next_doc = 0;
+                self.next_doc_overflow = true;
+            }
+        }
+    }
+
+    fn inline_tag(&self, local_document: usize, origins: &[jq::ResultOrigin]) -> Option<u8> {
+        let len = origins.len();
+        if len == 0 || len > 6 {
             return None;
         }
-        let start = start as usize;
-        self.flat.get(start..start + len as usize)
+        let mut mask = 0u8;
+        for (i, origin) in origins.iter().enumerate() {
+            if origin.document == 0 && origin.file == 0 {
+                // bit stays 0 -> (0, 0)
+            } else if origin.document == local_document && origin.file == self.file {
+                mask |= 1u8 << i;
+            } else {
+                return None;
+            }
+        }
+        Some((1u8 << len) | mask)
+    }
+
+    fn flush_tail_run(&mut self) {
+        let count = core::mem::take(&mut self.tail_count);
+        let tag = self.tail_tag;
+        match count {
+            0 => {}
+            1 => self.bytes.push(tag),
+            2 => {
+                self.bytes.push(tag);
+                self.bytes.push(tag);
+            }
+            _ => {
+                self.bytes.push(ORIGIN_TAG_REPEAT);
+                self.bytes.push(tag);
+                write_origin_varint(&mut self.bytes, count);
+            }
+        }
+    }
+
+    fn emit_doc_jump(&mut self, local_document: usize) {
+        if let Some(skip) = (!self.next_doc_overflow)
+            .then(|| local_document.checked_sub(self.next_doc))
+            .flatten()
+            .filter(|skip| (1..=64).contains(skip))
+        {
+            self.bytes.push(ORIGIN_TAG_SKIP_BASE + (skip - 1) as u8);
+            return;
+        }
+        self.bytes.push(ORIGIN_TAG_SET_DOC);
+        write_origin_varint(&mut self.bytes, local_document);
+    }
+
+    fn push_inline_tag(&mut self, local_document: usize, tag: u8) {
+        if !self.next_doc_overflow && self.next_doc == local_document {
+            self.advance_next_doc(local_document);
+            if self.tail_count > 0 && self.tail_tag == tag {
+                self.tail_count += 1;
+                return;
+            }
+            if self.file == 0
+                && local_document == 1
+                && self.tail_count == 1
+                && self.bytes.is_empty()
+                && tag.leading_zeros() == self.tail_tag.leading_zeros()
+            {
+                // Doc 0 of file 0 has `(local_doc, file) == (0, 0)`, so any mask of the same
+                // inline length decodes every slot to `(0, 0)`.
+                self.tail_tag = tag;
+                self.tail_count = 2;
+                return;
+            }
+            self.flush_tail_run();
+            self.tail_tag = tag;
+            self.tail_count = 1;
+            return;
+        }
+        self.flush_tail_run();
+        self.emit_doc_jump(local_document);
+        self.advance_next_doc(local_document);
+        self.tail_tag = tag;
+        self.tail_count = 1;
+    }
+
+    fn prepare_non_inline(&mut self, local_document: usize) {
+        self.flush_tail_run();
+        if self.next_doc_overflow || self.next_doc != local_document {
+            self.emit_doc_jump(local_document);
+        }
+        self.advance_next_doc(local_document);
+    }
+
+    fn push_all_zero(&mut self, local_document: usize, len: usize) {
+        if len == 0 {
+            self.prepare_non_inline(local_document);
+            self.bytes.push(ORIGIN_TAG_EMPTY);
+        } else if len <= 6 {
+            self.push_inline_tag(local_document, 1u8 << len);
+        } else {
+            self.prepare_non_inline(local_document);
+            self.bytes.push(ORIGIN_TAG_ALL_ZERO);
+            write_origin_varint(&mut self.bytes, len);
+        }
+    }
+
+    fn push_document(&mut self, local_document: usize, origins: Option<&[jq::ResultOrigin]>) {
+        let Some(slice) = origins else {
+            self.prepare_non_inline(local_document);
+            self.bytes.push(ORIGIN_TAG_ABSENT);
+            return;
+        };
+        if slice.is_empty() {
+            self.prepare_non_inline(local_document);
+            self.bytes.push(ORIGIN_TAG_EMPTY);
+            return;
+        }
+        if let Some(tag) = self.inline_tag(local_document, slice) {
+            self.push_inline_tag(local_document, tag);
+            return;
+        }
+        self.prepare_non_inline(local_document);
+        let len = slice.len();
+        if slice.iter().all(|o| o.document == 0 && o.file == 0) {
+            self.bytes.push(ORIGIN_TAG_ALL_ZERO);
+            write_origin_varint(&mut self.bytes, len);
+        } else if slice
+            .iter()
+            .all(|o| o.document == local_document && o.file == self.file)
+        {
+            self.bytes.push(ORIGIN_TAG_ALL_LOCAL);
+            write_origin_varint(&mut self.bytes, len);
+        } else if slice.iter().all(|o| {
+            (o.document == 0 && o.file == 0)
+                || (o.document == local_document && o.file == self.file)
+        }) {
+            self.bytes.push(ORIGIN_TAG_BITMASK);
+            write_origin_varint(&mut self.bytes, len);
+            let start = self.bytes.len();
+            self.bytes.resize(start + len.div_ceil(8), 0);
+            for (i, o) in slice.iter().enumerate() {
+                if o.document != 0 || o.file != 0 {
+                    self.bytes[start + (i >> 3)] |= 1u8 << (i & 7);
+                }
+            }
+        } else {
+            self.bytes.push(ORIGIN_TAG_EXTRA);
+            write_origin_varint(&mut self.bytes, len);
+            self.extra.extend_from_slice(slice);
+        }
+    }
+
+    fn iter(&self) -> FileOriginsIter<'_> {
+        FileOriginsIter {
+            file: self.file,
+            bytes: &self.bytes,
+            extra: &self.extra,
+            cur_doc: 0,
+            active_count: 0,
+            active_tag: 0,
+            tail_count: self.tail_count,
+            tail_tag: self.tail_tag,
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.bytes.capacity() + self.extra.capacity() * core::mem::size_of::<jq::ResultOrigin>()
+    }
+}
+
+enum DocOriginsKind<'a> {
+    Inline {
+        mask: u8,
+        index: u8,
+        len: u8,
+    },
+    AllZero {
+        remaining: usize,
+    },
+    AllLocal {
+        remaining: usize,
+    },
+    Bitmask {
+        bytes: &'a [u8],
+        index: usize,
+        len: usize,
+    },
+    Extra(core::slice::Iter<'a, jq::ResultOrigin>),
+}
+
+/// Iterator over one document's decoded [`jq::ResultOrigin`] values.
+struct DocOrigins<'a> {
+    local_doc: usize,
+    file: usize,
+    kind: DocOriginsKind<'a>,
+}
+
+impl Iterator for DocOrigins<'_> {
+    type Item = jq::ResultOrigin;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.kind {
+            DocOriginsKind::Inline { mask, index, len } => {
+                if *index >= *len {
+                    return None;
+                }
+                let local = (*mask & (1u8 << *index)) != 0;
+                *index += 1;
+                Some(if local {
+                    jq::ResultOrigin {
+                        document: self.local_doc,
+                        file: self.file,
+                    }
+                } else {
+                    jq::ResultOrigin {
+                        document: 0,
+                        file: 0,
+                    }
+                })
+            }
+            DocOriginsKind::AllZero { remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                Some(jq::ResultOrigin {
+                    document: 0,
+                    file: 0,
+                })
+            }
+            DocOriginsKind::AllLocal { remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                Some(jq::ResultOrigin {
+                    document: self.local_doc,
+                    file: self.file,
+                })
+            }
+            DocOriginsKind::Bitmask { bytes, index, len } => {
+                if *index >= *len {
+                    return None;
+                }
+                let local = (bytes[*index >> 3] & (1u8 << (*index & 7))) != 0;
+                *index += 1;
+                Some(if local {
+                    jq::ResultOrigin {
+                        document: self.local_doc,
+                        file: self.file,
+                    }
+                } else {
+                    jq::ResultOrigin {
+                        document: 0,
+                        file: 0,
+                    }
+                })
+            }
+            DocOriginsKind::Extra(iter) => iter.next().copied(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for DocOrigins<'_> {
+    fn len(&self) -> usize {
+        match &self.kind {
+            DocOriginsKind::Inline { index, len, .. } => (*len - *index) as usize,
+            DocOriginsKind::AllZero { remaining } | DocOriginsKind::AllLocal { remaining } => {
+                *remaining
+            }
+            DocOriginsKind::Bitmask { index, len, .. } => *len - *index,
+            DocOriginsKind::Extra(iter) => iter.len(),
+        }
+    }
+}
+
+/// Sequential decoder over the documents recorded in a [`FileOrigins`].
+struct FileOriginsIter<'a> {
+    file: usize,
+    bytes: &'a [u8],
+    extra: &'a [jq::ResultOrigin],
+    cur_doc: usize,
+    active_count: usize,
+    active_tag: u8,
+    tail_count: usize,
+    tail_tag: u8,
+}
+
+impl<'a> FileOriginsIter<'a> {
+    fn decode_inline(&self, local_doc: usize, tag: u8) -> DocOrigins<'a> {
+        let len = 7 - tag.leading_zeros() as u8;
+        let mask = tag & ((1u8 << len) - 1);
+        DocOrigins {
+            local_doc,
+            file: self.file,
+            kind: DocOriginsKind::Inline {
+                mask,
+                index: 0,
+                len,
+            },
+        }
+    }
+}
+
+impl<'a> Iterator for FileOriginsIter<'a> {
+    type Item = Option<DocOrigins<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.active_count > 0 {
+            let doc = self.cur_doc;
+            self.cur_doc = self.cur_doc.wrapping_add(1);
+            self.active_count -= 1;
+            return Some(Some(self.decode_inline(doc, self.active_tag)));
+        }
+
+        while let Some((&tag, rest)) = self.bytes.split_first() {
+            self.bytes = rest;
+            match tag {
+                ORIGIN_TAG_SKIP_BASE..=ORIGIN_TAG_SKIP_MAX => {
+                    let skip = (tag - ORIGIN_TAG_SKIP_BASE) as usize + 1;
+                    self.cur_doc = self.cur_doc.wrapping_add(skip);
+                }
+                ORIGIN_TAG_SET_DOC => {
+                    self.cur_doc = read_origin_varint(&mut self.bytes)?;
+                }
+                ORIGIN_TAG_ABSENT => {
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(None);
+                }
+                ORIGIN_TAG_EMPTY => {
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(Some(DocOrigins {
+                        local_doc: 0,
+                        file: self.file,
+                        kind: DocOriginsKind::AllZero { remaining: 0 },
+                    }));
+                }
+                2..=127 => {
+                    let doc = self.cur_doc;
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(Some(self.decode_inline(doc, tag)));
+                }
+                ORIGIN_TAG_REPEAT => {
+                    let (&inline_tag, rest) = self.bytes.split_first()?;
+                    self.bytes = rest;
+                    let count = read_origin_varint(&mut self.bytes)?;
+                    if count == 0 {
+                        continue;
+                    }
+                    let doc = self.cur_doc;
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    if count > 1 {
+                        self.active_tag = inline_tag;
+                        self.active_count = count - 1;
+                    }
+                    return Some(Some(self.decode_inline(doc, inline_tag)));
+                }
+                ORIGIN_TAG_ALL_ZERO => {
+                    let len = read_origin_varint(&mut self.bytes)?;
+                    let doc = self.cur_doc;
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(Some(DocOrigins {
+                        local_doc: doc,
+                        file: self.file,
+                        kind: DocOriginsKind::AllZero { remaining: len },
+                    }));
+                }
+                ORIGIN_TAG_ALL_LOCAL => {
+                    let len = read_origin_varint(&mut self.bytes)?;
+                    let doc = self.cur_doc;
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(Some(DocOrigins {
+                        local_doc: doc,
+                        file: self.file,
+                        kind: DocOriginsKind::AllLocal { remaining: len },
+                    }));
+                }
+                ORIGIN_TAG_BITMASK => {
+                    let len = read_origin_varint(&mut self.bytes)?;
+                    let nbytes = len.div_ceil(8);
+                    if self.bytes.len() < nbytes {
+                        return None;
+                    }
+                    let (mask_bytes, rest) = self.bytes.split_at(nbytes);
+                    self.bytes = rest;
+                    let doc = self.cur_doc;
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(Some(DocOrigins {
+                        local_doc: doc,
+                        file: self.file,
+                        kind: DocOriginsKind::Bitmask {
+                            bytes: mask_bytes,
+                            index: 0,
+                            len,
+                        },
+                    }));
+                }
+                ORIGIN_TAG_EXTRA => {
+                    let len = read_origin_varint(&mut self.bytes)?;
+                    if self.extra.len() < len {
+                        return None;
+                    }
+                    let (slice, rest) = self.extra.split_at(len);
+                    self.extra = rest;
+                    let doc = self.cur_doc;
+                    self.cur_doc = self.cur_doc.wrapping_add(1);
+                    return Some(Some(DocOrigins {
+                        local_doc: doc,
+                        file: self.file,
+                        kind: DocOriginsKind::Extra(slice.iter()),
+                    }));
+                }
+                _ => return None,
+            }
+        }
+
+        if self.tail_count > 0 {
+            let doc = self.cur_doc;
+            self.cur_doc = self.cur_doc.wrapping_add(1);
+            self.tail_count -= 1;
+            return Some(Some(self.decode_inline(doc, self.tail_tag)));
+        }
+
+        None
     }
 }
 
@@ -27842,8 +28369,9 @@ impl DomOriginsScope {
         DOM_ORIGINS.with(|origins| {
             *origins.borrow_mut() = Some(DomOrigins {
                 file,
-                origins: FileOrigins::default(),
-                last: None,
+                origins: FileOrigins::new(file),
+                last: Vec::new(),
+                has_last: false,
             });
         });
         Self
@@ -27908,39 +28436,34 @@ fn dom_branch_origins(
         .collect()
 }
 
+/// Discards any pending origins recorded for a document that produced no results.
+fn clear_last_dom_origins() {
+    DOM_ORIGINS.with(|origins| {
+        if let Some(origins) = origins.borrow_mut().as_mut() {
+            origins.has_last = false;
+            origins.last.clear();
+        }
+    });
+}
+
 /// Files the origins of the results a document's evaluation answered: `results` of them, or none
 /// when they cannot be paired with the results (the caller then separates as before).
 fn file_dom_origins(local_document: usize, results: usize) {
     DOM_ORIGINS.with(|origins| {
         if let Some(origins) = origins.borrow_mut().as_mut() {
             let first_document = origins.file == 0 && local_document == 0;
-            let file = &mut origins.origins;
-            let start = origins.last.take().unwrap_or(file.flat.len());
-            let read = file.flat.len() - start;
-            let paired = if read == results {
-                true
+            let has_last = origins.has_last;
+            origins.has_last = false;
+            if has_last && origins.last.len() == results {
+                origins
+                    .origins
+                    .push_document(local_document, Some(&origins.last));
             } else if first_document {
-                file.flat.truncate(start);
-                file.flat.resize(
-                    start + results,
-                    jq::ResultOrigin {
-                        document: 0,
-                        file: 0,
-                    },
-                );
-                true
+                origins.origins.push_all_zero(local_document, results);
             } else {
-                file.flat.truncate(start);
-                false
-            };
-            let entry = match (u32::try_from(start), u32::try_from(results)) {
-                (Ok(start), Ok(len)) if paired && len != u32::MAX => (start, len),
-                _ => {
-                    file.flat.truncate(start);
-                    (0, u32::MAX)
-                }
-            };
-            file.documents.push(entry);
+                origins.origins.push_document(local_document, None);
+            }
+            origins.last.clear();
         }
     });
 }
@@ -27950,9 +28473,9 @@ fn file_dom_origins(local_document: usize, results: usize) {
 fn set_last_dom_origins(last: impl IntoIterator<Item = jq::ResultOrigin>) {
     DOM_ORIGINS.with(|origins| {
         if let Some(origins) = origins.borrow_mut().as_mut() {
-            let start = *origins.last.get_or_insert(origins.origins.flat.len());
-            origins.origins.flat.truncate(start);
-            origins.origins.flat.extend(last);
+            origins.last.clear();
+            origins.last.extend(last);
+            origins.has_last = true;
         }
     });
 }
@@ -31601,13 +32124,17 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 output_basis_format(&args, &input_files, source_format),
             );
 
-            let file_origins = all_origins.get_mut(file_idx).map(std::mem::take);
-            for (document_position, results) in doc_results.into_iter().enumerate() {
+            let file_origins = all_origins
+                .get_mut(file_idx)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let mut file_origins_iter = file_origins.iter();
+            for results in doc_results {
                 // #2427: each result is separated by its own document and file, as yq's printer
                 // separates it, where the route read them.
-                let origins = file_origins
-                    .as_ref()
-                    .and_then(|origins| origins.document(document_position))
+                let mut origins = file_origins_iter
+                    .next()
+                    .flatten()
                     .filter(|origins| origins.len() == results.len())
                     .filter(|_| {
                         per_result_origin
@@ -31615,7 +32142,6 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                             && !output_config.no_doc
                             && front_matter_body.is_none()
                     });
-                let mut origins = origins.map(|origins| origins.iter().copied());
                 // Add document separator in YAML mode for multi-doc,
                 // between YAML-resolved documents only, not before the
                 // first one (`any_yaml_doc_output`, see this loop's own
@@ -36642,5 +37168,171 @@ mod tests {
             .into(),
         );
         assert!(!values_render_identically(&obj_ab, &obj_ba));
+    }
+
+    #[test]
+    fn file_origins_compact_encoding_size_and_roundtrip_8940() {
+        let o = |document, file| jq::ResultOrigin { document, file };
+        let decode_all = |fo: &FileOrigins| -> Vec<Option<Vec<jq::ResultOrigin>>> {
+            fo.iter()
+                .map(|doc| {
+                    doc.map(|mut it| {
+                        let expected_len = it.len();
+                        let mut out = Vec::new();
+                        while let Some(item) = it.next() {
+                            out.push(item);
+                            assert_eq!(it.len(), expected_len - out.len());
+                        }
+                        assert_eq!(it.len(), 0);
+                        out
+                    })
+                })
+                .collect()
+        };
+
+        // Default / empty FileOrigins yields no documents and allocates nothing.
+        let empty = FileOrigins::default();
+        assert_eq!(empty.heap_bytes(), 0);
+        assert_eq!(decode_all(&empty), Vec::new());
+
+        // 600k uniform documents (`.name, "x"`): RLE keeps heap allocation at zero bytes.
+        let mut uniform = FileOrigins::new(0);
+        for doc in 0..600_000usize {
+            uniform.push_document(doc, Some(&[o(doc, 0), o(0, 0)]));
+        }
+        assert_eq!(uniform.heap_bytes(), 0);
+        let mut uniform_iter = uniform.iter();
+        for doc in 0..5usize {
+            let items: Vec<_> = uniform_iter.next().unwrap().unwrap().collect();
+            assert_eq!(items, [o(doc, 0), o(0, 0)]);
+        }
+        assert_eq!(uniform_iter.count(), 600_000 - 5);
+
+        // 600k alternating documents (`.opt // "d"`): <= 1 MiB (down from 24 MiB).
+        let mut alternating = FileOrigins::new(0);
+        for doc in 0..600_000usize {
+            let origin = if doc % 2 == 0 { o(doc, 0) } else { o(0, 0) };
+            alternating.push_document(doc, Some(&[origin]));
+        }
+        assert_eq!(alternating.bytes.len(), 600_000 - 1);
+        assert!(
+            alternating.heap_bytes() <= 1_048_576,
+            "alternating 600k docs used {} bytes",
+            alternating.heap_bytes()
+        );
+        let mut alt_iter = alternating.iter();
+        for doc in 0..10usize {
+            let expected = if doc % 2 == 0 { o(doc, 0) } else { o(0, 0) };
+            let items: Vec<_> = alt_iter.next().unwrap().unwrap().collect();
+            assert_eq!(items, [expected]);
+        }
+        assert_eq!(alt_iter.count(), 600_000 - 10);
+
+        // Multi-file (file = 2) roundtrip covering inline 1..=6, skips (1, 64, 65), non-monotonic,
+        // usize::MAX (no u32 truncation), absent, empty, AllZero, AllLocal, Bitmask, Extra, RLE.
+        let file = 2usize;
+        let mut fo = FileOrigins::new(file);
+        let mut expected: Vec<Option<Vec<jq::ResultOrigin>>> = Vec::new();
+
+        // Doc 0 of file 2: distinguishes (0, 2) from (0, 0).
+        let d0 = vec![o(0, file), o(0, 0)];
+        fo.push_document(0, Some(&d0));
+        expected.push(Some(d0));
+
+        // Run of 5 identical inline docs (flushes via ORIGIN_TAG_REPEAT).
+        for doc in 1..=5usize {
+            let row = vec![o(0, 0), o(doc, file), o(doc, file)];
+            fo.push_document(doc, Some(&row));
+            expected.push(Some(row));
+        }
+
+        // Inline lengths 1..=6 with mixed patterns.
+        let d6 = vec![
+            o(0, 0),
+            o(6, file),
+            o(0, 0),
+            o(6, file),
+            o(6, file),
+            o(0, 0),
+        ];
+        fo.push_document(6, Some(&d6));
+        expected.push(Some(d6));
+
+        // Absent (None) and empty (Some(&[])).
+        fo.push_document(7, None);
+        expected.push(None);
+        fo.push_document(8, Some(&[]));
+        expected.push(Some(Vec::new()));
+
+        // Short skip (skip = 1 -> doc 10) and max 1-byte skip (skip = 64 -> doc 75).
+        let d10 = vec![o(10, file)];
+        fo.push_document(10, Some(&d10));
+        expected.push(Some(d10));
+        let d75 = vec![o(75, file), o(0, 0)];
+        fo.push_document(75, Some(&d75));
+        expected.push(Some(d75));
+
+        // Longer skip (skip = 65 -> doc 141, uses ORIGIN_TAG_SET_DOC).
+        let d141 = vec![o(141, file); 10];
+        fo.push_document(141, Some(&d141));
+        expected.push(Some(d141));
+
+        // AllZero > 6 (len 9) via push_all_zero, plus push_all_zero for len 0 and len 3.
+        fo.push_all_zero(142, 9);
+        expected.push(Some(vec![o(0, 0); 9]));
+        fo.push_all_zero(143, 0);
+        expected.push(Some(Vec::new()));
+        fo.push_all_zero(144, 3);
+        expected.push(Some(vec![o(0, 0); 3]));
+
+        // Mixed bitmask spanning multiple bytes (len 17).
+        let d145: Vec<_> = (0..17)
+            .map(|i| if i % 3 == 0 { o(145, file) } else { o(0, 0) })
+            .collect();
+        fo.push_document(145, Some(&d145));
+        expected.push(Some(d145));
+
+        // Extra fallback: custom (document, file) pairs neither (0, 0) nor (local_doc, file).
+        let d146 = vec![o(99, 7), o(0, 0), o(146, file), o(usize::MAX, usize::MAX)];
+        fo.push_document(146, Some(&d146));
+        expected.push(Some(d146));
+
+        // Indices beyond u32::MAX (usize::MAX) and non-monotonic jump back to 5.
+        let dmax = vec![o(usize::MAX, file), o(0, 0)];
+        fo.push_document(usize::MAX, Some(&dmax));
+        expected.push(Some(dmax));
+        let d5 = vec![o(5, file)];
+        fo.push_document(5, Some(&d5));
+        expected.push(Some(d5));
+
+        assert_eq!(decode_all(&fo), expected);
+
+        // DomOriginsScope integration: first_document auto-fill, clear_last_dom_origins, mismatch.
+        let taken = {
+            let _scope = DomOriginsScope::enter(0);
+            // Doc 0 of file 0 without set_last_dom_origins -> auto-fills (0, 0) x 2.
+            file_dom_origins(0, 2);
+            // Doc 1 records origins then produces 0 results -> cleared so it doesn't leak to doc 2.
+            set_last_dom_origins([o(1, 0)]);
+            clear_last_dom_origins();
+            // Doc 2 produces 1 result with no origins recorded -> unpaired (None).
+            file_dom_origins(2, 1);
+            // Doc 3 produces 2 results with matching origins.
+            set_last_dom_origins([o(3, 0), o(0, 0)]);
+            file_dom_origins(3, 2);
+            // Doc 4 produces 2 results with mismatched count (1 origin) -> unpaired (None).
+            set_last_dom_origins([o(4, 0)]);
+            file_dom_origins(4, 2);
+            DomOriginsScope::take_documents()
+        };
+        assert_eq!(
+            decode_all(&taken),
+            [
+                Some(vec![o(0, 0), o(0, 0)]),
+                None,
+                Some(vec![o(3, 0), o(0, 0)]),
+                None,
+            ]
+        );
     }
 }
