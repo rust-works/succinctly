@@ -7785,6 +7785,67 @@ fn splice_copied_merge_object(map: &mut ObjectMap) {
     *map = spliced;
 }
 
+impl ObjectMap {
+    /// Look up `name` in this mapping, following copied YAML `<<` merge entries when
+    /// [`has_copied_merge`](Self::has_copied_merge) is set (#9015).
+    ///
+    /// Mirrors yq's default-mode traversal (`YamlFields::traverse_fields`): walks entries in
+    /// document order, recursing into each `<<` mapping (or sequence of mappings in listed order),
+    /// last writer wins. A lookup of `"<<"` itself returns the mapping's own entry without
+    /// recursing.
+    #[inline]
+    pub fn get_following_copied_merge(&self, name: &str) -> Option<&OwnedValue> {
+        if !self.has_copied_merge() || name == "<<" {
+            return self.get(name);
+        }
+        self.get_following_copied_merge_cold(name, 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_following_copied_merge_cold(&self, name: &str, depth: usize) -> Option<&OwnedValue> {
+        if depth >= MAX_VALUE_TREE_DEPTH {
+            return self.get(name);
+        }
+        let mut result: Option<&OwnedValue> = None;
+        for (k, v) in self.occurrences() {
+            if k == "<<" {
+                match v {
+                    OwnedValue::Object(src) => {
+                        if let Some(hit) = src.get_following_copied_merge_at_depth(name, depth + 1)
+                        {
+                            result = Some(hit);
+                        }
+                    }
+                    OwnedValue::Array(items) => {
+                        for item in items.iter() {
+                            if let OwnedValue::Object(src) = item {
+                                if let Some(hit) =
+                                    src.get_following_copied_merge_at_depth(name, depth + 1)
+                                {
+                                    result = Some(hit);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if k == name {
+                result = Some(v);
+            }
+        }
+        result
+    }
+
+    #[inline]
+    fn get_following_copied_merge_at_depth(&self, name: &str, depth: usize) -> Option<&OwnedValue> {
+        if !self.has_copied_merge() {
+            return self.get(name);
+        }
+        self.get_following_copied_merge_cold(name, depth)
+    }
+}
+
 /// The refusal of a value or document of `len` bytes that no [`JsonIndex`](crate::json::JsonIndex)
 /// can hold, for the reindex bridge and for the CLI's reader of such a document (#7425): one of
 /// more than 4 GiB whose interest bits or balanced parentheses pass

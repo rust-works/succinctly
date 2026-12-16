@@ -2224,6 +2224,96 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         Some((field, rest))
     }
 
+    /// Whether this object came from a reindex-bridged `ObjectMap` carrying a copied YAML `<<`
+    /// merge entry (#8766, #9015).
+    ///
+    /// Zero-cost `false` for every non-bridge index and every jq-mode document (`copied_merges` is
+    /// empty).
+    #[inline]
+    fn has_copied_merge(&self) -> bool {
+        let Some(slot) = &self.slot else {
+            return false;
+        };
+        if slot.index.copied_merges.is_empty() {
+            return false;
+        }
+        self.whole_container_cursor()
+            .and_then(|c| c.text_position())
+            .is_some_and(|offset| slot.index.has_copied_merge_at(offset))
+    }
+
+    /// Look up `name` in a reindex-bridged object carrying a copied YAML `<<` merge entry (#9015).
+    ///
+    /// Follows `"<<"` mappings (and sequences of mappings in listed order) recursively with
+    /// last-writer-wins precedence, matching `ObjectMap::get_following_copied_merge` and
+    /// `YamlFields::traverse_fields`.
+    #[cold]
+    #[inline(never)]
+    fn find_cursor_following_copied_merge(
+        &self,
+        name: &str,
+        depth: usize,
+    ) -> (Result<Option<JsonCursor<'a, W>>, EvalError>, usize)
+    where
+        W: Clone,
+    {
+        if depth >= MAX_VALUE_TREE_DEPTH {
+            return (Ok(None), 0);
+        }
+        let mut fields = *self;
+        let mut winner: Option<JsonCursor<'a, W>> = None;
+        let mut walked = 0usize;
+        while let Some((field, rest)) = fields.uncons() {
+            walked += 1;
+            if let StandardJson::String(key_str) = field.key() {
+                if let Ok(key) = key_str.as_str() {
+                    if key == "<<" {
+                        match field.value() {
+                            StandardJson::Object(src_fields) => {
+                                let hit = if src_fields.has_copied_merge() {
+                                    src_fields
+                                        .find_cursor_following_copied_merge(name, depth + 1)
+                                        .0
+                                } else {
+                                    src_fields.find_cursor(name)
+                                };
+                                match hit {
+                                    Ok(Some(cursor)) => winner = Some(cursor),
+                                    Ok(None) => {}
+                                    Err(e) => return (Err(e), 0),
+                                }
+                            }
+                            StandardJson::Array(mut elems) => {
+                                while let Some((elem, tail)) = elems.uncons() {
+                                    if let StandardJson::Object(src_fields) = elem {
+                                        let hit = if src_fields.has_copied_merge() {
+                                            src_fields
+                                                .find_cursor_following_copied_merge(name, depth + 1)
+                                                .0
+                                        } else {
+                                            src_fields.find_cursor(name)
+                                        };
+                                        match hit {
+                                            Ok(Some(cursor)) => winner = Some(cursor),
+                                            Ok(None) => {}
+                                            Err(e) => return (Err(e), 0),
+                                        }
+                                    }
+                                    elems = tail;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if key == name {
+                        winner = Some(field.value_cursor());
+                    }
+                }
+            }
+            fields = rest;
+        }
+        (Ok(winner), walked)
+    }
+
     /// Find a field by name.
     ///
     /// A duplicate JSON key collapses to its *last* occurrence, matching
@@ -2263,6 +2353,12 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
     where
         W: Clone,
     {
+        if self.has_copied_merge() && name != "<<" {
+            return self
+                .find_cursor_following_copied_merge(name, 0)
+                .0
+                .map(|opt| opt.map(|cursor| cursor.value()));
+        }
         // STYLE-0013-TAIL: this is `child_tail_gap_ok`'s single `Some(last)` arm
         // written out, and routing it there would be behaviour-preserving --
         // `JsonCursor::malformed_delimiter_error()` *is*
@@ -2414,6 +2510,9 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
     where
         W: Clone,
     {
+        if self.has_copied_merge() && name != "<<" {
+            return self.find_cursor_following_copied_merge(name, 0);
+        }
         // STYLE-0013-TAIL: `find`'s cursor-returning twin, exempt for the same
         // reason -- routing to `child_tail_gap_ok` is behaviour-preserving but
         // pointless, and the `container_tail_gap_ok` that would actually close
@@ -2513,7 +2612,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         W: Clone,
     {
         debug_assert_eq!(names.len(), found.len());
-        if names.len() > MAX_NAMES_PER_WALK {
+        if names.len() > MAX_NAMES_PER_WALK || self.has_copied_merge() {
             return crate::jq::document::find_cursors_one_by_one(self, names, found);
         }
         // STYLE-0013-TAIL: `find_cursor_counted`'s walk for several names, exempt for its reason: the
@@ -6877,15 +6976,7 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for JsonFields<'a, W> {
 
     #[inline]
     fn has_resolvable_merge_key(&self) -> bool {
-        let Some(slot) = &self.slot else {
-            return false;
-        };
-        if slot.index.copied_merges.is_empty() {
-            return false;
-        }
-        self.whole_container_cursor()
-            .and_then(|c| c.text_position())
-            .is_some_and(|offset| slot.index.has_copied_merge_at(offset))
+        self.has_copied_merge()
     }
 
     fn uncons(&self) -> Option<(DocumentField<Self::Value, Self::Cursor>, Self)> {
@@ -6942,6 +7033,9 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentFields for JsonFields<'a, W> {
     /// list, and an empty container's tagged slot (#3180), hold none.
     #[inline]
     fn head_key_cursor(&self) -> Option<Self::Cursor> {
+        if self.has_copied_merge() {
+            return None;
+        }
         self.current()
     }
 

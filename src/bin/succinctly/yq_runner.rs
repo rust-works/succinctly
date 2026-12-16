@@ -9012,12 +9012,10 @@ fn is_tree_merge_key(tree: &CommentTree) -> bool {
 
 /// Declared anchor metadata collected from the root `CommentTree` before any `explode` clears
 /// anchor declarations (#8740): `style` and `tag` let `owned_merge_source_tag` report the target's
-/// actual YAML tag (`!!str`, `!foo`, etc.) when refusing a non-mapping alias under `"<<"`, and
-/// `has_merge` tracks whether the anchor itself holds a `<<` merge (#8503).
+/// actual YAML tag (`!!str`, `!foo`, etc.) when refusing a non-mapping alias under `"<<"`.
 struct DeclaredAnchorInfo {
     style: &'static str,
     tag: Option<String>,
-    has_merge: bool,
 }
 
 type DeclaredAnchorMeta = IndexMap<String, DeclaredAnchorInfo>;
@@ -9028,7 +9026,6 @@ fn collect_declared_anchors(tree: &CommentTree, out: &mut DeclaredAnchorMeta) {
             .or_insert_with(|| DeclaredAnchorInfo {
                 style: tree.style(),
                 tag: tree.meta().tag().map(str::to_string),
-                has_merge: tree.meta().merge_record().is_some() || is_tree_merge_key(tree),
             });
     }
     match tree {
@@ -9151,14 +9148,52 @@ fn clear_anchors_recursive(tree: &mut CommentTree) {
     }
 }
 
-/// Expand or drop a non-`!!merge` `"<<"` entry in `map` during `explode(...)` in default mode,
-/// matching yq v4.53.3's `explodeNode` which checks key text `"<<"` (#8740).
+/// Clear every `MappingMergeRecord` in `tree` while keeping `*alias` marks and key styles intact
+/// (#9015).
+///
+/// Used under `-o=json` when a node was copied (`to_entries`, `pick`, `omit`, `+`, `*`,
+/// `.x = load(...)`, or constructions) so nested `!!merge <<` stays an entry as in yq while quoted
+/// `"<<"` keys still expand via their `*alias` marks (#8740).
+pub(super) fn clear_merge_records_recursive(tree: &mut CommentTree) {
+    tree.meta_mut().clear_merge_record();
+    match tree {
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+        CommentTree::Array(_, items) => {
+            items.iter_mut().for_each(clear_merge_records_recursive);
+        }
+        CommentTree::Object(_, fields, _) => {
+            fields.values_mut().for_each(clear_merge_records_recursive);
+        }
+    }
+}
+
+/// Expand or drop a `"<<"` entry in `map` during `explode(...)` in default mode (#8740, #9015).
+///
+/// Covers both non-`!!merge` `"<<"` keys (which yq v4.53.3's `explodeNode` checks by key text) and
+/// copied `!!merge <<` entries whose source anchor itself merges and was already visited/exploded
+/// (`should_expand_double_lt_for_json_visited`).
 fn explode_default_merge_at_node(
     map: &mut ObjectMap,
     tree: &mut CommentTree,
     anchors: &DeclaredAnchorMeta,
+    visited: &std::collections::BTreeSet<String>,
 ) -> Result<(), EvalError> {
-    if !map.contains_key("<<") || is_tree_merge_key(tree) {
+    explode_default_merge_at_node_at_depth(map, tree, anchors, visited, 0)
+}
+
+fn explode_default_merge_at_node_at_depth(
+    map: &mut ObjectMap,
+    tree: &mut CommentTree,
+    anchors: &DeclaredAnchorMeta,
+    visited: &std::collections::BTreeSet<String>,
+    depth: usize,
+) -> Result<(), EvalError> {
+    if depth >= succinctly::jq::MAX_VALUE_TREE_DEPTH {
+        return Ok(());
+    }
+    let should_expand = should_expand_double_lt_for_json_visited(tree, visited)
+        || (depth > 0 && map.has_copied_merge());
+    if !map.contains_key("<<") || !should_expand {
         return Ok(());
     }
     if !matches!(tree, CommentTree::Object(..)) {
@@ -9210,6 +9245,27 @@ fn explode_default_merge_at_node(
     let source_count = sources.len();
     for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
         let is_last = src_idx + 1 == source_count;
+        let expanded_pair = if src_map.contains_key("<<")
+            && (should_expand_double_lt_for_json_visited(src_tree, visited)
+                || src_map.has_copied_merge())
+        {
+            let mut expanded_map = src_map.clone();
+            let mut expanded_tree = src_tree.clone();
+            explode_default_merge_at_node_at_depth(
+                &mut expanded_map,
+                &mut expanded_tree,
+                anchors,
+                visited,
+                depth + 1,
+            )?;
+            Some((expanded_map, expanded_tree))
+        } else {
+            None
+        };
+        let (src_map, src_tree) = match &expanded_pair {
+            Some((em, et)) => (em, et),
+            None => (src_map, src_tree),
+        };
         for (sk, sv) in src_map {
             if is_last && later_own.contains(sk) {
                 continue;
@@ -9252,13 +9308,17 @@ fn has_non_merge_double_lt(value: &OwnedValue, tree: &CommentTree) -> bool {
     }
 }
 
-/// Whether `tree`'s `"<<"` entry should be expanded or dropped in owned default-mode `-o=json`:
+/// Whether `tree`'s `"<<"` entry should be expanded or dropped in owned default-mode `-o=json` or
+/// `explode(...)` (#8740, #8503, #9015):
 /// - Any non-`!!merge` `"<<"` key (`"<<": ...`, `'<<': ...`, `!!str <<: ...`) expands or drops by
 ///   key text (#8740).
-/// - A `!!merge <<` entry copied from a merged source anchor that is itself declared in the same
-///   output document (e.g. `mid: &mid {<<: *base, r: 3}` then `a[0]: {<<: *mid, z: 9}`, #8503)
-///   also expands, matching yq's in-place explosion of `&mid` before `a[0]` merges it.
-fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchorMeta) -> bool {
+/// - A `!!merge <<` entry copied from a merged source anchor that has already been visited in
+///   document order (e.g. `mid: &mid {<<: *base, r: 3}` before `d: {<<: *mid, z: 9}`) also
+///   expands, matching yq's in-place explosion of `&mid` before `d` merges it.
+fn should_expand_double_lt_for_json_visited(
+    tree: &CommentTree,
+    visited: &std::collections::BTreeSet<String>,
+) -> bool {
     if !matches!(tree, CommentTree::Object(..)) {
         return false;
     }
@@ -9267,25 +9327,56 @@ fn should_expand_double_lt_for_json(tree: &CommentTree, anchors: &DeclaredAnchor
     }
     tree.meta().merge_record().is_some_and(|record| {
         record.slots.iter().any(|slot| match slot {
-            MergeSlotRecord::Merge(entry) => entry
-                .anchors
-                .iter()
-                .any(|a| anchors.get(a).is_some_and(|info| info.has_merge)),
+            MergeSlotRecord::Merge(entry) => entry.anchors.iter().any(|a| visited.contains(a)),
             MergeSlotRecord::Local(_) => false,
         })
     })
 }
 
+fn record_visited_merge_anchor(
+    tree: &CommentTree,
+    visited: &mut std::collections::BTreeSet<String>,
+) {
+    if let Some(name) = tree.declared_anchor() {
+        if tree.meta().merge_record().is_some() || is_tree_merge_key(tree) {
+            visited.insert(name.to_string());
+        }
+    }
+}
+
+fn collect_visited_merge_anchors_recursive(
+    tree: &CommentTree,
+    visited: &mut std::collections::BTreeSet<String>,
+) {
+    record_visited_merge_anchor(tree, visited);
+    match tree {
+        CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
+        CommentTree::Array(_, items) => {
+            for item in items {
+                collect_visited_merge_anchors_recursive(item, visited);
+            }
+        }
+        CommentTree::Object(_, fields, _) => {
+            for child in fields.values() {
+                collect_visited_merge_anchors_recursive(child, visited);
+            }
+        }
+    }
+}
+
 /// Apply yq's default-mode JSON merge expansion to every mapping in `value` holding an expandable
-/// `"<<"` key (#8740, #8503), mirroring `MergeView::JsonRendering` for owned results.
+/// `"<<"` key (#8740, #8503, #9015), mirroring `MergeView::JsonRendering` in document walk order.
 fn explode_default_merges_for_json(
     value: &mut OwnedValue,
     tree: &CommentTree,
     anchors: &DeclaredAnchorMeta,
+    visited: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), EvalError> {
     match value {
         OwnedValue::Object(map) => {
-            if should_expand_double_lt_for_json(tree, anchors) {
+            let expand_self = should_expand_double_lt_for_json_visited(tree, visited);
+            record_visited_merge_anchor(tree, visited);
+            if expand_self {
                 if let Some(merge_val) = map.get("<<") {
                     let merge_tree = tree.field("<<");
                     let sources = collect_default_merge_sources(merge_val, merge_tree, anchors)?;
@@ -9305,6 +9396,7 @@ fn explode_default_merges_for_json(
                                     &mut cloned,
                                     tree.field(k),
                                     anchors,
+                                    visited,
                                 )?;
                                 new_map
                                     .insert_shared(succinctly::jq::SharableString::from(k), cloned);
@@ -9313,6 +9405,25 @@ fn explode_default_merges_for_json(
                         let source_count = sources.len();
                         for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
                             let is_last = src_idx + 1 == source_count;
+                            let expanded_pair =
+                                if src_map.contains_key("<<") && src_map.has_copied_merge() {
+                                    let mut expanded_map = src_map.clone();
+                                    let mut expanded_tree = src_tree.clone();
+                                    explode_default_merge_at_node_at_depth(
+                                        &mut expanded_map,
+                                        &mut expanded_tree,
+                                        anchors,
+                                        visited,
+                                        1,
+                                    )?;
+                                    Some((expanded_map, expanded_tree))
+                                } else {
+                                    None
+                                };
+                            let (src_map, src_tree) = match &expanded_pair {
+                                Some((em, et)) => (em, et),
+                                None => (src_map, src_tree),
+                            };
                             for (sk, sv) in src_map {
                                 if is_last && later_own.contains(sk) {
                                     continue;
@@ -9322,6 +9433,7 @@ fn explode_default_merges_for_json(
                                     &mut cloned,
                                     src_tree.field(sk),
                                     anchors,
+                                    visited,
                                 )?;
                                 new_map.insert_shared(
                                     succinctly::jq::SharableString::from(sk),
@@ -9337,6 +9449,7 @@ fn explode_default_merges_for_json(
                                     &mut cloned,
                                     tree.field(k),
                                     anchors,
+                                    visited,
                                 )?;
                                 new_map
                                     .insert_shared(succinctly::jq::SharableString::from(k), cloned);
@@ -9348,13 +9461,13 @@ fn explode_default_merges_for_json(
                 }
             }
             for (k, v) in map.iter_mut() {
-                explode_default_merges_for_json(v, tree.field(k), anchors)?;
+                explode_default_merges_for_json(v, tree.field(k), anchors, visited)?;
             }
             Ok(())
         }
         OwnedValue::Array(items) => {
             for (i, item) in items.iter_mut().enumerate() {
-                explode_default_merges_for_json(item, tree.at_index(i), anchors)?;
+                explode_default_merges_for_json(item, tree.at_index(i), anchors, visited)?;
             }
             Ok(())
         }
@@ -10737,6 +10850,224 @@ fn prints_loaded_document(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `expr` begins with a `load(...)` or `eval(...)` (possibly behind leading `.` stages,
+/// outer `as` bindings, or parentheses) (#9015).
+fn starts_with_load_or_eval(expr: &Expr) -> bool {
+    match strip_parens(expr) {
+        Expr::Builtin(Builtin::Load(_, jq::LoadKind::Document) | Builtin::EvalExpr(..)) => true,
+        Expr::As { body, .. } => starts_with_load_or_eval(body),
+        Expr::YqAsWithOuter(b) => starts_with_load_or_eval(&b.body),
+        Expr::Pipe(parts) => parts
+            .iter()
+            .find(|p| !matches!(strip_parens(p), Expr::Identity))
+            .is_some_and(starts_with_load_or_eval),
+        _ => false,
+    }
+}
+
+/// Whether `tail` does not depend on the outer document's file/input context, so running it
+/// against the loaded file's own `YamlCursor` is sound (#9015).
+fn tail_safe_for_loaded_cursor(tail: &Expr) -> bool {
+    !jq::walk::any_subexpr(tail, &mut |e| {
+        matches!(
+            e,
+            Expr::Builtin(
+                Builtin::Filename
+                    | Builtin::FileIndex
+                    | Builtin::DocumentIndex
+                    | Builtin::Input
+                    | Builtin::Inputs
+                    | Builtin::InputFilename
+                    | Builtin::InputLineNumber
+            )
+        )
+    })
+}
+
+/// Evaluate `expr` against `cursor` when it yields a single owned value without errors.
+fn eval_single_value_on_cursor<W: AsRef<[u64]> + Clone>(
+    expr: &Expr,
+    cursor: YamlCursor<'_, W>,
+) -> Option<OwnedValue> {
+    match eval_with_cursor_using::<YqSemantics, _>(expr, cursor) {
+        GenericResult::Owned(v) => Some(v),
+        GenericResult::OneCursor(c) => generic_to_owned_cursor::<YqSemantics, _>(&c).ok(),
+        GenericResult::One(v) => generic_to_owned::<YqSemantics, _>(&v).ok(),
+        _ => None,
+    }
+}
+
+/// Under `-o=json` in default mode, redirect a query headed by `load(...)` onto the loaded YAML
+/// file's own cursor when that file holds `<<` merge keys (#9015).
+///
+/// Covers dynamic filenames (`load(.f)`, `load("n" + ".yaml")`), outer `as` bindings
+/// (`.f as $f | load($f)`), `eval("load(...)")`, top-level `,` branches (`load("n.yaml"), .`), and
+/// arbitrary downstream filters (`+=`, `del`, `explode`, `select`, `.[]`, `.. style=""`,
+/// `sort_keys`, `.k = .d`, `to_entries`, ...).
+fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
+    cursor: YamlCursor<'_, W>,
+    expr: &Expr,
+    sink: &mut ErrorSink,
+    strip_style: bool,
+    sort_keys: bool,
+    depth: usize,
+) -> Result<Option<Vec<ResultWithComments>>> {
+    const MAX_LOAD_REDIRECT_DEPTH: usize = 8;
+    if depth >= MAX_LOAD_REDIRECT_DEPTH || jq::file_ops_disabled() {
+        return Ok(None);
+    }
+    let unwrapped = strip_parens(expr);
+    if let Expr::Comma(branches) = unwrapped {
+        if !branches.iter().any(starts_with_load_or_eval) {
+            return Ok(None);
+        }
+        if cursor.index().has_aliases()
+            && branches
+                .iter()
+                .any(|b| !starts_with_load_or_eval(b) && holds_write(b))
+        {
+            return Ok(None);
+        }
+        let reports_start = sink.report_count();
+        let mut out = Vec::new();
+        for branch in branches {
+            let res = evaluate_yaml_cursor_in_document(
+                cursor,
+                branch,
+                sink,
+                false,
+                strip_style,
+                sort_keys,
+            )?;
+            if sink.report_count() != reports_start {
+                return Ok(Some(Vec::new()));
+            }
+            out.extend(res);
+            if sink.halted().is_some() {
+                break;
+            }
+        }
+        return Ok(Some(out));
+    }
+    let mut stages = Vec::new();
+    flatten_plain_pipe(unwrapped, &mut stages);
+    let non_id_start = stages
+        .iter()
+        .position(|s| !matches!(strip_parens(s), Expr::Identity))
+        .unwrap_or(stages.len());
+    let active = &stages[non_id_start..];
+    let Some((&first, rest)) = active.split_first() else {
+        return Ok(None);
+    };
+    let first = strip_parens(first);
+    if let Some((source, var, body)) = match first {
+        Expr::As { expr, var, body } => Some((expr.as_ref(), var.as_str(), body.as_ref())),
+        Expr::YqAsWithOuter(b) => Some((&b.expr, b.var.as_str(), &b.body)),
+        _ => None,
+    } {
+        if holds_write(source) || !starts_with_load_or_eval(body) {
+            return Ok(None);
+        }
+        let Some(bound) = eval_single_value_on_cursor(source, cursor) else {
+            return Ok(None);
+        };
+        let substituted = jq::substitute_vars_yq(body, [(var, &bound)]);
+        let combined = if rest.is_empty() {
+            substituted
+        } else {
+            let mut combined_stages = Vec::with_capacity(1 + rest.len());
+            combined_stages.push(substituted);
+            combined_stages.extend(rest.iter().map(|s| (*s).clone()));
+            Expr::Pipe(combined_stages.into())
+        };
+        return try_eval_leading_load_for_json(
+            cursor,
+            &combined,
+            sink,
+            strip_style,
+            sort_keys,
+            depth + 1,
+        );
+    }
+    if let Expr::Builtin(Builtin::EvalExpr(code_expr, ext)) = first {
+        if holds_write(code_expr) {
+            return Ok(None);
+        }
+        let Some(OwnedValue::String(code)) = eval_single_value_on_cursor(code_expr, cursor) else {
+            return Ok(None);
+        };
+        let Ok(parsed) = jq::parse_with_mode_and_extensions(&code, jq::ParserMode::Yq, *ext) else {
+            return Ok(None);
+        };
+        if !starts_with_load_or_eval(&parsed) {
+            return Ok(None);
+        }
+        let combined = if rest.is_empty() {
+            parsed
+        } else {
+            let mut combined_stages = Vec::with_capacity(1 + rest.len());
+            combined_stages.push(parsed);
+            combined_stages.extend(rest.iter().map(|s| (*s).clone()));
+            Expr::Pipe(combined_stages.into())
+        };
+        return try_eval_leading_load_for_json(
+            cursor,
+            &combined,
+            sink,
+            strip_style,
+            sort_keys,
+            depth + 1,
+        );
+    }
+    let Expr::Builtin(Builtin::Load(file_expr, jq::LoadKind::Document)) = first else {
+        return Ok(None);
+    };
+    if holds_write(file_expr) {
+        return Ok(None);
+    }
+    let tail = if rest.is_empty() {
+        Expr::Identity
+    } else {
+        pipe_of(rest)
+    };
+    if !tail_safe_for_loaded_cursor(&tail) {
+        return Ok(None);
+    }
+    let filename = match strip_parens(file_expr) {
+        Expr::Literal(Literal::String(name)) => name.to_string(),
+        _ => match eval_single_value_on_cursor(file_expr, cursor) {
+            Some(OwnedValue::String(name)) => name.to_string(),
+            _ => return Ok(None),
+        },
+    };
+    if filename.to_ascii_lowercase().ends_with(".json") {
+        return Ok(None);
+    }
+    let Ok(bytes) = std::fs::read(&filename) else {
+        return Ok(None);
+    };
+    let Ok(mut index) = build_yq_source(&bytes, true) else {
+        return Ok(None);
+    };
+    index.render_merges_through_aliases_only();
+    note_synthesized_empty(&mut index);
+    let root = index.root(&bytes);
+    let YamlValue::Sequence(docs) = root.value() else {
+        return Ok(None);
+    };
+    let Some((loaded_cursor, rest_docs)) = docs.uncons_cursor() else {
+        return Ok(None);
+    };
+    if rest_docs.uncons_cursor().is_some() {
+        return Ok(None);
+    }
+    if !succinctly::yaml::may_hold_merge_keys(loaded_cursor) {
+        return Ok(None);
+    }
+    evaluate_yaml_cursor_in_document(loaded_cursor, &tail, sink, false, strip_style, sort_keys)
+        .map(Some)
 }
 
 /// Whether `node` or anything under it is an `*alias` reference, a mapping key included (#5469).
@@ -14722,7 +15053,14 @@ fn propagate_assign_copied_presentation(
                                 };
                                 copied = Some((copied_node(meta, source, read, old), *read));
                             }
-                            if let Some((copy, _)) = copied {
+                            if let Some((mut copy, _)) = copied {
+                                if copy.meta().merge_record().is_none() {
+                                    if let Some(record) =
+                                        sources.last().and_then(|(s, _)| s.meta().merge_record())
+                                    {
+                                        copy.meta_mut().set_merge_record(record.clone());
+                                    }
+                                }
                                 *target = copy;
                             }
                         } // patchcov: coverage tolerate-line reason="unreachable: the value at the target exists (checked above), and the tree stops short of it only at a leaf, which the lookup grows (#5249)"
@@ -18355,6 +18693,7 @@ fn apply_meta_assign_writes(
     // Snapshot declared anchor styles/tags before any `Explode` clears `&anchor` marks, so
     // refusing a non-mapping alias under `"<<"` reports the anchor's true tag (`!!str`, `!foo`).
     let mut declared_anchors = DeclaredAnchorMeta::new();
+    let mut exploded_merge_anchors = std::collections::BTreeSet::new();
     if expand_default_merges
         && writes
             .iter()
@@ -18552,8 +18891,14 @@ fn apply_meta_assign_writes(
             MetaEffect::Explode => {
                 if expand_default_merges {
                     if let OwnedValue::Object(map) = node_value {
-                        explode_default_merge_at_node(map, node, &declared_anchors)?;
+                        explode_default_merge_at_node(
+                            map,
+                            node,
+                            &declared_anchors,
+                            &exploded_merge_anchors,
+                        )?;
                     }
+                    record_visited_merge_anchor(node, &mut exploded_merge_anchors);
                 }
                 node.meta_mut().anchor = None;
                 node.meta_mut().clear_merge_record();
@@ -22758,6 +23103,17 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
             );
         }
     }
+    // #9015: under `-o=json` in default mode, a query headed by `load(...)` (including dynamic
+    // filenames, outer `as` bindings, `eval("load(...)")`, or a top-level `,` branch) runs
+    // directly against the loaded file's own YAML cursor when that file holds `<<` merge keys, so
+    // every downstream filter matches running the same filter directly on that file.
+    if !need_comments && !succinctly::yaml::merge_anchor_to_spec() {
+        if let Some(results) =
+            try_eval_leading_load_for_json(cursor, expr, sink, strip_style, sort_keys, 0)?
+        {
+            return Ok(results);
+        }
+    }
     // The key nodes of a mapping behind a static navigation (`.a | map(key)`, #5450): the listing
     // on the navigated node, run as the document it is, so each key keeps its presentation.
     // (`.a | [.[] | key]` is folded into `[.a[] | key]` once, where the program is built.)
@@ -23896,7 +24252,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 Ok(vs.into_iter().map(&no_comments).collect())
             }
             GenericResult::ManyCursor(cs) => {
-                let Some(vs) = sink.materialize(
+                let Some(mut vs) = sink.materialize(
                     DiagStyle::Yq,
                     cs.iter()
                         .map(owned_with_comments)
@@ -23905,6 +24261,35 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 ) else {
                     return Ok(Vec::new());
                 };
+                // #9015: in default-mode JSON output over multiple cursors (e.g. `.[]` on a
+                // document with nested `<<` merges), an earlier output declaring a merge anchor
+                // (`&mid`) explodes it before a later output (`d`) merges from it, mirroring Go
+                // yq's in-place walk across emitted nodes.
+                if !need_comments && keep_merge_tree && vs.len() > 1 {
+                    let mut declared_anchors = DeclaredAnchorMeta::new();
+                    let mut visited_merge_anchors = std::collections::BTreeSet::new();
+                    for (_, tree) in &vs {
+                        collect_declared_anchors(tree, &mut declared_anchors);
+                    }
+                    for (val, tree) in &mut vs {
+                        if has_non_merge_double_lt(val, tree) {
+                            if let Err(e) = explode_default_merges_for_json(
+                                val,
+                                tree,
+                                &declared_anchors,
+                                &mut visited_merge_anchors,
+                            ) {
+                                sink.report(DiagStyle::Yq, &e, &no_location());
+                                return Ok(Vec::new());
+                            }
+                        } else {
+                            collect_visited_merge_anchors_recursive(
+                                tree,
+                                &mut visited_merge_anchors,
+                            );
+                        }
+                    }
+                }
                 Ok(vs)
             }
             // This is the DOM/slow path (`evaluate_yaml_direct_filtered`'s
@@ -24155,10 +24540,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             if results.len() == 1
                 && matches!(results[0].0, OwnedValue::Array(_) | OwnedValue::Object(_))
             {
-                if let Some((traced, tree)) =
+                if let Some((traced, mut tree)) =
                     reshape_presentation::trace_navigation_construction(expr, &cursor)
                 {
                     if results[0].0 == traced {
+                        if !need_comments {
+                            clear_merge_records_recursive(&mut tree);
+                        }
                         results[0].1 = tree;
                         if holds_write(expr) {
                             reconciles = true;
@@ -24178,9 +24566,13 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             {
                 let input =
                     to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
-                let reshaped = input
-                    .as_ref()
-                    .and_then(|input| reshape_presentation::trace(expr, input));
+                let reshaped = input.as_ref().and_then(|input| {
+                    if need_comments {
+                        reshape_presentation::trace(expr, input)
+                    } else {
+                        reshape_presentation::trace_for_json(expr, input)
+                    }
+                });
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
@@ -25540,8 +25932,14 @@ fn write_result<W: Write>(
     {
         let mut declared_anchors = DeclaredAnchorMeta::new();
         collect_declared_anchors(comments, &mut declared_anchors);
+        let mut visited_merge_anchors = std::collections::BTreeSet::new();
         let mut cloned = value.clone();
-        if let Err(e) = explode_default_merges_for_json(&mut cloned, comments, &declared_anchors) {
+        if let Err(e) = explode_default_merges_for_json(
+            &mut cloned,
+            comments,
+            &declared_anchors,
+            &mut visited_merge_anchors,
+        ) {
             anyhow::bail!("{e}");
         }
         exploded_json = cloned;

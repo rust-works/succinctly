@@ -46892,9 +46892,10 @@ fn apply_field_steps(
         match stage {
             Expr::Field(name) => {
                 *element = match &*element {
-                    OwnedValue::Object(map) => {
-                        map.get(name.as_str()).cloned().unwrap_or(OwnedValue::Null)
-                    }
+                    OwnedValue::Object(map) => map
+                        .get_following_copied_merge(name.as_str())
+                        .cloned()
+                        .unwrap_or(OwnedValue::Null),
                     OwnedValue::Null => OwnedValue::Null,
                     _ => return None,
                 };
@@ -63209,7 +63210,9 @@ fn step_owned_binding<'a>(val: &'a OwnedValue, step: BindingKeyStep<'_>) -> Opti
             let slot = resolve_slot_index(items.len(), idx)?;
             items.get(slot)
         }
-        (OwnedValue::Object(map), BindingKeyStep::Field(name)) => map.get(name),
+        (OwnedValue::Object(map), BindingKeyStep::Field(name)) => {
+            map.get_following_copied_merge(name)
+        }
         _ => None,
     }
 }
@@ -70130,9 +70133,10 @@ fn owned_identity_getpath_step<S: EvalSemantics, V: DocumentValue>(
 /// time.
 fn owned_child_at(value: &OwnedValue, component: &OwnedValue) -> OwnedValue {
     match (value, component) {
-        (OwnedValue::Object(map), OwnedValue::String(k)) => {
-            map.get(k.as_str()).cloned().unwrap_or(OwnedValue::Null)
-        }
+        (OwnedValue::Object(map), OwnedValue::String(k)) => map
+            .get_following_copied_merge(k.as_str())
+            .cloned()
+            .unwrap_or(OwnedValue::Null),
         (OwnedValue::Array(items), OwnedValue::Int(i)) => usize::try_from(*i)
             .ok()
             .and_then(|i| items.get(i).cloned())

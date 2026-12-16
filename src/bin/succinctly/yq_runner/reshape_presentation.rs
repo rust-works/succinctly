@@ -1453,7 +1453,7 @@ fn trace_navigation_construction_at_depth<C: DocumentCursor>(
     if let Some((prefix, tail)) = split_staged_navigation_construction(expr) {
         let mut pair = trace_navigation_construction_at_depth(&prefix, root, depth + 1)?;
         for stage in tail {
-            pair = trace_at_depth(stage, &pair, &[], depth + 1)?;
+            pair = trace_at_depth(stage, &pair, &[], depth + 1, false)?;
         }
         return Some(pair);
     }
@@ -2094,7 +2094,17 @@ fn file_index_test(condition: &Expr) -> Option<usize> {
 }
 
 pub(super) fn trace(expr: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
-    trace_at_depth(expr, input, &[], 0)
+    trace_at_depth(expr, input, &[], 0, false)
+}
+
+/// Like [`trace`] for `-o=json` merge tracking (#9015): clears `MappingMergeRecord`s on subtrees
+/// that Go yq copies (`to_entries`, `pick`, `omit`, `+`, `*`, `.x = load(...)`) while preserving
+/// `*alias` marks and key styles so quoted `"<<"` keys still expand (#8740).
+pub(super) fn trace_for_json(
+    expr: &Expr,
+    input: &ResultWithComments,
+) -> Option<ResultWithComments> {
+    trace_at_depth(expr, input, &[], 0, true)
 }
 
 /// Literal file name of a `load("f.yaml")` stage (unwrapping parentheses), for replaying writes
@@ -2163,15 +2173,17 @@ fn trace_at_depth(
     input: &ResultWithComments,
     active_groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
     depth: usize,
+    for_json: bool,
 ) -> Option<ResultWithComments> {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None;
     }
     let (value, tree) = input;
-    let next = |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1);
+    let next =
+        |e: &Expr, pair: &ResultWithComments| trace_at_depth(e, pair, &[], depth + 1, for_json);
     match expr {
         Expr::Identity => Some(input.clone()),
-        Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1),
+        Expr::Paren(inner) => trace_at_depth(inner, input, active_groups, depth + 1, for_json),
         Expr::Field(key) => Some((evaluated(expr, value)?, tree.field(key).clone())),
         Expr::Index { idx, .. } => {
             let OwnedValue::Array(items) = value else {
@@ -2227,7 +2239,7 @@ fn trace_at_depth(
                     }
                 }
                 let groups = loaded_groups.as_deref().unwrap_or(active_groups);
-                pair = trace_at_depth(part, &pair, groups, depth + 1)?;
+                pair = trace_at_depth(part, &pair, groups, depth + 1, for_json)?;
                 if has_more
                     && !matches!(
                         unwrap_paren_expr(part),
@@ -2288,7 +2300,7 @@ fn trace_at_depth(
                 } else {
                     output
                 };
-                let (key_tree, value_tree) = match value {
+                let (key_tree, mut value_tree) = match value {
                     OwnedValue::Object(_) => {
                         let OwnedValue::String(key) = key else {
                             return None;
@@ -2342,6 +2354,9 @@ fn trace_at_depth(
                     _ => return None,
                 };
                 children.push(if is_entries {
+                    if for_json {
+                        super::clear_merge_records_recursive(&mut value_tree);
+                    }
                     CommentTree::object(
                         NodeMeta::empty(),
                         IndexMap::from([
@@ -2439,9 +2454,19 @@ fn trace_at_depth(
         }
         // #5003: a picked entry is the document's own node, key and all: its comments, style,
         // anchor and tag come with it, as do the document's head comment and the key's.
-        Expr::Builtin(Builtin::Pick(keys)) => pick_pair(keys, input),
+        Expr::Builtin(Builtin::Pick(keys)) => pick_pair(keys, input).map(|(v, mut t)| {
+            if for_json {
+                super::clear_merge_records_recursive(&mut t);
+            }
+            (v, t)
+        }),
         // #6906: what `omit` keeps is the document's own nodes too, the complement of a pick.
-        Expr::Builtin(Builtin::Omit(keys)) => omit_pair(keys, input),
+        Expr::Builtin(Builtin::Omit(keys)) => omit_pair(keys, input).map(|(v, mut t)| {
+            if for_json {
+                super::clear_merge_records_recursive(&mut t);
+            }
+            (v, t)
+        }),
         Expr::Builtin(Builtin::WithEntries(f)) => {
             let entries = next(&Expr::Builtin(Builtin::ToEntries), input)?;
             let mapped = next(&Expr::Builtin(Builtin::Map(f.clone())), &entries)?;
@@ -2570,7 +2595,7 @@ fn trace_at_depth(
             let l = next(left, input)?;
             let r = next(right, input)?;
             let result = evaluated(expr, value)?;
-            let meta = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
+            let mut meta = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                 let merged = merge_tree(
                     &l,
                     &r,
@@ -2588,6 +2613,9 @@ fn trace_at_depth(
             } else {
                 CommentTree::empty()
             };
+            if for_json && matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
+                super::clear_merge_records_recursive(&mut meta);
+            }
             Some((result, meta))
         }
         // #5439: the loaded document is a node with its own comments, style and header.
@@ -2626,7 +2654,7 @@ fn trace_at_depth(
             if *written != loaded_value {
                 return None;
             }
-            let loaded = if is_env(rhs) {
+            let mut loaded = if is_env(rhs) {
                 // The node at the path before the write, if there was one.
                 let old = names
                     .iter()
@@ -2640,6 +2668,9 @@ fn trace_at_depth(
             } else {
                 loaded
             };
+            if for_json {
+                super::clear_merge_records_recursive(&mut loaded);
+            }
             let targets = collect_write_targets(expr, Some(value))?;
             let base = if matches!(value, OwnedValue::Null) {
                 // A null input has no mapping to write into: the write makes one.
@@ -3558,7 +3589,9 @@ mod tests {
     #[test]
     fn reshape_presentation_depth_limit_falls_back() {
         let input = (OwnedValue::Null, CommentTree::empty());
-        assert!(trace_at_depth(&Expr::Identity, &input, &[], MAX_VALUE_TREE_DEPTH).is_none());
+        assert!(
+            trace_at_depth(&Expr::Identity, &input, &[], MAX_VALUE_TREE_DEPTH, false).is_none()
+        );
     }
 
     #[test]

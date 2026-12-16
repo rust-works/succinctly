@@ -21166,20 +21166,23 @@ fn owned_path_each_optional<'v, S: EvalSemantics>(
     let mut stages = Vec::new();
     path_stages(expr, &mut stages);
     let (_, path) = stages.split_last()?;
-    owned_static_read(path, input)
+    owned_static_read::<S>(path, input)
 }
 
 /// What the static `.name` / `.[n]` steps `path` read from `input`, or `None` where a step would
 /// raise (a `.name` on anything but an object or `null`, a `.[n]` on anything but an array or
 /// `null`) or is not static. A missing key, an out-of-range index and `null` read `null`, and a
 /// negative index counts from the end, as [`eval_owned_map_projection`] reads them (#6595).
-fn owned_static_read<'v>(path: &[&Expr], input: &'v OwnedValue) -> Option<&'v OwnedValue> {
+fn owned_static_read<'v, S: EvalSemantics>(
+    path: &[&Expr],
+    input: &'v OwnedValue,
+) -> Option<&'v OwnedValue> {
     let mut at = input;
     for stage in path {
         at = match (static_step(stage)?, at) {
             (_, OwnedValue::Null) => NULL_VALUE,
             (StepKey::Field(name), OwnedValue::Object(map)) => {
-                map.get(name.as_ref()).unwrap_or(NULL_VALUE)
+                lookup_owned_object_field::<S>(map, name.as_ref()).unwrap_or(NULL_VALUE)
             }
             (StepKey::Index(idx), OwnedValue::Array(elements)) => array_slot(elements.len(), idx)
                 .and_then(|slot| elements.get(slot))
@@ -22584,7 +22587,7 @@ fn construct_read<S: EvalSemantics>(
     let mut stages = Vec::new();
     path_stages(expr, &mut stages);
     if !stages.iter().copied().any(construct_stage) {
-        return owned_static_read(&stages, input)
+        return owned_static_read::<S>(&stages, input)
             .cloned()
             .ok_or(ConstructStop::Bridge);
     }
@@ -22608,7 +22611,7 @@ fn construct_read<S: EvalSemantics>(
                 .iter()
                 .position(|stage| construct_stage(stage))
                 .unwrap_or(rest.len());
-            let read = owned_static_read(&rest[..run], at)
+            let read = owned_static_read::<S>(&rest[..run], at)
                 .ok_or(ConstructStop::Bridge)?
                 .clone();
             rest = &rest[run..];
@@ -45259,7 +45262,11 @@ pub(crate) fn getpath_walk_owned_segments<'a, W: Clone + AsRef<[u64]>, S: EvalSe
                 };
             }
             (OwnedValue::Object(obj), OwnedValue::String(key)) => {
-                current = Cow::Owned(obj.get(key.as_str()).cloned().unwrap_or(OwnedValue::Null));
+                current = Cow::Owned(
+                    lookup_owned_object_field::<S>(obj, key.as_str())
+                        .cloned()
+                        .unwrap_or(OwnedValue::Null),
+                );
             }
             // #2801: `path` reports an integer-spelled mapping key as an integer in yq mode,
             // so `getpath` of it reads the member by its text.
@@ -45273,7 +45280,11 @@ pub(crate) fn getpath_walk_owned_segments<'a, W: Clone + AsRef<[u64]>, S: EvalSe
                         QueryResult::Error(EvalError::cannot_index(current.type_name(), segment))
                     };
                 };
-                current = Cow::Owned(obj.get(text.as_str()).cloned().unwrap_or(OwnedValue::Null));
+                current = Cow::Owned(
+                    lookup_owned_object_field::<S>(obj, text.as_str())
+                        .cloned()
+                        .unwrap_or(OwnedValue::Null),
+                );
             }
             (
                 OwnedValue::Array(arr),
@@ -50877,7 +50888,9 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
     // #4079: a numeric, boolean or `null` index finds a mapping's member by its key text in yq.
     if let (OwnedValue::Object(map), Some(text)) = (target, yq_mapping_index_text::<S>(key)) {
         return Ok(Some(
-            map.get(text.as_str()).cloned().unwrap_or(OwnedValue::Null),
+            lookup_owned_object_field::<S>(map, text.as_str())
+                .cloned()
+                .unwrap_or(OwnedValue::Null),
         ));
     }
     // #4749: yq refuses a fractional number key against an array.
@@ -50890,7 +50903,9 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
     }
     match (key, target) {
         (OwnedValue::String(s), OwnedValue::Object(map)) => Ok(Some(
-            map.get(s.as_str()).cloned().unwrap_or(OwnedValue::Null),
+            lookup_owned_object_field::<S>(map, s.as_str())
+                .cloned()
+                .unwrap_or(OwnedValue::Null),
         )),
         // #3453: an array key on an array is jq's subarray search -- see
         // `index_one`'s own arm.
@@ -55188,6 +55203,12 @@ pub fn enter_security_scope(
         disable_file_ops,
         enable_system_ops,
     ))
+}
+
+/// Whether `--security-disable-file-ops` is currently in force on this thread (#9015).
+#[doc(hidden)]
+pub fn file_ops_disabled() -> bool {
+    super::eval_generic::file_ops_refusal().is_some()
 }
 
 /// The scope [`enter_security_scope`] opens; dropping it closes the scope.
@@ -105431,10 +105452,10 @@ fn yq_dont_auto_create_index_step(target: &OwnedValue, key: &OwnedValue) -> Opti
     match &*target.canonical() {
         OwnedValue::Object(map) => {
             if let OwnedValue::String(s) = &*key.canonical() {
-                return map.get(s.as_str()).cloned();
+                return map.get_following_copied_merge(s.as_str()).cloned();
             }
             if let Some(text) = yq_mapping_index_text::<YqSemantics>(key) {
-                return map.get(text.as_str()).cloned();
+                return map.get_following_copied_merge(text.as_str()).cloned();
             }
             None
         }
@@ -105878,9 +105899,11 @@ fn yq_parent_walk_step<S: EvalSemantics>(current: &OwnedValue, step: &Expr) -> O
     match unwrap_path_component(step).0 {
         Expr::Identity => Some(current.clone()),
         Expr::Field(name) => match current {
-            OwnedValue::Object(map) => {
-                Some(map.get(name.as_str()).cloned().unwrap_or(OwnedValue::Null))
-            }
+            OwnedValue::Object(map) => Some(
+                lookup_owned_object_field::<S>(map, name.as_str())
+                    .cloned()
+                    .unwrap_or(OwnedValue::Null),
+            ),
             OwnedValue::Null => Some(OwnedValue::Null),
             OwnedValue::Array(items) => {
                 let idx = yq_field_name_as_index::<S>(name)?;
@@ -105903,7 +105926,7 @@ fn yq_parent_walk_step<S: EvalSemantics>(current: &OwnedValue, step: &Expr) -> O
             OwnedValue::Object(map) => {
                 let text = yq_literal_index_text::<S>(*idx, key.as_ref());
                 Some(
-                    text.and_then(|t| map.get(t.as_str()).cloned())
+                    text.and_then(|t| lookup_owned_object_field::<S>(map, t.as_str()).cloned())
                         .unwrap_or(OwnedValue::Null),
                 )
             }
@@ -111659,6 +111682,21 @@ fn owned_arith_chain_step<S: EvalSemantics>(expr: &Expr, state: OwnedValue) -> O
     }
 }
 
+/// Look up `name` in an owned object, following copied YAML `<<` merge entries in yq mode (#9015).
+///
+/// Constant-folds to `map.get(name)` in jq mode (`S::TAG == EvalTag::Yq` is a compile-time `false`).
+#[inline]
+fn lookup_owned_object_field<'a, S: EvalSemantics>(
+    map: &'a ObjectMap,
+    name: &str,
+) -> Option<&'a OwnedValue> {
+    if S::TAG == EvalTag::Yq {
+        map.get_following_copied_merge(name)
+    } else {
+        map.get(name)
+    }
+}
+
 /// The `Identity`/`Field`/`Index` arms of [`eval_owned_fast_path`], factored
 /// out (#2201 review follow-up to #2048) so [`eval_owned_pure`]'s own
 /// navigation arm can call them directly instead of round-tripping through
@@ -111708,7 +111746,7 @@ fn eval_owned_navigation<S: EvalSemantics>(
         // read-only context (`yq_absent_key_read_is_empty`) -- the same rule
         // its cursor-based sibling `index_object_by_name` applies.
         Expr::Field(name) => Some(match input {
-            OwnedValue::Object(map) => Ok(match map.get(name) {
+            OwnedValue::Object(map) => Ok(match lookup_owned_object_field::<S>(map, name) {
                 Some(v) => Some(v.clone()),
                 None if yq_absent_key_read_is_empty::<S>() => None,
                 None => Some(OwnedValue::Null),
@@ -111772,7 +111810,7 @@ fn eval_owned_navigation<S: EvalSemantics>(
             OwnedValue::Object(map) if yq_numeric_index_on_object_is_null::<S>() => {
                 // #4079: the member whose key text is the literal.
                 match yq_literal_index_text::<S>(*idx, key.as_ref())
-                    .and_then(|text| map.get(text.as_str()).cloned())
+                    .and_then(|text| lookup_owned_object_field::<S>(map, text.as_str()).cloned())
                 {
                     Some(found) => Ok(Some(found)),
                     // #6155: a key that misses finds no node under the read-only rule.
@@ -144193,7 +144231,9 @@ impl PatternKey<'_> {
     fn child<S: EvalSemantics>(&self, input: &OwnedValue) -> Result<OwnedValue, EvalError> {
         match (self, input) {
             (Self::Field(key), OwnedValue::Object(obj)) => {
-                Ok(obj.get(*key).cloned().unwrap_or(OwnedValue::Null))
+                Ok(lookup_owned_object_field::<S>(obj, *key)
+                    .cloned()
+                    .unwrap_or(OwnedValue::Null))
             }
             (Self::Field(_) | Self::Position(_), OwnedValue::Null) => Ok(OwnedValue::Null),
             (Self::Field(key), _) => Err(EvalError::cannot_index_with_field(
