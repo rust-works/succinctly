@@ -330,6 +330,19 @@ impl Tracked {
     }
 }
 
+/// Sparse tree of document node origins inside a yq constructed array or object (#8266),
+/// so `as`-bound constructions (`[.i] as $l`, `{"k": .i} as $m`, `[$k] as $l`) preserve
+/// the document node identity of their cursor-backed leaves for `omit(...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YqConstructedNodes {
+    /// A document node `(node_id, document_token)`.
+    Node { node: usize, document: usize },
+    /// A constructed sequence whose elements may carry document node origins.
+    Seq(Vec<Option<Self>>),
+    /// A constructed mapping whose entries may carry document node origins.
+    Map(Vec<(String, Self)>),
+}
+
 /// Where an `as`-bound value came from, when the binding could tell (#2072).
 ///
 /// Real yq's variables hold *nodes* -- parent pointers, anchors and style
@@ -376,6 +389,8 @@ pub enum BindOrigin {
     /// A document node: its `DocumentCursor::node_id` and the
     /// `document_token` of the document it belongs to.
     Node { node: usize, document: usize },
+    /// A yq constructed array/object holding document nodes inside it (#8266).
+    Constructed(Box<YqConstructedNodes>),
     /// A value inside an owned tree (ADR-0021 decision 7): the document node
     /// whose position the owned root inherited, if any, and the chain of
     /// owned ancestors descended through to reach the value -- each with the

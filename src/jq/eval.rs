@@ -19565,7 +19565,11 @@ fn yq_stage_keeps_alias_target(stage: &Expr) -> bool {
     match unwrap_paren(stage) {
         Expr::Identity
         | Expr::Builtin(
-            Builtin::Select(_) | Builtin::Debug | Builtin::DebugMsg(_) | Builtin::Stderr,
+            Builtin::Select(_)
+            | Builtin::Omit(_)
+            | Builtin::Debug
+            | Builtin::DebugMsg(_)
+            | Builtin::Stderr,
         ) => true,
         Expr::Optional(inner) => yq_stage_keeps_alias_target(inner),
         Expr::Assign { path, .. }
@@ -69756,7 +69760,7 @@ fn may_certify_by_anchor(expr: &Expr) -> bool {
                 Some(BindOrigin::Owned {
                     chain, navigated, ..
                 }) => by_chain && *navigated && !chain.is_empty(),
-                None => false,
+                Some(BindOrigin::Constructed(_)) | None => false,
             },
             _ => false,
         })
@@ -69879,8 +69883,7 @@ fn anchored_identical(marker: &Tracked, frame: &Frame) -> bool {
             };
             ((**parent).clone(), vec![step])
         }),
-        Some(BindOrigin::Owned { .. }) => None,
-        None => None,
+        Some(BindOrigin::Owned { .. } | BindOrigin::Constructed(_)) | None => None,
     };
     let Some((held, steps)) = anchor else {
         return false;
@@ -142617,6 +142620,97 @@ impl<'a> YqScalarNode<'a> {
     }
 }
 
+fn is_omit_key_meta_assign(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag)
+    )
+}
+
+/// Lower style/comment/anchor metadata assignments inside a yq `omit(keys)` argument (#8266)
+/// so temporary key nodes (`omit([(1 | . style = "double")])`, `omit([(0 | . line_comment = "c")])`)
+/// validate `style` (`unknown style ...`) and evaluate their right-hand side for errors without
+/// needing the CLI's document-level `CommentTree` metadata pass.
+#[doc(hidden)]
+pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
+    if !any_subexpr(expr, &mut is_omit_key_meta_assign) {
+        return Cow::Borrowed(expr);
+    }
+    fn lower(e: &Expr) -> Expr {
+        match e {
+            Expr::MetaAssign {
+                target,
+                slot,
+                value,
+                is_update,
+            } if !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag) => {
+                let lowered_target = lower(target);
+                let lowered_value = lower(value);
+                let keep = if matches!(unwrap_paren(&lowered_target), Expr::Identity) {
+                    Expr::Identity
+                } else {
+                    Expr::Update {
+                        path: Box::new(meta_write_value_target(&lowered_target).into_owned()),
+                        filter: Box::new(Expr::Identity),
+                    }
+                };
+                let rhs_eval = if *is_update {
+                    Expr::pipe(vec![
+                        Expr::Literal(Literal::String("".into())),
+                        lowered_value,
+                    ])
+                } else {
+                    lowered_value
+                };
+                let check = if matches!(slot, MetaSlot::Style) {
+                    let eq_lit = |s: &str| {
+                        Expr::compare(
+                            CompareOp::Eq,
+                            Expr::Identity,
+                            Expr::Literal(Literal::String(s.into())),
+                        )
+                    };
+                    let valid_cond = [
+                        "", "flow", "double", "single", "literal", "folded", "tagged",
+                    ]
+                    .into_iter()
+                    .map(eq_lit)
+                    .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
+                    .unwrap();
+                    let err_msg = Expr::arithmetic(
+                        ArithOp::Add,
+                        Expr::Literal(Literal::String("unknown style ".into())),
+                        Expr::Identity,
+                    );
+                    Expr::pipe(vec![
+                        rhs_eval,
+                        Expr::Builtin(Builtin::ToString),
+                        Expr::If {
+                            cond: Box::new(valid_cond),
+                            then_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+                            else_branch: Box::new(Expr::Error(Some(Box::new(err_msg)))),
+                        },
+                    ])
+                } else {
+                    Expr::pipe(vec![rhs_eval, Expr::Builtin(Builtin::Empty)])
+                };
+                Expr::Comma(vec![check, keep])
+            }
+            _ => super::walk::map_subexprs(e, &mut lower),
+        }
+    }
+    Cow::Owned(lower(expr))
+}
+
+fn yq_omit_unchanged<'a, W: Clone + AsRef<[u64]>>(
+    value: StandardJson<'a, W>,
+) -> QueryResult<'a, W> {
+    match scalar_decode_failure(&value) {
+        Some(e) => QueryResult::Error(e),
+        None => QueryResult::One(value),
+    }
+}
+
 /// Builtin: omit(keys) - remove specified keys from object/indices from array
 /// Inverse of `pick`: keeps all keys/indices except those specified.
 fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
@@ -142624,6 +142718,12 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
+    let lowered_keys = if S::TAG == EvalTag::Yq {
+        yq_lower_omit_keys_meta(keys_expr)
+    } else {
+        Cow::Borrowed(keys_expr)
+    };
+    let keys_expr = lowered_keys.as_ref();
     // Evaluate the keys expression to get the array of keys to omit.
     //
     // #1755: to_owned, not to_owned_lossy -- an undecodable keys value
@@ -142643,29 +142743,54 @@ fn builtin_omit<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         QueryResult::Owned(v) => v,
         QueryResult::ManyOwned(v) if !v.is_empty() => v.into_iter().next().unwrap(),
         QueryResult::ManyOwned(_) => {
-            return QueryResult::Error(EvalError::new("omit: keys expression produced no output"))
+            if S::TAG == EvalTag::Yq {
+                return yq_omit_unchanged::<W>(value);
+            }
+            return QueryResult::Error(EvalError::new("omit: keys expression produced no output"));
         }
         QueryResult::Error(e) => return QueryResult::Error(e),
         QueryResult::Break(label) => return QueryResult::Break(label),
         QueryResult::Halt(code) => return QueryResult::Halt(code),
+        QueryResult::None if S::TAG == EvalTag::Yq => return yq_omit_unchanged::<W>(value),
         QueryResult::None if optional => return QueryResult::None,
         QueryResult::None => {
-            return QueryResult::Error(EvalError::new("omit: keys expression produced no output"))
+            return QueryResult::Error(EvalError::new("omit: keys expression produced no output"));
         }
         QueryResult::Many(v) if !v.is_empty() => {
             to_owned_or_suppress!(&v.into_iter().next().unwrap(), optional)
         }
         QueryResult::Many(_) => {
-            return QueryResult::Error(EvalError::new("omit: keys expression produced no output"))
+            if S::TAG == EvalTag::Yq {
+                return yq_omit_unchanged::<W>(value);
+            }
+            return QueryResult::Error(EvalError::new("omit: keys expression produced no output"));
         }
         // Same "take the first output, ignore the rest" policy as
         // `Many`/`ManyOwned` above; the trailing control is dropped.
         QueryResult::Partial(vs, _control) => vs.into_iter().next().unwrap(),
     };
 
-    // Keys must be an array
-    let keys = match &keys_owned {
-        OwnedValue::Array(arr) => arr,
+    // #8266: yq's `omitOperator` leaves an alias node alone (its kind is neither mapping nor
+    // sequence), so `.r |= omit([0])` over `r: *b` keeps every item (after evaluating `keys_expr`).
+    if S::TAG == EvalTag::Yq && yq_update_target_is_alias::active() {
+        return yq_omit_unchanged::<W>(value);
+    }
+
+    // Keys must be an array in jq mode. In yq mode, yq iterates `keysNode.Content`: a scalar has
+    // no keys (keeps `value` unchanged), and a mapping's keys and values both act as keys (#8266).
+    let map_keys: Vec<OwnedValue>;
+    let keys: &[OwnedValue] = match &keys_owned {
+        OwnedValue::Array(arr) => &arr[..],
+        OwnedValue::Object(map) if S::TAG == EvalTag::Yq => {
+            let mut flat = vec_with_capacity(map.len() * 2);
+            for (k, v) in map {
+                flat.push(OwnedValue::String(k.into()));
+                flat.push(v.clone());
+            }
+            map_keys = flat;
+            &map_keys
+        }
+        _ if S::TAG == EvalTag::Yq => return yq_omit_unchanged::<W>(value),
         _ if optional => return QueryResult::None,
         _ => return QueryResult::Error(EvalError::new("omit: argument must be an array of keys")),
     };

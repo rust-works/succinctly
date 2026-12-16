@@ -1200,6 +1200,37 @@ pub fn any_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
     })
 }
 
+/// Like [`any_subexpr`], skipping the keys argument of `omit(keys)` (#8266): metadata writes
+/// on temporary key nodes (`omit([(1 | . style = "double")])`) never touch the output
+/// document's presentation tree.
+pub fn any_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    search_subexpr(expr, &mut |e| {
+        if pred(e) {
+            Visit::Found
+        } else if matches!(e, Expr::Builtin(Builtin::Omit(_))) {
+            Visit::Skip
+        } else {
+            Visit::Descend
+        }
+    })
+}
+
+/// Count every sub-expression matching `pred` outside `omit(keys)` arguments (#8266).
+pub fn count_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> usize {
+    let mut count = 0usize;
+    search_subexpr(expr, &mut |e| {
+        if pred(e) {
+            count += 1;
+        }
+        if matches!(e, Expr::Builtin(Builtin::Omit(_))) {
+            Visit::Skip
+        } else {
+            Visit::Descend
+        }
+    });
+    count
+}
+
 /// What [`search_subexpr`]'s visitor decides about one node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Visit {
