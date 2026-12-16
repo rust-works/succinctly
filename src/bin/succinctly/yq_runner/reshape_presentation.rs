@@ -212,9 +212,13 @@ fn arithmetic_tag(
     const STR: &str = "!!str";
     let left_tag = left.tag();
     if core_tag_of(result) == STR && core_tag_of(left_value) != STR {
+        // A repetition from a plain number takes the string node's tagged style (#9027).
+        let repeat = matches!(op, ArithOp::Mul(_)) && left.style.is_empty();
         return match right.tag() {
             Some(tag) if is_custom_tag(tag) => Some(tag.to_string()),
-            _ => left_tag.map(|_| STR.to_string()),
+            right_tag => left_tag
+                .or(right_tag.filter(|_| repeat))
+                .map(|_| STR.to_string()),
         };
     }
     match left_tag {
@@ -225,6 +229,27 @@ fn arithmetic_tag(
         Some(_) if *op == ArithOp::Div => Some("!!float".to_string()),
         Some(_) => Some(core_tag_of(result).to_string()),
         None => None,
+    }
+}
+
+/// The node a scalar `+`, `-`, `*`, `/` or `%` computes (#9027): yq computes each on a copy of the
+/// left node, which keeps its comments and style (`5 # a` plus `2 # b` is `7 # a`). A repetition
+/// (`"q" * 3`, `3 * "q"`) then takes the string node's comments, and its style where the left node
+/// has neither a style nor a tag (`UpdateAttributesFrom`, to which an explicit tag is a style).
+fn arithmetic_scalar_meta(
+    op: &ArithOp,
+    (lv, lt): &ResultWithComments,
+    (rv, rt): &ResultWithComments,
+) -> NodeMeta {
+    let string = match (op, lv, rv) {
+        (ArithOp::Mul(_), OwnedValue::String(_), _) => lt,
+        (ArithOp::Mul(_), _, OwnedValue::String(_)) => rt,
+        _ => return lt.meta().clone(),
+    };
+    if lt.meta().tag().is_some() {
+        assigned_comments(lt.meta(), string.meta())
+    } else {
+        assigned_scalar(lt.meta(), string.meta())
     }
 }
 
@@ -1575,6 +1600,8 @@ fn entry_pair_opt<C: DocumentCursor>(
             let mut tree = if null_left {
                 // `null + x` is `x`, node and all.
                 r.1.clone()
+            } else if is_scalar(&l.0) && is_scalar(&r.0) {
+                CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r))
             } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                 merge_tree(
                     &l,
