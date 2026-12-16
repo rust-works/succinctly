@@ -57,7 +57,7 @@ fn nav_then_write_or_reshape_reads_back_whole_8766() -> Result<()> {
         (".a[0] | sort_keys(.)", unchanged),
         // Exercises internal `copied_merge` splicing on a rebuilt mapping rather than pinned yq parity.
         (r#"(.a[0] | map_values(.)) | pick(["z", "<<"])"#, picked),
-        (r#".a[0] | pick(keys)"#, unchanged),
+        (".a[0] | pick(keys)", unchanged),
         (".a[0] | with(.z; . = 9)", updated),
         (r#".a[0] | omit(["z"])"#, deleted),
         (".a[0] | map_values(.)", unchanged),
