@@ -10714,6 +10714,31 @@ fn loaded_files(expr: &Expr) -> Vec<String> {
     names
 }
 
+/// Whether what `expr` prints is a `load`ed file's own document: `load("f")`, with or without
+/// `=`/`|=` writes below its root (#9005). Where the file is only part of the result
+/// (`.x = load("f")`, `. * load("f")`, `load("f") | .d`), yq keeps a nested `<<` as an entry.
+fn prints_loaded_document(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(inner) => prints_loaded_document(inner),
+        Expr::Builtin(Builtin::Load(file, jq::LoadKind::Document)) => {
+            matches!(&**file, Expr::Literal(Literal::String(_)))
+        }
+        Expr::Pipe(parts) => {
+            let mut stages = parts.iter().filter(|p| !matches!(p, Expr::Identity));
+            stages.next().is_some_and(prints_loaded_document)
+                && stages.all(|stage| match stage {
+                    Expr::Assign { path, value }
+                    | Expr::Update {
+                        path,
+                        filter: value,
+                    } => !matches!(**path, Expr::Identity) && loaded_files(value).is_empty(),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Whether `node` or anything under it is an `*alias` reference, a mapping key included (#5469).
 fn holds_alias_mark(node: &CommentTree) -> bool {
     node.alias_name().is_some()
@@ -23513,8 +23538,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             && !writes_tag(expr)
             && !assign_reads_tree_by_shape(expr)
     };
-    let keep_merge_tree =
-        !succinctly::yaml::merge_anchor_to_spec() && succinctly::yaml::may_hold_merge_keys(cursor);
+    // #9005: a `load`ed file brings its own `<<` keys, whatever the input holds, and
+    // `-o=json` needs its merge records to expand a nested one.
+    let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
+        && (succinctly::yaml::may_hold_merge_keys(cursor) || prints_loaded_document(expr));
     let presentation_sync_ctx = match ((need_comments || writes_tag(expr) || keep_merge_tree)
         && is_alias_sensitive_assign(expr))
     .then(|| match pristine_override {
