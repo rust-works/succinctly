@@ -93023,9 +93023,21 @@ mod tests {
     /// #7788: a chain of defs that each call the one below twice is decided once per definition
     /// by both walks that read a call, where it was walked as a tree of 2^N calls. The chain is
     /// bound first, as evaluation binds it, so the calls are `DefCall`s whose bodies call the
-    /// defs below them.
+    /// defs below them. Sixty levels of a debug build's frames need more than a test thread's
+    /// stack, so the walks run on a thread of their own (where the memo, a thread-local, is read).
+    #[cfg(feature = "std")] // the memo is a no-op without `std`
     #[test]
     fn def_chain_walks_decide_each_definition_once_7788() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(def_chain_walks_decide_each_definition_once)
+            .expect("spawned")
+            .join()
+            .expect("the walks did not panic");
+    }
+
+    #[cfg(feature = "std")]
+    fn def_chain_walks_decide_each_definition_once() {
         fn bound_chain(leaf: &str, levels: usize, main: &str) -> Rc<Expr> {
             let mut program = format!("def g0: {leaf}; ");
             for k in 1..=levels {
