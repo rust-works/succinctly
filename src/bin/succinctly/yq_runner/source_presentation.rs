@@ -26,10 +26,24 @@ pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option
     if !presentation_src::stamped() {
         return None;
     }
-    tree_at(value, root, 0)
+    tree_at(value, &|src, item| node_tree(src, item, root), 0)
 }
 
-fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Option<CommentTree> {
+/// [`tree_of`] for a result whose handles name nodes of several documents (`--eval-all`, #5429):
+/// `node_tree` answers the tree of the node a handle names, when it still holds the item.
+pub(super) fn tree_with(
+    value: &OwnedValue,
+    node_tree: &dyn Fn(SrcRef, &OwnedValue) -> Option<CommentTree>,
+) -> Option<CommentTree> {
+    if !presentation_src::stamped() {
+        return None;
+    }
+    tree_at(value, node_tree, 0)
+}
+
+type NodeTree<'a> = &'a dyn Fn(SrcRef, &OwnedValue) -> Option<CommentTree>;
+
+fn tree_at(value: &OwnedValue, node_tree: NodeTree<'_>, depth: usize) -> Option<CommentTree> {
     if depth >= MAX_VALUE_TREE_DEPTH {
         return None;
     }
@@ -55,12 +69,12 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
             for (at, (key, item)) in map.iter().enumerate() {
                 let tree = entries
                     .and_then(|entries| entries[at])
-                    .and_then(|src| node_tree(src, item, root))
+                    .and_then(|src| node_tree(src, item))
                     .map(|mut tree| {
                         reshape_presentation::as_mapping_entry(at, item, &mut tree);
                         tree
                     })
-                    .or_else(|| tree_at(item, root, depth + 1));
+                    .or_else(|| tree_at(item, node_tree, depth + 1));
                 if let Some(trees) = trees.as_mut() {
                     trees.insert(key.to_string(), tree.unwrap_or_else(CommentTree::empty));
                 } else if let Some(tree) = tree {
@@ -86,8 +100,8 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
     for (at, item) in arr.iter().enumerate() {
         let tree = elems
             .and_then(|elems| elems[at])
-            .and_then(|src| node_tree(src, item, root))
-            .or_else(|| tree_at(item, root, depth + 1));
+            .and_then(|src| node_tree(src, item))
+            .or_else(|| tree_at(item, node_tree, depth + 1));
         if let Some(trees) = trees.as_mut() {
             trees.push(tree.unwrap_or_else(CommentTree::empty));
         } else if let Some(tree) = tree {
@@ -119,13 +133,27 @@ fn own_node(value: &OwnedValue) -> Option<SrcRef> {
 /// presentation rather than another value's.
 fn node_tree<C: DocumentCursor>(src: SrcRef, item: &OwnedValue, root: &C) -> Option<CommentTree> {
     let node = root.at_node_id(presentation_src::resolve(src, root.document_token())?)?;
-    let (value, tree) = reshape_presentation::node_pair_pruned(&node).ok()?;
+    node_tree_of(&node, item)
+}
+
+/// The presentation tree of `node`, when it still holds `item` ([`node_tree`]'s check).
+pub(super) fn node_tree_of<C: DocumentCursor>(node: &C, item: &OwnedValue) -> Option<CommentTree> {
+    node_tree_where(node, item, same_scalar)
+}
+
+/// [`node_tree_of`], with `scalar_holds` telling whether a scalar `item` is the node's own value.
+pub(super) fn node_tree_where<C: DocumentCursor>(
+    node: &C,
+    item: &OwnedValue,
+    scalar_holds: fn(&OwnedValue, &OwnedValue) -> bool,
+) -> Option<CommentTree> {
+    let (value, tree) = reshape_presentation::node_pair_pruned(node).ok()?;
     let holds = match (item, &value) {
         (OwnedValue::Array(x), OwnedValue::Array(y)) => x.len() == y.len(),
         (OwnedValue::Object(x), OwnedValue::Object(y)) => {
             x.len() == y.len() && x.has_shadows() == y.has_shadows()
         }
-        (x, y) => same_scalar(x, y),
+        (x, y) => scalar_holds(x, y),
     };
     holds.then_some(tree)
 }
@@ -133,7 +161,7 @@ fn node_tree<C: DocumentCursor>(src: SrcRef, item: &OwnedValue, root: &C) -> Opt
 /// Whether two scalars are the same value spelled the same way: `1` is not `1.0`, `"5"` is not
 /// `5`, `~` is not `null`. Stricter than jq's `==`, so that no element takes a node's presentation
 /// for a value the node does not print as. A collection is never a scalar.
-fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
+pub(super) fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
     match (a, b) {
         (OwnedValue::Null, OwnedValue::Null) => true,
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,

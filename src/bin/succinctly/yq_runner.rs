@@ -70,6 +70,7 @@ mod node_info;
 use go_yaml_color::YamlColorizer;
 use input_decode::{TranscodeOptions, TranscodedInput};
 use succinctly::text::stream_region::{current_region, StreamRegion};
+mod ea_presentation;
 mod reshape_presentation;
 mod source_positions;
 mod source_presentation;
@@ -1921,6 +1922,16 @@ fn file_index_scope_for(file_index: usize) -> Option<jq::FileIndexScope> {
 /// `--eval-all` takes each document's origin from the list it evaluates, not from a per-file scope,
 /// so for the synthesized empty document it empties the name table instead (#5721): the document
 /// keeps its file number `0`, and `filename` finds no name for it.
+/// Whether an `--eval-all` run prints its results as YAML, and so may keep the presentation of the
+/// nodes it copies (ADR-0030 P2, #5429). The sources are YAML: `ea_presentation::enter` checks
+/// each one.
+fn eval_all_presents(args: &YqCommand, input_files: &[String]) -> bool {
+    resolve_output_format(
+        args.output_format,
+        resolve_run_input_format(args.input_format, input_files),
+    ) == OutputFormat::Yaml
+}
+
 fn eval_all_names_scope() -> Option<jq::FileNamesScope> {
     EMPTY_DOCUMENT_RUN
         .with(Cell::get)
@@ -2829,9 +2840,21 @@ fn eval_all_documents(
     input_sources: &[GatheredSource],
     document: Option<usize>,
 ) -> Result<Vec<(OwnedValue, usize, usize, bool)>> {
+    eval_all_documents_keeping(input_sources, document, &[]).map(|(all_docs, _)| all_docs)
+}
+
+/// [`eval_all_documents`], also handing back the YAML index each source in `keep` was read
+/// through (ADR-0030 P2, #5429: the presentation a result's handles name is read from it), and
+/// `None` for every other source.
+fn eval_all_documents_keeping(
+    input_sources: &[GatheredSource],
+    document: Option<usize>,
+    keep: &[bool],
+) -> Result<(EaDocuments, KeptIndexes)> {
     let mut all_docs: Vec<(OwnedValue, usize, usize, bool)> = Vec::new();
+    let mut indexes = Vec::with_capacity(keep.len());
     let mut global_doc_index: usize = 0;
-    for (bytes, format, _, after_bom, file_idx) in input_sources {
+    for (at, (bytes, format, _, after_bom, file_idx)) in input_sources.iter().enumerate() {
         // #2282: `to_owned_canonicalizing_numbers_at_depth` (reached via
         // plain `parse_input` for JSON-sourced input) now reports its
         // own nesting-depth violations as a catchable error rather than
@@ -2839,7 +2862,16 @@ fn eval_all_documents(
         // #8804: yq never runs `--header-preprocess` on later `--eval-all` files, so check
         // disallowed control bytes from byte 0 even when document formatting kept the header route.
         let controls_no_head = !glue_leading_marker_for(true, *file_idx);
-        let inputs = parse_input_with_controls(bytes, *format, *after_bom, controls_no_head)?;
+        let inputs = if keep.get(at).copied().unwrap_or(false) && *format == InputFormat::Yaml {
+            let (inputs, index) = parse_yaml_keeping_index(bytes, *after_bom, controls_no_head)?;
+            indexes.push(Some(index));
+            inputs
+        } else {
+            if at < keep.len() {
+                indexes.push(None);
+            }
+            parse_input_with_controls(bytes, *format, *after_bom, controls_no_head)?
+        };
         for (doc_idx, input) in inputs.into_iter().enumerate() {
             let should_include = document.map_or(true, |target| target == global_doc_index);
             if should_include {
@@ -2848,8 +2880,14 @@ fn eval_all_documents(
             global_doc_index += 1;
         }
     }
-    Ok(all_docs)
+    Ok((all_docs, indexes))
 }
+
+/// The document list `--eval-all` evaluates over ([`eval_all_documents`]).
+type EaDocuments = Vec<(OwnedValue, usize, usize, bool)>;
+
+/// The index each source was read through, where `eval_all_documents_keeping` was asked to keep it.
+type KeptIndexes = Vec<Option<YamlIndex<Vec<u64>>>>;
 
 /// Alias groups and live [`alias_identity::AliasTable`] for a loaded document replayed by
 /// `reshape_presentation::trace` (#8281).
@@ -3623,29 +3661,40 @@ fn parse_input_with_controls(
         | InputFormat::Toml
         | InputFormat::Kyaml => {
             // Parse as YAML (Auto defaults to YAML when no extension hint)
-            let mut index = build_yq_source_with_controls(bytes, after_bom, controls_no_head)
-                .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
-            index.render_merges_through_aliases_only(); // #4987, see the stdin site
-            note_synthesized_empty(&mut index); // #5008
-            let root = index.root(bytes);
-
-            match root.value() {
-                YamlValue::Sequence(docs) => {
-                    let mut values = Vec::new();
-                    let mut rest = docs;
-                    while let Some((doc_cursor, next)) = rest.uncons_cursor() {
-                        values.push(yaml_to_owned_value(doc_cursor)?);
-                        rest = next;
-                    }
-                    Ok(values)
-                }
-                // Documents are always wrapped in a virtual root sequence, so
-                // this is defensive; `root` itself is this single document's
-                // cursor either way.
-                _ => Ok(vec![yaml_to_owned_value(root)?]),
-            }
+            parse_yaml_keeping_index(bytes, after_bom, controls_no_head).map(|(values, _)| values)
         }
     }
+}
+
+/// The YAML arm of [`parse_input_with_controls`]: every document of `bytes`, and the index they
+/// were read through.
+fn parse_yaml_keeping_index(
+    bytes: &[u8],
+    after_bom: bool,
+    controls_no_head: bool,
+) -> Result<(Vec<OwnedValue>, YamlIndex<Vec<u64>>)> {
+    let mut index = build_yq_source_with_controls(bytes, after_bom, controls_no_head)
+        .map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
+    index.render_merges_through_aliases_only(); // #4987, see the stdin site
+    note_synthesized_empty(&mut index); // #5008
+    let root = index.root(bytes);
+
+    let values = match root.value() {
+        YamlValue::Sequence(docs) => {
+            let mut values = Vec::new();
+            let mut rest = docs;
+            while let Some((doc_cursor, next)) = rest.uncons_cursor() {
+                values.push(yaml_to_owned_value(doc_cursor)?);
+                rest = next;
+            }
+            values
+        }
+        // Documents are always wrapped in a virtual root sequence, so
+        // this is defensive; `root` itself is this single document's
+        // cursor either way.
+        _ => vec![yaml_to_owned_value(root)?],
+    };
+    Ok((values, index))
 }
 
 /// A single jq result value paired with its parallel [`CommentTree`] (issue #710).
@@ -29912,6 +29961,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
     // change of document.
     let mut eval_all_document_count: Option<usize> = None;
     let mut eval_all_per_document = false;
+    // ADR-0030 P2 (#5429): the presentation gate of the `--eval-all` evaluation, open from the
+    // evaluation to the output of its results.
+    let mut ea_presented: Option<ea_presentation::EaPresentation> = None;
     // #8234: a lone write whose right side is no literal answers each document on its own where
     // yq reads that right side in none of them (the documents are checked once read, below).
     let per_document_by_shape = eval_all_matches_per_document(&program.expr)
@@ -29942,7 +29994,14 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
             args.eval_all,
         )?;
         if gathered.1.is_none() {
-            let all_docs = eval_all_documents(&gathered.0, args.document)?;
+            // ADR-0030 P2 (#5429): the sources whose presentation the results may name keep the
+            // index they are read through.
+            let presented_sources = ea_presentation::presented_sources(
+                eval_all_presents(&args, &input_files),
+                &gathered.0,
+            );
+            let (all_docs, presented_indexes) =
+                eval_all_documents_keeping(&gathered.0, args.document, &presented_sources)?;
             eval_all_document_count = Some(all_docs.len());
             // #8234: every document skips the right side, so none reads the list. A source with an
             // anchor or an alias keeps the list route: the write there follows the alias table,
@@ -29983,10 +30042,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 let _positions = source_positions::enter(&program.expr, &gathered.0);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &gathered.0);
+                ea_presented = ea_presentation::enter(&gathered.0, presented_indexes, &all_docs);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
                     &all_docs,
                     eval_all_origins,
+                    ea_presented.as_mut(),
                 );
                 let results = query_result_to_owned_values(query_result, &mut sink);
                 eval_all_result_origins = origins;
@@ -29995,6 +30056,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     && sink.halted().is_none()
                 {
                     eval_all_per_document = true;
+                    ea_presented = None;
                 } else {
                     eval_all_results = Some(results);
                 }
@@ -31286,15 +31348,22 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         let results = match eval_all_results.take() {
             Some(results) => results,
             None => {
-                let all_docs = eval_all_documents(&input_sources, args.document)?;
+                let presented_sources = ea_presentation::presented_sources(
+                    eval_all_presents(&args, &input_files),
+                    &input_sources,
+                );
+                let (all_docs, presented_indexes) =
+                    eval_all_documents_keeping(&input_sources, args.document, &presented_sources)?;
                 eval_all_document_count = Some(all_docs.len());
                 let _positions = source_positions::enter(&program.expr, &input_sources);
                 let _names = eval_all_names_scope();
                 let _shared_nodes = eval_all_shared_nodes_scope(&program.expr, &input_sources);
+                ea_presented = ea_presentation::enter(&input_sources, presented_indexes, &all_docs);
                 let (query_result, origins) = eval_documents_together_noting_origins(
                     &program.expr,
                     &all_docs,
                     eval_all_origins,
+                    ea_presented.as_mut(),
                 );
                 let results = query_result_to_owned_values(query_result, &mut sink);
                 eval_all_result_origins = origins;
@@ -31357,6 +31426,9 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 .filter(|origins| origins.len() == results.len()),
             merged_tree: merged_tree.as_ref(),
             rename_trees: rename_trees.as_deref(),
+            presented: ea_presented
+                .as_ref()
+                .map(|presented| (presented, &input_sources[..])),
             output_config: &output_config,
             has_split_doc,
             several_documents,
@@ -32929,6 +33001,9 @@ struct EvalAllRender<'a> {
     origins: Option<&'a [jq::ResultOrigin]>,
     merged_tree: Option<&'a CommentTree>,
     rename_trees: Option<&'a [Option<CommentTree>]>,
+    /// The presentation the results' handles name, and the sources they name it in (ADR-0030 P2,
+    /// #5429).
+    presented: Option<(&'a ea_presentation::EaPresentation, &'a [GatheredSource])>,
     output_config: &'a OutputConfig,
     has_split_doc: bool,
     several_documents: bool,
@@ -32946,7 +33021,17 @@ fn eval_documents_together_noting_origins<'a>(
     expr: &Expr,
     documents: &[(OwnedValue, usize, usize, bool)],
     origins: bool,
+    presentation: Option<&mut ea_presentation::EaPresentation>,
 ) -> (QueryResult<'a, Vec<u64>>, Option<Vec<jq::ResultOrigin>>) {
+    // ADR-0030 P2 (#5429): under the presentation gate the reindexed documents are kept, since
+    // the handles the results carry name their nodes.
+    if let Some(presentation) = presentation {
+        let (result, origins, kept) = jq::eval_documents_together_presenting::<Vec<u64>, YqSemantics>(
+            expr, documents, origins,
+        );
+        presentation.keep(kept);
+        return (result, origins);
+    }
     if origins {
         let (result, origins) =
             jq::eval_documents_together_with_origins::<Vec<u64>, YqSemantics>(expr, documents);
@@ -33011,16 +33096,35 @@ fn render_eval_all_results<W: Write>(
         any_truthy |= !jq::yq_owned_no_match(result);
         emitted_string |= matches!(result, OwnedValue::String(_));
         let renamed = render.rename_trees.and_then(|trees| trees.get(i)?.as_ref());
-        output_value(
-            writer,
-            result,
-            render
-                .merged_tree
-                .or(renamed)
-                .unwrap_or(&CommentTree::empty()),
-            render.output_config,
-            separator,
-        )?;
+        let presented = render
+            .merged_tree
+            .or(renamed)
+            .is_none()
+            .then_some(render.presented)
+            .flatten()
+            .and_then(|(presented, sources)| presented.tree_of(result, sources));
+        // A tree the handles gave may hold an `*alias` its result cannot resolve (one into an
+        // earlier document, `[.b]` over `a: &x 1` / `---` / `b: *x`): the soundness pass drops it,
+        // as it does for every other printed tree.
+        let presented = presented.map(|mut tree| {
+            let value = (holds_alias_mark(&tree) || holds_merge_record(&tree)).then(|| {
+                let mut value = result.clone();
+                enforce_anchor_soundness_printed(
+                    &mut value,
+                    &mut tree,
+                    render.output_config.sort_keys,
+                    None,
+                );
+                value
+            });
+            (value, tree)
+        });
+        let empty = CommentTree::empty();
+        let (result, tree) = match &presented {
+            Some((value, tree)) => (value.as_ref().unwrap_or(result), tree),
+            None => (result, render.merged_tree.or(renamed).unwrap_or(&empty)),
+        };
+        output_value(writer, result, tree, render.output_config, separator)?;
         if let Some(origin) = origin {
             printed_origins.printed(origin);
         }

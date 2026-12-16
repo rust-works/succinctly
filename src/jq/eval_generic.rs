@@ -26160,7 +26160,13 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                         return result;
                     }
                 }
-            } else if S::TAG == EvalTag::Yq && cursor.is_some_and(|c| c.kind().is_some()) {
+            } else if S::TAG == EvalTag::Yq
+                && cursor.is_some_and(|c| {
+                    // ADR-0030 P2 (#5429): or a document's reindexed copy under the `--eval-all`
+                    // presentation gate, whose nodes name the source's.
+                    c.kind().is_some() || crate::jq::presentation_src::is_open_for_documents()
+                })
+            {
                 // #8483: a yq `,` array (`[.a[1], .a[2]]`, `[.a[1], 99, .a[2]]`) keeps every YAML
                 // element node as its cursor (including scalars and aliases), so indexing or
                 // iterating it preserves `alias`, `line`, `line_comment`, and presentation. Gated
@@ -40144,6 +40150,11 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
         None
     };
     let mut merged: Vec<OwnedValue> = Vec::new();
+    // ADR-0030 P2 (#5429): under the `--eval-all` presentation gate, the handle of each element
+    // collected, so that the array of every document's elements names their nodes as each
+    // document's own array did. Allocated at the first handle.
+    let presenting = S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open_for_documents();
+    let mut refs: Option<Vec<Option<SrcRef>>> = None;
     for item in context {
         cur.set(item.tag);
         let mut stray: Option<Control> = None;
@@ -40157,12 +40168,27 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
                 core::slice::from_ref(item),
                 optional,
                 cur,
-                &mut |produced| match generic_item_into_owned::<_, S>(produced) {
-                    Ok(val) => {
-                        merged.push(val);
-                        Demand::Continue
+                &mut |produced| {
+                    let src = if presenting {
+                        match &produced {
+                            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => {
+                                stamp_cursor(c)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match generic_item_into_owned::<_, S>(produced) {
+                        Ok(val) => {
+                            if presenting {
+                                collected_sources(&mut refs, merged.len(), [src]);
+                            }
+                            merged.push(val);
+                            Demand::Continue
+                        }
+                        Err(control) => stop_with_escape(&mut stray, control),
                     }
-                    Err(control) => stop_with_escape(&mut stray, control),
                 },
             )
         } else {
@@ -40176,6 +40202,19 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
                         // non-array arm is unreachable defensive splicing rather than
                         // a second rule.
                         Ok(OwnedValue::Array(elements)) => {
+                            if presenting {
+                                if let Some(elems) = elements
+                                    .source()
+                                    .and_then(|src| src.elems.as_deref())
+                                    .filter(|elems| elems.len() == elements.len())
+                                {
+                                    collected_sources(
+                                        &mut refs,
+                                        merged.len(),
+                                        elems.iter().copied(),
+                                    );
+                                }
+                            }
                             merged.extend(elements);
                             Demand::Continue
                         }
@@ -40199,10 +40238,48 @@ fn collect_together<S: EvalSemantics, V: DocumentValue>(
             | Flow::Escaped(control) => return Err(Flow::Escaped(control)),
         }
     }
+    let len = merged.len();
+    let collected = OwnedValue::array_from(merged);
+    // A table that cannot grow is dropped, which loses presentation and nothing else.
+    let refs = refs.and_then(|mut refs| {
+        refs.try_reserve(len.saturating_sub(refs.len())).ok()?;
+        #[allow(clippy::disallowed_methods)] // reserved just above (#1670)
+        refs.resize(len, None);
+        Some(refs)
+    });
+    let collected = match refs {
+        Some(refs) => with_elem_sources(collected, refs),
+        None => collected,
+    };
     Ok(YqContextItem::new(
-        YqContextNode::Owned(OwnedValue::array_from(merged)),
+        YqContextNode::Owned(collected),
         YqContextTag::fresh(),
     ))
+}
+
+/// Records, for [`collect_together`], the handles `srcs` of the elements collected from position
+/// `at` on (ADR-0030 P2, #5429): the table is allocated at the first handle.
+#[cold]
+fn collected_sources(
+    refs: &mut Option<Vec<Option<SrcRef>>>,
+    at: usize,
+    srcs: impl IntoIterator<Item = Option<SrcRef>>,
+) {
+    for (offset, src) in srcs.into_iter().enumerate() {
+        let Some(src) = src else { continue };
+        let table = refs.get_or_insert_with(Vec::new);
+        let place = at + offset;
+        if table.len() <= place {
+            // A table that cannot grow is dropped, which loses presentation and nothing else.
+            if table.try_reserve(place + 1 - table.len()).is_err() {
+                *refs = None;
+                return;
+            }
+            #[allow(clippy::disallowed_methods)] // reserved just above (#1670)
+            table.resize(place + 1, None);
+        }
+        table[place] = Some(src);
+    }
 }
 
 /// `SRC as $x ireduce (INIT; UPDATE)` over a context list whose entries all

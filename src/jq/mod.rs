@@ -197,7 +197,7 @@ pub use eval_generic::{yq_keeps_empty_list, yq_navigates_only};
 pub use eval::{enter_alias_refusal_scope, AliasRefusalScope};
 // #7154, #7180: the CLI driver decides once per program whether per-node yq origin tracking runs.
 #[doc(hidden)]
-pub use eval::eval_documents_together_with_origins;
+pub use eval::{eval_documents_together_presenting, eval_documents_together_with_origins};
 #[doc(hidden)]
 pub use eval_generic::{enter_yq_origin_tracking_scope, YqOriginTrackingScope};
 #[doc(hidden)]
