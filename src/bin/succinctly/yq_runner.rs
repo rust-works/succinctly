@@ -37116,7 +37116,7 @@ mod tests {
         // Default / empty FileOrigins yields no documents and allocates nothing.
         let empty = FileOrigins::default();
         assert_eq!(empty.heap_bytes(), 0);
-        assert!(decode_all(&empty).is_empty());
+        assert_eq!(decode_all(&empty), Vec::new());
 
         // 600k uniform documents (`.name, "x"`): RLE keeps heap allocation at zero bytes.
         let mut uniform = FileOrigins::new(0);
