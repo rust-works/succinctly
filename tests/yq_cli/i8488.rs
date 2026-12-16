@@ -425,12 +425,14 @@ fn slice_edge_cases_alias_oob_and_string_8488() -> Result<()> {
         );
     }
     // Side-effectful slice bind sources must evaluate once even when the slice yields no live
-    // members (string slice, unexploded alias slice, or error after `debug`).
+    // members (string slice, unexploded alias slice, or error after `debug`); `debug` is a
+    // `--jq-extensions` builtin in yq mode.
     for (doc, filter, expected) in [
         (STR_DOC, ".s[(1 | debug):] as $s | $s", "\"bcdef\"\n"),
         (SEQ, ".c[(1 | debug):] as $s | $s", "[]\n"),
     ] {
-        let (stdout, stderr, code) = json(filter, doc)?;
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(filter, doc, &["-o=json", "-I=0", "--jq-extensions"])?;
         assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
         assert_eq!(
             stderr.matches("DEBUG").count(),
@@ -438,7 +440,11 @@ fn slice_edge_cases_alias_oob_and_string_8488() -> Result<()> {
             "{filter}: stderr={stderr:?}"
         );
     }
-    let (stdout, stderr, code) = json("(.a[(1 | debug):] | .[error(\"boom\")]) as $s | $s", SEQ)?;
+    let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+        "(.a[(1 | debug):] | .[error(\"boom\")]) as $s | $s",
+        SEQ,
+        &["-o=json", "-I=0", "--jq-extensions"],
+    )?;
     assert_eq!((stdout.as_str(), code), ("", 1));
     assert_eq!(
         stderr.matches("DEBUG").count(),

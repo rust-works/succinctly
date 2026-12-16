@@ -24170,7 +24170,7 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
                     return result;
                 }
             }
-            if yq_pipe_may_use_slice_or_entries_meta(exprs) {
+            if exprs.iter().any(yq_stage_is_slice_or_to_entries) {
                 if let Some(result) =
                     try_yq_slice_or_entries_meta_walk::<S, V>(exprs, root, optional)
                 {
@@ -33224,7 +33224,7 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
                     return flow;
                 }
             }
-            if yq_pipe_may_use_slice_or_entries_meta(exprs) {
+            if exprs.iter().any(yq_stage_is_slice_or_to_entries) {
                 if let Some(flow) =
                     try_yq_slice_or_entries_meta_sink::<S, V>(exprs, root, optional, sink)
                 {
@@ -60527,31 +60527,62 @@ fn yq_stage_is_slice_or_to_entries(stage: &Expr) -> bool {
     }
 }
 
-/// Shallow O(stages) pre-check before calling [`try_yq_slice_or_entries_meta_sink`]/`_walk`:
-/// true only when `exprs[0]` is a slice / slice-bearing bound variable (after the O(1) fused
-/// head-slice fast paths have declined) or a later stage is `to_entries`, so ordinary non-slice
-/// yq pipes and leading-navigation slice pipes (`.a | .[1:] | .[0].id`, #8453) pay no cold call
-/// and let the staged driver reach the O(1) fused slice read at the slice stage (#8488).
-#[inline]
-fn yq_pipe_may_use_slice_or_entries_meta(exprs: &[Expr]) -> bool {
-    exprs.split_first().is_some_and(|(first, rest)| {
-        yq_stage_is_slice_or_to_entries(first)
-            || rest
-                .iter()
-                .any(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)))
-    })
+/// Whether a slice-headed `head` without a yq node getter in `rest` needs the slice metadata walk.
+///
+/// True for chained slices (2+ slice steps such as `.a[0:][1:] | .[0] | select(.p == 1)`),
+/// parenthesised slices (`(.a[1:]) | .[0]`), or bound slice variables (`$s[0]`). False for a
+/// single plain slice behind leading navigation (`[.a, .[1:], .[0], .id]`, #8453, #8515) so the
+/// staged driver steps `.a` in O(1) and lets `fused_slice_iterate_*` / `try_fused_slice_pipe_*`
+/// fuse `.[1:] | .[0]` directly.
+fn head_slice_needs_meta_walk_without_getter(head: &[Expr]) -> bool {
+    let mut slice_count = 0usize;
+    for stage in head {
+        let found = crate::jq::walk::search_subexpr(stage, &mut |e| {
+            match e {
+                Expr::Slice { .. } | Expr::SliceExpr { .. } => {
+                    slice_count += 1;
+                    if slice_count >= 2 {
+                        return crate::jq::walk::Visit::Found;
+                    }
+                }
+                Expr::TrackedVar(tv)
+                    if matches!(
+                        tv.node,
+                        Some(
+                            BindOrigin::Owned {
+                                slice_members: Some(_),
+                                ..
+                            } | BindOrigin::Owned {
+                                meta_node: Some(_),
+                                ..
+                            }
+                        )
+                    ) =>
+                {
+                    return crate::jq::walk::Visit::Found;
+                }
+                _ => {}
+            }
+            crate::jq::walk::Visit::Descend
+        });
+        if found {
+            return true;
+        }
+    }
+    matches!(head.first(), Some(Expr::Paren(_)))
 }
 
-/// Split a non-path-context yq pipe whose navigational prefix starts with a slice (or navigates to
-/// a node piped into `to_entries`) and whose tail either reads yq node metadata / exact-node
-/// getters (`line`, `column`, `*_comment`, `style`, `anchor`, `alias`, `tag`, `kind`, `type`) or
-/// follows a non-slice element step after a slice (preserving the live element cursor for M2
-/// streaming and downstream stages such as `select(...)`) (#8488).
+/// Split a non-path-context yq pipe whose navigational head needs live slice or `to_entries`
+/// element cursors (#8488).
 ///
-/// A slice behind leading plain navigation (e.g. flattened `[.a, .[1:], .[0], .id]`) is declined
-/// here so the staged pipe driver steps `.a` to its cursor in O(1) and gives the O(1) fused slice
-/// reads (`fused_slice_iterate_*`, `try_fused_slice_pipe_*`, #8453) first crack at `.[1:]` before
-/// this walk runs on the remaining slice-headed pipe.
+/// Matches pipes whose navigational prefix builds a slice (or navigates to a node piped into
+/// `to_entries`) and whose tail either reads yq node metadata / exact-node getters (`line`,
+/// `column`, `*_comment`, `style`, `anchor`, `alias`, `tag`, `kind`, `type`) or follows a
+/// non-slice element step after a chained, parenthesised, or bound slice. Single-slice pipes
+/// without a yq node-metadata getter (such as flattened `[.a, .[1:], .[0], .id]` from #8453 or
+/// origin-reading `.[1:] | .[($orig | document_index)] | [., document_index]` from #8495) decline
+/// here so the staged driver reaches the O(1) fused slice reads and `#8495` origin tracking
+/// directly.
 fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     if exprs.is_empty() {
         return None;
@@ -60565,23 +60596,24 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
     }
     let (head, rest) = exprs.split_at(head_len);
     let head_has_slice = head.iter().any(stage_builds_a_slice);
-    if head_has_slice && !stage_builds_a_slice(&head[0]) {
-        return None;
-    }
     let head_ends_in_element =
         head_has_slice && head.last().is_some_and(|last| !stage_builds_a_slice(last));
-    if rest.is_empty() {
-        return head_ends_in_element.then_some((head, rest));
-    }
     let is_to_entries =
         rest.len() >= 2 && matches!(strip_parens(&rest[0]), Expr::Builtin(Builtin::ToEntries));
     if !head_has_slice && !is_to_entries {
         return None;
     }
-    if head_ends_in_element && !is_to_entries {
+    if !rest.is_empty()
+        && rest.iter().any(expr_reads_any_yq_node_getter)
+        && owned_identity_pipe_supported(rest)
+    {
         return Some((head, rest));
     }
-    if rest.iter().any(expr_reads_any_yq_node_getter) && owned_identity_pipe_supported(rest) {
+    if head_ends_in_element
+        && !is_to_entries
+        && !stages_read_origin_metadata(exprs)
+        && head_slice_needs_meta_walk_without_getter(head)
+    {
         return Some((head, rest));
     }
     None
