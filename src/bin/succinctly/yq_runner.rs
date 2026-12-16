@@ -14830,10 +14830,10 @@ fn propagate_assign_copied_presentation(
                                             .find(|lines| !lines.is_empty())
                                     };
                                     let head = last(NodeMeta::head_comment)
-                                        .unwrap_or(copy.meta().head_comment())
+                                        .unwrap_or_else(|| copy.meta().head_comment())
                                         .to_vec();
                                     let foot = last(NodeMeta::foot_comment)
-                                        .unwrap_or(copy.meta().foot_comment())
+                                        .unwrap_or_else(|| copy.meta().foot_comment())
                                         .to_vec();
                                     *copy.meta_mut() = copy.meta().with_head_foot(head, foot);
                                 } else if let Some(value_head) = sources
