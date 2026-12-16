@@ -23470,8 +23470,10 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             && !writes_tag(expr)
             && !assign_reads_tree_by_shape(expr)
     };
-    let keep_merge_tree =
-        !succinctly::yaml::merge_anchor_to_spec() && succinctly::yaml::may_hold_merge_keys(cursor);
+    // #9005: a `load`ed file brings its own `<<` keys, whatever the input holds, and
+    // `-o=json` needs its merge records to expand a nested one.
+    let keep_merge_tree = !succinctly::yaml::merge_anchor_to_spec()
+        && (succinctly::yaml::may_hold_merge_keys(cursor) || !loaded_files(expr).is_empty());
     let presentation_sync_ctx = match ((need_comments || writes_tag(expr) || keep_merge_tree)
         && is_alias_sensitive_assign(expr))
     .then(|| match pristine_override {
