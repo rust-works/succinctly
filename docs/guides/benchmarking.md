@@ -943,8 +943,9 @@ binary that had just been copied started about 12% faster than the same bytes in
 times compared their ages: `--control`, which copied only one side, read -12% there, and a
 startup-scale A/B in #7384 read -4.6% where the same pair read -2.9% from fresh copies. The
 harness therefore copies `--before` and `--after` into one temporary directory and times only
-those copies, under their own file names (the multi-call binary dispatches on it). `TMPDIR`
-chooses the directory, which must allow execution. A probe that times binaries itself has to
+those copies, both named `succinctly` so that their `argv[0]`s have one length (a side named
+for a multi-call alias keeps its name). `TMPDIR` chooses the directory, which must allow
+execution. A probe that times binaries itself has to
 do the same.
 
 **When the cost is memory, time peak RSS too.** `scripts/rss-ab.py` applies the same

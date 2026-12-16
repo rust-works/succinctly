@@ -19,9 +19,10 @@ Both sides are copied afresh at the start of every run and only the copies are
 timed (#7389). On terminus (WSL2) a binary that was just copied started about 12%
 faster than the same bytes on a file `strip` had rewritten minutes earlier, so two
 binaries of different ages compare their ages, and a control made from one copy
-read -12% for a change that did not exist. The copies keep the originals' file
-names, which the multi-call binary dispatches on, and are removed when the run
-ends; `TMPDIR` chooses where they go (it must allow execution).
+read -12% for a change that did not exist. Both copies are named `succinctly`, so
+that their `argv[0]`s have one length, unless a side is named for a multi-call
+alias, which the binary dispatches on. They are removed when the run ends;
+`TMPDIR` chooses where they go (it must allow execution).
 
 `--control` times two such copies of the "before" binary. Run it
 once per machine before trusting any result: it measures what this harness
@@ -47,6 +48,8 @@ import tempfile
 import time
 
 SPAWN_FLOOR_BYTES = 1_000_000  # rule 2: startup is ~4-6 ms, the whole runtime below this
+# The names the multi-call binary dispatches on (`succinctly install-aliases`).
+ALIASES = ("sjq", "syq", "sjq-locate", "syq-locate", "jq", "yq")
 
 
 def parse_args(argv=None):
@@ -322,7 +325,8 @@ def time_once(binary, args, query, path):
     if done.returncode != 0 and not args.allow_nonzero:
         # The gate ran this command once and it passed; a later failure (an OOM kill, a
         # flaky input) would otherwise enter min-of-N as a fast sample.
-        sys.exit(f"{binary} exited {done.returncode} while being timed on {path} "
+        sys.exit(f"{args.origins.get(binary, binary)} exited {done.returncode} "
+                 f"while being timed on {path} "
                  f"query={query!r}; the sample is not a measurement")
     return elapsed
 
@@ -346,16 +350,19 @@ def stage_binaries(sources, work):
     """Copy each side's binary into `work`, both at the same moment, and return the copies.
 
     How long ago a binary's file was written moves its startup time (#7389), so neither
-    side may run from the file the caller named. The directory names are one letter each,
-    so that both `argv[0]`s have the same length, and the file name is the source's own,
-    which the multi-call binary dispatches on."""
+    side may run from the file the caller named. The directory names are one letter each
+    and both copies are named `succinctly`, so that the two `argv[0]`s have one length;
+    a side named for a multi-call alias keeps its name, which the binary dispatches on."""
     copies = []
     for side, source in zip("ab", sources):
+        # A bare command name is the one on PATH, as it was when the file itself was run.
+        found = source if os.path.dirname(source) else shutil.which(source)
+        name = os.path.basename(source)
         directory = os.path.join(work, side)
         os.mkdir(directory)
-        copy = os.path.join(directory, os.path.basename(source))
+        copy = os.path.join(directory, name if name in ALIASES else "succinctly")
         try:
-            shutil.copy2(source, copy)
+            shutil.copy2(found or source, copy)
         except OSError as e:
             sys.exit(f"cannot copy {source} to time it: {e}")
         copies.append(copy)
@@ -401,10 +408,16 @@ def main(argv=None):
     print(f"inputs={len(inputs)} queries={args.queries} reps={args.reps}")
     print(f"tool={args.tool} -o {args.output} extra-args={tool_extra_args(args)}")
     with tempfile.TemporaryDirectory(prefix="ab-cli-") as work:
-        args.before, args.after = stage_binaries((args.before, after_source), work)
+        sources = (args.before, after_source)
+        args.before, args.after = stage_binaries(sources, work)
+        args.origins = {args.before: f"before ({sources[0]})", args.after: f"after ({sources[1]})"}
         print(f"timing fresh copies of both, made under {work}")
         print()
-        return gate_and_time(args, inputs)
+        try:
+            return gate_and_time(args, inputs)
+        except PermissionError as e:
+            sys.exit(f"cannot run {args.origins.get(e.filename, e.filename)}: {e.strerror}. "
+                     f"If {work} does not allow execution, set TMPDIR to a directory that does.")
 
 
 def gate_and_time(args, inputs):

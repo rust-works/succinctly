@@ -200,13 +200,40 @@ class FreshCopyTests(unittest.TestCase):
         ran = set(log.read_text().splitlines())
         self.assertEqual(len(ran), 2, f"one path per side: {ran}")
         self.assertTrue(ran.isdisjoint(originals), f"an original was run: {ran}")
-        self.assertEqual({os.path.basename(p) for p in ran}, {name},
-                         "the multi-call binary dispatches on its file name")
+        self.assertEqual({os.path.basename(p) for p in ran}, {name})
         self.assertEqual(len({len(p) for p in ran}), 1, "both argv[0]s have one length")
         for path in ran:
             self.assertFalse(os.path.exists(path), "the copy is removed after the run")
 
-    def test_both_sides_run_from_fresh_copies_under_their_own_names(self):
+    def test_binaries_of_different_names_are_timed_under_one(self):
+        log = self.dir / "ran"
+        before = self.recording_binary("succ-base", "old", log)
+        after = self.recording_binary("succinctly-head", "new", log)
+        code, _out = self.run_harness("--before", before, "--after", after)
+        self.assertEqual(code, 0)
+        self.assert_ran_only_copies(log, {before, after}, "succinctly")
+
+    def test_a_bare_command_name_is_looked_up_on_path(self):
+        self.recording_binary("on-path-binary", "bin", self.dir / "ran")
+        with mock.patch.dict(os.environ, {"PATH": str(self.dir / "bin")}):
+            code, out = self.run_harness("--before", "on-path-binary", "--control")
+        self.assertEqual(code, 0)
+        self.assertIn("before=on-path-binary", out)
+
+    def test_a_failure_while_timing_names_the_callers_file_and_side(self):
+        before = self.binary("before", GOOD)
+        after = self.binary("after", flaky(self.dir / "after-count"))
+        code, _out = self.run_harness("--before", before, "--after", after)
+        self.assertIn(f"after ({after}) exited 7 while being timed", code)
+
+    def test_a_copy_that_cannot_be_run_points_at_tmpdir(self):
+        before = self.binary("before", GOOD)
+        os.chmod(before, 0o644)
+        code, _out = self.run_harness("--before", before, "--control")
+        self.assertIn(f"cannot run before ({before})", code)
+        self.assertIn("TMPDIR", code)
+
+    def test_a_side_named_for_an_alias_keeps_its_name(self):
         log = self.dir / "ran"
         before = self.recording_binary("sjq", "old", log)
         after = self.recording_binary("sjq", "new", log)
