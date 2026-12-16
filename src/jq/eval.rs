@@ -5905,7 +5905,6 @@ pub mod alias_identity {
                     flat.pop();
                 }
                 match flat.as_slice() {
-                    [] => ValueSource::Read(concrete_steps(expr, doc)),
                     [only] => value_source(only, doc, slots),
                     // `[x][0]` is `x`'s own node (#9009), for an `x` that is one node: a static
                     // path or a variable (anything else may yield none, and write a new `null`).
@@ -5916,28 +5915,24 @@ pub mod alias_identity {
                             read => ValueSource::Read(concrete_steps(read, doc)),
                         }
                     }
-                    [first, rest @ ..] => {
-                        // A pipe that ends in a construction, or that only walks into a closed
-                        // literal (`{"x": {..}} | .x`), builds its node; any other is read as one
-                        // path.
-                        let last_builds =
-                            rest.last().is_some_and(|stage| builds(stage, doc, slots));
-                        let walks_a_literal = is_closed_literal(first)
-                            && rest.iter().all(|stage| {
-                                matches!(
-                                    unwrap_path_component(stage).0,
-                                    Expr::Field(_) | Expr::Index { .. }
-                                )
-                            });
-                        if last_builds || walks_a_literal {
-                            ValueSource::Built
-                        } else if flat.len() == spelled {
-                            ValueSource::Read(concrete_steps(expr, doc))
-                        } else {
-                            let read =
-                                Expr::Pipe(flat.iter().map(|&stage| stage.clone()).collect());
-                            ValueSource::Read(concrete_steps(&read, doc))
-                        }
+                    // A pipe that ends in a construction, or that only walks into a closed literal
+                    // (`{"x": {..}} | .x`), builds its node; any other is read as one path.
+                    [first, rest @ ..]
+                        if rest.last().is_some_and(|stage| builds(stage, doc, slots))
+                            || (is_closed_literal(first)
+                                && rest.iter().all(|stage| {
+                                    matches!(
+                                        unwrap_path_component(stage).0,
+                                        Expr::Field(_) | Expr::Index { .. }
+                                    )
+                                })) =>
+                    {
+                        ValueSource::Built
+                    }
+                    _ if flat.len() == spelled => ValueSource::Read(concrete_steps(expr, doc)),
+                    _ => {
+                        let read = Expr::Pipe(flat.iter().map(|&stage| stage.clone()).collect());
+                        ValueSource::Read(concrete_steps(&read, doc))
                     }
                 }
             }
