@@ -24,6 +24,7 @@
 //!
 //! **Internal and unstable**, as [`NodeSource`](super::NodeSource) is.
 
+use super::value::NumberRepr;
 use super::value::SrcRef;
 use super::{OwnedValue, ScalarKind};
 
@@ -45,6 +46,15 @@ pub fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
         (OwnedValue::Int(x), OwnedValue::Int(y)) => x == y,
         (OwnedValue::Float(x), OwnedValue::Float(y)) => x.to_bits() == y.to_bits(),
+        // A float read from a document is a literal, and arithmetic hands back a plain float:
+        // they are one spelling when the literal is the one yq prints the float as (`1.5`),
+        // not when it is respelled (`1.50`, `+1.5`, `1e3`).
+        (OwnedValue::Float(x), OwnedValue::NumberLiteral(NumberRepr::Float(y), lit))
+        | (OwnedValue::NumberLiteral(NumberRepr::Float(y), lit), OwnedValue::Float(x)) => {
+            x.is_finite()
+                && x.to_bits() == y.to_bits()
+                && crate::yaml::format_float_yq_yaml(*x) == **lit
+        }
         (OwnedValue::NumberLiteral(_, x), OwnedValue::NumberLiteral(_, y)) => **x == **y,
         (OwnedValue::SpelledScalar(xk, x), OwnedValue::SpelledScalar(yk, y)) => {
             xk == yk && **x == **y

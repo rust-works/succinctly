@@ -62,8 +62,8 @@ fn test_arithmetic_on_a_bound_spelled_scalar_keeps_its_spelling_5429() -> Result
             (".z as $v | [$v + 0]", "- 0\n"),
         ],
     )?;
-    // A node spelled other than its value prints is handed on only when the value keeps the
-    // spelling (`0x1F`, `!!float 3`): `~ + null` is `null` in yq, not `~`.
+    // A node spelled otherwise than its value prints keeps its spelling (`0x1F`, `!!float 3`).
+    // `~ + null` is a plain `null`: yq's `null + x` is a copy of `x`, here a literal.
     check(
         "z: ~ # z\nm: Null\nh: 0x1F # h\nb: !!float 3 # b\n",
         &[
@@ -184,4 +184,53 @@ fn test_json_input_keeps_no_presentation_through_arithmetic_5429() -> Result<()>
         assert_eq!((stdout.as_str(), code), (want, 0), "`{filter}`");
     }
     Ok(())
+}
+
+#[test]
+fn test_a_null_left_operand_lends_the_node_yq_copies_5429() -> Result<()> {
+    // yq's `null + x` and `null - x` are a copy of the right node, and its `null * x` and a `null`
+    // with an empty right operand are a copy of the left one (v4.53.3). Handing on the left node
+    // for `+` gave `[$v + null]` the left node's anchor and comment.
+    check(
+        "z: &a null # z\nw: null # w\nn: 5 # n\ns: hi # s\nk: ~ # k\n",
+        &[
+            (".z as $v | [$v + null]", "- null\n"),
+            (".z as $v | [$v - null]", "- null\n"),
+            (".w as $v | [$v + null]", "- null\n"),
+            (".z as $v | .w as $u | [$v + $u]", "- null # w\n"),
+            (".z as $v | [$v - .w]", "- null # w\n"),
+            (".z as $v | [$v + .n]", "- 5 # n\n"),
+            (".z as $v | [$v - .n]", "- 5 # n\n"),
+            (".z as $v | [$v + .s]", "- hi # s\n"),
+            (".z as $v | [$v + (.n, .s)]", "- 5 # n\n- hi # s\n"),
+            (".z as $v | [$v + .k]", "- ~ # k\n"),
+            (".n as $u | [null + $u]", "- 5 # n\n"),
+            (".z as $v | [$v + .zz]", "- &a null # z\n"),
+            (".z as $v | [$v * null]", "- &a null # z\n"),
+            (".z as $v | [$v * .w]", "- &a null # z\n"),
+            (".z as $v | [$v *+ null]", "- &a null # z\n"),
+            (".k as $v | [$v * null]", "- ~ # k\n"),
+            (".k as $v | [$v + .zz]", "- ~ # k\n"),
+        ],
+    )
+}
+
+#[test]
+fn test_a_float_spelled_as_yq_prints_it_keeps_its_node_5429() -> Result<()> {
+    // A document float is a literal and arithmetic hands back a plain float: one spelling when
+    // the literal is how yq prints the float (`1.5`). A respelled one (`1.50`, `+1.5`, `1e3`,
+    // `2.0`) is yq's value-changing case, recorded in limitations.md: yq prints `- 1.5 # g`.
+    check(
+        "f: 1.5 # f\ng: 1.50 # g\nh: +1.5 # h\nx: 2.0 # x\n",
+        &[
+            (".f as $v | [$v + 0]", "- 1.5 # f\n"),
+            (".f as $v | [$v + 0.0]", "- 1.5 # f\n"),
+            (".f as $v | [$v * 1]", "- 1.5 # f\n"),
+            (".f as $v | [$v - 0]", "- 1.5 # f\n"),
+            (".g as $v | [$v + 0]", "- 1.5\n"),
+            (".h as $v | [$v + 0]", "- 1.5\n"),
+            (".x as $v | [$v + 0]", "- !!float 2\n"),
+            (".f as $v | [$v + 1]", "- 2.5\n"),
+        ],
+    )
 }

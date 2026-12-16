@@ -10647,6 +10647,11 @@ pub(crate) struct BinaryFanoutRules {
     /// result (a copy of the left node) has them. `false` everywhere else, so jq mode and
     /// `-o=json` never see it; only the generic evaluator's fanout reads it.
     pub(crate) keeps_left_node: bool,
+    /// With [`Self::keeps_left_node`]: whether a `null` left operand still lends its node. yq's
+    /// `null * x` is a copy of the left node, but its `null + x` and `null - x` are a copy of the
+    /// right one (`.z as $v | [$v + .n]` is `- 5 # n`, `[$v + null]` is a plain `- null`), so
+    /// only `*` sets it. An empty right operand keeps the left node either way (`$v + .zz`).
+    pub(crate) null_left_keeps_node: bool,
 }
 
 impl BinaryFanoutRules {
@@ -10671,6 +10676,7 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
         read_only: S::READ_ONLY_ABSENT_KEY_IS_EMPTY
             && matches!(op, EmptyOperandOp::Arith(_) | EmptyOperandOp::Boolean),
         keeps_left_node: false,
+        null_left_keeps_node: false,
     }
 }
 
