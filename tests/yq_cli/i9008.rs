@@ -1,0 +1,438 @@
+//! #9008: a bound yq slice (`.a[1:] as $s`, `[.a[1], .a[2]] as $s`, `[.a[1:], .a[2:]] as $s`) or
+//! bound sequence (`.a as $s`) read after an intervening document write, metadata write, deletion,
+//! detaching stage, fan-out, or union preserves element values and original node metadata (`line`,
+//! `column`, `key`, `path`, `parent`, `tag`, `kind`, `type`, `alias`, `anchor`, `style`,
+//! `line_comment`, `head_comment`, `foot_comment`, and YAML presentation).
+//!
+//! Every expected output is captured live from pinned `yq` v4.53.3.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin_with_stderr;
+
+/// Minimal sequence fixture from the #9008 issue report.
+const BASIC: &str = "a:\n  - 10\n  - 20\n  - 30\n";
+
+/// Rich fixture with anchor, head/line/foot comments, tagged scalar, double-quoted scalar, and
+/// alias.
+const RICH: &str = "k: 1\na:\n  - 0\n  # head of one\n  - &one {p: 1} # line of one\n  # foot of one\n\n  - !!str 7 # tagged\n  - \"dq\" # quoted\n  - *one # line of alias\nc: x\n";
+
+/// Sequence of mappings for nested field navigation through a bound slice after a write.
+const NESTED: &str = "a:\n  - {k: 10}\n  - {k: 20}\n  - {k: 30}\nb: 0\n";
+
+/// Two-document fixture for multi-doc and `--eval-all` (`ea`) coverage.
+const MULTI: &str = "a:\n  - 10\n  - 20\n  - 30\n---\na:\n  - 100\n  - 200\n  - 300\n";
+
+/// Two-document rich fixture with aliases and line comments for multi-doc / `ea` coverage.
+const MULTI_RICH: &str = "a:\n  - &one {p: 1}\n  - two # c2\n  - *one # a1\n---\na:\n  - &two {p: 2}\n  - four # c4\n  - *two # a2\n";
+
+fn json(filter: &str, input: &str) -> Result<(String, String, i32)> {
+    run_yq_stdin_with_stderr(filter, input, &["-o=json", "-I=0"])
+}
+
+fn json_ea(filter: &str, input: &str) -> Result<(String, String, i32)> {
+    run_yq_stdin_with_stderr(filter, input, &["ea", "-o=json", "-I=0"])
+}
+
+/// Core #9008 repro and metadata getters on a bound slice read after `.a[1] = 99`.
+#[test]
+fn bound_slice_keeps_metadata_after_write_9008() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | ($s | .[0] | line)",
+            "3\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | map([., line])",
+            "[[20,3],[30,4]]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | map(line)",
+            "[3,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s[] | [., line]",
+            "[20,3]\n[30,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | [.a[1], $s[0], ($s[0] | line)]",
+            "[99,20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | [($s | .[0] | line), ($s | .[1] | line)]",
+            "[3,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [., column, key, path, tag, style, line_comment, head_comment, foot_comment]",
+            "[20,5,0,[\"a\",0],\"!!int\",\"\",\"\",\"\",\"\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [anchor, line_comment, head_comment, foot_comment, line, column, style, tag, kind]",
+            "[\"one\",\"line of one\",\"head of one\",\"foot of one\",5,5,\"flow\",\"!!map\",\"map\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[1] | [., line, tag, style, line_comment]",
+            "[\"7\",8,\"!!str\",\"tagged\",\"tagged\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[2] | [., line, style, line_comment]",
+            "[\"dq\",9,\"double\",\"quoted\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[3] | [tag, kind, type, alias, line, line_comment]",
+            "[\"\",\"alias\",\"\",\"one\",10,\"line of alias\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] = 99 | [($s | .[3] | tag), ($s | .[3] | kind)]",
+            "[\"\",\"alias\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .b = 1 | $s[3].p | [., path, line]",
+            "[1,[\"a\",1,\"p\"],5]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[2] = 99 | $s[3].p | [., path, line]",
+            "[1,[\"a\",1,\"p\"],5]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Intervening updates, compound assignments, deletes, metadata writes, container rewrites, and
+/// parenthesised multi-stage writes all preserve bound slice element metadata.
+#[test]
+fn bound_slice_survives_intervening_writes_and_deletes_9008() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] |= . + 1 | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] += 5 | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | del(.a[1]) | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | del(.a) | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .b = 1 | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a |= reverse | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | sort_keys(.) | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | with(.a; .[1] = 99) | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | . = {} | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a = 0 | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | (.a[1] = 99 | .b = 1) | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] line_comment = \"new\" | $s | .[0] | [line, line_comment]",
+            "[5,\"line of one\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] style = \"single\" | $s | .[0] | [line, style]",
+            "[5,\"flow\"]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[1] anchor = \"z\" | $s | .[0] | [line, anchor]",
+            "[5,\"one\"]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Detaching literals, constructed objects/arrays, rebuilding stages, fan-outs, and unions before
+/// `$s` keep the document anchor so `$s` still resolves its live element cursors.
+#[test]
+fn bound_slice_survives_detaching_and_fanout_stages_9008() -> Result<()> {
+    for filter in [
+        ".a[1:] as $s | {\"b\": 1} | $s | .[0] | [., path, line]",
+        ".a[1:] as $s | 1 | $s | .[0] | [., path, line]",
+        ".a[1:] as $s | [1, 2] | $s | .[0] | [., path, line]",
+        ".a[1:] as $s | (.a | reverse) | $s | .[0] | [., path, line]",
+        ".a[1:] as $s | keys | $s | .[0] | [., path, line]",
+        ".a[1:] as $s | .a[] | $s | .[0] | [., path, line]",
+        ".a[1:] as $s | (.a[1] = 99, .b = 1) | $s | .[0] | [., path, line]",
+    ] {
+        let (stdout, stderr, code) = json(filter, BASIC)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            ("[20,[\"a\",0],3]\n", "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Chained slices, negative/empty/out-of-bounds slices, `parent`, `to_entries`, `map_values`,
+/// `with_entries`, whole-array bindings, nested element navigation, and collected-sequence
+/// bindings all preserve element metadata across intervening writes.
+#[test]
+fn chained_whole_array_and_collected_seq_bindings_after_write_9008() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[1:] | .[0] | [., line]",
+            "[30,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[-1] | [., line]",
+            "[30,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[-2:] as $s | .a[1] = 99 | $s | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (BASIC, ".a[2:2] as $s | .a[1] = 99 | $s", "[]\n"),
+        (
+            BASIC,
+            ".a[2:2] as $s | .a[1] = 99 | [($s | line), ($s[0] | line)]",
+            "[0,0]\n",
+        ),
+        (
+            BASIC,
+            ".a[5:] as $s | .a[1] = 99 | [($s | line), ($s[0] | line)]",
+            "[0,0]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | parent | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | key as $k | parent | .[$k] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | to_entries | .[] | (.value | [., line])",
+            "[20,3]\n[30,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | map_values(line)",
+            "[3,4]\n",
+        ),
+        (
+            BASIC,
+            ".a[1:] as $s | .a[1] = 99 | $s | with_entries(.value = (.value | line))",
+            "{\"0\":3,\"1\":4}\n",
+        ),
+        (
+            BASIC,
+            ".a as $s | .a[1] = 99 | $s[1:] | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a as $s | {\"b\": 1} | $s[1:] | .[0] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            ".a as $s | .a[1] = 99 | $s[1] | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            RICH,
+            ".a as $s | .a[1] = 99 | $s[1] | [anchor, line_comment, line]",
+            "[\"one\",\"line of one\",5]\n",
+        ),
+        (
+            NESTED,
+            ".a[1:] as $s | .b = 1 | $s[0].k | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            NESTED,
+            ".a as $s | .a[1].k = 99 | $s[1].k | [., line]",
+            "[20,3]\n",
+        ),
+        (
+            BASIC,
+            "[.a[1], .a[2]] as $s | .a[1] = 99 | $s | .[0] | [., path, line]",
+            "[20,[0],3]\n",
+        ),
+        (
+            BASIC,
+            "[.a[1:], .a[2:]] as $s | .a[1] = 99 | $s | .[0][0] | [., path, line]",
+            "[20,[0,0],3]\n",
+        ),
+        (
+            BASIC,
+            "[.a[1:], .missing] as $s | .a[1] = 99 | $s | .[0][0] | [., line]",
+            "[20,3]\n",
+        ),
+        (BASIC, "[.a[1:], .missing] as $s | $s", "[[20,30]]\n"),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
+
+/// Multi-document streams and `--eval-all` (`ea`) preserve each document's own bound slice
+/// element metadata across intervening writes, detaching stages, and unions.
+#[test]
+fn multi_doc_and_eval_all_bound_slice_after_write_9008() -> Result<()> {
+    for (doc, filter, expected) in [
+        (
+            MULTI,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [., line]",
+            "[20,3]\n[200,8]\n",
+        ),
+        (
+            MULTI,
+            "[.a[1], .a[2]] as $s | .a[1] = 99 | $s[0] | [., line, document_index]",
+            "[20,3,0]\n[200,8,0]\n",
+        ),
+        (
+            MULTI_RICH,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [., line, line_comment]",
+            "[\"two\",3,\"c2\"]\n[\"four\",8,\"c4\"]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "{filter}"
+        );
+    }
+    for (doc, filter, expected) in [
+        (
+            MULTI,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[0] | [., line]",
+            "[20,3]\n[200,8]\n",
+        ),
+        (
+            MULTI,
+            ".a[1:] as $s | .a[1] = 99 | $s | map([., line])",
+            "[[20,3],[30,4]]\n[[200,8],[300,9]]\n",
+        ),
+        (
+            MULTI,
+            ".a[1:] as $s | {\"b\": 1} | $s | .[0] | [., line]",
+            "[20,3]\n[200,8]\n",
+        ),
+        (
+            MULTI,
+            ".a[1:] as $s | (.a[1] = 99, .b = 1) | $s | .[0] | [., line]",
+            "[20,3]\n[200,8]\n",
+        ),
+        (
+            MULTI_RICH,
+            ".a[1:] as $s | .a[1] = 99 | $s | .[1] | [tag, kind, alias, line, line_comment]",
+            "[\"\",\"alias\",\"one\",4,\"a1\"]\n[\"\",\"alias\",\"two\",9,\"a2\"]\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = json_ea(filter, doc)?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (expected, "", 0),
+            "ea {filter}"
+        );
+    }
+    Ok(())
+}
+
+/// YAML output of a bound slice or bound sequence element after an intervening write preserves
+/// node presentation (anchor, flow style, and head/line/foot comments) identically to the direct
+/// DOM-route node read.
+#[test]
+fn bound_slice_yaml_output_after_write_preserves_presentation_9008() -> Result<()> {
+    let (dom_one, _, code) = run_yq_stdin_with_stderr("1 as $i | .a[$i]", RICH, &[])?;
+    assert_eq!(code, 0);
+    assert!(dom_one.contains("&one {p: 1} # line of one\n"), "{dom_one}");
+    for filter in [
+        ".a[1:] as $s | .a[1] = 99 | $s | .[0]",
+        ".a[1:] as $s | {\"b\": 1} | $s | .[0]",
+        ".a[1:] as $s | (.a[1] = 99 | .b = 1) | $s | .[0]",
+        ".a as $s | .a[1] = 99 | $s[1:] | .[0]",
+        "[.a[1], .a[2]] as $s | .a[1] = 99 | $s | .[0]",
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, RICH, &[])?;
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), code),
+            (dom_one.as_str(), "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
