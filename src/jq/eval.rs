@@ -3105,9 +3105,9 @@ pub mod alias_identity {
     const LOAD_INACTIVE: u32 = u32::MAX;
 
     struct LoadFrame {
-        saved_depth: usize,
-        saved_pending: LoadedTable,
-        saved_branch_default: LoadedTable,
+        depth: usize,
+        pending: LoadedTable,
+        branch_default: LoadedTable,
     }
 
     // STYLE-0004: outer Option tracks whether saved/recorded; inner Option holds optional active table.
@@ -3847,22 +3847,22 @@ pub mod alias_identity {
     #[cold]
     #[inline(never)]
     fn load_capture_push_slow() -> u32 {
-        let saved_depth = LOAD_CONSUMER_DEPTH.with(|d| {
+        let depth = LOAD_CONSUMER_DEPTH.with(|d| {
             let cur = d.get();
             d.set(cur + 1);
             cur
         });
-        let saved_pending =
+        let pending =
             PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
-        let saved_branch_default =
+        let branch_default =
             BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), LoadedTable::None));
         LOAD_STACK.with(|s| {
             let mut stack = s.borrow_mut();
             let idx = stack.len() as u32;
             stack.push(LoadFrame {
-                saved_depth,
-                saved_pending,
-                saved_branch_default,
+                depth,
+                pending,
+                branch_default,
             });
             idx
         })
@@ -3905,11 +3905,11 @@ pub mod alias_identity {
             debug_assert_eq!(stack.len(), idx as usize + 1);
             stack.pop().expect("balanced load capture stack")
         });
-        LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
+        LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.depth));
         let pending =
-            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), frame.saved_pending));
-        let branch_default = BRANCH_DEFAULT
-            .with(|b| core::mem::replace(&mut *b.borrow_mut(), frame.saved_branch_default));
+            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), frame.pending));
+        let branch_default =
+            BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), frame.branch_default));
         if matches!(pending, LoadedTable::None) {
             branch_default
         } else {
@@ -3925,9 +3925,9 @@ pub mod alias_identity {
             debug_assert_eq!(stack.len(), idx as usize + 1);
             stack.pop().expect("balanced load capture stack")
         });
-        LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
-        PENDING_LOADED.with(|p| *p.borrow_mut() = frame.saved_pending);
-        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.saved_branch_default);
+        LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.depth));
+        PENDING_LOADED.with(|p| *p.borrow_mut() = frame.pending);
+        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.branch_default);
     }
 
     /// Re-arms [`LoadStageCapture`] when a streaming pipe's downstream callback returns (#8281).
@@ -3987,18 +3987,18 @@ pub mod alias_identity {
     #[cold]
     #[inline(never)]
     fn suppress_loaded_push_slow() -> u32 {
-        let saved_depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
-        let saved_pending =
+        let depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
+        let pending =
             PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
-        let saved_branch_default =
+        let branch_default =
             BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), LoadedTable::None));
         LOAD_STACK.with(|s| {
             let mut stack = s.borrow_mut();
             let idx = stack.len() as u32;
             stack.push(LoadFrame {
-                saved_depth,
-                saved_pending,
-                saved_branch_default,
+                depth,
+                pending,
+                branch_default,
             });
             idx
         })
@@ -4012,9 +4012,9 @@ pub mod alias_identity {
             debug_assert_eq!(stack.len(), idx as usize + 1);
             stack.pop().expect("balanced suppress loaded stack")
         });
-        LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
-        PENDING_LOADED.with(|p| *p.borrow_mut() = frame.saved_pending);
-        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.saved_branch_default);
+        LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.depth));
+        PENDING_LOADED.with(|p| *p.borrow_mut() = frame.pending);
+        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.branch_default);
     }
 
     /// Out-of-line precomputed descended `AliasTable` for static nav pipe stages (#8281).
