@@ -186,3 +186,86 @@ fn test_repeated_key_occurrence_keeps_its_own_presentation_5429() -> Result<()> 
         ],
     )
 }
+
+/// #5429 review: `+` writes the first entry of a repeated key (ADR-0027) with the right node, so
+/// that entry keeps none of the tag, quoting or comment it was written with, even when the new
+/// value is equal (#9070); every other writer leaves it as written. `k: !!str 5` would read back as
+/// the string "5".
+#[test]
+fn test_a_write_to_a_shadowed_entry_drops_its_presentation_5429() -> Result<()> {
+    // tagged
+    check(
+        "k: !!str 1 # first\nj: 0\nk: 2\n",
+        &[
+            (". + {\"k\": 5}", "k: 5\nj: 0\nk: 2\n"),
+            (". + {\"k\": \"1\"}", "k: \"1\"\nj: 0\nk: 2\n"),
+            (". + {\"j\": 5}", "k: !!str 1 # first\nj: 5\nk: 2\n"),
+            (". * {\"k\": 5}", "k: !!str 1 # first\nj: 0\nk: 5\n"),
+            (".k = 5", "k: !!str 1 # first\nj: 0\nk: 5\n"),
+            (".k |= 5", "k: !!str 1 # first\nj: 0\nk: 5\n"),
+            (".k |= . + 1", "k: !!str 1 # first\nj: 0\nk: 3\n"),
+            ("del(.j)", "k: !!str 1 # first\nk: 2\n"),
+            ("with_entries(.)", "k: !!str 1 # first\nj: 0\nk: 2\n"),
+            ("with_entries(.value |= 5)", "k: 5 # first\nj: 5\nk: 5\n"),
+            (
+                "to_entries",
+                "- key: k\n  value: !!str 1 # first\n- key: j\n  value: 0\n- key: k\n  value: 2\n",
+            ),
+            ("map_values(5)", "k: !!str 1 # first\nj: 5\nk: 5\n"),
+        ],
+    )?;
+    // double-quoted
+    check(
+        "k: \"1\" # first\nj: 0\nk: 2\n",
+        &[
+            (". + {\"k\": 5}", "k: 5\nj: 0\nk: 2\n"),
+            (". + {\"k\": \"1\"}", "k: \"1\"\nj: 0\nk: 2\n"),
+            (". + {\"j\": 5}", "k: \"1\" # first\nj: 5\nk: 2\n"),
+            (". * {\"k\": 5}", "k: \"1\" # first\nj: 0\nk: 5\n"),
+            (".k = 5", "k: \"1\" # first\nj: 0\nk: 5\n"),
+            (".k |= 5", "k: \"1\" # first\nj: 0\nk: 5\n"),
+            (".k |= . + 1", "k: \"1\" # first\nj: 0\nk: 3\n"),
+            ("del(.j)", "k: \"1\" # first\nk: 2\n"),
+            ("with_entries(.)", "k: \"1\" # first\nj: 0\nk: 2\n"),
+            ("with_entries(.value |= 5)", "k: 5 # first\nj: 5\nk: 5\n"),
+            (
+                "to_entries",
+                "- key: k\n  value: \"1\" # first\n- key: j\n  value: 0\n- key: k\n  value: 2\n",
+            ),
+            ("map_values(5)", "k: \"1\" # first\nj: 5\nk: 5\n"),
+        ],
+    )?;
+    // single-quoted
+    check(
+        "k: 'a' # first\nj: 0\nk: 2\n",
+        &[
+            (". + {\"k\": 5}", "k: 5\nj: 0\nk: 2\n"),
+            (". + {\"k\": \"1\"}", "k: \"1\"\nj: 0\nk: 2\n"),
+            (". + {\"j\": 5}", "k: 'a' # first\nj: 5\nk: 2\n"),
+            (". * {\"k\": 5}", "k: 'a' # first\nj: 0\nk: 5\n"),
+            (".k = 5", "k: 'a' # first\nj: 0\nk: 5\n"),
+            (".k |= 5", "k: 'a' # first\nj: 0\nk: 5\n"),
+            ("del(.j)", "k: 'a' # first\nk: 2\n"),
+            ("with_entries(.)", "k: 'a' # first\nj: 0\nk: 2\n"),
+            ("with_entries(.value |= 5)", "k: 5 # first\nj: 5\nk: 5\n"),
+            (
+                "to_entries",
+                "- key: k\n  value: 'a' # first\n- key: j\n  value: 0\n- key: k\n  value: 2\n",
+            ),
+            ("map_values(5)", "k: 'a' # first\nj: 5\nk: 5\n"),
+        ],
+    )?;
+    Ok(())
+}
+
+/// #5429 review: `to_entries` keeps an earlier entry plain when only the live one has a comment.
+#[test]
+fn test_to_entries_of_a_repeated_key_with_a_plain_shadow_5429() -> Result<()> {
+    check(
+        "k: 1\nk: 2 # second\n",
+        &[(
+            "to_entries",
+            "- key: k\n  value: 1\n- key: k\n  value: 2 # second\n",
+        )],
+    )
+}

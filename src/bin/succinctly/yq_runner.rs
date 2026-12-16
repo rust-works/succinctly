@@ -26666,8 +26666,8 @@ impl<'a> ObjectEntries<'a> {
             .flagged()
             .map(|(k, v, live)| (k, v, live, 0))
             .collect();
-        // Only a tree that kept a shadow's spelling has anything to find by ordinal; the rest
-        // print the writer's default, so no entry is numbered.
+        // Only a tree that kept a shadow leaf (its spelling, comment, tag or quoting) has anything
+        // to find by ordinal; the rest print plain, so no entry is numbered.
         if comments.has_shadow_leaves() {
             // Document order, so the count of a key's earlier shadows is the ordinal of this one.
             let mut totals = KeyCounts::default();
@@ -26724,10 +26724,11 @@ fn key_comments_of(comments: &CommentTree, live: bool) -> &CommentTree {
 }
 
 /// The presentation subtree for an object entry. The tree is keyed by key, so it describes the
-/// live (last) entry of a repeated key; an earlier entry of that key (a shadow, ADR-0027) has none
-/// of its own and is written plain rather than wearing its sibling's comments, anchor and style.
-/// The one thing a shadow does keep is how its value was spelled (`a:` as an empty value, `~`,
-/// `True`), found by its `ordinal` among the key's earlier entries (#6335).
+/// live (last) entry of a repeated key; an earlier entry of that key (a shadow, ADR-0027) never
+/// wears its sibling's comments, anchor and style. It gets the leaf the key kept for it, found
+/// by its `ordinal` among the key's earlier entries: how its value was spelled (`a:` as an empty
+/// value, `~`, `True`, #6335) and its own comment, tag and quoting (#5429), never an anchor or
+/// anything below the value. A key with no leaf for it prints it plain.
 fn field_comments_of<'a>(
     comments: &'a CommentTree,
     key: &str,

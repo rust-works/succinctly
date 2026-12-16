@@ -4479,10 +4479,11 @@ pub struct KeyMeta {
     /// no tag of its own (#1374).
     alias: Option<String>,
     /// What the key's *earlier* entries (its shadows, ADR-0027) say about how their value was
-    /// spelled, one leaf per shadow in document order (#6335). The per-field tree is keyed by key
-    /// and so describes the live (last) entry only; a shadow's own spelling (`a:` as the empty
-    /// value, `~`, `True`) has nowhere else to live. Empty unless some shadow was spelled other
-    /// than the canonical way; each leaf holds the spelling and nothing else.
+    /// written, one leaf per shadow in document order. The per-field tree is keyed by key and so
+    /// describes the live (last) entry only; a shadow's own spelling (`a:` as the empty value,
+    /// `~`, `True`, #6335) and, since ADR-0030 P2 (#5429), its comment, tag and quoting have
+    /// nowhere else to live. Empty unless some shadow kept any of them; each leaf is
+    /// [`KeyMeta::shadow_leaf`]'s, with no anchor and nothing below it.
     shadows: Vec<CommentTree>,
 }
 
@@ -4937,8 +4938,7 @@ impl CommentTree {
     }
 
     /// Whether any key of this object kept shadow leaves (see [`KeyMeta::shadows`]): when none
-    /// did, a repeated key's earlier entries print the writer's default and need no lookup
-    /// (#6335).
+    /// did, a repeated key's earlier entries print plain and need no lookup (#6335, #5429).
     pub fn has_shadow_leaves(&self) -> bool {
         match self {
             Self::Object(_, _, keys) => keys.values().any(|k| !k.shadows.is_empty()),
@@ -46687,20 +46687,28 @@ fn array_text_bytes<C: DocumentCursor>(cursors: &[C]) -> usize {
     }
 }
 
-/// The owned elements of `elements[start:end]` (#4287), converted in order so
-/// the first malformed member in the range raises what it always raised.
+/// The cursors of `elements[start:end]` (#4287), with the range of them the slice keeps.
 ///
 /// Only the range is read -- by index once the array has proved wide (#4035),
 /// else in one walk that also counts it -- so a narrow slice of a wide array is
 /// O(range), not O(length). A delimiter that walk raises on keeps the
 /// collecting read for the computed spelling `E[S:T]`, which never ran its checks and still
 /// does not; `strict` (the literal spelling, #6231) raises it instead, as the bridge did.
-pub(crate) fn to_owned_array_slice<S: EvalSemantics, V: DocumentValue>(
+/// Through cursors because the cursor alone carries an explicit tag (#4328: `!!str 2` stays
+/// the string `"2"`); a bare value has already lost it.
+#[allow(clippy::type_complexity)]
+fn array_slice_cursors<V: DocumentValue>(
     elements: &V::Elements,
     start: Option<i64>,
     end: Option<i64>,
     strict: bool,
-) -> Result<Vec<OwnedValue>, EvalError> {
+) -> Result<
+    (
+        Vec<<V::Elements as DocumentElements>::Cursor>,
+        core::ops::Range<usize>,
+    ),
+    EvalError,
+> {
     let bounds = SliceBounds::from_literals(start, end);
     let window = match (start.unwrap_or(0), end) {
         (from, Some(to)) if from >= 0 && to >= 0 => Some(
@@ -46710,20 +46718,29 @@ pub(crate) fn to_owned_array_slice<S: EvalSemantics, V: DocumentValue>(
         _ => None,
     };
     match crate::jq::array_index::slice_cursors(elements, window, |len| bounds.resolve(len)) {
-        // #4328: through the cursor, which alone carries an explicit tag (`!!str 2` stays the
-        // string `"2"`); a bare value has already lost it.
-        Ok((cursors, range)) => cursors[range].iter().map(to_owned_cursor::<S, _>).collect(),
+        Ok(found) => Ok(found),
         // #6231: the literal spelling raises what the walk found.
         Err(e) if strict => Err(e),
-        // The collecting read, through cursors for the same reason as above.
+        // The collecting read.
         Err(_) => {
             let cursors = elements.collect_cursors();
-            cursors[bounds.resolve(cursors.len())]
-                .iter()
-                .map(to_owned_cursor::<S, _>)
-                .collect()
+            let range = bounds.resolve(cursors.len());
+            Ok((cursors, range))
         }
     }
+}
+
+/// The owned elements of `elements[start:end]` (#4287), converted in order so
+/// the first malformed member in the range raises what it always raised; the read is
+/// [`array_slice_cursors`]'s.
+pub(crate) fn to_owned_array_slice<S: EvalSemantics, V: DocumentValue>(
+    elements: &V::Elements,
+    start: Option<i64>,
+    end: Option<i64>,
+    strict: bool,
+) -> Result<Vec<OwnedValue>, EvalError> {
+    let (cursors, range) = array_slice_cursors::<V>(elements, start, end, strict)?;
+    cursors[range].iter().map(to_owned_cursor::<S, _>).collect()
 }
 
 /// [`to_owned_array_slice`] under the presentation gate (ADR-0030 P2, #5429): the same array,
@@ -46737,24 +46754,7 @@ fn stamped_document_slice<S: EvalSemantics, V: DocumentValue>(
     end: Option<i64>,
     strict: bool,
 ) -> Result<OwnedValue, EvalError> {
-    let bounds = SliceBounds::from_literals(start, end);
-    let window = match (start.unwrap_or(0), end) {
-        (from, Some(to)) if from >= 0 && to >= 0 => Some(
-            usize::try_from(from).unwrap_or(usize::MAX)
-                ..usize::try_from(to.max(from)).unwrap_or(usize::MAX),
-        ),
-        _ => None,
-    };
-    let (cursors, range) =
-        match crate::jq::array_index::slice_cursors(elements, window, |len| bounds.resolve(len)) {
-            Ok(found) => found,
-            Err(e) if strict => return Err(e),
-            Err(_) => {
-                let cursors = elements.collect_cursors();
-                let range = bounds.resolve(cursors.len());
-                (cursors, range)
-            }
-        };
+    let (cursors, range) = array_slice_cursors::<V>(elements, start, end, strict)?;
     let cursors = &cursors[range];
     let value = OwnedValue::array_from(
         cursors
