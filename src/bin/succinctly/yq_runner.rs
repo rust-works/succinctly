@@ -27915,6 +27915,18 @@ impl FileOrigins {
                 self.tail_count += 1;
                 return;
             }
+            if self.file == 0
+                && local_document == 1
+                && self.tail_count == 1
+                && self.bytes.is_empty()
+                && tag.leading_zeros() == self.tail_tag.leading_zeros()
+            {
+                // Doc 0 of file 0 has `(local_doc, file) == (0, 0)`, so any mask of the same
+                // inline length decodes every slot to `(0, 0)`.
+                self.tail_tag = tag;
+                self.tail_count = 2;
+                return;
+            }
             self.flush_tail_run();
             self.tail_tag = tag;
             self.tail_count = 1;
@@ -37090,10 +37102,7 @@ mod tests {
                     doc.map(|mut it| {
                         let expected_len = it.len();
                         let mut out = Vec::new();
-                        loop {
-                            let Some(item) = it.next() else {
-                                break;
-                            };
+                        while let Some(item) = it.next() {
                             out.push(item);
                             assert_eq!(it.len(), expected_len - out.len());
                         }
