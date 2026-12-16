@@ -3,6 +3,14 @@
 //! This module implements a yq-compatible CLI interface using the succinctly
 //! YAML semi-indexing and jq expression evaluator.
 
+/// The library's `owned_null!`: a null [`OwnedValue`] however it was spelled (#2802).
+macro_rules! owned_null {
+    () => {
+        succinctly::jq::OwnedValue::Null
+            | succinctly::jq::OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _)
+    };
+}
+
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use std::cell::Cell;
@@ -7171,7 +7179,7 @@ fn with_deleted_trailing_empty_foot(
                 path.push(MetaPathStep::Index(items.len() - 1));
                 (node, at) = (value, at.at_index(items.len() - 1));
             }
-            OwnedValue::Null
+            owned_null!()
                 if !path.is_empty()
                     && at.meta().spelling() == Some("")
                     && at.meta().anchor.is_none()
@@ -8417,7 +8425,7 @@ fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
 /// The core tag YAML's type resolution gives a value.
 fn core_tag_of(value: &OwnedValue) -> &'static str {
     match value {
-        OwnedValue::Null => "!!null",
+        owned_null!() => "!!null",
         OwnedValue::Bool(_) => "!!bool",
         OwnedValue::SpelledScalar(kind, _) => core_tag_of(&kind.canonical()),
         OwnedValue::Int(_) | OwnedValue::NumberLiteral(NumberRepr::Int(_), _) => "!!int",

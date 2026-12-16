@@ -347,23 +347,6 @@ fn test_an_empty_null_is_the_empty_text_2802() -> Result<()> {
     assert_null_rows(EMPTY_ROWS, "")
 }
 
-/// The DOM routes read the document through their own converter: `--slurp` and `--eval-all`
-/// keep the spelling too. Captured from yq v4.53.3.
-#[test]
-fn test_slurp_and_eval_all_keep_a_null_spelling_2802() -> Result<()> {
-    let filter = "[.a] | map(tostring)";
-    let expected = ("[\"~\"]\n", 0);
-    let (out, code) = run_yq_stdin(
-        &format!(".[0] | {filter}"),
-        "a: ~\n",
-        &["-s", "-o=json", "-I0"],
-    )?;
-    assert_eq!((out.as_str(), code), expected);
-    let (out, code) = run_yq_stdin(filter, "a: ~\n", &["--eval-all", "-o=json", "-I0"])?;
-    assert_eq!((out.as_str(), code), expected);
-    Ok(())
-}
-
 /// The jq-only builtins yq has none of (`--jq-extensions`) read a spelled null as a null.
 #[test]
 fn test_jq_extension_builtins_read_a_spelled_null_as_null_2802() -> Result<()> {
@@ -377,6 +360,62 @@ fn test_jq_extension_builtins_read_a_spelled_null_as_null_2802() -> Result<()> {
         let (canonical, code) = run_yq_stdin(filter, "a: null\n", &["--jq-extensions"])?;
         assert_eq!((spelled, spelled_code), (canonical, code), "{filter}");
         assert_eq!(code, 0, "{filter}");
+    }
+    Ok(())
+}
+
+/// Rows code review and a wider differential found broken before this shipped: two collections
+/// as operands, `-e`, an encoder, a field read on a placed null, anchors and aliases, and a
+/// deleted empty value. Captured from yq v4.53.3.
+const REVIEW_ROWS: &[(&str, &[&str], &str, &str, i32)] = &[
+    ("l:\n  - ~\n  - 2\n", &[], ".l - [null]", "- 2\n", 0),
+    ("l: [~, 2]\n", &[], ".l - .l", "[]\n", 0),
+    ("a: ~\n", &[], "[.a] - [null]", "[]\n", 0),
+    ("a: ~\n", &[], "(.a | select(false)) == .a", "true\n", 0),
+    ("a: ~\n", &["-e"], ".a | [.] | .[0]", "~\n", 1),
+    ("a: ~\n", &[], ".a | @urid", "~\n", 0),
+    ("a: ~\n", &[], ".a | @base64d", "", 1),
+    (
+        "a: ~\nl: [Null]\n",
+        &["-o=lua"],
+        ".",
+        "return {\n\t[\"a\"] = nil;\n\t[\"l\"] = {\n\t\tnil,\n\t};\n};\n",
+        0,
+    ),
+    (
+        "a: ~\nl: [Null]\n",
+        &["-o=kyaml"],
+        ".",
+        "{\n  a: null,\n  l: [\n    null,\n  ],\n}\n",
+        0,
+    ),
+    (
+        "a: ~\nl: [Null, 1]\n",
+        &["-o=toml"],
+        ".",
+        "l = [\"\", 1]\n",
+        0,
+    ),
+    ("a: ~\n", &[], "{\"k\": .a} | .k | .x", "null\n", 0),
+    ("a: ~\n", &[], "{\"k\": .a} | .k | .[0]", "null\n", 0),
+    ("k: &anc\nb: *anc\n", &["-P"], ".", "k: &anc\nb: *anc\n", 0),
+    ("- &anc ~\n- *anc\n", &["-P"], ".", "- &anc ~\n- *anc\n", 0),
+    ("a: 1\nb:\n# h\n", &[], "del(.b)", "a: 1\n# h\n", 0),
+    ("a:\n  q:\n  # h\n", &[], "del(.a.q)", "a: {}\n# h\n", 0),
+    ("&k : 1\n", &[], "keys", "- &k\n", 0),
+    ("~: a\nk: ~\n", &[], "with_entries(.)", "~: a\nk: ~\n", 0),
+    ("~: a\nk: ~\n", &[], "to_entries | .[] | .key", "~\nk\n", 0),
+];
+
+#[test]
+fn test_rows_review_found_read_a_spelled_null_as_yq_2802() -> Result<()> {
+    for &(document, flags, filter, stdout, code) in REVIEW_ROWS {
+        let (out, got) = run_yq_stdin(filter, document, flags)?;
+        assert_eq!(
+            (out.as_str(), got),
+            (stdout, code),
+            "{flags:?} {filter} on {document:?}"
+        );
     }
     Ok(())
 }

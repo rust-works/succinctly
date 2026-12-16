@@ -4961,7 +4961,7 @@ impl<'e> Interp<'e> {
                     let value = map.get(name).cloned().unwrap_or(OwnedValue::Null);
                     return sink(value, reg);
                 }
-                OwnedValue::Null => return sink(OwnedValue::Null, reg),
+                owned_null!() => return sink(OwnedValue::Null, reg),
                 _ => {}
             }
         }
@@ -5054,7 +5054,7 @@ impl<'e> Interp<'e> {
                         OwnedValue::Array(_),
                         OwnedValue::String(_)
                         | OwnedValue::Bool(_)
-                        | OwnedValue::Null
+                        | owned_null!()
                         | OwnedValue::Object(_),
                     ) if self.mode == EvalTag::Jq => {
                         stand_in = OwnedValue::array_from(Vec::new());
@@ -5689,7 +5689,7 @@ impl<'e> Interp<'e> {
                 None => {}
             };
             match operand {
-                OwnedValue::Null => cut_back(&mut acc),
+                owned_null!() => cut_back(&mut acc),
                 OwnedValue::Array(more) if more.is_empty() => cut_back(&mut acc),
                 OwnedValue::Array(more) => {
                     cut_back(&mut acc);
@@ -5745,7 +5745,7 @@ impl<'e> Interp<'e> {
         let mut last: Option<OwnedValue> = None;
         self.append_operands(update, env, reg, &mut |operand| {
             let adds = match (&base, &operand) {
-                (_, OwnedValue::Null) => false,
+                (_, owned_null!()) => false,
                 (OwnedValue::Object(_), OwnedValue::Object(more)) => !more.is_empty(),
                 (OwnedValue::String(_), OwnedValue::String(_)) => true,
                 _ => {
@@ -5762,7 +5762,7 @@ impl<'e> Interp<'e> {
             // No output: the state is `null`, as `LOADVN` leaves it.
             return Ok(());
         };
-        let adds = !matches!(operand, OwnedValue::Null);
+        let adds = !matches!(operand, owned_null!());
         if adds && !promoted.replace(true) {
             promote_built(&mut base);
         }
@@ -7596,7 +7596,7 @@ fn sub_captures(edits: &OwnedValue) -> Result<OwnedValue, Raise> {
                         let value = capture.get("string").cloned().unwrap_or(OwnedValue::Null);
                         named.insert(String::from(&**name), value);
                     }
-                    Some(OwnedValue::Null) | None => {}
+                    Some(owned_null!()) | None => {}
                     // patchcov: coverage tolerate-line reason="unreachable: a capture's name is a string or null"
                     Some(_) => return Err(sub_shape()),
                 }
@@ -7613,7 +7613,7 @@ fn sub_inserts_ok(inserts: &OwnedValue) -> bool {
     match inserts {
         OwnedValue::Array(items) => items
             .iter()
-            .all(|v| matches!(v, OwnedValue::String(_) | OwnedValue::Null)),
+            .all(|v| matches!(v, OwnedValue::String(_) | owned_null!())),
         _ => false,
     }
 }
@@ -7700,7 +7700,7 @@ fn sub_splice(input: &OwnedValue) -> Result<OwnedValue, Raise> {
             result.push_str(gap);
             match insert {
                 OwnedValue::String(s) => result.push_str(s),
-                OwnedValue::Null => {}
+                owned_null!() => {}
                 _ => return Err(sub_shape()),
             }
         }
@@ -8132,7 +8132,7 @@ fn slice_bounds(len: usize, bounds: &FieldMap<OwnedValue>) -> Option<(usize, usi
     // number: only an explicit `null` takes the default.
     let bound = |name: &str, default: f64| -> Option<f64> {
         match bounds.get(name) {
-            Some(OwnedValue::Null) => Some(default),
+            Some(owned_null!()) => Some(default),
             Some(v) if v.is_number() => number_f64(v),
             None | Some(_) => None,
         }
@@ -8421,7 +8421,7 @@ fn emit_c_builtin(
     // re-serialize the whole input for the shipped evaluator, which makes a `reduce`
     // whose key is `.[length]` quadratic in the size of its state (#5263).
     match (builtin, args, input) {
-        (Builtin::Length, [], OwnedValue::Null) => return sink(OwnedValue::Int(0), reg.clone()),
+        (Builtin::Length, [], owned_null!()) => return sink(OwnedValue::Int(0), reg.clone()),
         (Builtin::Length, [], OwnedValue::String(text)) => {
             return sink(OwnedValue::Int(text.chars().count() as i64), reg.clone());
         }
@@ -8453,7 +8453,7 @@ fn emit_c_builtin(
         }
         (Builtin::IsNull, [], _) => {
             return sink(
-                OwnedValue::Bool(matches!(input, OwnedValue::Null)),
+                OwnedValue::Bool(matches!(input, owned_null!())),
                 reg.clone(),
             );
         }

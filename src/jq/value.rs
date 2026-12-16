@@ -9336,6 +9336,10 @@ fn owned_value_identical_at_depth(a: &OwnedValue, b: &OwnedValue, depth: usize) 
     }
     match (a, b) {
         (OwnedValue::Null, OwnedValue::Null) => true,
+        // A spelled scalar renders as its text (ADR-0028), so an alias of one is still an alias.
+        (OwnedValue::SpelledScalar(ka, a), OwnedValue::SpelledScalar(kb, b)) => {
+            ka == kb && **a == **b
+        }
         (OwnedValue::Bool(a), OwnedValue::Bool(b)) => a == b,
         (OwnedValue::Int(a), OwnedValue::Int(b)) => a == b,
         (OwnedValue::Float(a), OwnedValue::Float(b)) => a.to_bits() == b.to_bits(),

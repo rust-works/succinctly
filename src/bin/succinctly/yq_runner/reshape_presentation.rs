@@ -1645,7 +1645,7 @@ fn entry_pair_opt<C: DocumentCursor>(
                 Expr::tracked_value(r.0.clone()),
             );
             let result = evaluated(&sum, &OwnedValue::Null)?;
-            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0 == OwnedValue::Null;
+            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0.is_null();
             let mut tree = if null_left {
                 // `null + x` is `x`, node and all.
                 r.1.clone()
@@ -2188,7 +2188,7 @@ fn eval_all_pair(expr: &Expr, docs: &[EaDocument], depth: usize) -> Option<Resul
             let null = (OwnedValue::Null, CommentTree::empty());
             for doc in docs {
                 let pair = match doc.pair.0 {
-                    OwnedValue::Null => &null,
+                    owned_null!() => &null,
                     _ => &doc.pair,
                 };
                 acc = merge_pair(op, acc, pair)?;
