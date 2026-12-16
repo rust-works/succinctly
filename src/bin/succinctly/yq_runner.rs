@@ -14933,6 +14933,9 @@ fn propagate_arithmetic_write(
         },
         _ => return,
     };
+    if !matches!(strip_parens(&arith), Expr::Arithmetic { .. }) {
+        return;
+    }
     let Some((computed, node)) = scalar_arithmetic_node(&arith, pristine_value, pristine) else {
         return;
     };
