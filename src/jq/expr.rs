@@ -366,7 +366,7 @@ pub enum BindSliceMembers {
     /// Explicit per-slot nodes or nested slices (`[.a[1], .a[2]]`, `[.a[1:], .a[2:]]`).
     Items(Vec<BindSliceSlot>),
     /// `to_entries` over an inner slice or document sequence.
-    ToEntries(Box<BindSliceMembers>),
+    ToEntries(Box<Self>),
     /// One `{"key": k, "value": v}` entry whose `.value` is `slot`.
     Entry(BindSliceSlot),
 }

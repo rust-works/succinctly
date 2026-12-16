@@ -397,8 +397,14 @@ fn slice_edge_cases_alias_oob_and_string_8488() -> Result<()> {
         (SEQ, ".a[1:] | .[] | key | (. + 1) | line", "0\n0\n0\n0\n"),
         (SEQ, ".a[1:] | map(key | (. + 1) | line)", "[0,0,0,0]\n"),
         (SEQ, ".a[1:] | map(key | . = 99 | line)", "[0,0,0,0]\n"),
-        // Real mapping key nodes keep their key line.
+        // Real mapping key nodes keep their key line (including when value is on the next line).
         (MAP_DOC, ".a | map(key | (. + \"x\") | line)", "[2,3]\n"),
+        (
+            "a:\n  b:\n    x: 1\n  c:\n    x: 2\n",
+            ".a | map(key | (. + \"x\") | line)",
+            "[2,4]\n",
+        ),
+        (DOC8496, ".a[1:] as $s | 1 as $k | $s[$k] | line", "4\n"),
         // Root vs non-root slice `document_index` detachment through `$s[$k]`.
         (
             MULTI_ROOT,
@@ -465,16 +471,20 @@ fn slice_element_yaml_output_preserves_node_presentation_8488() -> Result<()> {
             "{filter}"
         );
     }
-    // Chained slice followed by M2-streamable `reverse` keeps flow-sequence presentation matching
+    // Single or chained slice followed by `reverse` keeps flow-sequence presentation matching
     // `.a[4] | reverse`.
     let (direct_rev, _, _) = run_yq_stdin_with_stderr(".a[4] | reverse", SEQ, &[])?;
-    let (sliced_rev, stderr, code) =
-        run_yq_stdin_with_stderr(".a[1:] | .[1:] | .[-1] | reverse", SEQ, &[])?;
-    assert_eq!(
-        (sliced_rev.as_str(), stderr.as_str(), code),
-        (direct_rev.as_str(), "", 0),
-        ".a[1:] | .[1:] | .[-1] | reverse"
-    );
+    for filter in [
+        ".a[1:] | .[-1] | reverse",
+        ".a[1:] | .[1:] | .[-1] | reverse",
+    ] {
+        let (sliced_rev, stderr, code) = run_yq_stdin_with_stderr(filter, SEQ, &[])?;
+        assert_eq!(
+            (sliced_rev.as_str(), stderr.as_str(), code),
+            (direct_rev.as_str(), "", 0),
+            "{filter}"
+        );
+    }
     // Under a variable binding (`as $s`), `$s[0]` takes the DOM route (keeping head/foot comments
     // too), matching the same DOM-route read without a slice (`1 as $i | .a[$i]`).
     let (dom_one, _, _) = run_yq_stdin_with_stderr("1 as $i | .a[$i]", DOC, &[])?;

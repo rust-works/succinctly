@@ -226,6 +226,7 @@ fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
         streams(stage, yq)
             || (yq
                 && is_yq_slice_stage(stage)
+                && !exprs[i + 1..].iter().any(is_reorder_builtin)
                 && exprs[i + 1..]
                     .iter()
                     .find(|next| {
@@ -233,6 +234,21 @@ fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
                     })
                     .is_some_and(reads_one_element))
     })
+}
+
+/// Whether `stage` is a sequence-reordering builtin whose YAML output needs the DOM route when
+/// fed by a slice element (preserving flow style and container comments on the reordered node).
+fn is_reorder_builtin(stage: &Expr) -> bool {
+    matches!(
+        strip(stage),
+        Expr::Builtin(
+            Builtin::Sort
+                | Builtin::SortBy(_)
+                | Builtin::Reverse
+                | Builtin::Unique
+                | Builtin::UniqueBy(_)
+        )
+    )
 }
 
 /// Whether `expr` is a yq slice stage (single slice, parenthesised slice, or chained slice
