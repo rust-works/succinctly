@@ -61303,36 +61303,42 @@ fn eval_pos_absent_rest<S: EvalSemantics, V: DocumentValue>(
                 PathNode::Owned(v, _) => (**v).clone(),
                 _ => OwnedValue::Null,
             };
-            match route {
-                AbsentRestRoute::Constants => {
-                    match path_context_resolve_absent_stages::<S, V>(rest, pos) {
-                        // #3036: `eval_each_owned` demotes every
-                        // `Snapshot` marker in `resolved` -- an absent
-                        // position holds no node, and a `PathNode::Owned`
-                        // is by definition a value that is not one
-                        // (the array a slice built, a handler's output),
-                        // so nothing here can be a marker's own node.
-                        Ok(resolved) => eval_each_owned::<S>(
-                            &resolved,
-                            &owned,
-                            optional,
-                            Reentry::REBUILT,
-                            &mut |v| sink.push(GenericItem::Owned(v)),
-                        ),
-                        Err(e) => Flow::Escaped(Control::Error(e)),
-                    }
+            // #8488: an owned yq slice/collected-sequence node with live `SliceMembers` followed
+            // by a metadata-reading stage (such as `[.a[1:], .a[2:]] | .[0] | map(line)`) must run
+            // on the owned-identity route rather than cursorless `eval_each_owned` so member
+            // cursors survive into `map`/`to_entries`.
+            let use_owned_identity = matches!(route, AbsentRestRoute::OwnedIdentity)
+                || (S::TAG == EvalTag::Yq
+                    && matches!(pos.node, PathNode::Owned(_, Some(_)))
+                    && rest.iter().any(expr_reads_any_yq_node_getter)
+                    && owned_identity_pipe_supported(rest));
+            if use_owned_identity {
+                match path_context_absent_identity::<V, S>(pos, base_cache) {
+                    Ok(id) => eval_owned_identity_pipe::<S, V>(
+                        rest,
+                        Cow::Owned(owned),
+                        id.without_node_meta(),
+                        optional,
+                        sink,
+                    ),
+                    Err(e) => Flow::Escaped(Control::Error(e)),
                 }
-                AbsentRestRoute::OwnedIdentity => {
-                    match path_context_absent_identity::<V, S>(pos, base_cache) {
-                        Ok(id) => eval_owned_identity_pipe::<S, V>(
-                            rest,
-                            Cow::Owned(owned),
-                            id.without_node_meta(),
-                            optional,
-                            sink,
-                        ),
-                        Err(e) => Flow::Escaped(Control::Error(e)),
-                    }
+            } else {
+                match path_context_resolve_absent_stages::<S, V>(rest, pos) {
+                    // #3036: `eval_each_owned` demotes every
+                    // `Snapshot` marker in `resolved` -- an absent
+                    // position holds no node, and a `PathNode::Owned`
+                    // is by definition a value that is not one
+                    // (the array a slice built, a handler's output),
+                    // so nothing here can be a marker's own node.
+                    Ok(resolved) => eval_each_owned::<S>(
+                        &resolved,
+                        &owned,
+                        optional,
+                        Reentry::REBUILT,
+                        &mut |v| sink.push(GenericItem::Owned(v)),
+                    ),
+                    Err(e) => Flow::Escaped(Control::Error(e)),
                 }
             }
         }
