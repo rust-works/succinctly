@@ -9214,6 +9214,9 @@ Where the value has been copied out of the document the alias or tag is gone and
 
 - **Every write**: `del(.[] | select(.))`, `(.[] | select(.)) = 9`, `.b = (.a // 2)`, `.a |= . // 4`, `with(.a; . = (. // 3))` and `.[] |= (not)` still read an alias or custom-tagged null or false as falsy.
 - **A built array or mapping, and `with_entries`**: `[.a] | any`, `{"k": .a} | .k and true` and `with_entries(select(.value))`.
+- **A copy made on the way**: `sort`, `reverse`, a slice or `sort_keys(.)` before the test (`.l | sort | any`), `load()` and `--eval-all`.
+
+A list or mapping tagged `!!null` is falsy to yq and truthy here: `a: !!null [1]` answers `.a | not` with `false`.
 
 ## `-i -e` writes nothing when no result is a match, as yq does ([#8171](https://github.com/rust-works/succinctly/issues/8171)), with these differences
 

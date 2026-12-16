@@ -46,6 +46,22 @@ fn an_alias_or_custom_tagged_node_is_truthy() -> Result<()> {
 }
 
 #[test]
+fn any_and_all_count_an_alias_or_custom_tagged_element_as_truthy() -> Result<()> {
+    assert_rows(
+        "x: &x false\nl: [*x]\nm: [!foo ~]\nn: [false, ~]\n",
+        &[
+            (".l | any", "true\n"),
+            (".l | all", "true\n"),
+            (".l | any_c(.)", "true\n"),
+            (".m | any", "true\n"),
+            (".m | all", "true\n"),
+            (".m | all_c(.)", "true\n"),
+            (".n | any", "false\n"),
+        ],
+    )
+}
+
+#[test]
 fn only_the_null_and_bool_tags_leave_the_value_to_decide() -> Result<()> {
     assert_rows(
         "a: !!str false\n",
