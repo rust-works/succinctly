@@ -2406,6 +2406,7 @@ pub mod alias_identity {
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use std::cell::RefCell;
+    use std::collections::HashSet;
 
     /// One surviving alias group after [`AliasTable`] rebased past a deletion (#8462, #8762).
     #[derive(Debug, Clone)]
@@ -2790,33 +2791,48 @@ pub mod alias_identity {
             self
         }
 
-        /// This table without the alias positions in `cut`, which a write rebound (#9004): from
-        /// then on they are plain copies, neither redirected onto their anchor nor mirrored from
-        /// it. A group left with no alias is dropped. An external-anchor group keeps its place
-        /// with fewer members, because [`Self::external_written`] names groups by index.
-        fn without_aliases(&self, cut: &[Vec<OwnedValue>]) -> Self {
+        /// This table after a write rebound some positions (#9004): the alias positions whose
+        /// [`position_key`] is in `cut` are plain copies from then on, neither redirected onto their
+        /// anchor nor mirrored from it, and each position in `link` is an alias of the group it
+        /// names, since the write put that group's alias node there. A group left with no alias is
+        /// dropped. An external-anchor group keeps its place with fewer members, because
+        /// [`Self::external_written`] names groups by index.
+        fn relinked(&self, cut: &HashSet<Vec<u8>>, link: &[(AliasLink, Vec<OwnedValue>)]) -> Self {
+            let kept = |members: &Vec<Vec<OwnedValue>>| -> Vec<Vec<OwnedValue>> {
+                members
+                    .iter()
+                    .filter(|member| position_key(member).is_none_or(|key| !cut.contains(&key)))
+                    .cloned()
+                    .collect()
+            };
             let mut groups = Vec::new();
             let mut orig_defs = Vec::new();
-            for (orig_def, (def, aliases)) in self.orig_defs.iter().zip(&self.groups) {
-                let kept: Vec<Vec<OwnedValue>> = aliases
-                    .iter()
-                    .filter(|alias| !cut.contains(alias))
-                    .cloned()
-                    .collect();
-                if !kept.is_empty() {
-                    groups.push((def.clone(), kept));
+            for (idx, (orig_def, (def, aliases))) in
+                self.orig_defs.iter().zip(&self.groups).enumerate()
+            {
+                let mut aliases = kept(aliases);
+                aliases.extend(
+                    link.iter()
+                        .filter(|(to, _)| *to == AliasLink::Group(idx))
+                        .map(|(_, position)| position.clone()),
+                );
+                if !aliases.is_empty() {
+                    groups.push((def.clone(), aliases));
                     orig_defs.push(orig_def.clone());
                 }
             }
             let external = self
                 .external_groups
                 .iter()
-                .map(|members| {
+                .enumerate()
+                .map(|(idx, members)| {
+                    let mut members = kept(members);
+                    members.extend(
+                        link.iter()
+                            .filter(|(to, _)| *to == AliasLink::External(idx))
+                            .map(|(_, position)| position.clone()),
+                    );
                     members
-                        .iter()
-                        .filter(|member| !cut.contains(member))
-                        .cloned()
-                        .collect()
                 })
                 .collect();
             let fresh = Self::from_groups(groups).with_external_groups(external);
@@ -2829,6 +2845,18 @@ pub mod alias_identity {
             next.external_groups = fresh.external_groups;
             next.external_by_member = fresh.external_by_member;
             next
+        }
+
+        /// The group the alias position `key` belongs to, if it is one.
+        fn link_of(&self, key: &[u8]) -> Option<AliasLink> {
+            self.alias_group
+                .get(key)
+                .map(|&idx| AliasLink::Group(idx))
+                .or_else(|| {
+                    self.external_by_member
+                        .get(key)
+                        .map(|&idx| AliasLink::External(idx))
+                })
         }
 
         /// Whether this table's merge layouts were collected under
@@ -5554,19 +5582,57 @@ pub mod alias_identity {
         Update(&'e Expr),
     }
 
-    /// Detach every alias position among `paths` (resolved and redirected over `doc`) that this
-    /// write rebinds, so later writes of the filter neither go through it onto the anchor nor
-    /// mirror the anchor into it (#9004). Called before the write's [`mirror_after_write`].
+    /// An alias group of the table, by its index in `groups` or in `external_groups`.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum AliasLink {
+        Group(usize),
+        External(usize),
+    }
+
+    /// Where a written value's node comes from, as far as the filter spells it.
+    enum ValueSource<'e> {
+        /// A node the value builds: it is no alias.
+        Built,
+        /// The node the path expression reads (if it names one position).
+        Read(&'e Expr),
+    }
+
+    /// Bring the alias table in line with the nodes this write puts at `paths` (resolved and
+    /// redirected over `doc`), before the write's [`mirror_after_write`] (#9004).
     ///
     /// The table tells shared nodes apart by value, and a write of an equal value leaves nothing
     /// to tell: `.c = {"d": 1, "e": 2}` over `b: &b {d: 1, e: 2}` / `c: *b` left `.c.d = 9`
-    /// writing `b`. yq (v4.53.3) decides by the node written. A new node (a literal, a
-    /// construction, `.b`'s copied content) replaces the alias, while the alias node itself
-    /// (`.c = .c`, `.c |= .`, `.c |= . + {}`, which yq discards) keeps it. Only those two clear
-    /// cases are told apart: a value read through a variable or a function is left as before.
+    /// writing `b`. yq (v4.53.3) decides by the node written:
+    ///
+    /// - a node the value builds (a literal, a construction, a comparison, a format) or a copy
+    ///   read from a position that is no alias (`.c = .b`, `.c = .b + {}`) replaces the alias,
+    ///   which is cut from the table;
+    /// - an alias node read from the document (`.c = .c2`, `.c = (.c // 1)`, and `.x = .c` over a
+    ///   plain `x`) makes the target an alias of that node's anchor, which links it into the
+    ///   group (and leaves `.c = .c` as it was);
+    /// - `|=` hands its filter the target's own node, so only a built node replaces it
+    ///   (`.c |= {..}`); `.c |= .` and `.c |= . + {}` (which yq discards) keep the alias.
+    ///
+    /// A value read through a variable or a function is not told apart, and leaves the table as
+    /// it was (#9009).
     pub(crate) fn sever_rebound(paths: &[Expr], doc: &OwnedValue, rebind: Rebind<'_>) {
         let Some(Some(next)) = with_table(|table| {
-            let mut cut: Vec<Vec<OwnedValue>> = Vec::new();
+            // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
+            // `Some(Some(to))`: it links each target into the group `to`.
+            let effect = match rebind {
+                Rebind::Update(filter) => {
+                    matches!(value_source(filter), ValueSource::Built).then_some(None)
+                }
+                Rebind::Assign(value) => match value_source(value) {
+                    ValueSource::Built => Some(None),
+                    ValueSource::Read(source) => concrete_steps(source, doc)
+                        .and_then(|steps| position_key(&steps))
+                        .map(|key| table.link_of(&key)),
+                },
+            }?;
+            let mut cut = HashSet::new();
+            let mut link = Vec::new();
+            let mut linked = HashSet::new();
             for path in paths {
                 let Some(steps) = concrete_steps(path, doc) else {
                     continue;
@@ -5574,66 +5640,59 @@ pub mod alias_identity {
                 let Some(key) = position_key(&steps) else {
                     continue; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
                 };
-                let group = table.alias_group.get(&key).copied();
-                let external = table.external_by_member.get(&key).copied();
-                if (group.is_some() || external.is_some())
-                    && rebind_replaces_alias(table, doc, rebind, group, external)
-                    && !cut.contains(&steps)
-                {
-                    cut.push(steps);
+                let current = table.link_of(&key);
+                if current == effect {
+                    continue;
+                }
+                if let Some(to) = effect {
+                    // An anchor is never its own alias (`.b = .c` over `b: &b ..` / `c: *b`).
+                    let is_def =
+                        matches!(to, AliasLink::Group(idx) if table.groups[idx].0 == steps);
+                    if is_def || !linked.insert(key.clone()) {
+                        continue;
+                    }
+                    link.push((to, steps));
+                }
+                if current.is_some() {
+                    cut.insert(key);
                 }
             }
-            (!cut.is_empty()).then(|| table.without_aliases(&cut))
+            (!cut.is_empty() || !link.is_empty()).then(|| table.relinked(&cut, &link))
         }) else {
             return;
         };
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
-    /// Whether `rebind` writes a node other than the alias at a position of `group` (or of the
-    /// external group `external`): see [`sever_rebound`].
-    fn rebind_replaces_alias(
-        table: &AliasTable,
-        doc: &OwnedValue,
-        rebind: Rebind<'_>,
-        group: Option<usize>,
-        external: Option<usize>,
-    ) -> bool {
-        match rebind {
-            Rebind::Update(filter) => builds_node(filter),
-            Rebind::Assign(value) => {
-                if builds_node(value) {
-                    return true;
-                }
-                // A path read: another alias of the same anchor is the same alias node in yq
-                // (`.c = .c`, `.c = .c2`); anything else is a copy of a different node.
-                let Some(source) = concrete_steps(value, doc) else {
-                    return false;
-                };
-                let Some(key) = position_key(&source) else {
-                    return false; // patchcov: coverage tolerate-line reason="unreachable: concrete_steps yields only the string and integer steps position_key spells (#9004)"
-                };
-                let same_group = group.is_some() && table.alias_group.get(&key).copied() == group;
-                let same_external =
-                    external.is_some() && table.external_by_member.get(&key).copied() == external;
-                !same_group && !same_external
-            }
-        }
-    }
-
-    /// Whether `expr`'s output is a node it builds, never one it reads from its input: a literal,
-    /// a construction, a comparison, a format, or an arithmetic result whose left operand is one
-    /// (yq's `+` copies its left node, so `. + {}` hands back the node it was given).
-    fn builds_node(expr: &Expr) -> bool {
+    /// Where `expr`'s output node comes from: see [`ValueSource`]. yq's `+`, `*` and `//` hand on
+    /// their left node (`. + {}` is the node it was given), and of several outputs a built one
+    /// decides (`(.c, {..})` replaces the alias, as yq does).
+    fn value_source(expr: &Expr) -> ValueSource<'_> {
         match expr {
-            Expr::Paren(inner) => builds_node(inner),
-            Expr::Pipe(stages) => stages
-                .iter()
-                .rev()
-                .find(|stage| !matches!(stage, Expr::Identity))
-                .is_some_and(builds_node),
-            Expr::As { body, .. } => builds_node(body),
-            Expr::Arithmetic { left, .. } => builds_node(left),
+            Expr::Paren(inner) => value_source(inner),
+            Expr::As { body, .. } => value_source(body),
+            Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => value_source(left),
+            Expr::Comma(parts) if parts.iter().any(|part| builds(part)) => ValueSource::Built,
+            Expr::Pipe(stages) => {
+                let mut stages = stages
+                    .iter()
+                    .filter(|stage| !matches!(stage, Expr::Identity));
+                // A pipe that ends in a construction, or that only walks into a closed literal
+                // (`{"x": {..}} | .x`), builds its node; any other is read as one path.
+                let last_builds = stages.clone().next_back().is_some_and(builds);
+                let walks_a_literal = stages.next().is_some_and(is_closed_literal)
+                    && stages.all(|stage| {
+                        matches!(
+                            unwrap_path_component(stage).0,
+                            Expr::Field(_) | Expr::Index { .. }
+                        )
+                    });
+                if last_builds || walks_a_literal {
+                    ValueSource::Built
+                } else {
+                    ValueSource::Read(expr)
+                }
+            }
             Expr::Literal(_)
             | Expr::Object(_)
             | Expr::Array(_)
@@ -5643,7 +5702,27 @@ pub mod alias_identity {
             | Expr::Compare { .. }
             | Expr::And(..)
             | Expr::Or(..)
-            | Expr::Not => true,
+            | Expr::Not => ValueSource::Built,
+            _ => ValueSource::Read(expr),
+        }
+    }
+
+    fn builds(expr: &Expr) -> bool {
+        matches!(value_source(expr), ValueSource::Built)
+    }
+
+    /// Whether `expr` builds a value that reads nothing from its input: a literal, or a
+    /// construction of closed literals.
+    fn is_closed_literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal(_) => true,
+            Expr::Paren(inner) | Expr::Array(inner) | Expr::Negate(inner) => {
+                is_closed_literal(inner)
+            }
+            Expr::Comma(parts) => parts.iter().all(is_closed_literal),
+            Expr::Object(entries) => entries.iter().all(|entry| {
+                matches!(entry.key, super::ObjectKey::Literal(_)) && is_closed_literal(&entry.value)
+            }),
             _ => false,
         }
     }
@@ -55717,7 +55796,8 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     // container no-op flags are simply `S::TAG == EvalTag::Yq` here, unlike
     // `eval_update`'s operator-gated `scalar_noop`).
     let yq_noop = S::TAG == EvalTag::Yq;
-    // #9004: a target that ends at an alias is rebound by a new node, which detaches it.
+    // #9004: a target that ends at an alias is rebound by a new node, which detaches it, and
+    // one that is written an alias node read from the document becomes an alias of its anchor.
     if S::TAG == EvalTag::Yq {
         alias_identity::sever_rebound(
             &paths,
@@ -56316,7 +56396,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
     let (mut paths, target_was_alias): (Vec<Expr>, Vec<bool>) = targeted.into_iter().unzip();
     // #9004: `.c |= {..}` rebinds an alias target with a new node, which detaches it.
-    if S::TAG == EvalTag::Yq && target_was_alias.contains(&true) {
+    if S::TAG == EvalTag::Yq {
         alias_identity::sever_rebound(&paths, &result, alias_identity::Rebind::Update(filter_expr));
     }
 
