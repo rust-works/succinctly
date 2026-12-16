@@ -15059,12 +15059,10 @@ fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
 /// the quote style of the target's first item (#7070); a number or boolean keeps its own, where yq
 /// would quote it into a string.
 ///
-/// #8793: a sequence a lone assignment builds from document nodes (`.x = [.b, .b]`) is their clones
-/// too, from its first slot, and so is each element of a pipe of appends (`.a += .c | .a += .b`),
-/// after what the sequence held before its stage. In a pipe the stages may append to one sequence,
-/// but no target may lie inside another and no stage may read a node a stage writes, so every read
-/// is the node as the document had it. A stage that writes a sequence from its first slot replaces
-/// what earlier stages appended to it.
+/// #8793: so are the items of a sequence an assignment builds (`.x = [.b, .b]`), from its first
+/// slot, and each stage's of a pipe of appends (`.a += .c | .a += .b`). The stages may share a
+/// target, but no target may lie inside another and no stage may read a node a stage writes, so
+/// every read is the node as the document had it.
 fn propagate_appended_copy_presentation(
     expr: &Expr,
     value: &OwnedValue,
@@ -15205,24 +15203,20 @@ fn propagate_appended_copy_presentation(
         }
     }
     // Where each stage's elements go: after what its sequence held before it, or from the start.
+    // A stage a later one rebuilds the sequence of (`.a += .c | .a = [.b]`) leaves nothing.
+    let superseded: Vec<bool> = (0..plans.len())
+        .map(|i| {
+            plans[i + 1..]
+                .iter()
+                .any(|p| p.4 && meta_path_of(&p.0) == meta_path_of(&plans[i].0))
+        })
+        .collect();
     let mut held: Vec<(Vec<MetaPathStep>, usize)> = Vec::new();
-    // Each stage's target, first slot, sources, and whether it was appended alone, wrote from the
-    // first slot, and follows a stage that wrote the same sequence.
-    type Slotted<'s, 'v> = (
-        Vec<TreeStep<'s>>,
-        usize,
-        Vec<Option<(&'v OwnedValue, CommentTree)>>,
-        bool,
-        bool,
-        bool,
-    );
-    let mut slotted: Vec<Slotted<'_, '_>> = Vec::with_capacity(plans.len());
-    for (steps, _, sources, alone, from_start) in plans {
+    let mut slotted = Vec::with_capacity(plans.len());
+    for ((steps, _, sources, alone, from_start), _) in
+        plans.into_iter().zip(superseded).filter(|(_, s)| !s)
+    {
         let at = meta_path_of(&steps);
-        if from_start {
-            // What earlier stages appended to this sequence is gone.
-            slotted.retain(|(earlier, ..)| meta_path_of(earlier) != at);
-        }
         let earlier = held.iter().any(|(path, _)| *path == at);
         let start = if from_start {
             0
@@ -21894,8 +21888,7 @@ fn evaluate_leading_seq_then_write<W: AsRef<[u64]> + Clone>(
                 &mut comments,
             );
         }
-        // After a stage-by-stage reconcile too (#8793): it checks each appended slot against the
-        // finished value, so it only ever replaces a slot holding the copy it describes.
+        // After a stage-by-stage reconcile too: it checks each slot against the value (#8793).
         propagate_appended_copy_presentation(pass_expr, &value, &seq_val, &seq_tree, &mut comments);
         if !pristine_var_copies.is_empty() {
             apply_pristine_var_copies(
@@ -24523,8 +24516,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                     comments,
                 );
             }
-            // After a stage-by-stage reconcile too (#8793): it checks each appended slot against
-            // the finished value, so it only ever replaces a slot holding the copy it describes.
+            // After a stage-by-stage reconcile too: it checks each slot against the value (#8793).
             propagate_appended_copy_presentation(
                 pass_expr,
                 value,
