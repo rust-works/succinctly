@@ -54,3 +54,23 @@ fn a_write_to_a_loaded_nested_merge_expands_at_every_level() -> Result<()> {
     }
     Ok(())
 }
+
+/// Where the loaded file is only part of the result, yq keeps the inner `<<` as an entry.
+#[test]
+fn a_loaded_file_inside_the_result_keeps_the_inner_merge_key() -> Result<()> {
+    let kept = "{\"base\":{\"p\":1},\"mid\":{\"p\":1,\"q\":2},\"d\":{\"<<\":{\"p\":1},\"q\":2,\"r\":3}}";
+    assert_eq!(
+        json(".x = load(\"nested.yaml\")")?,
+        (format!("{{\"x\":{kept}}}\n"), 0)
+    );
+    assert_eq!(json(". * load(\"nested.yaml\")")?, (format!("{kept}\n"), 0));
+    assert_eq!(
+        json("load(\"nested.yaml\") | .d")?,
+        ("{\"<<\":{\"p\":1},\"q\":2,\"r\":3}\n".into(), 0)
+    );
+    assert_eq!(
+        json("load(\"nested.yaml\") | to_entries | .[2].value")?,
+        ("{\"<<\":{\"p\":1},\"q\":2,\"r\":3}\n".into(), 0)
+    );
+    Ok(())
+}
