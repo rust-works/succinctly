@@ -1217,9 +1217,11 @@ fn is_identity_omit_key_meta(e: &Expr) -> bool {
 }
 
 /// Like [`any_subexpr`], skipping identity-targeted non-`tag`/non-`key` metadata writes inside
-/// `omit(keys)` arguments (#8266): those operate on temporary key nodes (`omit([(1 | . style = "double")])`)
-/// and never touch the output document's presentation tree, whereas document-mutating writes inside
-/// `omit(keys)` (`omit([(.a style = "double" | "b")])`, `omit([(.a = 99 | "b")])`) are still visited.
+/// `omit(keys)` arguments (#8266).
+///
+/// Temporary key writes (`omit([(1 | . style = "double")])`) never touch the output document's
+/// presentation tree, whereas document-mutating writes inside `omit(keys)`
+/// (`omit([(.a style = "double" | "b")])`, `omit([(.a = 99 | "b")])`) are still visited.
 pub fn any_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
     fn walk_in_omit(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
         search_subexpr(expr, &mut |e| {

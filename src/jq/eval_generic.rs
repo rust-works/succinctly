@@ -36307,7 +36307,10 @@ fn yq_list_stage_over(
         }
         // #8266: yq's `omit(keys)` evaluates `keys` once over the whole context list (all entries
         // when `together`, or taking the first output otherwise) and applies it to every entry.
-        if (several
+        // On an empty context list (`entries == 0`), yq still evaluates `keys` so errors like
+        // `select(false) | omit(error("e"))` surface.
+        if (entries == 0
+            || several
             || stages[..i].iter().any(|s| {
                 matches!(
                     unwrap_paren(s),
@@ -37648,7 +37651,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
         if let Err(control) = collect_yq_context::<S, V>(&keys_flat, &[], false, cur) {
             return Flow::Escaped(control);
         }
-        return Flow::Exhausted;
+        return eval_yq_context_pipe::<S, V>(rest, &[], optional, cur, sink);
     }
     if context.len() == 1 {
         return eval_yq_context_pipe::<S, V>(stages_from_at, context, optional, cur, sink);
@@ -63078,20 +63081,33 @@ fn step_resolved_binding<C: DocumentCursor>(
     }
 }
 
+/// Unwrap parentheses, `?` (`Expr::Optional`), and yq's 1-stage dotless-bracket sentinels
+/// (`$l[1]?` parses as `Pipe([Optional(Index(1))])`, #8053, #8266, #8933).
+fn unwrap_yq_binding_stage(mut expr: &Expr) -> &Expr {
+    loop {
+        let e = unwrap_paren(expr);
+        if let Expr::Optional(inner) = e {
+            expr = inner;
+        } else if let Some(bracket) = e.yq_dotless_bracket().or_else(|| e.yq_dotless_index_expr()) {
+            expr = bracket;
+        } else {
+            return e;
+        }
+    }
+}
+
 fn step_resolved_binding_steps<C: DocumentCursor>(
     mut cur: ResolvedBinding<C>,
     target: &Expr,
     anchor: &C,
 ) -> Option<ResolvedBinding<C>> {
-    match unwrap_paren(target) {
+    match unwrap_yq_binding_stage(target) {
         Expr::Identity => Some(cur),
-        Expr::Optional(inner) => step_resolved_binding_steps(cur, inner, anchor),
         Expr::Field(name) => step_resolved_binding(cur, BindingKeyStep::Field(name), anchor),
         Expr::Index { idx, .. } => step_resolved_binding(cur, BindingKeyStep::Index(*idx), anchor),
         Expr::Pipe(stages) => {
             for stage in stages {
-                let step = stage.yq_dotless_bracket().unwrap_or(stage);
-                cur = step_resolved_binding_steps(cur, step, anchor)?;
+                cur = step_resolved_binding_steps(cur, stage, anchor)?;
             }
             Some(cur)
         }
@@ -63132,12 +63148,7 @@ fn resolve_yq_binding_node<C: DocumentCursor>(
             let (head, rest) = stages.split_first()?;
             let mut cur = resolve_yq_binding_node(head, anchor)?;
             for stage in rest {
-                let raw = match unwrap_paren(stage) {
-                    Expr::Optional(inner) => unwrap_paren(inner),
-                    other => other,
-                };
-                let step = raw.yq_dotless_bracket().unwrap_or(raw);
-                cur = match step {
+                cur = match unwrap_yq_binding_stage(stage) {
                     Expr::Identity => cur,
                     Expr::Field(name) => {
                         step_resolved_binding(cur, BindingKeyStep::Field(name), anchor)?
@@ -63171,15 +63182,13 @@ fn step_owned_binding<'a>(val: &'a OwnedValue, step: BindingKeyStep<'_>) -> Opti
 }
 
 fn step_owned_binding_steps<'a>(mut cur: &'a OwnedValue, target: &Expr) -> Option<&'a OwnedValue> {
-    match unwrap_paren(target) {
+    match unwrap_yq_binding_stage(target) {
         Expr::Identity => Some(cur),
-        Expr::Optional(inner) => step_owned_binding_steps(cur, inner),
         Expr::Field(name) => step_owned_binding(cur, BindingKeyStep::Field(name)),
         Expr::Index { idx, .. } => step_owned_binding(cur, BindingKeyStep::Index(*idx)),
         Expr::Pipe(stages) => {
             for stage in stages {
-                let step = stage.yq_dotless_bracket().unwrap_or(stage);
-                cur = step_owned_binding_steps(cur, step)?;
+                cur = step_owned_binding_steps(cur, stage)?;
             }
             Some(cur)
         }
@@ -63203,12 +63212,7 @@ fn resolve_yq_binding_owned(expr: &Expr) -> Option<&OwnedValue> {
             let (head, rest) = stages.split_first()?;
             let mut cur = resolve_yq_binding_owned(head)?;
             for stage in rest {
-                let raw = match unwrap_paren(stage) {
-                    Expr::Optional(inner) => unwrap_paren(inner),
-                    other => other,
-                };
-                let step = raw.yq_dotless_bracket().unwrap_or(raw);
-                cur = match step {
+                cur = match unwrap_yq_binding_stage(stage) {
                     Expr::Identity => cur,
                     Expr::Field(name) => step_owned_binding(cur, BindingKeyStep::Field(name))?,
                     Expr::Index { idx, .. } => {
@@ -63622,15 +63626,9 @@ fn yq_keys_expr_reads_bindings(expr: &Expr) -> bool {
         }
         Expr::Pipe(stages) => stages.split_first().is_some_and(|(head, rest)| {
             yq_keys_expr_reads_bindings(head)
-                && rest.iter().all(|stage| {
-                    let raw = match unwrap_paren(stage) {
-                        Expr::Optional(inner) => unwrap_paren(inner),
-                        other => other,
-                    };
-                    // A bracket written right after the term (`$k[1]`) is a pipe of that one
-                    // stage (#8053).
-                    let step = raw.yq_dotless_bracket().unwrap_or(raw);
-                    match step {
+                && rest
+                    .iter()
+                    .all(|stage| match unwrap_yq_binding_stage(stage) {
                         Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
                         // A computed key after a `.name` step or a `.` (`$m.k[$j]`, `$l.[$j]`)
                         // traverses the stage before it (#8439).
@@ -63638,8 +63636,7 @@ fn yq_keys_expr_reads_bindings(expr: &Expr) -> bool {
                             yq_keys_expr_is_steps(target) && yq_keys_expr_reads_bindings(key)
                         }
                         _ => false,
-                    }
-                })
+                    })
         }),
         _ => false,
     }

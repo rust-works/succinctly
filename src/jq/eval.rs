@@ -142630,10 +142630,12 @@ fn is_omit_key_meta_assign(e: &Expr) -> bool {
 }
 
 /// Lower identity-targeted style/comment/anchor/alias metadata assignments inside a yq
-/// `omit(keys)` argument (#8266) so temporary key nodes (`omit([(1 | . style = "double")])`,
-/// `omit([(0 | . line_comment = "c")])`, `omit([(1 | . alias = "x")])`) validate `style`
-/// (`unknown style ...`), drop key nodes turned into aliases, and evaluate their first right-hand
-/// side output for errors without needing the CLI's document-level `CommentTree` metadata pass.
+/// `omit(keys)` argument (#8266).
+///
+/// Temporary key nodes (`omit([(1 | . style = "double")])`, `omit([(0 | . line_comment = "c")])`,
+/// `omit([(1 | . alias = "x")])`) validate `style` (`unknown style ...`), drop key nodes turned
+/// into aliases, and evaluate their first right-hand side output for errors without needing the
+/// CLI's document-level `CommentTree` metadata pass.
 #[doc(hidden)]
 pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
     if !any_subexpr(expr, &mut is_omit_key_meta_assign) {
@@ -142718,9 +142720,7 @@ pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
     Cow::Owned(lower(expr))
 }
 
-fn yq_omit_unchanged<'a, W: Clone + AsRef<[u64]>>(
-    value: StandardJson<'a, W>,
-) -> QueryResult<'a, W> {
+fn yq_omit_unchanged<W: Clone + AsRef<[u64]>>(value: StandardJson<'_, W>) -> QueryResult<'_, W> {
     match scalar_decode_failure(&value) {
         Some(e) => QueryResult::Error(e),
         None => QueryResult::One(value),
