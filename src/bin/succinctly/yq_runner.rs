@@ -14652,6 +14652,7 @@ fn propagate_assign_copied_presentation(
     pristine: &CommentTree,
     tree: &mut CommentTree,
 ) {
+    propagate_arithmetic_write(expr, value, pristine_value, pristine, tree);
     // Every step below reads from and writes to the document root, as in
     // [`propagate_assign_spellings`].
     let Some(stages) = collect_copy_chain(expr) else {
@@ -14847,7 +14848,9 @@ fn propagate_assign_copied_presentation(
                     match stage_val.and_then(|v| owned_value_at(v, &target_path)) {
                         Some(OwnedValue::Array(items)) => items.is_empty(),
                         Some(OwnedValue::Object(fields)) => fields.is_empty(),
-                        _ => false,
+                        // A scalar has no elements, and its own anchor stays (#9037).
+                        Some(_) => !lone,
+                        None => false,
                     }
                 })
                 .collect();
@@ -14867,7 +14870,9 @@ fn propagate_assign_copied_presentation(
                     if need_advance {
                         stage_traced = Some(traced_val.clone());
                     }
-                    if matches!(traced_val, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+                    // A lone scalar write is `propagate_arithmetic_write`'s; in a chain it is
+                    // copied here, against the document the stage found (#9037).
+                    if !lone || matches!(traced_val, OwnedValue::Array(_) | OwnedValue::Object(_)) {
                         for path_steps in eligible {
                             if owned_value_at(value, &meta_path_of(path_steps)) != Some(&traced_val)
                             {
@@ -14906,6 +14911,84 @@ fn propagate_assign_copied_presentation(
                 &mut cur_tree,
             );
         }
+    }
+}
+
+/// A write of scalar arithmetic (#9037): `.x = .k + .f`, `.k += .f`, `.k |= . + 1.5`. yq computes it
+/// on a copy of the left operand and writes that node as `=` writes a copy, so `!!int 5 # k` plus
+/// `1.5` is `!!float 6.5 # k` (`reshape_presentation::scalar_arithmetic_pair`). The write passes
+/// left a bare node, or the target's own with the core tag the new value no longer has dropped.
+fn propagate_arithmetic_write(
+    expr: &Expr,
+    value: &OwnedValue,
+    pristine_value: &OwnedValue,
+    pristine: &CommentTree,
+    tree: &mut CommentTree,
+) {
+    let arith_op = |op: &AssignOp| match op {
+        AssignOp::Add => Some(ArithOp::Add),
+        AssignOp::Sub => Some(ArithOp::Sub),
+        AssignOp::Mul(flags) => Some(ArithOp::Mul(*flags)),
+        _ => None,
+    };
+    let (path, arith) = match strip_parens(expr) {
+        Expr::Assign { path, value } => (path, std::borrow::Cow::Borrowed(&**value)),
+        Expr::CompoundAssign { op, path, value } => {
+            let Some(op) = arith_op(op) else { return };
+            let arith = Expr::arithmetic(op, (**path).clone(), (**value).clone());
+            (path, std::borrow::Cow::Owned(arith))
+        }
+        // `. OP literal`: what `|=` computes from the target alone.
+        Expr::Update { path, filter } => match strip_parens(filter) {
+            Expr::Arithmetic {
+                op, left, right, ..
+            } if matches!(**left, Expr::Identity) && is_closed_literal(right) => {
+                let arith = Expr::arithmetic(*op, (**path).clone(), (**right).clone());
+                (path, std::borrow::Cow::Owned(arith))
+            }
+            _ => return,
+        },
+        _ => return,
+    };
+    if !matches!(strip_parens(&arith), Expr::Arithmetic { .. }) {
+        return;
+    }
+    let Some((computed, node)) = scalar_arithmetic_node(&arith, pristine_value, pristine) else {
+        return;
+    };
+    for steps in static_nav_targets(path, true).unwrap_or_default() {
+        let at = meta_path_of(&steps);
+        if owned_value_at(value, &at) != Some(&computed) {
+            continue;
+        }
+        let old = comment_tree_at_path(pristine, &steps).zip(owned_value_at(pristine_value, &at));
+        if let Some(target) = comment_tree_at_path_or_create_mut(tree, &steps) {
+            *target = copied_node(target.meta().clone(), &node, &computed, old);
+        }
+    }
+}
+
+/// The value and node of scalar arithmetic over static reads and literals of `value` (#9037), read
+/// in place rather than from a copy of the document: `None` for any other shape, an absent read or
+/// a read whose node `tree` does not hold.
+fn scalar_arithmetic_node(
+    expr: &Expr,
+    value: &OwnedValue,
+    tree: &CommentTree,
+) -> Option<(OwnedValue, CommentTree)> {
+    match strip_parens(expr) {
+        Expr::Arithmetic {
+            op, left, right, ..
+        } => reshape_presentation::scalar_arithmetic_pair(
+            op,
+            &scalar_arithmetic_node(left, value, tree)?,
+            &scalar_arithmetic_node(right, value, tree)?,
+        ),
+        read => reshape_presentation::closed_literal_pair(read).or_else(|| {
+            let steps = static_nav_steps(read)?;
+            let node = comment_tree_at_path(tree, &steps)?.clone();
+            Some((owned_value_at(value, &meta_path_of(&steps))?.clone(), node))
+        }),
     }
 }
 

@@ -260,6 +260,36 @@ fn arithmetic_scalar_meta(
     meta
 }
 
+/// `left OP right` over two scalar operands and the node yq computes it on (#9037), as
+/// `entry_pair_opt` builds it: `None` for a container, a null left operand or an operator
+/// [`plain_op`] does not replay.
+pub(super) fn scalar_arithmetic_pair(
+    op: &ArithOp,
+    l: &ResultWithComments,
+    r: &ResultWithComments,
+) -> Option<ResultWithComments> {
+    if !plain_op(op) || !is_scalar(&l.0) || !is_scalar(&r.0) || l.0 == OwnedValue::Null {
+        return None;
+    }
+    let sum = Expr::arithmetic(
+        *op,
+        Expr::tracked_value(l.0.clone()),
+        Expr::tracked_value(r.0.clone()),
+    );
+    let result = evaluated(&sum, &OwnedValue::Null).filter(is_scalar)?;
+    let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+    let meta = arithmetic_scalar_meta(op, l, r).with_tag(tag);
+    Some((result, CommentTree::leaf(meta)))
+}
+
+/// A closed literal's value, with no node of its own.
+pub(super) fn closed_literal_pair(expr: &Expr) -> Option<ResultWithComments> {
+    is_closed_literal(expr)
+        .then(|| evaluated(expr, &OwnedValue::Null))
+        .flatten()
+        .map(|value| (value, CommentTree::empty()))
+}
+
 /// The arithmetic a compound assignment writes back (`+=` is `+`, `*=` is `*` with its flags): the two
 /// that merge nodes, whose result keeps the presentation of the nodes they merge.
 fn compound_as_arithmetic(op: &AssignOp) -> Option<ArithOp> {
@@ -542,6 +572,12 @@ fn split_staged_navigation_construction(expr: &Expr) -> Option<(Expr, &[Expr])> 
     Some((prefix, &parts[k + 1..]))
 }
 
+/// `. OP literal`: a stage that carries scalar arithmetic on (#9037).
+fn literal_arithmetic_stage(stage: &Expr) -> bool {
+    matches!(unwrap_paren_expr(stage), Expr::Arithmetic { left, right, .. }
+        if matches!(**left, Expr::Identity) && matches!(unwrap_paren_expr(right), Expr::Literal(_)))
+}
+
 /// Whether `expr` is a construction whose every entry is a static read of the document, a literal,
 /// the length of a static read, arithmetic on such entries or a construction of those (#865),
 /// optionally followed by pure supported stages (`[.c | keys] | .[0]`, #5469). Such a
@@ -558,7 +594,13 @@ pub(super) fn navigation_construction(expr: &Expr) -> bool {
                 } else if let Some((Expr::Builtin(Builtin::Length), path)) = parts.split_last() {
                     path.iter().all(static_path)
                 } else {
-                    static_path(expr) || navigation_construction(expr)
+                    // `.k + .f | . + 1` (#9037).
+                    let arithmetic_tail = matches!(
+                        parts.first().map(unwrap_paren_expr),
+                        Some(Expr::Arithmetic { .. })
+                    ) && entry(&parts[0])
+                        && parts[1..].iter().all(literal_arithmetic_stage);
+                    arithmetic_tail || static_path(expr) || navigation_construction(expr)
                 }
             }
             // `[keys]`: the keys of the node the construction reads (#5469).
@@ -1663,6 +1705,34 @@ fn entry_pair_opt<C: DocumentCursor>(
                     trace_navigation_construction_at_depth(e, root, depth + 1)?,
                     false,
                 ))
+            } else if let [first, rest @ ..] = &parts[..] {
+                // Scalar arithmetic carried on by `. OP literal` stages (`.k + .f | . + 1`, #9037).
+                let mut acc = match unwrap_paren_expr(first) {
+                    arith @ Expr::Arithmetic { .. } => entry_pair_opt(arith, root, depth + 1)?.0,
+                    _ => return None,
+                };
+                for stage in rest {
+                    let Expr::Arithmetic {
+                        op, left, right, ..
+                    } = unwrap_paren_expr(stage)
+                    else {
+                        return None;
+                    };
+                    if !matches!(**left, Expr::Identity) {
+                        return None;
+                    }
+                    let right = closed_literal_pair(right)?;
+                    acc = match scalar_arithmetic_pair(op, &acc, &right) {
+                        Some(pair) => pair,
+                        // A value computed from no node (`null + 1`) prints bare.
+                        None => {
+                            let (l, r) = (Expr::tracked_value(acc.0), Expr::tracked_value(right.0));
+                            let value = evaluated(&Expr::arithmetic(*op, l, r), &OwnedValue::Null)?;
+                            (value, CommentTree::empty())
+                        }
+                    };
+                }
+                Some((acc, false))
             } else {
                 None
             }
