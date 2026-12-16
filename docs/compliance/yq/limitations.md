@@ -140,12 +140,11 @@ Four shapes still differ, each because succinctly follows a node by its position
 
 The redirect is gated on structural identity: it applies only while the alias position
 still holds the anchor's value, so a position rebound earlier in the pipe (`.b = 5 | .b.p =
-9`) is written positionally, as yq treats a rebound position. The gate's one false positive
-is a rebind to a value *identical* to the anchor's: `.b = .a | .a.p = 9` (or `.b = {"p": 1, "q":
-2} | .a.p = 9`) detaches `b` in yq (`b: {p: 1, q: 2}`), while succinctly cannot tell the
-rebound copy from an untouched one and keeps its value in step (`b: {p: 9, q: 2}`; the `*x`
-mark itself is cleared by the plain `=`, see the assignment rule below). The written value is
-never affected, only which other positions follow it. Two further
+9`) is written positionally, as yq treats a rebound position.
+A rebind to a value *equal* to the anchor's, which the gate cannot see, detaches the position when the write puts a new node there, as yq does ([#9004](https://github.com/rust-works/succinctly/issues/9004)): a literal or a construction (`.b = {"p": 1, "q": 2}`, `.b |= {"p": 1, "q": 2}`) or a copy of a node that is no alias (`.b = .a`, `.b = .a + {}`, `.b = (.a // 1)`), so `.b = .a | .a.p = 9` leaves `b: {p: 1, q: 2}`.
+Writing an alias node (`.b = .b`, `.b |= .`, `.b |= . + {}`) keeps the link, and writing one at another position makes that position an alias of the same anchor (`.x = .b | .x.p = 9` writes `a`), as in yq.
+A value read through a variable, a pass-through function or a construction that holds a read (`.a as $v | .b = $v`, `.b = (.a | select(true))`, `.b = [.a][0]`) is not told apart and leaves the table as it was, so a later write through `b` reaches `a` where yq leaves it ([#9009](https://github.com/rust-works/succinctly/issues/9009)).
+The written value is never affected, only which other positions follow it. Two further
 consequences are recorded divergences/limitations rather than matches:
 
 - **A value-producing update at an alias node is not discarded — rule 4(b).** Real yq

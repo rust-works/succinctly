@@ -55847,30 +55847,26 @@ fn test_yaml_rebound_alias_is_not_redirected_1351() -> Result<()> {
 }
 
 #[test]
-fn test_yaml_rebind_to_equal_value_is_indistinguishable_from_the_anchor_1351() -> Result<()> {
-    // DELIBERATE DIVERGENCE (docs/compliance/yq/limitations.md): the equality
-    // gate's one false positive. Real yq detaches `b` here (`b: {p: 1, q: 2}`);
-    // succinctly cannot tell a copy rebound to an equal value from an untouched
-    // one, so `b`'s *value* follows the anchor. Since #2497 the plain `=`
-    // clears the stale `*x` mark (its right-hand side is not an alias read),
-    // so the followed value prints expanded rather than as `b: *x`.
-    // A copy read from `.a` brings `.a`'s flow style with it since #5249, as in yq
-    // (`b: {p: 1, q: 2}` there); a literal has no source to copy a style from.
+fn test_yaml_rebind_to_equal_value_detaches_the_alias_1351() -> Result<()> {
+    // A rebind to a value equal to the anchor's detaches `b` as in yq (#9004): until then the
+    // equality gate could not tell the rebound copy from an untouched one, and `b`'s value
+    // followed the anchor. A copy read from `.a` brings `.a`'s flow style with it since #5249,
+    // as in yq; a literal has no source to copy a style from.
     for (filter, yaml) in [
         (
             ".b = .a | .a.p = 9",
-            "a: &x {p: 9, q: 2}\nb: {p: 9, q: 2}\n",
+            "a: &x {p: 9, q: 2}\nb: {p: 1, q: 2}\n",
         ),
         (
             r#".b = {"p": 1, "q": 2} | .a.p = 9"#,
-            "a: &x {p: 9, q: 2}\nb:\n  p: 9\n  q: 2\n",
+            "a: &x {p: 9, q: 2}\nb:\n  p: 1\n  q: 2\n",
         ),
     ] {
         assert_yq_1351(
             filter,
             "a: &x {p: 1, q: 2}\nb: *x\n",
             yaml,
-            r#"{"a":{"p":9,"q":2},"b":{"p":9,"q":2}}"#,
+            r#"{"a":{"p":9,"q":2},"b":{"p":1,"q":2}}"#,
         )?;
     }
     Ok(())
