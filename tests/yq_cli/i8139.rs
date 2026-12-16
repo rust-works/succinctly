@@ -1,8 +1,10 @@
-//! #8139: yq builds a slice's result as a copy, but the copy of an alias still points at its
-//! anchored node, and a merged member is still the merge source's node. So a write that goes on
-//! from an alias member of a slice (`.s[0:1][0].a = 5` over `s: [*x]`) reaches the anchor, and
-//! every alias to it sees the change; a write that stays in the copy changes nothing. Every yq row
-//! is a live yq v4.53.3 capture, run over a file, over stdin and with `-i`.
+//! #8139: slice-alias write, update, delete, and key-rename semantics in yq mode.
+//!
+//! yq builds a slice's result as a copy, but the copy of an alias still points at its anchored
+//! node, and a merged member is still the merge source's node. So a write that goes on from an
+//! alias member of a slice (`.s[0:1][0].a = 5` over `s: [*x]`) reaches the anchor, and every alias
+//! to it sees the change; a write that stays in the copy changes nothing. Every yq row is a live
+//! yq v4.53.3 capture, run over a file, over stdin and with `-i`.
 
 use std::io::Write;
 use std::process::Command;
@@ -174,9 +176,10 @@ fn test_write_through_a_merged_member_of_a_slice_reaches_the_source_8139() -> Re
     ])
 }
 
-/// Key renames through an alias member of a slice (existing or missing, `=` or `|=`, nested alias,
-/// iterated, or with comments/quoting) reach the anchor; renames staying in the slice copy change
-/// nothing.
+/// Key renames through an alias member of a slice reach the anchor; copy-only renames do not.
+///
+/// Covers existing and missing keys, `=` and `|=`, nested aliases, iterations, comments/quoting,
+/// and multi-document inputs.
 #[test]
 fn test_key_rename_through_a_slice_alias_reaches_the_anchor_8139() -> Result<()> {
     let q1 = with_x("  q: 1\n  n: {m: 2}\n");
@@ -229,9 +232,11 @@ fn test_key_rename_through_a_slice_alias_reaches_the_anchor_8139() -> Result<()>
     ])
 }
 
-/// Mixed iterations (alias and plain members in one slice), iterations below a slice member,
-/// nested updates whose body writes through a slice, and writes after an earlier stage that did
-/// not rebuild the sliced sequence all reach the anchor, matching yq v4.53.3.
+/// Mixed iterations, nested slice updates, and post-write stages reach the anchor.
+///
+/// Covers alias and plain members in one slice, iterations below a slice member, nested updates
+/// whose body writes through a slice, and writes after an earlier stage that did not rebuild the
+/// sliced sequence, matching yq v4.53.3.
 #[test]
 fn test_mixed_iteration_nested_updates_and_later_stages_8139() -> Result<()> {
     let a2 = with_x("  a: 2\n  n: {m: 2}\n");
@@ -412,10 +417,12 @@ fn test_jq_write_through_a_slice_is_unchanged_8139() -> Result<()> {
     Ok(())
 }
 
-/// Where yq writes through an anchored sequence (`.r[0:1]...`) or a sequence reached through an
-/// alias field (`.n.r[0:1]...`), and where yq writes nothing: a slice taken directly on an alias
-/// of a sequence (`.v[0:1]...`), a slice of a rebuilt sequence, a rebound slot, or a scalar-alias
-/// update that replaces the copy itself (#8208 review rows).
+/// Anchored sequences vs slices yq does not carry to any anchor (#8208 review rows).
+///
+/// Covers writes through an anchored sequence (`.r[0:1]...`) or a sequence reached through an
+/// alias field (`.n.r[0:1]...`), and writes yq discards: a slice taken directly on an alias of a
+/// sequence (`.v[0:1]...`), a slice of a rebuilt sequence, a rebound slot, or a scalar-alias
+/// update that replaces the copy itself.
 #[test]
 fn test_anchored_sequence_and_writes_yq_does_not_carry_8139() -> Result<()> {
     const D11: &str = "x: &x {a: {b: 1}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
@@ -489,9 +496,9 @@ fn test_anchored_sequence_and_writes_yq_does_not_carry_8139() -> Result<()> {
     ])
 }
 
-/// A slice whose target is not a sequence (a mapping, a scalar, a missing member), or whose path
-/// reaches it through a field of a scalar, writes nothing through the slice, as in yq, in a
-/// document with an alias.
+/// Non-sequence slices write nothing through the slice in a document with an alias.
+///
+/// Covers mappings, scalars, missing members, and field steps over scalars before the slice.
 #[test]
 fn test_slice_of_a_non_sequence_writes_nothing_through_it_8139() -> Result<()> {
     const COV: &str = "x: &x {a: 1}\ns: [*x]\np: {a: 1}\nstr: hello\n";
@@ -504,5 +511,200 @@ fn test_slice_of_a_non_sequence_writes_nothing_through_it_8139() -> Result<()> {
         // A field step over a scalar before the slice.
         (".p.a.q[0:1][0].b = 5", COV, &[], COV),
         (".str.q[0:1][0].b = 5", COV, &[], COV),
+    ])
+}
+
+/// Regression rows for copy-local rebinds/deletes, multi-target updates, duplicate aliases, and
+/// comma bodies (#8139 review).
+#[test]
+fn test_slice_alias_review_regressions_8139() -> Result<()> {
+    const D1: &str = "x: &x {a: 1}\ns: [*x]\nt: *x\n";
+    const D2: &str = "x: &x {a: 1}\ns: [{y: *x}]\nt: *x\n";
+    const D3: &str = "x: &x {a: 1}\ny: &y {a: 2}\ns: [*x, *y]\n";
+    const D3Z: &str = "x: &x {a: 1}\ny: &y {a: 2}\nz: &z {a: 3}\ns: [*x, *y, *z]\n";
+    const D4: &str = "x: &x {a: 1}\ns: [*x, *x]\nt: *x\n";
+    const D5: &str = "x: &x {a: 1}\ns: [*x]\nt: *x\nk: 0\n";
+    const D_ARR: &str = "x: &x {a: 1}\ny: &y {a: 2}\ns: [{arr: [*x, *y]}]\n";
+    const D_PLAIN: &str = "x: &x {a: 1}\ns: [*x, {p: 1}]\nt: *x\n";
+    const D_MIX_Y: &str = "x: &x {a: 1}\ns: [*x, {y: *x}]\nt: *x\n";
+    const JSON: &[&str] = &["-o", "json", "-I0"];
+    check(&[
+        // Copy-local child rebind/delete inside a slice update body must not mutate the detached
+        // anchor; copy-local array deletes shift subsequent indices onto the remaining live slots.
+        (".s[0:1] |= (.[0] = {\"a\": 1} | .[0].a = 9)", D1, &[], D1),
+        (".s[0:1][0] |= (.y = {\"a\": 1} | .y.a = 9)", D2, &[], D2),
+        (
+            ".s[0:2] |= (del(.[0]) | .[0].a = 9)",
+            D3,
+            &[],
+            "x: &x {a: 1}\ny: &y {a: 9}\ns: [*x, *y]\n",
+        ),
+        (
+            ".s[0:1] |= (.[0] |= (. = {\"a\": 1}) | .[0].a = 9)",
+            D1,
+            &[],
+            D1,
+        ),
+        (
+            ".s[0:3] |= (del(.[0]) | .[1].a = 9)",
+            D3Z,
+            &[],
+            "x: &x {a: 1}\ny: &y {a: 2}\nz: &z {a: 9}\ns: [*x, *y, *z]\n",
+        ),
+        (".s[0:1][0] |= (del(.y) | .y.a = 9)", D2, &[], D2),
+        (
+            ".s[0:1] |= (.[0] += {\"b\": 2} | .[0].a = 9)",
+            D1,
+            &[],
+            "x: &x {a: 9}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0] |= (del(.arr[0]) | .arr[0].a = 9)",
+            D_ARR,
+            &[],
+            "x: &x {a: 1}\ny: &y {a: 9}\ns: [{arr: [*x, *y]}]\n",
+        ),
+        (
+            ".s[0:1] |= (.[0] |= (.a = 2) | .[0].a = 9)",
+            D1,
+            &[],
+            "x: &x {a: 9}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0] |= (.a = 1 | .a = 9)",
+            D1,
+            &[],
+            "x: &x {a: 9}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".s[0:2] |= (.[0] = {\"a\": 1} | del(.[0]) | .[0].a = 9)",
+            D3,
+            &[],
+            "x: &x {a: 1}\ny: &y {a: 9}\ns: [*x, *y]\n",
+        ),
+        (
+            ".s[0:3] |= (del(.[0], .[1]) | .[0].a = 9)",
+            D3Z,
+            &[],
+            "x: &x {a: 1}\ny: &y {a: 2}\nz: &z {a: 9}\ns: [*x, *y, *z]\n",
+        ),
+        (
+            ".s[0:2] |= (.[1] = {\"a\": 2} | del(.[0]) | .[0].a = 9)",
+            D3,
+            &[],
+            D3,
+        ),
+        (
+            ".s[0:2] |= (.[].y = {\"a\": 1} | .[1].y.a = 9)",
+            D_MIX_Y,
+            JSON,
+            "{\"x\":{\"a\":1,\"y\":{\"a\":1}},\"s\":[{\"a\":1,\"y\":{\"a\":1}},{\"y\":{\"a\":1,\"y\":{\"a\":1}}}],\"t\":{\"a\":1,\"y\":{\"a\":1}}}\n",
+        ),
+        // Multi-target updates mixing direct alias and slice targets stay in sync.
+        (
+            "(.t, .s[0:1][0]) |= (.a += 1)",
+            D1,
+            &[],
+            "x: &x {a: 3}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".k = 1 | (.t, .s[0:1][0]) |= (.a += 1)",
+            D5,
+            &[],
+            "x: &x {a: 3}\ns: [*x]\nt: *x\nk: 1\n",
+        ),
+        (
+            "(.s[0:1][0], .t) |= (.a += 1)",
+            D1,
+            &[],
+            "x: &x {a: 3}\ns: [*x]\nt: *x\n",
+        ),
+        // Rebinding a slot via `=` or nested `|=` detaches subsequent slice writes and deletes.
+        (
+            ".s[0] = {\"a\": 1} | del(.s[0:1][0].a)",
+            D1,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"t\":{\"a\":1}}\n",
+        ),
+        (
+            ".s |= (.[0] = {\"a\": 1}) | .s[0:1][0].a = 5",
+            D1,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"t\":{\"a\":1}}\n",
+        ),
+        (
+            ". |= (.s = [{\"a\": 1}]) | .s[0:1][0].a = 5",
+            D1,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"t\":{\"a\":1}}\n",
+        ),
+        (
+            ".s |= (.[0] = {\"a\": 1}) | del(.s[0:1][0].a)",
+            D1,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"t\":{\"a\":1}}\n",
+        ),
+        (
+            ".s |= del(.[0]) | .s[0:1][0].a = 5",
+            D3,
+            JSON,
+            "{\"x\":{\"a\":1},\"y\":{\"a\":5},\"s\":[{\"a\":5}]}\n",
+        ),
+        (
+            ".s |= (. = [{\"a\": 1}]) | .s[0:1][0].a = 5",
+            D1,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"t\":{\"a\":1}}\n",
+        ),
+        (
+            ".s |= (.[0].a = 2) | del(.s[0:1][0].a)",
+            D1,
+            JSON,
+            "{\"x\":{},\"s\":[{}],\"t\":{}}\n",
+        ),
+        // Duplicate aliases across targets and within one slice refresh from live doc.
+        (
+            ".s[0:2][] |= (.a = .a + 1)",
+            D4,
+            &[],
+            "x: &x {a: 3}\ns: [*x, *x]\nt: *x\n",
+        ),
+        (
+            ".s[0:2] |= (.[0].a = 9 | .[1].z = .[1].a)",
+            D4,
+            &[],
+            "x: &x {a: 9, z: 9}\ns: [*x, *x]\nt: *x\n",
+        ),
+        (
+            ".s[0:2] |= ((.[0].a = 9), (.[1].z = .[1].a))",
+            D4,
+            &[],
+            "x: &x {a: 9, z: 9}\ns: [*x, *x]\nt: *x\n",
+        ),
+        (
+            ".s[0:2] |= (.[0].a = 9 | .[1].p = 7 | .[0].b = 8)",
+            D_PLAIN,
+            &[],
+            "x: &x {a: 9, b: 8}\ns: [*x, {p: 1}]\nt: *x\n",
+        ),
+        // Comma bodies inside a slice update.
+        (
+            ".s[0:1][0] |= ((.a = 9), (.z = 3))",
+            D1,
+            &[],
+            "x: &x {a: 9, z: 3}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0] |= ((.a = 9), (.a = 2))",
+            D1,
+            &[],
+            "x: &x {a: 2}\ns: [*x]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0] |= ((.a = 9 | .b = 2), (.c = 3))",
+            D1,
+            &[],
+            "x: &x {a: 9, b: 2, c: 3}\ns: [*x]\nt: *x\n",
+        ),
     ])
 }

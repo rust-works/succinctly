@@ -2466,9 +2466,10 @@ pub mod alias_identity {
         /// Mappings that merged a replaced source and now hold its members for the other
         /// mappings that merged it (#9001): replacing one of them replaces their home.
         lent: Vec<Vec<OwnedValue>>,
-        /// Concrete paths whose value was replaced (not just mutated below) by an earlier write
-        /// stage (#8139): a slice at or below one of these paths is not collapsed, and an alias
-        /// position at or below one is no longer treated as live for slice collapse.
+        /// Concrete paths whose value was replaced by an earlier write stage (#8139).
+        ///
+        /// A slice at or below one of these paths is not collapsed, and an alias position at or
+        /// below one is no longer treated as live for slice collapse.
         rebuilt_paths: Vec<Vec<OwnedValue>>,
         /// External-anchor sibling groups retained when descending into a subtree that holds 2+
         /// aliases of an anchor defined outside the subtree (#8281). Every member is an alias
@@ -3249,6 +3250,7 @@ pub mod alias_identity {
                 .with_external_groups(new_external_groups)
                 .with_merged(new_merged)
                 .with_merged_mappings(new_mappings);
+            table.wrote.set(self.wrote.get());
             if let Some(pristine) = self
                 .pristine
                 .as_ref()
@@ -3256,9 +3258,7 @@ pub mod alias_identity {
             {
                 table.pristine = Some(pristine);
             }
-            if self.rebuilt_paths.iter().any(|p| {
-                resolved.len() >= p.len() && resolved.iter().zip(p).all(|(a, b)| a.identical(b))
-            }) {
+            if self.is_rebuilt(&resolved) {
                 table.rebuilt_paths.push(Vec::new());
             } else {
                 table.rebuilt_paths = self
@@ -6510,6 +6510,15 @@ pub mod alias_identity {
         });
     }
 
+    /// Whether `path` (or any prefix of it) was replaced by an earlier value-replacing write
+    /// (#8139).
+    pub(crate) fn is_rebuilt_path(path: &[OwnedValue]) -> bool {
+        if !active() {
+            return false;
+        }
+        TABLE.with(|t| t.borrow().as_ref().is_some_and(|cur| cur.is_rebuilt(path)))
+    }
+
     /// Carry a write that an update body made on a merging mapping over to the source's node
     /// (#6827).
     ///
@@ -7606,6 +7615,10 @@ pub mod alias_identity {
     pub(crate) fn mark_rebuilt_paths(_paths: &[Expr], _doc: &OwnedValue) {}
 
     pub(crate) fn mark_rebuilt_concrete(_path: &[OwnedValue]) {}
+
+    pub(crate) fn is_rebuilt_path(_path: &[OwnedValue]) -> bool {
+        false
+    }
 
     /// Nothing is read from a table that is not there.
     pub(crate) fn nothing_written() -> bool {
@@ -57317,27 +57330,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             && int_mapping_keys::has_scope())
         .then(|| int_mapping_keys::enter_subpath_expr(path, &result));
         let mut slice_handled = false;
-        let slice_outcome = if S::TAG == EvalTag::Yq
-            && pre.is_some()
-            && alias_slice.is_none()
-            && alias_identity::active()
-            && expr_contains_slice(path)
-            && yq_slice_update_body_has_write(filter_expr)
-        {
-            match eval_yq_slice_update_body::<S>(&mut result, path, filter_expr) {
-                Ok(Some(step)) => {
-                    slice_handled = true;
-                    Some(Ok(step))
-                }
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            }
-        } else {
-            None
-        };
-        let outcome = if let Some(res) = slice_outcome {
-            res
-        } else if let Some((prefix, tail)) = alias_slice {
+        let outcome = if let Some((prefix, tail)) = alias_slice {
             let _body = pre.is_some().then(alias_identity::enter_update_body);
             let _suspend_log =
                 (S::TAG == EvalTag::Yq && !prefix.is_empty()).then(yq_self_delete_log::suspend);
@@ -57378,37 +57371,22 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 armed,
             )
         } else {
-            // #6839: the body's own writes are relative to this target, not to the root. Only an
-            // update that has a table (`pre`) has anything to switch off, and a root path that
-            // comes after an earlier write (`(.a, .) |= f`) has a body whose paths are the
-            // document's.
-            let _body = (pre.is_some() && !root_path).then(alias_identity::enter_update_body);
-            let _suspend_log =
-                (S::TAG == EvalTag::Yq && !root_path).then(yq_self_delete_log::suspend);
-            let _not_root =
-                (S::TAG == EvalTag::Yq && !root_path).then(|| yq_owned_at_doc_root::enter(false));
-            let _target_alias = (S::TAG == EvalTag::Yq && !root_path)
-                .then(|| yq_update_target_is_alias::enter(target_is_alias));
-            let update_deletes = if defer_deletes {
-                Some(UpdateDeletes::Jq(&mut deletes))
-            } else {
-                self_del_log.as_mut().map(UpdateDeletes::Yq)
-            };
-            // #8454: when `with(P; del($v))` / `P |= del($v)` steps into a non-root path `P`,
-            // rebase any yq variable delete slots inside the filter relative to `P`.
-            let rebased_filter = if S::TAG == EvalTag::Yq && !root_path {
-                rebase_yq_update_filter(filter_expr, path)
-            } else {
-                Cow::Borrowed(filter_expr)
-            };
-            update_path_with_deletes_step::<S>(
+            eval_update_default_step::<S>(
                 &mut result,
                 path,
-                &rebased_filter,
-                false,
+                filter_expr,
+                root_path,
+                target_is_alias,
                 scalar_noop,
                 pos.as_ref(),
-                update_deletes,
+                defer_deletes,
+                &mut deletes,
+                self_del_log.as_mut(),
+                &mut pre,
+                &paths,
+                idx,
+                &mut last_rebased_idx,
+                &mut slice_handled,
             )
         };
         match outcome {
@@ -57450,27 +57428,17 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                             int_mapping_keys::rebase(&step_ops);
                         }
                         if let Some(prev) = pre.as_mut() {
-                            let mut body_removals = if writes_only_below_target(filter_expr) {
-                                alias_identity::adopt_body_member_edits(
-                                    prev,
-                                    &mut result,
-                                    &paths[last_rebased_idx..=idx],
-                                )
+                            let flushed = if last_rebased_idx <= idx {
+                                &paths[last_rebased_idx..=idx]
                             } else {
-                                Vec::new()
+                                &[]
                             };
-                            if expr_deletes_merge_key(filter_expr) {
-                                body_removals.extend(alias_identity::apply_body_merge_key_deletes(
-                                    prev,
-                                    &mut result,
-                                    &paths[last_rebased_idx..=idx],
-                                ));
-                            }
-                            body_removals.extend(step_ops);
-                            alias_identity::mirror_and_rebase_after_del(
+                            flush_alias_update_range(
                                 prev,
                                 &mut result,
-                                &body_removals,
+                                filter_expr,
+                                flushed,
+                                &step_ops,
                             );
                             *prev = result.clone();
                             last_rebased_idx = idx + 1;
@@ -57520,31 +57488,13 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         }
     }
     if let Some(pre) = &pre {
-        let remaining = &paths[last_rebased_idx..];
-        // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
-        let mut body_removals = if writes_only_below_target(filter_expr) {
-            alias_identity::adopt_body_member_edits(pre, &mut result, remaining)
-        } else {
-            Vec::new()
-        };
-        if expr_deletes_merge_key(filter_expr) {
-            body_removals.extend(alias_identity::apply_body_merge_key_deletes(
-                pre,
-                &mut result,
-                remaining,
-            ));
-        }
-        if body_removals.is_empty() {
-            if !writes_only_below_target(filter_expr) {
-                alias_identity::mark_rebuilt_paths(remaining, pre);
-            }
-            if update_replaces_nodes(filter_expr) {
-                alias_identity::detach_replaced(pre, &result, remaining);
-            }
-            alias_identity::mirror_after_write(pre, &mut result);
-        } else {
-            alias_identity::mirror_and_rebase_after_del(pre, &mut result, &body_removals);
-        }
+        flush_alias_update_range(
+            pre,
+            &mut result,
+            filter_expr,
+            &paths[last_rebased_idx..],
+            &[],
+        );
     }
 
     if defer_deletes {
@@ -57556,6 +57506,232 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Runs the default (non-`alias_slice`, non-untouched-root) update step out-of-line so
+/// [`eval_update_impl`] stays compact under ARM64 `opt-level = 0` (ADR-0025, #8139).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_update_default_step<S: EvalSemantics>(
+    result: &mut OwnedValue,
+    path: &Expr,
+    filter_expr: &Expr,
+    root_path: bool,
+    target_is_alias: bool,
+    scalar_noop: ScalarNoop,
+    pos: Option<&UpdatePos<'_>>,
+    defer_deletes: bool,
+    deletes: &mut DeferredUpdateDeletes,
+    self_del_log: Option<&mut DeleteRemovals>,
+    pre: &mut Option<OwnedValue>,
+    paths: &[Expr],
+    idx: usize,
+    last_rebased_idx: &mut usize,
+    slice_handled: &mut bool,
+) -> Result<UpdateStep, EvalEscape> {
+    if S::TAG == EvalTag::Yq
+        && pre.is_some()
+        && alias_identity::active()
+        && expr_contains_slice(path)
+        && yq_slice_update_body_has_write(filter_expr)
+    {
+        if let Some(prev) = pre.as_mut() {
+            if idx > *last_rebased_idx {
+                flush_alias_update_range(
+                    prev,
+                    result,
+                    filter_expr,
+                    &paths[*last_rebased_idx..idx],
+                    &[],
+                );
+                *prev = result.clone();
+                *last_rebased_idx = idx;
+            }
+        }
+        match eval_yq_slice_update_body::<S>(result, path, filter_expr) {
+            Ok(Some(step)) => {
+                *slice_handled = true;
+                return Ok(step);
+            }
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // #6839: the body's own writes are relative to this target, not to the root. Only an update
+    // that has a table (`pre`) has anything to switch off, and a root path that comes after an
+    // earlier write (`(.a, .) |= f`) has a body whose paths are the document's.
+    let _body = (pre.is_some() && !root_path).then(alias_identity::enter_update_body);
+    let _suspend_log = (S::TAG == EvalTag::Yq && !root_path).then(yq_self_delete_log::suspend);
+    let _not_root =
+        (S::TAG == EvalTag::Yq && !root_path).then(|| yq_owned_at_doc_root::enter(false));
+    let _target_alias = (S::TAG == EvalTag::Yq && !root_path)
+        .then(|| yq_update_target_is_alias::enter(target_is_alias));
+    let update_deletes = if defer_deletes {
+        Some(UpdateDeletes::Jq(deletes))
+    } else {
+        self_del_log.map(UpdateDeletes::Yq)
+    };
+    // #8454: when `with(P; del($v))` / `P |= del($v)` steps into a non-root path `P`, rebase any
+    // yq variable delete slots inside the filter relative to `P`.
+    let rebased_filter = if S::TAG == EvalTag::Yq && !root_path {
+        rebase_yq_update_filter(filter_expr, path)
+    } else {
+        Cow::Borrowed(filter_expr)
+    };
+    update_path_with_deletes_step::<S>(
+        result,
+        path,
+        &rebased_filter,
+        false,
+        scalar_noop,
+        pos,
+        update_deletes,
+    )
+}
+
+/// Flushes alias/merge mirroring, rebuilt-path tracking, and delete rebasing for a completed slice
+/// of update `targets` (#8139, #6827).
+#[inline(never)]
+fn flush_alias_update_range(
+    pre: &OwnedValue,
+    post: &mut OwnedValue,
+    filter_expr: &Expr,
+    targets: &[Expr],
+    extra_removals: &[RemovalOp],
+) {
+    if targets.is_empty() && extra_removals.is_empty() {
+        return;
+    }
+    let below = writes_only_below_target(filter_expr);
+    // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
+    let mut body_removals = if below {
+        alias_identity::adopt_body_member_edits(pre, post, targets)
+    } else {
+        Vec::new()
+    };
+    if expr_deletes_merge_key(filter_expr) {
+        body_removals.extend(alias_identity::apply_body_merge_key_deletes(
+            pre, post, targets,
+        ));
+    }
+    mark_rebuilt_update_targets(targets, filter_expr, below, pre);
+    body_removals.extend_from_slice(extra_removals);
+    if body_removals.is_empty() {
+        if update_replaces_nodes(filter_expr) {
+            alias_identity::detach_replaced(pre, post, targets);
+        }
+        alias_identity::mirror_after_write(pre, post);
+    } else {
+        alias_identity::mirror_and_rebase_after_del(pre, post, &body_removals);
+    }
+}
+
+/// Composes `prefix` with each comma leaf of `inner` into `out` (#8139).
+fn compose_rebuilt_path(prefix: &Expr, inner: &Expr, out: &mut Vec<Expr>) {
+    match inner {
+        Expr::Paren(inner) => compose_rebuilt_path(prefix, inner, out),
+        Expr::Comma(branches) => {
+            for branch in branches {
+                compose_rebuilt_path(prefix, branch, out);
+            }
+        }
+        other => {
+            if is_root_path(prefix) {
+                out.push(other.clone());
+            } else if is_root_path(other) {
+                out.push(prefix.clone());
+            } else {
+                let mut stages = Vec::new();
+                push_path_components(&mut stages, prefix);
+                push_path_components(&mut stages, other);
+                out.push(rebuild_slice_steps(stages));
+            }
+        }
+    }
+}
+
+/// Collects concrete value-replacing write paths inside an update body whose
+/// [`writes_only_below_target`] holds (#8139).
+fn collect_below_target_rebuilt_paths(body: &Expr, prefix: &Expr, out: &mut Vec<Expr>) {
+    match body {
+        Expr::Paren(inner) | Expr::Optional(inner) => {
+            collect_below_target_rebuilt_paths(inner, prefix, out);
+        }
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                collect_below_target_rebuilt_paths(stage, prefix, out);
+            }
+        }
+        Expr::Assign { path, .. }
+        | Expr::CompoundAssign { path, .. }
+        | Expr::AlternativeAssign { path, .. } => {
+            compose_rebuilt_path(prefix, path, out);
+        }
+        Expr::Update { path, filter } => {
+            if writes_only_below_target(filter) {
+                let mut composed = Vec::new();
+                compose_rebuilt_path(prefix, path, &mut composed);
+                for next_prefix in &composed {
+                    collect_below_target_rebuilt_paths(filter, next_prefix, out);
+                }
+            } else {
+                compose_rebuilt_path(prefix, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects `del(...)` target paths inside an update body whose [`writes_only_below_target`] holds
+/// (#8139).
+fn collect_below_target_del_paths(body: &Expr, prefix: &Expr, out: &mut Vec<Expr>) {
+    match body {
+        Expr::Paren(inner) | Expr::Optional(inner) => {
+            collect_below_target_del_paths(inner, prefix, out);
+        }
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                collect_below_target_del_paths(stage, prefix, out);
+            }
+        }
+        Expr::Builtin(Builtin::Del(path)) => {
+            compose_rebuilt_path(prefix, path, out);
+        }
+        Expr::Update { path, filter } if writes_only_below_target(filter) => {
+            let mut composed = Vec::new();
+            compose_rebuilt_path(prefix, path, &mut composed);
+            for next_prefix in &composed {
+                collect_below_target_del_paths(filter, next_prefix, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Marks concrete paths replaced by `targets |= filter_expr` in `alias_identity` (#8139).
+#[inline(never)]
+fn mark_rebuilt_update_targets(
+    targets: &[Expr],
+    filter_expr: &Expr,
+    writes_below: bool,
+    pre: &OwnedValue,
+) {
+    if !alias_identity::active() || targets.is_empty() {
+        return;
+    }
+    if !writes_below {
+        alias_identity::mark_rebuilt_paths(targets, pre);
+        return;
+    }
+    let mut composed = Vec::new();
+    for target in targets {
+        collect_below_target_rebuilt_paths(filter_expr, target, &mut composed);
+    }
+    if composed.is_empty() {
+        return;
+    }
+    alias_identity::redirect_paths(&mut composed, pre, alias_identity::Redirect::SINGLE);
+    alias_identity::mark_rebuilt_paths(&composed, pre);
 }
 
 /// Whether `expr` contains a slice step in a resolved update path (#8139).
@@ -57598,6 +57774,28 @@ fn yq_slice_target_is_root(path: &Expr) -> bool {
     }
 }
 
+/// Collects the non-comma leaves of `expr` in source order (#8139).
+fn collect_slice_comma_leaves<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Paren(inner) => collect_slice_comma_leaves(inner, out),
+        Expr::Comma(branches) => {
+            for branch in branches {
+                collect_slice_comma_leaves(branch, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// Rebuilds a flat list of path steps into an expression (#8139).
+fn rebuild_slice_steps(steps: Vec<Expr>) -> Expr {
+    match steps.len() {
+        0 => Expr::Identity,
+        1 => steps.into_iter().next().expect("len checked"),
+        _ => Expr::Pipe(steps.into()),
+    }
+}
+
 /// Prepends `slice_steps` onto `inner`, distributing across top-level commas (#8139).
 fn prepend_slice_path(slice_steps: &[Expr], inner: &Expr) -> Expr {
     match inner {
@@ -57608,13 +57806,7 @@ fn prepend_slice_path(slice_steps: &[Expr], inner: &Expr) -> Expr {
                 .map(|branch| prepend_slice_path(slice_steps, branch))
                 .collect(),
         ),
-        Expr::Identity => {
-            if slice_steps.len() == 1 {
-                slice_steps[0].clone()
-            } else {
-                Expr::Pipe(slice_steps.to_vec().into())
-            }
-        }
+        Expr::Identity => rebuild_slice_steps(slice_steps.to_vec()),
         other => {
             let mut stages = vec_with_capacity(slice_steps.len() + 1);
             stages.extend_from_slice(slice_steps);
@@ -57624,13 +57816,258 @@ fn prepend_slice_path(slice_steps: &[Expr], inner: &Expr) -> Expr {
     }
 }
 
-/// Resolves a slice-containing update `path` over `doc` into concrete `(slice_steps, copy_val)`
-/// targets when its first slice targets an eligible sequence (#8139).
+fn slice_path_has_prefix(path: &[OwnedValue], prefix: &[OwnedValue]) -> bool {
+    path.len() >= prefix.len() && path.iter().zip(prefix).all(|(a, b)| a.identical(b))
+}
+
+fn slice_paths_equal(a: &[OwnedValue], b: &[OwnedValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.identical(y))
+}
+
+fn owned_steps_to_expr(path: &[OwnedValue]) -> Option<Expr> {
+    if path.is_empty() {
+        return Some(Expr::Identity);
+    }
+    let mut steps = vec_with_capacity(path.len());
+    for step in path {
+        match step {
+            OwnedValue::String(key) => steps.push(Expr::Field(key.to_string())),
+            OwnedValue::Int(idx) => steps.push(Expr::Index {
+                idx: *idx,
+                key: None,
+            }),
+            _ => return None,
+        }
+    }
+    Some(rebuild_slice_steps(steps))
+}
+
+/// Per-path rebuild and array-shift tracking for a slice target's detached copy (#8139).
+#[derive(Clone)]
+struct SliceCopyTrack {
+    detached: bool,
+    rebuilt: Vec<Vec<OwnedValue>>,
+    shifted_arrays: Vec<(Vec<OwnedValue>, Vec<Option<i64>>)>,
+}
+
+impl SliceCopyTrack {
+    fn new() -> Self {
+        Self {
+            detached: false,
+            rebuilt: Vec::new(),
+            shifted_arrays: Vec::new(),
+        }
+    }
+
+    fn is_rebuilt(&self, path: &[OwnedValue]) -> bool {
+        self.detached || self.rebuilt.iter().any(|p| slice_path_has_prefix(path, p))
+    }
+
+    fn shifted_slots(&self, container: &[OwnedValue]) -> Option<&[Option<i64>]> {
+        self.shifted_arrays
+            .iter()
+            .find(|(c, _)| slice_paths_equal(c, container))
+            .map(|(_, slots)| slots.as_slice())
+    }
+
+    fn has_changes_under(&self, prefix: &[OwnedValue]) -> bool {
+        self.detached
+            || self
+                .rebuilt
+                .iter()
+                .any(|p| slice_path_has_prefix(p, prefix))
+            || self
+                .shifted_arrays
+                .iter()
+                .any(|(c, _)| slice_path_has_prefix(c, prefix))
+    }
+
+    fn mark_rebuilt(&mut self, path: Vec<OwnedValue>) {
+        if path.is_empty() {
+            self.detached = true;
+            return;
+        }
+        if let Some((OwnedValue::Int(idx), parent)) = path.split_last() {
+            if let Ok(at) = usize::try_from(*idx) {
+                if let Some((_, slots)) = self
+                    .shifted_arrays
+                    .iter_mut()
+                    .find(|(c, _)| slice_paths_equal(c, parent))
+                {
+                    if let Some(slot) = slots.get_mut(at) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        if !self.is_rebuilt(&path) {
+            self.rebuilt.push(path);
+        }
+    }
+
+    fn record_copy_del(&mut self, path: &[OwnedValue], pre_val: &OwnedValue) {
+        let Some((last, parent)) = path.split_last() else {
+            self.detached = true;
+            return;
+        };
+        if let OwnedValue::Int(idx) = last {
+            if let Some(OwnedValue::Array(arr)) = get_value_at_path(pre_val, parent) {
+                if let Some(at) = array_slot(arr.len(), *idx) {
+                    if let Some((_, slots)) = self
+                        .shifted_arrays
+                        .iter_mut()
+                        .find(|(c, _)| slice_paths_equal(c, parent))
+                    {
+                        if at < slots.len() {
+                            slots.remove(at);
+                        }
+                    } else {
+                        let mut slots = vec_with_capacity(arr.len());
+                        for i in 0..arr.len() {
+                            slots.push(i64::try_from(i).ok());
+                        }
+                        if at < slots.len() {
+                            slots.remove(at);
+                        }
+                        self.shifted_arrays.push((parent.to_vec(), slots));
+                    }
+                    if let Ok(at_i64) = i64::try_from(at) {
+                        self.rebase_after_array_remove(parent, at_i64);
+                    }
+                    return;
+                }
+            }
+        }
+        self.mark_rebuilt(path.to_vec());
+    }
+
+    fn rebase_after_array_remove(&mut self, parent: &[OwnedValue], removed: i64) {
+        let mut next_rebuilt = vec_with_capacity(self.rebuilt.len());
+        for mut p in core::mem::take(&mut self.rebuilt) {
+            if p.len() > parent.len() && slice_path_has_prefix(&p, parent) {
+                if let OwnedValue::Int(ref mut k) = p[parent.len()] {
+                    if *k == removed {
+                        continue;
+                    }
+                    if *k > removed {
+                        *k -= 1;
+                    }
+                }
+            }
+            next_rebuilt.push(p);
+        }
+        self.rebuilt = next_rebuilt;
+
+        let mut next_shifted = vec_with_capacity(self.shifted_arrays.len());
+        for (mut container, slots) in core::mem::take(&mut self.shifted_arrays) {
+            if container.len() > parent.len() && slice_path_has_prefix(&container, parent) {
+                if let OwnedValue::Int(ref mut k) = container[parent.len()] {
+                    if *k == removed {
+                        continue;
+                    }
+                    if *k > removed {
+                        *k -= 1;
+                    }
+                }
+            }
+            next_shifted.push((container, slots));
+        }
+        self.shifted_arrays = next_shifted;
+    }
+}
+
+/// Detached slice copy plus rebuild/shift metadata for one update target (#8139).
+#[derive(Clone)]
+struct SliceCopyState {
+    val: OwnedValue,
+    track: SliceCopyTrack,
+}
+
+impl SliceCopyState {
+    fn new(val: OwnedValue) -> Self {
+        Self {
+            val,
+            track: SliceCopyTrack::new(),
+        }
+    }
+}
+
+/// Reads the current slice copy value at `slice_steps` from live `doc` (#8139).
+#[inline(never)]
+fn eval_slice_target_value<S: EvalSemantics>(
+    doc: &OwnedValue,
+    slice_steps: &[Expr],
+) -> Result<Option<OwnedValue>, EvalEscape> {
+    let mut cur = doc.clone();
+    for component in slice_steps {
+        let (step, optional) = unwrap_path_component(component);
+        cur = match step {
+            Expr::Slice {
+                start,
+                end,
+                start_key: None,
+                end_key: None,
+            } => {
+                if !matches!(cur, OwnedValue::Array(_)) {
+                    return Ok(None);
+                }
+                let Some(sliced) =
+                    slice_owned_value(&cur, *start, *end, optional).map_err(EvalEscape::from)?
+                else {
+                    return Ok(None);
+                };
+                sliced
+            }
+            Expr::Index { idx, key } => match cur {
+                OwnedValue::Array(items) if key.is_none() => {
+                    let Some(at) = array_slot(items.len(), *idx) else {
+                        return Ok(None);
+                    };
+                    items[at].clone()
+                }
+                OwnedValue::Object(map) => {
+                    let key_val = index_component_value(*idx, key.as_ref());
+                    let Some(text) = yq_scalar_text::<S>(&key_val) else {
+                        return Ok(None);
+                    };
+                    let Some(next) = map.get(text.as_ref()) else {
+                        return Ok(None);
+                    };
+                    next.clone()
+                }
+                _ => return Ok(None),
+            },
+            Expr::Field(name) => match cur {
+                OwnedValue::Object(map) => {
+                    let Some(next) = map.get(name.as_str()) else {
+                        return Ok(None);
+                    };
+                    next.clone()
+                }
+                OwnedValue::Array(items) => {
+                    let Some(idx) = yq_field_name_as_index::<S>(name) else {
+                        return Ok(None);
+                    };
+                    let Some(at) = array_slot(items.len(), idx) else {
+                        return Ok(None);
+                    };
+                    items[at].clone()
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+    }
+    Ok(Some(cur))
+}
+
+/// Resolves a slice-containing update `path` over `doc` into concrete `slice_steps` targets when
+/// its first slice targets an eligible sequence (#8139).
 #[inline(never)]
 fn resolve_slice_update_targets<S: EvalSemantics>(
     doc: &OwnedValue,
     path: &Expr,
-) -> Result<Option<Vec<(Vec<Expr>, OwnedValue)>>, EvalEscape> {
+) -> Result<Option<Vec<Vec<Expr>>>, EvalEscape> {
     let mut components = Vec::new();
     push_path_components(&mut components, path);
     let mut prefix: Vec<OwnedValue> = Vec::new();
@@ -57814,7 +58251,490 @@ fn resolve_slice_update_targets<S: EvalSemantics>(
         }
     }
 
-    Ok(seen_slice.then_some(targets))
+    Ok(seen_slice.then(|| targets.into_iter().map(|(steps, _)| steps).collect()))
+}
+
+/// Whether `full_path` (which begins with a slice step) leaves the slice copy by crossing an alias
+/// or landing on a merged member in `doc` (#8139).
+fn slice_path_reaches_doc(full_path: &Expr, doc: &OwnedValue) -> bool {
+    let mut leaves = Vec::new();
+    collect_slice_comma_leaves(full_path, &mut leaves);
+    let before: Vec<Expr> = leaves.into_iter().cloned().collect();
+    let mut redirected = before.clone();
+    alias_identity::redirect_paths(&mut redirected, doc, alias_identity::Redirect::THROUGH);
+    redirected != before && redirected.iter().any(|p| !expr_contains_slice(p))
+}
+
+/// Resolves a relative path inside a slice copy into concrete copy-space paths (#8139).
+#[inline(never)]
+fn resolve_slice_copy_paths<S: EvalSemantics>(
+    path: &Expr,
+    copy_val: &OwnedValue,
+) -> Vec<Vec<OwnedValue>> {
+    let mut leaves = Vec::new();
+    collect_slice_comma_leaves(path, &mut leaves);
+    let mut out = Vec::new();
+    for leaf in leaves {
+        let mut components = Vec::new();
+        push_path_components(&mut components, leaf);
+        let mut active: Vec<(Vec<OwnedValue>, Option<&OwnedValue>)> =
+            vec![(Vec::new(), Some(copy_val))];
+        for component in &components {
+            let (step, _) = unwrap_path_component(component);
+            let mut next = vec_with_capacity(active.len());
+            for (mut prefix, node) in active {
+                match step {
+                    Expr::Identity => next.push((prefix, node)),
+                    Expr::Field(name) => match node {
+                        Some(OwnedValue::Array(items)) => {
+                            if let Some(idx) = yq_field_name_as_index::<S>(name) {
+                                let at = array_slot(items.len(), idx);
+                                let step_idx =
+                                    at.and_then(|u| i64::try_from(u).ok()).unwrap_or(idx);
+                                prefix.push(OwnedValue::Int(step_idx));
+                                next.push((prefix, at.and_then(|u| items.get(u))));
+                            } else {
+                                prefix.push(OwnedValue::string(name.clone()));
+                                next.push((prefix, None));
+                            }
+                        }
+                        Some(OwnedValue::Object(map)) => {
+                            let next_node = map.get(name.as_str());
+                            prefix.push(OwnedValue::string(name.clone()));
+                            next.push((prefix, next_node));
+                        }
+                        _ => {
+                            prefix.push(OwnedValue::string(name.clone()));
+                            next.push((prefix, None));
+                        }
+                    },
+                    Expr::Index { idx, key } => match node {
+                        Some(OwnedValue::Array(items)) if key.is_none() => {
+                            let at = array_slot(items.len(), *idx);
+                            let step_idx = at.and_then(|u| i64::try_from(u).ok()).unwrap_or(*idx);
+                            prefix.push(OwnedValue::Int(step_idx));
+                            next.push((prefix, at.and_then(|u| items.get(u))));
+                        }
+                        Some(OwnedValue::Object(map)) => {
+                            let key_val = index_component_value(*idx, key.as_ref());
+                            if let Some(text) = yq_scalar_text::<S>(&key_val) {
+                                let next_node = map.get(text.as_ref());
+                                prefix.push(OwnedValue::string(text.into_owned()));
+                                next.push((prefix, next_node));
+                            } else {
+                                out.push(prefix);
+                            }
+                        }
+                        _ if key.is_none() => {
+                            prefix.push(OwnedValue::Int(*idx));
+                            next.push((prefix, None));
+                        }
+                        _ => out.push(prefix),
+                    },
+                    Expr::Iterate => match node {
+                        Some(OwnedValue::Array(items)) => {
+                            for (i, item) in items.iter().enumerate() {
+                                let Ok(i_i64) = i64::try_from(i) else {
+                                    break;
+                                };
+                                let mut p = vec_with_capacity(prefix.len() + 1);
+                                p.extend_from_slice(&prefix);
+                                p.push(OwnedValue::Int(i_i64));
+                                next.push((p, Some(item)));
+                            }
+                        }
+                        Some(OwnedValue::Object(map)) => {
+                            for (k, item) in map {
+                                let mut p = vec_with_capacity(prefix.len() + 1);
+                                p.extend_from_slice(&prefix);
+                                p.push(OwnedValue::string(k.to_owned()));
+                                next.push((p, Some(item)));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {
+                        out.push(prefix);
+                    }
+                }
+            }
+            active = next;
+        }
+        for (prefix, _) in active {
+            out.push(prefix);
+        }
+    }
+    out
+}
+
+/// Translates `inner_path` from copy-space coordinates into doc-relative coordinates (#8139).
+///
+/// Drops branches whose prefix was rebuilt in the copy and remaps indices across copy-local array
+/// deletions.
+#[inline(never)]
+fn translate_inner_path_for_doc<S: EvalSemantics>(
+    inner_path: &Expr,
+    state: &SliceCopyState,
+) -> Option<Expr> {
+    if state.track.detached {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    collect_slice_comma_leaves(inner_path, &mut leaves);
+    let mut translated: Vec<Expr> = Vec::new();
+    for leaf in leaves {
+        let mut components = Vec::new();
+        push_path_components(&mut components, leaf);
+        let mut active: Vec<(Vec<OwnedValue>, Option<&OwnedValue>, Vec<Expr>)> =
+            vec![(Vec::new(), Some(&state.val), Vec::new())];
+        for (comp_idx, component) in components.iter().enumerate() {
+            let (step, optional) = unwrap_path_component(component);
+            let wrap = |e: Expr| {
+                if optional {
+                    Expr::Optional(Box::new(e))
+                } else {
+                    e
+                }
+            };
+            let mut next = vec_with_capacity(active.len());
+            for (mut copy_prefix, copy_node, mut doc_steps) in active {
+                if state.track.is_rebuilt(&copy_prefix) {
+                    continue;
+                }
+                match step {
+                    Expr::Identity => {
+                        next.push((copy_prefix, copy_node, doc_steps));
+                    }
+                    Expr::Field(name) => match copy_node {
+                        Some(OwnedValue::Array(items)) => {
+                            let Some(idx) = yq_field_name_as_index::<S>(name) else {
+                                copy_prefix.push(OwnedValue::string(name.clone()));
+                                doc_steps.push(component.clone());
+                                next.push((copy_prefix, None, doc_steps));
+                                continue;
+                            };
+                            let at = array_slot(items.len(), idx);
+                            if let Some(slots) = state.track.shifted_slots(&copy_prefix) {
+                                let Some(at) = at else {
+                                    continue;
+                                };
+                                let Some(Some(orig)) = slots.get(at) else {
+                                    continue;
+                                };
+                                let Ok(at_i64) = i64::try_from(at) else {
+                                    continue;
+                                };
+                                copy_prefix.push(OwnedValue::Int(at_i64));
+                                doc_steps.push(wrap(Expr::Index {
+                                    idx: *orig,
+                                    key: None,
+                                }));
+                                next.push((copy_prefix, items.get(at), doc_steps));
+                            } else {
+                                let step_idx =
+                                    at.and_then(|u| i64::try_from(u).ok()).unwrap_or(idx);
+                                copy_prefix.push(OwnedValue::Int(step_idx));
+                                doc_steps.push(component.clone());
+                                next.push((copy_prefix, at.and_then(|u| items.get(u)), doc_steps));
+                            }
+                        }
+                        Some(OwnedValue::Object(map)) => {
+                            let next_node = map.get(name.as_str());
+                            copy_prefix.push(OwnedValue::string(name.clone()));
+                            doc_steps.push(component.clone());
+                            next.push((copy_prefix, next_node, doc_steps));
+                        }
+                        _ => {
+                            copy_prefix.push(OwnedValue::string(name.clone()));
+                            doc_steps.push(component.clone());
+                            next.push((copy_prefix, None, doc_steps));
+                        }
+                    },
+                    Expr::Index { idx, key } => match copy_node {
+                        Some(OwnedValue::Array(items)) if key.is_none() => {
+                            let at = array_slot(items.len(), *idx);
+                            if let Some(slots) = state.track.shifted_slots(&copy_prefix) {
+                                let Some(at) = at else {
+                                    continue;
+                                };
+                                let Some(Some(orig)) = slots.get(at) else {
+                                    continue;
+                                };
+                                let Ok(at_i64) = i64::try_from(at) else {
+                                    continue;
+                                };
+                                copy_prefix.push(OwnedValue::Int(at_i64));
+                                doc_steps.push(wrap(Expr::Index {
+                                    idx: *orig,
+                                    key: None,
+                                }));
+                                next.push((copy_prefix, items.get(at), doc_steps));
+                            } else {
+                                let step_idx =
+                                    at.and_then(|u| i64::try_from(u).ok()).unwrap_or(*idx);
+                                copy_prefix.push(OwnedValue::Int(step_idx));
+                                doc_steps.push(component.clone());
+                                next.push((copy_prefix, at.and_then(|u| items.get(u)), doc_steps));
+                            }
+                        }
+                        Some(OwnedValue::Object(map)) => {
+                            let key_val = index_component_value(*idx, key.as_ref());
+                            if let Some(text) = yq_scalar_text::<S>(&key_val) {
+                                let next_node = map.get(text.as_ref());
+                                copy_prefix.push(OwnedValue::string(text.into_owned()));
+                                doc_steps.push(component.clone());
+                                next.push((copy_prefix, next_node, doc_steps));
+                            } else if !state.track.has_changes_under(&copy_prefix) {
+                                doc_steps.extend_from_slice(&components[comp_idx..]);
+                                translated.push(rebuild_slice_steps(doc_steps));
+                            }
+                        }
+                        _ if key.is_none() => {
+                            if state.track.shifted_slots(&copy_prefix).is_some() {
+                                continue;
+                            }
+                            copy_prefix.push(OwnedValue::Int(*idx));
+                            doc_steps.push(component.clone());
+                            next.push((copy_prefix, None, doc_steps));
+                        }
+                        _ => {
+                            if !state.track.has_changes_under(&copy_prefix) {
+                                doc_steps.extend_from_slice(&components[comp_idx..]);
+                                translated.push(rebuild_slice_steps(doc_steps));
+                            }
+                        }
+                    },
+                    Expr::Iterate => {
+                        if !state.track.has_changes_under(&copy_prefix) {
+                            doc_steps.extend_from_slice(&components[comp_idx..]);
+                            translated.push(rebuild_slice_steps(doc_steps));
+                            continue;
+                        }
+                        match copy_node {
+                            Some(OwnedValue::Array(items)) => {
+                                let shifted = state.track.shifted_slots(&copy_prefix);
+                                for (i, item) in items.iter().enumerate() {
+                                    let Ok(i_i64) = i64::try_from(i) else {
+                                        break;
+                                    };
+                                    let orig = match shifted {
+                                        Some(slots) => match slots.get(i) {
+                                            Some(Some(orig)) => *orig,
+                                            _ => continue,
+                                        },
+                                        None => i_i64,
+                                    };
+                                    let mut p = vec_with_capacity(copy_prefix.len() + 1);
+                                    p.extend_from_slice(&copy_prefix);
+                                    p.push(OwnedValue::Int(i_i64));
+                                    if state.track.is_rebuilt(&p) {
+                                        continue;
+                                    }
+                                    let mut d = vec_with_capacity(doc_steps.len() + 1);
+                                    d.extend_from_slice(&doc_steps);
+                                    d.push(wrap(Expr::Index {
+                                        idx: orig,
+                                        key: None,
+                                    }));
+                                    next.push((p, Some(item), d));
+                                }
+                            }
+                            Some(OwnedValue::Object(map)) => {
+                                for (k, item) in map {
+                                    let mut p = vec_with_capacity(copy_prefix.len() + 1);
+                                    p.extend_from_slice(&copy_prefix);
+                                    p.push(OwnedValue::string(k.to_owned()));
+                                    if state.track.is_rebuilt(&p) {
+                                        continue;
+                                    }
+                                    let mut d = vec_with_capacity(doc_steps.len() + 1);
+                                    d.extend_from_slice(&doc_steps);
+                                    d.push(wrap(Expr::Field(k.to_owned())));
+                                    next.push((p, Some(item), d));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {
+                        if !state.track.has_changes_under(&copy_prefix) {
+                            doc_steps.extend_from_slice(&components[comp_idx..]);
+                            translated.push(rebuild_slice_steps(doc_steps));
+                        }
+                    }
+                }
+            }
+            active = next;
+            if active.is_empty() {
+                break;
+            }
+        }
+        for (copy_prefix, _, doc_steps) in active {
+            if !state.track.is_rebuilt(&copy_prefix) {
+                translated.push(rebuild_slice_steps(doc_steps));
+            }
+        }
+    }
+    match translated.len() {
+        0 => None,
+        1 => translated.into_iter().next(),
+        _ => Some(Expr::Comma(translated)),
+    }
+}
+
+/// Collects concrete copy-space paths from `inner_path` whose write or delete stays in the slice
+/// copy rather than reaching an anchor or merged member in `doc` (#8139).
+#[inline(never)]
+fn collect_copy_local_paths<S: EvalSemantics>(
+    slice_steps: &[Expr],
+    inner_path: &Expr,
+    state: &SliceCopyState,
+    doc: &OwnedValue,
+) -> Vec<Vec<OwnedValue>> {
+    let mut out = Vec::new();
+    for path in resolve_slice_copy_paths::<S>(inner_path, &state.val) {
+        let reaches = owned_steps_to_expr(&path)
+            .and_then(|expr| translate_inner_path_for_doc::<S>(&expr, state))
+            .is_some_and(|doc_inner| {
+                let full = prepend_slice_path(slice_steps, &doc_inner);
+                slice_path_reaches_doc(&full, doc)
+            });
+        if !reaches && !out.iter().any(|p| slice_paths_equal(p, &path)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Applies copy-local deletions to `state.track` in descending index order (#8139).
+fn apply_copy_local_dels(
+    mut paths: Vec<Vec<OwnedValue>>,
+    pre_val: &OwnedValue,
+    track: &mut SliceCopyTrack,
+) {
+    paths.sort_by(|a, b| {
+        let idx_of = |p: &[OwnedValue]| match p.last() {
+            Some(OwnedValue::Int(i)) => *i,
+            _ => i64::MIN,
+        };
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| idx_of(b).cmp(&idx_of(a)))
+    });
+    for path in paths {
+        track.record_copy_del(&path, pre_val);
+    }
+}
+
+/// Refreshes untouched live nodes in `state.val` after `eval_doc_write` mutated `doc` (#8139).
+///
+/// Only positions where `doc` changed between `pre_doc` and `post_doc` (and that were not rebuilt
+/// in the slice copy) are updated, preserving copy-local edits on plain siblings while keeping
+/// duplicate aliases inside the slice in sync.
+#[inline(never)]
+fn refresh_live_slice_copy(
+    pre_doc: Option<&OwnedValue>,
+    post_doc: &OwnedValue,
+    state: &mut SliceCopyState,
+) {
+    let mut prefix = Vec::new();
+    refresh_live_slice_copy_at(pre_doc, post_doc, &mut state.val, &mut prefix, &state.track);
+}
+
+fn refresh_live_slice_copy_at(
+    pre_doc: Option<&OwnedValue>,
+    post_doc: &OwnedValue,
+    copy: &mut OwnedValue,
+    prefix: &mut Vec<OwnedValue>,
+    track: &SliceCopyTrack,
+) {
+    if track.is_rebuilt(prefix) || pre_doc == Some(post_doc) {
+        return;
+    }
+    match (pre_doc, post_doc, copy) {
+        (
+            Some(OwnedValue::Array(pre_arr)),
+            OwnedValue::Array(post_arr),
+            OwnedValue::Array(copy_arr),
+        ) => {
+            if let Some(slots) = track.shifted_slots(prefix) {
+                let mut copy_elems = copy_arr.make_vec();
+                for (copy_i, slot) in slots.iter().enumerate() {
+                    let Some(orig_i) = slot.and_then(|n| usize::try_from(n).ok()) else {
+                        continue;
+                    };
+                    let (Some(post_elem), Some(copy_elem)) =
+                        (post_arr.get(orig_i), copy_elems.get_mut(copy_i))
+                    else {
+                        continue;
+                    };
+                    if let Ok(copy_i_i64) = i64::try_from(copy_i) {
+                        prefix.push(OwnedValue::Int(copy_i_i64));
+                        refresh_live_slice_copy_at(
+                            pre_arr.get(orig_i),
+                            post_elem,
+                            copy_elem,
+                            prefix,
+                            track,
+                        );
+                        prefix.pop();
+                    }
+                }
+            } else {
+                let mut copy_elems = copy_arr.make_vec();
+                let count = copy_elems.len().min(post_arr.len());
+                for i in 0..count {
+                    if let Ok(i_i64) = i64::try_from(i) {
+                        prefix.push(OwnedValue::Int(i_i64));
+                        refresh_live_slice_copy_at(
+                            pre_arr.get(i),
+                            &post_arr[i],
+                            &mut copy_elems[i],
+                            prefix,
+                            track,
+                        );
+                        prefix.pop();
+                    }
+                }
+            }
+        }
+        (
+            Some(OwnedValue::Object(pre_map)),
+            OwnedValue::Object(post_map),
+            OwnedValue::Object(copy_map),
+        ) => {
+            for (k, post_v) in post_map {
+                if pre_map.get(k) == Some(post_v) {
+                    continue;
+                }
+                prefix.push(OwnedValue::string(k.to_owned()));
+                if !track.is_rebuilt(prefix) {
+                    if let Some(copy_v) = copy_map.get_mut(k) {
+                        refresh_live_slice_copy_at(pre_map.get(k), post_v, copy_v, prefix, track);
+                    } else {
+                        copy_map.insert(k.to_owned(), post_v.clone());
+                    }
+                }
+                prefix.pop();
+            }
+            let mut removed = Vec::new();
+            for (k, _) in pre_map {
+                if post_map.get(k).is_none() {
+                    removed.push(k.to_owned());
+                }
+            }
+            for k in removed {
+                prefix.push(OwnedValue::string(k.clone()));
+                if !track.is_rebuilt(prefix) {
+                    copy_map.shift_remove(k.as_str());
+                }
+                prefix.pop();
+            }
+        }
+        (_, post_val, copy_val) => {
+            *copy_val = post_val.clone();
+        }
+    }
 }
 
 /// Evaluates an assignment RHS against the slice target's `copy_val` and lowers its last yq output
@@ -57831,7 +58751,7 @@ fn eval_slice_rhs_literal<S: EvalSemantics>(
     let (values, escape) = eval_owned_multi_keep_partial::<S>(rhs, copy_val);
     if let Some(esc) = escape {
         return match esc {
-            EvalEscape::Error(_) if optional => Ok(None),
+            EvalEscape::Error(ref e) if suppresses(e, optional) => Ok(None),
             other => Err(other),
         };
     }
@@ -57851,7 +58771,7 @@ fn eval_doc_write<S: EvalSemantics>(
             }
             Ok(())
         }
-        Err(EvalEscape::Error(_)) if optional => Ok(()),
+        Err(EvalEscape::Error(ref e)) if suppresses(e, optional) => Ok(()),
         Err(esc) => Err(esc),
     }
 }
@@ -57870,53 +58790,75 @@ fn eval_copy_step<S: EvalSemantics>(
             Ok(true)
         }
         Ok(None) => Ok(false),
-        Err(EvalEscape::Error(_)) if optional => Ok(false),
+        Err(EvalEscape::Error(ref e)) if suppresses(e, optional) => Ok(false),
         Err(esc) => Err(esc),
     }
 }
 
-/// Runs one stage of a slice-targeted update body (`P |= F`), forwarding writes that step past
-/// `slice_steps` through an alias or merged member onto `doc` while discarding copy-only writes
-/// (#8139).
+/// Runs one stage of a slice-targeted update body (`P |= F`) (#8139).
+///
+/// Forwards writes that step past `slice_steps` through an alias or merged member onto `doc`
+/// while keeping copy-local edits detached.
 #[inline(never)]
 fn apply_slice_body_stage<S: EvalSemantics>(
     doc: &mut OwnedValue,
     slice_steps: &[Expr],
-    copy_val: &mut OwnedValue,
+    state: &mut SliceCopyState,
     expr: &Expr,
-    detached: &mut bool,
     optional: bool,
 ) -> Result<bool, EvalEscape> {
     match expr {
-        Expr::Paren(inner) => {
-            apply_slice_body_stage::<S>(doc, slice_steps, copy_val, inner, detached, optional)
-        }
-        Expr::Optional(inner) => {
-            apply_slice_body_stage::<S>(doc, slice_steps, copy_val, inner, detached, true)
-        }
+        Expr::Paren(inner) => apply_slice_body_stage::<S>(doc, slice_steps, state, inner, optional),
+        Expr::Optional(inner) => apply_slice_body_stage::<S>(doc, slice_steps, state, inner, true),
         Expr::Identity => Ok(true),
         Expr::Builtin(Builtin::Empty) => Ok(false),
         Expr::Builtin(Builtin::Select(cond)) => {
             let _iso = alias_identity::isolate_subexpr::<S>();
-            let (values, escape) = eval_owned_multi_keep_partial::<S>(cond, copy_val);
+            let (values, escape) = eval_owned_multi_keep_partial::<S>(cond, &state.val);
             if let Some(esc) = escape {
                 return match esc {
-                    EvalEscape::Error(_) if optional => Ok(false),
+                    EvalEscape::Error(ref e) if suppresses(e, optional) => Ok(false),
                     other => Err(other),
                 };
             }
             Ok(values.iter().any(OwnedValue::is_truthy))
         }
-        Expr::Pipe(stages) => {
-            for stage in stages {
-                if !apply_slice_body_stage::<S>(
+        Expr::Comma(branches) => {
+            let mut base = state.clone();
+            let mut first_kept: Option<SliceCopyState> = None;
+            for branch in branches {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let mut branch_state = base.clone();
+                if apply_slice_body_stage::<S>(
                     doc,
                     slice_steps,
-                    copy_val,
-                    stage,
-                    detached,
+                    &mut branch_state,
+                    branch,
                     optional,
-                )? {
+                )? && first_kept.is_none()
+                {
+                    first_kept = Some(branch_state);
+                }
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, &mut base);
+                        if let Some(kept) = first_kept.as_mut() {
+                            refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, kept);
+                        }
+                    }
+                }
+            }
+            match first_kept {
+                Some(kept) => {
+                    *state = kept;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        }
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if !apply_slice_body_stage::<S>(doc, slice_steps, state, stage, optional)? {
                     return Ok(false);
                 }
             }
@@ -57926,134 +58868,256 @@ fn apply_slice_body_stage<S: EvalSemantics>(
             path: inner_path,
             value: rhs,
         } => {
-            if *detached || is_root_path(inner_path) {
-                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+            if state.track.detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
                 if is_root_path(inner_path) {
-                    *detached = true;
+                    state.track.detached = true;
                 }
                 return Ok(kept);
             }
-            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, &state.val, optional)? else {
                 return Ok(true);
             };
-            let full_path = prepend_slice_path(slice_steps, inner_path);
-            let full_write = Expr::Assign {
-                path: Box::new(full_path),
-                value: Box::new(rhs_lit.clone()),
+            let copy_local = collect_copy_local_paths::<S>(slice_steps, inner_path, state, doc);
+            let doc_inner = translate_inner_path_for_doc::<S>(inner_path, state);
+            let pre_doc = if let Some(doc_inner) = &doc_inner {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let full_path = prepend_slice_path(slice_steps, doc_inner);
+                let full_write = Expr::Assign {
+                    path: Box::new(full_path),
+                    value: Box::new(rhs_lit.clone()),
+                };
+                eval_doc_write::<S>(doc, &full_write, optional)?;
+                pre_doc
+            } else {
+                None
             };
-            eval_doc_write::<S>(doc, &full_write, optional)?;
             let copy_write = Expr::Assign {
                 path: inner_path.clone(),
                 value: Box::new(rhs_lit),
             };
-            eval_copy_step::<S>(copy_val, &copy_write, optional)
+            let kept = eval_copy_step::<S>(&mut state.val, &copy_write, optional)?;
+            for path in copy_local {
+                state.track.mark_rebuilt(path);
+            }
+            if doc_inner.is_some() {
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, state);
+                    }
+                }
+            }
+            Ok(kept)
         }
         Expr::CompoundAssign {
             op,
             path: inner_path,
             value: rhs,
         } => {
-            if *detached || is_root_path(inner_path) {
-                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+            if state.track.detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
                 if is_root_path(inner_path) {
-                    *detached = true;
+                    state.track.detached = true;
                 }
                 return Ok(kept);
             }
-            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, &state.val, optional)? else {
                 return Ok(true);
             };
-            let full_path = prepend_slice_path(slice_steps, inner_path);
-            let full_write = Expr::CompoundAssign {
-                op: *op,
-                path: Box::new(full_path),
-                value: Box::new(rhs_lit.clone()),
+            let pre_copy_val = state.val.clone();
+            let copy_local = collect_copy_local_paths::<S>(slice_steps, inner_path, state, doc);
+            let doc_inner = translate_inner_path_for_doc::<S>(inner_path, state);
+            let pre_doc = if let Some(doc_inner) = &doc_inner {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let full_path = prepend_slice_path(slice_steps, doc_inner);
+                let full_write = Expr::CompoundAssign {
+                    op: *op,
+                    path: Box::new(full_path),
+                    value: Box::new(rhs_lit.clone()),
+                };
+                eval_doc_write::<S>(doc, &full_write, optional)?;
+                pre_doc
+            } else {
+                None
             };
-            eval_doc_write::<S>(doc, &full_write, optional)?;
             let copy_write = Expr::CompoundAssign {
                 op: *op,
                 path: inner_path.clone(),
                 value: Box::new(rhs_lit),
             };
-            eval_copy_step::<S>(copy_val, &copy_write, optional)
+            let kept = eval_copy_step::<S>(&mut state.val, &copy_write, optional)?;
+            for path in copy_local {
+                let keeps_alias = *op == AssignOp::Add
+                    && matches!(
+                        get_value_at_path(&pre_copy_val, &path),
+                        Some(OwnedValue::Object(_) | OwnedValue::Array(_))
+                    );
+                if !keeps_alias {
+                    state.track.mark_rebuilt(path);
+                }
+            }
+            if doc_inner.is_some() {
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, state);
+                    }
+                }
+            }
+            Ok(kept)
         }
         Expr::AlternativeAssign {
             path: inner_path,
             value: rhs,
         } => {
-            if *detached || is_root_path(inner_path) {
-                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+            if state.track.detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
                 if is_root_path(inner_path) {
-                    *detached = true;
+                    state.track.detached = true;
                 }
                 return Ok(kept);
             }
-            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, &state.val, optional)? else {
                 return Ok(true);
             };
-            let full_path = prepend_slice_path(slice_steps, inner_path);
-            let full_write = Expr::AlternativeAssign {
-                path: Box::new(full_path),
-                value: Box::new(rhs_lit.clone()),
+            let copy_local = collect_copy_local_paths::<S>(slice_steps, inner_path, state, doc);
+            let doc_inner = translate_inner_path_for_doc::<S>(inner_path, state);
+            let pre_doc = if let Some(doc_inner) = &doc_inner {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let full_path = prepend_slice_path(slice_steps, doc_inner);
+                let full_write = Expr::AlternativeAssign {
+                    path: Box::new(full_path),
+                    value: Box::new(rhs_lit.clone()),
+                };
+                eval_doc_write::<S>(doc, &full_write, optional)?;
+                pre_doc
+            } else {
+                None
             };
-            eval_doc_write::<S>(doc, &full_write, optional)?;
             let copy_write = Expr::AlternativeAssign {
                 path: inner_path.clone(),
                 value: Box::new(rhs_lit),
             };
-            eval_copy_step::<S>(copy_val, &copy_write, optional)
+            let kept = eval_copy_step::<S>(&mut state.val, &copy_write, optional)?;
+            for path in copy_local {
+                state.track.mark_rebuilt(path);
+            }
+            if doc_inner.is_some() {
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, state);
+                    }
+                }
+            }
+            Ok(kept)
         }
         Expr::Update {
             path: inner_path,
             filter: inner_filter,
         } if yq_slice_target_is_root(inner_path) => {
-            if !apply_slice_body_stage::<S>(
-                doc,
-                slice_steps,
-                copy_val,
-                inner_path,
-                detached,
-                optional,
-            )? {
+            if !apply_slice_body_stage::<S>(doc, slice_steps, state, inner_path, optional)? {
                 return Ok(true);
             }
-            let _ = apply_slice_body_stage::<S>(
-                doc,
-                slice_steps,
-                copy_val,
-                inner_filter,
-                detached,
-                optional,
-            )?;
+            let _ = apply_slice_body_stage::<S>(doc, slice_steps, state, inner_filter, optional)?;
             Ok(true)
         }
         Expr::Update {
             path: inner_path,
             filter: inner_filter,
         } => {
-            if *detached {
-                return eval_copy_step::<S>(copy_val, expr, optional);
+            if state.track.detached {
+                return eval_copy_step::<S>(&mut state.val, expr, optional);
             }
-            let full_path = prepend_slice_path(slice_steps, inner_path);
-            let full_write = Expr::Update {
-                path: Box::new(full_path),
-                filter: inner_filter.clone(),
+            let pre_copy_val = state.val.clone();
+            let below = writes_only_below_target(inner_filter);
+            let mut copy_local_rebuilt = Vec::new();
+            let mut copy_local_dels = Vec::new();
+            if !below {
+                copy_local_rebuilt =
+                    collect_copy_local_paths::<S>(slice_steps, inner_path, state, doc);
+            } else {
+                let mut composed_writes = Vec::new();
+                collect_below_target_rebuilt_paths(inner_filter, inner_path, &mut composed_writes);
+                for path in &composed_writes {
+                    copy_local_rebuilt.extend(collect_copy_local_paths::<S>(
+                        slice_steps,
+                        path,
+                        state,
+                        doc,
+                    ));
+                }
+                let mut composed_dels = Vec::new();
+                collect_below_target_del_paths(inner_filter, inner_path, &mut composed_dels);
+                for path in &composed_dels {
+                    copy_local_dels.extend(collect_copy_local_paths::<S>(
+                        slice_steps,
+                        path,
+                        state,
+                        doc,
+                    ));
+                }
+            }
+            let doc_inner = translate_inner_path_for_doc::<S>(inner_path, state);
+            let pre_doc = if let Some(doc_inner) = &doc_inner {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let full_path = prepend_slice_path(slice_steps, doc_inner);
+                let full_write = Expr::Update {
+                    path: Box::new(full_path),
+                    filter: inner_filter.clone(),
+                };
+                eval_doc_write::<S>(doc, &full_write, optional)?;
+                pre_doc
+            } else {
+                None
             };
-            eval_doc_write::<S>(doc, &full_write, optional)?;
-            eval_copy_step::<S>(copy_val, expr, optional)
+            let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
+            for path in copy_local_rebuilt {
+                state.track.mark_rebuilt(path);
+            }
+            if !copy_local_dels.is_empty() {
+                apply_copy_local_dels(copy_local_dels, &pre_copy_val, &mut state.track);
+            }
+            if doc_inner.is_some() {
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, state);
+                    }
+                }
+            }
+            Ok(kept)
         }
         Expr::Builtin(Builtin::Del(inner_path)) => {
-            if *detached || is_root_path(inner_path) {
-                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+            if state.track.detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
                 if is_root_path(inner_path) {
-                    *detached = true;
+                    state.track.detached = true;
                 }
                 return Ok(kept);
             }
-            let full_path = prepend_slice_path(slice_steps, inner_path);
-            let full_del = Expr::Builtin(Builtin::Del(Box::new(full_path)));
-            eval_doc_write::<S>(doc, &full_del, optional)?;
-            eval_copy_step::<S>(copy_val, expr, optional)
+            let pre_copy_val = state.val.clone();
+            let copy_local_dels =
+                collect_copy_local_paths::<S>(slice_steps, inner_path, state, doc);
+            let doc_inner = translate_inner_path_for_doc::<S>(inner_path, state);
+            let pre_doc = if let Some(doc_inner) = &doc_inner {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let full_path = prepend_slice_path(slice_steps, doc_inner);
+                let full_del = Expr::Builtin(Builtin::Del(Box::new(full_path)));
+                eval_doc_write::<S>(doc, &full_del, optional)?;
+                pre_doc
+            } else {
+                None
+            };
+            let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
+            if !copy_local_dels.is_empty() {
+                apply_copy_local_dels(copy_local_dels, &pre_copy_val, &mut state.track);
+            }
+            if doc_inner.is_some() {
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, state);
+                    }
+                }
+            }
+            Ok(kept)
         }
         Expr::MetaAssign {
             target,
@@ -58061,40 +59125,55 @@ fn apply_slice_body_stage<S: EvalSemantics>(
             value: rhs,
             is_update,
         } => {
-            if *detached {
-                return eval_copy_step::<S>(copy_val, expr, optional);
+            if state.track.detached {
+                return eval_copy_step::<S>(&mut state.val, expr, optional);
             }
             let Some(inner_prefix) = target.key_node_prefix() else {
-                return eval_copy_step::<S>(copy_val, expr, optional);
+                return eval_copy_step::<S>(&mut state.val, expr, optional);
             };
             let rhs_expr = if *is_update {
                 (**rhs).clone()
             } else {
-                let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+                let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, &state.val, optional)? else {
                     return Ok(true);
                 };
                 rhs_lit
             };
-            let full_prefix = prepend_slice_path(slice_steps, &inner_prefix);
-            let full_target = Expr::Pipe(vec![full_prefix, Expr::Builtin(Builtin::Key)].into());
-            let full_meta = Expr::MetaAssign {
-                target: Box::new(full_target),
-                slot: MetaSlot::KeyName,
-                value: Box::new(rhs_expr.clone()),
-                is_update: *is_update,
+            let doc_prefix = translate_inner_path_for_doc::<S>(&inner_prefix, state);
+            let pre_doc = if let Some(doc_prefix) = &doc_prefix {
+                let pre_doc = eval_slice_target_value::<S>(doc, slice_steps)?;
+                let full_prefix = prepend_slice_path(slice_steps, doc_prefix);
+                let full_target = Expr::Pipe(vec![full_prefix, Expr::Builtin(Builtin::Key)].into());
+                let full_meta = Expr::MetaAssign {
+                    target: Box::new(full_target),
+                    slot: MetaSlot::KeyName,
+                    value: Box::new(rhs_expr.clone()),
+                    is_update: *is_update,
+                };
+                eval_doc_write::<S>(doc, &full_meta, optional)?;
+                pre_doc
+            } else {
+                None
             };
-            eval_doc_write::<S>(doc, &full_meta, optional)?;
             let copy_meta = Expr::MetaAssign {
                 target: target.clone(),
                 slot: MetaSlot::KeyName,
                 value: Box::new(rhs_expr),
                 is_update: *is_update,
             };
-            eval_copy_step::<S>(copy_val, &copy_meta, optional)
+            let kept = eval_copy_step::<S>(&mut state.val, &copy_meta, optional)?;
+            if doc_prefix.is_some() {
+                if let Some(post_doc) = eval_slice_target_value::<S>(doc, slice_steps)? {
+                    if pre_doc.as_ref() != Some(&post_doc) {
+                        refresh_live_slice_copy(pre_doc.as_ref(), &post_doc, state);
+                    }
+                }
+            }
+            Ok(kept)
         }
         _ => {
-            let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
-            *detached = true;
+            let kept = eval_copy_step::<S>(&mut state.val, expr, optional)?;
+            state.track.detached = true;
             Ok(kept)
         }
     }
@@ -58111,16 +59190,12 @@ fn eval_yq_slice_update_body<S: EvalSemantics>(
     let Some(targets) = resolve_slice_update_targets::<S>(doc, path)? else {
         return Ok(None);
     };
-    for (slice_steps, mut copy_val) in targets {
-        let mut detached = false;
-        let _ = apply_slice_body_stage::<S>(
-            doc,
-            &slice_steps,
-            &mut copy_val,
-            filter_expr,
-            &mut detached,
-            false,
-        )?;
+    for slice_steps in targets {
+        let Some(copy_val) = eval_slice_target_value::<S>(doc, &slice_steps)? else {
+            continue;
+        };
+        let mut state = SliceCopyState::new(copy_val);
+        let _ = apply_slice_body_stage::<S>(doc, &slice_steps, &mut state, filter_expr, false)?;
     }
     Ok(Some(UpdateStep::Wrote))
 }
@@ -130453,14 +131528,31 @@ fn yq_del_vivify_doc_null_to_object(doc: &mut OwnedValue, path: &[YqDelPathStep]
     });
 }
 
+fn yq_del_steps_to_owned(steps: &[YqDelPathStep]) -> Option<Vec<OwnedValue>> {
+    steps
+        .iter()
+        .map(|step| match step {
+            YqDelPathStep::Field(name) | YqDelPathStep::ObjectIntKey(name) => {
+                Some(OwnedValue::string(name.clone()))
+            }
+            YqDelPathStep::Index(slot) => i64::try_from(*slot).ok().map(OwnedValue::Int),
+        })
+        .collect()
+}
+
 /// When `alias_identity::active()`, checks whether a concrete path reached through a sliced
-/// sequence has crossed an alias or landed on/below a merged member (#8139). Returns the
-/// redirected anchor path only when `alias_identity::redirect_paths` actually rewrote `origin`.
+/// sequence has crossed an alias or landed on/below a merged member (#8139).
+///
+/// Returns the redirected anchor path only when `origin` has not been rebound by an earlier
+/// value-replacing write and `alias_identity::redirect_paths` actually rewrote `origin`.
 fn yq_del_upgrade_slice_origin(
     doc: &OwnedValue,
     origin: &[YqDelPathStep],
 ) -> Option<Vec<YqDelPathStep>> {
     if !alias_identity::active() || origin.is_empty() {
+        return None;
+    }
+    if yq_del_steps_to_owned(origin).is_some_and(|p| alias_identity::is_rebuilt_path(&p)) {
         return None;
     }
     let expr = yq_del_steps_to_expr(origin);
@@ -130498,15 +131590,7 @@ fn yq_del_slice_provenance(
             value_override: None,
             ..
         } => {
-            let prefix: Vec<OwnedValue> = path
-                .iter()
-                .map(|step| match step {
-                    YqDelPathStep::Field(k) | YqDelPathStep::ObjectIntKey(k) => {
-                        Some(OwnedValue::string(k.clone()))
-                    }
-                    YqDelPathStep::Index(i) => i64::try_from(*i).ok().map(OwnedValue::Int),
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let prefix = yq_del_steps_to_owned(path)?;
             if !alias_identity::can_collapse_slice_at(&prefix, doc) {
                 return None;
             }
@@ -131601,6 +132685,13 @@ fn yq_del_upgrade_detached_container(node: YqDelNode, doc: &OwnedValue) -> YqDel
             slice_origin: Some(origin),
             parent,
         } if alias_identity::active() => {
+            if yq_del_steps_to_owned(&origin).is_some_and(|p| alias_identity::is_rebuilt_path(&p)) {
+                return YqDelNode::Detached {
+                    value,
+                    slice_origin: Some(origin),
+                    parent,
+                };
+            }
             if let Some(anchor) = yq_del_redirect_container_path(doc, &origin) {
                 if yq_del_steps_to_expr(&anchor) != yq_del_steps_to_expr(&origin) {
                     return YqDelNode::Live {
