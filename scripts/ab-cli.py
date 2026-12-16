@@ -40,16 +40,17 @@ import hashlib
 import os
 import re
 import shlex
-import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 
+# Run as a script, `scripts/` is already first on the path; a test loading this file by path is not.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ab_stage import stage_binaries  # noqa: E402
+
 SPAWN_FLOOR_BYTES = 1_000_000  # rule 2: startup is ~4-6 ms, the whole runtime below this
-# The names the multi-call binary dispatches on (`succinctly install-aliases`).
-ALIASES = ("sjq", "syq", "sjq-locate", "syq-locate", "jq", "yq")
 
 
 def parse_args(argv=None):
@@ -344,29 +345,6 @@ def measure(args, query, path):
             after.append(time_once(args.after, args, query, path))
             before.append(time_once(args.before, args, query, path))
     return before, after
-
-
-def stage_binaries(sources, work):
-    """Copy each side's binary into `work`, both at the same moment, and return the copies.
-
-    How long ago a binary's file was written moves its startup time (#7389), so neither
-    side may run from the file the caller named. The directory names are one letter each
-    and both copies are named `succinctly`, so that the two `argv[0]`s have one length;
-    a side named for a multi-call alias keeps its name, which the binary dispatches on."""
-    copies = []
-    for side, source in zip("ab", sources):
-        # A bare command name is the one on PATH, as it was when the file itself was run.
-        found = source if os.path.dirname(source) else shutil.which(source)
-        name = os.path.basename(source)
-        directory = os.path.join(work, side)
-        os.mkdir(directory)
-        copy = os.path.join(directory, name if name in ALIASES else "succinctly")
-        try:
-            shutil.copy2(found or source, copy)
-        except OSError as e:
-            sys.exit(f"cannot copy {source} to time it: {e}")
-        copies.append(copy)
-    return copies
 
 
 def main(argv=None):

@@ -945,8 +945,14 @@ startup-scale A/B in #7384 read -4.6% where the same pair read -2.9% from fresh 
 harness therefore copies `--before` and `--after` into one temporary directory and times only
 those copies, both named `succinctly` so that their `argv[0]`s have one length (a side named
 for a multi-call alias keeps its name). `TMPDIR` chooses the directory, which must allow
-execution. A probe that times binaries itself has to
-do the same.
+execution. `scripts/rss-ab.py` and `scripts/perf-ab.py` stage their sides the same way
+(`scripts/ab_stage.py`, #8995), and a probe that times binaries itself has to do the same.
+
+Peak RSS moves with file age too. On terminus, the same bytes from a file `strip` had written
+2.7 hours earlier and from a copy made just before the run (41 interleaved reps, median RSS):
+`jq -n 1` 7,612 kB against 5,908 kB, an 8 MB `jq -c .` 25,464 against 23,560 kB, an 8 MB
+`jq -c '.[0]'` 19,548 against 17,304 kB. A second fresh copy read the same as the first
+(5,908, 23,536 and 17,248 kB), so the gap is the file, not the run.
 
 **When the cost is memory, time peak RSS too.** `scripts/rss-ab.py` applies the same
 interleave, exit-code and identity gates, and reports min-of-N wall *and* peak RSS for a

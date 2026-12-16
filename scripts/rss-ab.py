@@ -4,6 +4,8 @@
 Per docs/guides/benchmarking.md: binaries alternate within each repetition, a non-zero exit
 or an unreadable RSS skips the row, a row whose outputs differ prints no numbers, and min-of-N
 is reported.
+Every side is copied afresh at the start of the run and only the copies are run (ab_stage.py,
+#7389): the age of a binary's file moves its startup time. `TMPDIR` chooses where they go.
 RSS via /usr/bin/time (-l on macOS, -v on Linux). `scripts/ab-cli.py` times wall-clock only;
 this one exists for changes whose cost is peak memory -- a value-layout change first of all.
 
@@ -16,7 +18,10 @@ name the file each row reads, so any directory holding those files works:
 
 Written for #3182, committed with #3191, which added the per-element `as` bind rows: the one
 shape where #3191's bind-time promotion allocates once per element."""
-import argparse, os, platform, re, subprocess, sys, time, statistics
+import argparse, os, platform, re, subprocess, sys, tempfile, time, statistics
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ab_stage import stage_binaries  # noqa: E402
 
 ROWS = [
   # label, file, tool, query, extra
@@ -79,6 +84,12 @@ def main():
     a = ap.parse_args()
     bins = [("base", a.base), ("head", a.head)] + ([("holdout", a.holdout)] if a.holdout else [])
     print(f"machine: {platform.node()} {platform.machine()} reps={a.reps}")
+    with tempfile.TemporaryDirectory(prefix="rss-ab-") as work:
+        copies = stage_binaries([b for _, b in bins], work)
+        print(f"timing fresh copies, made under {work}")
+        time_rows(a, [(n, copy) for (n, _), copy in zip(bins, copies)])
+
+def time_rows(a, bins):
     print("row | base wall ms | head Δ | holdout Δ | base RSS MB | head Δ | holdout Δ")
     for label, f, tool, q, extra in ROWS:
         if a.rows and not any(s in label for s in a.rows.split(",")): continue
