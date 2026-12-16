@@ -11629,14 +11629,19 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         self.text
     }
 
+    // A JSON-sourced document holds no presentation a copy could carry: yq's JSON decoder gives
+    // its nodes no style, so `[.a]`, `.a as $x | [$x]` and `[.y + 0]` print them plain (`2.50`
+    // as `2.5`). Its every node is in a flow collection, which the text test reads as
+    // presentation outright, so it is answered here instead (ADR-0030 P2, #5429).
     #[inline]
     fn may_hold_presentation(&self) -> bool {
-        self.index.may_hold_presentation(self.text, self.bp_pos)
+        !self.index.canonicalize_numbers()
+            && self.index.may_hold_presentation(self.text, self.bp_pos)
     }
 
     #[inline]
     fn document_may_hold_presentation(&self) -> bool {
-        self.index.document_may_hold_presentation(self.text)
+        !self.index.canonicalize_numbers() && self.index.document_may_hold_presentation(self.text)
     }
 
     #[inline]

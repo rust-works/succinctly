@@ -27,9 +27,11 @@
 use super::value::SrcRef;
 use super::{OwnedValue, ScalarKind};
 
-/// Whether two scalars are the same value spelled the same way: `1` is not `1.0`, `"5"` is not
-/// `5`, `~` is not `null`. Stricter than jq's `==`, so that no value takes a node's presentation
-/// for a value the node does not print as (ADR-0030 P2 point 6). A collection is never a scalar.
+/// Whether two scalars are the same value spelled the same way.
+///
+/// `1` is not `1.0` and `"5"` is not `5`. Stricter than jq's `==`, so that no value takes a node's
+/// presentation for a value the node does not print as (ADR-0030 P2 point 6). A collection is
+/// never a scalar.
 ///
 /// The one definition of the check: the printer's backstop on a handle and an arithmetic stage
 /// that hands on its left operand's node both ask it.

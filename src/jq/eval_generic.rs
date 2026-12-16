@@ -42054,21 +42054,10 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
 
 /// The scalar document node `item` stands on, for [`BinaryFanoutRules::keeps_left_node`]; `None`
 /// for a collection (which carries its own handle, ADR-0030 P2 point 5) and for a computed value.
-///
-/// Nor is a node that can hold no presentation: one of a document with none anywhere
-/// ([`DocumentCursor::document_may_hold_presentation`], read once per document and kept on its
-/// index), or one whose own lines hold none ([`DocumentCursor::may_hold_presentation`], the test
-/// a builder's stamp makes, so a node that fails it would print plain anyway). It has nothing to
-/// print, and an owned result is cheaper to collect and print than a node (`[.[] | .n + 0]` over
-/// plain YAML, or YAML with only a header comment).
 #[inline]
 fn scalar_node_of<V: DocumentValue>(item: &GenericItem<V>) -> Option<V::Cursor> {
     match item {
-        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
-            if !c.is_container()
-                && c.document_may_hold_presentation()
-                && c.may_hold_presentation() =>
-        {
+        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) if !c.is_container() => {
             Some(*c)
         }
         _ => None,
@@ -42093,6 +42082,12 @@ fn node_prints_as<C: DocumentCursor>(node: &C, value: &OwnedValue) -> bool {
 /// ([`node_prints_as`]), as yq's result is a copy of the left node; the
 /// owned value otherwise. A result the operator changed keeps no node (ADR-0030 P2 point 10), so
 /// no node lends its presentation to a value it does not hold.
+///
+/// Nor does a node whose own lines can hold no presentation
+/// ([`DocumentCursor::may_hold_presentation`], the test a builder's stamp makes, so such a node
+/// would print plain anyway): an owned result is cheaper to collect and print than a node
+/// (`[.[] | .n + 0]` over plain YAML, or YAML with only a header comment). The node is read only
+/// for a result equal to its operand, so arithmetic that changes its value (`.a + .b`) reads none.
 #[inline]
 fn result_keeping_left_node<V: DocumentValue>(
     left: Option<V::Cursor>,
@@ -42102,6 +42097,7 @@ fn result_keeping_left_node<V: DocumentValue>(
     match left {
         Some(node)
             if crate::jq::presentation_src::same_scalar(&value, left_val)
+                && node.may_hold_presentation()
                 && node_prints_as(&node, left_val) =>
         {
             GenericItem::OneCursor(node)

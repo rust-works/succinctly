@@ -168,3 +168,20 @@ fn test_arithmetic_json_output_is_unchanged_5429() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn test_json_input_keeps_no_presentation_through_arithmetic_5429() -> Result<()> {
+    // yq's JSON decoder gives its nodes no style, so a JSON-sourced node is never handed on.
+    let json = "{\"m\": {\"x\": \"s\", \"y\": 2.50, \"n\": 5}}";
+    for (filter, want) in [
+        (".m.y as $v | [$v + 0]", "- 2.5\n"),
+        (".m.n as $v | [$v + 0]", "- 5\n"),
+        (".m.x as $v | [$v + \"\"]", "- s\n"),
+        ("[.m.x + \"\"]", "- s\n"),
+        (".m as $x | [$x]", "- x: s\n  y: 2.5\n  n: 5\n"),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, json, &["-p", "json", "-o", "yaml"])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "`{filter}`");
+    }
+    Ok(())
+}
