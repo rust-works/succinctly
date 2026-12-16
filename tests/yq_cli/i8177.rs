@@ -226,13 +226,18 @@ fn eval_all_in_place_writes_a_first_file_that_is_not_yaml_text_8177() -> Result<
     Ok(())
 }
 
-/// A first file that may hold a comment, which `--eval-all` would drop (#4380), is left as it was.
+/// A first file that is empty, or may hold a comment `--eval-all` would drop (#4380), is left as it
+/// was.
 #[test]
 fn eval_all_in_place_keeps_a_refused_file_with_a_comment_8177() -> Result<()> {
     for (ext, before) in [
         ("xml", "<!-- a: b: c -->\n<r>1</r>\n"),
         ("toml", "# keep\n[a]\nb = 1\n"),
         ("ini", "; keep\n[s]\nk = v\n"),
+        // An empty one is refused too: yq writes nothing where this would write `null`.
+        ("xml", ""),
+        ("toml", ""),
+        ("ini", ""),
     ] {
         let dir = TempDir::new()?;
         let name = format!("f.{ext}");

@@ -31212,11 +31212,12 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                     // #8177: two first files the walk would refuse, where yq writes the run's
                     // results into them: an empty YAML one, and a transcoded one (TOML, XML, ...,
                     // which reads as `Yaml` here too), whose text is not YAML and holds no complex
-                    // key. A transcoded file with no document, or that may hold a comment
-                    // `--eval-all` would drop (#4380), keeps the walk.
+                    // key. A transcoded file that is empty or has no document, or that may hold a
+                    // comment `--eval-all` would drop (#4380), keeps the walk.
                     let skip_walk = match transcoded_input() {
                         Some(input) => {
-                            !may_hold_comment(input, &original)
+                            !original.is_empty()
+                                && !may_hold_comment(input, &original)
                                 && input_sources
                                     .first()
                                     .is_some_and(|source| source.4 == 0 && !source.0.is_empty())
