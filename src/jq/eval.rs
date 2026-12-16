@@ -9827,6 +9827,14 @@ fn nests_within(value: &OwnedValue, levels: usize) -> bool {
 pub(crate) fn bridge_shared_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
     value: &StandardJson<'_, W>,
 ) -> Option<OwnedValue> {
+    // ADR-0030 P2 (#5429): yq keeps no storage identity across the bridge, only, under the
+    // presentation gate, the handles of a built value (`presentation_bridge`).
+    if !S::REINDEX_BRIDGE_KEEPS_IDENTITY {
+        if !super::presentation_bridge::active() {
+            return None;
+        }
+        return presented_for_value::<S, W>(value);
+    }
     let shared = bridge_source_for_value::<S, W>(value)?;
     // The check is a second, recursive walk of the value, which the shipped route does not make.
     // Past the constant that walk is bounded by the native-stack floor (#5554) and its frames are
@@ -9845,6 +9853,67 @@ pub(crate) fn bridge_shared_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>
         );
     }
     Some(shared)
+}
+
+/// The container at `value`'s node of a bridge document `presentation_bridge` registered, as the
+/// built value it was written from, with that value's presentation handles (ADR-0030 P2, #5429):
+/// its own table, and the node its parent's table names, as its own handle. `None`, and the
+/// caller's fresh decode, for a scalar, a node of any other document, and a container whose
+/// fresh decode is not the source exactly.
+#[cold]
+#[inline(never)]
+fn presented_for_value<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    value: &StandardJson<'_, W>,
+) -> Option<OwnedValue> {
+    let text = match value {
+        StandardJson::Array(elements) => elements.document_text()?,
+        StandardJson::Object(fields) => fields.document_text()?,
+        _ => return None,
+    };
+    let cursor = standard_json_node_cursor(value)?;
+    let (src, shared) =
+        super::presentation_bridge::lookup(text.as_ptr() as usize, cursor.bp_position())?;
+    let shared = shared?;
+    let fresh = to_owned_at_depth::<S, W>(value, None, 0).ok()?;
+    if !super::presentation_bridge::same_tree(&shared, &fresh) {
+        return None;
+    }
+    Some(match src {
+        Some(node) => super::presentation_bridge::with_own_node(shared, node),
+        None => shared,
+    })
+}
+
+/// `fresh`, the value a builder in a bridged evaluation decoded from the node `cursor` stands on,
+/// as the built value it was written from, with the handle that value's table names for the node
+/// (ADR-0030 P2, #5429): a scalar copied into a new container (`to_entries`) keeps its node's
+/// spelling, so the printer's value check finds it that node's copy. `fresh` and no handle without
+/// a registered bridge document, or where the source is not `fresh` exactly.
+fn presented_at<S: EvalSemantics, W: Clone + AsRef<[u64]>>(
+    cursor: &JsonCursor<'_, W>,
+    fresh: OwnedValue,
+) -> (OwnedValue, Option<super::value::SrcRef>) {
+    if S::TAG != EvalTag::Yq || !super::presentation_bridge::active() {
+        return (fresh, None);
+    }
+    presented_at_cold(cursor, fresh)
+}
+
+#[cold]
+#[inline(never)]
+fn presented_at_cold<W: Clone + AsRef<[u64]>>(
+    cursor: &JsonCursor<'_, W>,
+    fresh: OwnedValue,
+) -> (OwnedValue, Option<super::value::SrcRef>) {
+    match super::presentation_bridge::lookup(cursor.text().as_ptr() as usize, cursor.bp_position())
+    {
+        Some((Some(src), Some(source)))
+            if super::presentation_bridge::same_tree(&source, &fresh) =>
+        {
+            (source, Some(src))
+        }
+        _ => (fresh, None),
+    }
 }
 
 /// [`bridge_shared_for_value`] without its debug check that the whole storage is what a fresh walk
@@ -27130,21 +27199,50 @@ fn eval_owned_array_entries_door<S: EvalSemantics>(input: &OwnedValue) -> Option
 /// entry -- a refcount bump for a container, so an entry's `value` is the
 /// very node it came from, as in jq. `None` for anything else, whose
 /// diagnostics stay the evaluator's.
+///
+/// A built value's handles (ADR-0030 P2, #5429) go with its values: an entry whose value was a
+/// copy of a node names that node in its own table ([`entry_with_value_src`]).
 fn owned_to_entries(input: &OwnedValue) -> Option<OwnedValue> {
-    let entry = |key: OwnedValue, value: &OwnedValue| OwnedValue::entry(key, value.clone());
+    let srcs = owned_elem_srcs(input);
+    let entry = |at: usize, key: OwnedValue, value: &OwnedValue| {
+        let entry = OwnedValue::entry(key, value.clone());
+        match srcs {
+            Some(srcs) => entry_with_value_src(entry, srcs[at]),
+            None => entry,
+        }
+    };
     let entries: Vec<OwnedValue> = match input {
         OwnedValue::Object(fields) => fields
             .occurrences()
-            .map(|(key, value)| entry(OwnedValue::String(key.into()), value))
+            .enumerate()
+            .map(|(at, (key, value))| entry(at, OwnedValue::String(key.into()), value))
             .collect(),
         OwnedValue::Array(items) => items
             .iter()
             .enumerate()
-            .map(|(i, value)| entry(OwnedValue::Int(i as i64), value))
+            .map(|(i, value)| entry(i, OwnedValue::Int(i as i64), value))
             .collect(),
         _ => return None,
     };
     Some(OwnedValue::array_from(entries))
+}
+
+/// A built container's per-element (or, for a mapping without a repeated key, per-entry) handles
+/// in its occurrence order (ADR-0030 P2, #5429), when it has a table that covers it.
+fn owned_elem_srcs(input: &OwnedValue) -> Option<&[Option<super::value::SrcRef>]> {
+    match input {
+        OwnedValue::Array(items) => items
+            .source()?
+            .elems
+            .as_deref()
+            .filter(|elems| elems.len() == items.len()),
+        OwnedValue::Object(fields) if !fields.has_shadows() => fields
+            .source()?
+            .elems
+            .as_deref()
+            .filter(|elems| elems.len() == fields.len()),
+        _ => None,
+    }
 }
 
 fn owned_step_shape(expr: &Expr) -> bool {
@@ -39023,7 +39121,9 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Ok(v) => v,
                     Err(e) => return suppress_or_raise(e, optional),
                 };
-                entries.push(OwnedValue::entry(OwnedValue::Int(i as i64), val));
+                let (val, src) = presented_at::<S, _>(&cursor, val);
+                let entry = OwnedValue::entry(OwnedValue::Int(i as i64), val);
+                entries.push(entry_with_value_src(entry, src));
             }
             QueryResult::Owned(OwnedValue::array_from(entries))
         }
@@ -39062,7 +39162,9 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                     Err(e) => return suppress_or_raise(e, optional),
                 };
 
-                entries.push(OwnedValue::entry(OwnedValue::String(key.into()), val));
+                let (val, src) = presented_at::<S, _>(&field.value_cursor, val);
+                let entry = OwnedValue::entry(OwnedValue::String(key.into()), val);
+                entries.push(entry_with_value_src(entry, src));
             }
             QueryResult::Owned(OwnedValue::array_from(entries))
         }
@@ -39077,6 +39179,24 @@ fn builtin_to_entries<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 EvalError::has_no_keys(&to_owned_lossy::<S, _>(&value))
             })
         }
+    }
+}
+
+/// A `to_entries` entry `{key, value}` whose value is a copy of the node `src` names
+/// (ADR-0030 P2, #5429): the entry carries the handle in its table, so the printer gives the value
+/// that node's presentation, as yq's entry (a copy of the node) has it. `src` is `None` outside a
+/// built value read back across the bridge, and the entry is as it was.
+#[inline]
+fn entry_with_value_src(entry: OwnedValue, src: Option<super::value::SrcRef>) -> OwnedValue {
+    match (src, entry) {
+        (Some(src), OwnedValue::Object(map)) if map.len() == 2 => {
+            let table: alloc::rc::Rc<[Option<super::value::SrcRef>]> =
+                alloc::rc::Rc::from([None, Some(src)]);
+            OwnedValue::Object(map.with_source(alloc::rc::Rc::new(
+                super::value::NodeSource::origin(0, 0).with_elems(table),
+            )))
+        }
+        (_, entry) => entry,
     }
 }
 
@@ -39185,7 +39305,13 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
 ) -> Result<ObjectMapOf<OwnedValue>, EvalError> {
     // yq's `from_entries` keeps a repeated key's earlier entry (ADR-0027, #1344); jq's replaces it.
     let mut result = super::eval_generic::ObjectBuilder::new();
+    // ADR-0030 P2 (#5429): the handle each entry's table names for its value, once one does.
+    let mut srcs: Vec<Option<super::value::SrcRef>> = Vec::new();
     for (position, entry) in entries.into_iter().enumerate() {
+        if let Some(src) = entry_value_src(&entry) {
+            srcs.extend(core::iter::repeat(None).take(position - srcs.len()));
+            srcs.push(Some(src));
+        }
         let (key, value) = if S::TAG == EvalTag::Yq {
             yq_entry_key_and_value(&entry, position)?
         } else {
@@ -39199,8 +39325,48 @@ pub(crate) fn entries_to_object<S: EvalSemantics, I: IntoIterator<Item = OwnedVa
             },
         };
         result.push::<S>(k, value);
+        if !srcs.is_empty() && srcs.len() <= position {
+            srcs.push(None);
+        }
     }
-    Ok(result.finish())
+    let object = result.finish();
+    if srcs.is_empty() {
+        return Ok(object);
+    }
+    Ok(object_with_entry_srcs(object, srcs))
+}
+
+/// The handle an entry's table names for its `value` (or `Value`) field (ADR-0030 P2, #5429): the
+/// node `to_entries` copied the value from. `None` for an entry with no table, which is every entry
+/// outside a yq run under the presentation gate.
+#[inline]
+fn entry_value_src(entry: &OwnedValue) -> Option<super::value::SrcRef> {
+    let OwnedValue::Object(map) = entry else {
+        return None;
+    };
+    let srcs = owned_elem_srcs(entry)?;
+    let at = map
+        .keys()
+        .position(|key| key == "value")
+        .or_else(|| map.keys().position(|key| key == "Value"))?;
+    srcs[at]
+}
+
+/// `object`, built by `from_entries` from entries whose values `srcs` names one for one, with
+/// those handles as its table (ADR-0030 P2, #5429). A repeated key folded two entries into one,
+/// so the table would no longer line up: such an object keeps none.
+#[cold]
+#[inline(never)]
+fn object_with_entry_srcs(
+    object: ObjectMapOf<OwnedValue>,
+    srcs: Vec<Option<super::value::SrcRef>>,
+) -> ObjectMapOf<OwnedValue> {
+    if object.has_shadows() || object.len() != srcs.len() {
+        return object;
+    }
+    object.with_source(alloc::rc::Rc::new(
+        super::value::NodeSource::origin(0, 0).with_elems(srcs.into()),
+    ))
 }
 
 /// Builtin: from_entries - [{key:k, value:v}] → {k:v}
