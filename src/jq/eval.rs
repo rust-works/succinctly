@@ -58585,7 +58585,7 @@ fn collect_copy_local_paths<S: EvalSemantics>(
     state: &SliceCopyState,
     doc: &OwnedValue,
 ) -> Vec<Vec<OwnedValue>> {
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<OwnedValue>> = Vec::new();
     for path in resolve_slice_copy_paths::<S>(inner_path, &state.val) {
         let reaches = owned_steps_to_expr(&path)
             .and_then(|expr| translate_inner_path_for_doc::<S>(&expr, state))
