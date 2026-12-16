@@ -24249,9 +24249,21 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             {
                 let input =
                     to_owned_with_comments::<_, YqSemantics>(&cursor.value(), Some(&cursor)).ok();
-                let reshaped = input
-                    .as_ref()
-                    .and_then(|input| reshape_presentation::trace(expr, input));
+                let _trace_alias_guard =
+                    alias_ctx
+                        .as_ref()
+                        .map(|(pristine, groups, merged, merged_mappings)| {
+                            alias_identity::enter(
+                                alias_identity::AliasTable::from_groups(groups.clone())
+                                    .with_merged(merged.clone())
+                                    .with_merged_mappings(merged_mappings.clone())
+                                    .with_pristine(pristine.clone()),
+                            )
+                        });
+                let reshaped = input.as_ref().and_then(|input| {
+                    reshape_presentation::trace_with_aliases(expr, input, alias_groups)
+                });
+                drop(_trace_alias_guard);
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge

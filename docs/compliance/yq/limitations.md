@@ -2855,7 +2855,7 @@ double-quoted scalars are a different lexer (YAML, see above) and are unchanged.
 the regex dialect (read as Go's since [#5388](https://github.com/rust-works/succinctly/issues/5388), see "Regex patterns are read as Go's `regexp` reads them" below)
 and a string-literal `@format` (`@base64 "x\q"`, where both refuse with different wording).
 
-### Renaming a key with `(PATH | key) = ...` — the rename matches; eleven shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
+### Renaming a key with `(PATH | key) = ...` — the rename matches; nine shapes still differ ([#6089](https://github.com/rust-works/succinctly/issues/6089))
 
 `(.a.x | key) = "meow"` and `(.a.x | key) |= "m_" + .` rename the key of the member the path names, in place, as yq does.
 The new name keeps the key's quoting, anchor and comments, and the value under it is untouched.
@@ -2864,6 +2864,8 @@ A target that is a sequence item or the document root renames nothing, as in yq.
 A target that does not exist is created as `null` and renamed (`(.a.zz | key) = "q"` adds `q: null`), as in yq.
 An integer bracket on a mapping names the member its read takes, so `(.m[1] | key) = "q"` renames the key `'1'` or `1`, and `(.m[0x1] | key) = "q"` the key `"0x1"`, as in yq (#8070).
 A rename of a plain member reached by navigating into a slice result renames nothing, as in yq, which builds a slice's result as a copy: `(.s[0:1][0].a | key) = "q"`, `(.s[0:1] | .[0].a | key) = "q"` and `(.s[1:][0].a | key) = "q"` leave the document as it is (#8106).
+A write, delete, nested update (`|=`, `with`), or key rename that goes on through an alias or `<<` merge-key member of a slice reaches the anchor's node, as in yq — including mixed iterations (`.s[0:2][].a = 9`), iterations below a slice member (`.s[1:2][0][].a = 9`), anchored sequences (`.r[0:1][0].a.b = 5`), sequences reached through an alias field (`.n.r[0:1][0].a.b = 5`), direct alias or merge-key renames (`(.t.a | key) = "q"`), and later pipe stages whose earlier stage did not rebuild the sliced sequence (`.t.n = 1 | .s[0:1][0].a = 5`) ([#8139](https://github.com/rust-works/succinctly/issues/8139)).
+A slice taken directly on an alias of a sequence (`.v[0:1][0].a.b = 5` over `r: &r [*x]` / `v: *r`), a write that stays in the slice copy, or a slice of a sequence rebuilt by an earlier stage (`.s += [] | .s[1:][0].a = 5` over `s: [&x {a: 1}, *x]`) changes nothing; rebuilding a sequence whose aliases point to an external anchor (`.s += [] | .s[0:1][0].a = 5` over `x: &x {a: 1}` / `s: [*x]`) is also treated conservatively as rebuilt.
 A comma that mixes value branches with key branches, `(.a, .t | key) = "q"`, which yq reads as `.a, (.t | key)` since a pipe binds tighter than `,`, writes `.a` and renames `t`, as in yq, when the assignment is the whole filter, every branch is a chain of fields, indexes and slices, no key branch's path begins a value branch's, and the right side is a string, number or boolean literal; a branch through a slice writes or renames nothing there, so `(.s[0:1][0].a, .t | key) = "q"` renames `t` (#8140).
 
 Not reproduced:
@@ -2879,15 +2881,6 @@ Not reproduced:
   `(.a.x | key) = 7` prints `7:` as yq does, but a later stage reads the key back as the string `"7"` where yq reads the number (`| .a | keys` is `- "7"` here and `- 7` in yq).
 - **A rename of a slice's own key is refused** (#8106): `(.s[0:1] | key) = "q"`, `(.s | .[0:1] | key) = "q"`, `(.s[0:1][0:1] | key) = "q"` and `(.str[1:] | key) = "q"` fail with `(PATH | key) names members that cannot be resolved to paths`.
   yq renames the key the slice was read from (`s`, `str`).
-- **A rename through an alias or merge-key member of a slice renames nothing here** ([#8139](https://github.com/rust-works/succinctly/issues/8139)).
-  yq's copy of such a member still points at the anchored node, so over `x: &x {a: 1}` / `s: [*x]`, `(.s[0:1][0].a | key) = "q"` renames `x.a` to `q` in yq, and `(.s[0:1][0].z | key) = "q"` adds `q: null` to `x`.
-  A rename through an alias without a slice differs too (below), so the slice's member is not renamed or created through it.
-  A write through such a member reaches the anchor as in yq (`.s[0:1][0].a = 5` writes `x.a: 5`), with the exceptions below, which write nothing through the slice, as before.
-  An iteration that takes a member that stays in the copy, or that comes after the member rather than right after the slice: `.s[0:2][].a = 9` over `s: [*x, {y: *x}]` and `.s[1:2][0][].a = 9` write nothing here, where yq writes `x.a: 9`.
-  An update whose body itself writes: `.s[0:1] |= (.[0].a = 9)`, `.s[0:1][0] |= (.a = 9)` and `.s[0:1][0].a |= (. = 5)` write nothing here, where yq writes `x.a`; yq itself writes nothing for some such bodies (`.s[0:1][0] |= select(. == 1) |= 8` over `x: &x 1` / `s: [*x]`), and that is not modelled.
-  A write in a later stage of a pipe whose earlier stage wrote to the document: `.t.n = 1 | .s[0:1][0].a = 5` writes nothing through the slice here, where yq writes `x.a: 5`; yq itself writes nothing where the earlier stage rebuilt the sequence (`.s += [] | .s[1:][0].a = 5`), and which stages rebuild is not modelled.
-  A slice taken through an alias or a merged member writes nothing here and in yq (`.v[0:1][0].a.b = 5` over `x: &x {a: {b: 1}}` / `r: &r [*x]` / `v: *r`).
-  A slice of a node that is itself anchored and aliased, or lies inside one, writes nothing here either, where yq writes through the direct path (`.r[0:1][0].a.b = 5` writes `x.a.b: 5`).
 - **Some comma targets that mix value and key branches write the value branches only** (#8140).
   The key branches are dropped where renaming first and then writing, each by path, would not be yq's answer: a right side that is not a string, number or boolean literal (`(.u, .t | key) = .t`, as yq evaluates it once per target against the document the earlier targets left; `= null` and `= ~`, which yq spells as written), a branch that iterates, selects or has a negative index (`(.m[], .t | key) = "q"`), a key branch whose path begins a value branch's (`(.t, .t | key) = "q"`, `(.m | key, .m.x) = "q"`), a value branch under the new name (`(.q, .t | key) = "q"`), a key branch whose member or parent is missing or `null` (yq creates them where the comma reaches them), a name another member already has (yq keeps both entries), a slice's own key, a document with an alias, and a target that is not the whole filter (`. as $d | ...`, `(...) = "q" , .`, `.m | ... | .`, after `.. | select(..)`, inside `with`), where the renamed key's comments could not be kept.
   Under `eval-all`, which expands aliases, the expanded copy is renamed, where yq renames the anchor's member.
@@ -2905,8 +2898,6 @@ Not reproduced:
   yq accepts `+=` (`(.a.x | key) += "z"` is `xz`) and errors for the others.
   Without `--jq-extensions`, `//=` is refused earlier still, as an operator yq lacks (#6981), and the key-target refusal is the one with the flag.
   They used to be a silent no-op, which discarded the write (ADR-0018 rule 4(b)); a refusal keeps the write from vanishing.
-- **A rename through an alias** (`a: &r {x: 1}` / `b: *r`, `(.b.x | key) = "z"`) renames only the copy under `b`, and prints it as a mapping, where yq renames the anchor's node (`a: &r {z: 1}` / `b: *r`).
-  A rename through a `<<` merge key is the same: `(.c[1] | key) = "q"` over `c: {<<: *b}` renames the copy under `c`, where yq renames the member of the anchor's mapping.
 
 ### `|=` over a descent writes deepest first; a comma of nested paths keeps its named order (#6087)
 

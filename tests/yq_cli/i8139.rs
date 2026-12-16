@@ -10,7 +10,7 @@ use std::process::Command;
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use crate::{run_yq_file, run_yq_stdin};
+use crate::{run_yq_file, run_yq_stdin, run_yq_stdin_with_stderr};
 
 /// An anchored mapping, an anchored sequence, a sequence holding an alias of each, a plain mapping
 /// with an alias inside it and a plain mapping, and a sequence holding a sequence of an alias.
@@ -141,47 +141,255 @@ fn test_write_through_a_merged_member_of_a_slice_reaches_the_source_8139() -> Re
             JSON,
             "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"k\":[{\"a\":1}]}\n",
         ),
+        (
+            "(.k[0:1][0].a | key) = \"q\"",
+            MERGE,
+            JSON,
+            "{\"x\":{\"q\":1},\"s\":[{\"q\":1}],\"k\":[{\"q\":1}]}\n",
+        ),
+        (
+            "(.k[0:1][0].a | key) |= \"k_\" + .",
+            MERGE,
+            JSON,
+            "{\"x\":{\"k_a\":1},\"s\":[{\"k_a\":1}],\"k\":[{\"k_a\":1}]}\n",
+        ),
+        (
+            "(.k[0:1][0].c | key) = \"q\"",
+            MERGE,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"k\":[{\"a\":1}]}\n",
+        ),
+        (
+            ".k[0:1][0] |= (.a = 5)",
+            MERGE,
+            JSON,
+            "{\"x\":{\"a\":5},\"s\":[{\"a\":5}],\"k\":[{\"a\":5}]}\n",
+        ),
+        (
+            ".k[0:1] |= (.[0].a = 5)",
+            MERGE,
+            JSON,
+            "{\"x\":{\"a\":5},\"s\":[{\"a\":5}],\"k\":[{\"a\":5}]}\n",
+        ),
     ])
 }
 
-/// Kept as before, recorded in `docs/compliance/yq/limitations.md`: a key rename through a slice
-/// renames and creates nothing, where yq renames (or creates and renames) the anchor's member; an
-/// iteration that is not right after the slice, or takes a member that stays in the copy, writes
-/// nothing, where yq writes the members that reach an anchor; and an update whose body itself
-/// writes, and a write after an earlier stage wrote to the document, write nothing through the
-/// slice. A `del` of a comma of paths through a slice (#8728) and a `del` with an iteration after
-/// the slice (#8824) now reach the anchor, matching yq.
+/// Key renames through an alias member of a slice (existing or missing, `=` or `|=`, nested alias,
+/// iterated, or with comments/quoting) reach the anchor; renames staying in the slice copy change
+/// nothing.
 #[test]
-fn test_rename_mixed_iteration_and_comma_delete_keep_their_answer_8139() -> Result<()> {
-    let no_a = with_x("  n: {m: 2}\n");
-    let empty_x = DOC.replace("x: &x\n  a: 1\n  n: {m: 2}\n", "x: &x {}\n");
+fn test_key_rename_through_a_slice_alias_reaches_the_anchor_8139() -> Result<()> {
+    let q1 = with_x("  q: 1\n  n: {m: 2}\n");
+    let q_null = with_x("  a: 1\n  n: {m: 2}\n  q: null\n");
+    let ka1 = with_x("  k_a: 1\n  n: {m: 2}\n");
+    let kz_null = with_x("  a: 1\n  n: {m: 2}\n  k_z: null\n");
+    let np2 = with_x("  a: 1\n  n: {p: 2}\n");
+    let qq = with_x("  q: 1\n  n: {q: 2}\n");
+    let k7 = with_x("  7: 1\n  n: {m: 2}\n");
+    let k4s = with_x("  \"4\": 1\n  n: {m: 2}\n");
+    let commented = "x: &x\n  # c1\n  'a': 1 # c2\ns: [*x]\nt: *x\n";
+    let commented_q = "x: &x\n  # c1\n  'q': 1 # c2\ns: [*x]\nt: *x\n";
+    let multi = "x: &x {a: 1}\ns: [*x]\nt: *x\n---\nx: &x {a: 10}\ns: [*x]\nt: *x\n";
+    let multi_q = "x: &x {q: 1}\ns: [*x]\nt: *x\n---\nx: &x {q: 10}\ns: [*x]\nt: *x\n";
     check(&[
-        // yq: `x` holds `q: 1`.
-        ("(.s[0:1][0].a | key) = \"q\"", DOC, &[], DOC),
-        // yq: `x` holds `q: null`.
-        ("(.s[0:1][0].z | key) = \"q\"", DOC, &[], DOC),
-        // yq: `x` holds `a: 9`.
-        (".s[0:2][].a = 9", DOC, &[], DOC),
-        (".s[1:2][0][].a = 9", DOC, &[], DOC),
-        // #8824: `del` with an iteration after a slice now reaches the anchor, matching yq.
+        ("(.s[0:1][0].a | key) = \"q\"", DOC, &[], &q1),
+        ("(.s[0:1][0].z | key) = \"q\"", DOC, &[], &q_null),
+        ("(.s[0:1][0].a | key) |= \"k_\" + .", DOC, &[], &ka1),
+        ("(.s[0:1][0].z | key) |= \"k_\" + .", DOC, &[], &kz_null),
+        ("(.s[1:2][0].y.a | key) = \"q\"", DOC, &[], &q1),
+        ("(.s[1:2][0].y.z | key) = \"q\"", DOC, &[], &q_null),
+        ("(.s[0:1][].a | key) = \"q\"", DOC, &[], &q1),
+        ("(.s[0:2][].a | key) = \"q\"", DOC, &[], &q1),
+        ("(.s[1:2][0][].a | key) = \"q\"", DOC, &[], &q1),
+        ("(.s[0:1][0].n.m | key) = \"p\"", DOC, &[], &np2),
+        (
+            "((.s[0:1][0].a | key), (.s[0:1][0].n.m | key)) = \"q\"",
+            DOC,
+            &[],
+            &qq,
+        ),
+        ("(.s[0:1][0].a | key) = 7", DOC, &[], &k7),
+        ("(.s[0:1][0].a | key) = \"4\"", DOC, &[], &k4s),
+        ("(.s[0:1][0].a | key) = \"q\"", commented, &[], commented_q),
+        ("(.s[0:1][0].a | key) = \"q\" | .t.q", DOC, &[], "1\n"),
+        ("(.s[0:1][0].a | key) = \"q\"", multi, &[], multi_q),
+        // Direct alias rename reaches the anchor; renaming the alias's own key renames only it.
+        ("(.t.a | key) = \"q\"", DOC, &[], &q1),
+        (
+            "(.t | key) = \"u\"",
+            DOC,
+            &[],
+            &DOC.replace("t: *x", "u: *x"),
+        ),
+        // Renames that stay in the slice copy change nothing.
+        ("(.s[3:4][0].b | key) = \"q\"", DOC, &[], DOC),
+        ("(.s[3:4][0].z | key) = \"q\"", DOC, &[], DOC),
+        ("(.s[0:1][0] | key) = \"q\"", DOC, &[], DOC),
+        ("(.s[1:2][0].y | key) = \"q\"", DOC, &[], DOC),
+    ])
+}
+
+/// Mixed iterations (alias and plain members in one slice), iterations below a slice member,
+/// nested updates whose body writes through a slice, and writes after an earlier stage that did
+/// not rebuild the sliced sequence all reach the anchor, matching yq v4.53.3.
+#[test]
+fn test_mixed_iteration_nested_updates_and_later_stages_8139() -> Result<()> {
+    let a2 = with_x("  a: 2\n  n: {m: 2}\n");
+    let a5 = with_x("  a: 5\n  n: {m: 2}\n");
+    let a8 = with_x("  a: 8\n  n: {m: 2}\n");
+    let a9 = with_x("  a: 9\n  n: {m: 2}\n");
+    let a9_z3 = with_x("  a: 9\n  n: {m: 2}\n  z: 3\n");
+    let a9_z9 = with_x("  a: 9\n  n: {m: 2}\n  z: 9\n");
+    let a9_m7 = with_x("  a: 9\n  n: {m: 7}\n");
+    let a5_m7 = with_x("  a: 5\n  n: {m: 7}\n");
+    let a5_n1 = with_x("  a: 5\n  n: 1\n");
+    let q1_n1 = with_x("  q: 1\n  n: 1\n");
+    let q1 = with_x("  q: 1\n  n: {m: 2}\n");
+    let no_a = with_x("  n: {m: 2}\n");
+    let no_a_n1 = with_x("  n: 1\n");
+    let no_a_empty_n = with_x("  n: {}\n");
+    let empty_x = DOC.replace("x: &x\n  a: 1\n  n: {m: 2}\n", "x: &x {}\n");
+    let a9_ya9 = with_x("  a: 9\n  n: {m: 2}\n  y:\n    a: 9\n");
+
+    let doc_mix = "x: &x {a: 1}\ny: &y {a: 10}\ns: [*x, {b: 2}, *y]\nt: *x\n";
+    let doc_dup = "x: &x {a: 1}\ns: [*x, *x, {b: 2}]\nt: *x\n";
+    let doc_nest_map = "x: &x {a: 1}\ns: [{y: *x, z: {a: 100}}]\nt: *x\n";
+    let doc_nest_arr = "x: &x {a: 1}\ns: [[*x, {a: 100}]]\nt: *x\n";
+    let doc_nest_2 = "x: &x {a: 1}\ns: [[*x], [{a: 100}]]\nt: *x\n";
+    let doc_plain_seq = "x: &x {a: 1}\ns: [*x, [1, 2]]\nt: *x\n";
+
+    check(&[
+        // Mixed iteration right after a slice, and iteration below a slice member.
+        (".s[0:2][].a = 9", DOC, &[], &a9),
+        (".s[0:2][].a |= . + 1", DOC, &[], &a2),
+        (".s[0:2][].a += 1", DOC, &[], &a2),
+        (".s[1:2][0][].a = 9", DOC, &[], &a9),
+        (".s[1:2][0][].a |= . + 1", DOC, &[], &a2),
+        (".s[1:2][0][].a += 1", DOC, &[], &a2),
+        (".s[0:2][].y.a = 9", DOC, &[], &a9_ya9),
+        (
+            ".s[0:3][].a = 9",
+            doc_mix,
+            &[],
+            "x: &x {a: 9}\ny: &y {a: 9}\ns: [*x, {b: 2}, *y]\nt: *x\n",
+        ),
+        (
+            ".s[0:3][].a += 1",
+            doc_mix,
+            &[],
+            "x: &x {a: 2}\ny: &y {a: 11}\ns: [*x, {b: 2}, *y]\nt: *x\n",
+        ),
+        (
+            ".s[0:3][].a += 1",
+            doc_dup,
+            &[],
+            "x: &x {a: 3}\ns: [*x, *x, {b: 2}]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0][].a = 9",
+            doc_nest_map,
+            &[],
+            "x: &x {a: 9}\ns: [{y: *x, z: {a: 100}}]\nt: *x\n",
+        ),
+        (
+            ".s[0:1][0][].a = 9",
+            doc_nest_arr,
+            &[],
+            "x: &x {a: 9}\ns: [[*x, {a: 100}]]\nt: *x\n",
+        ),
+        (
+            ".s[0:2][][].a = 9",
+            doc_nest_2,
+            &[],
+            "x: &x {a: 9}\ns: [[*x], [{a: 100}]]\nt: *x\n",
+        ),
+        (
+            ".s[0:2][].a? = 9",
+            doc_plain_seq,
+            &[],
+            "x: &x {a: 9}\ns: [*x, [1, 2]]\nt: *x\n",
+        ),
+        // `del` with an iteration after a slice.
         ("del(.s[0:1][].a)", DOC, &[], &no_a),
         ("del(.s[0:2][].a)", DOC, &[], &no_a),
         ("del(.s[1:2][].y.a)", DOC, &[], &no_a),
+        ("del(.s[1:2][0][].a)", DOC, &[], &no_a),
         ("del(.s[3:4][].b)", DOC, &[], DOC),
-        // yq: `x` holds `a: 9`.
-        (".s[0:1] |= (.[0].a = 9)", DOC, &[], DOC),
-        (".s[0:1][0] |= (.a = 9)", DOC, &[], DOC),
-        // yq: `x` holds `a: 5`.
-        (".s[0:1][0].a |= (. = 5)", DOC, &[], DOC),
+        // Nested updates (`|=` and `with`) through a slice.
+        (".s[0:1] |= (.[0].a = 9)", DOC, &[], &a9),
+        (".s[0:1][0] |= (.a = 9)", DOC, &[], &a9),
+        (".s[0:1][0].a |= (. = 5)", DOC, &[], &a5),
+        (".s[0:1][0] |= (.a = 9 | .z = 3)", DOC, &[], &a9_z3),
+        (".s[0:1][0] |= (.a = .n.m)", DOC, &[], &a2),
+        (".s[0:1][0] |= (.a = 9 | .z = .a)", DOC, &[], &a9_z9),
+        (".s[0:1][0] |= del(.a)", DOC, &[], &no_a),
+        (".s[0:1] |= del(.[0].a)", DOC, &[], &no_a),
+        (".s[0:1] |= (.[0].a |= . + 1)", DOC, &[], &a2),
+        (".s[0:1][0] |= (.a += 1)", DOC, &[], &a2),
+        (".s[0:1][0] |= ((.a | key) = \"q\")", DOC, &[], &q1),
+        (".s[1:2][0] |= (.y.a = 9)", DOC, &[], &a9),
+        (".s[0:1][0] |= (select(.a == 1) |= (.a = 9))", DOC, &[], &a9),
+        (".s[0:1][0] |= (select(.a == 2) |= (.a = 9))", DOC, &[], DOC),
+        (".s[0:1][0].a |= (select(. == 1) |= 8)", DOC, &[], &a8),
+        (".s[0:1][0].a |= (select(. == 2) |= 8)", DOC, &[], DOC),
+        (".s[0:2] |= (.[].a = 9)", DOC, &[], &a9),
+        (".s[0:2][] |= (.a = 9)", DOC, &[], &a9),
+        (".s[0:1] |= (.[0] |= (.a = 9))", DOC, &[], &a9),
+        (".s[0:2] |= (.[0].a = 9 | .[1].y.n.m = 7)", DOC, &[], &a9_m7),
         (
-            ".t.n = 1 | .s[0:1][0].a = 5",
+            ".s[0:2] |= (del(.[0].a) | del(.[1].y.n.m))",
             DOC,
             &[],
-            &with_x("  a: 1\n  n: 1\n"),
+            &no_a_empty_n,
+        ),
+        (".s[0:1][0] |= (.a = 9 | . = {\"o\": 1})", DOC, &[], &a9),
+        (".s[0:1][0] |= (. = {\"a\": 1} | .a = 9)", DOC, &[], DOC),
+        (".s[3:4][0] |= (.b = 9)", DOC, &[], DOC),
+        (".s[0:1][0] |= (. = 9)", DOC, &[], DOC),
+        ("with(.s[0:1][0]; .a = 9)", DOC, &[], &a9),
+        ("with(.s[0:1]; .[0].a = 9)", DOC, &[], &a9),
+        // Earlier stages that did not rebuild `.s`.
+        (".t.n = 1 | .s[0:1][0].a = 5", DOC, &[], &a5_n1),
+        (".t.n = 1 | (.s[0:1][0].a | key) = \"q\"", DOC, &[], &q1_n1),
+        (".t.n = 1 | del(.s[0:1][0].a)", DOC, &[], &no_a_n1),
+        (
+            ".s[3].b = 9 | .s[0:1][0].a = 5",
+            DOC,
+            &[],
+            &a5.replace("b: 2", "b: 9"),
+        ),
+        (".s[0:1][0].a = 5 | .s[0:1][0].n.m = 7", DOC, &[], &a5_m7),
+        (
+            "del(.s[3]) | .s[0:1][0].a = 5",
+            DOC,
+            &[],
+            &a5.replace("  - b: 2\n", ""),
+        ),
+        (
+            "del(.s[0]) | .s[0:1][0].y.a = 5",
+            DOC,
+            &[],
+            &a5.replace("  - *x\n", ""),
         ),
         ("del(.s[0:1][0].a, .t.n)", DOC, &[], &empty_x),
         ("del(.t.n, .s[0:1][0].a)", DOC, &[], &empty_x),
-    ])
+    ])?;
+
+    // Errors from plain-copy siblings in mixed iterations and nested slice bodies still propagate.
+    for (filter, input) in [
+        (".s[0:4][].a = 9", DOC),
+        (".s[0:2][].a = 9", doc_plain_seq),
+        (
+            ".s[0:2][].a |= . - 1",
+            "x: &x {a: 1}\ns: [*x, {a: \"foo\"}]\nt: *x\n",
+        ),
+        (".s[0:1][0] |= (.a = error(\"boom\"))", DOC),
+        (".s[3:4][0] |= (.b = error(\"boom\"))", DOC),
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, input, &[])?;
+        assert_ne!(code, 0, "{filter}: stdout={stdout:?} stderr={stderr:?}");
+    }
+    Ok(())
 }
 
 /// jq has no aliases: a write through a slice of a JSON input is unchanged.
@@ -204,20 +412,56 @@ fn test_jq_write_through_a_slice_is_unchanged_8139() -> Result<()> {
     Ok(())
 }
 
-/// Where yq writes nothing through the slice, as here: a slice taken through an alias of a
-/// sequence, a slice in a document an earlier stage rebuilt, and an update whose body writes again
-/// (#8208 review rows).
+/// Where yq writes through an anchored sequence (`.r[0:1]...`) or a sequence reached through an
+/// alias field (`.n.r[0:1]...`), and where yq writes nothing: a slice taken directly on an alias
+/// of a sequence (`.v[0:1]...`), a slice of a rebuilt sequence, a rebound slot, or a scalar-alias
+/// update that replaces the copy itself (#8208 review rows).
 #[test]
-fn test_writes_yq_does_not_carry_to_the_anchor_change_nothing_8139() -> Result<()> {
+fn test_anchored_sequence_and_writes_yq_does_not_carry_8139() -> Result<()> {
     const D11: &str = "x: &x {a: {b: 1}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
+    const D11_B5: &str = "x: &x {a: {b: 5}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
+    const D11_B2: &str = "x: &x {a: {b: 2}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
+    const D11_Q1: &str = "x: &x {a: {q: 1}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
+    const D11_DEL: &str = "x: &x {a: {}}\ns: [*x]\nr: &r [*x]\nv: *r\n";
+    const D_IN_ANCHOR: &str = "x: &x {a: {b: 1}}\nm: &m {r: [*x]}\nn: *m\n";
+    const D_IN_ANCHOR_B5: &str = "x: &x {a: {b: 5}}\nm: &m {r: [*x]}\nn: *m\n";
+    const D_PLAIN_IN_ANCHOR: &str = "r: &r [{a: 1}]\nv: *r\n";
+    const D_MSEQ: &str = "x: &x {a: 1}\nm: &m {s: [*x]}\nk: {<<: *m}\n";
+    const D_MALIAS: &str = "x: &x {a: 1}\nr: &r [*x]\nm: &m {s: *r}\nk: {<<: *m}\n";
     const D13: &str = "x: &x {a: 1}\ns: &s [*x, {a: 5}]\nw: *s\nt: {n: 1}\n";
     const D7: &str = "s: [&x {a: 1}, *x, {a: 2}]\nt: *x\n";
     const D7_ADDED: &str = "s: [&x {a: 1}, *x, {a: 2}, {a: 0}]\nt: *x\n";
     const D6: &str = "x: &x 1\ns: [*x, 2, *x]\nt: {n: 1}\n";
+    const REBIND: &str = "x: &x {a: 1}\ns: [*x]\nt: *x\n";
+    const JSON: &[&str] = &["-o", "json", "-I0"];
     check(&[
         (".v[0:1][0].a.b = 5", D11, &[], D11),
-        // Kept: yq writes `x.a.b: 5` through the anchored sequence itself.
-        (".r[0:1][0].a.b = 5", D11, &[], D11),
+        ("(.v[0:1][0].a.b | key) = \"q\"", D11, &[], D11),
+        (".v[0:1] |= (.[0].a.b = 5)", D11, &[], D11),
+        // Writing, updating, deleting, or renaming through the anchored sequence itself reaches `x`.
+        (".r[0:1][0].a.b = 5", D11, &[], D11_B5),
+        (".r[0:1][0].a.b |= . + 1", D11, &[], D11_B2),
+        ("del(.r[0:1][0].a.b)", D11, &[], D11_DEL),
+        ("(.r[0:1][0].a.b | key) = \"q\"", D11, &[], D11_Q1),
+        (".r[0:1] |= (.[0].a.b = 5)", D11, &[], D11_B5),
+        (".r[0:1][0] = 5", D11, &[], D11),
+        (".r[0:1][0].a = 5", D_PLAIN_IN_ANCHOR, &[], D_PLAIN_IN_ANCHOR),
+        // A sequence inside an anchored mapping reached directly or through its alias.
+        (".m.r[0:1][0].a.b = 5", D_IN_ANCHOR, &[], D_IN_ANCHOR_B5),
+        (".n.r[0:1][0].a.b = 5", D_IN_ANCHOR, &[], D_IN_ANCHOR_B5),
+        // A merged sequence vs a merged alias to a sequence.
+        (
+            ".k.s[0:1][0].a = 5",
+            D_MSEQ,
+            JSON,
+            "{\"x\":{\"a\":5},\"m\":{\"s\":[{\"a\":5}]},\"k\":{\"s\":[{\"a\":5}]}}\n",
+        ),
+        (
+            ".k.s[0:1][0].a = 5",
+            D_MALIAS,
+            JSON,
+            "{\"x\":{\"a\":1},\"r\":[{\"a\":1}],\"m\":{\"s\":[{\"a\":1}]},\"k\":{\"s\":[{\"a\":1}]}}\n",
+        ),
         (".v[0:1][0].a.b |= . + 1", D11, &[], D11),
         ("del(.v[0:1][0].a.b)", D11, &[], D11),
         (".w[0:1][0].a = 5", D13, &[], D13),
@@ -233,8 +477,15 @@ fn test_writes_yq_does_not_carry_to_the_anchor_change_nothing_8139() -> Result<(
         (".s += [{\"a\": 0}] | del(.s[1:][0].a)", D7, &[], D7_ADDED),
         (".s += [{\"a\": 0}] | .s[1:2][0].y.a = 5", D7, &[], D7_ADDED),
         (".s[0:1][0] |= select(. == 1) |= 8", D6, &[], D6),
-        // An earlier stage that keeps the values but rebuilds the sequence.
+        // An earlier stage that keeps the values but rebuilds the sequence or rebinds the slot.
         (".s += [] | .s[1:][0].a = 5", D7, &[], D7),
+        (".s += [] | (.s[1:][0].a | key) = \"q\"", D7, &[], D7),
+        (
+            ".s[0] = {\"a\": 1} | .s[0:1][0].a = 5",
+            REBIND,
+            JSON,
+            "{\"x\":{\"a\":1},\"s\":[{\"a\":1}],\"t\":{\"a\":1}}\n",
+        ),
     ])
 }
 

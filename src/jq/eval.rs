@@ -2466,6 +2466,10 @@ pub mod alias_identity {
         /// Mappings that merged a replaced source and now hold its members for the other
         /// mappings that merged it (#9001): replacing one of them replaces their home.
         lent: Vec<Vec<OwnedValue>>,
+        /// Concrete paths whose value was replaced (not just mutated below) by an earlier write
+        /// stage (#8139): a slice at or below one of these paths is not collapsed, and an alias
+        /// position at or below one is no longer treated as live for slice collapse.
+        rebuilt_paths: Vec<Vec<OwnedValue>>,
         /// External-anchor sibling groups retained when descending into a subtree that holds 2+
         /// aliases of an anchor defined outside the subtree (#8281). Every member is an alias
         /// (none is the anchor definition), so direct replacement/deletion of any member rebinds
@@ -2527,6 +2531,7 @@ pub mod alias_identity {
                 detached: false,
                 cleared_merges: Vec::new(),
                 lent: Vec::new(),
+                rebuilt_paths: Vec::new(),
                 external_groups: Vec::new(),
                 external_by_member: std::collections::HashMap::new(),
                 external_written: RefCell::new(Vec::new()),
@@ -2584,6 +2589,7 @@ pub mod alias_identity {
                 detached: true,
                 cleared_merges: self.cleared_merges.clone(),
                 lent,
+                rebuilt_paths: self.rebuilt_paths.clone(),
                 // Recorded by this write's redirect, and still naming the groups it named: new
                 // groups are appended.
                 external_written: RefCell::new(self.external_written.borrow().clone()),
@@ -2789,6 +2795,11 @@ pub mod alias_identity {
                 .iter()
                 .filter_map(|p| rebase_path(p, ops))
                 .collect();
+            table.rebuilt_paths = self
+                .rebuilt_paths
+                .iter()
+                .filter_map(|p| rebase_path(p, ops))
+                .collect();
             table
         }
 
@@ -2841,6 +2852,57 @@ pub mod alias_identity {
                 }
             }
             &taken == pristine
+        }
+
+        /// Whether `path` sits at or below a path replaced by an earlier write stage (#8139).
+        fn is_rebuilt(&self, path: &[OwnedValue]) -> bool {
+            self.rebuilt_paths.iter().any(|rebuilt| {
+                path.len() >= rebuilt.len() && path.iter().zip(rebuilt).all(|(a, b)| a.identical(b))
+            })
+        }
+
+        /// Whether `prefix` itself resolves to an alias node (after following any proper-prefix
+        /// aliases or merged members, #8139).
+        ///
+        /// yq's `sliceArrayOperator` checks `node.Kind == SequenceNode` without dereferencing an
+        /// `AliasNode`, so slicing directly on an alias (`.v[0:1]` over `v: *r`) returns an empty
+        /// detached `[]`, whereas slicing an anchored sequence (`.r[0:1]`) or a sequence reached
+        /// through a field of an alias (`.n.r[0:1]` over `n: *m`) slices the real sequence.
+        fn is_alias_sequence(&self, doc: &OwnedValue, prefix: &[OwnedValue]) -> bool {
+            let mut cur = prefix.to_vec();
+            for _ in 0..self.hop_bound() {
+                if let Some(member) = self.merged_at(doc, &cur) {
+                    cur = member.write_home.clone();
+                    continue;
+                }
+                let mut redirected = None;
+                for cut in 1..cur.len() {
+                    if let Some(def) = self.anchor_for(&cur[..cut]) {
+                        if same_node(doc, &cur[..cut], def) {
+                            let mut next = vec_with_capacity(def.len() + cur.len() - cut);
+                            next.extend_from_slice(def);
+                            next.extend_from_slice(&cur[cut..]);
+                            redirected = Some(next);
+                            break;
+                        }
+                    }
+                }
+                match redirected {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            self.anchor_for(&cur).is_some() || self.external_canon_for(doc, &cur).is_some()
+        }
+
+        /// Whether a slice taken at `prefix` over `doc` is eligible for `#8139` slice-member
+        /// collapse: not rebuilt by an earlier write, not taken directly on an alias node, and
+        /// still on the document the table tracks before the first write.
+        fn slice_eligible(&self, prefix: &[OwnedValue], doc: &OwnedValue) -> bool {
+            if self.is_rebuilt(prefix) || self.is_alias_sequence(doc, prefix) {
+                return false;
+            }
+            self.wrote.get() || self.pristine.as_ref().map_or(true, |p| p == doc)
         }
 
         /// Records the document as read (#8139): a slice is collapsed only in a write over it.
@@ -3194,6 +3256,17 @@ pub mod alias_identity {
             {
                 table.pristine = Some(pristine);
             }
+            if self.rebuilt_paths.iter().any(|p| {
+                resolved.len() >= p.len() && resolved.iter().zip(p).all(|(a, b)| a.identical(b))
+            }) {
+                table.rebuilt_paths.push(Vec::new());
+            } else {
+                table.rebuilt_paths = self
+                    .rebuilt_paths
+                    .iter()
+                    .filter_map(|p| strip_prefix(p, &resolved))
+                    .collect();
+            }
             Some(table)
         }
     }
@@ -3231,8 +3304,6 @@ pub mod alias_identity {
         /// Active alias-table isolation scopes (pushed only when `S::TAG == EvalTag::Yq &&
         /// active()`, keeping hot evaluator frames small and zero-cost for `JqSemantics`, #8762).
         static SCOPES: RefCell<Vec<ScopeFrame>> = const { RefCell::new(Vec::new()) };
-        /// Set while [`without_slice_collapse`] runs.
-        static NO_SLICE_COLLAPSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How many update bodies are running with a path of their own (see [`enter_update_body`]).
         static BODY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Depth of enclosing pipe stages waiting to adopt a loaded document's alias table (#8281).
@@ -3992,22 +4063,6 @@ pub mod alias_identity {
             HAS_TABLE.with(|a| a.set(previous.is_some()));
             TABLE.with(|t| *t.borrow_mut() = previous);
         }
-    }
-
-    /// Runs `f` with [`collapse_slice_member`] off, so a path through a slice is redirected as it
-    /// was before #8139. A key rename resolves its target through the assignment machinery, which
-    /// would otherwise create a missing member through an alias of a slice
-    /// (`(.s[0:1][0].z | key) = "q"` adding `z: null` to the anchor) that the rename itself then
-    /// leaves unrenamed, since it still renames nothing through a slice (#8106).
-    pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
-        struct Reset(bool);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                NO_SLICE_COLLAPSE.with(|flag| flag.set(self.0));
-            }
-        }
-        let _reset = Reset(NO_SLICE_COLLAPSE.with(|flag| flag.replace(true)));
-        f()
     }
 
     /// Installs `table` for the caller's scope.
@@ -5419,8 +5474,20 @@ pub mod alias_identity {
                     if let Some(collapsed) =
                         collapse_slice_member(&components, i, &prefix, doc, table, opts, hops)
                     {
-                        for path in collapsed {
-                            redirect_components(path, doc, table, opts, hops, terminal_alias, out);
+                        for (path, left_copy) in collapsed {
+                            if left_copy {
+                                redirect_components(
+                                    path,
+                                    doc,
+                                    table,
+                                    opts,
+                                    hops,
+                                    terminal_alias,
+                                    out,
+                                );
+                            } else {
+                                out.push((rebuild(path), terminal_alias));
+                            }
                         }
                         return;
                     }
@@ -5519,23 +5586,16 @@ pub mod alias_identity {
         out.push((rebuild(components), terminal_alias));
     }
 
-    /// `components` with the run of slices at `at` and the index after it collapsed into the
-    /// document position of the member they name, when the rest of the path leaves that member
-    /// through an alias or a merged member (#8139). yq builds a slice's result as a copy
-    /// (`sliceArrayOperator`'s `CreateReplacement`), but the copy of an alias still points at its
-    /// anchored node, and a merged member is still the merge source's node, so over `x: &x {a: 1}`
-    /// / `s: [*x]` yq writes `x.a` for `.s[0:1][0].a = 5` (and for `.s[0:1][0:1][0].a = 5`, a copy
-    /// of the copy). A write that stays in the copy (`.s[0:1][0] = 5`, `.s[0:1][1].b = 7` over a
-    /// plain member) changes nothing in yq, and `None` keeps the slice for it, which writes
-    /// nothing here either.
+    /// `components` with the run of slices at `at` expanded into per-member paths (#8139).
     ///
-    /// The collapsed path is the member's own position, so [`redirect_components`] then sends it
-    /// to the anchor exactly as it does a path that never went through a slice. An iteration in
-    /// place of the index collapses only where every member of the slice reaches an anchored node
-    /// (and only where `opts` fans an iteration out): a member that stays in the copy can still
-    /// raise in yq, or run an update body, which a path left out would not. Only fields and
-    /// indexes the document resolves are walked between the member and the alias; any other step
-    /// keeps the slice.
+    /// yq builds a slice's result as a copy (`sliceArrayOperator`'s `CreateReplacement`), but the
+    /// copy of an alias still points at its anchored node and a merged member is still the merge
+    /// source's node. Each emitted entry pairs its path components with whether that branch left
+    /// the slice copy: branches that cross an alias or reach a merged member collapse onto their
+    /// real document position so [`redirect_components`] routes them to the anchor, while sibling
+    /// plain-copy branches keep their slice so `through_slice` runs and discards them (preserving
+    /// errors on plain members in mixed iterations such as `.s[0:2][].a`). Returns `None` when no
+    /// branch leaves the slice copy.
     fn collapse_slice_member(
         components: &[Expr],
         at: usize,
@@ -5543,21 +5603,9 @@ pub mod alias_identity {
         doc: &OwnedValue,
         table: &AliasTable,
         opts: Redirect,
-        hops: usize,
-    ) -> Option<Vec<Vec<Expr>>> {
-        // yq writes nothing through a slice taken through an alias (`.v[0:1][0].a = 5` over
-        // `r: &r [*x]` / `v: *r`), nor in a document an earlier stage wrote to, whose nodes it may
-        // have rebuilt (`.s += [] | .s[1:][0].a = 5`), so only the filter's first write, over the
-        // document as read, collapses a slice (#8139). An earlier redirect may already have
-        // rewritten the path onto the anchor (`.v` as `.r`), so a slice at or below any anchor that
-        // has an alias, or below an alias position, is not collapsed either.
-        if hops > 0
-            || table.groups.iter().any(|(def, _)| prefix.starts_with(def))
-            || (0..=prefix.len()).any(|depth| table.anchor_for(&prefix[..depth]).is_some())
-            || !opts.collapse_slices
-            || NO_SLICE_COLLAPSE.with(std::cell::Cell::get)
-            || !table.first_write_over(doc)
-        {
+        _hops: usize,
+    ) -> Option<Vec<(Vec<Expr>, bool)>> {
+        if !opts.collapse_slices || !table.slice_eligible(prefix, doc) {
             return None;
         }
         let mut node = Some(doc);
@@ -5579,14 +5627,22 @@ pub mod alias_identity {
         }
         let len = i64::try_from(len).ok()?;
         let offset = i64::try_from(offset).ok()?;
-        let (step, optional) = unwrap_path_component(&components[next]);
-        let members: Vec<i64> = match step {
+        let (step, optional) = unwrap_path_component(components.get(next)?);
+        let wrap_opt = |expr: Expr| {
+            if optional {
+                Expr::Optional(Box::new(expr))
+            } else {
+                expr
+            }
+        };
+        // Each entry is `(real_doc_index, sliced_step_expr)`.
+        let members: Vec<(i64, Expr)> = match step {
             Expr::Index { idx, .. } => {
                 let rel = if *idx < 0 { *idx + len } else { *idx };
                 if !(0..len).contains(&rel) {
                     return None;
                 }
-                vec![offset + rel]
+                vec![(offset + rel, components[next].clone())]
             }
             // #8726: a string spelling an integer indexes the sliced sequence as that integer.
             Expr::Field(name) => {
@@ -5595,39 +5651,52 @@ pub mod alias_identity {
                 if !(0..len).contains(&rel) {
                     return None;
                 }
-                vec![offset + rel]
+                vec![(offset + rel, components[next].clone())]
             }
-            Expr::Iterate if opts.fan_out_iterate && len > 0 => (offset..offset + len).collect(),
+            Expr::Iterate if opts.fan_out_iterate && len > 0 => (0..len)
+                .map(|rel| {
+                    (
+                        offset + rel,
+                        wrap_opt(Expr::Index {
+                            idx: rel,
+                            key: None,
+                        }),
+                    )
+                })
+                .collect(),
             _ => return None,
         };
         let rest = &components[next + 1..];
-        let mut out = vec_with_capacity(members.len());
-        for member in members {
-            let mut position = prefix.to_vec();
+        let mut out: Vec<(Vec<Expr>, bool)> = vec_with_capacity(members.len());
+        for (member, sliced_step) in members {
+            let mut position = vec_with_capacity(prefix.len() + 1);
+            position.extend_from_slice(prefix);
             position.push(OwnedValue::Int(member));
-            if !leaves_copy(
+
+            let mut collapsed_prefix = vec_with_capacity(at + 1);
+            collapsed_prefix.extend_from_slice(&components[..at]);
+            collapsed_prefix.push(wrap_opt(Expr::Index {
+                idx: member,
+                key: None,
+            }));
+
+            let mut sliced_prefix = vec_with_capacity(next + 1);
+            sliced_prefix.extend_from_slice(&components[..next]);
+            sliced_prefix.push(sliced_step);
+
+            expand_from_slice_member(
                 child(node, &OwnedValue::Int(member)),
                 position,
                 rest,
+                collapsed_prefix,
+                sliced_prefix,
                 doc,
                 table,
-            ) {
-                return None;
-            }
-            let index = Expr::Index {
-                idx: member,
-                key: None,
-            };
-            let mut collapsed = components[..at].to_vec();
-            collapsed.push(if optional {
-                Expr::Optional(Box::new(index))
-            } else {
-                index
-            });
-            collapsed.extend(rest.iter().cloned());
-            out.push(collapsed);
+                opts,
+                &mut out,
+            );
         }
-        Some(out)
+        out.iter().any(|(_, left)| *left).then_some(out)
     }
 
     /// The child `step` names under `value`, borrowed.
@@ -5709,37 +5778,151 @@ pub mod alias_identity {
         })
     }
 
-    /// Whether `rest`, walked from the slice member `node` at `position`, passes through an alias
-    /// position before its last step or
-    /// reaches a merged member: the point where yq's walk leaves the slice's copy for the
-    /// document's own node, as [`redirect_components`] decides for a path with no slice.
-    fn leaves_copy(
+    /// Walks `rest` from a slice member at `position`, emitting collapsed paths for branches that
+    /// cross an alias or reach a merged member and sliced paths for branches that stay in the copy
+    /// (#8139).
+    #[allow(clippy::too_many_arguments)]
+    fn expand_from_slice_member(
         mut node: Option<&OwnedValue>,
         mut position: Vec<OwnedValue>,
-        rest: &[Expr],
+        mut rest: &[Expr],
+        mut collapsed_prefix: Vec<Expr>,
+        mut sliced_prefix: Vec<Expr>,
         doc: &OwnedValue,
         table: &AliasTable,
-    ) -> bool {
-        for i in 0..=rest.len() {
-            if i > 0 {
-                let Some(step) = resolve_step_for_container(&rest[i - 1], node, true) else {
-                    return false;
-                };
-                node = child(node, &step);
-                position.push(step);
-                if table.merged_at(doc, &position).is_some() {
-                    return true;
-                }
-            }
-            if i < rest.len()
-                && table
+        opts: Redirect,
+        out: &mut Vec<(Vec<Expr>, bool)>,
+    ) {
+        loop {
+            let next_is_slice = rest
+                .first()
+                .is_some_and(|c| matches!(unwrap_path_component(c).0, Expr::Slice { .. }));
+            if !rest.is_empty()
+                && !next_is_slice
+                && !table.is_rebuilt(&position)
+                && (table
                     .anchor_for(&position)
                     .is_some_and(|def| same_node(doc, &position, def))
+                    || table.external_canon_for(doc, &position).is_some())
             {
-                return true;
+                collapsed_prefix.extend_from_slice(rest);
+                out.push((collapsed_prefix, true));
+                return;
+            }
+            let Some((first, tail)) = rest.split_first() else {
+                out.push((sliced_prefix, false));
+                return;
+            };
+            let (step, optional) = unwrap_path_component(first);
+            match step {
+                Expr::Field(_) | Expr::Index { .. } => {
+                    let Some(resolved) = resolve_step_for_container(first, node, true) else {
+                        sliced_prefix.extend_from_slice(rest);
+                        out.push((sliced_prefix, false));
+                        return;
+                    };
+                    node = child(node, &resolved);
+                    position.push(resolved);
+                    collapsed_prefix.push(first.clone());
+                    sliced_prefix.push(first.clone());
+                    if !table.is_rebuilt(&position) && table.merged_at(doc, &position).is_some() {
+                        collapsed_prefix.extend_from_slice(tail);
+                        out.push((collapsed_prefix, true));
+                        return;
+                    }
+                    rest = tail;
+                }
+                Expr::Iterate if opts.fan_out_iterate && table.has_alias_under(&position) => {
+                    let wrap = |e: Expr| {
+                        if optional {
+                            Expr::Optional(Box::new(e))
+                        } else {
+                            e
+                        }
+                    };
+                    match node {
+                        Some(OwnedValue::Object(map)) if !map.is_empty() => {
+                            for (name, child_val) in map {
+                                let mut pos = vec_with_capacity(position.len() + 1);
+                                pos.extend_from_slice(&position);
+                                pos.push(OwnedValue::string(name.to_owned()));
+                                let expr = wrap(Expr::Field(name.to_owned()));
+                                let mut col = vec_with_capacity(collapsed_prefix.len() + 1);
+                                col.extend_from_slice(&collapsed_prefix);
+                                col.push(expr.clone());
+                                let mut sli = vec_with_capacity(sliced_prefix.len() + 1);
+                                sli.extend_from_slice(&sliced_prefix);
+                                sli.push(expr);
+                                if !table.is_rebuilt(&pos) && table.merged_at(doc, &pos).is_some() {
+                                    col.extend_from_slice(tail);
+                                    out.push((col, true));
+                                    continue;
+                                }
+                                expand_from_slice_member(
+                                    Some(child_val),
+                                    pos,
+                                    tail,
+                                    col,
+                                    sli,
+                                    doc,
+                                    table,
+                                    opts,
+                                    out,
+                                );
+                            }
+                            return;
+                        }
+                        Some(OwnedValue::Array(items)) if !items.is_empty() => {
+                            for (idx, child_val) in items.iter().enumerate() {
+                                let Ok(idx_i64) = i64::try_from(idx) else {
+                                    break;
+                                };
+                                let mut pos = vec_with_capacity(position.len() + 1);
+                                pos.extend_from_slice(&position);
+                                pos.push(OwnedValue::Int(idx_i64));
+                                let expr = wrap(Expr::Index {
+                                    idx: idx_i64,
+                                    key: None,
+                                });
+                                let mut col = vec_with_capacity(collapsed_prefix.len() + 1);
+                                col.extend_from_slice(&collapsed_prefix);
+                                col.push(expr.clone());
+                                let mut sli = vec_with_capacity(sliced_prefix.len() + 1);
+                                sli.extend_from_slice(&sliced_prefix);
+                                sli.push(expr);
+                                if !table.is_rebuilt(&pos) && table.merged_at(doc, &pos).is_some() {
+                                    col.extend_from_slice(tail);
+                                    out.push((col, true));
+                                    continue;
+                                }
+                                expand_from_slice_member(
+                                    Some(child_val),
+                                    pos,
+                                    tail,
+                                    col,
+                                    sli,
+                                    doc,
+                                    table,
+                                    opts,
+                                    out,
+                                );
+                            }
+                            return;
+                        }
+                        _ => {
+                            sliced_prefix.extend_from_slice(rest);
+                            out.push((sliced_prefix, false));
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    sliced_prefix.extend_from_slice(rest);
+                    out.push((sliced_prefix, false));
+                    return;
+                }
             }
         }
-        false
     }
 
     /// A `del` path that iterates into aliases, as the comma of the paths it names (#8477): yq
@@ -6244,19 +6427,87 @@ pub mod alias_identity {
     }
 
     /// Whether a slice taken at `prefix` over `doc` is eligible for `#8139` slice-member
-    /// provenance propagation (matching [`collapse_slice_member`]: not at/below an anchor with an
-    /// alias, not at/below an alias position, slice collapse enabled, and still over the document
-    /// as read).
+    /// provenance propagation (matching [`collapse_slice_member`]: not rebuilt by an earlier write
+    /// and not taken directly on an alias node).
     pub(crate) fn can_collapse_slice_at(prefix: &[OwnedValue], doc: &OwnedValue) -> bool {
-        if NO_SLICE_COLLAPSE.with(std::cell::Cell::get) {
-            return false;
+        with_table(|table| table.slice_eligible(prefix, doc)).unwrap_or(false)
+    }
+
+    /// Resolves a write path into the concrete container/slot path it replaces, or `None` for
+    /// slice-copy writes (which discard their result) and non-concrete paths (#8139).
+    fn concrete_rebuilt_path(expr: &Expr, doc: &OwnedValue) -> Option<Vec<OwnedValue>> {
+        let mut components = Vec::new();
+        push_path_components(&mut components, expr);
+        if components
+            .iter()
+            .any(|c| matches!(unwrap_path_component(c).0, Expr::Slice { .. }))
+        {
+            return None;
         }
-        with_table(|table| {
-            !table.groups.iter().any(|(def, _)| prefix.starts_with(def))
-                && !(0..=prefix.len()).any(|depth| table.anchor_for(&prefix[..depth]).is_some())
-                && table.first_write_over(doc)
-        })
-        .unwrap_or(false)
+        let mut out = vec_with_capacity(components.len());
+        let mut cur = Some(doc);
+        for (idx, component) in components.iter().enumerate() {
+            match unwrap_path_component(component).0 {
+                Expr::Field(_) | Expr::Index { .. } => {
+                    let step = resolve_step_for_container(component, cur, false)?;
+                    cur = child(cur, &step);
+                    out.push(step);
+                }
+                Expr::Iterate if idx + 1 == components.len() => return Some(out),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Records the concrete paths replaced by a value-replacing write so subsequent `#8139` slice
+    /// collapses never write through a rebuilt sequence or rebound alias slot.
+    pub(crate) fn mark_rebuilt_paths(paths: &[Expr], doc: &OwnedValue) {
+        if !active() || paths.is_empty() {
+            return;
+        }
+        let mut new_paths = Vec::new();
+        for path in paths {
+            if let Some(steps) = concrete_rebuilt_path(path, doc) {
+                if !new_paths.iter().any(|p| p == &steps) {
+                    new_paths.push(steps);
+                }
+            }
+        }
+        if new_paths.is_empty() {
+            return;
+        }
+        TABLE.with(|t| {
+            let mut borrow = t.borrow_mut();
+            if let Some(cur) = borrow.as_ref() {
+                let to_add: Vec<Vec<OwnedValue>> = new_paths
+                    .into_iter()
+                    .filter(|p| !cur.is_rebuilt(p))
+                    .collect();
+                if !to_add.is_empty() {
+                    let mut next = (**cur).clone();
+                    next.rebuilt_paths.extend(to_add);
+                    *borrow = Some(Rc::new(next));
+                }
+            }
+        });
+    }
+
+    /// Records one concrete path replaced by `setpath` (#8139).
+    pub(crate) fn mark_rebuilt_concrete(path: &[OwnedValue]) {
+        if !active() {
+            return;
+        }
+        TABLE.with(|t| {
+            let mut borrow = t.borrow_mut();
+            if let Some(cur) = borrow.as_ref() {
+                if !cur.is_rebuilt(path) {
+                    let mut next = (**cur).clone();
+                    next.rebuilt_paths.push(path.to_vec());
+                    *borrow = Some(Rc::new(next));
+                }
+            }
+        });
     }
 
     /// Carry a write that an update body made on a merging mapping over to the source's node
@@ -7352,10 +7603,9 @@ pub mod alias_identity {
         false
     }
 
-    /// Nothing to collapse without a table.
-    pub(crate) fn without_slice_collapse<R>(f: impl FnOnce() -> R) -> R {
-        f()
-    }
+    pub(crate) fn mark_rebuilt_paths(_paths: &[Expr], _doc: &OwnedValue) {}
+
+    pub(crate) fn mark_rebuilt_concrete(_path: &[OwnedValue]) {}
 
     /// Nothing is read from a table that is not there.
     pub(crate) fn nothing_written() -> bool {
@@ -56290,6 +56540,7 @@ fn eval_assign<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         original.as_ref(),
         yq_assign_detach(value_expr, &reread),
         edits_no_node(value_expr),
+        RebuiltPaths::Track,
         |value| value,
         |result, path, value, is_last_path| {
             let value = if is_last_path {
@@ -56840,7 +57091,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             through_terminal: is_alias_sensitive_assign(filter_expr)
                 && !assigns_to_its_own_target(filter_expr),
             fan_out_iterate: true,
-            collapse_slices: !is_alias_sensitive_assign(filter_expr),
+            collapse_slices: true,
         },
     );
     let mut pre = alias_identity::active().then(|| result.clone());
@@ -57065,7 +57316,28 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             && alias_slice.is_none()
             && int_mapping_keys::has_scope())
         .then(|| int_mapping_keys::enter_subpath_expr(path, &result));
-        let outcome = if let Some((prefix, tail)) = alias_slice {
+        let mut slice_handled = false;
+        let slice_outcome = if S::TAG == EvalTag::Yq
+            && pre.is_some()
+            && alias_slice.is_none()
+            && alias_identity::active()
+            && expr_contains_slice(path)
+            && yq_slice_update_body_has_write(filter_expr)
+        {
+            match eval_yq_slice_update_body::<S>(&mut result, path, filter_expr) {
+                Ok(Some(step)) => {
+                    slice_handled = true;
+                    Some(Ok(step))
+                }
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            }
+        } else {
+            None
+        };
+        let outcome = if let Some(res) = slice_outcome {
+            res
+        } else if let Some((prefix, tail)) = alias_slice {
             let _body = pre.is_some().then(alias_identity::enter_update_body);
             let _suspend_log =
                 (S::TAG == EvalTag::Yq && !prefix.is_empty()).then(yq_self_delete_log::suspend);
@@ -57158,6 +57430,12 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 }
                 if step.wrote() {
                     untouched = false;
+                }
+                if slice_handled {
+                    if let Some(prev) = pre.as_mut() {
+                        *prev = result.clone();
+                        last_rebased_idx = idx + 1;
+                    }
                 }
                 if let Some(log) = self_del_log.as_mut() {
                     if !log.ops.is_empty() {
@@ -57257,6 +57535,9 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             ));
         }
         if body_removals.is_empty() {
+            if !writes_only_below_target(filter_expr) {
+                alias_identity::mark_rebuilt_paths(remaining, pre);
+            }
             if update_replaces_nodes(filter_expr) {
                 alias_identity::detach_replaced(pre, &result, remaining);
             }
@@ -57275,6 +57556,573 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 
     QueryResult::Owned(result)
+}
+
+/// Whether `expr` contains a slice step in a resolved update path (#8139).
+fn expr_contains_slice(expr: &Expr) -> bool {
+    match expr {
+        Expr::Slice { .. } | Expr::SliceExpr { .. } => true,
+        Expr::Pipe(stages) => stages.iter().any(expr_contains_slice),
+        Expr::Paren(inner) | Expr::Optional(inner) => expr_contains_slice(inner),
+        _ => false,
+    }
+}
+
+/// Whether an update body contains a write, delete, or key rename that may reach an anchored node
+/// through a slice member (#8139).
+fn yq_slice_update_body_has_write(expr: &Expr) -> bool {
+    any_subexpr(expr, &mut |e| {
+        matches!(
+            e,
+            Expr::Assign { .. }
+                | Expr::Update { .. }
+                | Expr::CompoundAssign { .. }
+                | Expr::AlternativeAssign { .. }
+                | Expr::MetaAssign {
+                    slot: MetaSlot::KeyName,
+                    ..
+                }
+                | Expr::Builtin(Builtin::Del(_) | Builtin::DelPaths(_) | Builtin::SetPath(_, _))
+        )
+    })
+}
+
+/// Whether `path` in a nested update targets `.` itself (`.`, `select(...)`, `. | select(...)`,
+/// #8139).
+fn yq_slice_target_is_root(path: &Expr) -> bool {
+    match path {
+        Expr::Identity | Expr::Builtin(Builtin::Select(_)) => true,
+        Expr::Paren(inner) | Expr::Optional(inner) => yq_slice_target_is_root(inner),
+        Expr::Pipe(stages) => stages.iter().all(yq_slice_target_is_root),
+        _ => false,
+    }
+}
+
+/// Prepends `slice_steps` onto `inner`, distributing across top-level commas (#8139).
+fn prepend_slice_path(slice_steps: &[Expr], inner: &Expr) -> Expr {
+    match inner {
+        Expr::Paren(inner) => prepend_slice_path(slice_steps, inner),
+        Expr::Comma(branches) => Expr::Comma(
+            branches
+                .iter()
+                .map(|branch| prepend_slice_path(slice_steps, branch))
+                .collect(),
+        ),
+        Expr::Identity => {
+            if slice_steps.len() == 1 {
+                slice_steps[0].clone()
+            } else {
+                Expr::Pipe(slice_steps.to_vec().into())
+            }
+        }
+        other => {
+            let mut stages = vec_with_capacity(slice_steps.len() + 1);
+            stages.extend_from_slice(slice_steps);
+            stages.push(other.clone());
+            Expr::Pipe(stages.into())
+        }
+    }
+}
+
+/// Resolves a slice-containing update `path` over `doc` into concrete `(slice_steps, copy_val)`
+/// targets when its first slice targets an eligible sequence (#8139).
+#[inline(never)]
+fn resolve_slice_update_targets<S: EvalSemantics>(
+    doc: &OwnedValue,
+    path: &Expr,
+) -> Result<Option<Vec<(Vec<Expr>, OwnedValue)>>, EvalEscape> {
+    let mut components = Vec::new();
+    push_path_components(&mut components, path);
+    let mut prefix: Vec<OwnedValue> = Vec::new();
+    let mut pre_steps: Vec<Expr> = Vec::new();
+    let mut cur: &OwnedValue = doc;
+    let mut targets: Vec<(Vec<Expr>, OwnedValue)> = Vec::new();
+    let mut seen_slice = false;
+
+    for component in &components {
+        let (step, optional) = unwrap_path_component(component);
+        let wrap = |e: Expr| {
+            if optional {
+                Expr::Optional(Box::new(e))
+            } else {
+                e
+            }
+        };
+        if seen_slice {
+            let mut next_targets = vec_with_capacity(targets.len());
+            for (mut t_steps, t_val) in targets {
+                match step {
+                    Expr::Slice {
+                        start,
+                        end,
+                        start_key: None,
+                        end_key: None,
+                    } => {
+                        if !matches!(t_val, OwnedValue::Array(_)) {
+                            return Ok(None);
+                        }
+                        let Some(sliced) = slice_owned_value(&t_val, *start, *end, optional)
+                            .map_err(EvalEscape::from)?
+                        else {
+                            return Ok(None);
+                        };
+                        t_steps.push(component.clone());
+                        next_targets.push((t_steps, sliced));
+                    }
+                    Expr::Index { idx, key } => match t_val {
+                        OwnedValue::Array(items) if key.is_none() => {
+                            let Some(at) = array_slot(items.len(), *idx) else {
+                                return Ok(None);
+                            };
+                            t_steps.push(component.clone());
+                            next_targets.push((t_steps, items[at].clone()));
+                        }
+                        OwnedValue::Object(map) => {
+                            let key_val = index_component_value(*idx, key.as_ref());
+                            let Some(text) = yq_scalar_text::<S>(&key_val) else {
+                                return Ok(None);
+                            };
+                            let Some(next) = map.get(text.as_ref()) else {
+                                return Ok(None);
+                            };
+                            t_steps.push(component.clone());
+                            next_targets.push((t_steps, next.clone()));
+                        }
+                        _ => return Ok(None),
+                    },
+                    Expr::Field(name) => match t_val {
+                        OwnedValue::Object(map) => {
+                            let Some(next) = map.get(name.as_str()) else {
+                                return Ok(None);
+                            };
+                            t_steps.push(component.clone());
+                            next_targets.push((t_steps, next.clone()));
+                        }
+                        OwnedValue::Array(items) => {
+                            let Some(idx) = yq_field_name_as_index::<S>(name) else {
+                                return Ok(None);
+                            };
+                            let Some(at) = array_slot(items.len(), idx) else {
+                                return Ok(None);
+                            };
+                            t_steps.push(component.clone());
+                            next_targets.push((t_steps, items[at].clone()));
+                        }
+                        _ => return Ok(None),
+                    },
+                    Expr::Iterate => match t_val {
+                        OwnedValue::Array(items) => {
+                            for (i, item) in items.iter().enumerate() {
+                                let Ok(idx) = i64::try_from(i) else {
+                                    break;
+                                };
+                                let mut s = vec_with_capacity(t_steps.len() + 1);
+                                s.extend_from_slice(&t_steps);
+                                s.push(wrap(Expr::Index { idx, key: None }));
+                                next_targets.push((s, item.clone()));
+                            }
+                        }
+                        OwnedValue::Object(map) => {
+                            for (k, item) in &map {
+                                let mut s = vec_with_capacity(t_steps.len() + 1);
+                                s.extend_from_slice(&t_steps);
+                                s.push(wrap(Expr::Field(k.to_owned())));
+                                next_targets.push((s, item.clone()));
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                }
+            }
+            targets = next_targets;
+        } else {
+            match step {
+                Expr::Field(name) => match cur {
+                    OwnedValue::Object(map) => {
+                        let Some(next) = map.get(name.as_str()) else {
+                            return Ok(None);
+                        };
+                        cur = next;
+                        prefix.push(OwnedValue::string(name.clone()));
+                        pre_steps.push(component.clone());
+                    }
+                    OwnedValue::Array(items) => {
+                        let Some(idx) = yq_field_name_as_index::<S>(name) else {
+                            return Ok(None);
+                        };
+                        let Some(at) = array_slot(items.len(), idx) else {
+                            return Ok(None);
+                        };
+                        let Ok(at_i64) = i64::try_from(at) else {
+                            return Ok(None);
+                        };
+                        cur = &items[at];
+                        prefix.push(OwnedValue::Int(at_i64));
+                        pre_steps.push(component.clone());
+                    }
+                    _ => return Ok(None),
+                },
+                Expr::Index { idx, key } => match cur {
+                    OwnedValue::Array(items) if key.is_none() => {
+                        let Some(at) = array_slot(items.len(), *idx) else {
+                            return Ok(None);
+                        };
+                        let Ok(at_i64) = i64::try_from(at) else {
+                            return Ok(None);
+                        };
+                        cur = &items[at];
+                        prefix.push(OwnedValue::Int(at_i64));
+                        pre_steps.push(component.clone());
+                    }
+                    OwnedValue::Object(map) => {
+                        let key_val = index_component_value(*idx, key.as_ref());
+                        let Some(text) = yq_scalar_text::<S>(&key_val) else {
+                            return Ok(None);
+                        };
+                        let Some(next) = map.get(text.as_ref()) else {
+                            return Ok(None);
+                        };
+                        cur = next;
+                        prefix.push(OwnedValue::string(text.into_owned()));
+                        pre_steps.push(component.clone());
+                    }
+                    _ => return Ok(None),
+                },
+                Expr::Slice {
+                    start,
+                    end,
+                    start_key: None,
+                    end_key: None,
+                } => {
+                    if !matches!(cur, OwnedValue::Array(_))
+                        || !alias_identity::can_collapse_slice_at(&prefix, doc)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(sliced) =
+                        slice_owned_value(cur, *start, *end, optional).map_err(EvalEscape::from)?
+                    else {
+                        return Ok(None);
+                    };
+                    pre_steps.push(component.clone());
+                    targets.push((core::mem::take(&mut pre_steps), sliced));
+                    seen_slice = true;
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    Ok(seen_slice.then_some(targets))
+}
+
+/// Evaluates an assignment RHS against the slice target's `copy_val` and lowers its last yq output
+/// into a literal expression (#8139).
+fn eval_slice_rhs_literal<S: EvalSemantics>(
+    rhs: &Expr,
+    copy_val: &OwnedValue,
+    optional: bool,
+) -> Result<Option<Expr>, EvalEscape> {
+    if matches!(unwrap_paren(rhs), Expr::Literal(_)) {
+        return Ok(Some(rhs.clone()));
+    }
+    let _iso = alias_identity::isolate_subexpr::<S>();
+    let (values, escape) = eval_owned_multi_keep_partial::<S>(rhs, copy_val);
+    if let Some(esc) = escape {
+        return match esc {
+            EvalEscape::Error(_) if optional => Ok(None),
+            other => Err(other),
+        };
+    }
+    Ok(values.into_iter().last().map(|v| owned_to_expr(&v)))
+}
+
+/// Evaluates a synthesized write expression against the live document `doc` (#8139).
+fn eval_doc_write<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    write_expr: &Expr,
+    optional: bool,
+) -> Result<(), EvalEscape> {
+    match eval_owned_multi::<S>(write_expr, doc) {
+        Ok(outputs) => {
+            if let Some(next) = outputs.into_iter().last() {
+                *doc = next;
+            }
+            Ok(())
+        }
+        Err(EvalEscape::Error(_)) if optional => Ok(()),
+        Err(esc) => Err(esc),
+    }
+}
+
+/// Evaluates one stage against the detached slice `copy_val` without mutating the outer alias
+/// table (#8139).
+fn eval_copy_step<S: EvalSemantics>(
+    copy_val: &mut OwnedValue,
+    expr: &Expr,
+    optional: bool,
+) -> Result<bool, EvalEscape> {
+    let _iso = alias_identity::isolate_subexpr::<S>();
+    match eval_owned_multi_first::<S>(expr, copy_val, Reentry::REBUILT) {
+        Ok(Some(next)) => {
+            *copy_val = next;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(EvalEscape::Error(_)) if optional => Ok(false),
+        Err(esc) => Err(esc),
+    }
+}
+
+/// Runs one stage of a slice-targeted update body (`P |= F`), forwarding writes that step past
+/// `slice_steps` through an alias or merged member onto `doc` while discarding copy-only writes
+/// (#8139).
+#[inline(never)]
+fn apply_slice_body_stage<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    slice_steps: &[Expr],
+    copy_val: &mut OwnedValue,
+    expr: &Expr,
+    detached: &mut bool,
+    optional: bool,
+) -> Result<bool, EvalEscape> {
+    match expr {
+        Expr::Paren(inner) => {
+            apply_slice_body_stage::<S>(doc, slice_steps, copy_val, inner, detached, optional)
+        }
+        Expr::Optional(inner) => {
+            apply_slice_body_stage::<S>(doc, slice_steps, copy_val, inner, detached, true)
+        }
+        Expr::Identity => Ok(true),
+        Expr::Builtin(Builtin::Empty) => Ok(false),
+        Expr::Builtin(Builtin::Select(cond)) => {
+            let _iso = alias_identity::isolate_subexpr::<S>();
+            let (values, escape) = eval_owned_multi_keep_partial::<S>(cond, copy_val);
+            if let Some(esc) = escape {
+                return match esc {
+                    EvalEscape::Error(_) if optional => Ok(false),
+                    other => Err(other),
+                };
+            }
+            Ok(values.iter().any(OwnedValue::is_truthy))
+        }
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                if !apply_slice_body_stage::<S>(
+                    doc,
+                    slice_steps,
+                    copy_val,
+                    stage,
+                    detached,
+                    optional,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Expr::Assign {
+            path: inner_path,
+            value: rhs,
+        } => {
+            if *detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+                if is_root_path(inner_path) {
+                    *detached = true;
+                }
+                return Ok(kept);
+            }
+            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+                return Ok(true);
+            };
+            let full_path = prepend_slice_path(slice_steps, inner_path);
+            let full_write = Expr::Assign {
+                path: Box::new(full_path),
+                value: Box::new(rhs_lit.clone()),
+            };
+            eval_doc_write::<S>(doc, &full_write, optional)?;
+            let copy_write = Expr::Assign {
+                path: inner_path.clone(),
+                value: Box::new(rhs_lit),
+            };
+            eval_copy_step::<S>(copy_val, &copy_write, optional)
+        }
+        Expr::CompoundAssign {
+            op,
+            path: inner_path,
+            value: rhs,
+        } => {
+            if *detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+                if is_root_path(inner_path) {
+                    *detached = true;
+                }
+                return Ok(kept);
+            }
+            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+                return Ok(true);
+            };
+            let full_path = prepend_slice_path(slice_steps, inner_path);
+            let full_write = Expr::CompoundAssign {
+                op: *op,
+                path: Box::new(full_path),
+                value: Box::new(rhs_lit.clone()),
+            };
+            eval_doc_write::<S>(doc, &full_write, optional)?;
+            let copy_write = Expr::CompoundAssign {
+                op: *op,
+                path: inner_path.clone(),
+                value: Box::new(rhs_lit),
+            };
+            eval_copy_step::<S>(copy_val, &copy_write, optional)
+        }
+        Expr::AlternativeAssign {
+            path: inner_path,
+            value: rhs,
+        } => {
+            if *detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+                if is_root_path(inner_path) {
+                    *detached = true;
+                }
+                return Ok(kept);
+            }
+            let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+                return Ok(true);
+            };
+            let full_path = prepend_slice_path(slice_steps, inner_path);
+            let full_write = Expr::AlternativeAssign {
+                path: Box::new(full_path),
+                value: Box::new(rhs_lit.clone()),
+            };
+            eval_doc_write::<S>(doc, &full_write, optional)?;
+            let copy_write = Expr::AlternativeAssign {
+                path: inner_path.clone(),
+                value: Box::new(rhs_lit),
+            };
+            eval_copy_step::<S>(copy_val, &copy_write, optional)
+        }
+        Expr::Update {
+            path: inner_path,
+            filter: inner_filter,
+        } if yq_slice_target_is_root(inner_path) => {
+            if !apply_slice_body_stage::<S>(
+                doc,
+                slice_steps,
+                copy_val,
+                inner_path,
+                detached,
+                optional,
+            )? {
+                return Ok(true);
+            }
+            let _ = apply_slice_body_stage::<S>(
+                doc,
+                slice_steps,
+                copy_val,
+                inner_filter,
+                detached,
+                optional,
+            )?;
+            Ok(true)
+        }
+        Expr::Update {
+            path: inner_path,
+            filter: inner_filter,
+        } => {
+            if *detached {
+                return eval_copy_step::<S>(copy_val, expr, optional);
+            }
+            let full_path = prepend_slice_path(slice_steps, inner_path);
+            let full_write = Expr::Update {
+                path: Box::new(full_path),
+                filter: inner_filter.clone(),
+            };
+            eval_doc_write::<S>(doc, &full_write, optional)?;
+            eval_copy_step::<S>(copy_val, expr, optional)
+        }
+        Expr::Builtin(Builtin::Del(inner_path)) => {
+            if *detached || is_root_path(inner_path) {
+                let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+                if is_root_path(inner_path) {
+                    *detached = true;
+                }
+                return Ok(kept);
+            }
+            let full_path = prepend_slice_path(slice_steps, inner_path);
+            let full_del = Expr::Builtin(Builtin::Del(Box::new(full_path)));
+            eval_doc_write::<S>(doc, &full_del, optional)?;
+            eval_copy_step::<S>(copy_val, expr, optional)
+        }
+        Expr::MetaAssign {
+            target,
+            slot: MetaSlot::KeyName,
+            value: rhs,
+            is_update,
+        } => {
+            if *detached {
+                return eval_copy_step::<S>(copy_val, expr, optional);
+            }
+            let Some(inner_prefix) = target.key_node_prefix() else {
+                return eval_copy_step::<S>(copy_val, expr, optional);
+            };
+            let rhs_expr = if *is_update {
+                (**rhs).clone()
+            } else {
+                let Some(rhs_lit) = eval_slice_rhs_literal::<S>(rhs, copy_val, optional)? else {
+                    return Ok(true);
+                };
+                rhs_lit
+            };
+            let full_prefix = prepend_slice_path(slice_steps, &inner_prefix);
+            let full_target = Expr::Pipe(vec![full_prefix, Expr::Builtin(Builtin::Key)].into());
+            let full_meta = Expr::MetaAssign {
+                target: Box::new(full_target),
+                slot: MetaSlot::KeyName,
+                value: Box::new(rhs_expr.clone()),
+                is_update: *is_update,
+            };
+            eval_doc_write::<S>(doc, &full_meta, optional)?;
+            let copy_meta = Expr::MetaAssign {
+                target: target.clone(),
+                slot: MetaSlot::KeyName,
+                value: Box::new(rhs_expr),
+                is_update: *is_update,
+            };
+            eval_copy_step::<S>(copy_val, &copy_meta, optional)
+        }
+        _ => {
+            let kept = eval_copy_step::<S>(copy_val, expr, optional)?;
+            *detached = true;
+            Ok(kept)
+        }
+    }
+}
+
+/// Evaluates a yq update whose target path still holds a slice over an eligible sequence and whose
+/// body contains a write/delete/rename (#8139).
+#[inline(never)]
+fn eval_yq_slice_update_body<S: EvalSemantics>(
+    doc: &mut OwnedValue,
+    path: &Expr,
+    filter_expr: &Expr,
+) -> Result<Option<UpdateStep>, EvalEscape> {
+    let Some(targets) = resolve_slice_update_targets::<S>(doc, path)? else {
+        return Ok(None);
+    };
+    for (slice_steps, mut copy_val) in targets {
+        let mut detached = false;
+        let _ = apply_slice_body_stage::<S>(
+            doc,
+            &slice_steps,
+            &mut copy_val,
+            filter_expr,
+            &mut detached,
+            false,
+        )?;
+    }
+    Ok(Some(UpdateStep::Wrote))
 }
 
 /// Whether a yq `L |= R` that raised may be asked again for the error real yq raises (#8209):
@@ -60327,6 +61175,13 @@ fn yq_assign_detach<'r>(
     }
 }
 
+/// Whether [`fork_rhs_over_paths`] marks its target paths as rebuilt in `alias_identity` (#8139).
+#[derive(Clone, Copy)]
+enum RebuiltPaths {
+    Track,
+    Skip,
+}
+
 /// Shared RHS-fork loop for `eval_assign`/`eval_compound_assign`/
 /// `eval_alternative_assign` (#1844): forks a whole document per RHS
 /// output (`rhs_values` and `terminal` already normalized by
@@ -60357,6 +61212,7 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
     detach: Detach<'_>,
     // Whether the right side edits no node it reads ([`edits_no_node`], #9000).
     replaces: bool,
+    rebuilt: RebuiltPaths,
     mut prepare: impl FnMut(OwnedValue) -> State,
     mut write_one: impl FnMut(&mut OwnedValue, &Expr, &mut State, bool) -> Result<(), EvalEscape>,
 ) -> QueryResult<'a, W> {
@@ -60434,6 +61290,9 @@ fn fork_rhs_over_paths<'a, W: Clone + AsRef<[u64]>, State>(
             }
         }
         if let Some(pre) = &pre {
+            if matches!(rebuilt, RebuiltPaths::Track) {
+                alias_identity::mark_rebuilt_paths(paths, pre);
+            }
             if replaces {
                 alias_identity::detach_replaced(pre, &result, paths);
             }
@@ -60525,6 +61384,7 @@ fn eval_update_multi<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         original.as_ref(),
         detach,
         replaces,
+        RebuiltPaths::Track,
         // The right side is kept beside its filter only for that merge.
         |rhs_value| {
             let kept = only_existing_merge.map(|_| rhs_value.clone());
@@ -61423,19 +62283,15 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ));
         // patchcov: coverage end
     };
-    // A rename still renames nothing through a slice (#8106), so its target is not created
-    // through one either (#8139).
     let noop = yq_pathless_noop::enter(false);
-    let resolved = alias_identity::without_slice_collapse(|| {
-        yq_resolve_assign_targets::<W, S>(
-            &prefix,
-            value_expr,
-            &input,
-            optional,
-            ScalarNoop::On,
-            false,
-        )
-    });
+    let resolved = yq_resolve_assign_targets::<W, S>(
+        &prefix,
+        value_expr,
+        &input,
+        optional,
+        ScalarNoop::On,
+        false,
+    );
     drop(noop);
     let yq_targets = match resolved {
         Ok(Some(targets)) => targets,
@@ -61449,10 +62305,11 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ..
     } = yq_targets;
     // Each target as the concrete path it names in the vivified document (`.a[]` as `.a.x`, `.a.y`).
-    // #8934: when the prefix uses `parent`/`parent(n)`, `yq_resolve_assign_targets` has already
-    // resolved the parent path(s) in write-target mode; expand each resolved path rather than
-    // re-running `path(...)` on the raw `parent` expression.
-    let concrete = if reads_parent(&prefix) {
+    // #8934 / #8139: when the prefix uses `parent`/`parent(n)` or when `alias_identity` is active,
+    // `yq_resolve_assign_targets` has already resolved and redirected the target path(s) (including
+    // collapsing slice-alias/merge-key paths onto their anchors), so expand each resolved path
+    // rather than re-running `path(...)` on the raw expression.
+    let concrete = if reads_parent(&prefix) || alias_identity::active() {
         let mut expanded = vec_with_capacity(resolved_targets.len());
         let mut ok = true;
         for resolved_path in &resolved_targets {
@@ -61505,8 +62362,12 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                 Err(e) => return suppress_or_raise(e, optional),
             }
         }
+        let pre = alias_identity::active().then(|| pristine.clone());
         if let Err(e) = rename_members(&mut pristine, &pending) {
             return suppress_or_raise(e, optional);
+        }
+        if let Some(pre) = &pre {
+            alias_identity::mirror_after_write(pre, &mut pristine);
         }
         return QueryResult::Owned(pristine);
     }
@@ -61535,6 +62396,7 @@ fn eval_key_rename_resolved<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         None,
         Detach::Off,
         false,
+        RebuiltPaths::Skip,
         |value| (value, Vec::<(Expr, String)>::new()),
         |result, path, (value, pending), is_last_path| {
             let (text, _) = rename_key_text::<S>(value)?;
@@ -125395,6 +126257,7 @@ fn setpath_write<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics, const YQ_SETPATH
     match set_value_at_path_impl::<S, YQ_SETPATH>(owned, &path, new_val) {
         Ok(mut result) => {
             if let Some(pre) = &pre {
+                alias_identity::mark_rebuilt_concrete(&path);
                 if replaces {
                     let target = path.iter().cloned().collect();
                     alias_identity::detach_replaced_at(pre, &result, vec![target]);
