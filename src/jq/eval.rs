@@ -3318,16 +3318,59 @@ pub mod alias_identity {
     /// aliases outside the replaced container still name one node between them.
     ///
     /// `targets` are the paths the write named, already redirected. A write *at* the anchor or
-    /// below it edits the node, and is mirrored as ever. A target that is not a chain of keys and
-    /// indices (a slice) is left alone.
+    /// below it edits the node, and is mirrored as ever. A target that is not a chain of keys,
+    /// indices and iterations (a slice) is left alone.
     pub(crate) fn detach_replaced(pre: &OwnedValue, post: &OwnedValue, targets: &[Expr]) {
-        if active() {
+        // With no anchor left to replace, the targets are not spelled out.
+        if with_table(|table| !table.groups.is_empty()) == Some(true) {
             let targets = targets
                 .iter()
-                .filter_map(super::static_delete_path)
+                .flat_map(|target| written_positions(pre, target))
                 .collect();
             detach_replaced_at(pre, post, targets);
         }
+    }
+
+    /// The positions `target` names in `pre`, an iteration spelled out; none for a target holding
+    /// any other step.
+    fn written_positions(pre: &OwnedValue, target: &Expr) -> Vec<Vec<OwnedValue>> {
+        let mut steps = Vec::new();
+        super::push_path_components(&mut steps, target);
+        let mut positions = vec![Vec::new()];
+        for mut step in &steps {
+            while let Expr::Paren(inner) | Expr::Optional(inner) = step {
+                step = inner;
+            }
+            if matches!(step, Expr::Iterate) {
+                positions = positions
+                    .into_iter()
+                    .flat_map(|at: Vec<OwnedValue>| {
+                        let children: Vec<OwnedValue> = match get_value_at_path(pre, &at).as_ref() {
+                            Some(OwnedValue::Array(items)) => {
+                                (0..items.len() as i64).map(OwnedValue::Int).collect()
+                            }
+                            Some(OwnedValue::Object(entries)) => entries
+                                .keys()
+                                .map(|key| OwnedValue::String(key.into()))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        children.into_iter().map(move |child| {
+                            let mut position = at.clone();
+                            position.push(child);
+                            position
+                        })
+                    })
+                    .collect();
+            } else if let Some(component) = super::update_delete_component(step) {
+                for position in &mut positions {
+                    position.push(component.clone());
+                }
+            } else {
+                return Vec::new();
+            }
+        }
+        positions
     }
 
     /// [`detach_replaced`] for targets already spelled as path steps (`setpath`).
@@ -3342,15 +3385,21 @@ pub mod alias_identity {
         let Some(table) = TABLE.with(|t| t.borrow().clone()) else {
             return;
         };
-        // `.a[-1]` names the position a group's path spells from the front.
+        // As a group's path spells them: `setpath`'s steps may be number literals, and `.a[-1]`
+        // names a position that path counts from the front.
         for target in &mut targets {
             for at in 0..target.len() {
-                let OwnedValue::Int(idx @ ..0) = target[at] else {
+                let Some(idx) = target[at].as_i64() else {
                     continue;
                 };
-                if let Some(OwnedValue::Array(items)) = get_value_at_path(pre, &target[..at]) {
-                    target[at] = OwnedValue::Int(idx + items.len() as i64);
-                }
+                target[at] = match get_value_at_path(pre, &target[..at]) {
+                    // `.m[1]` on a mapping names the key that path spells `"1"`.
+                    Some(OwnedValue::Object(_)) => OwnedValue::String(idx.to_string().into()),
+                    Some(OwnedValue::Array(items)) if idx < 0 => {
+                        OwnedValue::Int(idx + items.len() as i64)
+                    }
+                    _ => OwnedValue::Int(idx),
+                };
             }
         }
         // As keys, so that a wide write over many anchors asks each path once per step.
