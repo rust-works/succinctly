@@ -535,12 +535,12 @@ use crate::json::light::{
 };
 
 use super::expr::{
-    retention_scope, ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BoundBody, Builtin, CompareOp,
-    Expr, FormatType, FuncDefBound, FuncDefData, Libm1, Libm2, Libm3, Literal, LoadKind,
-    LuaOptions, MergeFlags, MetaSlot, NumberKey, ObjectEntry, ObjectKey, Origin, Param, Pattern,
-    PatternEntry, PipeStages, PureArgRoute, SharedArg, SliceBoundKey, StageClass, StringPart,
-    TailPlan, TextCodec, Tracked, XmlOptions, YqAsWithOuter, YqBindSlot, YqBindStep, YqOuterDoc,
-    YqOutputEncoder,
+    retention_scope, ArithOp, ArithSettleMemo, AssignOp, BindOrigin, BindStamp, BoundBody,
+    BoundLink, Builtin, CompareOp, Expr, FormatType, FuncDefBound, FuncDefData, Libm1, Libm2,
+    Libm3, Literal, LoadKind, LuaOptions, MergeFlags, MetaSlot, NumberKey, ObjectEntry, ObjectKey,
+    Origin, Param, Pattern, PatternEntry, PipeStages, PureArgRoute, SharedArg, SliceBoundKey,
+    StageClass, StringPart, TailPlan, TextCodec, Tracked, XmlOptions, YqAsWithOuter, YqBindSlot,
+    YqBindStep, YqOuterDoc, YqOutputEncoder,
 };
 use super::value::FieldMap;
 use super::value::{
@@ -2403,6 +2403,7 @@ pub mod alias_identity {
         vec_with_capacity, Expr, MergeFlags, MergedMapping, MergedMember, MergedSlot, MergedSource,
         NumberRepr, ObjectMap, OwnedValue, RemovalOp, YqBindSlot, YqBindStep,
     };
+    use crate::jq::expr::{BindStamp, BoundLink};
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use std::cell::RefCell;
@@ -5972,6 +5973,9 @@ pub mod alias_identity {
         /// The node read from this position of the document the write starts from, or `None`
         /// where the filter does not name one position.
         Read(Option<Vec<OwnedValue>>),
+        /// A variable's node, whose alias link its binding recorded (#9051): `None` for a node
+        /// that is no alias.
+        Linked(Option<AliasLink>),
     }
 
     /// Bring the alias table in line with the nodes this write puts at `paths` (resolved and
@@ -5993,8 +5997,9 @@ pub mod alias_identity {
     /// A variable is read at the slot it was bound from (#9009) in the filter's first write
     /// (`first`: nothing was written before this write resolved its targets) over the document
     /// as read, where nothing can have moved that slot since the binding, and in a later write
-    /// when no write ran since the binding and the slot still holds the value bound (#9039);
-    /// `select` passes its node on. A value whose position the filter does not name leaves the
+    /// when no write ran since the binding and the slot still holds the value bound (#9039).
+    /// Otherwise the node's alias link as the binding recorded it decides, since yq's variable
+    /// holds the node itself (#9051); `select` passes its node on. A value whose position the filter does not name leaves the
     /// table as it was.
     pub(crate) fn sever_rebound(
         paths: &[Expr],
@@ -6006,8 +6011,26 @@ pub mod alias_identity {
             let fresh = table.fresh_over(first, doc) || table.fresh_but_for(first, doc, paths);
             // A variable bound since the last write reads its slot too, while the slot still
             // holds the value it bound (#9039).
-            let slots = |steps: &[YqBindStep], at: u32, bound: &OwnedValue| {
-                fresh || (at == writes && bind_slot_value(doc, steps) == Some(bound))
+            let slots = |steps: &[YqBindStep], stamp: &BindStamp, bound: &OwnedValue| {
+                if fresh || (stamp.writes == writes && bind_slot_value(doc, steps) == Some(bound)) {
+                    return ValueSource::Read(steps.iter().map(bind_step_value).collect());
+                }
+                // Otherwise the node's link as the binding saw it, which no later write changes:
+                // an alias stays one while its anchor still holds the bound value (#9051).
+                match &stamp.link {
+                    BoundLink::Unknown => ValueSource::Read(None),
+                    BoundLink::Plain => ValueSource::Linked(None),
+                    BoundLink::Alias(def) => table
+                        .groups
+                        .iter()
+                        .position(|(at, _)| position_key(at).as_ref() == Some(def))
+                        .filter(|&idx| {
+                            get_value_at_path(doc, &table.groups[idx].0).as_ref() == Some(bound)
+                        })
+                        .map_or(ValueSource::Read(None), |idx| {
+                            ValueSource::Linked(Some(AliasLink::Group(idx)))
+                        }),
+                }
             };
             // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
             // `Some(Some(to))`: it links each target into the group `to`.
@@ -6020,6 +6043,7 @@ pub mod alias_identity {
                         (Expr::TrackedVar(_), ValueSource::Read(at)) => at
                             .and_then(|steps| position_key(&steps))
                             .map(|key| table.link_of(&key)),
+                        (_, ValueSource::Linked(to)) => Some(to),
                         (_, ValueSource::Read(_)) => None,
                     }
                 }
@@ -6028,6 +6052,7 @@ pub mod alias_identity {
                     ValueSource::Read(at) => at
                         .and_then(|steps| position_key(&steps))
                         .map(|key| table.link_of(&key)),
+                    ValueSource::Linked(to) => Some(to),
                 },
             }?;
             let mut cut = HashSet::new();
@@ -6064,6 +6089,31 @@ pub mod alias_identity {
         TABLE.with(|t| *t.borrow_mut() = Some(Rc::new(next)));
     }
 
+    /// A bound slot's step as a path component.
+    fn bind_step_value(step: &YqBindStep) -> Option<OwnedValue> {
+        match step {
+            YqBindStep::Field(name) => Some(OwnedValue::String(name.as_str().into())),
+            YqBindStep::Index(idx) => i64::try_from(*idx).ok().map(OwnedValue::Int),
+        }
+    }
+
+    /// The alias link of the node at a binding's slot, as the table sees it now (#9051).
+    pub(crate) fn bound_link(steps: &[YqBindStep]) -> BoundLink {
+        with_table(|table| {
+            let path: Option<Vec<OwnedValue>> = steps.iter().map(bind_step_value).collect();
+            let key = position_key(&path?)?;
+            match table.link_of(&key) {
+                None => Some(BoundLink::Plain),
+                Some(AliasLink::Group(idx)) => {
+                    position_key(&table.groups[idx].0).map(BoundLink::Alias)
+                }
+                Some(AliasLink::External(_)) => None,
+            }
+        })
+        .flatten()
+        .unwrap_or(BoundLink::Unknown)
+    }
+
     /// The value at a variable's bound slot in `doc`, if the slot is there.
     fn bind_slot_value<'d>(doc: &'d OwnedValue, steps: &[YqBindStep]) -> Option<&'d OwnedValue> {
         steps.iter().try_fold(doc, |at, step| match (step, at) {
@@ -6079,7 +6129,7 @@ pub mod alias_identity {
     fn value_source(
         expr: &Expr,
         doc: &OwnedValue,
-        slots: &dyn Fn(&[YqBindStep], u32, &OwnedValue) -> bool,
+        slots: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
     ) -> ValueSource {
         match expr {
             Expr::Paren(inner) => value_source(inner, doc, slots),
@@ -6095,16 +6145,10 @@ pub mod alias_identity {
                 ValueSource::Built
             }
             // A variable reads the node at the slot it was bound from (#9009).
-            Expr::TrackedVar(marker) => ValueSource::Read(match &marker.yq_bind_slot {
-                Some(YqBindSlot::Live(steps, at)) if slots(steps, *at, &marker.value) => steps
-                    .iter()
-                    .map(|step| match step {
-                        YqBindStep::Field(name) => Some(OwnedValue::String(name.as_str().into())),
-                        YqBindStep::Index(idx) => i64::try_from(*idx).ok().map(OwnedValue::Int),
-                    })
-                    .collect(),
-                _ => None,
-            }),
+            Expr::TrackedVar(marker) => match &marker.yq_bind_slot {
+                Some(YqBindSlot::Live(steps, stamp)) => slots(steps, stamp, &marker.value),
+                _ => ValueSource::Read(None),
+            },
             Expr::Pipe(stages) => {
                 let mut flat = Vec::new();
                 flatten_stages(stages, &mut flat);
@@ -6178,7 +6222,7 @@ pub mod alias_identity {
     fn builds(
         expr: &Expr,
         doc: &OwnedValue,
-        slots: &dyn Fn(&[YqBindStep], u32, &OwnedValue) -> bool,
+        slots: &dyn Fn(&[YqBindStep], &BindStamp, &OwnedValue) -> ValueSource,
     ) -> bool {
         matches!(value_source(expr, doc, slots), ValueSource::Built)
     }
@@ -7421,6 +7465,11 @@ pub mod alias_identity {
 
     /// A slot stamp no [`write_count`] matches.
     pub(crate) const UNKNOWN_WRITES: u32 = u32::MAX;
+
+    /// No link is known without a table.
+    pub(crate) fn bound_link(_steps: &[super::YqBindStep]) -> crate::jq::expr::BoundLink {
+        crate::jq::expr::BoundLink::Unknown
+    }
 
     /// Nothing is an alias without a table.
     pub(crate) fn only_existing_merge(
@@ -69969,7 +70018,10 @@ pub(crate) fn rebase_yq_bind_slots<'e>(expr: &'e Expr, prefix: &[YqBindStep]) ->
     rewrite_yq_bind_slots(expr, &|slot| match slot {
         YqBindSlot::Live(steps, at) => {
             if steps.len() > prefix.len() && steps.starts_with(prefix) {
-                Some(YqBindSlot::Live(steps[prefix.len()..].to_vec(), *at))
+                Some(YqBindSlot::Live(
+                    steps[prefix.len()..].to_vec(),
+                    at.in_scope(),
+                ))
             } else {
                 Some(YqBindSlot::Detached)
             }
@@ -69996,7 +70048,10 @@ fn rebase_yq_update_filter<'e>(filter_expr: &'e Expr, path: &Expr) -> Cow<'e, Ex
     rewrite_yq_bind_slots(filter_expr, &|slot| match slot {
         YqBindSlot::Live(steps, at) => {
             if steps.len() >= prefix.len() && steps.starts_with(&prefix) {
-                Some(YqBindSlot::Live(steps[prefix.len()..].to_vec(), *at))
+                Some(YqBindSlot::Live(
+                    steps[prefix.len()..].to_vec(),
+                    at.in_scope(),
+                ))
             } else {
                 Some(YqBindSlot::Detached)
             }
@@ -130519,7 +130574,13 @@ fn yq_bind_slot_from_del_node(node: &YqDelNode) -> Option<YqBindSlot> {
                 .collect();
             Some(steps.map_or(YqBindSlot::Detached, |steps| {
                 // The del walk does not carry the variable's own stamp (#9039).
-                YqBindSlot::Live(steps, alias_identity::UNKNOWN_WRITES)
+                YqBindSlot::Live(
+                    steps,
+                    BindStamp {
+                        writes: alias_identity::UNKNOWN_WRITES,
+                        link: BoundLink::Unknown,
+                    },
+                )
             }))
         }
         YqDelNode::Detached { .. } => Some(YqBindSlot::Detached),
