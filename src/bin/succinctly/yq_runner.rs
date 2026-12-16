@@ -10849,18 +10849,6 @@ impl ReplayOrigin {
     }
 }
 
-/// Whether an alias read as `was` reads as `value` still: the same value, a float as a float and an
-/// integer as an integer (the evaluator may hold a number read as `1` as an `Int`).
-fn reads_as_before(was: &OwnedValue, value: &OwnedValue) -> bool {
-    fn floats(value: &OwnedValue) -> bool {
-        matches!(
-            value,
-            OwnedValue::Float(_) | OwnedValue::NumberLiteral(NumberRepr::Float(_), _)
-        )
-    }
-    was.identical(value) || (was == value && floats(was) == floats(value))
-}
-
 /// Pre-order half of [`enforce_anchor_soundness`]: record each declaration
 /// as it is reached and flag every alias that fails the three rules.
 ///
@@ -10894,21 +10882,10 @@ fn scan_anchor_soundness<'v, 'c>(
         // happened and lost its alias mark. It is also too loose in the other
         // direction -- `Int(1) == Float(1.0)` -- and this gate is asking
         // "would these render the same", not "are these jq-equal".
-        Some(AnchorMark::Aliases(name))
-            if !match unresolvable
-                .origin
-                .and_then(|origin| origin.keeps(name, |was| reads_as_before(was, value)))
-            {
-                // #8285: a kept alias still needs an anchor emitted before it, which `-S` can undo.
-                // #8281: a loaded document now follows writes to its anchor and through its
-                // aliases, so an alias whose value agrees with its preceding declaration stays
-                // valid too.
-                Some(kept) => {
-                    matches!(declared.get(name.as_str()), Some(d) if d.identical(value))
-                        || (kept && declared.contains_key(name.as_str()))
-                }
-                None => matches!(declared.get(name.as_str()), Some(d) if d.identical(value)),
-            } =>
+        // #8281: loaded documents now keep live alias identity across writes, so
+        // node aliases on replayed loaded trees obey the exact same soundness
+        // check as outer documents (key aliases below still consult `origin`).
+        Some(AnchorMark::Aliases(name)) if !matches!(declared.get(name.as_str()), Some(d) if d.identical(value)) =>
         {
             unresolvable.nodes.push(path.clone());
         }

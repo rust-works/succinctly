@@ -20,6 +20,8 @@ const FILES: &[(&str, &str)] = &[
         "b: &x {inner: &y {k: 1}}\nc: *x\nd: *y\n",
     ),
     ("nested_child.yaml", "m:\n  p: &y {k: 1}\n  q: *y\n"),
+    ("ext_map.yaml", "b: &x {k: 1}\nm:\n  p: *x\n  q: *x\n"),
+    ("ext_scalar.yaml", "b: &x 1\nm:\n  p: *x\n  q: *x\n"),
     ("seq.yaml", "b: &s [1, 2]\nc: *s\n"),
     ("merge.yaml", "base: &m {k: 1}\nderived:\n  <<: *m\n"),
     (
@@ -186,6 +188,74 @@ fn load_alias_identity_json_values_match_yq_8281() -> Result<()> {
             None,
             "{\"p\":{\"k\":2},\"q\":{\"k\":2}}\n",
         ),
+        // External-anchor sibling groups after subtree descent: through-writes mirror across
+        // siblings while direct replacement/deletion stays positional.
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | .q.k = 2",
+            None,
+            "{\"p\":{\"k\":2},\"q\":{\"k\":2}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | .p.k = 2",
+            None,
+            "{\"p\":{\"k\":2},\"q\":{\"k\":2}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | .p |= (.k = 2)",
+            None,
+            "{\"p\":{\"k\":2},\"q\":{\"k\":2}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | .[].k += 1",
+            None,
+            "{\"p\":{\"k\":3},\"q\":{\"k\":3}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | del(.q.k)",
+            None,
+            "{\"p\":{},\"q\":{}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | del(.p)",
+            None,
+            "{\"q\":{\"k\":1}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | .p = {\"k\": 2}",
+            None,
+            "{\"p\":{\"k\":2},\"q\":{\"k\":1}}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_scalar.yaml\") | .m | .p = 2",
+            None,
+            "{\"p\":2,\"q\":1}\n",
+        ),
+        (
+            json_args,
+            "load(\"ext_map.yaml\") | .m | .p = {\"k\": 2} | .q.k = 9",
+            None,
+            "{\"p\":{\"k\":2},\"q\":{\"k\":9}}\n",
+        ),
+        (
+            json_args,
+            "\"b: &x {k: 1}\\nm:\\n  p: *x\\n  q: *x\\n\" | from_yaml | .m | .q.k = 2",
+            None,
+            "{\"p\":{\"k\":2},\"q\":{\"k\":2}}\n",
+        ),
+        (
+            json_args,
+            "load(\"scalar.yaml\") | .b = 2 | .c = 1",
+            None,
+            "{\"b\":2,\"c\":1}\n",
+        ),
         (
             json_args,
             "load(\"redeclared.yaml\") | .b = 9",
@@ -313,6 +383,7 @@ fn load_alias_identity_yaml_presentation_and_inplace_8281() -> Result<()> {
     let cases: &[(&str, &str)] = &[
         ("load(\"scalar.yaml\") | .b = 2", "b: &a 2\nc: *a\n"),
         ("load(\"scalar.yaml\") | .c = 2", "b: &a 1\nc: 2\n"),
+        ("load(\"scalar.yaml\") | .b = 2 | .c = 1", "b: &a 2\nc: 1\n"),
         ("load(\"map.yaml\") | .c.d = 2", "b: &x {d: 2}\nc: *x\n"),
         ("load(\"map.yaml\") | .b.d = 2", "b: &x {d: 2}\nc: *x\n"),
         (
@@ -503,6 +574,80 @@ fn load_alias_identity_is_strictly_scoped_and_never_leaks_8281() -> Result<()> {
             "load_str(\"scalar.yaml\")",
             None,
             "\"b: &a 1\\nc: *a\\n\"\n",
+        ),
+        // Plain outer-document aliases stay live across `//`, `if`, and root-keeping `def`.
+        ("(. // {}) | .b = 2", Some("scalar.yaml"), "{\"b\":2,\"c\":2}\n"),
+        (
+            "((\"false\" | from_yaml) // .) | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":2}\n",
+        ),
+        (
+            "(false // .) | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":2}\n",
+        ),
+        (
+            "(if true then . else {} end) | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":2}\n",
+        ),
+        (
+            "(if false then . else {\"b\": 1, \"c\": 1} end) | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":1}\n",
+        ),
+        (
+            "def touch: .x = 1; touch | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":2,\"x\":1}\n",
+        ),
+        (
+            "def id: .; id | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":2}\n",
+        ),
+        (
+            "def f: load(\"map.yaml\"); f | .c.d = 2",
+            None,
+            "{\"b\":{\"d\":2},\"c\":{\"d\":2}}\n",
+        ),
+        // No stale PENDING_LOADED leakage across try/catch, //, comma, or compare.
+        (
+            "try (load(\"scalar.yaml\") | error(\"boom\")) catch {\"b\": 10, \"c\": 10} | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        (
+            "try (load(\"scalar.yaml\") | error({\"b\": 10, \"c\": 10})) catch . | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        (
+            "((load(\"scalar.yaml\") | select(false)) // {\"b\": 10, \"c\": 10}) | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        (
+            "((load(\"scalar.yaml\") | select(false)), {\"b\": 10, \"c\": 10}) | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        (
+            "(if true then (load(\"scalar.yaml\") == 1) else load(\"map.yaml\") end) // {\"b\": 10, \"c\": 10} | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        // Union of constructed object with outer or loaded aliased doc does not leak aliases.
+        (
+            "({\"b\": {\"d\": 1}, \"c\": {\"d\": 1}}, .) | .b.d = 9",
+            Some("map.yaml"),
+            "{\"b\":{\"d\":9},\"c\":{\"d\":1}}\n{\"b\":{\"d\":9},\"c\":{\"d\":9}}\n",
+        ),
+        (
+            "load(\"map.yaml\") | ({\"b\": {\"d\": 1}, \"c\": {\"d\": 1}}, .) | .b.d = 9",
+            None,
+            "{\"b\":{\"d\":9},\"c\":{\"d\":1}}\n{\"b\":{\"d\":9},\"c\":{\"d\":9}}\n",
         ),
     ];
 
