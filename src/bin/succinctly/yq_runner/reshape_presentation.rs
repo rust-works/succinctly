@@ -5,8 +5,9 @@
 //! value against the authoritative generic result before using its tree.
 
 use super::{
-    collect_write_targets, is_closed_literal, reconcile_presentation, CommentTree, Expr, IndexMap,
-    KeyCounts, NodeMeta, NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
+    collect_write_targets, copied_scalar_presentation, core_tag_of, is_closed_literal,
+    is_custom_tag, reconcile_presentation, CommentTree, Expr, IndexMap, KeyCounts, NodeMeta,
+    NumberRepr, ObjectMap, OwnedValue, ResultWithComments,
 };
 use succinctly::jq::document::{
     empty_elements_tail_gap_ok, empty_fields_tail_gap_ok, DistinctKeyCursors, DocumentCursor,
@@ -185,6 +186,45 @@ fn plain_op(op: &ArithOp) -> bool {
                     <= 1
         }
         _ => true,
+    }
+}
+
+/// Whether `value` is a scalar: not a sequence or a mapping.
+fn is_scalar(value: &OwnedValue) -> bool {
+    !matches!(value, OwnedValue::Array(_) | OwnedValue::Object(_))
+}
+
+/// The explicit tag of the scalar an arithmetic operator computes from the node `left` and the
+/// operand `right` (#9025). yq computes it on a copy of the left node, which keeps that node's
+/// tagged style, and retags the copy for the result: a string built from a left that is not one
+/// (`!!int 5 + "a"`, `!!int 5 * "a"`) takes the right operand's tag, a custom left tag (`!foo`) stays
+/// on a number, and a core one becomes the result's type, a quotient's always `!!float`
+/// (`!!int 4 / 2` is `!!float 2`). A core tag prints only where the left node was tagged, a custom
+/// one always. Keeping the left's core tag instead wrote `!!int 6.5` and `!!bool truea`, which yq
+/// cannot read back or reads as another value.
+fn arithmetic_tag(
+    op: &ArithOp,
+    left: &NodeMeta,
+    right: &NodeMeta,
+    left_value: &OwnedValue,
+    result: &OwnedValue,
+) -> Option<String> {
+    const STR: &str = "!!str";
+    let left_tag = left.tag();
+    if core_tag_of(result) == STR && core_tag_of(left_value) != STR {
+        return match right.tag() {
+            Some(tag) if is_custom_tag(tag) => Some(tag.to_string()),
+            _ => left_tag.map(|_| STR.to_string()),
+        };
+    }
+    match left_tag {
+        // A custom tag stays, and so does `!!timestamp`, which a duration moves
+        // (`!!timestamp 2020-01-01T00:00:00Z + "1h"` is still one). Every other core tag is the
+        // result's type: `!!binary aGk= + "x"` and `!!merge x + "y"` are `!!str`.
+        Some(tag) if is_custom_tag(tag) || tag == "!!timestamp" => Some(tag.to_string()),
+        Some(_) if *op == ArithOp::Div => Some("!!float".to_string()),
+        Some(_) => Some(core_tag_of(result).to_string()),
+        None => None,
     }
 }
 
@@ -1531,7 +1571,8 @@ fn entry_pair_opt<C: DocumentCursor>(
                 Expr::tracked_value(r.0.clone()),
             );
             let result = evaluated(&sum, &OwnedValue::Null)?;
-            let tree = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0 == OwnedValue::Null {
+            let null_left = matches!(op, ArithOp::Add | ArithOp::Mul(_)) && l.0 == OwnedValue::Null;
+            let mut tree = if null_left {
                 // `null + x` is `x`, node and all.
                 r.1.clone()
             } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
@@ -1549,6 +1590,10 @@ fn entry_pair_opt<C: DocumentCursor>(
                 // A number computed from a node keeps the node's comment and style.
                 CommentTree::leaf(l.1.meta().clone())
             };
+            if !null_left && is_scalar(&l.0) && is_scalar(&result) {
+                let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+                *tree.meta_mut() = tree.meta().with_tag(tag);
+            }
             Some(((result, tree), false))
         }
         Expr::Pipe(parts) => {
@@ -3514,6 +3559,17 @@ fn merge_tree(
     {
         Some(CommentTree::leaf(if flags.only_new {
             lt.meta().clone()
+        } else if deep && result == rv {
+            // #9025: a `*` merge that replaces a scalar sets the left node from the right one as a
+            // plain assignment's copy does (go-yaml's `Set`): a value of another type brings its own
+            // style and tag, so `!!int 1` merged with `x` is `x`, not `!!int x`, and a custom tag on
+            // the left stays.
+            copied_scalar_presentation(
+                assigned_comments(lt.meta(), rt.meta()),
+                rt,
+                rv,
+                Some((lt, lv)),
+            )
         } else {
             assigned_scalar(lt.meta(), rt.meta())
         }))
