@@ -36025,6 +36025,8 @@ fn collect_yq_context_leaving_cursor<S: EvalSemantics, V: DocumentValue>(
                                 Err(control) => return stop_with_escape(&mut stray, control),
                             };
                             if item.int_keys.is_some() && c.kind().is_none() {
+                                // STYLE-0012: best-effort pre-stage snapshot for `int_mapping_keys`;
+                                // decode errors on `c` are handled by `eval_each_generic`.
                                 let pre_doc = to_owned::<S, _>(&c.value()).ok();
                                 entry.int_keys =
                                     Some(crate::jq::eval::int_mapping_keys::snapshot_after_stage(
@@ -37807,11 +37809,10 @@ fn eval_yq_index_keys_stage<S: EvalSemantics, V: DocumentValue>(
                 cur,
             ) {
                 Ok(results) => {
-                    out.extend(
-                        results
-                            .into_iter()
-                            .map(|r| YqContextItem::new(r.node, item.tag)),
-                    );
+                    out.extend(results.into_iter().map(|mut r| {
+                        r.tag = item.tag;
+                        r
+                    }));
                 }
                 Err(control) => return Flow::Escaped(control),
             }
@@ -37929,11 +37930,10 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                 cur,
             ) {
                 Ok(results) => {
-                    out.extend(
-                        results
-                            .into_iter()
-                            .map(|r| YqContextItem::new(r.node, item.tag)),
-                    );
+                    out.extend(results.into_iter().map(|mut r| {
+                        r.tag = item.tag;
+                        r
+                    }));
                 }
                 Err(control) => return Flow::Escaped(control),
             }
@@ -37994,6 +37994,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                         if yq_unexploded_alias(&item) {
                             continue;
                         }
+                        // STYLE-0012: keys evaluation in yq omit/pick is non-optional (matches collect_yq_context(..., false, ...)).
                         match to_owned_cursor::<S, _>(&item) {
                             Ok(owned) => kept.push(owned),
                             Err(e) => return Flow::Escaped(Control::Error(e)),
@@ -38019,6 +38020,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                             Err(e) => return Flow::Escaped(Control::Error(e)),
                         }
                         if !yq_unexploded_alias(&member.key_cursor) {
+                            // STYLE-0012: keys evaluation in yq omit/pick is non-optional (matches collect_yq_context(..., false, ...)).
                             match to_owned_cursor::<S, _>(&member.key_cursor) {
                                 Ok(owned) => kept.push(owned),
                                 Err(e) => return Flow::Escaped(Control::Error(e)),
@@ -38029,6 +38031,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                             Err(e) => return Flow::Escaped(Control::Error(e)),
                         }
                         if !yq_unexploded_alias(&member.value_cursor) {
+                            // STYLE-0012: keys evaluation in yq omit/pick is non-optional (matches collect_yq_context(..., false, ...)).
                             match to_owned_cursor::<S, _>(&member.value_cursor) {
                                 Ok(owned) => kept.push(owned),
                                 Err(e) => return Flow::Escaped(Control::Error(e)),
@@ -64097,16 +64100,35 @@ fn eval_yq_cursor_match_stream<S: EvalSemantics, V: DocumentValue>(
                         GenericResult::Owned(OwnedValue::Array(arr)) => {
                             Some(arr.into_iter().collect())
                         }
-                        GenericResult::OneCursor(c) => c
-                            .value()
-                            .as_array()
-                            .and_then(|elems| elems.collect_cursors_checked().ok())
-                            .and_then(|cs| {
-                                cs.iter()
-                                    .map(|ec| to_owned_cursor::<S, _>(ec))
+                        GenericResult::OneCursor(c) => match c.value().as_array() {
+                            Some(elems) => {
+                                let cs = match elems.collect_cursors_checked() {
+                                    Ok(cs) => cs,
+                                    Err(e) => {
+                                        return Err(if suppresses(&e, optional) {
+                                            GenericResult::None
+                                        } else {
+                                            GenericResult::Error(e)
+                                        });
+                                    }
+                                };
+                                match cs
+                                    .iter()
+                                    .map(to_owned_cursor::<S, _>)
                                     .collect::<Result<Vec<_>, _>>()
-                                    .ok()
-                            }),
+                                {
+                                    Ok(vals) => Some(vals),
+                                    Err(e) => {
+                                        return Err(if suppresses(&e, optional) {
+                                            GenericResult::None
+                                        } else {
+                                            GenericResult::Error(e)
+                                        });
+                                    }
+                                }
+                            }
+                            None => None,
+                        },
                         GenericResult::Error(e) => return Err(GenericResult::Error(e)),
                         GenericResult::Break(l) => return Err(GenericResult::Break(l)),
                         GenericResult::Halt(h) => return Err(GenericResult::Halt(h)),
@@ -64871,9 +64893,10 @@ fn yq_omit_pick_of_document_object<S: EvalSemantics, V: DocumentValue>(
         Err(res) => return Some(res),
     };
     let surviving: Vec<(String, crate::jq::YqMatchNode<'static>, V::Cursor)> = if omit {
+        let matcher = crate::jq::eval::YqArgMatcher::new(&args);
         keyed
             .into_iter()
-            .filter(|(_, key, _)| !args.iter().any(|arg| arg.matches(key)))
+            .filter(|(_, key, _)| !matcher.matches_key(key))
             .collect()
     } else {
         args.iter()
@@ -75315,15 +75338,6 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                 live_at_root,
                             );
                         }
-                        let _int_keys_guard = (S::TAG == EvalTag::Yq
-                            && crate::jq::eval::int_mapping_keys::has_scope())
-                        .then(|| {
-                            crate::jq::eval::int_mapping_keys::enter_after_stage(
-                                stage,
-                                Some(&value),
-                            )
-                        })
-                        .flatten();
                         eval_owned_identity_stages::<S, V>(
                             rest,
                             Cow::Owned(output),
@@ -75353,15 +75367,6 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                                 live_at_root,
                             );
                         }
-                        let _int_keys_guard = (S::TAG == EvalTag::Yq
-                            && crate::jq::eval::int_mapping_keys::has_scope())
-                        .then(|| {
-                            crate::jq::eval::int_mapping_keys::enter_after_stage(
-                                stage,
-                                Some(&value),
-                            )
-                        })
-                        .flatten();
                         eval_owned_identity_stages::<S, V>(
                             rest,
                             Cow::Owned(output),
