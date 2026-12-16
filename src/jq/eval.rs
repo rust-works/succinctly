@@ -58309,6 +58309,172 @@ pub(crate) fn yq_reread_resolved_path_reachable<S: EvalSemantics>(
             .all(|vp| yq_reread_path_reachable::<S>(doc, &vp.path))
 }
 
+/// Flatten `Expr::Pipe` and `Expr::Paren` wrappers (dropping `Expr::Identity`) into `out`.
+fn flatten_pipe_parens<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match expr {
+        Expr::Identity => {}
+        Expr::Paren(inner) => flatten_pipe_parens(inner, out),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                flatten_pipe_parens(stage, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// If `expr` is a plain field step (`.k` or `.k?`), return `Some("k")`.
+fn plain_field_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Field(name) => Some(name.as_str()),
+        Expr::Optional(inner) => match unwrap_paren(inner) {
+            Expr::Field(name) => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a plain static navigation stage (`Field`, plain `Index`, or `Iterate`,
+/// optionally wrapped in `?`) that cannot depend on a sibling field created deeper in the tree.
+fn is_plain_nav_stage(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(_) | Expr::Index { key: None, .. } | Expr::Iterate => true,
+        Expr::Optional(inner) => matches!(
+            unwrap_paren(inner),
+            Expr::Field(_) | Expr::Index { key: None, .. } | Expr::Iterate
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a pure value-only expression of its input (no ancestors like `parent`,
+/// no metadata like `tag`/`line`/`path`, no variables, no builtins/calls, no iteration/slices,
+/// no control flow, no dynamic keys).
+fn is_pure_value_cond(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { key: None, .. }
+        | Expr::Literal(_)
+        | Expr::Not => true,
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => {
+            is_pure_value_cond(inner)
+        }
+        Expr::Pipe(stages) => stages.iter().all(is_pure_value_cond),
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => is_pure_value_cond(left) && is_pure_value_cond(right),
+        _ => false,
+    }
+}
+
+/// Whether `expr`, evaluated against a node `v`, can only depend on `v` through leading field
+/// accesses `v.<k>` with `k != write_key` (and constants / pure value-only operations on those
+/// subtrees). When `true`, creating or mutating `v.<write_key>` (or turning `null` into
+/// `{write_key: ...}`) cannot change `expr`'s result on a non-aliased tree (#8972).
+fn cond_disjoint_from_field(expr: &Expr, write_key: &str) -> bool {
+    fn pipe_disjoint(expr: &Expr, write_key: &str, seen_first: &mut bool) -> bool {
+        match expr {
+            Expr::Identity => true,
+            Expr::Paren(inner) => pipe_disjoint(inner, write_key, seen_first),
+            Expr::Pipe(stages) => stages
+                .iter()
+                .all(|s| pipe_disjoint(s, write_key, seen_first)),
+            other => {
+                if *seen_first {
+                    is_pure_value_cond(other)
+                } else {
+                    *seen_first = true;
+                    cond_disjoint_from_field(other, write_key)
+                }
+            }
+        }
+    }
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Field(name) => name.as_str() != write_key,
+        Expr::Paren(inner) | Expr::Optional(inner) | Expr::Negate(inner) => {
+            cond_disjoint_from_field(inner, write_key)
+        }
+        Expr::Arithmetic { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right) => {
+            cond_disjoint_from_field(left, write_key) && cond_disjoint_from_field(right, write_key)
+        }
+        Expr::Pipe(_) => {
+            let mut seen_first = false;
+            pipe_disjoint(expr, write_key, &mut seen_first) && seen_first
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a fixed-position static path (only `Identity`, non-negative-indexed
+/// `Field`, and non-negative plain `Index`, through `Pipe`/`Paren`/`Optional`): no `Iterate`,
+/// no `Slice`, and no negative index that array padding by a sibling comma branch could shift.
+fn is_fixed_static_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identity => true,
+        Expr::Field(name) => !yq_field_name_as_index::<YqSemantics>(name).is_some_and(|i| i < 0),
+        Expr::Index { idx, key: None } => *idx >= 0,
+        Expr::Pipe(stages) => stages.iter().all(is_fixed_static_path),
+        Expr::Paren(inner) | Expr::Optional(inner) => is_fixed_static_path(inner),
+        _ => false,
+    }
+}
+
+/// Whether a yq plain-assignment (`=`) LHS expression can resolve to different targets on yq's
+/// Pass 2 re-read over the Pass-1-vivified document (#8466, #8972).
+///
+/// Assumes no YAML alias identity table is active (the caller gates on `alias_identity::active()`,
+/// since an alias can mirror a created field onto another node read by a disjoint key). Strictly
+/// conservative — returns `false` only when Pass 1's mutations are provably invisible to Pass 2:
+/// 1. Static paths (`!needs_path_prepass(expr)`), whose resolution never inspects the document.
+/// 2. Fixed-position static commas (`(.a.b, .c)`, `(.a[0], .a[2])`) where every branch is a
+///    fixed-position chain of `Identity`, non-negative `Field`, and non-negative plain `Index`
+///    (no `Iterate`, `Slice`, or negative index that sibling padding could shift).
+/// 3. Linear navigation + `select(...)` pipelines (e.g. `(.items[] | select(.active)).y`) where
+///    every other stage is plain navigation (`Field`, plain `Index`, `Iterate`, optionally with
+///    `?`) and every `select(cond)` is followed by a non-integer `Field(write_key)` whose name is
+///    disjoint from every root field read in `cond`, with `cond` using only pure value operations.
+fn yq_assign_lhs_may_need_reread(path_expr: &Expr) -> bool {
+    if !needs_path_prepass(path_expr) {
+        return false;
+    }
+    if let Expr::Comma(members) = unwrap_paren(path_expr) {
+        return members.is_empty() || members.iter().any(|m| !is_fixed_static_path(m));
+    }
+    let mut stages: Vec<&Expr> = Vec::new();
+    flatten_pipe_parens(path_expr, &mut stages);
+    for (i, &stage) in stages.iter().enumerate() {
+        match stage {
+            Expr::Builtin(Builtin::Select(cond)) => {
+                let Some(next_nav) = stages[i + 1..]
+                    .iter()
+                    .copied()
+                    .find(|s| !matches!(*s, Expr::Builtin(Builtin::Select(_))))
+                else {
+                    return true;
+                };
+                let Some(write_key) = plain_field_name(next_nav) else {
+                    return true;
+                };
+                if yq_field_name_as_index::<YqSemantics>(write_key).is_some()
+                    || !cond_disjoint_from_field(cond, write_key)
+                {
+                    return true;
+                }
+            }
+            other if is_plain_nav_stage(other) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// [`yq_prepare_assign_targets`] once the input is owned and the targets are
 /// resolved: creates every target in a working copy and says whether that
 /// changed anything. Split out (spine 2416, identity pass) so an evaluator
@@ -58333,11 +58499,15 @@ fn yq_assign_targets_from<S: EvalSemantics>(
     redirect_yq_vivify_paths(&mut alt_vivify_paths, &pristine);
     // Change detection costs a second copy of the whole document, and only
     // ever buys something for a right side that can read one, or for a plain
-    // `=` with a dynamic left side that may need yq's Pass 2 re-read (#8466).
-    // A static path with a bare literal (`.a = 5`, the overwhelmingly common
-    // shape) skips the copy outright and reports `created: false`.
+    // `=` whose dynamic left side can actually observe Pass 1's mutations on
+    // yq's Pass 2 re-read (#8466, #8972). A static path, a pure static comma,
+    // or a disjoint selective write with a bare literal skips the copy and
+    // Pass 2 outright.
     let reread_path = plain_assign_path.filter(|path_expr| {
-        S::TAG == EvalTag::Yq && !yq_assign_reread_done::active() && needs_path_prepass(path_expr)
+        S::TAG == EvalTag::Yq
+            && !yq_assign_reread_done::active()
+            && needs_path_prepass(path_expr)
+            && (alias_identity::active() || yq_assign_lhs_may_need_reread(path_expr))
     });
     let rhs_reads_doc = !matches!(
         super::eval_generic::strip_parens(value_expr),
@@ -220586,5 +220756,140 @@ mod key_span_before_value_8338 {
         assert_eq!(split_string(",-------", ",").len(), 2);
         assert_eq!(split_string("/./foo/bar", "/").len(), 4);
         assert_eq!(split_string(" !hello world", " ").len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod yq_assign_reread_gate_8972 {
+    use super::*;
+    use crate::jq::{parse_with_mode_and_extensions, ParserMode};
+
+    fn yq(src: &str) -> Expr {
+        parse_with_mode_and_extensions(src, ParserMode::Yq, true).expect("yq filter parses")
+    }
+
+    fn assign_lhs(src: &str) -> Expr {
+        match yq(src) {
+            Expr::Assign { path, .. } => *path,
+            other => panic!("expected Assign for {src:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disjoint_select_and_static_comma_skip_reread() {
+        for src in [
+            // Plain static paths.
+            ".a.b = 1",
+            ".items[].y = 1",
+            // Fixed-position static commas (no Iterate, Slice, or negative Index).
+            "(.a.b, .c) = 1",
+            "(.a, .a.b) = 1",
+            "(.a.b, .a) = 1",
+            "(.a[0], .a[1]) = 1",
+            "(.a[1], .a[0]) = 1",
+            "(.a[0], .a[2]) = 1",
+            "((. | .a), (.b.c)?) = 1",
+            // Disjoint selective assignments.
+            "(.items[] | select(.active)).y = 1",
+            "(.items[] | select(.active) | .y) = 1",
+            "(. | .items[] | select(.active)).y = 1",
+            "(.items[] | select(.active == true and .score > 0)).y = 1",
+            "(.items[] | select((0 - .score) < 0 and (.active? or .flag))).y = 1",
+            "(.items[] | select(.active | not)).y = 1",
+            "(.items[] | select(. | .active)).y = 1",
+            "(.items[] | select((.meta | .sub) | .active)).y = 1",
+            "(.items[] | select(.meta.active)).y = 1",
+            "(.items[] | select(.meta.y == 1)).y = 9",
+            "(.items[] | select(.a[0] == 1)).y = 1",
+            "(.items[] | select(.a | ((0 - .) > 0 and (. + 1 != null or . == 2)))).y = 1",
+            "(.items[] | select(.a | (.b | .c)?)).y = 1",
+            "(.items[] | select(true)).y = 1",
+            "(.items[] | select(.active) | select(.enabled)).y = 1",
+            "(.groups[] | select(.enabled) | .items[] | select(.active)).y = 1",
+            "(select(.active)).y = 1",
+            "(.items[] | select(.active)).y.z = 1",
+            "(.items[] | select(.active)).y? = 1",
+            "(.items[]? | select(.active)).y = 1",
+            "(.items[0] | select(.active)).y = 1",
+        ] {
+            let lhs = assign_lhs(src);
+            assert!(
+                !yq_assign_lhs_may_need_reread(&lhs),
+                "expected fast path (no Pass 2) for {src:?} (AST: {lhs:?})"
+            );
+        }
+        // Exercise `Expr::Negate` (produced by jq-mode unary `-`; yq has no unary `-`).
+        for src in [
+            "(.items[] | select(-(.score) < 0)).y = 1",
+            "(.items[] | select(.a | (-(.) > 0 and (. + 1 != null or . == 2)))).y = 1",
+        ] {
+            let Expr::Assign { path, .. } = crate::jq::parse(src).expect("jq filter parses") else {
+                panic!("expected Assign for {src:?}");
+            };
+            assert!(
+                !yq_assign_lhs_may_need_reread(&path),
+                "expected fast path (no Pass 2) for {src:?} (AST: {path:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_or_dynamic_lhs_keeps_reread() {
+        for src in [
+            // Direct & nested leading-field overlap.
+            "(.items[] | select(.y == null)).y = 1",
+            "(.items[] | select(.sub == null)).sub.y = 1",
+            "(.items[] | select(.sub.x == null)).sub.y = 1",
+            "(.items[] | select(.active) | select(.y == null)).y = 1",
+            "(.a[] | select(.b[0].y == null) | .b[]).y = 1",
+            "(.a[] | select(.b == [{}]) | .b[]).y = 1",
+            // Builtins / whole-node reads / metadata / ancestors / control flow / vars / iterate.
+            "(.items[] | select(length == 1)).y = 1",
+            "(.items[] | select(keys | length == 1)).y = 1",
+            "(.items[] | select(has(\"y\"))).y = 1",
+            "(.items[] | select(has(\"y\") | not)).y = 1",
+            "(.items[] | select(. == {\"active\": true})).y = 1",
+            "(.items[] | select(. | .)).y = 1",
+            "(.items[] | select(not)).y = 1",
+            "(.items[] | select(parent | length == 1)).y = 1",
+            "(.items[] | select(.active | parent | length == 1)).y = 1",
+            "(.items[] | select(.active | length == 1)).y = 1",
+            "(.items[] | select(.active // false)).y = 1",
+            "(.items[] | select(if .active then true else false end)).y = 1",
+            "(.items[] | select(.a[] == 1)).y = 1",
+            "(.items[] | select(.[0] == 1)).y = 1",
+            "(.items[] | select($v == 1)).y = 1",
+            "(.items[] | select(.active as $a | $a)).y = 1",
+            // Missing or non-field write tail after select, or numeric-spelled field tail.
+            "(.items[] | select(.active)) = 1",
+            "(.items[] | select(.active))[0] = 1",
+            "(.items[] | select(.active))[0]? = 1",
+            "(.items[] | select(.active)).0 = 1",
+            "(.items[] | select(.active))[] = 1",
+            // Dynamic stage after or instead of select.
+            "(.items[] | select(.active) | .[(. | length)]) = 1",
+            "(.items[] | select(.active)).y[(. | length)] = 1",
+            ".zz[(.zz | length)] = 1",
+            "(.items[0:2] | select(.active)).y = 1",
+            // Commas with any dynamic, iterating, sliced, float-key, or negative-index branch.
+            "(.a[-1], .a[2]) = 1",
+            "(.a[2], .a[-1]) = 1",
+            "(.a[], .a[2]) = 1",
+            "(.a[2], .a[]) = 1",
+            "(.a[0:2], .a[3]) = 1",
+            "(.a.\"-1\", .a[2]) = 1",
+            "(.a[0.5], .b) = 1",
+            "(.a, (.b | select(.a == null))) = 1",
+            "(.a, (select(has(\"a\")) | .z)) = 9",
+            "(.zz[(.zz | length)], .b) = 1",
+        ] {
+            let lhs = assign_lhs(src);
+            assert!(
+                yq_assign_lhs_may_need_reread(&lhs),
+                "expected conservative Pass 2 fallback for {src:?} (AST: {lhs:?})"
+            );
+        }
+        // Empty comma also falls back conservatively.
+        assert!(yq_assign_lhs_may_need_reread(&Expr::Comma(Vec::new())));
     }
 }

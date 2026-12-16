@@ -433,6 +433,13 @@ QUERIES = [
     # 39.6M for the commit before #7743). A `--jsonargs` word takes the same route and cannot be a
     # row here: a word comes after the program, where a row has only its files.
     ("argjson_objects", "none", "-", "jq", "$v | length"),
+    # #8972: selective yq `=` creating a new field on a subset of records. No row above runs a
+    # yq-mode plain assignment (`=`), so #8466's Pass-2 LHS re-read (which gated on
+    # `needs_path_prepass`, cloning and re-evaluating the whole LHS even when `select(.active)` is
+    # disjoint from the created `.y`) passed the guard at +0.0% while costing +10-17% on this
+    # shape. Reuses the synthetic `records-doc` fixture (`4,500` records, ~290 KB, 1 rep) with
+    # `-o json -I 0` so output formatting does not dilute the evaluator's write/reread work.
+    ("doc_yq_assign_select", "records-doc", "290kb", "yq", "(.users[] | select(.active)).y = 1"),
 ]
 
 # Per-query extra CLI flags, inserted between the mode (`jq`/`yq`) and the
@@ -476,6 +483,8 @@ QUERY_FLAGS = {
     "fold_bound_getpath": ["-n"],
     # #7881: the value under test is the flag's own argument.
     "argjson_objects": ["-n", "--argjson", "v", ARGJSON_OBJECTS_TEXT],
+    # #8972: compact JSON output so formatting does not dilute the selective `=` write cost.
+    "doc_yq_assign_select": ["-o", "json", "-I", "0"],
 }
 
 # Rows whose fixture is the base `users`/2mb document's records, one compact
@@ -735,6 +744,10 @@ QUERY_THRESHOLDS = {
     "users_del_bound_select": 12.0,
     "users_assign_scores": 15.0,
     "esc_inputs_id": 12.0,
+    # #8972 (PR #8979): `yq_assign_lhs_may_need_reread` skips Pass 2 and document clone-and-compare
+    # on disjoint selective `=` writes (-10.5% x86_64, 242.4M -> 217.0M; -11.9% ARM64-Linux,
+    # 228.8M -> 201.7M). One-off until main includes #8979.
+    "doc_yq_assign_select": 15.0,
 }
 
 # #7913: nine one-off entries above stayed for up to four weeks after `main` had their changes,
@@ -756,6 +769,7 @@ ONE_OFF_UNTIL = {
     "users_del_bound_select": 8917,
     "users_assign_scores": 8917,
     "esc_inputs_id": 8917,
+    "doc_yq_assign_select": 8979,
 }
 PERMANENT_LOOSE = frozenset({"wide_keys_unsorted"})
 ONE_OFF_GRACE_MERGES = 50
