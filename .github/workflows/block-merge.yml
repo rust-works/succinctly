@@ -101,16 +101,20 @@ jobs:
           # push that queued it. A label added in that gap was added for the new head,
           # so the push must not strip it (#8928). The run is created when GitHub
           # dispatches the push's event, after the push, so a label whose latest
-          # addition is strictly later than the run's creation came after the push.
-          # One added within the same second, or between the push and the dispatch,
-          # is still removed: that only costs a re-add, never lets a push through.
+          # addition is more than KEEP_MARGIN seconds later than the run's creation
+          # came after the push. The margin absorbs any skew between the two APIs'
+          # clocks: a label added inside it is removed, which costs only a re-add.
+          # Like a label added after a run that has already executed, a kept label is
+          # trusted to cover the head it was added at; the gate cannot tell which
+          # commits the owner looked at before adding it.
           if [ "$LABELLED" = "true" ] && [ "$ACTION" = "synchronize" ]; then
+            KEEP_MARGIN=10
             run_created=$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
             labelled_at=$(gh api "repos/$REPO/issues/$PR/events" --paginate \
               --jq '.[] | select(.event == "labeled" and .label.name == "owner-reviewed") | .created_at' \
-              | tail -n 1)
+              | sort | tail -n 1)
             if [ -n "$labelled_at" ] && [ -n "$run_created" ] \
-               && [ "$(date -u -d "$labelled_at" +%s)" -gt "$(date -u -d "$run_created" +%s)" ]; then
+               && [ "$(date -u -d "$labelled_at" +%s)" -gt "$(( $(date -u -d "$run_created" +%s) + KEEP_MARGIN ))" ]; then
               echo "'owner-reviewed' was added at $labelled_at, after this push's run was created at $run_created: it covers the new commits."
             else
               gh pr edit "$PR" --repo "$REPO" --remove-label owner-reviewed
