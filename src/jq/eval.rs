@@ -2870,14 +2870,14 @@ pub mod alias_identity {
             }
         }
 
-        fn drain_external_mirror_groups(&self) -> Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> {
+        fn external_mirror_groups(&self) -> Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)> {
             if self.external_groups.is_empty() {
                 return Vec::new();
             }
-            let entries = core::mem::take(&mut *self.external_written.borrow_mut());
+            let entries = self.external_written.borrow();
             let mut out = vec_with_capacity(entries.len());
-            for (group_idx, canon) in entries {
-                let Some(members) = self.external_groups.get(group_idx) else {
+            for (group_idx, canon) in entries.iter() {
+                let Some(members) = self.external_groups.get(*group_idx) else {
                     continue;
                 };
                 let siblings: Vec<Vec<OwnedValue>> = members
@@ -2886,7 +2886,7 @@ pub mod alias_identity {
                     .cloned()
                     .collect();
                 if !siblings.is_empty() {
-                    out.push((canon, siblings));
+                    out.push((canon.clone(), siblings));
                 }
             }
             out
@@ -3822,6 +3822,56 @@ pub mod alias_identity {
                 Self(LOAD_INACTIVE, core::marker::PhantomData)
             }
         }
+
+        #[inline(always)]
+        pub(crate) fn is_active(&self) -> bool {
+            S::TAG == super::EvalTag::Yq && self.0 != LOAD_INACTIVE
+        }
+
+        /// Temporarily restores the enclosing pipe's `LOAD_CONSUMER_DEPTH` while a streaming
+        /// operator pushes a finished output to its downstream `sink`, then re-suppresses for any
+        /// remaining operand evaluation (#8281).
+        #[inline(always)]
+        pub(crate) fn unsuppress(&self) -> UnsuppressLoaded {
+            if self.is_active() {
+                UnsuppressLoaded(unsuppress_loaded_push_slow(self.0))
+            } else {
+                UnsuppressLoaded(LOAD_INACTIVE)
+            }
+        }
+    }
+
+    /// Re-applies [`SuppressLoaded`] when a streaming operator's downstream `sink` returns (#8281).
+    #[must_use]
+    pub(crate) struct UnsuppressLoaded(u32);
+
+    impl Drop for UnsuppressLoaded {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if self.0 != LOAD_INACTIVE {
+                unsuppress_loaded_pop_slow(self.0);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsuppress_loaded_push_slow(idx: u32) -> u32 {
+        let saved_depth = LOAD_STACK.with(|s| s.borrow()[idx as usize].saved_depth);
+        LOAD_CONSUMER_DEPTH.with(|d| d.set(saved_depth));
+        PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::None);
+        idx
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsuppress_loaded_pop_slow(idx: u32) {
+        let produced =
+            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+        LOAD_CONSUMER_DEPTH.with(|d| d.set(0));
+        LOAD_STACK.with(|s| {
+            s.borrow_mut()[idx as usize].saved_pending = produced;
+        });
     }
 
     impl<S: super::EvalSemantics> Drop for SuppressLoaded<S> {
@@ -4249,6 +4299,14 @@ pub mod alias_identity {
         stages.iter().any(expr_may_write_alias)
     }
 
+    /// Whether `expr` may preserve root coordinates on at least one runtime branch while
+    /// performing an alias-sensitive write or deletion (e.g. `(. // {}) | .b = 2`,
+    /// `(if c then . else {} end) | .b = 2`, `({}, .) | .b.d = 9`), so the CLI should install the
+    /// outer document's `AliasTable` for the evaluator's scoped redirect/mirror passes (#8281).
+    pub fn is_branching_alias_write(expr: &Expr) -> bool {
+        stage_keeps_alias_root(expr) && expr_may_write_alias(expr)
+    }
+
     fn expr_may_write_alias(expr: &Expr) -> bool {
         any_subexpr(expr, &mut |e| {
             matches!(
@@ -4451,17 +4509,8 @@ pub mod alias_identity {
         doc: &OwnedValue,
         opts: Redirect,
     ) -> Vec<(Expr, bool)> {
-        redirect_paths_marked_inner(paths, doc, opts, true)
-    }
-
-    fn redirect_paths_marked_inner(
-        paths: Vec<Expr>,
-        doc: &OwnedValue,
-        opts: Redirect,
-        clear_external: bool,
-    ) -> Vec<(Expr, bool)> {
         if let Some(marked) = with_table(|table| {
-            if clear_external && !in_update_body() && !table.external_groups.is_empty() {
+            if !in_update_body() && !table.external_groups.is_empty() {
                 table.external_written.borrow_mut().clear();
             }
             let mut out = vec_with_capacity(paths.len());
@@ -5168,15 +5217,8 @@ pub mod alias_identity {
         else {
             return;
         };
-        let mut paths: Vec<Expr> = redirect_paths_marked_inner(
-            vec![rebuild(components.clone())],
-            doc,
-            Redirect::SINGLE,
-            false,
-        )
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
+        let mut paths = vec![rebuild(components.clone())];
+        redirect_paths(&mut paths, doc, Redirect::SINGLE);
         let Some(redirected) = paths.pop() else {
             return; // patchcov: coverage tolerate-line reason="unreachable: redirect_paths with Redirect::SINGLE always contributes exactly one output per input, so a 1-element paths always pops Some (#1351)"
         };
@@ -5222,7 +5264,7 @@ pub mod alias_identity {
             propagate_merged_members(pre, post, &table.merged);
             let sources_changed = reorder_merged_mappings(pre, post, &table.merged_mappings, None);
             propagate_anchor_writes(pre, post, &table.groups);
-            let ext_groups = table.drain_external_mirror_groups();
+            let ext_groups = table.external_mirror_groups();
             if !ext_groups.is_empty() {
                 propagate_anchor_writes(pre, post, &ext_groups);
             }
@@ -5317,7 +5359,7 @@ pub mod alias_identity {
         super::propagate_merged_members_rebased(pre, post, &table.merged, ops);
         let _ = reorder_merged_mappings(pre, post, &table.merged_mappings, Some(ops));
         super::propagate_anchor_writes_rebased(pre, post, &table.groups, ops);
-        let ext_groups = table.drain_external_mirror_groups();
+        let ext_groups = table.external_mirror_groups();
         if !ext_groups.is_empty() {
             super::propagate_anchor_writes_rebased(pre, post, &ext_groups, ops);
         }
@@ -15583,7 +15625,19 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // (#1481).
         Expr::Compare { op, left, right } => {
             #[cfg(feature = "std")]
-            let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+            let suppress = alias_identity::SuppressLoaded::<S>::enter();
+            #[cfg(feature = "std")]
+            let mut restored_sink;
+            #[cfg(feature = "std")]
+            let sink: &mut dyn FnMut(Item<'a, W>) -> Demand = if suppress.is_active() {
+                restored_sink = |item| {
+                    let _unsuppress = suppress.unsuppress();
+                    sink(item)
+                };
+                &mut restored_sink
+            } else {
+                sink
+            };
             binary_fanout_each::<_, S>(
                 |operand, operand_sink| {
                     eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
@@ -15611,7 +15665,19 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             op, left, right, ..
         } => {
             #[cfg(feature = "std")]
-            let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+            let suppress = alias_identity::SuppressLoaded::<S>::enter();
+            #[cfg(feature = "std")]
+            let mut restored_sink;
+            #[cfg(feature = "std")]
+            let sink: &mut dyn FnMut(Item<'a, W>) -> Demand = if suppress.is_active() {
+                restored_sink = |item| {
+                    let _unsuppress = suppress.unsuppress();
+                    sink(item)
+                };
+                &mut restored_sink
+            } else {
+                sink
+            };
             binary_fanout_each::<_, S>(
                 |operand, operand_sink| {
                     eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
@@ -18210,12 +18276,16 @@ fn boolean_operand_bits<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     bit_sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
     #[cfg(feature = "std")]
-    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
+    let suppress = alias_identity::SuppressLoaded::<S>::enter();
     let escape = StashedEscape::new();
     let flow = eval_each::<W, S>(operand, value, optional, &mut |item| {
         escape.begin();
         match item.truthiness() {
-            Ok(truthy) => bit_sink(truthy),
+            Ok(truthy) => {
+                #[cfg(feature = "std")]
+                let _unsuppress = suppress.unsuppress();
+                bit_sink(truthy)
+            }
             // #7449: a token the index could not read has no truthiness.
             Err(e) => escape.stop(Control::Error(e)),
         }
@@ -138476,7 +138546,7 @@ fn load_file<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
                         let mut first_doc_cursor = None;
                         while let Some((doc_cursor, rest)) = docs.uncons_cursor() {
                             if first_doc_cursor.is_none() {
-                                first_doc_cursor = Some(doc_cursor.clone());
+                                first_doc_cursor = Some(doc_cursor);
                             }
                             let loaded =
                                 super::eval_generic::to_owned_yaml_cursor::<S, _>(&doc_cursor);

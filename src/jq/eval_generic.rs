@@ -26913,7 +26913,19 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         }
         Expr::Object(entries) => {
             #[cfg(feature = "std")]
-            let _suppress_loaded = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+            let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+            #[cfg(feature = "std")]
+            let mut restored_sink;
+            #[cfg(feature = "std")]
+            let sink: &mut dyn Sink<V> = if suppress.is_active() {
+                restored_sink = LoadedRestoredSink {
+                    inner: sink,
+                    suppress: &suppress,
+                };
+                &mut restored_sink
+            } else {
+                sink
+            };
             object_construction_sink_generic::<S, V>(entries, value, optional, cursor, sink)
         }
         // Ungated since #2626. This arm bridged an operand that reads no
@@ -28225,7 +28237,19 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     #[cfg(feature = "std")]
-    let _suppress_loaded = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+    #[cfg(feature = "std")]
+    let mut restored_sink;
+    #[cfg(feature = "std")]
+    let sink: &mut dyn Sink<V> = if suppress.is_active() {
+        restored_sink = LoadedRestoredSink {
+            inner: sink,
+            suppress: &suppress,
+        };
+        &mut restored_sink
+    } else {
+        sink
+    };
     if let Some(c) = cursor {
         if let Some(verdict) = direct_cond_verdict::<S, V>(expr, &c) {
             return push_direct_compare_verdict::<S, V>(left, c, verdict, sink);
@@ -28262,7 +28286,19 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     #[cfg(feature = "std")]
-    let _suppress_loaded = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+    #[cfg(feature = "std")]
+    let mut restored_sink;
+    #[cfg(feature = "std")]
+    let sink: &mut dyn Sink<V> = if suppress.is_active() {
+        restored_sink = LoadedRestoredSink {
+            inner: sink,
+            suppress: &suppress,
+        };
+        &mut restored_sink
+    } else {
+        sink
+    };
     if S::TAG == EvalTag::Jq {
         if let Some(flow) =
             try_direct_arith_sink_jq::<S, V>(op, left, right, cursor, optional, sink)
@@ -41177,7 +41213,7 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
     bit_sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
     #[cfg(feature = "std")]
-    let _suppress_loaded = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
+    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
     let mut escape: Option<Control> = None;
     let flow = eval_each_generic::<S, V>(
         operand,
@@ -41198,6 +41234,8 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
             match generic_item_truthiness::<_, S>(item) {
                 Ok(bit) => {
                     let _root = cursor_root.map(crate::jq::eval::yq_owned_at_doc_root::enter);
+                    #[cfg(feature = "std")]
+                    let _unsuppress = suppress.unsuppress();
                     bit_sink(bit)
                 }
                 Err(control) => stop_with_escape(&mut escape, control),
@@ -55359,6 +55397,27 @@ struct ScopesRestoredSink<'a, V: DocumentValue> {
 impl<V: DocumentValue> Sink<V> for ScopesRestoredSink<'_, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
         let _declined = ScopesDeclined::raise(true);
+        self.inner.push(item)
+    }
+
+    fn budget(&self) -> Budget {
+        self.inner.budget()
+    }
+}
+
+/// Sink wrapper that temporarily restores the enclosing pipe's `LOAD_CONSUMER_DEPTH` while a
+/// streaming operator (`Object`, `Compare`, `Arithmetic`) pushes a finished output downstream
+/// (#8281).
+#[cfg(feature = "std")]
+struct LoadedRestoredSink<'a, V: DocumentValue, S: EvalSemantics> {
+    inner: &'a mut dyn Sink<V>,
+    suppress: &'a crate::jq::eval::alias_identity::SuppressLoaded<S>,
+}
+
+#[cfg(feature = "std")]
+impl<V: DocumentValue, S: EvalSemantics> Sink<V> for LoadedRestoredSink<'_, V, S> {
+    fn push(&mut self, item: GenericItem<V>) -> Demand {
+        let _unsuppress = self.suppress.unsuppress();
         self.inner.push(item)
     }
 

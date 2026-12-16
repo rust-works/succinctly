@@ -2168,7 +2168,7 @@ fn trace_at_depth(
         Expr::Pipe(parts) => {
             let mut pair = input.clone();
             let mut alias_guard: Option<succinctly::jq::alias_identity::Guard> = None;
-            let mut loaded_groups: Option<Vec<(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)>> = None;
+            let mut loaded_groups = None;
             for (i, part) in parts.iter().enumerate() {
                 let has_more = i + 1 < parts.len();
                 if has_more {
