@@ -57097,7 +57097,9 @@ fn path_context_single_native(expr: &Expr) -> bool {
         // bound, so they have to be single-native too: `f(key + 10)` would
         // otherwise be admitted while its arithmetic still bridges.
         Expr::DefCall { def, args, .. } => {
-            path_context_single_native(&def.body) && args.iter().all(path_context_single_native)
+            def_call_gate_memo::verdict(def, def_call_gate_memo::Walk::SingleNative, || {
+                path_context_single_native(&def.body)
+            }) && args.iter().all(path_context_single_native)
         }
         // Native since #2416 phase 3 (`eval_each_generic`'s own `FuncDef`
         // arm, `bind_def`). `body`/`then` are exactly what
@@ -65221,6 +65223,104 @@ fn charge_def_spine(unfolded: u8, then: &Expr) -> Option<u8> {
     }
 }
 
+/// Two static walks' verdicts on a call, remembered per definition while the outermost verdict
+/// is being decided (#7788).
+///
+/// A chain of defs that each call the one below twice (`def g1: g0 + g0; def g2: g1 + g1; ...`)
+/// was walked once per path through the chain, `2^n` times for `n` defs, before any of it ran:
+///
+/// - [`owned_identity_pipe_supported_at`] probes a call by binding a fresh copy of the callee's
+///   body, and the calls inside that copy are fresh nodes whose [`BoundBody`] caches start empty,
+///   so the node caches never see the same call twice. [`OWNED_IDENTITY_DEF_UNFOLD_LIMIT`] does
+///   not bound it either: an operand that reads the position is asked through
+///   [`path_context_resolvable`], whose `DefCall` arm asks the gate again from zero unfolds.
+///   With no arguments the verdict is a function of the definition, the call's `frames` and
+///   `unfolded` ([`Walk::OwnedIdentityGate`]): the probe binds
+///   `bind_def_call_body(def, args, frames)` and gates it at `unfolded + 1`.
+/// - [`path_context_single_native`] reads a call's `def.body`, and a bound spine's bodies call
+///   the defs below them, so its verdict on the body is a function of the definition alone
+///   ([`Walk::SingleNative`]).
+///
+/// Each entry holds an `Rc` of its definition, so no other definition can take its address while
+/// the memo lasts. The memo is emptied when the outermost verdict returns, so it lives for one
+/// walk. Without `std` there is no `thread_local!`, and every call is walked as before.
+mod def_call_gate_memo {
+    use crate::jq::expr::FuncDefData;
+    use alloc::rc::Rc;
+
+    #[cfg(feature = "std")]
+    use std::{cell::RefCell, collections::HashMap};
+
+    /// Which walk asks, and what else its verdict depends on.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) enum Walk {
+        /// [`super::owned_identity_pipe_supported_at`] on a parameterless call: the call's
+        /// `frames`, and the unfolds so far.
+        OwnedIdentityGate { frames: u32, unfolded: u8 },
+        /// [`super::path_context_single_native`] on the definition's body.
+        SingleNative,
+    }
+
+    /// `(definition address, walk)` to the definition and its verdict.
+    #[cfg(feature = "std")]
+    type Verdicts = HashMap<(*const FuncDefData, Walk), (Rc<FuncDefData>, bool)>;
+
+    #[cfg(feature = "std")]
+    std::thread_local! {
+        /// The verdicts decided so far, and how many verdicts are being decided.
+        static MEMO: RefCell<(Verdicts, u32)> = RefCell::new((HashMap::new(), 0));
+    }
+
+    /// Leaves one verdict's scope, emptying the memo when it was the outermost, however the
+    /// gate returns.
+    #[cfg(feature = "std")]
+    struct Scope;
+
+    #[cfg(feature = "std")]
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            MEMO.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                memo.1 -= 1;
+                if memo.1 == 0 {
+                    memo.0.clear();
+                }
+            });
+        }
+    }
+
+    /// `gate()`, or the verdict it gave for the same definition and walk earlier in this walk.
+    #[cfg(feature = "std")]
+    pub(super) fn verdict(def: &Rc<FuncDefData>, walk: Walk, gate: impl FnOnce() -> bool) -> bool {
+        let key = (Rc::as_ptr(def), walk);
+        if let Some(known) = MEMO.with(|memo| memo.borrow().0.get(&key).map(|entry| entry.1)) {
+            return known;
+        }
+        MEMO.with(|memo| memo.borrow_mut().1 += 1);
+        let scope = Scope;
+        let supported = gate();
+        MEMO.with(|memo| memo.borrow_mut().0.insert(key, (Rc::clone(def), supported)));
+        drop(scope);
+        supported
+    }
+
+    /// `gate()`: without `std` nothing is remembered.
+    #[cfg(not(feature = "std"))]
+    pub(super) fn verdict(
+        _def: &Rc<FuncDefData>,
+        _walk: Walk,
+        gate: impl FnOnce() -> bool,
+    ) -> bool {
+        gate()
+    }
+
+    /// How many verdicts the memo holds (tests only).
+    #[cfg(all(test, feature = "std"))]
+    pub(super) fn len() -> usize {
+        MEMO.with(|memo| memo.borrow().0.len())
+    }
+}
+
 /// [`owned_identity_pipe_supported`], `unfolded` levels of `def` binding in.
 fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
     let body = |e: &Expr| owned_identity_pipe_supported_at(owned_identity_body_stages(e), unfolded);
@@ -65431,16 +65531,27 @@ fn owned_identity_pipe_supported_at(stages: &[Expr], unfolded: u8) -> bool {
                 if unfolded >= OWNED_IDENTITY_DEF_UNFOLD_LIMIT {
                     return false;
                 }
-                match probe_def_call(def, args, *frames, bound) {
-                    Ok(bound_body) => {
-                        if !owned_identity_pipe_supported_at(
-                            owned_identity_body_stages(&bound_body),
-                            unfolded + 1,
-                        ) {
-                            return false;
-                        }
-                    }
-                    Err(_) => return false,
+                let gate = || match probe_def_call(def, args, *frames, bound) {
+                    Ok(bound_body) => owned_identity_pipe_supported_at(
+                        owned_identity_body_stages(&bound_body),
+                        unfolded + 1,
+                    ),
+                    Err(_) => false,
+                };
+                let supported = if args.is_empty() {
+                    def_call_gate_memo::verdict(
+                        def,
+                        def_call_gate_memo::Walk::OwnedIdentityGate {
+                            frames: *frames,
+                            unfolded,
+                        },
+                        gate,
+                    )
+                } else {
+                    gate()
+                };
+                if !supported {
+                    return false;
                 }
             }
             Expr::Shared(inner) => {
@@ -92907,6 +93018,65 @@ mod tests {
                 "`{filter}` must stay unresolved, and so unpositioned"
             );
         }
+    }
+
+    /// #7788: a chain of defs that each call the one below twice is decided once per definition
+    /// by both walks that read a call, where it was walked as a tree of 2^N calls. The chain is
+    /// bound first, as evaluation binds it, so the calls are `DefCall`s whose bodies call the
+    /// defs below them.
+    #[test]
+    fn def_chain_walks_decide_each_definition_once_7788() {
+        fn bound_chain(leaf: &str, levels: usize, main: &str) -> Rc<Expr> {
+            let mut program = format!("def g0: {leaf}; ");
+            for k in 1..=levels {
+                program.push_str(&format!("def g{k}: g{} + g{}; ", k - 1, k - 1));
+            }
+            program.push_str(&main.replace('G', &format!("g{levels}")));
+            let mut cur = Rc::new(parse(&program).unwrap());
+            while let Expr::FuncDef {
+                name,
+                params,
+                body,
+                then,
+                bound,
+            } = &*cur
+            {
+                let next = bind_def(name, params, body, then, bound);
+                cur = next;
+            }
+            cur
+        }
+        let started = std::time::Instant::now();
+        for leaf in ["key", "parent", "1"] {
+            for main in [".a | map(G)", "[G]", ".a | first(.[] | G)"] {
+                let deep = bound_chain(leaf, 60, main);
+                let shallow = bound_chain(leaf, 3, main);
+                // No depth limit in this walk, so the depth changes nothing.
+                assert_eq!(
+                    path_context_single_native(&deep),
+                    path_context_single_native(&shallow),
+                    "`{main}` over `{leaf}`"
+                );
+                assert_eq!(def_call_gate_memo::len(), 0, "emptied after the walk");
+                let stages = |chain: &Rc<Expr>| match &**chain {
+                    Expr::Pipe(stages) => stages.to_vec(),
+                    other => vec![other.clone()],
+                };
+                // The gate unfolds at most `OWNED_IDENTITY_DEF_UNFOLD_LIMIT` calls, so 10 levels
+                // and 60 are both past it, and 10 cost little even walked as a tree.
+                assert_eq!(
+                    owned_identity_pipe_supported(&stages(&deep)),
+                    owned_identity_pipe_supported(&stages(&bound_chain(leaf, 10, main))),
+                    "`{main}` over `{leaf}`"
+                );
+                assert_eq!(def_call_gate_memo::len(), 0, "emptied after the walk");
+            }
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     /// The split's four static conditions, each pinned by a shape that trips
