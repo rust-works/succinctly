@@ -130,6 +130,14 @@ Whether the redirect applies is one answer per update, so a body that writes bel
 - `.b |= (del(.p) | . = {"p": 3})`, where yq empties the shared node (`a: &x {}`) and here it keeps `p: 1`.
 
 
+A write *above* an anchor, with a right side or update filter that writes nothing (`.items = [{"n": 5}] + .items`, `.items |= reverse`, `.w *= {..}`), puts a new node at the anchor's position, so nothing is copied from there into the aliases; the aliases outside the replaced container still name one node ([#9000](https://github.com/rust-works/succinctly/issues/9000)).
+Four shapes still differ, each because succinctly follows a node by its position:
+
+- an alias that the write itself moved inside the replaced container does not follow a later write (`.items = [{"n": 5}] + .items | .q.n = 3` over `items: [&p {n: 1}, *p]` and `q: *p` leaves the moved `*p` at `n: 1`, yq writes 3; position tracking is [#2501](https://github.com/rust-works/succinctly/issues/2501));
+- an append above an anchor leaves the anchor's value alone, so it stays one node with its aliases (`.items += [..] | .q.n = 4` writes the first item too, yq writes only the alias and `q`);
+- a new node equal to the one it replaces is not told apart from it (`.s = {"a": {"n": 1}} | .q.n = 3` over `s: {a: &p {n: 1}, b: *p}` writes the new `.s.a` too, yq writes only `q`);
+- a right side that holds any write keeps the older rule, which copies what stands at the anchor's position (`.items = [{"n": 5}] + (.items | .[0].n = 9)`).
+
 The redirect is gated on structural identity: it applies only while the alias position
 still holds the anchor's value, so a position rebound earlier in the pipe (`.b = 5 | .b.p =
 9`) is written positionally, as yq treats a rebound position. The gate's one false positive
