@@ -37664,6 +37664,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
     let Expr::Builtin(Builtin::Omit(keys)) = unwrap_paren(stage) else {
         // patchcov: coverage tolerate reason="unreachable: yq_list_stage_over selects only Builtin::Omit for OmitKeys (#8266)"
         unreachable!("yq_list_stage_over selects only Builtin::Omit for OmitKeys");
+        // patchcov: coverage end
     };
     let lowered = super::eval::yq_lower_omit_keys_meta(keys);
     let mut keys_flat: Vec<Expr> = Vec::new();
