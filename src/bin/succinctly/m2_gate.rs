@@ -224,8 +224,55 @@ fn streams(expr: &Expr, yq: bool) -> bool {
 fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
     exprs.iter().enumerate().all(|(i, stage)| {
         streams(stage, yq)
-            || (yq && exprs.get(i + 1).is_some_and(reads_one_element) && slice_iterate_fuses(stage))
+            || (yq
+                && is_yq_slice_stage(stage)
+                && !exprs[i + 1..].iter().any(is_reorder_builtin)
+                && exprs[i + 1..]
+                    .iter()
+                    .find(|next| {
+                        !matches!(strip(next), Expr::Slice { .. } | Expr::SliceExpr { .. })
+                    })
+                    .is_some_and(reads_one_element))
     })
+}
+
+/// Whether `stage` is a sequence-reordering builtin whose YAML output needs the DOM route when
+/// fed by a slice element (preserving flow style and container comments on the reordered node).
+fn is_reorder_builtin(stage: &Expr) -> bool {
+    matches!(
+        strip(stage),
+        Expr::Builtin(
+            Builtin::Sort
+                | Builtin::SortBy(_)
+                | Builtin::Reverse
+                | Builtin::Unique
+                | Builtin::UniqueBy(_)
+        )
+    )
+}
+
+/// Whether `expr` is a yq slice stage (single slice, parenthesised slice, or chained slice
+/// `.a[1:][1:]`) whose element cursor is preserved when followed by an element read (#8488).
+fn is_yq_slice_stage(expr: &Expr) -> bool {
+    let expr = strip(expr);
+    if slice_iterate_fuses(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Pipe(stages) => {
+            !stages.is_empty()
+                && stages.iter().all(|s| {
+                    let s = strip(s);
+                    matches!(s, Expr::Slice { .. } | Expr::SliceExpr { .. })
+                        || is_navigation(s)
+                        || slice_iterate_fuses(s)
+                })
+                && stages.last().is_some_and(|s| {
+                    matches!(strip(s), Expr::Slice { .. } | Expr::SliceExpr { .. })
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Whether `next`, the stage after a slice, reads the slice's elements as nodes when the slice

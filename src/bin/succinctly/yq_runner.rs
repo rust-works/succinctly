@@ -21752,15 +21752,20 @@ fn classify_seq_reshape_stage(stage: &Expr) -> Option<bool> {
     }
 }
 
-/// Whether `stage` is a pure trailing navigation step after a sequence reshape (#8485): field,
-/// positive or negative index, pure bracket index, `Identity`, or pure `select(...)`.
+/// Whether `stage` is a pure trailing navigation or in-place sequence reorder step after a
+/// sequence reshape (#8485, #8488): field, positive or negative index, pure bracket index,
+/// `Identity`, pure `select(...)`, `reverse`, `sort`, or pure `sort_by(...)`.
 fn is_seq_reshape_nav_stage(stage: &Expr) -> bool {
     let s = match strip_parens(stage) {
         Expr::Optional(inner) => strip_parens(inner),
         other => other,
     };
     match s {
-        Expr::Identity | Expr::Field(_) | Expr::Index { .. } => true,
+        Expr::Identity
+        | Expr::Field(_)
+        | Expr::Index { .. }
+        | Expr::Builtin(Builtin::Reverse | Builtin::Sort) => true,
+        Expr::Builtin(Builtin::SortBy(f)) => is_pure_reshape_subexpr(f),
         Expr::IndexExpr { target, key } => {
             matches!(strip_parens(target), Expr::Identity) && is_pure_reshape_subexpr(key)
         }
@@ -21821,6 +21826,10 @@ fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<
         if !nav_slice.iter().copied().all(is_seq_reshape_nav_stage) {
             continue;
         }
+        let nav_has_reshape = nav_slice
+            .iter()
+            .copied()
+            .any(|s| classify_seq_reshape_stage(s) == Some(true));
         let is_array_sum_nav = !nav_slice.is_empty()
             && split == 1
             && matches!(
@@ -21830,7 +21839,7 @@ fn split_leading_seq_then_reshape(expr: &Expr) -> Option<LeadingSeqReshapeSplit<
                     ..
                 }
             );
-        if !has_real_reshape && !is_array_sum_nav {
+        if !has_real_reshape && !nav_has_reshape && !is_array_sum_nav {
             continue;
         }
         let prefix_stages = &stages[..split];
@@ -22036,6 +22045,38 @@ fn step_seq_reshape_nav(stage: &Expr, val: OwnedValue, tree: CommentTree) -> Seq
                 }
                 _ => SeqReshapeStep::Decline,
             }
+        }
+        Expr::Builtin(Builtin::Reverse) => {
+            let OwnedValue::Array(items) = val else {
+                return SeqReshapeStep::Decline;
+            };
+            let mut vals: Vec<OwnedValue> = items.into_vec();
+            let mut trees: Vec<CommentTree> =
+                (0..vals.len()).map(|i| tree.at_index(i).clone()).collect();
+            vals.reverse();
+            trees.reverse();
+            SeqReshapeStep::Next((
+                OwnedValue::array_from(vals),
+                CommentTree::array(tree.meta().clone(), trees),
+            ))
+        }
+        Expr::Builtin(Builtin::Sort | Builtin::SortBy(_)) => {
+            let OwnedValue::Array(items) = val else {
+                return SeqReshapeStep::Decline;
+            };
+            let key_expr = match s {
+                Expr::Builtin(Builtin::SortBy(f)) => Some(f.as_ref()),
+                _ => None,
+            };
+            let Some(perm) = jq::yq_sort_permutation(&items, key_expr) else {
+                return SeqReshapeStep::Decline;
+            };
+            let vals: Vec<OwnedValue> = perm.iter().map(|&i| items[i].clone()).collect();
+            let trees: Vec<CommentTree> = perm.iter().map(|&i| tree.at_index(i).clone()).collect();
+            SeqReshapeStep::Next((
+                OwnedValue::array_from(vals),
+                CommentTree::array(tree.meta().clone(), trees),
+            ))
         }
         _ => SeqReshapeStep::Decline,
     }
