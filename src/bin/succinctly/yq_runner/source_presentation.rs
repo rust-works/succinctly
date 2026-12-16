@@ -3,7 +3,7 @@
 //!
 //! An array the evaluator built from document nodes under the presentation gate
 //! (`succinctly::jq::presentation_src`) carries one [`SrcRef`] per element that was copied from a
-//! node. At output each handle is resolved to its node through the document's own cursor, and the
+//! node, and a mapping it built one per entry, in its entry order. At output each handle is resolved to its node through the document's own cursor, and the
 //! node's presentation tree (tag, comment, anchor, quoting, flow style) becomes the element's, as
 //! the streaming route prints a sequence of nodes ([`reshape_presentation::sequence_of_nodes`]).
 //! The cost is that of the nodes that reach the output, never of the document.
@@ -20,8 +20,8 @@ use succinctly::jq::document::DocumentCursor;
 use succinctly::jq::{presentation_src, SrcRef, MAX_VALUE_TREE_DEPTH};
 
 /// The presentation tree of `value`, a result of the evaluation the gate of `root`'s document was
-/// open for, or `None` where none of its arrays carries a handle that resolves. The arrays are
-/// found through arrays and mappings; a mapping's own keys and comments are not resolved here.
+/// open for, or `None` where none of its arrays or mappings carries a handle that resolves. They
+/// are found through arrays and mappings; a mapping's own keys are not resolved here.
 pub(super) fn tree_of<C: DocumentCursor>(value: &OwnedValue, root: &C) -> Option<CommentTree> {
     if !presentation_src::stamped() {
         return None;
@@ -35,14 +35,26 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
     }
     let arr = match value {
         OwnedValue::Array(arr) => arr,
-        // A built mapping carries no handles of its own in this slice; one of its values may be an
-        // array that does (`{"k": [$x]}`). A mapping with a repeated key is left as it was: its
-        // tree is keyed by key text, which cannot tell the occurrences apart.
+        // A built mapping names, beside each entry copied from a node, that node (`{"k": $x}`,
+        // `{"a": .a} | .`); another entry may hold an array or mapping that does (`{"k": [$x]}`).
+        // A mapping with a repeated key is left as it was: its tree is keyed by key text, which
+        // cannot tell the occurrences apart.
         OwnedValue::Object(map) if !map.has_shadows() => {
+            let entries = map
+                .source()
+                .and_then(|src| src.elems.as_deref())
+                .filter(|entries| entries.len() == map.len());
             let mut trees = IndexMap::with_capacity(map.len());
             let mut any = false;
-            for (key, item) in map {
-                let tree = tree_at(item, root, depth + 1);
+            for (at, (key, item)) in map.iter().enumerate() {
+                let tree = entries
+                    .and_then(|entries| entries[at])
+                    .and_then(|src| node_tree(src, item, root))
+                    .map(|mut tree| {
+                        reshape_presentation::as_mapping_entry(at, item, &mut tree);
+                        tree
+                    })
+                    .or_else(|| tree_at(item, root, depth + 1));
                 any |= tree.is_some();
                 trees.insert(key.to_string(), tree.unwrap_or_else(CommentTree::empty));
             }

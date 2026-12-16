@@ -440,3 +440,205 @@ fn test_json_output_of_a_built_sequence_is_unchanged_5429() -> Result<()> {
     }
     Ok(())
 }
+
+// ADR-0030 P2's second slice: a mapping the evaluator builds from nodes carries, beside each entry
+// copied from a node, that node's handle, which the printer resolves as it does an array
+// element's (`{"k": $x}`, `[.items[] | {"name": .name}]`, `{"a": .a} | .`).
+
+const OBJ: &str = "# head\na: &anc \"hi\" # ca\nm:\n  x: !!str 1 # cx\n  y: 'q' # cy\n  z: ~\nitems:\n  - name: 'one' # n1\n    spec: {r: 1}\n    other: 2\n  - name: two # n2\n    spec:\n      r: !!int 2 # r2\n    other: 3\n";
+
+const OBJ_HEADS: &str =
+    "items:\n  # hs\n  - \"s\" # c\n  # hm\n  - a: 1\nm:\n  # hk\n  k: 1 # kc\n";
+
+const OBJ_ALIASED: &str = "a: &x 1 # ac\nb: *x\nn: 5 # n\ns: !!str hi # s\n";
+
+const OBJ_MERGE: &str =
+    "base: &base\n  p: 1 # p\n  q: 'two' # q\nb:\n  <<: *base\n  q: 3 # override\n  r: ~ # r\n";
+
+/// Run `rows` over `input` and read every output back with `-o=json`.
+fn check_read_back(input: &str, rows: &[(&str, &str)]) -> Result<()> {
+    check(input, rows)?;
+    for (filter, printed) in rows {
+        let (json, code) = run_yq_stdin(".", printed, JSON)?;
+        assert_eq!(code, 0, "`{filter}`'s output reads back: {json}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_mapping_built_from_nodes_keeps_presentation_5429() -> Result<()> {
+    check_read_back(
+        OBJ,
+        &[
+            (
+                ".m as $x | {\"k\": $x}",
+                "k:\n  x: !!str 1 # cx\n  y: 'q' # cy\n  z: ~\n",
+            ),
+            (".a as $x | {\"k\": $x}", "k: &anc \"hi\" # ca\n"),
+            (
+                "{\"a\": .a, \"m\": .m} | .",
+                "a: &anc \"hi\" # ca\nm:\n  x: !!str 1 # cx\n  y: 'q' # cy\n  z: ~\n",
+            ),
+            (
+                "{\"x\": .m.x, \"y\": .m.y} | .",
+                "x: !!str 1 # cx\ny: 'q' # cy\n",
+            ),
+            (
+                ".m as $x | {\"k\": [$x], \"j\": $x.y}",
+                "k:\n  - x: !!str 1 # cx\n    y: 'q' # cy\n    z: ~\nj: 'q' # cy\n",
+            ),
+        ],
+    )
+}
+
+/// A mapping built per element of a sequence, collected (`[.[] | {..}]`, `map({..})`) or
+/// streamed (`.[] as $i | {..}`). A flow mapping keeps its style only as the first entry, as in
+/// yq, which prints a later one as a block.
+#[test]
+fn test_mappings_built_per_element_keep_presentation_5429() -> Result<()> {
+    let built =
+        "- name: 'one' # n1\n  spec:\n    r: 1\n- name: two # n2\n  spec:\n    r: !!int 2 # r2\n";
+    check_read_back(
+        OBJ,
+        &[
+            ("[.items[] | {\"name\": .name, \"spec\": .spec}]", built),
+            (".items | map({\"name\": .name, \"spec\": .spec})", built),
+            (
+                ".items[] as $i | {\"n\": $i.name}",
+                "n: 'one' # n1\nn: two # n2\n",
+            ),
+            (
+                ".items[0] as $i | {\"spec\": $i.spec, \"n\": $i.name}",
+                "spec: {r: 1}\nn: 'one' # n1\n",
+            ),
+            (
+                ".items[0] as $i | {\"n\": $i.name, \"spec\": $i.spec}",
+                "n: 'one' # n1\nspec:\n  r: 1\n",
+            ),
+        ],
+    )
+}
+
+/// A comment above a sequence item is printed below the entry a scalar item lands in; a key's own
+/// head comment stays with the key in the document.
+#[test]
+fn test_head_comments_of_a_mapping_entry_5429() -> Result<()> {
+    check_read_back(
+        OBJ_HEADS,
+        &[
+            (".items[0] as $x | {\"k\": $x}", "k: \"s\" # c\n# hs\n"),
+            (".m.k as $x | {\"k\": $x}", "k: 1 # kc\n"),
+        ],
+    )
+}
+
+/// A nested construction keeps its own entries' nodes; an entry read through a `<<` merge keeps
+/// the node it was read from.
+#[test]
+fn test_nested_and_merged_entries_5429() -> Result<()> {
+    check_read_back(
+        OBJ_ALIASED,
+        &[
+            (".n as $n | {\"a\": {\"b\": $n}}", "a:\n  b: 5 # n\n"),
+            ("{\"a\": .a, \"k\": .b} | .", "a: &x 1 # ac\nk: *x\n"),
+        ],
+    )?;
+    check_read_back(
+        OBJ_MERGE,
+        &[(
+            ".b as $x | {\"q\": $x.q, \"r\": $x.r}",
+            "q: 3 # override\nr: ~ # r\n",
+        )],
+    )
+}
+
+/// An alias whose anchor the output declares later, or not at all, is printed as its value (the
+/// recorded soundness divergence): yq prints `k: *x` first, and cannot read its output back.
+#[test]
+fn test_mapping_alias_without_an_earlier_anchor_prints_its_value_5429() -> Result<()> {
+    check_read_back(
+        OBJ_ALIASED,
+        &[
+            ("{\"k\": .b, \"a\": .a}", "k: 1\na: &x 1 # ac\n"),
+            (".b as $b | {\"k\": $b, \"a\": .a}", "k: 1\na: &x 1 # ac\n"),
+        ],
+    )
+}
+
+/// What the mapping slice leaves as it was, recorded in `docs/compliance/yq/limitations.md`: a
+/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`); a stage that reads into a
+/// built mapping (yq: `n: 6 # n`, `value: 5 # n`); an entry with several values (yq:
+/// `k: 5 # n` / `k: !!str hi # s`); a computed key's own tag (yq: `!!str hi: 5 # n`); a key the
+/// construction repeats (yq: `k: !!str hi # s`, the last value's tag and comment with the first
+/// value's quoting, which no one node holds).
+#[test]
+fn test_rows_the_mapping_slice_leaves_plain_5429() -> Result<()> {
+    check(
+        SHADOWED,
+        &[(
+            ".m as $x | {\"k\": $x}",
+            "k:\n  a: 1\n  a: 2 # second\n  b: \"x\"\n",
+        )],
+    )?;
+    check(
+        OBJ_ALIASED,
+        &[
+            ("{\"n\": .n} | .n += 1", "n: 6\n"),
+            ("{\"n\": .n} | to_entries", "- key: n\n  value: 5\n"),
+            ("{\"k\": (.n, .s)}", "k: 5\nk: hi\n"),
+            ("{(.s): .n}", "hi: 5 # n\n"),
+            ("{\"k\": .n, \"k\": .s}", "k: hi\n"),
+        ],
+    )
+}
+
+/// `-o=json` opens no presentation gate, and prints a built mapping as it did before.
+#[test]
+fn test_json_output_of_a_built_mapping_is_unchanged_5429() -> Result<()> {
+    for (filter, want) in [
+        (
+            ".m as $x | {\"k\": $x}",
+            "{\"k\":{\"x\":\"1\",\"y\":\"q\",\"z\":null}}\n",
+        ),
+        (
+            "[.items[] | {\"name\": .name, \"spec\": .spec}]",
+            "[{\"name\":\"one\",\"spec\":{\"r\":1}},{\"name\":\"two\",\"spec\":{\"r\":2}}]\n",
+        ),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, OBJ, JSON)?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "`{filter}`");
+    }
+    Ok(())
+}
+
+/// The prefilter reads one line of content above the node before the copied one: an empty item's
+/// `- # c` / `  # x` / `  !!str` stands above the node it is placed at, and yq prints those comments
+/// with the next item. A check against a build with no prefilter over the repository's YAML found
+/// this one (#5429).
+#[test]
+fn test_comments_above_an_empty_tagged_item_reach_the_next_copy_5429() -> Result<()> {
+    check_read_back(
+        "- # c\n  # x\n  !!str\n- 2\n",
+        &[
+            (".[1] as $x | [$x]", "# c\n# x\n- 2\n"),
+            (".[1] as $x | {\"k\": $x}", "k: 2\n# c\n# x\n"),
+            ("[.[]] + []", "- !!str\n# c\n# x\n- 2\n"),
+        ],
+    )
+}
+
+/// A comment on the line that opens a mapping belongs to its first key, which a copy of the key's
+/// value does not carry (yq: `- 1`, `v: 1`). Every route that copies the value out prints it on the
+/// value, the traced `[.k.b]` as much as the handles; recorded in `limitations.md`.
+#[test]
+fn test_a_mapping_opening_line_comment_on_a_copied_first_value_5429() -> Result<()> {
+    let doc = "k: &tc # note\n  b: 1\nj: *tc\n";
+    check(
+        doc,
+        &[
+            ("[.k.b]", "- 1 # note\n"),
+            (".k.b as $x | [$x]", "- 1 # note\n"),
+            (".k.b as $x | {\"v\": $x}", "v: 1 # note\n"),
+        ],
+    )
+}

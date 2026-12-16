@@ -2718,10 +2718,12 @@ pub struct NodeSource {
     /// The source node the container itself is a copy of, when it is one
     /// (`None` for origin-only metadata).
     pub node: Option<SrcRef>,
-    /// A built array's per-element handles (ADR-0030 P2, #5429): element `i`
+    /// A built array's per-element handles, or a built mapping's per-entry
+    /// handles in its entry order (ADR-0030 P2, #5429): element or entry `i`
     /// is a copy of node `elems[i]`, or of no node. One entry per element of
-    /// the window the handle sits beside; every mutation clears the handle with
-    /// the table, so a table never outlives the elements it describes.
+    /// the window (or entry of the mapping) the handle sits beside; every
+    /// mutation clears the handle with the table, so a table never outlives
+    /// the elements it describes.
     pub elems: Option<alloc::rc::Rc<[Option<SrcRef>]>>,
 }
 
@@ -2746,8 +2748,8 @@ impl NodeSource {
         self
     }
 
-    /// Attaches a built array's per-element handles and returns the updated
-    /// source metadata.
+    /// Attaches a built array's per-element (or a built mapping's per-entry)
+    /// handles and returns the updated source metadata.
     #[inline]
     pub fn with_elems(mut self, elems: alloc::rc::Rc<[Option<SrcRef>]>) -> Self {
         self.elems = Some(elems);

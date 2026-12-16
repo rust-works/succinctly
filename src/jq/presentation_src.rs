@@ -192,6 +192,7 @@ mod imp {
         static OPEN: Cell<Option<Open>> = const { Cell::new(None) };
         static NEXT_SLOT: Cell<u32> = const { Cell::new(0) };
         static STAMPED: Cell<bool> = const { Cell::new(false) };
+        static ENTRY_STAMPS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Closes the gate [`enter`] opened, restoring the one it replaced.
@@ -199,12 +200,14 @@ mod imp {
     pub struct Guard {
         previous: Option<Open>,
         previous_stamped: bool,
+        previous_entry_stamps: usize,
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
             OPEN.with(|open| open.set(self.previous));
             STAMPED.with(|stamped| stamped.set(self.previous_stamped));
+            ENTRY_STAMPS.with(|count| count.set(self.previous_entry_stamps));
         }
     }
 
@@ -219,10 +222,24 @@ mod imp {
         });
         let previous = OPEN.with(|open| open.replace(Some(Open { slot, token })));
         let previous_stamped = STAMPED.with(|stamped| stamped.replace(false));
+        let previous_entry_stamps = ENTRY_STAMPS.with(|count| count.replace(0));
         Guard {
             previous,
             previous_stamped,
+            previous_entry_stamps,
         }
+    }
+
+    /// Counts one more mapping entry this gate was asked to stamp, and answers the count: a
+    /// builder of many small mappings switches from reading each node's lines to asking the whole
+    /// document once.
+    #[inline]
+    pub fn count_entry_stamp() -> usize {
+        ENTRY_STAMPS.with(|count| {
+            let next = count.get().saturating_add(1);
+            count.set(next);
+            next
+        })
     }
 
     /// Whether a gate is open: the one check a builder makes before it stamps anything.
@@ -285,12 +302,17 @@ mod imp {
         false
     }
 
+    #[inline]
+    pub fn count_entry_stamp() -> usize {
+        0
+    }
+
     pub fn resolve(_src: SrcRef, _token: usize) -> Option<usize> {
         None
     }
 }
 
-pub use imp::{enter, is_open, resolve, stamp, stamped, Guard};
+pub use imp::{count_entry_stamp, enter, is_open, resolve, stamp, stamped, Guard};
 
 #[cfg(all(test, feature = "std"))]
 mod tests {

@@ -22425,7 +22425,7 @@ fn split_keys_then_meta_writes(expr: &Expr) -> Option<(Option<Expr>, Expr)> {
 /// A top-level pipe of a construction and trailing identity stages without them (`[.a] | .` is
 /// `[.a]`, #5429), or `None` for any other shape. Identity returns its input, so the results are
 /// the same values; only the route that prints them changes. The stage before the tail must build a
-/// collection (a collect, or `+` of two), so that a write is never moved into tail position, where
+/// collection (a collect, a mapping construction, or `+` of two), so that a write is never moved into tail position, where
 /// #8059 decides it differently.
 fn without_identity_tail(expr: &Expr) -> Option<Expr> {
     fn is_identity(stage: &Expr) -> bool {
@@ -22437,7 +22437,7 @@ fn without_identity_tail(expr: &Expr) -> Option<Expr> {
     }
     fn is_construction(stage: &Expr) -> bool {
         match stage {
-            Expr::Array(_) => true,
+            Expr::Array(_) | Expr::Object(_) => true,
             Expr::Paren(inner) => is_construction(inner),
             Expr::Arithmetic {
                 op: ArithOp::Add,
@@ -23965,8 +23965,15 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
             GenericResult::LazySeq(seq) => {
                 let keeps_nodes = need_comments && presentation_sync_ctx.is_none();
                 let built = if keeps_nodes {
-                    seq.drain_atomic()
-                        .map(reshape_presentation::sequence_of_nodes)
+                    // ADR-0030 P2 (#5429): an element the evaluator built (`map({"k": .a})`) keeps
+                    // the presentation its handles resolve to.
+                    seq.drain_atomic().map(|items| {
+                        reshape_presentation::sequence_of_nodes_with(items, |v| {
+                            _presentation_gate
+                                .as_ref()
+                                .and_then(|_| source_presentation::tree_of(v, &cursor))
+                        })
+                    })
                 } else {
                     seq.materialize_atomic::<YqSemantics>()
                         .map(|v| Ok(no_comments(v)))

@@ -1449,8 +1449,8 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// ([`crate::jq::presentation_src::may_hold_presentation_in`], ADR-0030 P2, #5429), read over
     /// the node's own lines, and the text between it and the node before it, where its head
     /// comment, its key and the key's properties are: from the start of the line of the node
-    /// before it in document order, and the blank and comment lines above that, to the next node
-    /// after its subtree.
+    /// before it in document order, the blank and comment lines above that, and one line of
+    /// content above those with its own comment lines, to the next node after its subtree.
     pub fn may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
         let Some(start) = self.bp_to_text_pos(bp_pos) else {
             return true;
@@ -1482,14 +1482,23 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         };
         // Back over the blank and comment lines above, where a head comment is: the node before
         // in document order can be on the same line (a sequence item's own node is its dash).
+        // One line holding content above that is read too, with the comment lines above it: the
+        // node before can stand on the line after its own presentation (an empty item's
+        // `- # c` / `  !!str` is placed where its empty value is), and a comment on the line that
+        // opens a mapping belongs to its first key (`k: &tc # note` / `  b: 1`), which yq prints
+        // on that key's scalar value.
         let mut from = line_start(before);
+        let mut content_lines = 1;
         while from > 0 {
             let above = line_start(from - 1);
             let first = text[above..from]
                 .iter()
                 .find(|&&b| !b.is_ascii_whitespace());
             if !matches!(first, None | Some(b'#')) {
-                break;
+                if content_lines == 0 {
+                    break;
+                }
+                content_lines -= 1;
             }
             from = above;
         }

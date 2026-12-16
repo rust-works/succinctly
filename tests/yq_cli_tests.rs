@@ -59221,11 +59221,12 @@ mod issue_2091_def_and_binder_wrapped_writes {
         assert_eq!(wrapped, direct);
         assert_eq!(wrapped, "{\"a\":2,\"b\":1,\"c\":1}\n");
         // A direct construction keeps its nodes' anchor marks, as in yq v4.53.3 (#865); one
-        // wrapped in a definition is not replayed and prints plain.
+        // wrapped in a definition is not replayed, and keeps them through its entries' handles
+        // (ADR-0030 P2, #5429).
         let (direct, _) = run_yq_stdin(direct_filter, doc, &[])?;
         assert_eq!(direct, "a: 2\nb: &x 1\nc: *x\n");
         let (wrapped, _) = run_yq_stdin(wrapped_filter, doc, &["--jq-extensions"])?;
-        assert_eq!(wrapped, "a: 2\nb: 1\nc: 1\n");
+        assert_eq!(wrapped, direct);
         Ok(())
     }
 
