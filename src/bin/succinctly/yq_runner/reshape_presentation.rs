@@ -246,11 +246,18 @@ fn arithmetic_scalar_meta(
         (ArithOp::Mul(_), _, OwnedValue::String(_)) => rt,
         _ => return lt.meta().clone(),
     };
-    if lt.meta().tag().is_some() {
+    let mut meta = if lt.meta().tag().is_some() {
         assigned_comments(lt.meta(), string.meta())
     } else {
         assigned_scalar(lt.meta(), string.meta())
+    };
+    if matches!(rv, OwnedValue::String(_)) && !matches!(lv, OwnedValue::String(_)) {
+        // The string node's anchor replaces the number's (`&na 3 * "t"` declares none).
+        meta.anchor = rt
+            .declared_anchor()
+            .map(|name| AnchorMark::Declares(name.into()));
     }
+    meta
 }
 
 /// The arithmetic a compound assignment writes back (`+=` is `+`, `*=` is `*` with its flags): the two
@@ -2662,7 +2669,11 @@ fn trace_at_depth(
             let l = next(left, input)?;
             let r = next(right, input)?;
             let result = evaluated(expr, value)?;
-            let meta = if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
+            let meta = if is_scalar(&l.0) && is_scalar(&r.0) && l.0 != OwnedValue::Null {
+                // #9027: a scalar is computed on a copy of the left node, as in `entry_pair_opt`.
+                let tag = arithmetic_tag(op, l.1.meta(), r.1.meta(), &l.0, &result);
+                CommentTree::leaf(arithmetic_scalar_meta(op, &l, &r).with_tag(tag))
+            } else if matches!(op, ArithOp::Add | ArithOp::Mul(_)) {
                 let merged = merge_tree(
                     &l,
                     &r,

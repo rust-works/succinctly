@@ -61,3 +61,33 @@ fn test_9027_scalar_arithmetic_keeps_the_left_node() -> Result<()> {
     }
     Ok(())
 }
+
+/// `map` and `map_values` replay the same arithmetic on each item, and a repetition from a number
+/// takes the string node's anchor, not the number's. Captured from yq v4.53.3.
+#[test]
+fn test_9027_map_and_repetition_anchor() -> Result<()> {
+    let list = "l:\n  - 5 # a\n  - 2 # b\nm:\n  x: 5 # x\nkk:\n  - !!int 5 # k\n";
+    let anchors = "n: &na 3 # n\nt: \"t\"\nq: &qa \"q\" # q\n";
+    for (doc, filter, want) in [
+        (list, ".l | map(. - 1)", "- 4 # a\n- 1 # b\n"),
+        (list, ".l | map(1 + .)", "- 6\n- 3\n"),
+        (list, ".l | map(\"q\" * .)", "- qqqqq\n- qq\n"),
+        (list, ".l | map(. * \"q\")", "- qqqqq # a\n- qq # b\n"),
+        (list, ".m | map_values(. - 1)", "x: 4 # x\n"),
+        (list, ".kk | map(. + 1.5)", "- !!float 6.5 # k\n"),
+        (list, ".kk | map(. - 1.5)", "- !!float 3.5 # k\n"),
+        (anchors, "[.n * .t]", "- \"ttt\" # n\n"),
+        (anchors, "[.n * .q]", "- &qa \"qqq\" # q\n"),
+        (anchors, "[.n + 1]", "- &na 4 # n\n"),
+        (
+            anchors,
+            "{\"x\": .n * .t, \"y\": .n}",
+            "x: \"ttt\" # n\ny: &na 3 # n\n",
+        ),
+    ] {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(code, 0, "{filter}");
+        assert_eq!(out, want, "{filter}");
+    }
+    Ok(())
+}
