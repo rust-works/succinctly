@@ -95,6 +95,9 @@ pub(crate) enum YqBindSlot {
     /// Pass 2 (`DontAutoCreate: true`) re-binds `$y` fresh from the document, so stepping into a
     /// missing mapping key on `$y` yields zero results instead of `null`.
     PlainAssignInner,
+    /// Bound to a value its source expression constructed (`{"d": 1} as $x`), so it is no node of
+    /// the document: writing it over an alias replaces the alias (#9022).
+    Built,
 }
 
 /// The payload of an [`Expr::TrackedVar`] marker: the frozen value and
