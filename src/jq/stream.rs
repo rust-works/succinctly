@@ -1191,6 +1191,11 @@ fn stream_owned_value_yaml_at_depth<W: core::fmt::Write>(
                         out.write_char('\n')?;
                         out.write_str(indent)?;
                     }
+                    // ADR-0028: an empty value is the dash alone, with no space after it.
+                    if matches!(elem, OwnedValue::SpelledScalar(_, text) if text.is_empty()) {
+                        out.write_char('-')?;
+                        continue;
+                    }
                     out.write_str("- ")?;
                     // A non-empty container element renders in real yq's
                     // "compact" form (#785): sharing `- `'s own line with

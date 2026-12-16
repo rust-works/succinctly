@@ -9550,7 +9550,7 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
     }
 }
 
-/// yq mode only (ADR-0028, #2802): `unique`, `min` and `max` of an owned array holding a
+/// yq mode only (ADR-0028, #2802): `unique`, `group_by(.)`, `min` and `max` of an owned array holding a
 /// spelled null, answered from the values. The reindex bridge writes a null as `null`, which
 /// would drop the text these keep. `None` for every other input, which takes the bridge.
 pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
@@ -9561,7 +9561,8 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
         return None;
     };
     if S::TAG != EvalTag::Yq
-        || !matches!(builtin, Builtin::Unique | Builtin::Min | Builtin::Max)
+        || !(matches!(builtin, Builtin::Unique | Builtin::Min | Builtin::Max)
+            || matches!(builtin, Builtin::GroupBy(key) if matches!(**key, Expr::Identity)))
         || !items
             .iter()
             .any(|item| matches!(item, OwnedValue::SpelledScalar(..)))
@@ -9569,6 +9570,15 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
         return None;
     }
     let mut items: Vec<OwnedValue> = items.iter().cloned().collect();
+    if matches!(builtin, Builtin::GroupBy(_)) {
+        let keyed = items
+            .into_iter()
+            .map(|item| (yq_dedup_key::<S>(Some(&item), true), item));
+        let groups = yq_group_in_order(keyed).into_iter();
+        return Some(Ok(OwnedValue::array_from(
+            groups.map(OwnedValue::array_from).collect(),
+        )));
+    }
     if matches!(builtin, Builtin::Unique) {
         let keyed = items
             .into_iter()
