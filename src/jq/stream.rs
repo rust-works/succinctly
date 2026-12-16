@@ -1019,9 +1019,12 @@ pub(crate) fn yq_to_yaml_indent_width(indent: usize) -> usize {
 }
 
 /// [`owned_value_to_yaml_format`] with yq's `to_yaml(N)` indent (#4206). yq's encoder reads `0`
-/// as four spaces and `1` as two, then takes `N` as written.
+/// as four spaces and `1` as two, takes `N` up to 9 as written, and past that writes 2.
 pub(crate) fn owned_value_to_yaml_format_indented(value: &OwnedValue, indent: usize) -> String {
-    let width = yq_to_yaml_indent_width(indent);
+    let width = match yq_to_yaml_indent_width(indent) {
+        n if n > 9 => 2,
+        n => n,
+    };
     let mut out = String::new();
     let written = match value {
         OwnedValue::String(s) => stream_yaml_root_string(&mut out, s, width),

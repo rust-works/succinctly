@@ -7582,9 +7582,7 @@ Not matched:
 
 - `-I4` is ignored (yq indents the text by the flag; ours is always two spaces);
 - a container the filter builds, rebuilt by `with_entries`, behind a write or read under `--eval-all`
-  takes the block style whatever its source, and carries none of the comments, quotes or aliases;
-- a string with a line break is double-quoted (`"l1\nl2\n"`) where yq writes a literal block
-  (`|`), the CLI writer's own rendering of a built value.
+  takes the block style whatever its source, and carries none of the comments, quotes or aliases.
 
 String interpolation matches too (#6092): the slot of `"I \(.m)"` is a `to_string` stage, so a
 mapping or sequence interpolates as the YAML text `to_string` makes of it (`I {an: apple}` over
