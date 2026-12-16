@@ -64395,7 +64395,7 @@ fn yq_push_surviving_with_merges<V: DocumentValue>(
         }
     };
     for (display, node, val_cursor) in surviving {
-        if !node.is_merge() && !(display == "<<" && val_cursor.is_alias()) {
+        if !(node.is_merge() || display == "<<" && val_cursor.is_alias()) {
             let owned = to_owned_cursor::<YqSemantics, _>(val_cursor)?;
             upsert(&mut entries, &mut pos, display.clone(), owned);
             continue;
