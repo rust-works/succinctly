@@ -92164,6 +92164,28 @@ mod tests {
         }
     }
 
+    /// ADR-0028 (#2802): jq mode never builds a `SpelledScalar`, on either conversion a
+    /// document goes through; yq mode builds one for each null written other than `null`, and
+    /// both conversions agree on which.
+    #[test]
+    fn only_yq_mode_builds_a_spelled_null_2802() {
+        let doc = b"a: ~\nb: Null\nc: NULL\nd:\ne: [~, null]\nf: &x ~\ng: *x\n";
+        let index = crate::yaml::YamlIndex::build(doc).unwrap();
+        let cursor = index
+            .root(doc)
+            .first_child()
+            .expect("a document with content");
+        let spelled = |owned: Result<OwnedValue, EvalError>| {
+            format!("{:?}", owned.unwrap())
+                .matches("SpelledScalar")
+                .count()
+        };
+        assert_eq!(spelled(to_owned_cursor::<JqSemantics, _>(&cursor)), 0);
+        assert_eq!(spelled(to_owned_yaml_cursor::<JqSemantics, _>(&cursor)), 0);
+        assert_eq!(spelled(to_owned_cursor::<YqSemantics, _>(&cursor)), 7);
+        assert_eq!(spelled(to_owned_yaml_cursor::<YqSemantics, _>(&cursor)), 7);
+    }
+
     /// #2664: the YAML scalar override ([`yaml_scalar_in_one_resolve`]) is a
     /// speed-up over the shared accessor chain, never a second opinion: the
     /// value, its number spelling (compared through `Debug`, which `PartialEq`
