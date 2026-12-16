@@ -2471,6 +2471,8 @@ pub mod alias_identity {
         /// A slice at or below one of these paths is not collapsed, and an alias position at or
         /// below one is no longer treated as live for slice collapse.
         rebuilt_paths: Vec<Vec<OwnedValue>>,
+        /// [`position_key`] index of `rebuilt_paths` for O(depth) prefix checks (#8139).
+        rebuilt_keys: std::collections::HashSet<Vec<u8>>,
         /// External-anchor sibling groups retained when descending into a subtree that holds 2+
         /// aliases of an anchor defined outside the subtree (#8281). Every member is an alias
         /// (none is the anchor definition), so direct replacement/deletion of any member rebinds
@@ -2533,6 +2535,7 @@ pub mod alias_identity {
                 cleared_merges: Vec::new(),
                 lent: Vec::new(),
                 rebuilt_paths: Vec::new(),
+                rebuilt_keys: std::collections::HashSet::new(),
                 external_groups: Vec::new(),
                 external_by_member: std::collections::HashMap::new(),
                 external_written: RefCell::new(Vec::new()),
@@ -2591,6 +2594,7 @@ pub mod alias_identity {
                 cleared_merges: self.cleared_merges.clone(),
                 lent,
                 rebuilt_paths: self.rebuilt_paths.clone(),
+                rebuilt_keys: self.rebuilt_keys.clone(),
                 // Recorded by this write's redirect, and still naming the groups it named: new
                 // groups are appended.
                 external_written: RefCell::new(self.external_written.borrow().clone()),
@@ -2801,6 +2805,11 @@ pub mod alias_identity {
                 .iter()
                 .filter_map(|p| rebase_path(p, ops))
                 .collect();
+            table.rebuilt_keys = table
+                .rebuilt_paths
+                .iter()
+                .filter_map(|p| position_key(p))
+                .collect();
             table
         }
 
@@ -2855,11 +2864,34 @@ pub mod alias_identity {
             &taken == pristine
         }
 
+        /// Whether `key` (a [`position_key`]) is at or above any tracked alias or merged member
+        /// (#8139).
+        fn affects_alias_or_merge_key(&self, key: &[u8]) -> bool {
+            self.alias_prefixes.contains(key)
+                || self.alias_group.contains_key(key)
+                || self.external_by_member.contains_key(key)
+                || self.merged_prefixes.contains(key)
+                || self.merged_by_member.contains_key(key)
+        }
+
         /// Whether `path` sits at or below a path replaced by an earlier write stage (#8139).
         fn is_rebuilt(&self, path: &[OwnedValue]) -> bool {
-            self.rebuilt_paths.iter().any(|rebuilt| {
-                path.len() >= rebuilt.len() && path.iter().zip(rebuilt).all(|(a, b)| a.identical(b))
-            })
+            if self.rebuilt_keys.is_empty() {
+                return false;
+            }
+            let mut key = Vec::new();
+            if self.rebuilt_keys.contains(&key) {
+                return true;
+            }
+            for step in path {
+                if push_step_key(&mut key, step).is_none() {
+                    return false;
+                }
+                if self.rebuilt_keys.contains(&key) {
+                    return true;
+                }
+            }
+            false
         }
 
         /// Whether `prefix` itself resolves to an alias node (after following any proper-prefix
@@ -3260,11 +3292,17 @@ pub mod alias_identity {
             }
             if self.is_rebuilt(&resolved) {
                 table.rebuilt_paths.push(Vec::new());
+                table.rebuilt_keys.insert(Vec::new());
             } else {
                 table.rebuilt_paths = self
                     .rebuilt_paths
                     .iter()
                     .filter_map(|p| strip_prefix(p, &resolved))
+                    .collect();
+                table.rebuilt_keys = table
+                    .rebuilt_paths
+                    .iter()
+                    .filter_map(|p| position_key(p))
                     .collect();
             }
             Some(table)
@@ -6466,29 +6504,34 @@ pub mod alias_identity {
         if !active() || paths.is_empty() {
             return;
         }
-        let mut new_paths = Vec::new();
-        for path in paths {
-            if let Some(steps) = concrete_rebuilt_path(path, doc) {
-                if !new_paths.iter().any(|p| p == &steps) {
-                    new_paths.push(steps);
-                }
-            }
-        }
-        if new_paths.is_empty() {
-            return;
-        }
         TABLE.with(|t| {
             let mut borrow = t.borrow_mut();
-            if let Some(cur) = borrow.as_ref() {
-                let to_add: Vec<Vec<OwnedValue>> = new_paths
-                    .into_iter()
-                    .filter(|p| !cur.is_rebuilt(p))
-                    .collect();
-                if !to_add.is_empty() {
-                    let mut next = (**cur).clone();
-                    next.rebuilt_paths.extend(to_add);
-                    *borrow = Some(Rc::new(next));
+            let Some(cur) = borrow.as_ref() else {
+                return;
+            };
+            let mut to_add: Vec<(Vec<OwnedValue>, Vec<u8>)> = Vec::new();
+            let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+            for path in paths {
+                let Some(steps) = concrete_rebuilt_path(path, doc) else {
+                    continue;
+                };
+                let Some(key) = position_key(&steps) else {
+                    continue;
+                };
+                if !cur.affects_alias_or_merge_key(&key) || cur.is_rebuilt(&steps) {
+                    continue;
                 }
+                if seen.insert(key.clone()) {
+                    to_add.push((steps, key));
+                }
+            }
+            if !to_add.is_empty() {
+                let mut next = (**cur).clone();
+                for (steps, key) in to_add {
+                    next.rebuilt_paths.push(steps);
+                    next.rebuilt_keys.insert(key);
+                }
+                *borrow = Some(Rc::new(next));
             }
         });
     }
@@ -6498,12 +6541,16 @@ pub mod alias_identity {
         if !active() {
             return;
         }
+        let Some(key) = position_key(path) else {
+            return;
+        };
         TABLE.with(|t| {
             let mut borrow = t.borrow_mut();
             if let Some(cur) = borrow.as_ref() {
-                if !cur.is_rebuilt(path) {
+                if cur.affects_alias_or_merge_key(&key) && !cur.is_rebuilt(path) {
                     let mut next = (**cur).clone();
                     next.rebuilt_paths.push(path.to_vec());
+                    next.rebuilt_keys.insert(key);
                     *borrow = Some(Rc::new(next));
                 }
             }
@@ -57595,25 +57642,37 @@ fn flush_alias_update_range(
     targets: &[Expr],
     extra_removals: &[RemovalOp],
 ) {
-    if targets.is_empty() && extra_removals.is_empty() {
-        return;
-    }
     let below = writes_only_below_target(filter_expr);
     // #6827: a body that writes below the target (`|= (.x = 7)`) wrote a merged member's copy.
-    let mut body_removals = if below {
+    let mut body_removals = if !targets.is_empty() && below {
         alias_identity::adopt_body_member_edits(pre, post, targets)
     } else {
         Vec::new()
     };
-    if expr_deletes_merge_key(filter_expr) {
+    if !targets.is_empty() && expr_deletes_merge_key(filter_expr) {
         body_removals.extend(alias_identity::apply_body_merge_key_deletes(
             pre, post, targets,
         ));
     }
+    if !targets.is_empty() && below && contains_del(filter_expr) {
+        let mut del_paths = Vec::new();
+        for target in targets {
+            collect_below_target_del_paths(filter_expr, target, &mut del_paths);
+        }
+        let mut del_ops = Vec::new();
+        for del_path in &del_paths {
+            collect_single_del_removals(pre, del_path, &mut del_ops);
+        }
+        for op in del_ops {
+            if matches!(op, RemovalOp::ArrayIndices(..)) {
+                body_removals.push(op);
+            }
+        }
+    }
     mark_rebuilt_update_targets(targets, filter_expr, below, pre);
     body_removals.extend_from_slice(extra_removals);
     if body_removals.is_empty() {
-        if update_replaces_nodes(filter_expr) {
+        if !targets.is_empty() && update_replaces_nodes(filter_expr) {
             alias_identity::detach_replaced(pre, post, targets);
         }
         alias_identity::mirror_after_write(pre, post);
@@ -63185,12 +63244,13 @@ fn eval_split_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     is_update: bool,
     input: StandardJson<'a, W>,
     optional: bool,
+    allow_aliases: bool,
 ) -> QueryResult<'a, W> {
     let unchanged = match to_owned::<S, _>(&input) {
         Ok(doc) => doc,
         Err(e) => return suppress_or_raise(e, optional), // patchcov: coverage tolerate-line reason="unreachable: a document past the nesting limit is refused when it is read, before any filter runs (#8140)"
     };
-    if alias_identity::active() {
+    if !allow_aliases && alias_identity::active() {
         return QueryResult::Owned(unchanged);
     }
     match split_rename_is_refused::<W, S>(target, value_expr, &input, optional, &unchanged) {
@@ -63265,7 +63325,7 @@ fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         return Ok(true);
     }
     let _noop = yq_pathless_noop::enter(false);
-    let resolved = match yq_resolve_assign_targets::<W, S>(
+    let yq_targets = match yq_resolve_assign_targets::<W, S>(
         &prefix,
         value_expr,
         input,
@@ -63273,13 +63333,34 @@ fn split_rename_is_refused<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         ScalarNoop::On,
         false,
     )? {
-        Some(targets) => targets.doc,
+        Some(targets) => targets,
         None => return Ok(true), // patchcov: coverage tolerate-line reason="unreachable: the parser splits a target in yq mode only (#8140)"
     };
+    let YqAssignTargets {
+        doc: resolved,
+        paths: resolved_targets,
+        ..
+    } = yq_targets;
     if resolved != *unchanged {
         return Ok(true);
     }
-    let Some(paths) = concrete_rename_paths::<S>(&prefix, &resolved) else {
+    let concrete = if alias_identity::active() {
+        let mut expanded = vec_with_capacity(resolved_targets.len());
+        let mut ok = true;
+        for resolved_path in &resolved_targets {
+            match concrete_rename_paths::<S>(resolved_path, &resolved) {
+                Some(more) => expanded.extend(more),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok.then_some(expanded)
+    } else {
+        concrete_rename_paths::<S>(&prefix, &resolved)
+    };
+    let Some(paths) = concrete else {
         return Ok(true);
     };
     let Ok((name, _)) = rename_key_text::<S>(&literal_to_owned(literal)) else {
@@ -63307,7 +63388,12 @@ fn eval_key_rename<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     if target.is_split_key_rename() {
-        return eval_split_key_rename::<W, S>(target, value_expr, is_update, input, optional);
+        return eval_split_key_rename::<W, S>(
+            target, value_expr, is_update, input, optional, false,
+        );
+    }
+    if target.is_pure_key_comma_rename() {
+        return eval_split_key_rename::<W, S>(target, value_expr, is_update, input, optional, true);
     }
     eval_key_rename_resolved::<W, S>(target, value_expr, is_update, input, optional)
 }

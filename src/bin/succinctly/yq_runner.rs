@@ -5262,6 +5262,24 @@ fn is_self_deleting_update_filter(filter: &Expr) -> bool {
     }
 }
 
+/// Whether `lhs` is a navigation chain containing a literal slice step (#8139).
+fn lhs_is_slice_write_path(lhs: &Expr) -> bool {
+    fn walk(expr: &Expr, seen_slice: &mut bool) -> bool {
+        match expr {
+            Expr::Identity | Expr::Field(_) | Expr::Index { .. } | Expr::Iterate => true,
+            Expr::Slice { .. } => {
+                *seen_slice = true;
+                true
+            }
+            Expr::Paren(inner) | Expr::Optional(inner) => walk(inner, seen_slice),
+            Expr::Pipe(stages) => stages.iter().all(|s| walk(s, seen_slice)),
+            _ => false,
+        }
+    }
+    let mut seen_slice = false;
+    walk(lhs, &mut seen_slice) && seen_slice
+}
+
 /// Resolve which paths `expr` writes to, or `None` when any write stage's
 /// left-hand side is not a static navigation chain (#870).
 ///
@@ -5367,7 +5385,11 @@ fn collect_write_targets_with_aliases_and_int_keys(
                 // gets the node a literal builds. Nothing else is read through `.[]` here.
                 let each = kind == WriteKind::Set && fresh;
                 if !static_path_steps_each(lhs, each, &mut path) {
-                    return false;
+                    // #8139: a write through a slice either stays in the copy or redirects through
+                    // an alias/merge member onto its anchor, without renumbering container slots;
+                    // accepting it as zero static targets preserves earlier `del` targets in the
+                    // same pipe (`del(.s[0]) | .s[0:1][0].y.a = 5`).
+                    return lhs_is_slice_write_path(lhs);
                 }
                 out.push(WriteTarget {
                     path,

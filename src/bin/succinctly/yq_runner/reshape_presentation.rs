@@ -89,9 +89,12 @@ pub(super) fn supported(expr: &Expr) -> bool {
             target
                 .key_node_prefix()
                 .is_some_and(|prefix| match &prefix {
-                    Expr::Comma(keys) if target.is_split_key_rename() => keys
-                        .iter()
-                        .all(|key| rename_target(key) || sliced_path(key)),
+                    Expr::Comma(keys)
+                        if target.is_split_key_rename() || target.is_pure_key_comma_rename() =>
+                    {
+                        keys.iter()
+                            .all(|key| rename_target(key) || sliced_path(key))
+                    }
                     path => rename_target(path),
                 })
                 && supported(value)
@@ -298,7 +301,7 @@ fn split_rename(expr: &Expr) -> bool {
             target,
             slot: MetaSlot::KeyName,
             ..
-        } => target.is_split_key_rename(),
+        } => target.is_split_key_rename() || target.is_pure_key_comma_rename(),
         Expr::Pipe(parts) => parts.iter().any(split_rename),
         Expr::Paren(inner) => split_rename(inner),
         _ => false,

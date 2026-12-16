@@ -4023,7 +4023,6 @@ Only a body that is a chain of writes to paths below its target is looked at (`.
 Still divergent, and unchanged from #6785 (the mapping's own copy changes and the source stays):
 - a body that reads the member it writes (`.list[] |= (.x += 1)`) writes the source once, where yq counts each mapping's turn (`3` for two mappings over `x: 1`, `2` here);
 - a body that deletes a key and then writes more (`del(.x) | .x = 3`, `.x = 3 | del(.y)`, also behind a group), where yq's write makes a new own entry;
-- an update whose target is a slice (`.list[0:1] |= (.[0].x = 5)`);
 - a body that is not a chain of writes: `map(.x = 7)` over the list, `if`, `//` and a function call (`.list |= map(.x = 7)` leaves the source at `1` where yq writes `7`).
 A comma whose first branch is a write (`.list[] |= (.x = 7, .y = 1)`) applies every write, as in yq, since [#6854](https://github.com/rust-works/succinctly/issues/6854): see the next paragraph.
 A body that replaces the mapping (`. = {"x": 5}`) leaves the sources alone, as in yq, and so does a filter that is not a write (`|= {"x": 5}`).

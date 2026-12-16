@@ -4184,11 +4184,17 @@ fn yq_split_whole_program(expr: Expr) -> Expr {
     let value = (**value).clone();
     // A bare comma, even of one branch, marks the rename as this split's
     // (`Expr::is_split_key_rename`): one the document does not allow leaves the document as it
-    // was, and the value writes then answer what the target answered before the split.
+    // was, and the value writes then answer what the target answered before the split. Wrapping
+    // all-key commas (`values.is_empty()`) in `Paren` marks `Expr::is_pure_key_comma_rename` so
+    // alias/slice-alias key renames still redirect while keeping collision refusal (#8139, #8140).
+    let key_pipe = Expr::Pipe(vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into());
+    let key_target = if values.is_empty() {
+        Expr::Paren(Box::new(key_pipe))
+    } else {
+        key_pipe
+    };
     let mut stages = vec![Expr::MetaAssign {
-        target: Box::new(Expr::Pipe(
-            vec![Expr::Comma(keys), Expr::Builtin(Builtin::Key)].into(),
-        )),
+        target: Box::new(key_target),
         slot: MetaSlot::KeyName,
         value: Box::new(value.clone()),
         is_update,
