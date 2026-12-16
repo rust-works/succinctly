@@ -64052,10 +64052,10 @@ fn eval_yq_cursor_match_stream<S: EvalSemantics, V: DocumentValue>(
     use crate::jq::YqMatchNode;
     // Handle `[$l[] | select(...)]` and `[.l[] | select(...)]` while preserving each element's
     // exact `YqMatchNode`.
-    let peel_dotless = |st: &Expr| {
+    fn peel_dotless(st: &Expr) -> &Expr {
         let s = unwrap_paren(st);
         s.yq_dotless_bracket().map_or(s, unwrap_paren)
-    };
+    }
     if let Expr::Pipe(stages) = unwrap_paren(branch) {
         if let Some(iter_pos) = stages
             .iter()
@@ -64395,6 +64395,7 @@ fn eval_yq_cursor_match_node<S: EvalSemantics, V: DocumentValue>(
             op: ArithOp::Add,
             left,
             right,
+            ..
         } => {
             let l = eval_yq_cursor_match_node::<S, V>(left, value, optional, cursor, depth + 1)?;
             let r = eval_yq_cursor_match_node::<S, V>(right, value, optional, cursor, depth + 1)?;

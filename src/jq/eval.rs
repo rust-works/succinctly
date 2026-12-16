@@ -6930,7 +6930,7 @@ pub mod int_mapping_keys {
                     }
                 }
             }
-            let mut kn_by_path = HashMap::with_capacity(key_nodes.len());
+            let mut kn_by_path: HashMap<Vec<u8>, usize> = HashMap::with_capacity(key_nodes.len());
             let mut kn_deduped: MapKeyNodeEntries = vec_with_capacity(key_nodes.len());
             for (path, list) in key_nodes {
                 if list.is_empty() {
@@ -144114,6 +144114,7 @@ fn eval_yq_owned_match_node<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             op: ArithOp::Add,
             left,
             right,
+            ..
         } => {
             let l = eval_yq_owned_match_node::<W, S>(left, value, optional, depth + 1)?;
             let r = eval_yq_owned_match_node::<W, S>(right, value, optional, depth + 1)?;
@@ -144261,10 +144262,10 @@ fn eval_yq_owned_match_stream<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     out: &mut Vec<YqMatchNode<'static>>,
 ) -> Result<(), QueryResult<'a, W>> {
     // Handle `[$l[] | select(...)]` and multi-output branches while preserving `YqMatchNode`s.
-    let peel_dotless = |st: &Expr| {
+    fn peel_dotless(st: &Expr) -> &Expr {
         let s = unwrap_paren(st);
         s.yq_dotless_bracket().map_or(s, unwrap_paren)
-    };
+    }
     if let Expr::Pipe(stages) = unwrap_paren(branch) {
         if let Some(iter_pos) = stages
             .iter()
