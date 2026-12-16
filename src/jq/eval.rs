@@ -2783,7 +2783,51 @@ pub mod alias_identity {
         /// (#8139): no earlier stage has written, so every position the table names is still the
         /// node it names.
         fn first_write_over(&self, doc: &OwnedValue) -> bool {
-            !self.wrote.get() && self.pristine.as_ref() == Some(doc)
+            self.fresh_over(!self.wrote.get(), doc)
+        }
+
+        /// [`Self::first_write_over`] with whether nothing was written sampled by the caller
+        /// (`first`), before its own write marked the table.
+        fn fresh_over(&self, first: bool, doc: &OwnedValue) -> bool {
+            first && self.pristine.as_ref() == Some(doc)
+        }
+
+        /// [`Self::fresh_over`] for a `doc` that the write created mapping members in before it
+        /// ran (`.y = $x` with no `y`, #9009): the document as read once those are taken away.
+        fn fresh_but_for(&self, first: bool, doc: &OwnedValue, paths: &[Expr]) -> bool {
+            let Some(pristine) = self.pristine.as_ref().filter(|_| first) else {
+                return false;
+            };
+            let mut taken = doc.clone();
+            for path in paths {
+                let Some(steps) = concrete_steps(path, doc) else {
+                    return false;
+                };
+                let mut at = pristine;
+                for (depth, step) in steps.iter().enumerate() {
+                    let next = match (step, at) {
+                        (OwnedValue::String(key), OwnedValue::Object(entries)) => {
+                            entries.get(key.as_str())
+                        }
+                        (OwnedValue::Int(idx), OwnedValue::Array(items)) => {
+                            usize::try_from(*idx).ok().and_then(|i| items.get(i))
+                        }
+                        _ => None,
+                    };
+                    match next {
+                        Some(child) => at = child,
+                        None => {
+                            // The write created this member: take it away (a created element
+                            // shifts nothing, but is not a member to take, so it declines).
+                            if !remove_existing_at_path(&mut taken, &steps[..=depth]) {
+                                return false;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            &taken == pristine
         }
 
         /// Records the document as read (#8139): a slice is collapsed only in a write over it.
@@ -5767,12 +5811,20 @@ pub mod alias_identity {
     /// node on. A value whose position the filter does not name leaves the table as it was.
     pub(crate) fn sever_rebound(paths: &[Expr], doc: &OwnedValue, rebind: Rebind<'_>, first: bool) {
         let Some(Some(next)) = with_table(|table| {
-            let slots = first && table.pristine.as_ref() == Some(doc);
+            let slots = table.fresh_over(first, doc) || table.fresh_but_for(first, doc, paths);
             // `None`: the write leaves the table alone. `Some(None)`: it cuts each alias target.
             // `Some(Some(to))`: it links each target into the group `to`.
             let effect = match rebind {
+                // A variable is a node of the document wherever the filter runs, which `|=` then
+                // writes as `=` does (`.c |= $x`); any other read is relative to the target.
                 Rebind::Update(filter) => {
-                    matches!(value_source(filter, doc, slots), ValueSource::Built).then_some(None)
+                    match (unwrap_paren(filter), value_source(filter, doc, slots)) {
+                        (_, ValueSource::Built) => Some(None),
+                        (Expr::TrackedVar(_), ValueSource::Read(at)) => at
+                            .and_then(|steps| position_key(&steps))
+                            .map(|key| table.link_of(&key)),
+                        (_, ValueSource::Read(_)) => None,
+                    }
                 }
                 Rebind::Assign(value) => match value_source(value, doc, slots) {
                     ValueSource::Built => Some(None),
@@ -5855,14 +5907,14 @@ pub mod alias_identity {
                 match flat.as_slice() {
                     [] => ValueSource::Read(concrete_steps(expr, doc)),
                     [only] => value_source(only, doc, slots),
-                    // `[x][0]` is `x`'s own node (#9009), for an `x` with one output.
-                    [Expr::Array(inner), Expr::Index { idx: 0, key: None }]
-                        if !matches!(unwrap_paren(inner), Expr::Comma(_))
-                            && !any_subexpr(inner, &mut |e| {
-                                matches!(e, Expr::Builtin(Builtin::Select(_)))
-                            }) =>
-                    {
-                        value_source(inner, doc, slots)
+                    // `[x][0]` is `x`'s own node (#9009), for an `x` that is one node: a static
+                    // path or a variable (anything else may yield none, and write a new `null`).
+                    [Expr::Array(inner), Expr::Index { idx: 0, key: None }] => {
+                        match unwrap_paren(inner) {
+                            var @ Expr::TrackedVar(_) => value_source(var, doc, slots),
+                            built if builds(built, doc, slots) => ValueSource::Built,
+                            read => ValueSource::Read(concrete_steps(read, doc)),
+                        }
                     }
                     [first, rest @ ..] => {
                         // A pipe that ends in a construction, or that only walks into a closed
@@ -56297,6 +56349,8 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     scalar_slice_noop: bool,
     skip_absent_paths: bool,
 ) -> QueryResult<'a, W> {
+    // #9009: as in `eval_assign`, asked before this write's own targets mark the table.
+    let first_write = S::TAG == EvalTag::Yq && alias_identity::nothing_written();
     if S::TAG == EvalTag::Yq {
         if let Some(e) = yq_metadata_builtin_as_assign_path_error(path_expr) {
             return QueryResult::Error(e);
@@ -56639,7 +56693,7 @@ fn eval_update_impl<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             &paths,
             &result,
             alias_identity::Rebind::Update(filter_expr),
-            false,
+            first_write,
         );
     }
 

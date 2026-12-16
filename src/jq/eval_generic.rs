@@ -57127,16 +57127,19 @@ fn cursor_parent_and_slot<C: DocumentCursor>(
     Ok(scan_for_slot(c, &parent)?.map(|slot| (parent, slot)))
 }
 
-/// Whether `expr` contains a `del(...)` builtin anywhere (#8454), or a plain `=` while an alias
-/// table is installed and nothing has been written yet, whose `$v` right side is told an alias
-/// node or a copy by its slot (#9009): a fast static precheck so yq bind-slot tracking and
-/// rebasing pay nothing on other queries.
+/// Whether `expr` contains a `del(...)` builtin anywhere (#8454), or a `=` or `|=` reading a
+/// variable while an alias table is installed and nothing has been written yet, whose `$v` right
+/// side is told an alias node or a copy by its slot (#9009): a fast precheck so yq bind-slot
+/// tracking and rebasing pay nothing on other queries.
 #[inline(never)]
 pub(crate) fn may_need_var_slot(expr: &Expr) -> bool {
     let assigns =
         super::eval::alias_identity::active() && super::eval::alias_identity::nothing_written();
     any_subexpr(expr, &mut |e| {
-        matches!(e, Expr::Builtin(Builtin::Del(_))) || (assigns && matches!(e, Expr::Assign { .. }))
+        matches!(e, Expr::Builtin(Builtin::Del(_)))
+            || (assigns
+                && matches!(e, Expr::Assign { value, .. } | Expr::Update { filter: value, .. }
+                    if any_subexpr(value, &mut |v| matches!(v, Expr::Var(_)))))
     })
 }
 
