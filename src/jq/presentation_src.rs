@@ -46,8 +46,8 @@ pub fn may_hold_presentation_in(text: &[u8], from: usize, to: usize) -> bool {
     // A fixed-size block is tested without a branch per byte, which the compiler vectorizes
     // (about 0.1 ns a byte on an Apple M-series core). Each byte is tested with the one after it:
     // for a mark, and for a line end that may close an empty value, whose line is then read.
-    const BLOCK: usize = 64;
     let to = to.min(text.len());
+    #[allow(unused_mut)]
     let mut start = from.min(to);
     #[cfg(target_arch = "aarch64")]
     {
@@ -57,6 +57,21 @@ pub fn may_hold_presentation_in(text: &[u8], from: usize, to: usize) -> bool {
         }
         start = done;
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (found, done) = ssse3::scan(text, start, to);
+        if found {
+            return true;
+        }
+        start = done;
+    }
+    scan_portable(text, start, to)
+}
+
+/// The block loop of [`may_hold_presentation_in`] without SIMD intrinsics, and its tail: the
+/// whole scan where no SIMD backend runs, and the last block's bytes where one does.
+fn scan_portable(text: &[u8], mut start: usize, to: usize) -> bool {
+    const BLOCK: usize = 64;
     while start + BLOCK < to {
         let block = &text[start..start + BLOCK];
         let next = &text[start + 1..=start + BLOCK];
@@ -89,20 +104,12 @@ pub fn may_hold_presentation_in(text: &[u8], from: usize, to: usize) -> bool {
     })
 }
 
-/// The block loop of [`may_hold_presentation_in`] on NEON (#5429): 64 bytes at a time, each byte
-/// classified with the one after it by two nibble lookups each, which answer exactly what
-/// [`is_mark`] and [`may_end_empty`] answer (`neon_classes_match_the_scalar_predicates` holds them
-/// to it over every byte pair). A mark found ends the scan; a line end that may close an empty
-/// value has its line read by [`empty_value_line_ends_at`], as the portable loop does.
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code)] // ARM64 NEON SIMD intrinsics
-mod neon {
-    use super::empty_value_line_ends_at;
-    use core::arch::aarch64::{
-        uint8x16_t, vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8,
-        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
-    };
-
+/// The byte classes the SIMD block loops look up, two 16-entry tables to a class (#5429): a byte
+/// is in a class where the lookups of its low and its high nibble share a bit, which answers
+/// exactly what [`is_mark`] and [`may_end_empty`] answer
+/// (`nibble_classes_match_the_scalar_predicates` holds them to it over every byte pair).
+#[cfg(any(test, target_arch = "aarch64", target_arch = "x86_64"))]
+mod nibbles {
     /// Bits of a byte's class, by its low nibble (`LO_*`) and its high nibble (`HI_*`); a byte is
     /// in a class where the two agree. `C1`: a mark byte by itself (bits 0-3, one per high
     /// nibble's set of low nibbles), or the first byte of a mark pair (bits 4-7: `-`, `N`, `T`,
@@ -144,6 +151,22 @@ mod neon {
         lo[0x6] |= 0x80;
         lo
     }
+}
+
+/// The block loop of [`may_hold_presentation_in`] on NEON (#5429): 64 bytes at a time, each byte
+/// classified with the one after it by the lookups of `nibbles`, which answer exactly what
+/// [`is_mark`] and [`may_end_empty`] answer (`simd_lanes_match_the_scalar_predicates` holds the
+/// lanes to it over every byte pair). A mark found ends the scan; a line end that may close an
+/// empty value has its line read by [`empty_value_line_ends_at`], as the portable loop does.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)] // ARM64 NEON SIMD intrinsics
+mod neon {
+    use super::empty_value_line_ends_at;
+    use super::nibbles::{HI_C1, HI_E, HI_N, LO_C1, LO_E, LO_N};
+    use core::arch::aarch64::{
+        uint8x16_t, vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8,
+        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+    };
 
     /// One byte's classes from its two nibble lookups.
     #[inline(always)]
@@ -188,12 +211,11 @@ mod neon {
         }
     }
 
-    /// Scans `text[start..to]` in 64-byte blocks while one more byte follows the block: whether a
-    /// mark or an empty value was found, and where the scan stopped otherwise.
-    pub(super) fn scan(text: &[u8], mut start: usize, to: usize) -> (bool, usize) {
-        const BLOCK: usize = 64;
-        // SAFETY: loads of constant tables.
-        let tables = unsafe {
+    /// The constant tables, loaded.
+    #[inline(always)]
+    fn tables() -> [uint8x16_t; 6] {
+        // SAFETY: loads of constant 16-byte tables.
+        unsafe {
             [
                 vld1q_u8(LO_C1.as_ptr()),
                 vld1q_u8(HI_C1.as_ptr()),
@@ -202,7 +224,28 @@ mod neon {
                 vld1q_u8(LO_E.as_ptr()),
                 vld1q_u8(HI_E.as_ptr()),
             ]
+        }
+    }
+
+    /// The lanes of the 16 bytes at `at` that hold a mark, and those that may end an empty
+    /// value, one bit to a lane; the caller keeps `at + 16 < text.len()`.
+    #[cfg(test)]
+    pub(super) fn lanes(text: &[u8], at: usize) -> (u16, u16) {
+        let (mark, end) = chunk(text, at, &tables());
+        let bits = |lanes| {
+            let mask = lane_mask(lanes);
+            (0..16).fold(0u16, |bits, lane| {
+                bits | (u16::from(mask >> (lane * 4) & 0xF != 0) << lane)
+            })
         };
+        (bits(mark), bits(end))
+    }
+
+    /// Scans `text[start..to]` in 64-byte blocks while one more byte follows the block: whether a
+    /// mark or an empty value was found, and where the scan stopped otherwise.
+    pub(super) fn scan(text: &[u8], mut start: usize, to: usize) -> (bool, usize) {
+        const BLOCK: usize = 64;
+        let tables = tables();
         while start + BLOCK < to {
             let (m0, e0) = chunk(text, start, &tables);
             let (m1, e1) = chunk(text, start + 16, &tables);
@@ -231,6 +274,154 @@ mod neon {
                 }
             }
             start += BLOCK;
+        }
+        (false, start)
+    }
+}
+
+/// The block loop of [`may_hold_presentation_in`] on x86_64 with SSSE3 (#5429), the NEON loop's
+/// twin: `pshufb` looks up each nibble in the tables of `nibbles`. `pshufb` answers zero for an
+/// index with bit 7 set where NEON's `tbl` answers zero past 15; the indices here are nibbles,
+/// masked into 0..=15, so the two agree (`simd_lanes_match_the_scalar_predicates` runs on both).
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)] // x86_64 SSSE3 SIMD intrinsics
+mod ssse3 {
+    use super::empty_value_line_ends_at;
+    use super::nibbles::{HI_C1, HI_E, HI_N, LO_C1, LO_E, LO_N};
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
+    };
+
+    /// Is SSSE3 usable here? A runtime check with `std` (a cached load), else whether the build
+    /// enables it at compile time, as `util::simd::max_byte` decides for AVX2.
+    #[inline]
+    pub(super) fn available() -> bool {
+        #[cfg(any(test, feature = "std"))]
+        {
+            is_x86_feature_detected!("ssse3")
+        }
+        #[cfg(not(any(test, feature = "std")))]
+        {
+            cfg!(target_feature = "ssse3")
+        }
+    }
+
+    /// One byte's classes from its two nibble lookups.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn class(lo: __m128i, hi: __m128i, bytes: __m128i) -> __m128i {
+        let nibble = _mm_set1_epi8(0x0F);
+        let low = _mm_and_si128(bytes, nibble);
+        // Bytes have no shift of their own: shift the 16-bit lanes and drop what crossed over.
+        let high = _mm_and_si128(_mm_srli_epi16::<4>(bytes), nibble);
+        _mm_and_si128(_mm_shuffle_epi8(lo, low), _mm_shuffle_epi8(hi, high))
+    }
+
+    /// The lanes, one bit each, of `lanes` that are not zero.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn lane_mask(lanes: __m128i) -> u16 {
+        // The sign bits of the lanes equal to zero, inverted: 16 bits, so the cast keeps them all.
+        !(_mm_movemask_epi8(_mm_cmpeq_epi8(lanes, _mm_setzero_si128())) as u16)
+    }
+
+    /// The lanes of the 16 bytes at `at` of `text`, each with the byte after it, that hold a
+    /// mark, and those that may end a line holding an empty value. The caller keeps
+    /// `at + 16 < text.len()`.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn chunk(text: &[u8], at: usize, tables: &[__m128i; 6]) -> (u16, u16) {
+        debug_assert!(at + 16 < text.len());
+        // SAFETY: both loads read 16 bytes inside `text` (`at + 17 <= text.len()`), unaligned.
+        let (c, n) = unsafe {
+            (
+                _mm_loadu_si128(text.as_ptr().add(at).cast()),
+                _mm_loadu_si128(text.as_ptr().add(at + 1).cast()),
+            )
+        };
+        // SAFETY: register-only SSSE3 operations, in a function that requires SSSE3.
+        unsafe {
+            let c1 = class(tables[0], tables[1], c);
+            let after = class(tables[2], tables[3], n);
+            // A mark byte by itself, or a pair's first byte followed by its own second.
+            let mark = _mm_and_si128(c1, _mm_or_si128(after, _mm_set1_epi8(0x0F)));
+            let one = _mm_set1_epi8(0x01);
+            let line_end = _mm_cmpeq_epi8(_mm_and_si128(after, one), one);
+            let end = _mm_and_si128(class(tables[4], tables[5], c), line_end);
+            (lane_mask(mark), lane_mask(end))
+        }
+    }
+
+    /// The constant tables, loaded.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn tables() -> [__m128i; 6] {
+        // SAFETY: unaligned loads of constant 16-byte tables.
+        unsafe {
+            [
+                _mm_loadu_si128(LO_C1.as_ptr().cast()),
+                _mm_loadu_si128(HI_C1.as_ptr().cast()),
+                _mm_loadu_si128(LO_N.as_ptr().cast()),
+                _mm_loadu_si128(HI_N.as_ptr().cast()),
+                _mm_loadu_si128(LO_E.as_ptr().cast()),
+                _mm_loadu_si128(HI_E.as_ptr().cast()),
+            ]
+        }
+    }
+
+    /// The lanes of the 16 bytes at `at` that hold a mark, and those that may end an empty
+    /// value, one bit to a lane; the caller keeps `at + 16 < text.len()`, and has checked
+    /// [`available`].
+    #[cfg(test)]
+    pub(super) unsafe fn lanes(text: &[u8], at: usize) -> (u16, u16) {
+        // SAFETY: the caller checked that the CPU implements SSSE3.
+        unsafe { chunk(text, at, &tables()) }
+    }
+
+    /// Scans `text[start..to]` in 64-byte blocks while one more byte follows the block, where
+    /// the CPU implements SSSE3: whether a mark or an empty value was found, and where the scan
+    /// stopped otherwise (at `start`, without SSSE3, for the portable loop to take it all).
+    #[inline]
+    pub(super) fn scan(text: &[u8], start: usize, to: usize) -> (bool, usize) {
+        if available() {
+            // SAFETY: the CPU implements SSSE3, which `available` just checked.
+            unsafe { scan_ssse3(text, start, to) }
+        } else {
+            (false, start)
+        }
+    }
+
+    /// [`scan`] with SSSE3.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must implement SSSE3 ([`available`]).
+    #[target_feature(enable = "ssse3")]
+    unsafe fn scan_ssse3(text: &[u8], mut start: usize, to: usize) -> (bool, usize) {
+        const BLOCK: usize = 64;
+        // SAFETY: this function requires SSSE3, so its callees may.
+        unsafe {
+            let tables = tables();
+            while start + BLOCK < to {
+                let (m0, e0) = chunk(text, start, &tables);
+                let (m1, e1) = chunk(text, start + 16, &tables);
+                let (m2, e2) = chunk(text, start + 32, &tables);
+                let (m3, e3) = chunk(text, start + 48, &tables);
+                if (m0 | m1 | m2 | m3) != 0 {
+                    return (true, start);
+                }
+                let mut ends =
+                    u64::from(e0) | u64::from(e1) << 16 | u64::from(e2) << 32 | u64::from(e3) << 48;
+                while ends != 0 {
+                    let lane = ends.trailing_zeros() as usize;
+                    if empty_value_line_ends_at(text, start + lane + 1) {
+                        return (true, start);
+                    }
+                    ends &= ends - 1;
+                }
+                start += BLOCK;
+            }
         }
         (false, start)
     }
@@ -554,10 +745,19 @@ mod tests {
                 .collect();
             let from = (next() % (len as u64 + 1)) as usize;
             let to = from + (next() % (len as u64 + 1 - from as u64)) as usize;
+            let expected = by_definition(&text, from, to);
+            // The dispatched scan (NEON, or SSSE3 where the CPU has it), and the portable loop
+            // alone, which is the whole scan where no SIMD backend runs.
             assert_eq!(
                 may_hold_presentation_in(&text, from, to),
-                by_definition(&text, from, to),
+                expected,
                 "{:?} {from}..{to}",
+                String::from_utf8_lossy(&text)
+            );
+            assert_eq!(
+                scan_portable(&text, from, to),
+                expected,
+                "portable {:?} {from}..{to}",
                 String::from_utf8_lossy(&text)
             );
         }
@@ -648,20 +848,59 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn neon_classes_match_the_scalar_predicates_5429() {
-        // Every byte, followed by every byte: the NEON lookups against `is_mark`/`may_end_empty`.
+    fn nibble_classes_match_the_scalar_predicates_5429() {
+        // Every byte, followed by every byte: the table lookups against `is_mark`/`may_end_empty`.
         let class = |lo: &[u8; 16], hi: &[u8; 16], b: u8| {
             lo[usize::from(b & 0xF)] & hi[usize::from(b >> 4)]
         };
         for b in 0..=255u8 {
             for n in 0..=255u8 {
-                let c1 = class(&neon::LO_C1, &neon::HI_C1, b);
-                let after = class(&neon::LO_N, &neon::HI_N, n);
+                let c1 = class(&nibbles::LO_C1, &nibbles::HI_C1, b);
+                let after = class(&nibbles::LO_N, &nibbles::HI_N, n);
                 let mark = c1 & (after | 0x0F) != 0;
-                let end = class(&neon::LO_E, &neon::HI_E, b) != 0 && after & 0x01 != 0;
+                let end = class(&nibbles::LO_E, &nibbles::HI_E, b) != 0 && after & 0x01 != 0;
                 assert_eq!(mark, is_mark(b, n), "mark {b:#x} {n:#x}");
                 assert_eq!(end, may_end_empty(b, n), "end {b:#x} {n:#x}");
             }
+        }
+    }
+
+    /// Every byte followed by every byte, through a SIMD backend's own lanes: `lanes(text, 0)`
+    /// classifies `text[0..16]`, each byte with the one after it.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn lanes_match_the_scalar_predicates(lanes: impl Fn(&[u8], usize) -> (u16, u16)) {
+        for b in 0..=255u8 {
+            for group in (0..=255u8).collect::<Vec<_>>().chunks(8) {
+                // `b n0 b n1 .. b n7 b`: lane 2k is (b, n_k), lane 2k + 1 is (n_k, b).
+                let mut text: Vec<u8> = group.iter().flat_map(|&n| [b, n]).collect();
+                text.extend([b, b'\n']);
+                let (marks, ends) = lanes(&text, 0);
+                for lane in 0..16 {
+                    let (byte, after) = (text[lane], text[lane + 1]);
+                    let at = |bits: u16| bits >> lane & 1 != 0;
+                    assert_eq!(at(marks), is_mark(byte, after), "mark {byte:#x} {after:#x}");
+                    assert_eq!(
+                        at(ends),
+                        may_end_empty(byte, after),
+                        "end {byte:#x} {after:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn simd_lanes_match_the_scalar_predicates_5429() {
+        lanes_match_the_scalar_predicates(neon::lanes);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn simd_lanes_match_the_scalar_predicates_5429() {
+        if crate::util::simd::note_simd_skip_unless(ssse3::available(), "ssse3") {
+            // SAFETY: SSSE3 was just detected.
+            lanes_match_the_scalar_predicates(|text, at| unsafe { ssse3::lanes(text, at) });
         }
     }
 
