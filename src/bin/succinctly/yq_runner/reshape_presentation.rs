@@ -3439,10 +3439,7 @@ fn merge_tree(
     // #7070: a null right operand (`.a + null`, `.a + .absent`, `.a * null`) leaves the left node as it
     // is, and yq answers that node itself, so it keeps its flow style and comments (`['dog']`, not a
     // block sequence). A scalar has no collection style to lose, and is the plain case below.
-    if rv.is_null()
-        && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_))
-        && result == lv
-    {
+    if rv.is_null() && matches!(lv, OwnedValue::Array(_) | OwnedValue::Object(_)) && result == lv {
         return Some(lt.clone());
     }
     if let (OwnedValue::Array(l), OwnedValue::Array(r)) = (lv, rv) {

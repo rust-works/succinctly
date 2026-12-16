@@ -5788,7 +5788,14 @@ pub mod alias_identity {
                             push(Expr::Index { idx, key: None }, Some(item.clone()));
                         }
                     }
-                    (Expr::Iterate, None | Some(OwnedValue::Null | OwnedValue::SpelledScalar(crate::jq::ScalarKind::Null, _))) => return None,
+                    (
+                        Expr::Iterate,
+                        None
+                        | Some(
+                            OwnedValue::Null
+                            | OwnedValue::SpelledScalar(crate::jq::ScalarKind::Null, _),
+                        ),
+                    ) => return None,
                     // Nothing to iterate on a scalar.
                     (Expr::Iterate, Some(_)) => {}
                     (_, node) => {
@@ -9550,14 +9557,28 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
     }
 }
 
-/// yq mode only (ADR-0028, #2802): `unique`, `group_by(.)`, `min` and `max` of an owned array holding a
-/// spelled null, answered from the values. The reindex bridge writes a null as `null`, which
+/// yq mode only (ADR-0028, #2802): the builtins that hand a spelled null back -- `from_yaml`,
+/// `from_json` and `omit` of one, and `unique`, `group_by(.)`, `min` and `max` of an owned array
+/// holding one -- answered from the values. The reindex bridge writes a null as `null`, which
 /// would drop the text these keep. `None` for every other input, which takes the bridge.
 pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
     expr: &Expr,
     input: &OwnedValue,
 ) -> Option<Result<OwnedValue, EvalError>> {
-    let (Expr::Builtin(builtin), OwnedValue::Array(items)) = (expr, input) else {
+    let Expr::Builtin(builtin) = expr else {
+        return None;
+    };
+    // `from_yaml`, `from_json` and `omit` hand a null node back as it is.
+    if let OwnedValue::SpelledScalar(ScalarKind::Null, text) = input {
+        return (S::TAG == EvalTag::Yq
+            && !text.is_empty()
+            && matches!(
+                builtin,
+                Builtin::FromYaml | Builtin::FromJson | Builtin::Omit(_)
+            ))
+        .then(|| Ok(input.clone()));
+    }
+    let OwnedValue::Array(items) = input else {
         return None;
     };
     if S::TAG != EvalTag::Yq
@@ -9585,10 +9606,7 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
             .map(|item| (yq_dedup_key::<S>(Some(&item), false), item));
         return Some(Ok(OwnedValue::array_from(yq_first_of_each_key(keyed))));
     }
-    Some(
-        yq_extremum_index(&items, matches!(builtin, Builtin::Max))
-            .map(|at| items.swap_remove(at)),
-    )
+    Some(yq_extremum_index(&items, matches!(builtin, Builtin::Max)).map(|at| items.swap_remove(at)))
 }
 
 /// yq mode only (#2799): keep the first element of each distinct key, in input order -- yq's
@@ -21290,7 +21308,9 @@ pub(crate) fn eval_owned_map_projection<S: EvalSemantics>(
         let mut at = item;
         for step in steps {
             at = match (step, at) {
-                (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => NULL_VALUE,
+                (_, OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => {
+                    NULL_VALUE
+                }
                 (StepKey::Field(name), OwnedValue::Object(map)) => {
                     map.get(name.as_ref()).unwrap_or(NULL_VALUE)
                 }
@@ -29092,7 +29112,9 @@ fn owned_state_length_direct<S: EvalSemantics>(
         _ => return None,
     };
     let count = |value: &OwnedValue| match value {
-        OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _) => Some(OwnedValue::Int(0)),
+        OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _) => {
+            Some(OwnedValue::Int(0))
+        }
         other => eval_owned_count_door::<S>(length, other),
     };
     let borrowed = reads.iter().try_fold(state, |at, read| {
@@ -29210,7 +29232,10 @@ fn owned_assign_step_child<'v>(
         (StepKey::Field(name), OwnedValue::Object(map)) => {
             Some(map.get(name.as_ref()).unwrap_or(&OwnedValue::Null))
         }
-        (StepKey::Field(_) | StepKey::Index(0), OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _)) => Some(&OwnedValue::Null),
+        (
+            StepKey::Field(_) | StepKey::Index(0),
+            OwnedValue::Null | OwnedValue::SpelledScalar(ScalarKind::Null, _),
+        ) => Some(&OwnedValue::Null),
         (StepKey::Index(idx), OwnedValue::Array(items)) => {
             let idx = usize::try_from(*idx).ok()?;
             (idx <= items.len()).then(|| items.get(idx).unwrap_or(&OwnedValue::Null))
@@ -50922,6 +50947,10 @@ pub(crate) fn yq_index_key_is_numeric(key: &OwnedValue) -> bool {
 /// lookup), and for a NaN, which has no spelling. A miss still reads as
 /// [`yq_numeric_index_on_object_is_null`] says: the callers fall back to it.
 pub(crate) fn yq_mapping_index_text<S: EvalSemantics>(key: &OwnedValue) -> Option<String> {
+    // ADR-0028: a spelled null names a mapping's member by its own text.
+    if let (EvalTag::Yq, OwnedValue::SpelledScalar(_, text)) = (S::TAG, key) {
+        return Some(text.to_string());
+    }
     if let Some(text) = yq_non_numeric_mapping_key_text::<S>(key) {
         return Some(String::from(text));
     }
@@ -51003,6 +51032,9 @@ fn index_one<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             return index_one::<W, S>(target, &index, optional);
         }
     }
+    // ADR-0028: past the mapping lookup a spelled null indexes as a null.
+    let key = key.canonical();
+    let key: &OwnedValue = &key;
     // #4749: yq refuses a fractional number key against an array.
     if matches!(target, StandardJson::Array(_)) && yq_array_number_key_refused::<S>(key) {
         return if optional {
@@ -51205,6 +51237,11 @@ pub(crate) fn index_one_owned<S: EvalSemantics>(
             map.get(text.as_str()).cloned().unwrap_or(OwnedValue::Null),
         ));
     }
+    // ADR-0028: past the mapping lookup a spelled null indexes as a null.
+    let key = key.canonical();
+    let key: &OwnedValue = &key;
+    let target = target.canonical();
+    let target: &OwnedValue = &target;
     // #4749: yq refuses a fractional number key against an array.
     if matches!(target, OwnedValue::Array(_)) && yq_array_number_key_refused::<S>(key) {
         return if optional {
@@ -123128,7 +123165,9 @@ fn fromstream_generic_event<S: EvalSemantics>(
         let ended = jq_length_of::<S>(&first)? == 0.0;
         let path: Vec<OwnedValue> = match &first {
             OwnedValue::Array(items) => items.iter().cloned().collect(),
-            OwnedValue::Null => Vec::new(),
+            OwnedValue::Null | OwnedValue::SpelledScalar(super::value::ScalarKind::Null, _) => {
+                Vec::new()
+            }
             other => {
                 return Err(EvalError::binary_op(
                     &OwnedValue::array_from(vec![OwnedValue::String("x".into())]),

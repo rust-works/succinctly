@@ -1805,7 +1805,7 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
         return None;
     }
     match value {
-        YamlValue::Null => Some(OwnedValue::Null),
+        YamlValue::Null => Some(document_null_to_owned::<S, _>(value)),
         YamlValue::String(s) => {
             let text = s.as_str().ok()?;
             // #2621: `value` is a `String`, so `cursor` is not an `Alias` and
@@ -1818,10 +1818,11 @@ fn yaml_scalar_in_one_resolve<S: EvalSemantics, W: AsRef<[u64]> + Clone>(
             if !s.is_unquoted() {
                 return Some(OwnedValue::String(text.into()));
             }
-            Some(resolved_scalar_to_owned::<S>(
-                s.resolve_plain_scalar(&text),
-                text,
-            ))
+            Some(match s.resolve_plain_scalar(&text) {
+                // ADR-0028: as the accessor chain does, keeping the spelling.
+                crate::yaml::ResolvedScalar::Null => document_null_to_owned::<S, _>(value),
+                resolved => resolved_scalar_to_owned::<S>(resolved, text),
+            })
         }
         _ => None,
     }
@@ -8315,7 +8316,8 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
     }
 
     // ADR-0028: the round trip below drops a spelled null's text, which these keep.
-    if let Some(answer) = crate::jq::eval::yq_spelled_elements_builtin::<S>(strip_parens(expr), &owned)
+    if let Some(answer) =
+        crate::jq::eval::yq_spelled_elements_builtin::<S>(strip_parens(expr), &owned)
     {
         return match answer {
             Ok(value) => GenericResult::Owned(value),
@@ -43952,6 +43954,9 @@ fn index_one_generic<S: EvalSemantics, V: DocumentValue>(
             Err(err) => return GenericResult::Error(err),
         }
     }
+    // ADR-0028: past the mapping lookup a spelled null indexes as a null.
+    let key = key.canonical();
+    let key: &OwnedValue = &key;
     // #4749: yq refuses a fractional number key against an array.
     if target.as_array().is_some() && crate::jq::eval::yq_array_number_key_refused::<S>(key) {
         return if optional {

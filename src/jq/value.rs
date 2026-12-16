@@ -6440,7 +6440,7 @@ impl OwnedValue {
     /// - other: error (returns None)
     pub fn length(&self) -> Option<usize> {
         match self {
-            Self::Null => Some(0),
+            Self::Null | Self::SpelledScalar(ScalarKind::Null, _) => Some(0),
             Self::String(s) => Some(s.chars().count()),
             Self::Array(arr) => Some(arr.len()),
             Self::Object(obj) => Some(obj.len()),

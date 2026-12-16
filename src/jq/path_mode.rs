@@ -5012,10 +5012,15 @@ impl<'e> Interp<'e> {
             (OwnedValue::Array(items), k) if k.is_number() => {
                 Ok(array_index(items.len(), k).map_or(OwnedValue::Null, |i| items[i].clone()))
             }
-            (OwnedValue::Null, OwnedValue::String(_) | OwnedValue::Object(_)) => {
+            (
+                OwnedValue::Null | OwnedValue::SpelledScalar(..),
+                OwnedValue::String(_) | OwnedValue::Object(_),
+            ) if container.is_null() => Ok(OwnedValue::Null),
+            (OwnedValue::Null | OwnedValue::SpelledScalar(..), k)
+                if container.is_null() && k.is_number() =>
+            {
                 Ok(OwnedValue::Null)
             }
-            (OwnedValue::Null, k) if k.is_number() => Ok(OwnedValue::Null),
             // `jv_string_slice`: by codepoint, and always a fresh string.
             (OwnedValue::String(text), OwnedValue::Object(bounds))
                 if slice_bounds(text.chars().count(), bounds).is_some() =>

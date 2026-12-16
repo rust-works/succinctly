@@ -125,7 +125,9 @@ fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
         // ADR-0028: a route that rebuilds the value (the reindex bridge) answers a plain null
         // for a spelled one, and the node's own presentation still spells it.
         (OwnedValue::Null, OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _))
-        | (OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _), OwnedValue::Null) => true,
+        | (OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _), OwnedValue::Null) => {
+            true
+        }
         (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
         (OwnedValue::Int(x), OwnedValue::Int(y)) => x == y,
         (OwnedValue::Float(x), OwnedValue::Float(y)) => x.to_bits() == y.to_bits(),
