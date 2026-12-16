@@ -37666,6 +37666,53 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
     };
     let resolved_keys = match &first_keys.node {
         YqContextNode::Cursor(c) if c.is_alias() => None,
+        YqContextNode::Cursor(c) => {
+            let v = c.value();
+            if let Some(elems) = v.as_array() {
+                // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
+                let items = match elems.collect_cursors_checked() {
+                    Ok(items) => items,
+                    Err(e) => return Flow::Escaped(Control::Error(e)),
+                };
+                let mut kept = vec_with_capacity(items.len());
+                for item in items {
+                    if item.is_alias() {
+                        continue;
+                    }
+                    // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
+                    match to_owned_cursor::<S, _>(&item) {
+                        Ok(owned) => kept.push(owned),
+                        Err(e) => return Flow::Escaped(Control::Error(e)),
+                    }
+                }
+                (!kept.is_empty()).then(|| yq_resolved_array_expr(&kept))
+            } else if let Some(fields) = v.as_object_listed() {
+                let members = match effective_fields_checked(&fields, S::COLLAPSE_DUPLICATE_KEYS) {
+                    Ok(members) => members,
+                    Err(e) => return Flow::Escaped(Control::Error(e)),
+                };
+                let mut kept = vec_with_capacity(members.len() * 2);
+                for member in members {
+                    if !member.key_cursor.is_alias() {
+                        // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
+                        match to_owned_cursor::<S, _>(&member.key_cursor) {
+                            Ok(owned) => kept.push(owned),
+                            Err(e) => return Flow::Escaped(Control::Error(e)),
+                        }
+                    }
+                    if !member.value_cursor.is_alias() {
+                        // STYLE-0012: keys evaluation in yq omit is non-optional (matches collect_yq_context(..., false, ...)).
+                        match to_owned_cursor::<S, _>(&member.value_cursor) {
+                            Ok(owned) => kept.push(owned),
+                            Err(e) => return Flow::Escaped(Control::Error(e)),
+                        }
+                    }
+                }
+                (!kept.is_empty()).then(|| yq_resolved_array_expr(&kept))
+            } else {
+                None
+            }
+        }
         _ => {
             let owned = match generic_item_into_owned::<_, S>(first_keys.to_generic_item()) {
                 Ok(v) => v,
@@ -37708,7 +37755,7 @@ fn eval_yq_omit_keys_stage<S: EvalSemantics, V: DocumentValue>(
                 out.extend(
                     results
                         .into_iter()
-                        .map(|r| YqContextItem::new(r.node, alone_tag)),
+                        .map(|r| YqContextItem::new(r.node, item.tag)),
                 );
             }
             Err(control) => return Flow::Escaped(control),
@@ -62824,6 +62871,9 @@ fn yq_constructed_nodes_of_expr<S: EvalSemantics, V: DocumentValue>(
                             }
                         }
                     }
+                    if update_order_is_seen(branch) {
+                        return None;
+                    }
                     match eval_single::<S, V>(branch, value.clone(), false, Some(cursor)) {
                         GenericResult::OneCursor(c) => {
                             has_node = true;
@@ -62841,18 +62891,19 @@ fn yq_constructed_nodes_of_expr<S: EvalSemantics, V: DocumentValue>(
                                 }));
                             }
                         }
-                        GenericResult::Owned(_) | GenericResult::One(_) => {
+                        GenericResult::Owned(_)
+                        | GenericResult::One(_)
+                        | GenericResult::LazySeq(_)
+                        | GenericResult::LazyKeys { .. }
+                        | GenericResult::LazyIndexRange(_)
+                        | GenericResult::LazyObject(_) => {
                             seq.push(None);
                         }
                         GenericResult::ManyOwned(vs) => {
-                            for _ in vs {
-                                seq.push(None);
-                            }
+                            seq.extend((0..vs.len()).map(|_| None));
                         }
                         GenericResult::Many(vs) => {
-                            for _ in vs {
-                                seq.push(None);
-                            }
+                            seq.extend((0..vs.len()).map(|_| None));
                         }
                         GenericResult::None => {}
                         _ => return None,
@@ -62897,6 +62948,9 @@ fn yq_constructed_nodes_of_expr<S: EvalSemantics, V: DocumentValue>(
                                 map.push((key.clone(), tree));
                             }
                         }
+                        continue;
+                    }
+                    if update_order_is_seen(&entry.value) {
                         continue;
                     }
                     if let GenericResult::OneCursor(c) =
@@ -63105,6 +63159,75 @@ fn resolve_yq_binding_node<C: DocumentCursor>(
     }
 }
 
+fn step_owned_binding<'a>(val: &'a OwnedValue, step: BindingKeyStep<'_>) -> Option<&'a OwnedValue> {
+    match (val, step) {
+        (OwnedValue::Array(items), BindingKeyStep::Index(idx)) => {
+            let slot = resolve_slot_index(items.len(), idx)?;
+            items.get(slot)
+        }
+        (OwnedValue::Object(map), BindingKeyStep::Field(name)) => map.get(name),
+        _ => None,
+    }
+}
+
+fn step_owned_binding_steps<'a>(mut cur: &'a OwnedValue, target: &Expr) -> Option<&'a OwnedValue> {
+    match unwrap_paren(target) {
+        Expr::Identity => Some(cur),
+        Expr::Optional(inner) => step_owned_binding_steps(cur, inner),
+        Expr::Field(name) => step_owned_binding(cur, BindingKeyStep::Field(name)),
+        Expr::Index { idx, .. } => step_owned_binding(cur, BindingKeyStep::Index(*idx)),
+        Expr::Pipe(stages) => {
+            for stage in stages {
+                let step = stage.yq_dotless_bracket().unwrap_or(stage);
+                cur = step_owned_binding_steps(cur, step)?;
+            }
+            Some(cur)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the [`OwnedValue`] corresponding to a bound-variable navigation expression (`$l`,
+/// `$l[0]`, `$m.a`, `$l[0]?`, `($m | .a | .)`) so nested constructed bindings (`[[$k, 0]] as $l`,
+/// `{"a": [$k, 0]} as $m`) pair with their [`YqConstructedNodes`] tree (#8266).
+fn resolve_yq_binding_owned(expr: &Expr) -> Option<&OwnedValue> {
+    match unwrap_paren(expr) {
+        Expr::Optional(inner) => resolve_yq_binding_owned(inner),
+        Expr::TrackedVar(tv) => Some(&tv.value),
+        Expr::IndexExpr { target, key } => {
+            let base = resolve_yq_binding_owned(target)?;
+            let step = eval_binding_key_step(key)?;
+            step_owned_binding(base, step)
+        }
+        Expr::Pipe(stages) => {
+            let (head, rest) = stages.split_first()?;
+            let mut cur = resolve_yq_binding_owned(head)?;
+            for stage in rest {
+                let raw = match unwrap_paren(stage) {
+                    Expr::Optional(inner) => unwrap_paren(inner),
+                    other => other,
+                };
+                let step = raw.yq_dotless_bracket().unwrap_or(raw);
+                cur = match step {
+                    Expr::Identity => cur,
+                    Expr::Field(name) => step_owned_binding(cur, BindingKeyStep::Field(name))?,
+                    Expr::Index { idx, .. } => {
+                        step_owned_binding(cur, BindingKeyStep::Index(*idx))?
+                    }
+                    Expr::IndexExpr { target, key } => {
+                        let base = step_owned_binding_steps(cur, target)?;
+                        let key_step = eval_binding_key_step(key)?;
+                        step_owned_binding(base, key_step)?
+                    }
+                    _ => return None,
+                };
+            }
+            Some(cur)
+        }
+        _ => None,
+    }
+}
+
 /// Before crossing from a live YAML cursor into the owned evaluator (`|=`, etc.), drop alias key
 /// nodes and alias key lists from any `omit(keys)` arguments whose bound variables carry document
 /// node origins (#8266).
@@ -63167,10 +63290,7 @@ fn resolve_yq_omit_bindings_for_cursor<'e, S: EvalSemantics, C: DocumentCursor>(
                     Some(yq_resolved_array_expr(&kept))
                 }
                 ResolvedBinding::Constructed(YqConstructedNodes::Seq(elem_nodes)) => {
-                    let Expr::TrackedVar(tv) = unwrap_paren(keys) else {
-                        return None;
-                    };
-                    let OwnedValue::Array(arr) = &tv.value else {
+                    let Some(OwnedValue::Array(arr)) = resolve_yq_binding_owned(keys) else {
                         return None;
                     };
                     let mut has_alias = false;
@@ -63321,6 +63441,14 @@ fn yq_keys_expr_is_closed_with_meta(expr: &Expr) -> bool {
             matches!(unwrap_paren(inner), Expr::Builtin(Builtin::Empty))
                 || yq_keys_expr_is_closed_with_meta(inner)
         }
+        Expr::Object(entries) => entries.iter().all(|entry| {
+            let key_closed = match &entry.key {
+                ObjectKey::Literal(_) => true,
+                ObjectKey::Expr(k) => yq_keys_expr_is_closed_with_meta(k),
+                ObjectKey::Bare => false,
+            };
+            key_closed && yq_keys_expr_is_closed_with_meta(&entry.value)
+        }),
         Expr::Paren(inner) | Expr::Negate(inner) => yq_keys_expr_is_closed_with_meta(inner),
         Expr::Comma(parts) => parts.iter().all(yq_keys_expr_is_closed_with_meta),
         Expr::Arithmetic { left, right, .. } => {
@@ -63585,6 +63713,7 @@ fn yq_omit_object_binding_arg_nodes<S: EvalSemantics, V: DocumentValue>(
                 }
                 let v = kc.value();
                 if let Some(elems) = v.as_array() {
+                    // STYLE-0012: `.ok()?` hands the call to the bridge, which raises (or suppresses) properly.
                     for item in elems.collect_cursors_checked().ok()? {
                         let node = yq_cursor_scalar_node::<S, _>(&item).ok()?;
                         if node.as_ref().is_some_and(YqScalarNode::guess_is_uncertain) {
@@ -63610,14 +63739,7 @@ fn yq_omit_object_binding_arg_nodes<S: EvalSemantics, V: DocumentValue>(
                 Some(args)
             }
             ResolvedBinding::Constructed(YqConstructedNodes::Seq(elem_nodes)) => {
-                let inner_var = match unwrap_paren(other) {
-                    Expr::Optional(inner) => unwrap_paren(inner),
-                    v => v,
-                };
-                let Expr::TrackedVar(tv) = inner_var else {
-                    return None;
-                };
-                let OwnedValue::Array(arr) = &tv.value else {
+                let Some(OwnedValue::Array(arr)) = resolve_yq_binding_owned(other) else {
                     return None;
                 };
                 for (i, item) in arr.iter().enumerate() {
@@ -63850,36 +63972,6 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
                             }
                         }
                     }
-                    GenericResult::LazySeq(seq) => {
-                        for item in *seq {
-                            match item {
-                                Ok(LazyElem::Cursor(c)) => {
-                                    match yq_cursor_scalar_node::<S, _>(&c) {
-                                        Ok(node) => args.push(node),
-                                        Err(e) => {
-                                            return Some(if suppresses(&e, optional) {
-                                                GenericResult::None
-                                            } else {
-                                                GenericResult::Error(e)
-                                            });
-                                        }
-                                    }
-                                }
-                                Ok(LazyElem::Owned(v)) => {
-                                    args.push(
-                                        YqScalarNode::of_owned(&v).map(YqScalarNode::into_owned),
-                                    );
-                                }
-                                Err(e) => {
-                                    return Some(if suppresses(&e, optional) {
-                                        GenericResult::None
-                                    } else {
-                                        GenericResult::Error(e)
-                                    });
-                                }
-                            }
-                        }
-                    }
                     GenericResult::Owned(v) => {
                         args.push(YqScalarNode::of_owned(&v).map(YqScalarNode::into_owned));
                     }
@@ -63916,7 +64008,10 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
                             }
                         }
                     }
+                    // A `LazySeq`/`LazyKeys`/`LazyIndexRange`/`LazyObject` inside `[...]` is a
+                    // single nested collection element (`[[.[0]]]`, `[[$k]]`), never a scalar key.
                     GenericResult::None
+                    | GenericResult::LazySeq(_)
                     | GenericResult::LazyKeys { .. }
                     | GenericResult::LazyIndexRange(_)
                     | GenericResult::LazyObject(_) => {}
@@ -63944,38 +64039,31 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
                         resolved = true;
                     }
                     ResolvedBinding::Constructed(YqConstructedNodes::Seq(elem_nodes)) => {
-                        let inner_var = match unwrap_paren(other) {
-                            Expr::Optional(inner) => unwrap_paren(inner),
-                            v => v,
-                        };
-                        if let Expr::TrackedVar(tv) = inner_var {
-                            if let OwnedValue::Array(arr) = &tv.value {
-                                for (i, item) in arr.iter().enumerate() {
-                                    match elem_nodes.get(i).and_then(Option::as_ref) {
-                                        Some(YqConstructedNodes::Node { node, document })
-                                            if *document == cursor.document_token() =>
-                                        {
-                                            if let Some(ec) = cursor.at_node_id(*node) {
-                                                match yq_cursor_scalar_node::<S, _>(&ec) {
-                                                    Ok(n) => args.push(n),
-                                                    Err(e) => {
-                                                        return Some(if suppresses(&e, optional) {
-                                                            GenericResult::None
-                                                        } else {
-                                                            GenericResult::Error(e)
-                                                        });
-                                                    }
+                        if let Some(OwnedValue::Array(arr)) = resolve_yq_binding_owned(other) {
+                            for (i, item) in arr.iter().enumerate() {
+                                match elem_nodes.get(i).and_then(Option::as_ref) {
+                                    Some(YqConstructedNodes::Node { node, document })
+                                        if *document == cursor.document_token() =>
+                                    {
+                                        if let Some(ec) = cursor.at_node_id(*node) {
+                                            match yq_cursor_scalar_node::<S, _>(&ec) {
+                                                Ok(n) => args.push(n),
+                                                Err(e) => {
+                                                    return Some(if suppresses(&e, optional) {
+                                                        GenericResult::None
+                                                    } else {
+                                                        GenericResult::Error(e)
+                                                    });
                                                 }
                                             }
                                         }
-                                        _ => args.push(
-                                            YqScalarNode::of_owned(item)
-                                                .map(YqScalarNode::into_owned),
-                                        ),
                                     }
+                                    _ => args.push(
+                                        YqScalarNode::of_owned(item).map(YqScalarNode::into_owned),
+                                    ),
                                 }
-                                resolved = true;
                             }
+                            resolved = true;
                         }
                     }
                     ResolvedBinding::Constructed(_) => {}

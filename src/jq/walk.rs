@@ -27,8 +27,8 @@ use std::rc::Rc;
 
 use super::expr::ArithSettleMemo;
 use super::{
-    BoundBody, Builtin, Expr, FuncDefBound, ObjectEntry, ObjectKey, Pattern, PatternEntry,
-    StringPart, YqAsWithOuter,
+    BoundBody, Builtin, Expr, FuncDefBound, MetaSlot, ObjectEntry, ObjectKey, Pattern,
+    PatternEntry, StringPart, YqAsWithOuter,
 };
 #[cfg(test)]
 use super::{FuncDefData, Param};
@@ -1200,29 +1200,71 @@ pub fn any_subexpr(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
     })
 }
 
-/// Like [`any_subexpr`], skipping the keys argument of `omit(keys)` (#8266): metadata writes
-/// on temporary key nodes (`omit([(1 | . style = "double")])`) never touch the output
-/// document's presentation tree.
+/// Whether `e` is a style/comment/anchor/alias metadata write targeting `.` directly (`1 | . style = "double"`),
+/// which inside `omit(keys)` (#8266) modifies only a temporary key node rather than the document.
+fn is_identity_omit_key_meta(e: &Expr) -> bool {
+    let Expr::MetaAssign { target, slot, .. } = e else {
+        return false;
+    };
+    if matches!(slot, MetaSlot::KeyName | MetaSlot::Tag) {
+        return false;
+    }
+    let mut t = target.as_ref();
+    while let Expr::Paren(inner) = t {
+        t = inner.as_ref();
+    }
+    matches!(t, Expr::Identity)
+}
+
+/// Like [`any_subexpr`], skipping identity-targeted non-`tag`/non-`key` metadata writes inside
+/// `omit(keys)` arguments (#8266): those operate on temporary key nodes (`omit([(1 | . style = "double")])`)
+/// and never touch the output document's presentation tree, whereas document-mutating writes inside
+/// `omit(keys)` (`omit([(.a style = "double" | "b")])`, `omit([(.a = 99 | "b")])`) are still visited.
 pub fn any_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    fn walk_in_omit(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+        search_subexpr(expr, &mut |e| {
+            if is_identity_omit_key_meta(e) {
+                Visit::Descend
+            } else if pred(e) {
+                Visit::Found
+            } else {
+                Visit::Descend
+            }
+        })
+    }
     search_subexpr(expr, &mut |e| {
         if pred(e) {
             Visit::Found
-        } else if matches!(e, Expr::Builtin(Builtin::Omit(_))) {
-            Visit::Skip
+        } else if let Expr::Builtin(Builtin::Omit(keys)) = e {
+            if walk_in_omit(keys, pred) {
+                Visit::Found
+            } else {
+                Visit::Skip
+            }
         } else {
             Visit::Descend
         }
     })
 }
 
-/// Count every sub-expression matching `pred` outside `omit(keys)` arguments (#8266).
+/// Count every sub-expression matching `pred`, skipping identity-targeted non-`tag`/non-`key`
+/// metadata writes inside `omit(keys)` arguments (#8266).
 pub fn count_subexpr_outside_omit_keys(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool) -> usize {
+    fn count_in_omit(expr: &Expr, pred: &mut dyn FnMut(&Expr) -> bool, count: &mut usize) {
+        search_subexpr(expr, &mut |e| {
+            if !is_identity_omit_key_meta(e) && pred(e) {
+                *count += 1;
+            }
+            Visit::Descend
+        });
+    }
     let mut count = 0usize;
     search_subexpr(expr, &mut |e| {
         if pred(e) {
             count += 1;
         }
-        if matches!(e, Expr::Builtin(Builtin::Omit(_))) {
+        if let Expr::Builtin(Builtin::Omit(keys)) = e {
+            count_in_omit(keys, pred, &mut count);
             Visit::Skip
         } else {
             Visit::Descend

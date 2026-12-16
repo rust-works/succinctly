@@ -142623,14 +142623,17 @@ impl<'a> YqScalarNode<'a> {
 fn is_omit_key_meta_assign(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag)
+        Expr::MetaAssign { target, slot, .. }
+            if matches!(unwrap_paren(target), Expr::Identity)
+                && !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag)
     )
 }
 
-/// Lower style/comment/anchor metadata assignments inside a yq `omit(keys)` argument (#8266)
-/// so temporary key nodes (`omit([(1 | . style = "double")])`, `omit([(0 | . line_comment = "c")])`)
-/// validate `style` (`unknown style ...`) and evaluate their right-hand side for errors without
-/// needing the CLI's document-level `CommentTree` metadata pass.
+/// Lower identity-targeted style/comment/anchor/alias metadata assignments inside a yq
+/// `omit(keys)` argument (#8266) so temporary key nodes (`omit([(1 | . style = "double")])`,
+/// `omit([(0 | . line_comment = "c")])`, `omit([(1 | . alias = "x")])`) validate `style`
+/// (`unknown style ...`), drop key nodes turned into aliases, and evaluate their first right-hand
+/// side output for errors without needing the CLI's document-level `CommentTree` metadata pass.
 #[doc(hidden)]
 pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
     if !any_subexpr(expr, &mut is_omit_key_meta_assign) {
@@ -142642,26 +142645,39 @@ pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
                 target,
                 slot,
                 value,
-                is_update,
-            } if !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag) => {
-                let lowered_target = lower(target);
+                ..
+            } if matches!(unwrap_paren(target), Expr::Identity)
+                && !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag) =>
+            {
                 let lowered_value = lower(value);
-                let keep = if matches!(unwrap_paren(&lowered_target), Expr::Identity) {
-                    Expr::Identity
-                } else {
-                    Expr::Update {
-                        path: Box::new(meta_write_value_target(&lowered_target).into_owned()),
-                        filter: Box::new(Expr::Identity),
-                    }
-                };
-                let rhs_eval = if *is_update {
-                    Expr::pipe(vec![
-                        Expr::Literal(Literal::String("".into())),
-                        lowered_value,
-                    ])
-                } else {
-                    lowered_value
-                };
+                // Real yq evaluates only the first RHS output on both `=` and `|=`, with `.` bound
+                // to the target key node's value.
+                let rhs_first = Expr::FirstExpr(Box::new(lowered_value));
+                if matches!(slot, MetaSlot::Alias) {
+                    // Turning a key node into `*name` (any non-empty string) makes it an alias
+                    // that matches no key/index; `""` or empty RHS leaves the scalar intact.
+                    let alias_arr = Expr::Array(Box::new(rhs_first));
+                    let is_empty_alias = Expr::Or(
+                        Box::new(Expr::compare(
+                            CompareOp::Eq,
+                            Expr::Builtin(Builtin::Length),
+                            Expr::Literal(Literal::Int(0)),
+                        )),
+                        Box::new(Expr::compare(
+                            CompareOp::Eq,
+                            Expr::pipe(vec![
+                                Expr::Index { idx: 0, key: None },
+                                Expr::Builtin(Builtin::ToString),
+                            ]),
+                            Expr::Literal(Literal::String("".into())),
+                        )),
+                    );
+                    return Expr::If {
+                        cond: Box::new(Expr::pipe(vec![alias_arr, is_empty_alias])),
+                        then_branch: Box::new(Expr::Identity),
+                        else_branch: Box::new(Expr::Builtin(Builtin::Empty)),
+                    };
+                }
                 let check = if matches!(slot, MetaSlot::Style) {
                     let eq_lit = |s: &str| {
                         Expr::compare(
@@ -142683,7 +142699,7 @@ pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
                         Expr::Identity,
                     );
                     Expr::pipe(vec![
-                        rhs_eval,
+                        rhs_first,
                         Expr::Builtin(Builtin::ToString),
                         Expr::If {
                             cond: Box::new(valid_cond),
@@ -142692,9 +142708,9 @@ pub fn yq_lower_omit_keys_meta(expr: &Expr) -> Cow<'_, Expr> {
                         },
                     ])
                 } else {
-                    Expr::pipe(vec![rhs_eval, Expr::Builtin(Builtin::Empty)])
+                    Expr::pipe(vec![rhs_first, Expr::Builtin(Builtin::Empty)])
                 };
-                Expr::Comma(vec![check, keep])
+                Expr::Comma(vec![check, Expr::Identity])
             }
             _ => super::walk::map_subexprs(e, &mut lower),
         }

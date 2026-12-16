@@ -16065,28 +16065,15 @@ fn evaluate_input_quiet(input: &OwnedValue, expr: &jq::Expr) -> Option<Vec<Owned
 /// rather than silently leaving it a no-op.
 fn count_meta_assigns(expr: &Expr) -> usize {
     // A key rename (#6089) is a value write the evaluator did: nothing to resolve here.
-    // A style/comment/anchor assignment inside `omit(keys)` (#8266) operates on temporary key
-    // nodes and is validated by the evaluator directly. `tag =` stays counted everywhere (#2796).
-    let non_tag = jq::walk::count_subexpr_outside_omit_keys(expr, &mut |e| {
+    // An identity-targeted style/comment/anchor/alias assignment inside `omit(keys)` (#8266)
+    // operates on temporary key nodes and is lowered by the evaluator directly; `tag =` and
+    // non-identity writes inside `omit(keys)` stay counted.
+    jq::walk::count_subexpr_outside_omit_keys(expr, &mut |e| {
         matches!(
             e,
-            Expr::MetaAssign { slot, .. } if !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag)
+            Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName
         )
-    });
-    let mut tags = 0usize;
-    jq::walk::any_subexpr(expr, &mut |e| {
-        if matches!(
-            e,
-            Expr::MetaAssign {
-                slot: MetaSlot::Tag,
-                ..
-            }
-        ) {
-            tags += 1;
-        }
-        false
-    });
-    non_tag + tags
+    })
 }
 
 /// The names of the `def`s [`flatten_pipe_stages`] looks through, so a stage calling one can be
@@ -19194,6 +19181,22 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
 /// `None` for any other shape, and unless every write is an assignment, or the deletion of a key,
 /// at a path of fixed keys and indexes: the passes that run after a write on the whole document do
 /// not run here, so only what the evaluator's redirect gets right on its own is taken.
+/// Whether `filter` in `.r |= filter` is a pure chain of `omit(...)` (and `.`) stages, which
+/// leaves an alias target node unchanged in yq (#8266).
+fn is_alias_noop_omit_filter(filter: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(filter, &mut stages);
+    let mut saw_omit = false;
+    for stage in stages {
+        match strip_parens(stage) {
+            Expr::Identity => {}
+            Expr::Builtin(Builtin::Omit(_)) => saw_omit = true,
+            _ => return false,
+        }
+    }
+    saw_omit
+}
+
 fn writes_before_reads(expr: &Expr) -> Option<Vec<(Vec<OwnedValue>, bool)>> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
@@ -19205,11 +19208,7 @@ fn writes_before_reads(expr: &Expr) -> Option<Vec<(Vec<OwnedValue>, bool)>> {
     for stage in &stages[..=last] {
         let (path, deletes, is_omit_update) = match strip_parens(stage) {
             Expr::Identity => continue,
-            Expr::Update { path, filter } => (
-                path,
-                false,
-                matches!(strip_parens(filter), Expr::Builtin(Builtin::Omit(_))),
-            ),
+            Expr::Update { path, filter } => (path, false, is_alias_noop_omit_filter(filter)),
             Expr::Assign { path, .. }
             | Expr::CompoundAssign { path, .. }
             | Expr::AlternativeAssign { path, .. } => (path, false, false),

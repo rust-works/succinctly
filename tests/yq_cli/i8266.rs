@@ -116,6 +116,10 @@ fn update_omit_over_anchors_and_aliases_8266() -> Result<()> {
         (".r |= omit([0]) | .r", "[\"p\",\"q\",\"r\"]\n"),
         ("with(.r; omit([0]))", unchanged_json),
         (".r |= (omit([0]) | omit([1]))", unchanged_json),
+        (
+            ".r |= (omit([0]) | omit([1])) | .r",
+            "[\"p\",\"q\",\"r\"]\n",
+        ),
     ] {
         let got = run_yq_stdin(filter, seq_doc, JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
@@ -178,6 +182,26 @@ fn eval_all_and_list_omit_keys_8266() -> Result<()> {
         run_yq_stdin("omit([(length - 1)])", root_seqs, EA_JSON)?,
         ("[10]\n[40]\n[70]\n".to_string(), 0)
     );
+    assert_eq!(
+        run_yq_stdin(
+            "omit([(length - 1)]) | [.]",
+            "[10, 20, 30]\n---\n[40, 50]\n",
+            EA_JSON,
+        )?,
+        ("[[10],[40]]\n".to_string(), 0)
+    );
+    assert_eq!(
+        run_yq_stdin(
+            "omit(.l)",
+            "a: 1\nb: 2\ni: &k a\nl: [*k]\n---\na: 10\nb: 20\nl: [b]\n",
+            EA_JSON,
+        )?,
+        (
+            "{\"a\":1,\"b\":2,\"i\":\"a\",\"l\":[\"a\"]}\n{\"a\":10,\"b\":20,\"l\":[\"b\"]}\n"
+                .to_string(),
+            0
+        )
+    );
 
     let maps = "m: {a: 1, b: 2}\n---\nm: {b: 3, a: 4}\n";
     assert_eq!(
@@ -216,6 +240,18 @@ fn styled_and_commented_keys_in_omit_8266() -> Result<()> {
             "[\"a\",\"c\"]\n",
         ),
         (
+            ".s | omit([(1 | . style = (\"double\", \"bogus\"))])",
+            "[\"a\",\"c\"]\n",
+        ),
+        (
+            ".s | omit([(1 | . style |= (\"double\", \"bogus\"))])",
+            "[\"a\",\"c\"]\n",
+        ),
+        (
+            ".s | omit([(1 | . style = select(false))])",
+            "[\"a\",\"c\"]\n",
+        ),
+        (
             ".s | omit([(0 | . line_comment = \"c\")])",
             "[\"b\",\"c\"]\n",
         ),
@@ -229,6 +265,25 @@ fn styled_and_commented_keys_in_omit_8266() -> Result<()> {
         ),
         (".s | omit([(0 | . comments = \"x\")])", "[\"b\",\"c\"]\n"),
         (".s | omit([(0 | . anchor = \"z\")])", "[\"b\",\"c\"]\n"),
+        (
+            ".s | omit([(1 | . alias = \"x\")])",
+            "[\"a\",\"b\",\"c\"]\n",
+        ),
+        (".s | omit([(1 | . alias = \"\")])", "[\"a\",\"c\"]\n"),
+        (".s | omit([(1 | . alias = null)])", "[\"a\",\"b\",\"c\"]\n"),
+        (".s | omit([(1 | . alias |= .)])", "[\"a\",\"b\",\"c\"]\n"),
+        (
+            ".s | omit([(1 | . alias = select(false))])",
+            "[\"a\",\"c\"]\n",
+        ),
+        (
+            ".m | omit([(\"a\" | . alias = \"x\")])",
+            "{\"a\":1,\"b\":2,\"1\":\"x\"}\n",
+        ),
+        (
+            ".m | omit([(\"a\" | . alias = \"\")])",
+            "{\"b\":2,\"1\":\"x\"}\n",
+        ),
         (
             ".s | omit([(1 | . style = \"double\" | . line_comment = \"c\")])",
             "[\"a\",\"c\"]\n",
@@ -267,11 +322,24 @@ fn styled_and_commented_keys_in_omit_8266() -> Result<()> {
             ".s |= omit([(1 | . style = \"bogus\")])",
             "Error: unknown style bogus\n",
         ),
+        (
+            ".s | omit([(1 | . style |= .)])",
+            "Error: unknown style 1\n",
+        ),
+        (
+            ".s | omit([(1 | . style |= . + \"double\")])",
+            "Error: unknown style 1double\n",
+        ),
+        (
+            ".s | omit([(1 | . style = (\"bogus\", \"double\"))])",
+            "Error: unknown style bogus\n",
+        ),
         (".s | omit([(1 | . style = error(\"x\"))])", "Error: x\n"),
         (
             ".s | omit([(0 | . line_comment = error(\"x\"))])",
             "Error: x\n",
         ),
+        (".s | omit([(1 | . alias = error(\"e\"))])", "Error: e\n"),
     ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, doc, JSON)?;
         assert_eq!(stdout, "", "{filter}");
@@ -327,10 +395,32 @@ fn whole_alias_keys_list_and_mixed_lists_8266() -> Result<()> {
         (".ma[1] as $k | .mm | omit([$k])", "{\"x\":1,\"y\":2}\n"),
         (".ma[0] as $k | .mm | omit([$k])", "{\"y\":2}\n"),
         (".ma[1] as $k | .mm | omit([$k, \"y\"])", "{\"x\":1}\n"),
+        (
+            ".ma[1] as $k | {\"a\": [$k, \"y\"]} as $m | .mm | omit($m.a)",
+            "{\"x\":1}\n",
+        ),
     ] {
         let got = run_yq_stdin(filter, map_alias_keys, JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
     }
+
+    // Typed mapping literal keys on mappings (tag + text matching on keys and values).
+    assert_eq!(
+        run_yq_stdin(".m | omit({\"0x0\": 1})", "m: {0x0: a, k: b}\n", JSON)?,
+        ("{\"0x0\":\"a\",\"k\":\"b\"}\n".to_string(), 0)
+    );
+    assert_eq!(
+        run_yq_stdin(
+            ".m | omit({\"0x0\": 0x0})",
+            "m: {0x0: a, \"0x0\": c, k: b}\n",
+            JSON,
+        )?,
+        ("{\"k\":\"b\"}\n".to_string(), 0)
+    );
+    assert_eq!(
+        run_yq_stdin(".m | omit({\"a\": \"k\"})", "m: {0x0: a, k: b}\n", JSON)?,
+        ("{\"0x0\":\"a\"}\n".to_string(), 0)
+    );
 
     // Mixed computed lists containing an alias key alongside literals or computed indices.
     for (filter, expected) in [
@@ -365,6 +455,8 @@ fn non_array_optional_pipe_dot_and_constructed_bindings_8266() -> Result<()> {
         (".s | omit(null)", all),
         (".s | omit({\"a\": 1})", without_b),
         (".s | omit(select(false))", all),
+        // Nested array elements are never flattened into key lists.
+        (".i[0] as $k | .s | omit([[$k]])", all),
         // Optional indices and pipes ending in `.`.
         (".i as $l | .s | omit([$l[1]?])", all),
         (".i as $l | .s | omit([$l[0]?])", without_b),
@@ -380,6 +472,14 @@ fn non_array_optional_pipe_dot_and_constructed_bindings_8266() -> Result<()> {
         (".i[1] as $k | [$k] as $l | .s | omit($l)", all),
         (".i[0] as $k | [$k] as $l | .s | omit($l)", without_b),
         (".i[1] as $k | [$k, 0] as $l | .s | omit($l)", without_a),
+        (
+            ".i[1] as $k | [[$k, 0]] as $l | .s | omit($l[0])",
+            without_a,
+        ),
+        (
+            ".i[1] as $k | {\"a\": [$k, 0]} as $m | .s | omit($m.a)",
+            without_a,
+        ),
         // `|=` variants over all of the above.
         (".i as $l | .s |= omit([$l[1]]) | .s", all),
         (".i as $l | .s |= omit([$l[0]]) | .s", without_b),
@@ -391,10 +491,18 @@ fn non_array_optional_pipe_dot_and_constructed_bindings_8266() -> Result<()> {
         ("{\"k\": .i} as $m | .s |= omit([$m.k[1]]) | .s", all),
         (".i[1] as $k | [$k] as $l | .s |= omit($l) | .s", all),
         (".i[0] as $k | [$k] as $l | .s |= omit($l) | .s", without_b),
+        (
+            ".i[1] as $k | {\"a\": [$k, 0]} as $m | .s |= omit($m.a) | .s",
+            without_a,
+        ),
     ] {
         let got = run_yq_stdin(filter, DOC, JSON)?;
         assert_eq!(got, (expected.to_string(), 0), "{filter}");
     }
+    assert_eq!(
+        run_yq_stdin(".s | omit([[.[0]]])", "s: [0, 1, 2]\n", JSON)?,
+        ("[0,1,2]\n".to_string(), 0)
+    );
     Ok(())
 }
 
