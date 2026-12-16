@@ -7832,7 +7832,7 @@ pub mod int_mapping_keys {
     }
 
     /// Merge key-node entries from `rhs` onto `base` for object `+`/`*`/`+=`/`*=` (#8262).
-    fn merge_key_node_lists(base: &mut MapKeyNodeList, rhs: &MapKeyNodeList) {
+    fn merge_key_node_lists(base: &mut MapKeyNodeList, rhs: &[(String, YqMatchNode<'static>)]) {
         let orig_len = base.len();
         for (rk, rnode) in rhs {
             if let Some(slot) = base[..orig_len]
@@ -7840,9 +7840,9 @@ pub mod int_mapping_keys {
                 .find(|(_, bnode)| bnode.matches(rnode))
             {
                 slot.0.clone_from(rk);
-                slot.1 = rnode.clone();
+                slot.1.clone_from(rnode);
             } else if let Some(slot) = base[..orig_len].iter_mut().rev().find(|(bk, _)| bk == rk) {
-                slot.1 = rnode.clone();
+                slot.1.clone_from(rnode);
             } else {
                 base.push((rk.clone(), rnode.clone()));
             }
@@ -7861,7 +7861,7 @@ pub mod int_mapping_keys {
             let mut full = vec_with_capacity(target.len() + rel_path.len());
             full.extend_from_slice(target);
             full.extend_from_slice(rel_path);
-            let mut apply_at = |table: &mut IntKeyTable, path: Vec<OwnedValue>| {
+            let apply_at = |table: &mut IntKeyTable, path: Vec<OwnedValue>| {
                 if let Some(pkey) = alias_identity::position_key(&path) {
                     if let Some(&idx) = table.key_nodes_by_path.get(&pkey) {
                         merge_key_node_lists(&mut table.key_nodes[idx].1, rhs_list);
