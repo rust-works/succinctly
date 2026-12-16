@@ -9490,6 +9490,8 @@ fn yq_comma_array_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    #[cfg(feature = "std")]
+    let _suppress_loaded = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
     let mut array = CommaArray::new();
     let multi = exprs.len() > 1
         || exprs
@@ -25648,10 +25650,6 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         }
 
         Expr::Array(inner) => {
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-                return eval_single_suppressed_generic::<S, V>(expr, value, optional, cursor);
-            }
             // #8119: a `with_dtf` scope inside the collect is not declined by a reader outside it.
             let _scopes = ScopesDeclined::lift::<S>();
             // A failure after a `?//` (a label break, a try escape, an
@@ -25678,6 +25676,10 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                         Err(control) => stop_with_escape(&mut conversion_error, control),
                     }
                 });
+                #[cfg(feature = "std")]
+                if S::TAG == EvalTag::Yq {
+                    crate::jq::eval::alias_identity::clear_pending_loaded();
+                }
                 return match resume_from_escape(conversion_error, flow) {
                     Flow::Exhausted => GenericResult::Owned(OwnedValue::array_from(items)),
                     Flow::Escaped(Control::Error(error)) => GenericResult::Error(error),
@@ -25741,6 +25743,10 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
                 }
             }
             let inner_result = eval_single::<S, _>(inner, value, optional, cursor);
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                crate::jq::eval::alias_identity::clear_pending_loaded();
+            }
             // #2575 Phase 1 (a `,` body in jq mode is #3317's, above): a
             // cursor-shaped inner result stays a `LazySeq`
             // instead of materializing into an `OwnedValue::Array` up front --
@@ -25863,17 +25869,9 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         // built.
         // #7859: an operand with an effect is read as each object is built, as `eval.rs` builds it.
         Expr::Object(entries) if crate::jq::eval::object_runs_depth_first::<S>(entries) => {
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-                return eval_single_suppressed_generic::<S, V>(expr, value, optional, cursor);
-            }
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
         Expr::Object(entries) => {
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-                return eval_single_suppressed_generic::<S, V>(expr, value, optional, cursor);
-            }
             object_construction_generic::<S, V>(entries, value, optional, cursor)
         }
 
@@ -26497,23 +26495,8 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
         Expr::Comma(exprs) => {
             let alias_scope = super::eval::alias_identity::Scope::<S>::enter_if(exprs.len() > 1);
             for e in exprs {
-                let _branch = alias_scope.enter_body();
-                #[cfg(feature = "std")]
-                if S::TAG == EvalTag::Yq {
-                    crate::jq::eval::alias_identity::clear_pending_loaded();
-                }
-                let branch_val = value.clone();
-                #[cfg(feature = "std")]
-                let flow = if S::TAG == EvalTag::Yq
-                    && crate::jq::eval::alias_identity::observing_branch()
-                {
-                    eval_each_generic_branch_observed::<S, V>(e, branch_val, optional, cursor, sink)
-                } else {
-                    eval_each_generic::<S, V>(e, branch_val, optional, cursor, sink)
-                };
-                #[cfg(not(feature = "std"))]
-                let flow = eval_each_generic::<S, V>(e, branch_val, optional, cursor, sink);
-                match flow {
+                let _branch = alias_scope.enter_branch(e);
+                match eval_each_generic::<S, V>(e, value.clone(), optional, cursor, sink) {
                     Flow::Exhausted => {}
                     stopped_or_escaped => return stopped_or_escaped,
                 }
@@ -26891,12 +26874,6 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
             })
         }
         Expr::Object(entries) => {
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-                return eval_object_each_generic_suppressed::<S, V>(
-                    entries, value, optional, cursor, sink,
-                );
-            }
             object_construction_sink_generic::<S, V>(entries, value, optional, cursor, sink)
         }
         // Ungated since #2626. This arm bridged an operand that reads no
@@ -28207,12 +28184,6 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-        return eval_compare_each_generic_suppressed::<S, V>(
-            expr, op, left, right, value, optional, cursor, sink,
-        );
-    }
     if let Some(c) = cursor {
         if let Some(verdict) = direct_cond_verdict::<S, V>(expr, &c) {
             return push_direct_compare_verdict::<S, V>(left, c, verdict, sink);
@@ -28227,6 +28198,10 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
         optional,
         binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
         |outer_val, inner_val, outer_is_left| {
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                crate::jq::eval::alias_identity::clear_pending_loaded();
+            }
             let (left_val, right_val) = if outer_is_left {
                 (outer_val, &inner_val)
             } else {
@@ -28235,65 +28210,6 @@ fn eval_compare_each_generic<S: EvalSemantics, V: DocumentValue>(
             try_compare_op::<S>(op, left_val, right_val).map(OwnedValue::Bool)
         },
         sink,
-    )
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn eval_compare_each_generic_suppressed<S: EvalSemantics, V: DocumentValue>(
-    expr: &Expr,
-    op: CompareOp,
-    left: &Expr,
-    right: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    sink: &mut dyn Sink<V>,
-) -> Flow {
-    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
-    let mut restored_sink = LoadedRestoredSink {
-        inner: sink,
-        suppress: &suppress,
-    };
-    eval_compare_each_generic::<S, V>(
-        expr,
-        op,
-        left,
-        right,
-        value,
-        optional,
-        cursor,
-        &mut restored_sink,
-    )
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_arithmetic_each_generic_suppressed<S: EvalSemantics, V: DocumentValue>(
-    op: ArithOp,
-    left: &Expr,
-    right: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    sink: &mut dyn Sink<V>,
-) -> Flow {
-    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
-    let mut restored_sink = LoadedRestoredSink {
-        inner: sink,
-        suppress: &suppress,
-    };
-    eval_arithmetic_each_generic::<S, V>(
-        op,
-        left,
-        right,
-        value,
-        optional,
-        cursor,
-        &mut restored_sink,
     )
 }
 
@@ -28307,12 +28223,6 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-        return eval_arithmetic_each_generic_suppressed::<S, V>(
-            op, left, right, value, optional, cursor, sink,
-        );
-    }
     if S::TAG == EvalTag::Jq {
         if let Some(flow) =
             try_direct_arith_sink_jq::<S, V>(op, left, right, cursor, optional, sink)
@@ -28329,6 +28239,10 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
         optional,
         binary_fanout_rules::<S>(EmptyOperandOp::Arith(op)),
         |outer_val, inner_val, outer_is_left| {
+            #[cfg(feature = "std")]
+            if S::TAG == EvalTag::Yq {
+                crate::jq::eval::alias_identity::clear_pending_loaded();
+            }
             let (left_val, right_val) = if outer_is_left {
                 (outer_val.clone(), inner_val)
             } else {
@@ -29115,23 +29029,10 @@ fn each_if_generic<S: EvalSemantics, V: DocumentValue>(
             Ok(b) => b,
             Err(control) => return escape.stop(control),
         };
-        let _branch_scope = alias_scope.enter_body();
-        let _branch_origin = outer_origin.enter();
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq {
-            crate::jq::eval::alias_identity::clear_pending_loaded();
-        }
         let branch = if truthy { then_branch } else { else_branch };
-        let branch_val = value.clone();
-        #[cfg(feature = "std")]
-        let flow = if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::observing_branch() {
-            eval_each_generic_branch_observed::<S, V>(branch, branch_val, optional, cursor, sink)
-        } else {
-            eval_each_generic::<S, V>(branch, branch_val, optional, cursor, sink)
-        };
-        #[cfg(not(feature = "std"))]
-        let flow = eval_each_generic::<S, V>(branch, branch_val, optional, cursor, sink);
-        match flow {
+        let _branch_scope = alias_scope.enter_branch(branch);
+        let _branch_origin = outer_origin.enter();
+        match eval_each_generic::<S, V>(branch, value.clone(), optional, cursor, sink) {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => {
                 outer_stopped = true;
@@ -30286,10 +30187,6 @@ fn each_as_generic<S: EvalSemantics, V: DocumentValue>(
         &defer,
         |bound| {
             let _body_alias = alias_scope.enter_body();
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq {
-                crate::jq::eval::alias_identity::clear_pending_loaded();
-            }
             match bound {
                 Bound::Value(mut bound_val, origin) => {
                     bound_any.set(true);
@@ -30724,10 +30621,6 @@ fn each_as_pattern_generic<S: EvalSemantics, V: DocumentValue>(
         cursor,
         |bound_val, origin| {
             let _body_alias = alias_scope.enter_body();
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq {
-                crate::jq::eval::alias_identity::clear_pending_loaded();
-            }
             // A source that names no node of this document (an owned value,
             // a constructed one, another document) binds by value alone.
             let source = cursor
@@ -40723,21 +40616,6 @@ fn empty_outer_operand_pass_generic<V: DocumentValue, S: EvalSemantics>(
 /// own (already interleaved) `eval_binary_fanout` through the `eval_on_owned`
 /// bridge. Only the *lazy* side needed an arm, and that one lives in
 /// [`eval_each_generic`].
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_compare_generic_suppressed<S: EvalSemantics, V: DocumentValue>(
-    op: CompareOp,
-    left: &Expr,
-    right: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-) -> GenericResult<V> {
-    let _suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
-    eval_compare_generic::<S, V>(op, left, right, value, optional, cursor)
-}
-
 fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
     op: CompareOp,
     left: &Expr,
@@ -40746,10 +40624,6 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-        return eval_compare_generic_suppressed::<S, V>(op, left, right, value, optional, cursor);
-    }
     if let Some(c) = cursor {
         let (operand, literal, operand_is_left) = match (left, right) {
             (operand, Expr::Literal(literal)) if is_direct_operand::<S>(operand) => {
@@ -40830,6 +40704,10 @@ fn eval_compare_generic<S: EvalSemantics, V: DocumentValue>(
         },
     );
 
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq {
+        crate::jq::eval::alias_identity::clear_pending_loaded();
+    }
     let control = match flow {
         Flow::Exhausted | Flow::Stopped { .. } => None,
         Flow::Escaped(control) => Some(control),
@@ -41206,23 +41084,6 @@ fn each_alternative_per_left_output_generic<S: EvalSemantics, V: DocumentValue>(
 /// `Err(control)` arm duplicated -- and it is reached by neither route in
 /// the suite today, so a second copy is a second thing to keep honest for no
 /// gain.
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn boolean_operand_bits_generic_suppressed<S: EvalSemantics, V: DocumentValue>(
-    operand: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    bit_sink: &mut dyn FnMut(bool) -> Demand,
-) -> Flow {
-    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
-    boolean_operand_bits_generic::<S, V>(operand, value, optional, cursor, &mut |bit| {
-        let _unsuppress = suppress.unsuppress();
-        bit_sink(bit)
-    })
-}
-
 fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
     operand: &Expr,
     value: V,
@@ -41230,12 +41091,6 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
     cursor: Option<V::Cursor>,
     bit_sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
-        return boolean_operand_bits_generic_suppressed::<S, V>(
-            operand, value, optional, cursor, bit_sink,
-        );
-    }
     let mut escape: Option<Control> = None;
     let flow = eval_each_generic::<S, V>(
         operand,
@@ -41256,6 +41111,10 @@ fn boolean_operand_bits_generic<S: EvalSemantics, V: DocumentValue>(
             match generic_item_truthiness::<_, S>(item) {
                 Ok(bit) => {
                     let _root = cursor_root.map(crate::jq::eval::yq_owned_at_doc_root::enter);
+                    #[cfg(feature = "std")]
+                    if S::TAG == EvalTag::Yq {
+                        crate::jq::eval::alias_identity::clear_pending_loaded();
+                    }
                     bit_sink(bit)
                 }
                 Err(control) => stop_with_escape(&mut escape, control),
@@ -41639,6 +41498,10 @@ fn negate_driving_operand_sink<S: EvalSemantics, V: DocumentValue>(
             Err(control) => stop_with_escape(&mut stray, control), // patchcov: coverage tolerate-line reason="unreachable: each_negate_generic pushes only GenericItem::Owned (arith_negate's result), which converts infallibly (#3410)"
         }
     });
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq {
+        crate::jq::eval::alias_identity::clear_pending_loaded();
+    }
     let control = match flow {
         Flow::Exhausted | Flow::Stopped { .. } => None,
         Flow::Escaped(control) => Some(control),
@@ -55094,6 +54957,8 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
 ) -> GenericResult<V> {
+    #[cfg(feature = "std")]
+    let _suppress_loaded = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
     // #8119: a `with_dtf` scope in an entry is not declined by a reader outside the object, as
     // in a collect ([`ScopesDeclined::lift`]).
     let _scopes = ScopesDeclined::lift::<S>();
@@ -55147,6 +55012,16 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
 ) -> Flow {
     // #8119: as in `object_construction_generic`. The sink runs the stages after the object, which
     // the decline still covers, so it is put back for each push.
+    #[cfg(feature = "std")]
+    let mut clear_loaded_sink;
+    #[cfg(feature = "std")]
+    let sink: &mut dyn Sink<V> =
+        if S::TAG == EvalTag::Yq && crate::jq::eval::alias_identity::accepting_loaded() {
+            clear_loaded_sink = ClearLoadedSink { inner: sink };
+            &mut clear_loaded_sink
+        } else {
+            sink
+        };
     let lifted = ScopesDeclined::lift::<S>();
     let mut restored;
     let sink: &mut dyn Sink<V> = if lifted.is_some() {
@@ -55425,56 +55300,23 @@ impl<V: DocumentValue> Sink<V> for ScopesRestoredSink<'_, V> {
     }
 }
 
-/// Sink wrapper that temporarily restores the enclosing pipe's `LOAD_CONSUMER_DEPTH` while a
-/// streaming operator (`Object`, `Compare`, `Arithmetic`) pushes a finished output downstream
-/// (#8281).
+/// Sink wrapper that clears any stale pending loaded table from object entry evaluation before
+/// pushing each constructed object downstream (#8281).
 #[cfg(feature = "std")]
-struct LoadedRestoredSink<'a, V: DocumentValue, S: EvalSemantics> {
+struct ClearLoadedSink<'a, V: DocumentValue> {
     inner: &'a mut dyn Sink<V>,
-    suppress: &'a crate::jq::eval::alias_identity::SuppressLoaded<S>,
 }
 
 #[cfg(feature = "std")]
-impl<V: DocumentValue, S: EvalSemantics> Sink<V> for LoadedRestoredSink<'_, V, S> {
+impl<V: DocumentValue> Sink<V> for ClearLoadedSink<'_, V> {
     fn push(&mut self, item: GenericItem<V>) -> Demand {
-        let _unsuppress = self.suppress.unsuppress();
+        crate::jq::eval::alias_identity::clear_pending_loaded();
         self.inner.push(item)
     }
 
     fn budget(&self) -> Budget {
         self.inner.budget()
     }
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_single_suppressed_generic<S: EvalSemantics, V: DocumentValue>(
-    expr: &Expr,
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-) -> GenericResult<V> {
-    let _suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
-    eval_single::<S, V>(expr, value, optional, cursor)
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_object_each_generic_suppressed<S: EvalSemantics, V: DocumentValue>(
-    entries: &[ObjectEntry],
-    value: V,
-    optional: bool,
-    cursor: Option<V::Cursor>,
-    sink: &mut dyn Sink<V>,
-) -> Flow {
-    let suppress = crate::jq::eval::alias_identity::SuppressLoaded::<S>::enter();
-    let mut restored_sink = LoadedRestoredSink {
-        inner: sink,
-        suppress: &suppress,
-    };
-    object_construction_sink_generic::<S, V>(entries, value, optional, cursor, &mut restored_sink)
 }
 
 #[cfg(feature = "std")]

@@ -3094,6 +3094,12 @@ pub mod alias_identity {
         /// handle instead of an `Option<OwnedValue>` pre-stage snapshot (#8281).
         static PRE_DESCEND_STACK: RefCell<Vec<Option<Rc<AliasTable>>>> =
             const { RefCell::new(Vec::new()) };
+        /// Default table for the active branching sub-expression (`if`, `,`) when the branch does
+        /// not itself publish a loaded table (#8281).
+        static BRANCH_DEFAULT: RefCell<LoadedTable> = const { RefCell::new(LoadedTable::None) };
+        /// Saved [`BRANCH_DEFAULT`] entries while [`CapturePause`] suspends streaming capture
+        /// (#8281).
+        static PAUSE_BRANCH_STACK: RefCell<Vec<LoadedTable>> = const { RefCell::new(Vec::new()) };
     }
 
     const LOAD_INACTIVE: u32 = u32::MAX;
@@ -3101,6 +3107,7 @@ pub mod alias_identity {
     struct LoadFrame {
         saved_depth: usize,
         saved_pending: LoadedTable,
+        saved_branch_default: LoadedTable,
     }
 
     // STYLE-0004: outer Option tracks whether saved/recorded; inner Option holds optional active table.
@@ -3114,6 +3121,7 @@ pub mod alias_identity {
         last_body_int: Option<Option<Rc<super::int_mapping_keys::IntKeyTable>>>,
         saved_load_depth: usize,
         saved_pending_loaded: LoadedTable,
+        saved_branch_default: Option<LoadedTable>,
     }
 
     const SCOPE_INACTIVE: u32 = u32::MAX;
@@ -3212,7 +3220,9 @@ pub mod alias_identity {
     impl<S: super::EvalSemantics> Scope<S> {
         #[inline(always)]
         pub(crate) fn enter() -> Self {
-            if S::TAG == super::EvalTag::Yq && (active() || super::int_mapping_keys::has_scope()) {
+            if S::TAG == super::EvalTag::Yq
+                && (active() || super::int_mapping_keys::has_scope() || accepting_loaded())
+            {
                 Self(scope_push_slow(), core::marker::PhantomData)
             } else {
                 Self(SCOPE_INACTIVE, core::marker::PhantomData)
@@ -3223,7 +3233,7 @@ pub mod alias_identity {
         pub(crate) fn enter_if(cond: bool) -> Self {
             if S::TAG == super::EvalTag::Yq
                 && cond
-                && (active() || super::int_mapping_keys::has_scope())
+                && (active() || super::int_mapping_keys::has_scope() || accepting_loaded())
             {
                 Self(scope_push_slow(), core::marker::PhantomData)
             } else {
@@ -3235,6 +3245,16 @@ pub mod alias_identity {
         pub(crate) fn enter_body(&self) -> BodyScope<S> {
             if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
                 scope_enter_body_slow(self.0);
+                BodyScope(self.0, core::marker::PhantomData)
+            } else {
+                BodyScope(SCOPE_INACTIVE, core::marker::PhantomData)
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn enter_branch(&self, branch: &Expr) -> BodyScope<S> {
+            if S::TAG == super::EvalTag::Yq && self.0 != SCOPE_INACTIVE {
+                scope_enter_branch_slow(self.0, branch);
                 BodyScope(self.0, core::marker::PhantomData)
             } else {
                 BodyScope(SCOPE_INACTIVE, core::marker::PhantomData)
@@ -3285,7 +3305,7 @@ pub mod alias_identity {
     fn scope_push_slow() -> u32 {
         let pre = TABLE.with(|t| t.borrow().clone());
         let pre_int = super::int_mapping_keys::snapshot();
-        if pre.is_none() && pre_int.is_none() {
+        if pre.is_none() && pre_int.is_none() && !accepting_loaded() {
             return SCOPE_INACTIVE;
         }
         SCOPES.with(|s| {
@@ -3300,6 +3320,7 @@ pub mod alias_identity {
                 last_body_int: None,
                 saved_load_depth: 0,
                 saved_pending_loaded: LoadedTable::None,
+                saved_branch_default: None,
             });
             idx
         })
@@ -3311,10 +3332,17 @@ pub mod alias_identity {
         let pre = TABLE.with(|t| t.borrow().clone());
         let pre_int = super::int_mapping_keys::snapshot();
         let saved_load_depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
-        let saved_pending_loaded = if saved_load_depth > 0 {
-            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None))
+        let (saved_pending_loaded, saved_branch_default) = if saved_load_depth > 0 {
+            (
+                PENDING_LOADED
+                    .with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None)),
+                Some(
+                    BRANCH_DEFAULT
+                        .with(|b| core::mem::replace(&mut *b.borrow_mut(), LoadedTable::None)),
+                ),
+            )
         } else {
-            LoadedTable::None
+            (LoadedTable::None, None)
         };
         if pre.is_none() && pre_int.is_none() && saved_load_depth == 0 {
             return SCOPE_INACTIVE;
@@ -3331,6 +3359,7 @@ pub mod alias_identity {
                 last_body_int: None,
                 saved_load_depth,
                 saved_pending_loaded,
+                saved_branch_default,
             });
             idx
         })
@@ -3346,11 +3375,34 @@ pub mod alias_identity {
             let frame = &mut scopes[idx as usize];
             frame.saved_source = Some(cur);
             frame.saved_source_int = Some(cur_int);
+            frame.saved_branch_default = None;
             (frame.pre.clone(), frame.pre_int.clone())
         });
         HAS_TABLE.with(|a| a.set(pre.is_some()));
         TABLE.with(|t| *t.borrow_mut() = pre);
         super::int_mapping_keys::restore(pre_int);
+        clear_pending_loaded();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_enter_branch_slow(idx: u32, branch: &Expr) {
+        scope_enter_body_slow(idx);
+        if observing_branch() {
+            let next_default = if stage_keeps_alias_root(branch) {
+                LoadedTable::None
+            } else {
+                match descend_active_table_for_stage(branch, None) {
+                    Some(sub) => LoadedTable::Table(sub),
+                    None => LoadedTable::Cleared,
+                }
+            };
+            let prev =
+                BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), next_default));
+            SCOPES.with(|s| {
+                s.borrow_mut()[idx as usize].saved_branch_default = Some(prev);
+            });
+        }
     }
 
     #[cold]
@@ -3358,13 +3410,29 @@ pub mod alias_identity {
     fn scope_exit_body_slow(idx: u32) {
         let body = TABLE.with(|t| t.borrow().clone());
         let body_int = super::int_mapping_keys::snapshot();
-        let (src, src_int) = SCOPES.with(|s| {
+        let (src, src_int, prev_default) = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             let frame = &mut scopes[idx as usize];
             frame.last_body = Some(body);
             frame.last_body_int = Some(body_int);
-            (frame.saved_source.take(), frame.saved_source_int.take())
+            (
+                frame.saved_source.take(),
+                frame.saved_source_int.take(),
+                frame.saved_branch_default.take(),
+            )
         });
+        if let Some(prev_default) = prev_default {
+            let active_default =
+                BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), prev_default));
+            if !matches!(active_default, LoadedTable::None) && accepting_loaded() {
+                PENDING_LOADED.with(|p| {
+                    let mut slot = p.borrow_mut();
+                    if matches!(*slot, LoadedTable::None) {
+                        *slot = active_default;
+                    }
+                });
+            }
+        }
         if let Some(src) = src {
             HAS_TABLE.with(|a| a.set(src.is_some()));
             TABLE.with(|t| *t.borrow_mut() = src);
@@ -3377,11 +3445,18 @@ pub mod alias_identity {
     #[cold]
     #[inline(never)]
     fn scope_exit_body_discard_slow(idx: u32) {
-        let (src, src_int) = SCOPES.with(|s| {
+        let (src, src_int, prev_default) = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             let frame = &mut scopes[idx as usize];
-            (frame.saved_source.take(), frame.saved_source_int.take())
+            (
+                frame.saved_source.take(),
+                frame.saved_source_int.take(),
+                frame.saved_branch_default.take(),
+            )
         });
+        if let Some(prev_default) = prev_default {
+            BRANCH_DEFAULT.with(|b| *b.borrow_mut() = prev_default);
+        }
         if let Some(src) = src {
             HAS_TABLE.with(|a| a.set(src.is_some()));
             TABLE.with(|t| *t.borrow_mut() = src);
@@ -3407,15 +3482,25 @@ pub mod alias_identity {
     #[cold]
     #[inline(never)]
     fn scope_pop_slow(idx: u32) {
-        let (restore, restore_int, saved_load_depth, saved_pending_loaded) = SCOPES.with(|s| {
+        let (
+            restore,
+            restore_int,
+            had_body,
+            saved_load_depth,
+            saved_pending_loaded,
+            saved_branch_default,
+        ) = SCOPES.with(|s| {
             let mut scopes = s.borrow_mut();
             debug_assert_eq!(scopes.len(), idx as usize + 1);
             let frame = scopes.pop().expect("balanced alias scope");
+            let had_body = frame.last_body.is_some();
             (
                 frame.last_body.unwrap_or(frame.pre),
                 frame.last_body_int.unwrap_or(frame.pre_int),
+                had_body,
                 frame.saved_load_depth,
                 frame.saved_pending_loaded,
+                frame.saved_branch_default,
             )
         });
         HAS_TABLE.with(|a| a.set(restore.is_some()));
@@ -3424,6 +3509,11 @@ pub mod alias_identity {
         if saved_load_depth > 0 {
             LOAD_CONSUMER_DEPTH.with(|d| d.set(saved_load_depth));
             PENDING_LOADED.with(|p| *p.borrow_mut() = saved_pending_loaded);
+            if let Some(saved_default) = saved_branch_default {
+                BRANCH_DEFAULT.with(|b| *b.borrow_mut() = saved_default);
+            }
+        } else if !had_body {
+            clear_pending_loaded();
         }
     }
 
@@ -3764,12 +3854,15 @@ pub mod alias_identity {
         });
         let saved_pending =
             PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+        let saved_branch_default =
+            BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), LoadedTable::None));
         LOAD_STACK.with(|s| {
             let mut stack = s.borrow_mut();
             let idx = stack.len() as u32;
             stack.push(LoadFrame {
                 saved_depth,
                 saved_pending,
+                saved_branch_default,
             });
             idx
         })
@@ -3778,14 +3871,28 @@ pub mod alias_identity {
     #[cold]
     #[inline(never)]
     fn load_capture_take_slow() -> LoadedTable {
-        PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None))
+        let loaded =
+            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+        if matches!(loaded, LoadedTable::None) {
+            BRANCH_DEFAULT.with(|b| b.borrow().clone())
+        } else {
+            loaded
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn load_capture_pause_slow() -> LoadedTable {
-        let loaded =
+        let pending =
             PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+        let saved_branch =
+            BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), LoadedTable::None));
+        let loaded = if matches!(pending, LoadedTable::None) {
+            saved_branch.clone()
+        } else {
+            pending
+        };
+        PAUSE_BRANCH_STACK.with(|s| s.borrow_mut().push(saved_branch));
         LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() - 1));
         loaded
     }
@@ -3799,7 +3906,15 @@ pub mod alias_identity {
             stack.pop().expect("balanced load capture stack")
         });
         LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
-        PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), frame.saved_pending))
+        let pending =
+            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), frame.saved_pending));
+        let branch_default = BRANCH_DEFAULT
+            .with(|b| core::mem::replace(&mut *b.borrow_mut(), frame.saved_branch_default));
+        if matches!(pending, LoadedTable::None) {
+            branch_default
+        } else {
+            pending
+        }
     }
 
     #[cold]
@@ -3812,6 +3927,7 @@ pub mod alias_identity {
         });
         LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
         PENDING_LOADED.with(|p| *p.borrow_mut() = frame.saved_pending);
+        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.saved_branch_default);
     }
 
     /// Re-arms [`LoadStageCapture`] when a streaming pipe's downstream callback returns (#8281).
@@ -3836,13 +3952,15 @@ pub mod alias_identity {
     fn capture_pause_drop_slow() {
         LOAD_CONSUMER_DEPTH.with(|d| d.set(d.get() + 1));
         PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::None);
+        let saved_branch = PAUSE_BRANCH_STACK
+            .with(|s| s.borrow_mut().pop().expect("balanced capture pause stack"));
+        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = saved_branch);
     }
 
     /// RAII guard that temporarily suppresses `LOAD_CONSUMER_DEPTH` while evaluating a wrapped
-    /// subexpression (array/object construction, arithmetic, comparison, `load()` filename, `as`
-    /// source, `if` condition) so a nested `load(...)` cannot publish its table to an outer pipe
-    /// (#8281). Zero-cost for `JqSemantics` and a 4-byte `u32` handle with zero `Rc` drop glue in
-    /// hot `YqSemantics` frames.
+    /// subexpression (array/object construction, `load()` filename, yq context collect/binary) so
+    /// a nested `load(...)` cannot publish its table to an outer pipe (#8281). Zero-cost for
+    /// `JqSemantics` and a 4-byte `u32` handle with zero `Rc` drop glue in `YqSemantics` frames.
     #[must_use]
     pub(crate) struct SuppressLoaded<S: super::EvalSemantics>(u32, core::marker::PhantomData<S>);
 
@@ -3855,51 +3973,6 @@ pub mod alias_identity {
                 Self(LOAD_INACTIVE, core::marker::PhantomData)
             }
         }
-
-        /// Temporarily restores the enclosing pipe's `LOAD_CONSUMER_DEPTH` while a streaming
-        /// operator pushes a finished output to its downstream `sink`, then re-suppresses for any
-        /// remaining operand evaluation (#8281).
-        #[inline(always)]
-        pub(crate) fn unsuppress(&self) -> UnsuppressLoaded {
-            if S::TAG == super::EvalTag::Yq && self.0 != LOAD_INACTIVE {
-                UnsuppressLoaded(unsuppress_loaded_push_slow(self.0))
-            } else {
-                UnsuppressLoaded(LOAD_INACTIVE)
-            }
-        }
-    }
-
-    /// Re-applies [`SuppressLoaded`] when a streaming operator's downstream `sink` returns (#8281).
-    #[must_use]
-    pub(crate) struct UnsuppressLoaded(u32);
-
-    impl Drop for UnsuppressLoaded {
-        #[inline(always)]
-        fn drop(&mut self) {
-            if self.0 != LOAD_INACTIVE {
-                unsuppress_loaded_pop_slow(self.0);
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unsuppress_loaded_push_slow(idx: u32) -> u32 {
-        let saved_depth = LOAD_STACK.with(|s| s.borrow()[idx as usize].saved_depth);
-        LOAD_CONSUMER_DEPTH.with(|d| d.set(saved_depth));
-        PENDING_LOADED.with(|p| *p.borrow_mut() = LoadedTable::None);
-        idx
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unsuppress_loaded_pop_slow(idx: u32) {
-        let produced =
-            PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
-        LOAD_CONSUMER_DEPTH.with(|d| d.set(0));
-        LOAD_STACK.with(|s| {
-            s.borrow_mut()[idx as usize].saved_pending = produced;
-        });
     }
 
     impl<S: super::EvalSemantics> Drop for SuppressLoaded<S> {
@@ -3917,12 +3990,15 @@ pub mod alias_identity {
         let saved_depth = LOAD_CONSUMER_DEPTH.with(|d| d.replace(0));
         let saved_pending =
             PENDING_LOADED.with(|p| core::mem::replace(&mut *p.borrow_mut(), LoadedTable::None));
+        let saved_branch_default =
+            BRANCH_DEFAULT.with(|b| core::mem::replace(&mut *b.borrow_mut(), LoadedTable::None));
         LOAD_STACK.with(|s| {
             let mut stack = s.borrow_mut();
             let idx = stack.len() as u32;
             stack.push(LoadFrame {
                 saved_depth,
                 saved_pending,
+                saved_branch_default,
             });
             idx
         })
@@ -3938,6 +4014,7 @@ pub mod alias_identity {
         });
         LOAD_CONSUMER_DEPTH.with(|d| d.set(frame.saved_depth));
         PENDING_LOADED.with(|p| *p.borrow_mut() = frame.saved_pending);
+        BRANCH_DEFAULT.with(|b| *b.borrow_mut() = frame.saved_branch_default);
     }
 
     /// Out-of-line precomputed descended `AliasTable` for static nav pipe stages (#8281).
@@ -3970,11 +4047,14 @@ pub mod alias_identity {
             Self(idx)
         }
 
-        fn peek(&self) -> Option<Option<Rc<AliasTable>>> {
+        fn peek(&self) -> LoadedTable {
             if self.0 == LOAD_INACTIVE {
-                return None;
+                return LoadedTable::None;
             }
-            Some(PRE_DESCEND_STACK.with(|s| s.borrow()[self.0 as usize].clone()))
+            match PRE_DESCEND_STACK.with(|s| s.borrow()[self.0 as usize].clone()) {
+                Some(table) => LoadedTable::Table(table),
+                None => LoadedTable::Cleared,
+            }
         }
     }
 
@@ -4557,8 +4637,9 @@ pub mod alias_identity {
                     return;
                 }
                 let next = match pre_descend.peek() {
-                    Some(precomputed) => precomputed,
-                    None => descend_active_table_for_stage(stage, None),
+                    LoadedTable::Table(table) => Some(table),
+                    LoadedTable::Cleared => None,
+                    LoadedTable::None => descend_active_table_for_stage(stage, None),
                 };
                 guard.replace(next);
             }
@@ -6545,6 +6626,11 @@ pub mod alias_identity {
 
         #[inline(always)]
         pub(crate) fn enter_body(&self) -> BodyScope<S> {
+            BodyScope(core::marker::PhantomData)
+        }
+
+        #[inline(always)]
+        pub(crate) fn enter_branch(&self, _branch: &Expr) -> BodyScope<S> {
             BodyScope(core::marker::PhantomData)
         }
 
@@ -12207,18 +12293,6 @@ fn eval_comma<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     }
 }
 
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_array_construction_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    inner: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-) -> QueryResult<'a, W> {
-    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
-    eval_array_construction::<W, S>(inner, value, optional)
-}
-
 /// Evaluate array construction.
 fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     inner: &Expr,
@@ -12226,9 +12300,7 @@ fn eval_array_construction<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-        return eval_array_construction_suppressed::<W, S>(inner, value, optional);
-    }
+    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
     // #8002: in yq a collect's body is a pipe over its input like any other, so a literal or
     // `error` after a stage that matched nothing still runs once: `[.[] | select(false) | 3]` is
     // `[3]` over a computed array as over the document (#6943).
@@ -12661,18 +12733,6 @@ fn object_depth_first<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     })
 }
 
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_object_construction_with_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    entries: &[super::expr::ObjectEntry],
-    eval_operand: &mut ObjectSlotEvaluator<'_>,
-    optional: bool,
-) -> QueryResult<'a, W> {
-    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
-    eval_object_construction_with::<W, S>(entries, eval_operand, optional)
-}
-
 /// [`eval_object_construction`] over [`build_object_entries`]'s
 /// pluggable operand evaluator -- see that function for why there are two
 /// strategies (#2473). Only the fan-out's inputs change; the escape-to-result
@@ -12684,9 +12744,7 @@ fn eval_object_construction_with<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-        return eval_object_construction_with_suppressed::<W, S>(entries, eval_operand, optional);
-    }
+    let _suppress_loaded = alias_identity::SuppressLoaded::<S>::enter();
     let route = yq_object_route::<S>(entries);
     if route == ObjectRoute::Union {
         return eval_object_collect::<W, S>(entries, eval_operand, optional);
@@ -15651,21 +15709,8 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         Expr::Comma(exprs) => {
             let alias_scope = alias_identity::Scope::<S>::enter_if(exprs.len() > 1);
             for e in exprs {
-                let _branch = alias_scope.enter_body();
-                #[cfg(feature = "std")]
-                if S::TAG == EvalTag::Yq {
-                    alias_identity::clear_pending_loaded();
-                }
-                let branch_val = value.clone();
-                #[cfg(feature = "std")]
-                let flow = if S::TAG == EvalTag::Yq && alias_identity::observing_branch() {
-                    eval_each_branch_observed::<W, S>(e, branch_val, optional, sink)
-                } else {
-                    eval_each::<W, S>(e, branch_val, optional, sink)
-                };
-                #[cfg(not(feature = "std"))]
-                let flow = eval_each::<W, S>(e, branch_val, optional, sink);
-                match flow {
+                let _branch = alias_scope.enter_branch(e);
+                match eval_each::<W, S>(e, value.clone(), optional, sink) {
                     Flow::Exhausted => {}
                     stopped_or_escaped => return stopped_or_escaped,
                 }
@@ -15772,25 +15817,23 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // `combine`'s fallibility is not new risk, `binary_fanout_each`'s
         // `Err` handling was written generically for it from the start
         // (#1481).
-        Expr::Compare { op, left, right } => {
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-                return eval_each_suppressed::<W, S>(expr, value, optional, sink);
-            }
-            binary_fanout_each::<_, S>(
-                |operand, operand_sink| {
-                    eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
-                },
-                left,
-                right,
-                optional,
-                binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
-                |left_val, right_val| {
-                    try_compare_op::<S>(*op, &left_val, &right_val).map(OwnedValue::Bool)
-                },
-                sink,
-            )
-        }
+        Expr::Compare { op, left, right } => binary_fanout_each::<_, S>(
+            |operand, operand_sink| {
+                eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
+            },
+            left,
+            right,
+            optional,
+            binary_fanout_rules::<S>(EmptyOperandOp::Compare(*op)),
+            |left_val, right_val| {
+                #[cfg(feature = "std")]
+                if S::TAG == EvalTag::Yq {
+                    alias_identity::clear_pending_loaded();
+                }
+                try_compare_op::<S>(*op, &left_val, &right_val).map(OwnedValue::Bool)
+            },
+            sink,
+        ),
         // #1481: the demand-aware twin of `eval_arithmetic`'s fanout, mirroring
         // the `Expr::Compare` arm just above exactly (including the "no
         // `needs_path_context` gate" reasoning, which applies identically
@@ -15802,23 +15845,23 @@ fn eval_each<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         // `Compare`/etc.
         Expr::Arithmetic {
             op, left, right, ..
-        } => {
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-                return eval_each_suppressed::<W, S>(expr, value, optional, sink);
-            }
-            binary_fanout_each::<_, S>(
-                |operand, operand_sink| {
-                    eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
-                },
-                left,
-                right,
-                optional,
-                binary_fanout_rules::<S>(EmptyOperandOp::Arith(*op)),
-                |left_val, right_val| arith_combine::<S>(*op, left_val, right_val),
-                sink,
-            )
-        }
+        } => binary_fanout_each::<_, S>(
+            |operand, operand_sink| {
+                eval_each::<W, S>(operand, value.clone(), optional, operand_sink)
+            },
+            left,
+            right,
+            optional,
+            binary_fanout_rules::<S>(EmptyOperandOp::Arith(*op)),
+            |left_val, right_val| {
+                #[cfg(feature = "std")]
+                if S::TAG == EvalTag::Yq {
+                    alias_identity::clear_pending_loaded();
+                }
+                arith_combine::<S>(*op, left_val, right_val)
+            },
+            sink,
+        ),
         // The one arm here that is a correctness fix rather than an
         // optimization -- see `each_inputs` for why the fallback below is
         // not a safe default for this particular producer (#1309).
@@ -16296,35 +16339,6 @@ fn eval_each_branch_observed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 #[cfg(feature = "std")]
 #[cold]
 #[inline(never)]
-fn eval_each_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    expr: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-    sink: &mut dyn FnMut(Item<'a, W>) -> Demand,
-) -> Flow {
-    let suppress = alias_identity::SuppressLoaded::<S>::enter();
-    let mut restored_sink = |item| {
-        let _unsuppress = suppress.unsuppress();
-        sink(item)
-    };
-    eval_each::<W, S>(expr, value, optional, &mut restored_sink)
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_single_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    expr: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-) -> QueryResult<'a, W> {
-    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
-    eval_single::<W, S>(expr, value, optional)
-}
-
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
 fn pre_descend_json<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     stage: &Expr,
     value: &StandardJson<'_, W>,
@@ -16594,22 +16608,9 @@ fn each_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
             Ok(false) => else_branch,
             Err(e) => return escape.stop(Control::Error(e)),
         };
-        let _branch_scope = alias_scope.enter_body();
+        let _branch_scope = alias_scope.enter_branch(branch);
         let _branch_origin = outer_origin.enter();
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq {
-            alias_identity::clear_pending_loaded();
-        }
-        let branch_val = value.clone();
-        #[cfg(feature = "std")]
-        let flow = if S::TAG == EvalTag::Yq && alias_identity::observing_branch() {
-            eval_each_branch_observed::<W, S>(branch, branch_val, optional, sink)
-        } else {
-            eval_each::<W, S>(branch, branch_val, optional, sink)
-        };
-        #[cfg(not(feature = "std"))]
-        let flow = eval_each::<W, S>(branch, branch_val, optional, sink);
-        match flow {
+        match eval_each::<W, S>(branch, value.clone(), optional, sink) {
             Flow::Exhausted => Demand::Continue,
             Flow::Stopped { .. } => Demand::Stop,
             Flow::Escaped(control) => escape.stop(control),
@@ -16813,10 +16814,6 @@ fn each_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
         |mut bound_val, origin| {
             bound_any = true;
             let _body_alias = alias_scope.enter_body();
-            #[cfg(feature = "std")]
-            if S::TAG == EvalTag::Yq {
-                alias_identity::clear_pending_loaded();
-            }
             // #2889 Stage B: the mirror of `each_as_generic`'s own push --
             // the binding holds this node's `OwnedValue` for the body's
             // whole dynamic extent, so registering it makes a later
@@ -17075,10 +17072,6 @@ fn each_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let alias_scope = alias_identity::Scope::<S>::enter();
     fanout_arg_each_with_origin::<W, S, _>(expr, value.clone(), optional, |bound_val, origin| {
         let _body_alias = alias_scope.enter_body();
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq {
-            alias_identity::clear_pending_loaded();
-        }
         // A source that names no node of this document (an owned value, a
         // constructed one, another document) binds by value alone.
         let source = anchor
@@ -18437,37 +18430,23 @@ fn each_alternative_per_left_output<'a, W: Clone + AsRef<[u64]>, S: EvalSemantic
 /// them eagerly and so could not interleave. One definition rather than the
 /// same closure twice (the #106 rule); `eval_generic.rs` carries the mirror
 /// `boolean_operand_bits_generic`.
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn boolean_operand_bits_suppressed<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    operand: &Expr,
-    value: StandardJson<'_, W>,
-    optional: bool,
-    bit_sink: &mut dyn FnMut(bool) -> Demand,
-) -> Flow {
-    let suppress = alias_identity::SuppressLoaded::<S>::enter();
-    boolean_operand_bits::<W, S>(operand, value, optional, &mut |truthy| {
-        let _unsuppress = suppress.unsuppress();
-        bit_sink(truthy)
-    })
-}
-
 fn boolean_operand_bits<W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     operand: &Expr,
     value: StandardJson<'_, W>,
     optional: bool,
     bit_sink: &mut dyn FnMut(bool) -> Demand,
 ) -> Flow {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-        return boolean_operand_bits_suppressed::<W, S>(operand, value, optional, bit_sink);
-    }
     let escape = StashedEscape::new();
     let flow = eval_each::<W, S>(operand, value, optional, &mut |item| {
         escape.begin();
         match item.truthiness() {
-            Ok(truthy) => bit_sink(truthy),
+            Ok(truthy) => {
+                #[cfg(feature = "std")]
+                if S::TAG == EvalTag::Yq {
+                    alias_identity::clear_pending_loaded();
+                }
+                bit_sink(truthy)
+            }
             // #7449: a token the index could not read has no truthiness.
             Err(e) => escape.stop(Control::Error(e)),
         }
@@ -30064,20 +30043,6 @@ fn yq_prefixed_int_arith(
     }))
 }
 
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_arithmetic_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    op: ArithOp,
-    left: &Expr,
-    right: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-) -> QueryResult<'a, W> {
-    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
-    eval_arithmetic::<W, S>(op, left, right, value, optional)
-}
-
 /// Evaluate arithmetic operations.
 fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     op: ArithOp,
@@ -30086,18 +30051,21 @@ fn eval_arithmetic<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-        return eval_arithmetic_suppressed::<W, S>(op, left, right, value, optional);
-    }
-    eval_binary_fanout::<W, S>(
+    #[cfg_attr(not(feature = "std"), allow(clippy::let_and_return))]
+    // STYLE-0004: std clears any pending loaded table before returning `res`
+    let res = eval_binary_fanout::<W, S>(
         left,
         right,
         value,
         optional,
         binary_fanout_rules::<S>(EmptyOperandOp::Arith(op)),
         |left_val, right_val| arith_combine::<S>(op, left_val, right_val),
-    )
+    );
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq {
+        alias_identity::clear_pending_loaded();
+    }
+    res
 }
 
 /// Whether an *exact*, non-overflowing `i64` arithmetic result is small
@@ -31229,20 +31197,6 @@ fn mod_floats<S: EvalSemantics>(
     }
 }
 
-#[cfg(feature = "std")]
-#[cold]
-#[inline(never)]
-fn eval_compare_suppressed<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
-    op: CompareOp,
-    left: &Expr,
-    right: &Expr,
-    value: StandardJson<'a, W>,
-    optional: bool,
-) -> QueryResult<'a, W> {
-    let _suppress = alias_identity::SuppressLoaded::<S>::enter();
-    eval_compare::<W, S>(op, left, right, value, optional)
-}
-
 /// Evaluate comparison operations.
 fn eval_compare<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     op: CompareOp,
@@ -31251,18 +31205,21 @@ fn eval_compare<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     value: StandardJson<'a, W>,
     optional: bool,
 ) -> QueryResult<'a, W> {
-    #[cfg(feature = "std")]
-    if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-        return eval_compare_suppressed::<W, S>(op, left, right, value, optional);
-    }
-    eval_binary_fanout::<W, S>(
+    #[cfg_attr(not(feature = "std"), allow(clippy::let_and_return))]
+    // STYLE-0004: std clears any pending loaded table before returning `res`
+    let res = eval_binary_fanout::<W, S>(
         left,
         right,
         value,
         optional,
         binary_fanout_rules::<S>(EmptyOperandOp::Compare(op)),
         |left_val, right_val| try_compare_op::<S>(op, &left_val, &right_val).map(OwnedValue::Bool),
-    )
+    );
+    #[cfg(feature = "std")]
+    if S::TAG == EvalTag::Yq {
+        alias_identity::clear_pending_loaded();
+    }
+    res
 }
 
 /// Apply a comparison operator to two already-evaluated values.
@@ -32765,36 +32722,11 @@ fn eval_if<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     optional: bool,
 ) -> QueryResult<'a, W> {
     let alias_scope = alias_identity::Scope::<S>::enter();
-    let cond_result = {
-        let cond_val = value.clone();
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-            eval_single_suppressed::<W, S>(cond, cond_val, optional)
-        } else {
-            eval_single::<W, S>(cond, cond_val, optional)
-        }
-        #[cfg(not(feature = "std"))]
-        eval_single::<W, S>(cond, cond_val, optional)
-    };
+    let cond_result = eval_single::<W, S>(cond, value.clone(), optional);
     eval_fanout::<_, S>(cond_result, |truthy| {
-        let _branch = alias_scope.enter_body();
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq {
-            alias_identity::clear_pending_loaded();
-        }
         let branch = if truthy { then_branch } else { else_branch };
-        #[cfg_attr(not(feature = "std"), allow(clippy::let_and_return))]
-        // STYLE-0004: std post-step runs before returning `res`
-        let res = eval_single::<W, S>(branch, value.clone(), optional);
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq {
-            if query_result_produced_value(&res) {
-                alias_identity::finish_branch_output(branch);
-            } else {
-                alias_identity::clear_pending_loaded();
-            }
-        }
-        res
+        let _branch = alias_scope.enter_branch(branch);
+        eval_single::<W, S>(branch, value.clone(), optional)
     })
 }
 
@@ -108435,15 +108367,7 @@ fn eval_as<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
     let source_scope = yq_as_source_scope::<S>();
     let source_outputs = |source: &Expr| {
         // Evaluate the expression to get the value to bind
-        let src_val = value.clone();
-        #[cfg(feature = "std")]
-        let bound_result = if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-            eval_single_suppressed::<W, S>(source, src_val, optional)
-        } else {
-            eval_single::<W, S>(source, src_val, optional)
-        };
-        #[cfg(not(feature = "std"))]
-        let bound_result = eval_single::<W, S>(source, src_val, optional);
+        let bound_result = eval_single::<W, S>(source, value.clone(), optional);
 
         // Get all values from the expression. A `Partial` (#400, #494) still has
         // its produced prefix bound and run through the body below — jq's
@@ -143258,17 +143182,7 @@ fn eval_as_pattern<'a, W: Clone + AsRef<[u64]>, S: EvalSemantics>(
 ) -> QueryResult<'a, W> {
     let alias_scope = alias_identity::Scope::<S>::enter();
     // Evaluate the expression to get the value to destructure
-    let bound_result = {
-        let src_val = value.clone();
-        #[cfg(feature = "std")]
-        if S::TAG == EvalTag::Yq && alias_identity::accepting_loaded() {
-            eval_single_suppressed::<W, S>(expr, src_val, optional)
-        } else {
-            eval_single::<W, S>(expr, src_val, optional)
-        }
-        #[cfg(not(feature = "std"))]
-        eval_single::<W, S>(expr, src_val, optional)
-    };
+    let bound_result = eval_single::<W, S>(expr, value.clone(), optional);
 
     // A `Partial` bind expression (#400, #494) still has its produced prefix
     // destructured and run through the body below, same as `eval_as`; the
