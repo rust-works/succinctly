@@ -149,6 +149,13 @@ pub struct Tracked {
     pub(crate) yq_bind_slot: Option<YqBindSlot>,
 }
 
+impl Tracked {
+    /// Whether the binding stands at no slot: none was recorded, or the value was constructed.
+    pub(crate) fn has_no_yq_slot(&self) -> bool {
+        matches!(self.yq_bind_slot, None | Some(YqBindSlot::Built))
+    }
+}
+
 /// `--eval-all` document identity `(file, document)` carried when a yq `as` outer fallback holds
 /// a single-document live delete slot (#8454, #8963).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

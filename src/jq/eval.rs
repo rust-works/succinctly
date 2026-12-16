@@ -104462,7 +104462,7 @@ fn yq_del_target_ends_once(target: &Expr) -> bool {
         matches!(
             expr,
             Expr::TrackedVar(tv)
-                if tv.yq_bind_slot.is_none()
+                if tv.has_no_yq_slot()
                     && matches!(
                         &tv.node,
                         Some(BindOrigin::Owned {
@@ -105210,7 +105210,7 @@ fn del_target_shape(expr: &Expr) -> DelTargetShape {
             Parentless
         }
         Expr::TrackedVar(tv)
-            if tv.yq_bind_slot.is_none()
+            if tv.has_no_yq_slot()
                 && matches!(
                     &tv.node,
                     Some(BindOrigin::Owned {
@@ -108741,12 +108741,24 @@ fn substitute_var_for<S: EvalSemantics>(
     )
 }
 
-/// Whether `expr` can only output a mapping or sequence it builds itself (#9022).
+/// Whether `expr` can only output a mapping or sequence it builds itself (#9022). yq's `+`, `*`
+/// and `//` hand on their left node, and `select` and `.` the node they are given.
 fn is_construction(expr: &Expr) -> bool {
     match expr {
         Expr::Object(_) | Expr::Array(_) => true,
         Expr::Paren(inner) => is_construction(inner),
+        Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => is_construction(left),
         Expr::Comma(parts) => parts.iter().all(is_construction),
+        Expr::Pipe(stages) => stages
+            .iter()
+            .rev()
+            .find(|stage| {
+                !matches!(
+                    unwrap_paren(stage),
+                    Expr::Identity | Expr::Builtin(Builtin::Select(_))
+                )
+            })
+            .is_some_and(is_construction),
         _ => false,
     }
 }
