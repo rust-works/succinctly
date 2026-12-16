@@ -25260,6 +25260,10 @@ fn eval_single<S: EvalSemantics, V: DocumentValue>(
         _ if cursor.is_some() && descent_collects_cursors::<S>(expr) => {
             collect_each_generic::<S, V>(expr, value, optional, cursor)
         }
+        // The yq arm is a helper so that jq's `def` recursion pays no stack for it (ADR-0025).
+        Expr::Pipe(exprs) if S::TAG == EvalTag::Yq => {
+            eval_single_yq_pipe::<S, V>(exprs, expr, value, optional, cursor)
+        }
         Expr::Pipe(exprs) => {
             eval_single_pipe::<S, V>(exprs, &PipeWhole::given(expr), value, optional, cursor)
         }
@@ -26882,6 +26886,9 @@ fn eval_each_generic<S: EvalSemantics, V: DocumentValue>(
                 }
             }
             Flow::Exhausted
+        }
+        Expr::Pipe(exprs) if S::TAG == EvalTag::Yq => {
+            eval_each_yq_pipe::<S, V>(exprs, value, optional, cursor, sink)
         }
         Expr::Pipe(exprs) => eval_each_pipe_generic::<S, V>(
             RestTail::whole(exprs),
@@ -40683,6 +40690,227 @@ fn try_yq_context_pipe<S: EvalSemantics, V: DocumentValue>(
         &cur,
         sink,
     ))
+}
+
+/// `eval_single`'s yq-mode pipe: [`eval_single_pipe`], raising the error yq would (#8294).
+#[inline(never)]
+fn eval_single_yq_pipe<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    expr: &Expr,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+) -> GenericResult<V> {
+    let whole = PipeWhole::given(expr);
+    match eval_single_pipe::<S, V>(exprs, &whole, value.clone(), optional, cursor) {
+        GenericResult::Error(e) => {
+            GenericResult::Error(yq_pipe_error::<S, V>(exprs, value, optional, cursor, e))
+        }
+        GenericResult::Partial(items, Control::Error(e)) => GenericResult::Partial(
+            items,
+            Control::Error(yq_pipe_error::<S, V>(exprs, value, optional, cursor, e)),
+        ),
+        other => other,
+    }
+}
+
+/// [`eval_each_generic`]'s yq-mode pipe: [`eval_each_pipe_generic`], raising the error yq would
+/// (#8294).
+#[inline(never)]
+fn eval_each_yq_pipe<S: EvalSemantics, V: DocumentValue>(
+    exprs: &PipeStages,
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let flow = eval_each_pipe_generic::<S, V>(
+        RestTail::whole(exprs),
+        Some(pipe_needs_path_context(exprs)),
+        value.clone(),
+        optional,
+        cursor,
+        sink,
+    );
+    match flow {
+        Flow::Escaped(Control::Error(e)) => Flow::Escaped(Control::Error(yq_pipe_error::<S, V>(
+            exprs, value, optional, cursor, e,
+        ))),
+        other => other,
+    }
+}
+
+/// The error yq reports for a pipe that raised `raised` here (#8294, #7405).
+///
+/// yq runs one pipe stage over all of its inputs before the next one starts, so the earliest stage
+/// that raises for any of them wins. The routes above run each input through the whole pipe, which
+/// prints the same outputs but can meet a later stage's error first. So once a pipe has raised, its
+/// stages before the last are run again one at a time, and the first error met that way is the
+/// answer. A pipe that raises nothing costs nothing.
+///
+/// The second run stops, and `raised` stands, at the first stage where it is not safe or not known
+/// to agree: one that may not end, writes, calls a user function or reads a function argument,
+/// uses a builtin [`yq_builtin_replays`] does not list, takes the nested pipes past
+/// [`YQ_REPLAYED_PIPES_MAX`], or reads where its input sits (`key`, `parent`, `path`). A pipe with
+/// a union is already run stage by stage.
+#[cold]
+#[inline(never)]
+fn yq_pipe_error<S: EvalSemantics, V: DocumentValue>(
+    exprs: &[Expr],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    raised: EvalError,
+) -> EvalError {
+    let mut flat: Vec<Expr> = Vec::new();
+    yq_flatten_pipe_stages(exprs, &mut flat);
+    let Some((_, earlier_stages)) = flat.split_last() else {
+        return raised;
+    };
+    let mut pipes = 0;
+    let replayable = earlier_stages
+        .iter()
+        .take_while(|&stage| {
+            !yq_stage_runs_once(stage, &mut pipes)
+                && !yq_pipe_generates_unbounded(stage)
+                && !yq_reads_node_position(core::slice::from_ref(stage))
+        })
+        .count();
+    let replayed = &earlier_stages[..replayable];
+    if replayed.is_empty() || yq_pipe_has_union(exprs) {
+        return raised;
+    }
+    let root_tag = YqContextTag {
+        together: false,
+        origin: None,
+        detached: ambient_origin_detached(),
+        at_doc_root: is_yq_root_or_owned_root::<S, _>(cursor),
+    };
+    let anchor = cursor.map(|c| (c, root_tag.origin));
+    let anchors = match &anchor {
+        Some(a) => core::slice::from_ref(a),
+        None => &[],
+    };
+    let cur = YqContextCursor::new(root_tag, anchors, false);
+    let mut list = vec![YqContextItem::new(
+        match cursor {
+            Some(c) => YqContextNode::Cursor(c),
+            None => YqContextNode::Value(value),
+        },
+        root_tag,
+    )];
+    for stage in replayed.chunks(1) {
+        list = match collect_yq_context::<S, V>(stage, &list, optional, &cur) {
+            Ok(next) => next,
+            Err(Control::Error(earlier)) => return earlier,
+            Err(_) => return raised,
+        };
+    }
+    raised
+}
+
+/// The nested pipes [`yq_pipe_error`] accepts in the stages it runs again. A nested pipe that
+/// raises runs its own earlier stages again, up to twice, so each one can treble the work.
+const YQ_REPLAYED_PIPES_MAX: u32 = 4;
+
+/// Whether [`yq_pipe_error`] must not run `stage` a second time. `pipes` counts the nested pipes
+/// of the stages seen so far. A call or a `def` argument ([`Expr::Shared`]) can recurse, where
+/// running a stage again at every level takes exponential time.
+fn yq_stage_runs_once(stage: &Expr, pipes: &mut u32) -> bool {
+    any_subexpr(stage, &mut |e| {
+        if matches!(e, Expr::Pipe(_)) {
+            *pipes += 1;
+        }
+        let runs_once = match e {
+            Expr::Assign { .. }
+            | Expr::Update { .. }
+            | Expr::CompoundAssign { .. }
+            | Expr::AlternativeAssign { .. }
+            | Expr::MetaAssign { .. }
+            | Expr::FuncDef { .. }
+            | Expr::FuncCall { .. }
+            | Expr::NamespacedCall { .. }
+            | Expr::DefCall { .. }
+            | Expr::Shared(_) => true,
+            Expr::Builtin(builtin) => !yq_builtin_replays(builtin),
+            _ => false,
+        };
+        runs_once || *pipes > YQ_REPLAYED_PIPES_MAX
+    })
+}
+
+/// The builtins [`yq_pipe_error`] may run twice: no effect outside the value they answer, and an
+/// output no larger than a small multiple of their input. A builtin not listed keeps the error the
+/// pipe raised, so one that prints, halts, runs a command, reads a file or generates without
+/// bound is left out by not being here.
+fn yq_builtin_replays(builtin: &Builtin) -> bool {
+    matches!(
+        builtin,
+        Builtin::Type
+            | Builtin::Length
+            | Builtin::Keys
+            | Builtin::KeysUnsorted
+            | Builtin::Has(_)
+            | Builtin::Select(_)
+            | Builtin::Empty
+            | Builtin::Map(_)
+            | Builtin::Filter(_)
+            | Builtin::MapValues(_)
+            | Builtin::Add
+            | Builtin::Any
+            | Builtin::AnyC(..)
+            | Builtin::All
+            | Builtin::AllC(..)
+            | Builtin::Min
+            | Builtin::Max
+            | Builtin::Downcase
+            | Builtin::Upcase
+            | Builtin::Split(_)
+            | Builtin::Join(_)
+            | Builtin::Contains(_)
+            | Builtin::First
+            | Builtin::Reverse
+            | Builtin::Flatten
+            | Builtin::FlattenDepth(_)
+            | Builtin::GroupBy(_)
+            | Builtin::Unique
+            | Builtin::UniqueBy(_)
+            | Builtin::Sort
+            | Builtin::SortBy(_)
+            | Builtin::SortKeys(_)
+            | Builtin::ToEntries
+            | Builtin::FromEntries
+            | Builtin::WithEntries(_)
+            | Builtin::ToString
+            | Builtin::ToNumber
+            | Builtin::ToJson
+            | Builtin::FromJson
+            | Builtin::FromYaml
+            | Builtin::TextCodec(_)
+            | Builtin::Test(_)
+            | Builtin::Match(_)
+            | Builtin::MatchFlags(..)
+            | Builtin::Capture(_)
+            | Builtin::CaptureFlags(..)
+            | Builtin::Sub(..)
+            | Builtin::SubFlags(..)
+            | Builtin::Trim
+            | Builtin::Explode
+            | Builtin::Pick(_)
+            | Builtin::Omit(_)
+            | Builtin::Tag
+            | Builtin::Kind
+            | Builtin::Anchor
+            | Builtin::Alias
+            | Builtin::Style
+            | Builtin::LineComment
+            | Builtin::HeadComment
+            | Builtin::FootComment
+            | Builtin::Env
+            | Builtin::EnvVar(_)
+            | Builtin::EnvObject(_)
+            | Builtin::StrEnv(_)
+    )
 }
 
 /// One `--eval-all` input document: its value, a cursor into a document the
