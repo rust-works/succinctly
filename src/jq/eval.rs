@@ -3931,6 +3931,12 @@ pub mod alias_identity {
             Expr::Identity
             | Expr::Field(_)
             | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::Slice { .. }
+            | Expr::IndexExpr { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Var(_)
+            | Expr::TrackedVar(_)
             | Expr::Literal(_)
             | Expr::Array(_)
             | Expr::Object(_)
@@ -4034,6 +4040,12 @@ pub mod alias_identity {
             ) => return true,
             Expr::Field(_)
             | Expr::Index { .. }
+            | Expr::Iterate
+            | Expr::Slice { .. }
+            | Expr::IndexExpr { .. }
+            | Expr::SliceExpr { .. }
+            | Expr::Var(_)
+            | Expr::TrackedVar(_)
             | Expr::Literal(_)
             | Expr::Array(_)
             | Expr::Object(_)
@@ -4208,6 +4220,12 @@ pub mod alias_identity {
             Expr::Identity
                 | Expr::Field(_)
                 | Expr::Index { .. }
+                | Expr::Iterate
+                | Expr::Slice { .. }
+                | Expr::IndexExpr { .. }
+                | Expr::SliceExpr { .. }
+                | Expr::Var(_)
+                | Expr::TrackedVar(_)
                 | Expr::Literal(_)
                 | Expr::Array(_)
                 | Expr::Object(_)
@@ -4222,9 +4240,8 @@ pub mod alias_identity {
         ) {
             return false;
         }
-        let mut scope = super::DefScope::default();
-        stage_keeps_alias_root_scoped(stage, &mut scope)
-            && !stage_always_keeps_alias_root_scoped(stage, &mut scope)
+        stage_keeps_alias_root_scoped(stage, &mut super::DefScope::default())
+            && !stage_always_keeps_alias_root_scoped(stage, &mut super::DefScope::default())
     }
 
     /// Whether any stage in `stages` may perform an alias-sensitive write or deletion (#8281).

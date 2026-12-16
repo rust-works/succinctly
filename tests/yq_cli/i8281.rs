@@ -575,8 +575,12 @@ fn load_alias_identity_is_strictly_scoped_and_never_leaks_8281() -> Result<()> {
             None,
             "\"b: &a 1\\nc: *a\\n\"\n",
         ),
-        // Plain outer-document aliases stay live across `//`, `if`, and root-keeping `def`.
-        ("(. // {}) | .b = 2", Some("scalar.yaml"), "{\"b\":2,\"c\":2}\n"),
+        // Plain outer-document aliases stay live across `//` (pure yq).
+        (
+            "(. // {}) | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":2}\n",
+        ),
         (
             "((\"false\" | from_yaml) // .) | .b = 2",
             Some("scalar.yaml"),
@@ -587,6 +591,43 @@ fn load_alias_identity_is_strictly_scoped_and_never_leaks_8281() -> Result<()> {
             Some("scalar.yaml"),
             "{\"b\":2,\"c\":2}\n",
         ),
+        // No stale PENDING_LOADED leakage across //, comma, or compare (pure yq).
+        (
+            "((load(\"scalar.yaml\") | select(false)) // {\"b\": 10, \"c\": 10}) | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        (
+            "((load(\"scalar.yaml\") | select(false)), {\"b\": 10, \"c\": 10}) | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        (
+            "(load(\"scalar.yaml\") == 1) // {\"b\": 10, \"c\": 10} | .b = 2",
+            None,
+            "{\"b\":2,\"c\":10}\n",
+        ),
+        // Union of constructed object with outer or loaded aliased doc does not leak aliases.
+        (
+            "({\"b\": {\"d\": 1}, \"c\": {\"d\": 1}}, .) | .b.d = 9",
+            Some("map.yaml"),
+            "{\"b\":{\"d\":9},\"c\":{\"d\":1}}\n{\"b\":{\"d\":9},\"c\":{\"d\":9}}\n",
+        ),
+        (
+            "load(\"map.yaml\") | ({\"b\": {\"d\": 1}, \"c\": {\"d\": 1}}, .) | .b.d = 9",
+            None,
+            "{\"b\":{\"d\":9},\"c\":{\"d\":1}}\n{\"b\":{\"d\":9},\"c\":{\"d\":9}}\n",
+        ),
+    ];
+
+    for (filter, input, want) in cases {
+        let got = run_yq(&dir, json_args, filter, *input, &[])?;
+        assert_eq!(got, *want, "{filter} over {input:?}");
+    }
+
+    // jq-extension constructs (`if`, `def`, `try ... catch`) require `--jq-extensions` in yq mode.
+    let jq_ext_json_args = &["--jq-extensions", "-o=json", "-I0"];
+    let jq_ext_cases: &[(&str, Option<&str>, &str)] = &[
         (
             "(if true then . else {} end) | .b = 2",
             Some("scalar.yaml"),
@@ -608,11 +649,15 @@ fn load_alias_identity_is_strictly_scoped_and_never_leaks_8281() -> Result<()> {
             "{\"b\":2,\"c\":2}\n",
         ),
         (
+            "def f: if false then . else {\"b\": 1, \"c\": 1} end; f | .b = 2",
+            Some("scalar.yaml"),
+            "{\"b\":2,\"c\":1}\n",
+        ),
+        (
             "def f: load(\"map.yaml\"); f | .c.d = 2",
             None,
             "{\"b\":{\"d\":2},\"c\":{\"d\":2}}\n",
         ),
-        // No stale PENDING_LOADED leakage across try/catch, //, comma, or compare.
         (
             "try (load(\"scalar.yaml\") | error(\"boom\")) catch {\"b\": 10, \"c\": 10} | .b = 2",
             None,
@@ -624,36 +669,15 @@ fn load_alias_identity_is_strictly_scoped_and_never_leaks_8281() -> Result<()> {
             "{\"b\":2,\"c\":10}\n",
         ),
         (
-            "((load(\"scalar.yaml\") | select(false)) // {\"b\": 10, \"c\": 10}) | .b = 2",
-            None,
-            "{\"b\":2,\"c\":10}\n",
-        ),
-        (
-            "((load(\"scalar.yaml\") | select(false)), {\"b\": 10, \"c\": 10}) | .b = 2",
-            None,
-            "{\"b\":2,\"c\":10}\n",
-        ),
-        (
             "(if true then (load(\"scalar.yaml\") == 1) else load(\"map.yaml\") end) // {\"b\": 10, \"c\": 10} | .b = 2",
             None,
             "{\"b\":2,\"c\":10}\n",
         ),
-        // Union of constructed object with outer or loaded aliased doc does not leak aliases.
-        (
-            "({\"b\": {\"d\": 1}, \"c\": {\"d\": 1}}, .) | .b.d = 9",
-            Some("map.yaml"),
-            "{\"b\":{\"d\":9},\"c\":{\"d\":1}}\n{\"b\":{\"d\":9},\"c\":{\"d\":9}}\n",
-        ),
-        (
-            "load(\"map.yaml\") | ({\"b\": {\"d\": 1}, \"c\": {\"d\": 1}}, .) | .b.d = 9",
-            None,
-            "{\"b\":{\"d\":9},\"c\":{\"d\":1}}\n{\"b\":{\"d\":9},\"c\":{\"d\":9}}\n",
-        ),
     ];
 
-    for (filter, input, want) in cases {
-        let got = run_yq(&dir, json_args, filter, *input, &[])?;
-        assert_eq!(got, *want, "{filter} over {input:?}");
+    for (filter, input, want) in jq_ext_cases {
+        let got = run_yq(&dir, jq_ext_json_args, filter, *input, &[])?;
+        assert_eq!(got, *want, "--jq-extensions {filter} over {input:?}");
     }
 
     // Permitted divergence (ADR-0018): when `.x = load("scalar.yaml")` shadows outer `&a`,
