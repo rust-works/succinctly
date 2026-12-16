@@ -30864,7 +30864,12 @@ fn yq_each_as_collected_seq<S: EvalSemantics, V: DocumentValue>(
     root: V::Cursor,
     sink: &mut dyn Sink<V>,
 ) -> Option<Flow> {
-    if optional {
+    // #8266: `each_as_generic` builds `BindOrigin::Constructed` for non-slice constructed array
+    // bindings read by `omit(...)` so alias-key provenance stays intact.
+    if optional
+        || (!expr_has_slice(source)
+            && crate::jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Omit(_))))
+    {
         return None;
     }
     let Expr::Array(inner) = array_expr else {
@@ -70171,9 +70176,21 @@ fn eval_owned_identity_as<S: EvalSemantics, V: DocumentValue>(
                         .and_then(|p| yq_bind_steps_from_owned_path(&p))
                 })
                 .flatten();
+            // When `id` itself is already an unplaced construction (`{"a": 9, "b": 2}`), a
+            // direct navigation off it (`.a as $w`) inherits `unplaced: true` from `id` rather
+            // than detaching from a placed parent; passing `None` lets the static-nav fallback
+            // bind the slot relative to `id` while `yq_expr_yields_detached_child` still marks
+            // newly constructed children detached (#9008).
+            let slot_origin = if id.is_unplaced()
+                && matches!(origin, Some(BindOrigin::Owned { unplaced: true, .. }))
+            {
+                None
+            } else {
+                origin.as_ref()
+            };
             yq_bind_slot_from_origin_with_base_path(
                 bind,
-                origin.as_ref(),
+                slot_origin,
                 base_cursor.as_ref(),
                 id_path.as_deref(),
             )

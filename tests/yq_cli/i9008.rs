@@ -381,6 +381,16 @@ fn chained_whole_array_and_collected_seq_bindings_after_write_9008() -> Result<(
             ".a[1:] as $s | .a[1] = 99 | .b | {\"a\": 9, \"b\": 2} | (.a as $w | del($w) | [., path])",
             "[{\"b\":2},[]]\n",
         ),
+        (
+            WITH_NULL,
+            ".b | {\"a\": {\"c\": 1}, \"b\": 2} | .a | (.c as $w | del($w) | [., path])",
+            "[{},[\"a\"]]\n",
+        ),
+        (
+            WITH_NULL,
+            "[.a[1], .a[2]] as $s | {\"a\": 9, \"b\": 2} | ($s as $w | del($w) | [., path])",
+            "[{\"a\":9,\"b\":2},[]]\n",
+        ),
     ] {
         let (stdout, stderr, code) = json(filter, doc)?;
         assert_eq!(
@@ -443,8 +453,8 @@ fn multi_doc_and_eval_all_bound_slice_after_write_9008() -> Result<()> {
         ),
         (
             MULTI_RICH,
-            ".a[1:] as $s | .a[1] = 99 | $s | .[1] | [tag, kind, alias, line, line_comment]",
-            "[\"\",\"alias\",\"one\",4,\"a1\"]\n[\"\",\"alias\",\"two\",9,\"a2\"]\n",
+            ".a[1:] as $s | .a[1] = 99 | $s | .[1] | [., path, line, column]",
+            "[{\"p\":1},[\"a\",1],4,5]\n[{\"p\":2},[\"a\",1],9,5]\n",
         ),
     ] {
         let (stdout, stderr, code) = json_ea(filter, doc)?;
