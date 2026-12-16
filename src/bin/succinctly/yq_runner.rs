@@ -24064,8 +24064,8 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 if let Some((traced, tree)) = reshaped {
                     if results[0].0 == traced {
                         // #8273, #8281: a replay can carry `*alias` marks or `<<: *anchor` merge
-                        // records from a `load`ed or `env` document even when the outer input has
-                        // no aliases; run anchor/merge soundness whenever the replayed tree holds
+                        // records from a `load`ed document even when the outer input has no
+                        // aliases; run anchor/merge soundness whenever the replayed tree holds
                         // either. `ReplayOrigin` is still consulted for key aliases when no
                         // arithmetic/merge operator ran and no anchor name is redeclared.
                         if need_comments && !has_aliases {

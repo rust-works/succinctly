@@ -1,4 +1,4 @@
-//! #8273: anchor soundness for YAML documents replayed from `load(...)` and `env(...)`.
+//! #8273: anchor soundness for YAML documents replayed from `load(...)`.
 //!
 //! The `load` replay of #5439 kept the aliases of the loaded file in its tree after a later write
 //! replaced the node one stood on, so `load("f.yaml") | .c = 2` over `b: &a 1` / `c: *a` printed
@@ -188,9 +188,10 @@ fn load_anchor_write_keeps_the_alias_as_main_does_8273() -> Result<()> {
     Ok(())
 }
 
-/// `env(NAME)` with redeclared anchors also runs anchor soundness on its replayed tree.
+/// `env(NAME)` with anchors/aliases declines presentation replay (`env_document_pair`), so a write
+/// after it prints plain, sound YAML that reads back as its `-o json` value.
 #[test]
-fn env_redeclared_anchor_write_drops_stale_alias_8273() -> Result<()> {
+fn env_redeclared_anchor_write_prints_sound_yaml_8273() -> Result<()> {
     let dir = files()?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_succinctly"));
     let output = command
@@ -201,7 +202,7 @@ fn env_redeclared_anchor_write_drops_stale_alias_8273() -> Result<()> {
         .output()?;
     assert!(output.status.success(), "{output:?}");
     let got = String::from_utf8(output.stdout)?;
-    assert_eq!(got, "b: &a 1\nc: 2\nd: *a\ne: &a 2\nf: *a\n");
+    assert_eq!(got, "b: 1\nc: 2\nd: 1\ne: 2\nf: 2\n");
     assert_eq!(
         read_back(&dir, &got)?,
         "{\"b\":1,\"c\":2,\"d\":1,\"e\":2,\"f\":2}\n"
