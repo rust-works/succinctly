@@ -12284,6 +12284,15 @@ impl<'a, W: AsRef<[u64]> + Clone> DocumentCursor for YamlCursor<'a, W> {
         }
     }
 
+    #[inline]
+    fn is_yq_truthy_node(&self) -> bool {
+        // `yq_tagged_no_match` answers only for the `!!null` and `!!bool` tags, whatever the text.
+        self.is_alias()
+            || self
+                .explicit_tag_at(None)
+                .is_some_and(|tag| yq_tagged_no_match("", tag).is_none())
+    }
+
     fn is_yq_no_match(&self, aliases_kept: bool) -> bool {
         // yq v4.53.3 `printNode`: a match is a node whose tag is not `!!null` and that is not a
         // `!!bool` whose text is `false` (#8181).

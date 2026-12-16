@@ -9206,6 +9206,15 @@ Inside a slot every `(` is an open (a nested `\(` too: `"\(z\(1)"` is unclosed),
   A sweep of 28,663 strings over `\(`, `(`, `)`, `\)`, `\\`, `1` and ` + ` (up to five tokens, alone and after a `\(`) left 591 that differ from yq, all of this shape; before #7105 it was 2,176, and 1,585 were this issue's.
 - **With `--jq-extensions` a string with an unclosed `\(` is still a parse error**, because a slot may hold a string literal there and the end of the text is not known up front.
 
+## An alias or custom-tagged node is truthy, except where the value was copied ([#8997](https://github.com/rust-works/succinctly/issues/8997))
+
+yq reads a node as falsy only when its tag is `!!null`, or it is a `!!bool` that is false, so `a: *x` over a false anchor and `a: !foo ~` are truthy to `select`, `not`, `and`, `or`, `//`, `any` and `all`.
+`succinctly yq` does the same where the operand is still the document's node.
+Where the value has been copied out of the document the alias or tag is gone and the value decides:
+
+- **Every write**: `del(.[] | select(.))`, `(.[] | select(.)) = 9`, `.b = (.a // 2)`, `.a |= . // 4`, `with(.a; . = (. // 3))` and `.[] |= (not)` still read an alias or custom-tagged null or false as falsy.
+- **A built array or mapping, and `with_entries`**: `[.a] | any`, `{"k": .a} | .k and true` and `with_entries(select(.value))`.
+
 ## `-i -e` writes nothing when no result is a match, as yq does ([#8171](https://github.com/rust-works/succinctly/issues/8171)), with these differences
 
 yq replaces the file only when the run succeeded, and under `-e` a run that printed nothing but `null` and `false`, or nothing at all, ends with `Error: no matches found`.

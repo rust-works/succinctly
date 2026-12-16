@@ -42139,44 +42139,22 @@ fn test_yq_string_repeat_cap_compound_assign_does_not_abort_1612() -> Result<()>
     Ok(())
 }
 
-/// #1645 code review: `push_generic_truthiness`'s `OneCursor`/`ManyCursor`
-/// arms swapped a materializing `is_truthy()` for `DocumentCursor::is_falsy`
-/// -- `is_falsy`'s YAML impl had no `Alias` arm at all (falling into its
-/// `_ => false` default), so an alias resolving to `false`/`null` was
-/// silently reported as truthy regardless of what it pointed at. This is a
-/// pre-existing gap in `is_falsy` itself, newly load-bearing once `select`
-/// started relying on it.
+/// yq reads an alias node as truthy whatever it points at (#8997, captured from yq v4.53.3): its
+/// truthiness is decided by the node's tag, and an alias has none. Until #8997 this asserted the
+/// opposite, from a #1645 review that took the aliased value as the answer without an oracle.
 ///
-/// Originally also covered a 2-hop chain (`a: &y *x`); #1374 closed off that
-/// anchor-on-alias shape at parse time (invalid YAML - an alias node carries
-/// no properties of its own, and it was the only way to build a multi-hop
-/// chain), so only the direct-alias case remains constructible.
+/// The anchor itself is no alias, so `select(.a)` over the same document still drops it.
 #[test]
-fn test_select_resolves_alias_falsiness_1645() -> Result<()> {
-    let (stdout, _stderr, code) =
-        run_yq_stdin_with_stderr("select(.b) | .keep", "a: &x false\nb: *x\nkeep: 5\n", &[])?;
-    assert_eq!(code, 0);
-    assert_eq!(
-        stdout, "",
-        "an alias to `false` must be filtered out, not passed through"
-    );
+fn test_select_keeps_an_alias_to_false_or_null_8997() -> Result<()> {
+    for anchored in ["false", "null", "true"] {
+        let input = format!("a: &x {anchored}\nb: *x\nkeep: 5\n");
+        let (stdout, _stderr, code) = run_yq_stdin_with_stderr("select(.b) | .keep", &input, &[])?;
+        assert_eq!((stdout.as_str(), code), ("5\n", 0), "{input:?}");
 
-    let (stdout, _stderr, code) =
-        run_yq_stdin_with_stderr("select(.b) | .keep", "a: &x null\nb: *x\nkeep: 5\n", &[])?;
-    assert_eq!(code, 0);
-    assert_eq!(
-        stdout, "",
-        "an alias to `null` must be filtered out, not passed through"
-    );
-
-    let (stdout, _stderr, code) =
-        run_yq_stdin_with_stderr("select(.b) | .keep", "a: &x true\nb: *x\nkeep: 5\n", &[])?;
-    assert_eq!(code, 0);
-    assert_eq!(
-        stdout.trim(),
-        "5",
-        "an alias to `true` must still pass through"
-    );
+        let expected = if anchored == "true" { "5\n" } else { "" };
+        let (stdout, _stderr, code) = run_yq_stdin_with_stderr("select(.a) | .keep", &input, &[])?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{input:?}");
+    }
     Ok(())
 }
 
