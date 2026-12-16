@@ -41033,6 +41033,12 @@ pub(crate) fn yq_unwraps_scalars() -> bool {
     yq_encoder_prefs::with(|prefs| prefs.unwrap_scalar)
 }
 
+/// The width `tostring` of a mapping or sequence is indented by: the run's `-I`, read as yq's
+/// encoder reads it (#9029).
+pub(crate) fn yq_tostring_indent() -> usize {
+    super::stream::yq_encoder_indent_width(yq_encoder_prefs::with(|prefs| prefs.indent))
+}
+
 /// @yaml - Format value as YAML string (yq): the block-style document the
 /// CLI would print for it, trailing newline included (#1183).
 fn format_yaml(value: &OwnedValue) -> Result<String, EvalError> {
@@ -41442,6 +41448,8 @@ pub struct YqEncoderPrefs {
     pub unwrap_scalar: bool,
     /// The `--xml-*` flags and `-I` that `to_xml` reads, as `-o=xml` does (#6998).
     pub xml: XmlOptions,
+    /// The run's `-I`, which `tostring` of a mapping or sequence is indented by (#9029).
+    pub indent: usize,
 }
 
 impl Default for YqEncoderPrefs {
@@ -41459,6 +41467,7 @@ impl Default for YqEncoderPrefs {
                 directive_name: String::from("+directive"),
                 empty_null: false,
             },
+            indent: 2,
         }
     }
 }

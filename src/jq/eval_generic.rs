@@ -66688,7 +66688,8 @@ fn eval_builtin_in<S: EvalSemantics, V: DocumentValue>(
             let owned = owned_or_suppress!(to_owned_with_cursor::<_, S>(&value, cursor), optional);
             // #6901: yq's `tostring` of a document node is the node as it was written, its trailing
             // comment included; a block node's nested flow collections stay flow.
-            match yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, 2, false) {
+            let width = super::eval::yq_tostring_indent();
+            match yq_node_yaml_text::<S, _>(cursor.as_ref(), &owned, width, false) {
                 Some(mut text) => {
                     if text.ends_with('\n') {
                         text.pop();

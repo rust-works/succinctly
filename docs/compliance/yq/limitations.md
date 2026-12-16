@@ -7584,9 +7584,9 @@ the one trailing line break chomped (`[1, 2] | tostring` is `"- 1\n- 2"`, `[1.0 
 a node the source wrote in flow style (`b: [1, 2]`) stays flow (`"[1, 2]"`). jq mode is
 unchanged: it JSON-encodes.
 Since [#6901](https://github.com/rust-works/succinctly/issues/6901) a container that is a document node is encoded with its own presentation: a flow container nested in a block one stays flow, and the quote style, trailing comments and the `*a` of an alias the source carried survive into the text.
+The text is indented by the run's `-I` as yq's is (`0` is four spaces, `1` and `10` or more are two), since [#9029](https://github.com/rust-works/succinctly/issues/9029).
 Not matched:
 
-- `-I4` is ignored (yq indents the text by the flag; ours is always two spaces);
 - a container the filter builds, rebuilt by `with_entries`, behind a write or read under `--eval-all`
   takes the block style whatever its source, and carries none of the comments, quotes or aliases.
 

@@ -28960,6 +28960,7 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
         properties_array_brackets: args.properties_array_brackets,
         csv_separator,
         unwrap_scalar,
+        indent: args.indent as usize,
         // `to_xml` indents by two whatever `-I` says, as yq's does.
         xml: XmlOptions {
             indent: 2,
