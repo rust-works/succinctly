@@ -7101,12 +7101,15 @@ pub(crate) struct EntryStamps {
 }
 
 impl EntryStamps {
-    /// The stamps of a construction evaluated with semantics `S`: on only in yq mode with the
-    /// presentation gate open.
+    /// The stamps of a construction evaluated with semantics `S` over the document node `cursor`
+    /// stands on: on only in yq mode with the presentation gate open, over a document node, and
+    /// not in a document [`stamp_construction`] finds plain.
     #[inline]
-    pub(crate) fn new<S: EvalSemantics>() -> Self {
+    pub(crate) fn new<S: EvalSemantics, C: DocumentCursor>(cursor: Option<&C>) -> Self {
         Self {
-            on: S::TAG == EvalTag::Yq && crate::jq::presentation_src::is_open(),
+            on: S::TAG == EvalTag::Yq
+                && crate::jq::presentation_src::is_open()
+                && cursor.is_some_and(stamp_construction),
             refs: Vec::new(),
         }
     }
@@ -7196,16 +7199,21 @@ impl EntryStamps {
     }
 }
 
-/// The handle of an entry's value, the node `cursor` stands on (ADR-0030 P2, #5429). The first
-/// [`PER_NODE_PRESENTATION_MAX`] entries a gate stamps read their node's own lines; after that the
-/// whole document is asked once, as [`plain_document`] does for a long array, so a plain document
-/// with many small constructions reads its text once rather than once per entry.
+/// Whether a construction over the node `cursor` stands on stamps its entries (ADR-0030 P2,
+/// #5429). The first [`PER_NODE_PRESENTATION_MAX`] constructions a gate sees do, and each entry
+/// then reads its own node's lines; after that the whole document is asked once, as
+/// [`plain_document`] does for a long array, so a plain document with many small constructions
+/// reads its text once, and its constructions keep no stamps at all.
+#[cold]
+#[inline(never)]
+fn stamp_construction<C: DocumentCursor>(cursor: &C) -> bool {
+    crate::jq::presentation_src::count_construction_stamp() <= PER_NODE_PRESENTATION_MAX
+        || cursor.document_may_hold_presentation()
+}
+
+/// The handle of an entry's value, the node `cursor` stands on (ADR-0030 P2, #5429).
+#[inline]
 fn stamp_entry_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
-    if crate::jq::presentation_src::count_entry_stamp() > PER_NODE_PRESENTATION_MAX
-        && !cursor.document_may_hold_presentation()
-    {
-        return None;
-    }
     stamp_cursor(cursor)
 }
 
@@ -56279,7 +56287,7 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
         cursor,
         true,
         &mut acc,
-        &mut EntryStamps::new::<S>(),
+        &mut EntryStamps::new::<S, V::Cursor>(cursor.as_ref()),
         &mut objects,
     );
     // Objects are returned as built, leaving a computed float bare
@@ -56356,7 +56364,7 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
         }
     }
     let mut acc = vec_with_capacity(entries.len());
-    let mut stamps = EntryStamps::new::<S>();
+    let mut stamps = EntryStamps::new::<S, V::Cursor>(cursor.as_ref());
     if route == super::eval::ObjectRoute::FanoutThenUnion {
         // #4240: stream the cross product, and take the fold only when it delivered nothing.
         let mut counting = EmittedSink {
@@ -56744,7 +56752,7 @@ fn collect_object_generic<S: EvalSemantics, V: DocumentValue>(
             cursor,
             true,
             &mut acc,
-            &mut EntryStamps::new::<S>(),
+            &mut EntryStamps::new::<S, V::Cursor>(cursor.as_ref()),
             &mut maps,
         ) {
             Ok(()) => {}
