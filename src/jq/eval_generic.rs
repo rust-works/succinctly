@@ -24157,15 +24157,25 @@ fn eval_single_pipe_stages<S: EvalSemantics, V: DocumentValue>(
     // #8488: non-path-context yq pipes through nested/chained slices, collected slice sequences,
     // slice variables, `map`/`to_entries` over slices, or chained slice indexing (`.a[1:][1:] |
     // .[0]`) keep live element cursors once the O(1) head-slice fast paths above have declined.
+    // Guarded by O(stages) shallow checks so ordinary non-slice yq pipes pay no cold call or extra
+    // AST walk.
     if S::TAG == EvalTag::Yq && !needs_path {
         if let Some(root) = cursor {
-            if exprs.iter().any(expr_reads_any_yq_node_getter) {
+            if exprs
+                .iter()
+                .any(|stage| matches!(unwrap_paren(stage), Expr::Array(_)))
+                && exprs.iter().any(expr_reads_any_yq_node_getter)
+            {
                 if let Some(result) = try_yq_collected_seq_path_walk::<S, V>(exprs, root) {
                     return result;
                 }
             }
-            if let Some(result) = try_yq_slice_or_entries_meta_walk::<S, V>(exprs, root, optional) {
-                return result;
+            if exprs.iter().any(yq_stage_is_slice_or_to_entries) {
+                if let Some(result) =
+                    try_yq_slice_or_entries_meta_walk::<S, V>(exprs, root, optional)
+                {
+                    return result;
+                }
             }
         }
     }
@@ -27274,7 +27284,11 @@ fn eval_each_generic_fallback<V: DocumentValue>(
                 )
             } else {
                 let res = eval_single::<YqSemantics, V>(expr, value, optional, cursor);
-                let _g = node_origin::enter_state(None, Some(false), None);
+                let (detached, src) = match eff_target {
+                    Expr::TrackedVar(tv) => (tv.detached_origin, tv.src.as_deref()),
+                    _ => (None, None),
+                };
+                let _g = node_origin::enter_state(detached, Some(false), src);
                 drain_result_generic(res, sink)
             }
         }
@@ -30479,6 +30493,7 @@ fn yq_each_as_slice<S: EvalSemantics, V: DocumentValue>(
     if !(expr_has_slice(source) || stage_builds_a_slice(source))
         || !path_context_is_navigational(source)
         || !super::eval::as_body_reads_var(body, var).reads
+        || update_order_is_seen(source)
     {
         return None;
     }
@@ -33178,20 +33193,28 @@ fn eval_each_pipe_generic_stages<S: EvalSemantics, V: DocumentValue>(
         }
     }
 
-    // #8488: sink twin of the non-path-context yq slice/collected-seq/`to_entries` metadata hook.
+    // #8488: sink twin of the non-path-context yq slice/collected-seq/`to_entries` metadata hook,
+    // guarded by O(stages) shallow checks so ordinary non-slice yq pipes pay no cold call or extra
+    // AST walk.
     if S::TAG == EvalTag::Yq && !needs_path {
         if let Some(root) = cursor {
-            if exprs.iter().any(expr_reads_any_yq_node_getter) {
+            if exprs
+                .iter()
+                .any(|stage| matches!(unwrap_paren(stage), Expr::Array(_)))
+                && exprs.iter().any(expr_reads_any_yq_node_getter)
+            {
                 if let Some(flow) =
                     try_yq_collected_seq_path_sink::<S, V>(exprs, root, optional, sink)
                 {
                     return flow;
                 }
             }
-            if let Some(flow) =
-                try_yq_slice_or_entries_meta_sink::<S, V>(exprs, root, optional, sink)
-            {
-                return flow;
+            if exprs.iter().any(yq_stage_is_slice_or_to_entries) {
+                if let Some(flow) =
+                    try_yq_slice_or_entries_meta_sink::<S, V>(exprs, root, optional, sink)
+                {
+                    return flow;
+                }
             }
         }
     }
@@ -60380,10 +60403,37 @@ fn try_yq_slice_array_meta_walk<S: EvalSemantics, V: DocumentValue>(
     Some(collected_items_result::<_, S>(items, flow))
 }
 
+/// Shallow O(stages) pre-check before calling [`try_yq_slice_or_entries_meta_sink`]/`_walk`:
+/// true only when a stage is a slice, slice-bearing bound variable, or `to_entries`, so ordinary
+/// non-slice yq pipes pay no cold call and no deep AST walk (#8488).
+#[inline]
+fn yq_stage_is_slice_or_to_entries(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Slice { .. } | Expr::SliceExpr { .. } | Expr::Builtin(Builtin::ToEntries) => true,
+        Expr::TrackedVar(tv) => matches!(
+            tv.node,
+            Some(
+                BindOrigin::Owned {
+                    slice_members: Some(_),
+                    ..
+                } | BindOrigin::Owned {
+                    meta_node: Some(_),
+                    ..
+                }
+            )
+        ),
+        Expr::IndexExpr { target, .. } => yq_stage_is_slice_or_to_entries(target),
+        Expr::Optional(inner) => yq_stage_is_slice_or_to_entries(inner),
+        Expr::Pipe(inner) => inner.iter().any(yq_stage_is_slice_or_to_entries),
+        _ => false,
+    }
+}
+
 /// Split a non-path-context yq pipe whose navigational prefix builds a slice (or navigates to a
 /// node piped into `to_entries`) and whose tail either reads yq node metadata / exact-node getters
-/// (`line`, `column`, `*_comment`, `style`, `anchor`, `alias`, `tag`, `kind`, `type`) or ends in a
-/// non-slice navigation step after a slice (preserving the live element cursor) (#8488).
+/// (`line`, `column`, `*_comment`, `style`, `anchor`, `alias`, `tag`, `kind`, `type`) or follows a
+/// non-slice element step after a slice (preserving the live element cursor for M2 streaming and
+/// downstream stages such as `select(...)` or `reverse`) (#8488).
 fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> {
     if exprs.is_empty() {
         return None;
@@ -60397,16 +60447,18 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
     }
     let (head, rest) = exprs.split_at(head_len);
     let head_has_slice = head.iter().any(stage_builds_a_slice);
+    let head_ends_in_element =
+        head_has_slice && head.last().is_some_and(|last| !stage_builds_a_slice(last));
     if rest.is_empty() {
-        if head_has_slice && head.last().is_some_and(|last| !stage_builds_a_slice(last)) {
-            return Some((head, rest));
-        }
-        return None;
+        return head_ends_in_element.then_some((head, rest));
     }
     let is_to_entries =
         rest.len() >= 2 && matches!(strip_parens(&rest[0]), Expr::Builtin(Builtin::ToEntries));
     if !head_has_slice && !is_to_entries {
         return None;
+    }
+    if head_ends_in_element && !is_to_entries {
+        return Some((head, rest));
     }
     if rest.iter().any(expr_reads_any_yq_node_getter) && owned_identity_pipe_supported(rest) {
         return Some((head, rest));
@@ -60417,7 +60469,8 @@ fn yq_slice_or_entries_meta_split(exprs: &[Expr]) -> Option<(&[Expr], &[Expr])> 
 /// Sink entry for [`yq_slice_or_entries_meta_split`] (#8488): walks the navigational `head`
 /// preserving live slice element cursors, then emits the live cursor (`rest` empty), runs `rest`
 /// on the live cursor (for `PathNode::At` when `rest` does not start with `to_entries`), or runs
-/// `rest` through [`eval_owned_identity_pipe`] keeping slice/`to_entries` provenance.
+/// `rest` through [`eval_owned_identity_pipe`] keeping slice/`to_entries` provenance (or
+/// [`continue_owned_pipe_generic`] when `rest` needs no owned-identity tracking).
 #[cold]
 #[inline(never)]
 fn try_yq_slice_or_entries_meta_sink<S: EvalSemantics, V: DocumentValue>(
@@ -60438,8 +60491,12 @@ fn try_yq_slice_or_entries_meta_sink<S: EvalSemantics, V: DocumentValue>(
     let rest_starts_with_to_entries = rest
         .first()
         .is_some_and(|stage| matches!(strip_parens(stage), Expr::Builtin(Builtin::ToEntries)));
+    let rest_uses_owned_identity = (rest_starts_with_to_entries
+        || rest.iter().any(expr_reads_any_yq_node_getter))
+        && owned_identity_pipe_supported(rest);
     if !rest.is_empty()
         && !rest_starts_with_to_entries
+        && owned_identity_pipe_supported(rest)
         && yq_stages_have_union(rest)
         && !rest.iter().any(update_order_is_seen)
         && !rest.iter().any(yq_pipe_generates_unbounded)
@@ -60487,27 +60544,47 @@ fn try_yq_slice_or_entries_meta_sink<S: EvalSemantics, V: DocumentValue>(
                     Err(e) => Flow::Escaped(Control::Error(e)),
                 },
                 PathNode::Owned(v, _) => {
-                    match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
-                        Ok(id) => eval_owned_identity_pipe::<S, V>(
-                            rest,
-                            Cow::Borrowed(v.as_ref()),
-                            id,
+                    if rest_uses_owned_identity {
+                        match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
+                            Ok(id) => eval_owned_identity_pipe::<S, V>(
+                                rest,
+                                Cow::Borrowed(v.as_ref()),
+                                id,
+                                optional,
+                                sink,
+                            ),
+                            Err(e) => Flow::Escaped(Control::Error(e)),
+                        }
+                    } else {
+                        let mut rest_pipe = RestPipe::new(rest);
+                        continue_owned_pipe_generic::<S, V>(
+                            &mut rest_pipe,
+                            (**v).clone(),
                             optional,
                             sink,
-                        ),
-                        Err(e) => Flow::Escaped(Control::Error(e)),
+                        )
                     }
                 }
                 PathNode::Absent => {
-                    match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
-                        Ok(id) => eval_owned_identity_pipe::<S, V>(
-                            rest,
-                            Cow::Owned(OwnedValue::Null),
-                            id,
+                    if rest_uses_owned_identity {
+                        match path_context_absent_identity::<V, S>(&pos, &mut base_cache) {
+                            Ok(id) => eval_owned_identity_pipe::<S, V>(
+                                rest,
+                                Cow::Owned(OwnedValue::Null),
+                                id,
+                                optional,
+                                sink,
+                            ),
+                            Err(e) => Flow::Escaped(Control::Error(e)),
+                        }
+                    } else {
+                        let mut rest_pipe = RestPipe::new(rest);
+                        continue_owned_pipe_generic::<S, V>(
+                            &mut rest_pipe,
+                            OwnedValue::Null,
                             optional,
                             sink,
-                        ),
-                        Err(e) => Flow::Escaped(Control::Error(e)),
+                        )
                     }
                 }
             }
@@ -64999,8 +65076,12 @@ impl<V: DocumentValue> OwnedIdentity<V> {
     fn with_key_node(mut self, key_node: bool) -> Self {
         self.key_node = key_node;
         if key_node {
+            self.meta_cursor = None;
             self.exact_meta_cursor = false;
             self.slice_members = None;
+            if !self.ancestors.is_empty() {
+                self.meta &= META_UNPLACED | META_JQ_EXT;
+            }
         }
         self
     }
@@ -70832,7 +70913,7 @@ fn eval_owned_identity_stages<S: EvalSemantics, V: DocumentValue>(
                 Ok(Some(key)) => eval_owned_identity_stages::<S, V>(
                     rest,
                     Cow::Owned(key),
-                    id.with_key_node(true),
+                    id.without_meta().with_key_node(true),
                     optional,
                     tail,
                 ),

@@ -364,10 +364,14 @@ fn map_entries_var_and_collected_slices_keep_element_metadata_8488() -> Result<(
     Ok(())
 }
 
-/// Edge cases: slicing an unexploded alias (`.c[1:]`), out-of-bounds slices (`.a[10:]`), and
-/// string slices (`(.s[1:4])`).
+/// Edge cases: slicing an unexploded alias (`.c[1:]`), out-of-bounds slices (`.a[10:]`),
+/// string slices (`(.s[1:4])`), synthetic index `key` clearing `meta_cursor`, multi-doc
+/// `document_index` through `$s[$k]`, and single evaluation of side-effectful slice binds.
 #[test]
 fn slice_edge_cases_alias_oob_and_string_8488() -> Result<()> {
+    const MAP_DOC: &str = "a:\n  b: 1\n  c: 2\n";
+    const MULTI_ROOT: &str = "- x\n- y\n---\n- z\n- w\n";
+    const MULTI_FIELD: &str = "a: [x, y]\n---\na: [z, w]\n";
     for (doc, filter, expected) in [
         (SEQ, ".c[1:] | map([key, line])", "[]\n"),
         (SEQ, ".c[1:] | to_entries | .[] | (.value | line)", ""),
@@ -378,6 +382,23 @@ fn slice_edge_cases_alias_oob_and_string_8488() -> Result<()> {
             "(.s[1:4]) | [., line, line_comment]",
             "[\"bcd\",0,\"\"]\n",
         ),
+        // Synthetic slice-index `key` must not leak the element's `meta_cursor` into later reads.
+        (SEQ, ".a[1:] | .[] | key | (. + 1) | line", "0\n0\n0\n0\n"),
+        (SEQ, ".a[1:] | map(key | (. + 1) | line)", "[0,0,0,0]\n"),
+        (SEQ, ".a[1:] | map(key | . = 99 | line)", "[0,0,0,0]\n"),
+        // Real mapping key nodes keep their key line.
+        (MAP_DOC, ".a | map(key | (. + \"x\") | line)", "[2,3]\n"),
+        // Root vs non-root slice `document_index` detachment through `$s[$k]`.
+        (
+            MULTI_ROOT,
+            ".[1:] as $s | 0 as $k | [document_index, ($s | document_index), ($s[$k] | document_index)]",
+            "[0,0,0]\n[1,0,0]\n",
+        ),
+        (
+            MULTI_FIELD,
+            ".a[1:] as $s | 0 as $k | [document_index, ($s | document_index), ($s[$k] | document_index)]",
+            "[0,0,0]\n[1,1,1]\n",
+        ),
     ] {
         let (stdout, stderr, code) = json(filter, doc)?;
         assert_eq!(
@@ -386,6 +407,27 @@ fn slice_edge_cases_alias_oob_and_string_8488() -> Result<()> {
             "{filter}"
         );
     }
+    // Side-effectful slice bind sources must evaluate once even when the slice yields no live
+    // members (string slice, unexploded alias slice, or error after `debug`).
+    for (doc, filter, expected) in [
+        (STR_DOC, ".s[(1 | debug):] as $s | $s", "\"bcdef\"\n"),
+        (SEQ, ".c[(1 | debug):] as $s | $s", "[]\n"),
+    ] {
+        let (stdout, stderr, code) = json(filter, doc)?;
+        assert_eq!((stdout.as_str(), code), (expected, 0), "{filter}");
+        assert_eq!(
+            stderr.matches("DEBUG").count(),
+            1,
+            "{filter}: stderr={stderr:?}"
+        );
+    }
+    let (stdout, stderr, code) = json("(.a[(1 | debug):] | .[error(\"boom\")]) as $s | $s", SEQ)?;
+    assert_eq!((stdout.as_str(), code), ("", 1));
+    assert_eq!(
+        stderr.matches("DEBUG").count(),
+        1,
+        "error slice bind ran debug more than once: stderr={stderr:?}"
+    );
     Ok(())
 }
 
@@ -399,7 +441,12 @@ fn slice_element_yaml_output_preserves_node_presentation_8488() -> Result<()> {
         direct_one.contains("&one {p: 1} # line of one\n"),
         "{direct_one}"
     );
-    for filter in ["(.a[1:]) | .[0]", ".a[0:][1:] | .[0]"] {
+    for filter in [
+        "(.a[1:]) | .[0]",
+        ".a[0:][1:] | .[0]",
+        ".a[0:][1:] | .[0] | select(.p == 1)",
+        ".a[0:] | .[1:] | .[0] | select(.p == 1)",
+    ] {
         let (stdout, stderr, code) = run_yq_stdin_with_stderr(filter, DOC, &[])?;
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), code),
@@ -407,6 +454,16 @@ fn slice_element_yaml_output_preserves_node_presentation_8488() -> Result<()> {
             "{filter}"
         );
     }
+    // Chained slice followed by M2-streamable `reverse` keeps flow-sequence presentation matching
+    // `.a[4] | reverse`.
+    let (direct_rev, _, _) = run_yq_stdin_with_stderr(".a[4] | reverse", SEQ, &[])?;
+    let (sliced_rev, stderr, code) =
+        run_yq_stdin_with_stderr(".a[1:] | .[1:] | .[-1] | reverse", SEQ, &[])?;
+    assert_eq!(
+        (sliced_rev.as_str(), stderr.as_str(), code),
+        (direct_rev.as_str(), "", 0),
+        ".a[1:] | .[1:] | .[-1] | reverse"
+    );
     // Under a variable binding (`as $s`), `$s[0]` takes the DOM route (keeping head/foot comments
     // too), matching the same DOM-route read without a slice (`1 as $i | .a[$i]`).
     let (dom_one, _, _) = run_yq_stdin_with_stderr("1 as $i | .a[$i]", DOC, &[])?;
