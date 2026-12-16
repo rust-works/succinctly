@@ -34461,25 +34461,60 @@ pub(super) fn yq_has_flat_built_once_stage(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `stage` can fan out a single node into several candidates (`.[]`, `.[]?`, `..`), so a
+/// downstream non-closed `omit(keys)` needs the yq context-list walk (#8266).
+fn yq_stage_fans_out(stage: &Expr) -> bool {
+    match unwrap_paren(stage) {
+        Expr::Iterate | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys => true,
+        Expr::Optional(inner) => yq_stage_fans_out(inner),
+        _ => false,
+    }
+}
+
+/// Whether `stage` is a non-closed `omit(keys)` that reads its context list (#8266).
+fn yq_omit_stage_needs_list(stage: &Expr) -> bool {
+    matches!(
+        unwrap_paren(stage),
+        Expr::Builtin(Builtin::Omit(keys))
+            if !yq_keys_expr_is_closed(keys)
+                && !yq_keys_expr_reads_bindings(keys)
+                && !yq_key_reads_cursor_metadata(keys)
+    )
+}
+
 /// [`yq_pipe_has_union`] with the other kinds of stage the walk owns in any context, after another
 /// stage: a stage yq builds once however many nodes reach it ([`yq_stage_built_once`]), a
-/// `with_dtf` scope ([`yq_scope_stage`]), and an `error` whose message reads the list
-/// ([`yq_error_reads_the_list`], #8097).
+/// `with_dtf` scope ([`yq_scope_stage`]), an `error` whose message reads the list
+/// ([`yq_error_reads_the_list`], #8097), and a non-closed `omit(keys)` after a fan-out (#8266).
 /// `seen` is whether a stage already stands before `stages`, in the pipe that holds them.
 fn yq_pipe_has_list_stage(stages: &[Expr], seen: bool) -> bool {
-    let mut seen = seen;
-    for stage in stages {
-        match unwrap_paren(stage) {
-            Expr::Comma(_) => return true,
-            other if seen && yq_stage_built_once(other) => return true,
-            other if seen && yq_scope_stage(other, false, false).is_some() => return true,
-            other if seen && yq_error_reads_the_list(other) => return true,
-            Expr::Pipe(inner) if yq_pipe_has_list_stage(inner, seen) => return true,
-            _ => {}
+    fn walk(stages: &[Expr], seen: &mut bool, fanned_out: &mut bool) -> bool {
+        for stage in stages {
+            match unwrap_paren(stage) {
+                Expr::Comma(_) => return true,
+                other if *seen && yq_stage_built_once(other) => return true,
+                other if *seen && yq_scope_stage(other, false, false).is_some() => return true,
+                other if *seen && yq_error_reads_the_list(other) => return true,
+                other if *fanned_out && yq_omit_stage_needs_list(other) => return true,
+                Expr::Pipe(inner) => {
+                    if walk(inner, seen, fanned_out) {
+                        return true;
+                    }
+                    continue;
+                }
+                other => {
+                    if yq_stage_fans_out(other) {
+                        *fanned_out = true;
+                    }
+                }
+            }
+            *seen = true;
         }
-        seen = true;
+        false
     }
-    false
+    let mut seen = seen;
+    let mut fanned_out = false;
+    walk(stages, &mut seen, &mut fanned_out)
 }
 
 /// Splice nested pipes into one flat stage list, stripping parens.
@@ -36309,21 +36344,8 @@ fn yq_list_stage_over(
         // when `together`, or taking the first output otherwise) and applies it to every entry.
         // On an empty context list (`entries == 0`), yq still evaluates `keys` so errors like
         // `select(false) | omit(error("e"))` surface.
-        if (entries == 0
-            || several
-            || stages[..i].iter().any(|s| {
-                matches!(
-                    unwrap_paren(s),
-                    Expr::Iterate | Expr::RecursiveDescent | Expr::RecursiveDescentWithKeys
-                )
-            }))
-            && matches!(
-                unwrap_paren(stage),
-                Expr::Builtin(Builtin::Omit(keys))
-                    if !yq_keys_expr_is_closed(keys)
-                        && !yq_keys_expr_reads_bindings(keys)
-                        && !yq_key_reads_cursor_metadata(keys)
-            )
+        if (entries == 0 || several || stages[..i].iter().any(yq_stage_fans_out))
+            && yq_omit_stage_needs_list(stage)
         {
             found = Some((i, YqListStage::OmitKeys));
             break;
