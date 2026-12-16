@@ -15061,8 +15061,10 @@ fn fit_copy_to_value(node: &mut CommentTree, value: &OwnedValue) {
 ///
 /// #8793: a sequence a lone assignment builds from document nodes (`.x = [.b, .b]`) is their clones
 /// too, from its first slot, and so is each element of a pipe of appends (`.a += .c | .a += .b`),
-/// after what the sequence held before its stage. In a pipe no stage may read or write a node
-/// another stage writes, so every read is the node as the document had it.
+/// after what the sequence held before its stage. In a pipe the stages may append to one sequence,
+/// but no target may lie inside another and no stage may read a node a stage writes, so every read
+/// is the node as the document had it. A stage that writes a sequence from its first slot replaces
+/// what earlier stages appended to it.
 fn propagate_appended_copy_presentation(
     expr: &Expr,
     value: &OwnedValue,
@@ -15151,7 +15153,10 @@ fn propagate_appended_copy_presentation(
                     if owned_value_at(pristine_value, &meta_path_of(&read)).is_none() {
                         continue;
                     }
-                    sources.push(node_at(&read));
+                    let Some(source) = node_at(&read) else {
+                        return;
+                    };
+                    sources.push(Some(source));
                     reads.push(read);
                 }
                 (reads, sources, false)
@@ -15201,9 +15206,23 @@ fn propagate_appended_copy_presentation(
     }
     // Where each stage's elements go: after what its sequence held before it, or from the start.
     let mut held: Vec<(Vec<MetaPathStep>, usize)> = Vec::new();
-    let mut slotted = Vec::with_capacity(plans.len());
+    // Each stage's target, first slot, sources, and whether it was appended alone, wrote from the
+    // first slot, and follows a stage that wrote the same sequence.
+    type Slotted<'s, 'v> = (
+        Vec<TreeStep<'s>>,
+        usize,
+        Vec<Option<(&'v OwnedValue, CommentTree)>>,
+        bool,
+        bool,
+        bool,
+    );
+    let mut slotted: Vec<Slotted<'_, '_>> = Vec::with_capacity(plans.len());
     for (steps, _, sources, alone, from_start) in plans {
         let at = meta_path_of(&steps);
+        if from_start {
+            // What earlier stages appended to this sequence is gone.
+            slotted.retain(|(earlier, ..)| meta_path_of(earlier) != at);
+        }
         let earlier = held.iter().any(|(path, _)| *path == at);
         let start = if from_start {
             0
@@ -15232,7 +15251,9 @@ fn propagate_appended_copy_presentation(
         let Some(OwnedValue::Array(new)) = owned_value_at(value, &at) else {
             return;
         };
-        let added = &new[start..start + sources.len()];
+        let Some(added) = new.get(start..start + sources.len()) else {
+            return;
+        };
         if sources
             .iter()
             .zip(added)
@@ -15247,9 +15268,18 @@ fn propagate_appended_copy_presentation(
             comment_tree_at_path(pristine, &steps)
         };
         // A comment inside a flow collection cannot be written on its element's line. A sequence
-        // written from its first slot over a flow one stays flow (`.f = [.b]` over `f: ['p']`).
+        // written from its first slot over a non-empty flow one stays flow (`.f = [.b]` over
+        // `f: ['p']`); an empty one (`n: [] # nn`) becomes a block sequence without its comment.
+        let old_items = match owned_value_at(pristine_value, &at) {
+            Some(OwnedValue::Array(old)) => Some(old.len()),
+            _ => None,
+        };
+        let written_flow = matches!(
+            comment_tree_at_path(tree, &steps),
+            Some(node @ CommentTree::Array(..)) if node.style() == "flow"
+        );
         let flow = if from_start {
-            comment_tree_at_path(tree, &steps).is_some_and(|node| node.style() == "flow")
+            written_flow && old_items.is_some_and(|len| len > 0)
         } else {
             start > 0 && found.is_some_and(|target| target.style() == "flow")
         };
@@ -15267,9 +15297,23 @@ fn propagate_appended_copy_presentation(
             };
             unfold_members(node, held);
         }
+        if from_start && written_flow && old_items == Some(0) && !sources.is_empty() {
+            if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
+                node.meta_mut().style = "";
+                node.meta_mut().comment = None;
+            }
+        }
         let mut steps = steps;
         for (slot, source) in (start..).zip(sources) {
             let Some((read, mut copy)) = source else {
+                // A literal is written plain, not with the item it replaces.
+                if from_start {
+                    steps.push(TreeStep::Index(slot));
+                    if let Some(node) = comment_tree_at_path_or_create_mut(tree, &steps) {
+                        *node = CommentTree::empty();
+                    }
+                    steps.pop();
+                }
                 continue;
             };
             strip_anchor_marks(&mut copy);
