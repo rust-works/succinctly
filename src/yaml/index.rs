@@ -99,9 +99,6 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// Only needed by `to_line_column()` and `to_offset()` (used by the
     /// `yq-locate` CLI and the `at_position` jq builtin).
     lines: OnceCell<crate::text::LineIndex>,
-    /// Whether the text may hold presentation a copied node carries (ADR-0030 P2, #5429), read
-    /// once on the first ask: see [`Self::may_hold_presentation`].
-    presentation_marks: OnceCell<bool>,
     /// Set via [`Self::mark_json_sourced`] when this index's text is
     /// JSON, not genuine YAML, run through this parser only because JSON
     /// is a syntactic subset of YAML's flow grammar (#996).
@@ -564,7 +561,6 @@ impl YamlIndex<Vec<u64>> {
             comments: semi.comments,
             first_doc_head_glue: semi.first_doc_head_glue,
             lines: OnceCell::new(),
-            presentation_marks: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
             header_doc_markers: true,
@@ -653,7 +649,6 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             has_standalone_comments: false,
             has_line_comments: false,
             lines: OnceCell::new(),
-            presentation_marks: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
             header_doc_markers: true,
@@ -1436,23 +1431,42 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     /// Whether the node at `bp_pos` of `text`, this index's own, may hold presentation that a
     /// copied node carries and its value does not
-    /// ([`crate::jq::presentation_src::may_hold_presentation`], ADR-0030 P2, #5429). The mark
-    /// bytes are looked for once, on the first ask, and kept with the index, so every document of
-    /// a `---` stream shares one reading; a document with none has the node's own lines read for
-    /// an empty value, from the start of its line to the next node after it.
+    /// ([`crate::jq::presentation_src::may_hold_presentation_in`], ADR-0030 P2, #5429), read over
+    /// the node's own lines, and the text between it and the node before it, where its head
+    /// comment, its key and the key's properties are: from the start of the line of the node
+    /// before it in document order, and the blank and comment lines above that, to the next node
+    /// after its subtree.
     pub fn may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
-        use crate::jq::presentation_src::{has_empty_value_in, has_mark};
-        if *self.presentation_marks.get_or_init(|| has_mark(text)) {
-            return true;
-        }
         let Some(start) = self.bp_to_text_pos(bp_pos) else {
             return true;
         };
         let start = start.min(text.len());
-        let from = text[..start]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |at| at + 1);
+        let before = match self.bp.rank1(bp_pos) {
+            0 => 0,
+            open_idx => self
+                .text_pos_by_open_idx(open_idx - 1)
+                .filter(|&before| before <= start)
+                .unwrap_or(0),
+        };
+        let line_start = |at: usize| {
+            text[..at]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |nl| nl + 1)
+        };
+        // Back over the blank and comment lines above, where a head comment is: the node before
+        // in document order can be on the same line (a sequence item's own node is its dash).
+        let mut from = line_start(before);
+        while from > 0 {
+            let above = line_start(from - 1);
+            let first = text[above..from]
+                .iter()
+                .find(|&&b| !b.is_ascii_whitespace());
+            if !matches!(first, None | Some(b'#')) {
+                break;
+            }
+            from = above;
+        }
         // The next node after this one's subtree, in document order, or the end of the text.
         let to = self
             .bp
@@ -1460,7 +1474,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             .and_then(|close| self.text_pos_by_open_idx(self.bp.rank1(close + 1)))
             .filter(|&to| to >= start)
             .unwrap_or(text.len());
-        has_empty_value_in(text, from, to)
+        crate::jq::presentation_src::may_hold_presentation_in(text, from, to)
     }
 
     pub fn to_line_column(&self, offset: usize, text: &[u8]) -> (usize, usize) {

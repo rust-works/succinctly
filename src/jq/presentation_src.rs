@@ -9,10 +9,9 @@
 //! asks [`stamp`] for each node's handle: O(1), the cursor's balanced-parentheses position. Nothing
 //! is resolved until output, where a node with nothing to say resolves to the empty tree.
 //!
-//! A node whose text cannot hold presentation ([`may_hold_presentation`]) is not stamped, so plain
-//! YAML builds no trees. The mark bytes are looked for once per document's index (a `---` stream
-//! is read once), and only a document with none has the copied node's own lines read for an empty
-//! value. The filter may answer a false positive (time), never a false negative (presentation
+//! A node whose own lines cannot hold presentation ([`may_hold_presentation_in`]) is not stamped,
+//! so plain YAML builds no trees. Only the node's lines are read, so a small copy out of a large
+//! document reads little, and nothing is cached between nodes. The filter may answer a false positive (time), never a false negative (presentation
 //! dropped): it counts the spellings yq keeps that no mark byte announces, `True`/`FALSE` and the
 //! empty null of `a:`.
 //!
@@ -33,39 +32,48 @@ use super::value::SrcRef;
 /// `True`/`TRUE`/`False`/`FALSE`); or an empty value ([`empty_value_line_ends_at`]). Every other spelling
 /// yq keeps (`0x1F`, `1e3`, `+5`, `.inf`) the value itself keeps.
 pub fn may_hold_presentation(text: &[u8]) -> bool {
-    has_mark(text) || has_empty_value_in(text, 0, text.len())
+    may_hold_presentation_in(text, 0, text.len())
 }
 
-/// Whether `text` holds a mark byte of [`may_hold_presentation`]'s, the part of it that is read
-/// once for a whole document.
-pub fn has_mark(text: &[u8]) -> bool {
+/// [`may_hold_presentation`] for the lines of `text` in `from..to`, the copied node's own: a small
+/// copy out of a large plain document reads only its own lines. An empty value on the last line
+/// is judged by the line after it, wherever that is.
+pub fn may_hold_presentation_in(text: &[u8], from: usize, to: usize) -> bool {
     // A fixed-size block is tested without a branch per byte, which the compiler vectorizes
-    // (about 0.1 ns a byte on an Apple M-series core). Each byte is tested with the one after it.
+    // (about 0.1 ns a byte on an Apple M-series core). Each byte is tested with the one after it:
+    // for a mark, and for a line end that may close an empty value, whose line is then read.
     const BLOCK: usize = 64;
-    let mut start = 0;
-    while start + BLOCK < text.len() {
+    let to = to.min(text.len());
+    let mut start = from.min(to);
+    while start + BLOCK < to {
         let block = &text[start..start + BLOCK];
         let next = &text[start + 1..=start + BLOCK];
         let mut hit = 0u8;
-        for (&b, &after) in block.iter().zip(next) {
+        let mut ends = [0u8; BLOCK];
+        for ((&b, &after), end) in block.iter().zip(next).zip(&mut ends) {
             hit |= u8::from(is_mark(b, after));
+            *end = u8::from(may_end_empty(b, after));
         }
         if hit != 0 {
             return true;
         }
+        // The line ends found, eight flags to a word, so a word with none is passed at once.
+        for (group, flags) in ends.chunks_exact(8).enumerate() {
+            let mut word = u64::from_le_bytes(flags.try_into().unwrap_or([0; 8]));
+            while word != 0 {
+                let byte = word.trailing_zeros() / 8;
+                if empty_value_line_ends_at(text, start + group * 8 + byte as usize + 1) {
+                    return true;
+                }
+                word &= !(0xff << (byte * 8));
+            }
+        }
         start += BLOCK;
     }
-    (start..text.len()).any(|at| is_mark(text[at], text.get(at + 1).copied().unwrap_or(0)))
-}
-
-/// Whether a line of `text` that ends in `from..to` holds an empty value
-/// ([`empty_value_line_ends_at`]): the part of [`may_hold_presentation`] read for one copied node,
-/// over the node's own lines, so a small copy out of a large plain document reads only its own.
-pub fn has_empty_value_in(text: &[u8], from: usize, to: usize) -> bool {
-    let to = to.min(text.len());
-    (from..to).any(|at| {
+    (start..to).any(|at| {
         let after = text.get(at + 1).copied().unwrap_or(b'\n');
-        may_end_empty(text[at], after) && empty_value_line_ends_at(text, at + 1)
+        is_mark(text[at], after)
+            || (may_end_empty(text[at], after) && empty_value_line_ends_at(text, at + 1))
     })
 }
 
