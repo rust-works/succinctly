@@ -417,14 +417,17 @@ fn test_alias_without_an_earlier_anchor_prints_its_value_5429() -> Result<()> {
 }
 
 /// What this slice leaves as it was, recorded in `docs/compliance/yq/limitations.md` (#5429): a
-/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`). A bound scalar keeps
-/// its presentation through arithmetic that leaves its value as it was since the scalars slice
-/// (`i5429_scalars.rs`), as yq's copy of the left operand does.
+/// repeated key's first occurrence keeps its comment since the fifth slice, as yq does. A bound
+/// scalar keeps its presentation through arithmetic that leaves its value as it was since the
+/// scalars slice (`i5429_scalars.rs`), as yq's copy of the left operand does.
 #[test]
 fn test_rows_this_slice_leaves_plain_5429() -> Result<()> {
     check(
         SHADOWED,
-        &[(".m as $x | [$x]", "- a: 1\n  a: 2 # second\n  b: \"x\"\n")],
+        &[(
+            ".m as $x | [$x]",
+            "- a: 1 # first\n  a: 2 # second\n  b: \"x\"\n",
+        )],
     )?;
     check(ARITH, &[(".n as $v | [$v + 0]", "- 5 # n\n")])
 }
@@ -566,9 +569,9 @@ fn test_mapping_alias_without_an_earlier_anchor_prints_its_value_5429() -> Resul
     )
 }
 
-/// What the mapping slice leaves as it was, recorded in `docs/compliance/yq/limitations.md`: a
-/// repeated key's first occurrence keeps no comment (yq: `a: 1 # first`); a stage that writes into a
-/// built mapping (yq: `n: 6 # n`); an entry with several values (yq:
+/// What the mapping slice leaves as it was, recorded in `docs/compliance/yq/limitations.md` (a
+/// repeated key's first occurrence keeps its comment since the fifth slice, as yq does): a stage
+/// that writes into a built mapping (yq: `n: 6 # n`); an entry with several values (yq:
 /// `k: 5 # n` / `k: !!str hi # s`); a computed key's own tag (yq: `!!str hi: 5 # n`); a key the
 /// construction repeats (yq: `k: !!str hi # s`, the last value's tag and comment with the first
 /// value's quoting, which no one node holds).
@@ -578,7 +581,7 @@ fn test_rows_the_mapping_slice_leaves_plain_5429() -> Result<()> {
         SHADOWED,
         &[(
             ".m as $x | {\"k\": $x}",
-            "k:\n  a: 1\n  a: 2 # second\n  b: \"x\"\n",
+            "k:\n  a: 1 # first\n  a: 2 # second\n  b: \"x\"\n",
         )],
     )?;
     check(
