@@ -24378,10 +24378,17 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     }
 
     // A line comment yq's encoder cannot write on its node's line waits for a later one (#4377,
-    // #7230): the comment of a flow collection `-P` writes in block style, and of a scalar a write
-    // replaced with a block collection. Before the style is gone, which says which collections are
+    // #7230, #8999): the comment of a flow collection `-P` writes in block style, of a scalar a
+    // write replaced with a block collection, and of a key whose value is a flow collection,
+    // alias or commented scalar. Before the style is gone, which says which collections are
     // written in flow.
-    if need_comments && places_held_comments && (strip_style || reconciles) {
+    if need_comments
+        && places_held_comments
+        && (strip_style
+            || reconciles
+            || cursor.index().has_line_comments()
+            || !resolved_meta_writes.is_empty())
+    {
         if let Ok(docs) = &mut docs {
             for (value, comments) in docs.iter_mut() {
                 defer_held_line_comments(value, comments, strip_style);
@@ -24669,14 +24676,13 @@ fn defer_held_line_comments_at(
     match (value, &mut *tree) {
         (OwnedValue::Object(members), CommentTree::Object(..)) => {
             for (key, child) in members {
-                if held.pending.is_some() || held.key.is_some() {
-                    if tree.key_comment(key).is_some() {
-                        // The key's own comment ends its line, and replaces both held ones.
-                        held.pending = None;
-                        held.key = None;
-                    } else if let Some(comment) = held.pending.take() {
-                        held.key = Some(comment);
-                    }
+                let own_key_comment = tree.key_comment(key).map(str::to_owned);
+                if own_key_comment.is_some() {
+                    // The key's own comment replaces both held ones.
+                    held.pending = None;
+                    held.key = None;
+                } else if let Some(comment) = held.pending.take() {
+                    held.key = Some(comment);
                 }
                 let CommentTree::Object(_, fields, _) = &mut *tree else {
                     break; // patchcov: coverage tolerate-line reason="unreachable: the match arm above proved the tree is an Object and nothing in the loop changes its variant"
@@ -24690,13 +24696,19 @@ fn defer_held_line_comments_at(
                     continue;
                 };
                 // A block collection is written on the lines below its key, so the held comment
-                // ends the key's line, before any of the collection's own lines.
-                let on_key = if is_written_as_block(child, slot, pretty) {
-                    held.key.take()
-                } else {
-                    None
-                };
-                if on_key.is_none() && takes_key_comment(child, slot, pretty) {
+                // ends the key's line, before any of the collection's own lines. A key's own
+                // comment sits in the same `emitter.key_line_comment` slot: a flow collection,
+                // alias or commented scalar does not take it, so it moves to `held.key` for a
+                // later mapping entry (#8999).
+                let is_block = is_written_as_block(child, slot, pretty);
+                let mut clear_key = false;
+                let on_key = if is_block { held.key.take() } else { None };
+                if let Some(comment) = own_key_comment {
+                    if !is_block && !takes_key_comment(child, slot, pretty) {
+                        held.key = Some(comment);
+                        clear_key = true;
+                    }
+                } else if on_key.is_none() && takes_key_comment(child, slot, pretty) {
                     // A scalar ends its line with the key's held comment, unless it has one of its
                     // own; an empty block collection takes it beside its `{}` / `[]`.
                     if let Some(comment) = held.key.take() {
@@ -24706,7 +24718,9 @@ fn defer_held_line_comments_at(
                     }
                 }
                 defer_held_line_comments_at(child, slot, pretty, held, depth + 1);
-                if let Some(comment) = on_key {
+                if clear_key {
+                    tree.clear_key_comment(key);
+                } else if let Some(comment) = on_key {
                     tree.set_key_comment(key, comment);
                 }
             }
@@ -26473,14 +26487,12 @@ fn emit_yaml_value_at_depth(
                         // (`comment_suffix` is already non-empty then).
                         let comment_suffix = if comment_suffix.is_empty() {
                             // A scalar keeps both of a key's comments, the second on a
-                            // line of its own (`b: 5 # floated` / `# own`). A container
-                            // here is flow or empty, where yq moves both onto the next
-                            // entry (`b: {c: 1}` / `d: 3 # floated` / `# own`): the first
-                            // alone stays on the key's line, as before, rather than a
-                            // standalone second line that would re-attach to that entry
-                            // (#2806). When a flow container has head comment lines of its
-                            // own (`a: # lc` / `  # h` / `  [1]`), yq drops the key's inline
-                            // comment (#8783).
+                            // line of its own (`b: 5 # floated` / `# own`). A flow
+                            // container's key comment has already been deferred onto a
+                            // later mapping entry by `defer_held_line_comments` (#8999);
+                            // an empty block container kept here under rule 4(a) keeps
+                            // its first comment line only (or none when it carries value
+                            // head comments of its own, #8783).
                             let scalar = !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_));
                             if !scalar
                                 && !value_head.is_empty()
