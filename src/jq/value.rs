@@ -7818,7 +7818,7 @@ impl ObjectMap {
                         }
                     }
                     OwnedValue::Array(items) => {
-                        for item in items.iter() {
+                        for item in items {
                             if let OwnedValue::Object(src) = item {
                                 if let Some(hit) =
                                     src.get_following_copied_merge_at_depth(name, depth + 1)

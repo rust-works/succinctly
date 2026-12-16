@@ -144231,7 +144231,7 @@ impl PatternKey<'_> {
     fn child<S: EvalSemantics>(&self, input: &OwnedValue) -> Result<OwnedValue, EvalError> {
         match (self, input) {
             (Self::Field(key), OwnedValue::Object(obj)) => {
-                Ok(lookup_owned_object_field::<S>(obj, *key)
+                Ok(lookup_owned_object_field::<S>(obj, key)
                     .cloned()
                     .unwrap_or(OwnedValue::Null))
             }
