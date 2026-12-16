@@ -54900,23 +54900,21 @@ fn path_context_walked_emitting_prefix_len(exprs: &[Expr]) -> Option<usize> {
 /// #8488), so what it hands on past the slice is an element of a built array rather than a document
 /// node (#8439).
 fn stage_builds_a_slice(stage: &Expr) -> bool {
-    any_subexpr(stage, &mut |e| {
-        matches!(
-            e,
-            Expr::Slice { .. }
-                | Expr::SliceExpr { .. }
-                | Expr::TrackedVar(tv)
-                    if matches!(
-                        tv.node,
-                        Some(BindOrigin::Owned {
-                            slice_members: Some(_),
-                            ..
-                        } | BindOrigin::Owned {
-                            meta_node: Some(_),
-                            ..
-                        })
-                    )
-        )
+    any_subexpr(stage, &mut |e| match e {
+        Expr::Slice { .. } | Expr::SliceExpr { .. } => true,
+        Expr::TrackedVar(tv) => matches!(
+            tv.node,
+            Some(
+                BindOrigin::Owned {
+                    slice_members: Some(_),
+                    ..
+                } | BindOrigin::Owned {
+                    meta_node: Some(_),
+                    ..
+                }
+            )
+        ),
+        _ => false,
     })
 }
 
