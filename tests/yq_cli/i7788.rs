@@ -3,13 +3,12 @@
 //! exponential in the chain's length before any of it ran. The owned identity gate probed a call
 //! by binding a fresh copy of its body, and an operand that reads the position asked the gate
 //! again from zero unfolds; `path_context_single_native` read each call's body. Both walked the
-//! chain as a tree of 2^N calls; both now decide a definition once per walk.
+//! chain as a tree of 2^N calls; both now decide a definition once per walk, and the gate also
+//! a chain whose defs pass a parameter on.
 //!
 //! yq's lexer has no `def`, so there is no reference answer (ADR-0018 rule 5). Every row is 60
 //! defs deep and never runs the top call, so the answers are the ones an empty input gives
 //! (`map` over `[]`, `.[]` of `[]`); 21 defs took about 9 billion instructions before the fix.
-
-#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -66,6 +65,15 @@ fn doubling_chain(leaf: &str, levels: usize) -> String {
     defs
 }
 
+/// The same chain with a parameter passed down: `def g1(f): g0(f) + g0(f); ...`.
+fn doubling_chain_with_a_parameter(leaf: &str, levels: usize) -> String {
+    let mut defs = format!("def g0(f): {leaf}; ");
+    for k in 1..=levels {
+        defs.push_str(&format!("def g{k}(f): g{}(f) + g{}(f); ", k - 1, k - 1));
+    }
+    defs
+}
+
 /// The positions the chain was walked from, `G` standing for the call, over `{"a": []}`, and the
 /// answer at each. `G` never runs at any of them (no element, or an empty stream), so all the
 /// time a row takes is the walks that decide how to run it.
@@ -90,14 +98,18 @@ const POSITIONS: &[(&str, &str)] = &[
 ];
 
 fn assert_every_position(leaf: &str) {
-    let defs = doubling_chain(leaf, 60);
-    for (position, want) in POSITIONS {
-        let program = format!("{defs}{}", position.replace('G', "g60"));
-        assert_eq!(
-            run_within(&program, "{\"a\": []}", LIMIT),
-            Some(((*want).to_string(), 0)),
-            "{position} over a chain ending in `{leaf}`"
-        );
+    for (defs, call) in [
+        (doubling_chain(leaf, 60), "g60"),
+        (doubling_chain_with_a_parameter(leaf, 60), "g60(.)"),
+    ] {
+        for (position, want) in POSITIONS {
+            let program = format!("{defs}{}", position.replace('G', call));
+            assert_eq!(
+                run_within(&program, "{\"a\": []}", LIMIT),
+                Some(((*want).to_string(), 0)),
+                "{position} over a chain ending in `{leaf}`, called as `{call}`"
+            );
+        }
     }
 }
 
