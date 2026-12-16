@@ -9573,10 +9573,8 @@ pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
     if let OwnedValue::SpelledScalar(ScalarKind::Null, text) = input {
         return (S::TAG == EvalTag::Yq
             && !text.is_empty()
-            && matches!(
-                builtin,
-                Builtin::FromYaml | Builtin::FromJson | Builtin::Omit(_)
-            ))
+            // `from_json` parses as `FromYaml`; jq's `fromjson` refuses a null as it does `null`.
+            && matches!(builtin, Builtin::FromYaml | Builtin::Omit(_)))
         .then(|| Ok(input.clone()));
     }
     let OwnedValue::Array(items) = input else {
@@ -31355,9 +31353,11 @@ pub(super) fn arith_mul<S: EvalSemantics>(
         // `arith_add`'s `null`-passthrough arm) -- this arm must run
         // before the numeric arm further down collapses it.
         (left, owned_null!()) if S::NULL_MERGES_AS_EMPTY => Ok(left),
-        (owned_null!(), b @ OwnedValue::Object(_)) if S::NULL_MERGES_AS_EMPTY => Ok(
-            merge_values(OwnedValue::Object(IndexMap::new().into()), b, flags),
-        ),
+        (owned_null!(), b @ OwnedValue::Object(_)) if S::NULL_MERGES_AS_EMPTY => Ok(merge_values(
+            OwnedValue::Object(IndexMap::new().into()),
+            b,
+            flags,
+        )),
         (owned_null!(), b @ OwnedValue::Array(_)) if S::NULL_MERGES_AS_EMPTY => {
             Ok(merge_values(OwnedValue::array(), b, flags))
         }
@@ -54247,9 +54247,7 @@ fn yq_del_walk_error_at(
                 }
                 None => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
             },
-            owned_null!() if *idx < 0 => {
-                Some(EvalError::yq_negative_index_out_of_range(*idx, 0))
-            }
+            owned_null!() if *idx < 0 => Some(EvalError::yq_negative_index_out_of_range(*idx, 0)),
             owned_null!() => yq_del_walk_error_at(doc, &OwnedValue::Null, rest, None),
             _ => None,
         },
@@ -62481,11 +62479,7 @@ fn slot_was_stranded<T, E>(
     result: &Result<T, E>,
     current: &OwnedValue,
 ) -> bool {
-    created
-        && undo_enabled
-        && nothing_written
-        && result.is_ok()
-        && matches!(current, owned_null!())
+    created && undo_enabled && nothing_written && result.is_ok() && matches!(current, owned_null!())
 }
 
 /// Length of the shortest suffix of `steps` that still contains an `Iterate`,
@@ -74198,9 +74192,7 @@ fn resolve_iterate_sink<'a, S: EvalSemantics>(
         // .[4][])` on `[1,2]` gave `[1]` where yq gives `[1, null, null, []]` -- so a stored
         // `null` (`del(.a[][], .c)` over `a: [null, [1]]`, yq `[[], []]`) raises as well, a
         // recorded gap (`docs/compliance/yq/limitations.md`).
-        other if S::TAG == EvalTag::Yq && !matches!(other, owned_null!()) => {
-            ResolveFlow::Exhausted
-        }
+        other if S::TAG == EvalTag::Yq && !matches!(other, owned_null!()) => ResolveFlow::Exhausted,
         // #6892: a `null` too, for the only target of a `del()`: `del(.zz[] | select(.n == 1))`
         // over a document without `zz` leaves it as it is, as yq does (and, #6902, for a write
         // `resolve_write_target` retries).
@@ -93286,8 +93278,7 @@ fn fold_walk_refusal_is_guess<S: EvalSemantics>(
         MovedRegister::Lost => (false, &reg.value),
     };
     !trackable
-        || (!matches!(elem.value, owned_null!() | OwnedValue::Bool(_))
-            && elem.value == *register)
+        || (!matches!(elem.value, owned_null!() | OwnedValue::Bool(_)) && elem.value == *register)
 }
 
 /// Whether destructuring `value` with the literal-keyed `pattern` raises a value
@@ -108067,8 +108058,7 @@ fn fold_mentions_frozen_var(patterns: &[Pattern], parts: &[&Expr]) -> bool {
 
 /// Whether every variable marker [`fold_mentions_frozen_var`] looks at holds `null` (#4756).
 fn fold_markers_are_all_null(patterns: &[Pattern], parts: &[&Expr]) -> bool {
-    let non_null =
-        |e: &Expr| matches!(e, Expr::TrackedVar(m) if !matches!(m.value, owned_null!()));
+    let non_null = |e: &Expr| matches!(e, Expr::TrackedVar(m) if !matches!(m.value, owned_null!()));
     !parts
         .iter()
         .any(|part| crate::jq::walk::any_subexpr(part, &mut |e| non_null(e)))

@@ -355,6 +355,7 @@ fn test_jq_extension_builtins_read_a_spelled_null_as_null_2802() -> Result<()> {
         ".a as $x | null | .[$x]",
         ".a | .[.]",
         ".a as $x | {} | .[$x]",
+        ".a | [.] | .[0] | fromjson?",
     ] {
         let (spelled, spelled_code) = run_yq_stdin(filter, "a: ~\n", &["--jq-extensions"])?;
         let (canonical, code) = run_yq_stdin(filter, "a: null\n", &["--jq-extensions"])?;

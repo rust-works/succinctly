@@ -28714,9 +28714,7 @@ fn direct_arith_eval_jq<S: EvalSemantics, V: DocumentValue>(
 ) -> Option<Result<OwnedValue, EvalError>> {
     let r = resolve_direct_arith_operand_jq::<S, V>(right, cursor)?;
     let l = resolve_direct_arith_operand_jq::<S, V>(left, cursor)?;
-    if matches!(op, ArithOp::Add)
-        && (matches!(l, owned_null!()) || matches!(r, owned_null!()))
-    {
+    if matches!(op, ArithOp::Add) && (matches!(l, owned_null!()) || matches!(r, owned_null!())) {
         return None;
     }
     Some(arith_combine::<S>(op, l, r))
