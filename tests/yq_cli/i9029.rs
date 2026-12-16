@@ -138,3 +138,21 @@ fn tostring_of_a_collection_is_indented_by_the_runs_indent_9029() -> Result<()> 
     }
     Ok(())
 }
+
+/// `--debug-node-info` prints nodes four spaces deep, but the text `tostring` made of one keeps the
+/// run's own `-I`.
+#[test]
+fn tostring_under_debug_node_info_keeps_the_runs_indent_9029() -> Result<()> {
+    for (indent, value) in [(None, "k:\n      - x"), (Some("-I4"), "k:\n        - x")] {
+        let mut args = vec!["--debug-node-info"];
+        args.extend(indent);
+        let (stdout, stderr, code) =
+            run_yq_stdin_with_stderr(".a | tostring", "a:\n  k:\n    - x\n", &args)?;
+        assert_eq!((stderr.as_str(), code), ("", 0), "{indent:?}");
+        assert!(
+            stdout.contains(&format!("value: |-\n    {value}\n")),
+            "{indent:?}: {stdout:?}"
+        );
+    }
+    Ok(())
+}
