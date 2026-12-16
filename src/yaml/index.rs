@@ -1587,24 +1587,31 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             return None;
         }
         let start = self.bp_to_text_pos(bp_pos)?.min(text.len());
-        let line_start = text[..start]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |nl| nl + 1);
         // On its key's line, after `key:` and blanks, so any tag or anchor is on this line.
-        let before = text[line_start..start]
+        let before = text[..start]
             .iter()
             .rposition(|&b| b != b' ' && b != b'\t')?;
-        if text[line_start + before] != b':' {
+        if text[before] != b':' {
             return None;
         }
+        // A member of a flow mapping has its collection's punctuation on its lines: `{`, `[` and
+        // their closers are marks the scan finds, and a line holding a `,` is read whole. The
+        // scan back to the line's start stops at the first `,`, so that a flow mapping on one
+        // long line (minified JSON) is not read from its start for each member (#5429).
+        let line_start = match text[..before]
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b',')
+        {
+            Some(at) if text[at] == b',' => return None,
+            Some(nl) => nl + 1,
+            None => 0,
+        };
         let to = self
             .text_pos_by_open_idx(bp.rank1(close + 1))
             .filter(|&to| to >= start)
-            .unwrap_or(text.len());
-        // A member of a flow mapping has its collection's punctuation on its lines: `{`, `[` and
-        // their closers are marks the scan finds, and a line holding a `,` is read whole.
-        if text[line_start..to].contains(&b',') {
+            .unwrap_or(text.len())
+            .min(text.len());
+        if text[start..to].contains(&b',') {
             return None;
         }
         Some(
@@ -2075,7 +2082,7 @@ mod tests {
     fn a_scalar_is_read_over_its_own_line_5429() {
         let text: &[u8] =
             b"items:\n  - id: 0 # c\n    tags: [a, 'b']\n    v: 1.5\n    w: 2 # wc\n    \
-x: !!str 3\n    y: &a 4\n    z: ~\n    e:\n    t: True\n    f: {p: 1,\n      q: 2,\n      r: 3}\n";
+x: !!str 3\n    y: &a 4\n    z: ~\n    e:\n    t: True\n    f: {p: 1,\n      q: 2,\n      r: 3}\n    g: {p: 1, q: 5}\n";
         let index = YamlIndex::build(text).unwrap();
         let at = |needle: &[u8]| {
             let pos = text
@@ -2100,6 +2107,7 @@ x: !!str 3\n    y: &a 4\n    z: ~\n    e:\n    t: True\n    f: {p: 1,\n      q: 
             b"~",
             b"True",
             b"2,\n",
+            b"5}",
         ] {
             if let Some(bp) = at(marked) {
                 assert!(index.scalar_may_hold_presentation(text, bp), "{marked:?}");

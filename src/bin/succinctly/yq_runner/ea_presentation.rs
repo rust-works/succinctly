@@ -28,7 +28,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use succinctly::jq::document::{DocumentCursor, DocumentElements, DocumentFields, DocumentValue};
 use succinctly::jq::{presentation_src, ReindexedDoc, SrcRef};
-use succinctly::yaml::{YamlCursor, YamlIndex, YamlValue};
+use succinctly::yaml::{YamlCursor, YamlField, YamlIndex, YamlValue};
 
 use super::source_presentation;
 use super::{CommentTree, GatheredSource, OwnedValue};
@@ -114,6 +114,12 @@ pub(super) struct EaPresentation {
     /// (document, copy's sequence node id) -> each of its elements' node id -> the source
     /// element's.
     elements: RefCell<IdMap<(usize, usize), IdMap<usize, usize>>>,
+    /// The (document, copy mapping's node id) of the mappings [`Self::mapped_member`] was asked
+    /// about lately, and how many times each was, direct-mapped.
+    asked: RefCell<Slots<u32>>,
+    /// (document, copy mapping's node id) -> each of its member values' node id -> the source
+    /// member value's, for a mapping asked more than [`WALKS`] times.
+    copy_members: RefCell<IdMap<(usize, usize), IdMap<usize, usize>>>,
     // Declared last, so that it closes after everything above is dropped.
     _gate: presentation_src::Guard,
 }
@@ -214,8 +220,17 @@ pub(super) fn enter(
         .collect();
     let mut places = Vec::with_capacity(documents.len());
     let mut wanted = Vec::with_capacity(documents.len());
+    // The documents are listed in the order of their sources, so each search starts at the last
+    // document's source: one pass over the sources for the whole list.
+    let mut last = 0;
     for (_, file, document, json_sourced) in documents {
-        let source = sources.iter().position(|source| source.4 == *file);
+        let of_file = |source: &GatheredSource| source.4 == *file;
+        let source = sources
+            .get(last..)
+            .and_then(|rest| rest.iter().position(of_file))
+            .map(|at| last + at)
+            .or_else(|| sources.iter().position(of_file));
+        last = source.unwrap_or(last);
         wanted.push(
             !json_sourced && source.is_some_and(|at| indexes.get(at).is_some_and(Option::is_some)),
         );
@@ -232,6 +247,8 @@ pub(super) fn enter(
         parents: std::cell::Cell::new([None; 8]),
         last_element: std::cell::Cell::new(None),
         elements: RefCell::default(),
+        asked: RefCell::new(Box::new([None; SLOTS])),
+        copy_members: RefCell::default(),
         _gate: gate,
     })
 }
@@ -319,13 +336,7 @@ impl EaPresentation {
             Some(parent) => {
                 let source_parent = self.source_node(at, &parent, root, depth + 1, true)?;
                 if let Some(fields) = parent.value().as_object() {
-                    let (key, place, count) = copy_member(&fields, copy)?;
-                    let key = key.value();
-                    let name = key.as_str()?;
-                    match positional_member(place, count, &source_parent, &name) {
-                        Some(node) => node,
-                        None => self.member(at, &source_parent, &name)?,
-                    }
+                    self.mapped_member(at, &parent, &fields, copy, &source_parent)?
                 } else {
                     self.element(at, &parent, copy, &source_parent)?
                 }
@@ -370,6 +381,89 @@ impl EaPresentation {
             self.parents.set(parents);
         }
         Some(found.0)
+    }
+
+    /// The member of the source mapping `source` that the member value `copy` of the copy's
+    /// mapping `fields` (the node `parent`) stands for. Finding it reads every member of both
+    /// mappings ([`copy_member`], [`positional_member`]), so a mapping asked more than [`WALKS`]
+    /// times lately (`[.[]]` over a wide mapping) is listed beside its source once instead, into a
+    /// map from each copy member's node id to its source member's: a walk per handle made `ea`
+    /// quadratic in the mapping's width.
+    fn mapped_member<'a, C: DocumentCursor>(
+        &self,
+        at: usize,
+        parent: &C,
+        fields: &<C::Value as DocumentValue>::Fields,
+        copy: &C,
+        source: &Yaml<'a>,
+    ) -> Option<Yaml<'a>> {
+        let key = (at, parent.node_id());
+        if let Some(members) = self.copy_members.borrow().get(&key) {
+            return source.at_node_id(*members.get(&copy.node_id())?);
+        }
+        let asked = {
+            let mut asked = self.asked.borrow_mut();
+            let slot = &mut asked[slot_of(key)];
+            match slot {
+                Some((seen, walks)) if *seen == key => {
+                    *walks += 1;
+                    *walks
+                }
+                _ => {
+                    *slot = Some((key, 1));
+                    1
+                }
+            }
+        };
+        if asked <= WALKS {
+            let (name, place, count) = copy_member(fields, copy)?;
+            let name = name.value();
+            let name = name.as_str()?;
+            return positional_member(place, count, source, &name)
+                .or_else(|| self.member(at, source, &name));
+        }
+        let YamlValue::Mapping(source_fields) = source.value() else {
+            return None;
+        };
+        let mut copies = Vec::new();
+        let mut rest = fields.clone();
+        while let Some((name, value, next)) = rest.uncons_cursors() {
+            copies.push((name, value.node_id()));
+            rest = next;
+        }
+        let mut sources = Vec::with_capacity(copies.len());
+        let mut rest = source_fields;
+        while let Some((field, next)) = rest.uncons() {
+            sources.push(field);
+            rest = next;
+        }
+        // The copy's `k`th member is the source's when the two have as many members and its key
+        // reads the same ([`positional_member`]); any other is looked up by key.
+        let positional = sources.len() == copies.len();
+        let mut members = IdMap::default();
+        for (place, (name, id)) in copies.into_iter().enumerate() {
+            let name = name.value();
+            let Some(name) = name.as_str() else {
+                continue;
+            };
+            let found = sources
+                .get(place)
+                .filter(|field| {
+                    positional
+                        && matches!(field.key(), YamlValue::String(key)
+                            if key.as_str().ok().as_deref() == Some(&*name))
+                })
+                .map(YamlField::value_cursor)
+                .or_else(|| self.member(at, source, &name));
+            if let Some(found) = found {
+                members.insert(id, found.node_id());
+            }
+        }
+        let found = members
+            .get(&copy.node_id())
+            .and_then(|id| source.at_node_id(*id));
+        self.copy_members.borrow_mut().insert(key, members);
+        found
     }
 
     /// The value of member `name` of the source mapping `parent`, as `source_positions` finds one

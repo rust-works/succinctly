@@ -168,3 +168,24 @@ fn test_eval_all_document_heads_5429() -> Result<()> {
         ],
     )
 }
+
+/// A mapping asked for more members than `ea_presentation`'s walk limit (8) is listed beside its
+/// source once, rather than walked for each member, which was quadratic in its width: the members
+/// past the limit keep their presentation, positionally and, where a merge key makes the two
+/// mappings differ in length, by key.
+#[test]
+fn test_eval_all_wide_mapping_keeps_every_member_5429() -> Result<()> {
+    let wide: String = (0..12).map(|i| format!("k{i}: {i} # c{i}\n")).collect();
+    let want: String = (0..12).map(|i| format!("- {i} # c{i}\n")).collect();
+    check(
+        &[&format!("{wide}---\nx: [a, \"b\"] # cx\n")],
+        &[("[.[]]", &format!("{want}- [a, \"b\"] # cx\n"))],
+    )?;
+    check(
+        &["base: &b {p: 1, q: 2}\nm:\n  <<: *b\n  a: 1 # ca\n  b: \"2\"\n  c: 3 # cc\n  d: 4\n  e: 5 # ce\n  f: 6\n  g: 7\n  h: 8 # ch\n  i: 9\n"],
+        &[(
+            "[.m[]]",
+            "- 1\n- 2\n- 1 # ca\n- \"2\"\n- 3 # cc\n- 4\n- 5 # ce\n- 6\n- 7\n- 8 # ch\n- 9\n",
+        )],
+    )
+}

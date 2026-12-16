@@ -1350,10 +1350,6 @@ impl<'a, W: AsRef<[u64]>> JsonCursor<'a, W> {
         })
     }
 
-    /// Navigate to the parent.
-    ///
-    /// Returns `None` if this is the root.
-    #[inline]
     /// This node's depth as the balanced-parentheses excess at its open (the root's is 1): a
     /// node is a child of the node whose span holds it and whose excess is one less. Two rank
     /// lookups, where finding the parent from the child (`enclose`) searches backward; a caller
@@ -1363,6 +1359,10 @@ impl<'a, W: AsRef<[u64]>> JsonCursor<'a, W> {
         self.index.bp().excess(self.bp_pos)
     }
 
+    /// Navigate to the parent.
+    ///
+    /// Returns `None` if this is the root.
+    #[inline]
     pub fn parent(&self) -> Option<Self> {
         let new_pos = self.index.bp().parent(self.bp_pos)?;
         Some(JsonCursor {
