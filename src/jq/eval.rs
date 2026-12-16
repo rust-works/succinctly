@@ -10640,6 +10640,13 @@ pub(crate) struct BinaryFanoutRules {
     /// `compareOperator` does not clone its context read-only, and
     /// `(.zzz | key) == "zzz"` is `true` there, not `false` (v4.53.3).
     pub(crate) read_only: bool,
+    /// `true` for a yq-mode **arithmetic** operator under the open presentation gate (ADR-0030 P2,
+    /// #5429): a result that is exactly its left scalar operand's value (kind and spelling
+    /// alike, `$v + 0`, `$s + ""`) is handed on as that operand's document node, so a builder
+    /// stamps it and the printer gives it the node's tag, comment, anchor and quoting, as yq's
+    /// result (a copy of the left node) has them. `false` everywhere else, so jq mode and
+    /// `-o=json` never see it; only the generic evaluator's fanout reads it.
+    pub(crate) keeps_left_node: bool,
 }
 
 impl BinaryFanoutRules {
@@ -10663,6 +10670,7 @@ pub(crate) fn binary_fanout_rules<S: EvalSemantics>(op: EmptyOperandOp) -> Binar
         left_major: S::BINARY_FANOUT_IS_LEFT_MAJOR,
         read_only: S::READ_ONLY_ABSENT_KEY_IS_EMPTY
             && matches!(op, EmptyOperandOp::Arith(_) | EmptyOperandOp::Boolean),
+        keeps_left_node: false,
     }
 }
 

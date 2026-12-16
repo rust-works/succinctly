@@ -25,6 +25,32 @@
 //! **Internal and unstable**, as [`NodeSource`](super::NodeSource) is.
 
 use super::value::SrcRef;
+use super::{OwnedValue, ScalarKind};
+
+/// Whether two scalars are the same value spelled the same way: `1` is not `1.0`, `"5"` is not
+/// `5`, `~` is not `null`. Stricter than jq's `==`, so that no value takes a node's presentation
+/// for a value the node does not print as (ADR-0030 P2 point 6). A collection is never a scalar.
+///
+/// The one definition of the check: the printer's backstop on a handle and an arithmetic stage
+/// that hands on its left operand's node both ask it.
+pub fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
+    match (a, b) {
+        (OwnedValue::Null, OwnedValue::Null) => true,
+        // ADR-0028: a route that rebuilds the value (the reindex bridge) answers a plain null
+        // for a spelled one, and the node's own presentation still spells it.
+        (OwnedValue::Null, OwnedValue::SpelledScalar(ScalarKind::Null, _))
+        | (OwnedValue::SpelledScalar(ScalarKind::Null, _), OwnedValue::Null) => true,
+        (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
+        (OwnedValue::Int(x), OwnedValue::Int(y)) => x == y,
+        (OwnedValue::Float(x), OwnedValue::Float(y)) => x.to_bits() == y.to_bits(),
+        (OwnedValue::NumberLiteral(_, x), OwnedValue::NumberLiteral(_, y)) => **x == **y,
+        (OwnedValue::SpelledScalar(xk, x), OwnedValue::SpelledScalar(yk, y)) => {
+            xk == yk && **x == **y
+        }
+        (OwnedValue::String(x), OwnedValue::String(y)) => **x == **y,
+        _ => false,
+    }
+}
 
 /// Whether `text` may spell presentation that a copied node carries and its value does not.
 ///

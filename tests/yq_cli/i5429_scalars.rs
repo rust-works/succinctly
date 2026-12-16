@@ -1,0 +1,170 @@
+//! #5429, ADR-0030 P2 (scalars, decisions 5, 7 and 10): an arithmetic result is a copy of its left
+//! operand's node in yq, so it prints with that node's comment, anchor, tag and quoting. A bound
+//! scalar (`.n as $v | [$v + 0]`) lost all of it, and a result read straight from two nodes
+//! (`[.n + .f]`) took the *right* operand's instead. Every output is captured from yq v4.53.3, and
+//! every YAML output is read back.
+
+use anyhow::Result;
+
+use crate::run_yq_stdin;
+
+/// Run every `(filter, want)` row over `input`, and read each YAML output back.
+fn check(input: &str, rows: &[(&str, &str)]) -> Result<()> {
+    for (filter, want) in rows {
+        let (stdout, code) = run_yq_stdin(filter, input, &[])?;
+        assert_eq!((stdout.as_str(), code), (*want, 0), "`{filter}`");
+        let (_, code) = run_yq_stdin(".", &stdout, &["-o", "json"])?;
+        assert_eq!(code, 0, "`{filter}`'s output reads back");
+    }
+    Ok(())
+}
+
+const DOC: &str = "n: 5 # n\na: &x !!str hi # c\ns: 'q' # s\nt: \"dq\"\nf: 1.5 # f\n";
+
+#[test]
+fn test_arithmetic_on_a_bound_scalar_keeps_its_node_5429() -> Result<()> {
+    check(
+        DOC,
+        &[
+            // ADR-0030 P2 point 7's capture table, through a binding.
+            (".n as $v | [$v + 0]", "- 5 # n\n"),
+            (".n as $v | [$v * 1]", "- 5 # n\n"),
+            (".n as $v | [$v - 0]", "- 5 # n\n"),
+            (".a as $v | [$v + \"\"]", "- &x !!str hi # c\n"),
+            (".s as $v | [$v + \"\"]", "- 'q' # s\n"),
+            (".n as $v | [($v + 0) | .]", "- 5 # n\n"),
+            (".n as $v | [$v + 0, $v]", "- 5 # n\n- 5 # n\n"),
+            (".n as $v | [$v, $v + 0]", "- 5 # n\n- 5 # n\n"),
+            (".n as $v | [$v + (0, 0)]", "- 5 # n\n- 5 # n\n"),
+            (".n as $v | [[$v + 0]]", "- - 5 # n\n"),
+            (".n as $v | [$v + 0] + [1]", "- 5 # n\n- 1\n"),
+            (".n as $v | [$v + 0 | select(true)]", "- 5 # n\n"),
+            (".n as $v | [($v + 0) as $w | $w]", "- 5 # n\n"),
+            // An absent right operand leaves the left one as it is.
+            (".n as $v | [$v + .zz]", "- 5 # n\n"),
+            // A stage that reads the result's node still answers for the left operand.
+            (".n as $v | [$v + 0 | key]", "- n\n"),
+            // Not printed as a sequence: no presentation either way.
+            (".n as $v | $v + 0", "5\n"),
+        ],
+    )
+}
+
+#[test]
+fn test_arithmetic_on_a_bound_spelled_scalar_keeps_its_spelling_5429() -> Result<()> {
+    check(
+        "q: 'x'\nh: 0x1F\ne: 1e3\no: 0o17\nz: ~\n",
+        &[
+            (".q as $v | [$v + \"\"]", "- 'x'\n"),
+            (".h as $v | [$v + 0]", "- 0x1F\n"),
+            (".o as $v | [$v + 0]", "- 0o17\n"),
+            (".e as $v | [$v + 0]", "- !!float 1000\n"),
+            (".z as $v | [$v + 0]", "- 0\n"),
+        ],
+    )?;
+    // A node spelled other than its value prints is handed on only when the value keeps the
+    // spelling (`0x1F`, `!!float 3`): `~ + null` is `null` in yq, not `~`.
+    check(
+        "z: ~ # z\nm: Null\nh: 0x1F # h\nb: !!float 3 # b\n",
+        &[
+            (".z as $v | [$v + null]", "- null\n"),
+            (".m as $v | [$v + null]", "- null\n"),
+            (".h as $v | [$v + 0]", "- 0x1F # h\n"),
+            (".b as $v | [$v + 0]", "- !!float 3 # b\n"),
+        ],
+    )
+}
+
+#[test]
+fn test_two_node_arithmetic_keeps_the_left_operands_presentation_5429() -> Result<()> {
+    // Before: the right operand's comment and quoting, or both operands' marks mixed
+    // (`[.a + .s]` printed `&x !!str 'hiq' # s`).
+    check(
+        DOC,
+        &[
+            ("[.n + .f]", "- 6.5 # n\n"),
+            ("[.f + .n]", "- 6.5 # f\n"),
+            ("[.n * .f]", "- 7.5 # n\n"),
+            ("[0 + .n]", "- 5\n"),
+            ("[1 * .n]", "- 5\n"),
+            ("[.s + .a]", "- 'qhi' # s\n"),
+            ("[.a + .s]", "- &x !!str hiq # c\n"),
+            ("[.t + .s]", "- \"dqq\"\n"),
+            ("[\"\" + .s]", "- q\n"),
+            ("{\"k\": .n + .f}", "k: 6.5 # n\n"),
+            ("{\"k\": 0 + .n}", "k: 5\n"),
+            // Unchanged rows: `null + x` is `x`, and a single node operand keeps its own.
+            ("[null + .n]", "- 5 # n\n"),
+            ("[.n + 1]", "- 6 # n\n"),
+            ("[.a + \"!\"]", "- &x !!str hi! # c\n"),
+        ],
+    )?;
+    check(
+        "n: 5 # n\nf: 1.5 # f\ng: 2\n",
+        &[
+            // The merge flags change nothing for two scalars.
+            ("[.n *n .f]", "- 7.5 # n\n"),
+            ("[.n *? .f]", "- 7.5 # n\n"),
+            ("[.n *+ .f]", "- 7.5 # n\n"),
+            ("[.n *d .f]", "- 7.5 # n\n"),
+            ("[.n + .g + .f]", "- 8.5 # n\n"),
+            ("[.g + .n + .f]", "- 8.5\n"),
+            ("[.g + .f]", "- 3.5\n"),
+        ],
+    )
+}
+
+#[test]
+fn test_arithmetic_keeps_an_anchor_once_per_result_5429() -> Result<()> {
+    // yq prints a duplicate `&x` and reads it back (ADR-0030 P2 point 8); an alias whose anchor
+    // is not printed before it is printed as its value (the anchor soundness rule, as `[.b]`).
+    check(
+        "a: &x 5 # c\nb: *x\ns: &q 'hi' # sq\n",
+        &[
+            (".a as $v | [$v + 0, $v + 0]", "- &x 5 # c\n- &x 5 # c\n"),
+            (
+                ".s as $v | [$v + \"\", $v]",
+                "- &q 'hi' # sq\n- &q 'hi' # sq\n",
+            ),
+            ("[.a + 0, .b + 0]", "- &x 5 # c\n- *x\n"),
+            (".b as $v | [$v + 0]", "- 5\n"),
+        ],
+    )
+}
+
+#[test]
+fn test_value_changing_arithmetic_on_a_bound_scalar_stays_plain_5429() -> Result<()> {
+    // ADR-0030 P2 point 10, recorded in the limitations page: yq keeps the left node's
+    // presentation on a changed value too (`- 6 # n`, `- 1.5 # f` for a float literal it
+    // respells); a bound operand's result keeps none.
+    check(
+        "n: 5 # n\nf: 1.50 # f\n",
+        &[
+            (".n as $v | [$v + 1]", "- 6\n"),
+            (".f as $v | [$v + 0]", "- 1.5\n"),
+        ],
+    )?;
+    // The same for a value whose node spells it another way (yq: `- !!int 0 # k`, `- 5 # p`).
+    check(
+        "k: !!int -0 # k\np: +5 # p\n",
+        &[
+            (".k as $v | [$v - 0]", "- 0\n"),
+            (".p as $v | [$v + 0]", "- 5\n"),
+        ],
+    )?;
+    // A collection carries its own handle, which arithmetic does not hand on (yq: `- {a: 1} # m`).
+    check("m: {a: 1} # m\n", &[(".m as $v | [$v + {}]", "- a: 1\n")])
+}
+
+#[test]
+fn test_arithmetic_json_output_is_unchanged_5429() -> Result<()> {
+    for (filter, want) in [
+        (".n as $v | [$v + 0]", "[5]\n"),
+        (".a as $v | [$v + \"\"]", "[\"hi\"]\n"),
+        ("[.n + .f]", "[6.5]\n"),
+    ] {
+        let (stdout, code) = run_yq_stdin(filter, DOC, &["-o", "json", "-I0"])?;
+        assert_eq!((stdout.as_str(), code), (want, 0), "`{filter}`");
+    }
+    Ok(())
+}

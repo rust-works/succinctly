@@ -28719,6 +28719,12 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
             return flow;
         }
     }
+    let mut rules = binary_fanout_rules::<S>(EmptyOperandOp::Arith(op));
+    // ADR-0030 P2 (#5429): under the presentation gate a result equal to its left scalar operand
+    // is handed on as that node, so it prints with the node's presentation, as yq's does.
+    if S::TAG == EvalTag::Yq {
+        rules.keeps_left_node = crate::jq::presentation_src::is_open();
+    }
     binary_fanout_each_generic::<V, S>(
         |operand, operand_sink| {
             eval_each_generic::<S, V>(operand, value.clone(), false, cursor, operand_sink)
@@ -28726,7 +28732,7 @@ fn eval_arithmetic_each_generic<S: EvalSemantics, V: DocumentValue>(
         left,
         right,
         optional,
-        binary_fanout_rules::<S>(EmptyOperandOp::Arith(op)),
+        rules,
         |outer_val, inner_val, outer_is_left| {
             #[cfg(feature = "std")]
             if S::TAG == EvalTag::Yq {
@@ -41923,6 +41929,13 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             node_origin::OriginSnapshot::capture_with_root(S::TAG == EvalTag::Yq, left_is_root);
         let result_detached = left_snap.is_detached() || (is_comparison && left_is_root);
         let result_at_root = result_detached || left_is_root;
+        // ADR-0030 P2 (#5429): the left operand's scalar node, which a result equal to it is
+        // handed on as (see [`BinaryFanoutRules::keeps_left_node`]). Compiled out of jq mode.
+        let left_node = if S::TAG == EvalTag::Yq && rules.keeps_left_node && rules.left_major {
+            scalar_node_of(&outer_item)
+        } else {
+            None
+        };
         let outer_val = match generic_item_into_owned::<_, S>(outer_item) {
             Ok(v) => v,
             Err(control) => return abort.stop_with_downstream(Flow::Escaped(control)),
@@ -41939,7 +41952,7 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             match combine(&outer_val, inner_val, rules.left_major) {
                 Ok(v) => {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    sink.push(GenericItem::Owned(v))
+                    sink.push(result_keeping_left_node(left_node, &outer_val, v))
                 }
                 // Reached by `Expr::Arithmetic` (`arith_combine` fails on
                 // `"a" + 1`, `1 / 0`, and friends) and, in yq mode, by
@@ -41994,7 +42007,8 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
             if let Some(op) = rules.empty {
                 if let Some(v) = yq_empty_operand_output(op, Some(&outer_val)) {
                     let _left = left_snap.enter_with(result_detached, result_at_root);
-                    if matches!(sink.push(GenericItem::Owned(v)), Demand::Stop) {
+                    let item = result_keeping_left_node(left_node, &outer_val, v);
+                    if matches!(sink.push(item), Demand::Stop) {
                         return abort.stop_with_downstream(Flow::Stopped { pending: None });
                     }
                 }
@@ -42036,6 +42050,64 @@ fn binary_fanout_each_generic_with<V: DocumentValue, S: EvalSemantics>(
         return empty_outer_operand_pass_generic::<V, S>(&each_operand, inner_expr, op, sink);
     }
     abort.unwrap_or(outer)
+}
+
+/// The scalar document node `item` stands on, for [`BinaryFanoutRules::keeps_left_node`]; `None`
+/// for a collection (which carries its own handle, ADR-0030 P2 point 5) and for a computed value.
+///
+/// Nor is a node that can hold no presentation: one of a document with none anywhere
+/// ([`DocumentCursor::document_may_hold_presentation`], read once per document and kept on its
+/// index), or one whose own lines hold none ([`DocumentCursor::may_hold_presentation`], the test
+/// a builder's stamp makes, so a node that fails it would print plain anyway). It has nothing to
+/// print, and an owned result is cheaper to collect and print than a node (`[.[] | .n + 0]` over
+/// plain YAML, or YAML with only a header comment).
+#[inline]
+fn scalar_node_of<V: DocumentValue>(item: &GenericItem<V>) -> Option<V::Cursor> {
+    match item {
+        GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _)
+            if !c.is_container()
+                && c.document_may_hold_presentation()
+                && c.may_hold_presentation() =>
+        {
+            Some(*c)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the scalar node `node`, which decodes to `value`, prints as `value` does, so that a
+/// result equal to `value` may be handed on as the node: a value that carries its own spelling (a
+/// string, whose quoting is presentation, a number literal, a spelled scalar), or a node spelled
+/// the way its value prints. `~` is null and `!!int -0` is `0`, but each prints as written, where
+/// yq's `~ + null` and `.a - 0` print `null` and `0`.
+fn node_prints_as<C: DocumentCursor>(node: &C, value: &OwnedValue) -> bool {
+    matches!(
+        value,
+        OwnedValue::String(_) | OwnedValue::NumberLiteral(..) | OwnedValue::SpelledScalar(..)
+    ) || source_spelling(node, &node.value(), value).is_none()
+}
+
+/// An arithmetic result `value` whose left operand was `left_val`, read from the scalar node
+/// `left` when there is one: that node itself when the result is exactly its value, kind and
+/// spelling alike (`$v + 0`, `$s + ""`, `$v * 1`), and the node prints as that value
+/// ([`node_prints_as`]), as yq's result is a copy of the left node; the
+/// owned value otherwise. A result the operator changed keeps no node (ADR-0030 P2 point 10), so
+/// no node lends its presentation to a value it does not hold.
+#[inline]
+fn result_keeping_left_node<V: DocumentValue>(
+    left: Option<V::Cursor>,
+    left_val: &OwnedValue,
+    value: OwnedValue,
+) -> GenericItem<V> {
+    match left {
+        Some(node)
+            if crate::jq::presentation_src::same_scalar(&value, left_val)
+                && node_prints_as(&node, left_val) =>
+        {
+            GenericItem::OneCursor(node)
+        }
+        _ => GenericItem::Owned(value),
+    }
 }
 
 /// The generic evaluator's twin of `eval::settled_operand_strategy`: every

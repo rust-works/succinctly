@@ -17,6 +17,7 @@
 use super::reshape_presentation;
 use super::{CommentTree, IndexMap, NodeMeta, OwnedValue};
 use succinctly::jq::document::DocumentCursor;
+pub(super) use succinctly::jq::presentation_src::same_scalar;
 use succinctly::jq::{presentation_src, SrcRef, MAX_VALUE_TREE_DEPTH};
 
 /// The presentation tree of `value`, a result of the evaluation the gate of `root`'s document was
@@ -156,30 +157,6 @@ pub(super) fn node_tree_where<C: DocumentCursor>(
         (x, y) => scalar_holds(x, y),
     };
     holds.then_some(tree)
-}
-
-/// Whether two scalars are the same value spelled the same way: `1` is not `1.0`, `"5"` is not
-/// `5`, `~` is not `null`. Stricter than jq's `==`, so that no element takes a node's presentation
-/// for a value the node does not print as. A collection is never a scalar.
-pub(super) fn same_scalar(a: &OwnedValue, b: &OwnedValue) -> bool {
-    match (a, b) {
-        (OwnedValue::Null, OwnedValue::Null) => true,
-        // ADR-0028: a route that rebuilds the value (the reindex bridge) answers a plain null
-        // for a spelled one, and the node's own presentation still spells it.
-        (OwnedValue::Null, OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _))
-        | (OwnedValue::SpelledScalar(succinctly::jq::ScalarKind::Null, _), OwnedValue::Null) => {
-            true
-        }
-        (OwnedValue::Bool(x), OwnedValue::Bool(y)) => x == y,
-        (OwnedValue::Int(x), OwnedValue::Int(y)) => x == y,
-        (OwnedValue::Float(x), OwnedValue::Float(y)) => x.to_bits() == y.to_bits(),
-        (OwnedValue::NumberLiteral(_, x), OwnedValue::NumberLiteral(_, y)) => **x == **y,
-        (OwnedValue::SpelledScalar(xk, x), OwnedValue::SpelledScalar(yk, y)) => {
-            xk == yk && **x == **y
-        }
-        (OwnedValue::String(x), OwnedValue::String(y)) => **x == **y,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
