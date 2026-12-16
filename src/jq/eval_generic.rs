@@ -8314,6 +8314,16 @@ fn eval_on_owned_over<S: EvalSemantics, V: DocumentValue>(
         return GenericResult::Owned(tostring_owned::<S>(owned));
     }
 
+    // ADR-0028: the round trip below drops a spelled null's text, which these keep.
+    if let Some(answer) = crate::jq::eval::yq_spelled_elements_builtin::<S>(strip_parens(expr), &owned)
+    {
+        return match answer {
+            Ok(value) => GenericResult::Owned(value),
+            Err(_) if optional => GenericResult::None,
+            Err(error) => GenericResult::Error(error),
+        };
+    }
+
     // `tojson` in jq mode formats any owned value directly without serializing
     // and reindexing it (including strings, booleans, and null; yq mode's
     // `tojson` is `to_json` with its own indentation and refusal rules, #6158).

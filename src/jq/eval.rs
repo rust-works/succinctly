@@ -950,12 +950,8 @@ pub(crate) fn yq_scalar_text<S: EvalSemantics>(value: &OwnedValue) -> Option<Cow
         OwnedValue::Null => Cow::Borrowed("null"),
         OwnedValue::Bool(true) => Cow::Borrowed("true"),
         OwnedValue::Bool(false) => Cow::Borrowed("false"),
-        // ADR-0028 P1: nothing builds one yet; it reads as what it resolved to.
-        OwnedValue::SpelledScalar(kind, _) => Cow::Borrowed(match kind {
-            ScalarKind::Null => "null",
-            ScalarKind::True => "true",
-            ScalarKind::False => "false",
-        }),
+        // ADR-0028: the node's own text, which is what yq reads off it.
+        OwnedValue::SpelledScalar(_, text) => Cow::Borrowed(text),
         OwnedValue::Int(_) | OwnedValue::Float(_) | OwnedValue::NumberLiteral(..) => {
             Cow::Owned(numeric_display_string::<S>(value))
         }
@@ -9552,6 +9548,37 @@ pub(crate) fn yq_dedup_key<S: EvalSemantics>(value: Option<&OwnedValue>, groupin
             }
         }
     }
+}
+
+/// yq mode only (ADR-0028, #2802): `unique`, `min` and `max` of an owned array holding a
+/// spelled null, answered from the values. The reindex bridge writes a null as `null`, which
+/// would drop the text these keep. `None` for every other input, which takes the bridge.
+pub(crate) fn yq_spelled_elements_builtin<S: EvalSemantics>(
+    expr: &Expr,
+    input: &OwnedValue,
+) -> Option<Result<OwnedValue, EvalError>> {
+    let (Expr::Builtin(builtin), OwnedValue::Array(items)) = (expr, input) else {
+        return None;
+    };
+    if S::TAG != EvalTag::Yq
+        || !matches!(builtin, Builtin::Unique | Builtin::Min | Builtin::Max)
+        || !items
+            .iter()
+            .any(|item| matches!(item, OwnedValue::SpelledScalar(..)))
+    {
+        return None;
+    }
+    let mut items: Vec<OwnedValue> = items.iter().cloned().collect();
+    if matches!(builtin, Builtin::Unique) {
+        let keyed = items
+            .into_iter()
+            .map(|item| (yq_dedup_key::<S>(Some(&item), false), item));
+        return Some(Ok(OwnedValue::array_from(yq_first_of_each_key(keyed))));
+    }
+    Some(
+        yq_extremum_index(&items, matches!(builtin, Builtin::Max))
+            .map(|at| items.swap_remove(at)),
+    )
 }
 
 /// yq mode only (#2799): keep the first element of each distinct key, in input order -- yq's
@@ -31958,8 +31985,14 @@ pub(crate) fn apply_compare_op<S: EvalSemantics>(
     left: &OwnedValue,
     right: &OwnedValue,
 ) -> bool {
-    // ADR-0028: yq compares a spelled null as a null.
-    let (left, right) = (left.canonical(), right.canonical());
+    // ADR-0028: a spelled null orders as a null. Equality keeps the text: yq tests a null left
+    // operand by kind and any other by the right operand's text (`yq_scalar_text_eq`).
+    let ordering = !matches!(op, CompareOp::Eq | CompareOp::Ne);
+    let (left, right) = if ordering {
+        (left.canonical(), right.canonical())
+    } else {
+        (Cow::Borrowed(left), Cow::Borrowed(right))
+    };
     let (left, right): (&OwnedValue, &OwnedValue) = (&left, &right);
     // #2483: yq mode only -- see `yq_null_ordering_is_false`.
     if let Some(result) = yq_null_ordering_is_false::<S>(op, left, right) {
