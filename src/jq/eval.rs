@@ -108273,7 +108273,11 @@ pub(crate) fn substitute_bound_var_from_with_yq_slot_and_doc<S: EvalSemantics>(
     let yq_origin = YqVarOrigin::capture_for::<S>();
     // #9022: a construction is no node of the document, which its unplaced node does not say.
     let yq_bind_slot = yq_bind_slot.or_else(|| {
-        (S::TAG == EvalTag::Yq && is_construction(bind_expr)).then_some(YqBindSlot::Built)
+        // A scalar from such a source stays the literal it is.
+        (S::TAG == EvalTag::Yq
+            && matches!(bound, OwnedValue::Array(_) | OwnedValue::Object(_))
+            && is_construction(bind_expr))
+        .then_some(YqBindSlot::Built)
     });
     substitute_bound_var_at(
         bind_expr,

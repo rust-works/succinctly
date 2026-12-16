@@ -44,7 +44,7 @@ const ROWS: &[(&str, &str)] = &[
     ),
     // A variable bound to the alias node itself still links.
     (
-        r#".c2 as $x | .c = $x | .c.d = 9"#,
+        ".c2 as $x | .c = $x | .c.d = 9",
         r#"{"b":{"d":9,"e":2},"c":{"d":9,"e":2},"c2":{"d":9,"e":2},"x":7}"#,
     ),
 ];
@@ -70,8 +70,8 @@ const DEL_ROWS: &[(&str, &str)] = &[
         r#"{"k":1} as $v | del(.a, (.e[] | $v))"#,
         r#"{"a":1,"e":[1],"z":2}"#,
     ),
-    (r#"[1] as $v | del($v, .a)"#, r#"{"e":[1],"z":2}"#),
-    (r#"[1] as $v | del(.a, $v, .z)"#, r#"{"a":1,"e":[1]}"#),
+    ("[1] as $v | del($v, .a)", r#"{"e":[1],"z":2}"#),
+    ("[1] as $v | del(.a, $v, .z)", r#"{"a":1,"e":[1]}"#),
     (
         r#"{"k":1} as $v | $v as $w | del($w, .a)"#,
         r#"{"e":[1],"z":2}"#,
