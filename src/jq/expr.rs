@@ -339,6 +339,38 @@ impl Tracked {
 /// can is this `'static` description of the node, re-resolved to a live
 /// cursor at the point of use (`DocumentCursor::at_node_id`) and applied
 /// only to a cursor of the same document (`DocumentCursor::document_token`).
+/// `'static` description of a single slot in a yq slice, collected sequence, or `to_entries` array
+/// bound to an `as` variable (#8488), rehydrated against a cursor of the same document at point of
+/// use.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindSliceSlot {
+    /// A live document node cursor (`node_id`, `document_token`).
+    Node { node: usize, document: usize },
+    /// A nested slice or collected sequence (e.g. an element of `[.a[1:], .a[2:]]`).
+    Nested(Box<BindSliceMembers>),
+    /// A computed/owned element with no live document node.
+    None,
+}
+
+/// `'static` description of the element nodes held by a yq slice, collected sequence, or
+/// `to_entries` array bound to an `as` variable (#8488).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindSliceMembers {
+    /// Contiguous range `[start..start + len)` of the document sequence at `seq_node`.
+    Range {
+        seq_node: usize,
+        document: usize,
+        start: usize,
+        len: usize,
+    },
+    /// Explicit per-slot nodes or nested slices (`[.a[1], .a[2]]`, `[.a[1:], .a[2:]]`).
+    Items(Vec<BindSliceSlot>),
+    /// `to_entries` over an inner slice or document sequence.
+    ToEntries(Box<BindSliceMembers>),
+    /// One `{"key": k, "value": v}` entry whose `.value` is `slot`.
+    Entry(BindSliceSlot),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindOrigin {
     /// A document node: its `DocumentCursor::node_id` and the
@@ -385,6 +417,13 @@ pub enum BindOrigin {
         /// carried across yq `as` bindings so `$v | line`/`style`/`anchor`/
         /// comments answer from the bound node as yq does.
         meta: u8,
+        /// In yq mode, the slice/collected-sequence/`to_entries` element descriptors carried by
+        /// this owned container (`.a[1:] as $s`, #8488). `None` in jq mode and for ordinary owned
+        /// values.
+        slice_members: Option<Box<BindSliceMembers>>,
+        /// In yq mode, when an owned value stands at a slice member's unmodified live document
+        /// node (e.g. `.a[1:] | .[] | . as $x`), that node's `(node_id, document_token)` (#8488).
+        meta_node: Option<(usize, usize)>,
     },
 }
 

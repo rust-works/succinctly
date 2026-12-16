@@ -221,10 +221,54 @@ fn streams(expr: &Expr, yq: bool) -> bool {
 /// answers `null` or raises: the slice of an alias, a scalar or `null`, an index before the slice.
 /// A slice that is the whole query is [`is_slice_of_nodes`]'s; inside a pipe before any other
 /// stage it stays on the DOM path.
+fn unwrap_paren_ref(mut expr: &Expr) -> &Expr {
+    while let Expr::Paren(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Whether `expr` is a yq slice stage (single slice, parenthesised slice, or chained slice
+/// `.a[1:][1:]`) whose element cursor is preserved when followed by an element read (#8488).
+fn is_yq_slice_stage(expr: &Expr) -> bool {
+    let expr = unwrap_paren_ref(expr);
+    if slice_iterate_fuses(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Pipe(stages) => {
+            !stages.is_empty()
+                && stages.iter().all(|s| {
+                    let s = unwrap_paren_ref(s);
+                    matches!(s, Expr::Slice { .. } | Expr::SliceExpr { .. })
+                        || is_navigation(s)
+                        || slice_iterate_fuses(s)
+                })
+                && stages.last().is_some_and(|s| {
+                    matches!(
+                        unwrap_paren_ref(s),
+                        Expr::Slice { .. } | Expr::SliceExpr { .. }
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 fn pipe_streams_each_stage(exprs: &[Expr], yq: bool) -> bool {
     exprs.iter().enumerate().all(|(i, stage)| {
         streams(stage, yq)
-            || (yq && exprs.get(i + 1).is_some_and(reads_one_element) && slice_iterate_fuses(stage))
+            || (yq
+                && is_yq_slice_stage(stage)
+                && exprs[i + 1..]
+                    .iter()
+                    .find(|next| {
+                        !matches!(
+                            unwrap_paren_ref(next),
+                            Expr::Slice { .. } | Expr::SliceExpr { .. }
+                        )
+                    })
+                    .is_some_and(reads_one_element))
     })
 }
 
