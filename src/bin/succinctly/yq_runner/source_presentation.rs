@@ -44,8 +44,9 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
                 .source()
                 .and_then(|src| src.elems.as_deref())
                 .filter(|entries| entries.len() == map.len());
-            let mut trees = IndexMap::with_capacity(map.len());
-            let mut any = false;
+            // Allocated at the first entry with a tree, so that a mapping with none (a copy, or
+            // a construction over plain nodes) costs the walk only.
+            let mut trees: Option<IndexMap<String, CommentTree>> = None;
             for (at, (key, item)) in map.iter().enumerate() {
                 let tree = entries
                     .and_then(|entries| entries[at])
@@ -55,10 +56,19 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
                         tree
                     })
                     .or_else(|| tree_at(item, root, depth + 1));
-                any |= tree.is_some();
-                trees.insert(key.to_string(), tree.unwrap_or_else(CommentTree::empty));
+                if let Some(trees) = trees.as_mut() {
+                    trees.insert(key.to_string(), tree.unwrap_or_else(CommentTree::empty));
+                } else if let Some(tree) = tree {
+                    let mut first = IndexMap::with_capacity(map.len());
+                    for (key, _) in map.iter().take(at) {
+                        first.insert(key.to_string(), CommentTree::empty());
+                    }
+                    first.insert(key.to_string(), tree);
+                    trees = Some(first);
+                }
             }
-            return any.then(|| CommentTree::object(NodeMeta::empty(), trees, IndexMap::new()));
+            return trees
+                .map(|trees| CommentTree::object(NodeMeta::empty(), trees, IndexMap::new()));
         }
         _ => return None,
     };
@@ -66,17 +76,23 @@ fn tree_at<C: DocumentCursor>(value: &OwnedValue, root: &C, depth: usize) -> Opt
         .source()
         .and_then(|src| src.elems.as_deref())
         .filter(|elems| elems.len() == arr.len());
-    let mut trees = Vec::with_capacity(arr.len());
-    let mut any = false;
+    // Allocated at the first element with a tree, as for a mapping above.
+    let mut trees: Option<Vec<CommentTree>> = None;
     for (at, item) in arr.iter().enumerate() {
         let tree = elems
             .and_then(|elems| elems[at])
             .and_then(|src| node_tree(src, item, root))
             .or_else(|| tree_at(item, root, depth + 1));
-        any |= tree.is_some();
-        trees.push(tree.unwrap_or_else(CommentTree::empty));
+        if let Some(trees) = trees.as_mut() {
+            trees.push(tree.unwrap_or_else(CommentTree::empty));
+        } else if let Some(tree) = tree {
+            let mut first = Vec::with_capacity(arr.len());
+            first.resize_with(at, CommentTree::empty);
+            first.push(tree);
+            trees = Some(first);
+        }
     }
-    any.then(|| CommentTree::array(NodeMeta::empty(), trees))
+    trees.map(|trees| CommentTree::array(NodeMeta::empty(), trees))
 }
 
 /// The presentation tree of the node `src` names, when that node still holds `item`.

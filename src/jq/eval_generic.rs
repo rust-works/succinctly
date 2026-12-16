@@ -7096,6 +7096,10 @@ pub(crate) fn concat_with_elem_sources(
 /// Every push and pop of the accumulator is matched by one here, so the two stay the same length
 /// (the `sole` leaf takes both).
 pub(crate) struct EntryStamps<const ON: bool> {
+    /// How many entries the accumulator holds.
+    len: usize,
+    /// Their stamps, one for one, kept only once some entry names a node: a construction none of
+    /// whose entries does allocates nothing.
     refs: Vec<Option<SrcRef>>,
 }
 
@@ -7114,7 +7118,10 @@ fn entry_stamps_wanted<S: EvalSemantics, C: DocumentCursor>(cursor: Option<&C>) 
 impl<const ON: bool> EntryStamps<ON> {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { refs: Vec::new() }
+        Self {
+            len: 0,
+            refs: Vec::new(),
+        }
     }
 
     /// The stamp of the next entry, whose value is the node `cursor` stands on, or computed
@@ -7129,7 +7136,7 @@ impl<const ON: bool> EntryStamps<ON> {
     #[cold]
     #[inline(never)]
     fn push_cold<C: DocumentCursor>(&mut self, cursor: Option<&C>) {
-        self.refs.push(cursor.and_then(stamp_entry_cursor));
+        self.push_src(cursor.and_then(stamp_entry_cursor));
     }
 
     /// The stamp of a pending value item, taken before the item is converted: `None` with the
@@ -7169,7 +7176,13 @@ impl<const ON: bool> EntryStamps<ON> {
     #[inline]
     fn push_src(&mut self, src: Option<SrcRef>) {
         if ON {
-            self.refs.push(src);
+            if src.is_some() && self.refs.is_empty() {
+                self.refs.extend(core::iter::repeat(None).take(self.len));
+            }
+            if !self.refs.is_empty() || src.is_some() {
+                self.refs.push(src);
+            }
+            self.len += 1;
         }
     }
 
@@ -7177,6 +7190,7 @@ impl<const ON: bool> EntryStamps<ON> {
     fn pop(&mut self) {
         if ON {
             self.refs.pop();
+            self.len = self.len.saturating_sub(1);
         }
     }
 
@@ -7189,6 +7203,7 @@ impl<const ON: bool> EntryStamps<ON> {
         map: FieldMap<OwnedValue>,
     ) -> ObjectMapOf<OwnedValue> {
         if ON && self.refs.iter().any(Option::is_some) {
+            debug_assert_eq!(self.refs.len(), self.len);
             return entry_sources_cold(pairs, &self.refs, map);
         }
         map.into()

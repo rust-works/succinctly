@@ -99,9 +99,10 @@ pub struct YamlIndex<W = Vec<u64>> {
     /// Only needed by `to_line_column()` and `to_offset()` (used by the
     /// `yq-locate` CLI and the `at_position` jq builtin).
     lines: OnceCell<crate::text::LineIndex>,
-    /// Whether the whole text may hold presentation a copied node carries (ADR-0030 P2, #5429),
-    /// read once on the first ask: see [`Self::document_may_hold_presentation`].
-    presentation_marks: OnceCell<bool>,
+    /// Which blocks of the text may hold presentation a copied node carries (ADR-0030 P2, #5429),
+    /// each read on the first ask: see [`Self::document_may_hold_presentation`] and
+    /// [`Self::may_hold_presentation`].
+    presentation_blocks: OnceCell<PresentationBlocks>,
     /// Set via [`Self::mark_json_sourced`] when this index's text is
     /// JSON, not genuine YAML, run through this parser only because JSON
     /// is a syntactic subset of YAML's flow grammar (#996).
@@ -564,7 +565,7 @@ impl YamlIndex<Vec<u64>> {
             comments: semi.comments,
             first_doc_head_glue: semi.first_doc_head_glue,
             lines: OnceCell::new(),
-            presentation_marks: OnceCell::new(),
+            presentation_blocks: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
             header_doc_markers: true,
@@ -653,7 +654,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             has_standalone_comments: false,
             has_line_comments: false,
             lines: OnceCell::new(),
-            presentation_marks: OnceCell::new(),
+            presentation_blocks: OnceCell::new(),
             canonicalize_numbers: false,
             style_less: false,
             header_doc_markers: true,
@@ -1435,13 +1436,104 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// ```
     #[inline]
     /// Whether `text`, this index's own, may hold presentation anywhere that a copied node carries
-    /// and its value does not ([`crate::jq::presentation_src::may_hold_presentation`]): read on the
-    /// first ask and kept with the index, so every document of a `---` stream shares one reading.
-    /// A large array copied out of a plain document asks this once instead of once per element.
+    /// and its value does not ([`crate::jq::presentation_src::may_hold_presentation`]): every
+    /// [`PresentationBlocks`] block is read, up to the first that may, and kept with the index, so
+    /// every document of a `---` stream shares one reading. A large array copied out of a plain
+    /// document asks this once instead of once per element.
     pub fn document_may_hold_presentation(&self, text: &[u8]) -> bool {
-        *self
-            .presentation_marks
-            .get_or_init(|| crate::jq::presentation_src::may_hold_presentation(text))
+        let blocks = self.presentation_blocks(text);
+        (0..blocks.states.len()).any(|block| blocks.marked(text, block))
+    }
+
+    /// The [`PresentationBlocks`] of `text`, this index's own.
+    fn presentation_blocks(&self, text: &[u8]) -> &PresentationBlocks {
+        self.presentation_blocks
+            .get_or_init(|| PresentationBlocks::new(text))
+    }
+
+    /// Whether the window [`Self::may_hold_presentation`] reads for the node at `bp_pos` spans
+    /// plain blocks only, found from its open index and the open index after its subtree, so that
+    /// a node of a document whose presentation sits in a few blocks (a header comment) is passed
+    /// without a text position. `false` where that cannot be told: the window is then read.
+    ///
+    /// The window starts at a line no earlier than the line of the node before, and ends at the
+    /// next node after the subtree. Text positions do not decrease with the open index, so a
+    /// node whose node before opens at or after a block's `after` starts its window past the
+    /// block, and one whose next node after the subtree opens before the block's `beyond` ends
+    /// its window before the block. Both bounds grow from block to block, so the first block the
+    /// window may start before is the only one whose `beyond` has to be checked.
+    fn reaches_no_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
+        let Some(reach) = self.presentation_reach(text) else {
+            return false;
+        };
+        let open_idx = self.bp.rank1(bp_pos);
+        if open_idx <= reach.first_placed {
+            return false;
+        }
+        let first = reach.blocks.partition_point(|&(after, _)| after < open_idx);
+        let Some(&(_, beyond)) = reach.blocks.get(first) else {
+            return true;
+        };
+        self.bp
+            .find_close(bp_pos)
+            .is_some_and(|close| self.bp.rank1(close + 1) < beyond)
+    }
+
+    /// The [`PresentationReach`] of `text`, this index's own, built on the first ask once every
+    /// block is read, or `None` where more than [`PRESENTATION_REACH_MAX`] blocks may hold
+    /// presentation: there most nodes are near some, and their windows are read.
+    fn presentation_reach(&self, text: &[u8]) -> Option<&PresentationReach> {
+        let blocks = self.presentation_blocks(text);
+        blocks
+            .reach
+            .get_or_init(|| {
+                let marked: Vec<usize> = (0..blocks.states.len())
+                    .filter(|&block| blocks.marked(text, block))
+                    .take(PRESENTATION_REACH_MAX + 1)
+                    .collect();
+                // A node in a flow collection reads as presentation whatever its window holds, and
+                // its collection's `[` or `{` is a mark, so a text holding one has it in a marked
+                // block: such a text is left to the windows.
+                let flow = marked.iter().any(|&block| {
+                    let start = block * PRESENTATION_BLOCK;
+                    text[start..(start + PRESENTATION_BLOCK).min(text.len())]
+                        .iter()
+                        .any(|&b| matches!(b, b'[' | b'{'))
+                });
+                if flow || marked.len() > PRESENTATION_REACH_MAX {
+                    return None;
+                }
+                let opens = self.bp.total_ones();
+                // The first open index whose text position satisfies `holds`, which is monotone;
+                // an open with no position comes before every one that has one.
+                let first_open = |holds: &dyn Fn(usize) -> bool| {
+                    let (mut lo, mut hi) = (0, opens);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if self.text_pos_by_open_idx(mid).is_some_and(holds) {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    lo
+                };
+                let first_placed = first_open(&|_| true);
+                let blocks = marked
+                    .into_iter()
+                    .map(|block| {
+                        let start = block * PRESENTATION_BLOCK;
+                        let end = (start + PRESENTATION_BLOCK).min(text.len());
+                        let clear = window_start_clear_of(text, end);
+                        (first_open(&|at| at >= clear), first_open(&|at| at > start))
+                    })
+                    .collect();
+                Some(PresentationReach {
+                    first_placed,
+                    blocks,
+                })
+            })
+            .as_ref()
     }
 
     /// Whether the node at `bp_pos` of `text`, this index's own, may hold presentation that a
@@ -1452,10 +1544,19 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     /// before it in document order, the blank and comment lines above that, and one line of
     /// content above those with its own comment lines, to the next node after its subtree.
     pub fn may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
+        if self.reaches_no_presentation(text, bp_pos) {
+            return false;
+        }
+        self.window_may_hold_presentation(text, bp_pos)
+    }
+
+    /// [`Self::may_hold_presentation`] by reading the node's window.
+    fn window_may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
         let Some(start) = self.bp_to_text_pos(bp_pos) else {
             return true;
         };
         let start = start.min(text.len());
+        let blocks = self.presentation_blocks(text);
         // A node inside a flow collection: its presentation (an empty `y: ,` or `y }`, a `y`
         // with no `:`) is spelled with the collection's punctuation, which can be on lines
         // outside this node's own, so it is read as presentation outright.
@@ -1509,7 +1610,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
             .and_then(|close| self.text_pos_by_open_idx(self.bp.rank1(close + 1)))
             .filter(|&to| to >= start)
             .unwrap_or(text.len());
-        crate::jq::presentation_src::may_hold_presentation_in(text, from, to)
+        blocks.may_hold_in(text, from, to)
     }
 
     pub fn to_line_column(&self, offset: usize, text: &[u8]) -> (usize, usize) {
@@ -1702,9 +1803,201 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     }
 }
 
+/// Bytes of text in one [`PresentationBlocks`] block.
+const PRESENTATION_BLOCK: usize = 4096;
+
+/// The most blocks that may hold presentation for which a [`PresentationReach`] is built.
+const PRESENTATION_REACH_MAX: usize = 64;
+
+/// The first line start in `text` from which the window [`YamlIndex::may_hold_presentation`]
+/// reads starts at `end` or later: the start of the line after the second line holding content
+/// (anything but blanks and a comment) among the line holding byte `end - 1` and those after
+/// it. The window of a node whose node before stands on a line starting there or later passes
+/// over at most one line holding content above that line, and the lines between, so it starts
+/// after the second of those lines. `text.len() + 1` where there are no two such lines.
+fn window_start_clear_of(text: &[u8], end: usize) -> usize {
+    let mut at = text[..end.saturating_sub(1).min(text.len())]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |nl| nl + 1);
+    let mut content = 0;
+    while at < text.len() {
+        let line_end = text[at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |nl| at + nl);
+        let first = text[at..line_end]
+            .iter()
+            .find(|&&b| !b.is_ascii_whitespace());
+        at = line_end + 1;
+        if !matches!(first, None | Some(b'#')) {
+            content += 1;
+            if content == 2 {
+                return at;
+            }
+        }
+    }
+    text.len() + 1
+}
+
+/// Which blocks of an index's text may hold presentation that a copied node carries and its value
+/// does not (ADR-0030 P2, #5429), so that a node's lines are read only where its block does.
+///
+/// A block is plain when no byte of it, read with the byte after it, is one
+/// [`crate::jq::presentation_src::may_hold_presentation_in`] looks for: that predicate is a
+/// function of the byte's position alone, so a window over plain blocks holds none of them either
+/// and the answer for it is the one the scan of the window would give. Each block is read on the
+/// first ask, so a query that reads a few nodes of a large document reads their blocks only, and a
+/// document with a header comment reads the rest of its blocks as plain.
+#[derive(Clone, Debug)]
+struct PresentationBlocks {
+    /// Per block: 0 not read yet, 1 plain, 2 may hold presentation.
+    states: Vec<core::cell::Cell<u8>>,
+    /// Where nodes reach the blocks that may hold presentation, when there are few of them:
+    /// [`YamlIndex::presentation_reach`].
+    reach: OnceCell<Option<PresentationReach>>,
+}
+
+/// For each block that may hold presentation, in text order, the open indices that bound the
+/// nodes whose window can reach it ([`YamlIndex::presentation_reach`]): a node whose window
+/// starts after the block opens no earlier than `after`, and one whose window ends before it has
+/// the next node after its subtree before `beyond`.
+#[derive(Clone, Debug)]
+struct PresentationReach {
+    /// The first open index with a text position: a node from it on has one, as does the node
+    /// before it.
+    first_placed: usize,
+    /// Per marked block: `(after, beyond)`.
+    blocks: Vec<(usize, usize)>,
+}
+
+impl PresentationBlocks {
+    fn new(text: &[u8]) -> Self {
+        Self {
+            states: (0..text.len().div_ceil(PRESENTATION_BLOCK))
+                .map(|_| core::cell::Cell::new(0))
+                .collect(),
+            reach: OnceCell::new(),
+        }
+    }
+
+    /// Whether block `block` of `text` may hold presentation, read on the first ask.
+    fn marked(&self, text: &[u8], block: usize) -> bool {
+        let state = &self.states[block];
+        match state.get() {
+            1 => false,
+            2 => true,
+            _ => {
+                let from = block * PRESENTATION_BLOCK;
+                let marked = crate::jq::presentation_src::may_hold_presentation_in(
+                    text,
+                    from,
+                    (from + PRESENTATION_BLOCK).min(text.len()),
+                );
+                state.set(if marked { 2 } else { 1 });
+                marked
+            }
+        }
+    }
+
+    /// [`crate::jq::presentation_src::may_hold_presentation_in`] for `text[from..to]`, without
+    /// reading it where every block it spans is plain.
+    fn may_hold_in(&self, text: &[u8], from: usize, to: usize) -> bool {
+        let to = to.min(text.len());
+        if from >= to {
+            return false;
+        }
+        let spans_marked = (from / PRESENTATION_BLOCK..=(to - 1) / PRESENTATION_BLOCK)
+            .any(|block| self.marked(text, block));
+        spans_marked && crate::jq::presentation_src::may_hold_presentation_in(text, from, to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text of a mapping of plain entries, with presentation and long plain runs placed
+    /// anywhere, among them on and next to block boundaries (ADR-0030 P2, #5429).
+    fn reach_document(seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut text = Vec::new();
+        let mut key = 0;
+        let len = 6 * PRESENTATION_BLOCK + (next() % 4096) as usize;
+        let specials = next() % 5;
+        while text.len() < len {
+            key += 1;
+            // Mostly plain lines; a few with presentation, or a long plain run.
+            let roll = next() % 1000;
+            if roll < specials * 3 {
+                match next() % 9 {
+                    0 => text.extend_from_slice(b"# a comment\n"),
+                    1 => text.extend_from_slice(format!("t{key}: True\n").as_bytes()),
+                    2 => text.extend_from_slice(format!("e{key}:\n").as_bytes()),
+                    3 => text.extend_from_slice(format!("q{key}: 'x'\n").as_bytes()),
+                    4 => text.resize(text.len() + (next() % 6000) as usize, b'\n'),
+                    5 => {
+                        text.extend_from_slice(format!("m{key}: a\n").as_bytes());
+                        for _ in 0..(next() % 600) {
+                            text.extend_from_slice(b"  more words\n");
+                        }
+                    }
+                    6 => text.extend_from_slice(format!("c{key}: v # trailing\n").as_bytes()),
+                    7 => text.extend_from_slice(format!("s{key}:\n  - x\n  - y\n").as_bytes()),
+                    _ => {
+                        // A mark on the last byte before a block boundary, or the first after.
+                        let boundary = text.len().div_ceil(PRESENTATION_BLOCK) * PRESENTATION_BLOCK;
+                        let pad = boundary.saturating_sub(text.len() + 12 + (next() % 2) as usize);
+                        text.extend_from_slice(format!("p{key}: ").as_bytes());
+                        text.resize(text.len() + pad.min(3000), b'z');
+                        text.extend_from_slice(b" # c\n");
+                    }
+                }
+            } else {
+                text.extend_from_slice(format!("k{key}: value {key}\n").as_bytes());
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_node_passed_by_its_reach_holds_nothing_in_its_window_5429() {
+        let mut passed = 0usize;
+        let mut nodes = 0usize;
+        for seed in 1..=60u64 {
+            let mut text = reach_document(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            if seed % 3 == 0 {
+                // A header comment and nothing else (the common case of a sparse document).
+                let mut header = b"# generated file\n".to_vec();
+                header.extend(text.iter().filter(|&&b| b != b'#' && b != b'\'').copied());
+                text = header;
+            }
+            let Ok(index) = YamlIndex::build(&text) else {
+                continue;
+            };
+            for bp_pos in 0..index.bp().len() {
+                if !index.bp().is_open(bp_pos) {
+                    continue;
+                }
+                nodes += 1;
+                if index.reaches_no_presentation(&text, bp_pos) {
+                    passed += 1;
+                    assert!(
+                        !index.window_may_hold_presentation(&text, bp_pos),
+                        "seed {seed}, node at {bp_pos}"
+                    );
+                }
+            }
+        }
+        // The fast answer is taken for most nodes, so the check above has something to check.
+        assert!(passed * 2 > nodes, "{passed} of {nodes}");
+    }
 
     #[test]
     fn test_build_simple_mapping() {
