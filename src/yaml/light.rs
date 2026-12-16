@@ -4704,6 +4704,14 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
         )
     }
 
+    /// Whether this scalar may hold presentation, read over its own line where that is enough
+    /// ([`YamlIndex::scalar_may_hold_presentation`], #5429).
+    #[must_use]
+    pub fn scalar_may_hold_presentation(&self) -> bool {
+        self.index
+            .scalar_may_hold_presentation(self.text, self.bp_pos)
+    }
+
     /// Get the style of this node.
     ///
     /// Returns the YAML style indicator:

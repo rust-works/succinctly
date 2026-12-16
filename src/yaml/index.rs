@@ -1557,6 +1557,62 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
         self.window_may_hold_presentation(text, bp_pos)
     }
 
+    /// Whether the scalar at `bp_pos` of `text`, this index's own, may hold presentation, read
+    /// over its own line only where that is enough: a mapping member's value that is not the
+    /// mapping's first, standing on its key's line with no `,` on it, has its tag, anchor, quoting,
+    /// spelling and line comment on that line (and the lines up to the next node, for a scalar
+    /// that runs on), and nothing above it that a copy prints. Anywhere else this answers
+    /// [`Self::may_hold_presentation`]. A narrower read of the same filter, so it too may answer
+    /// a false positive and never a false negative (ADR-0030 P2, #5429): `--eval-all` asks it of
+    /// every copied scalar, where the window also reads the line above, so a plain `v: 1.5` under
+    /// `tags: [a, 'b']` read as presentation and its tree was built for nothing.
+    pub fn scalar_may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
+        self.scalar_line_holds(text, bp_pos)
+            .unwrap_or_else(|| self.may_hold_presentation(text, bp_pos))
+    }
+
+    /// [`Self::scalar_may_hold_presentation`]'s own-line read, or `None` where it does not apply.
+    fn scalar_line_holds(&self, text: &[u8], bp_pos: usize) -> Option<bool> {
+        // A leaf whose key, the sibling before it, is a leaf too and is not its mapping's first
+        // (the first one's line comment can sit on the line that opens its mapping), read off the
+        // parentheses next to it rather than by climbing to the parent.
+        let bp = &self.bp;
+        let close = bp_pos + 1;
+        if bp_pos < 3
+            || bp.is_open(close)
+            || bp.is_open(bp_pos - 1)
+            || !bp.is_open(bp_pos - 2)
+            || bp.is_open(bp_pos - 3)
+        {
+            return None;
+        }
+        let start = self.bp_to_text_pos(bp_pos)?.min(text.len());
+        let line_start = text[..start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1);
+        // On its key's line, after `key:` and blanks, so any tag or anchor is on this line.
+        let before = text[line_start..start]
+            .iter()
+            .rposition(|&b| b != b' ' && b != b'\t')?;
+        if text[line_start + before] != b':' {
+            return None;
+        }
+        let to = self
+            .text_pos_by_open_idx(bp.rank1(close + 1))
+            .filter(|&to| to >= start)
+            .unwrap_or(text.len());
+        // A member of a flow mapping has its collection's punctuation on its lines: `{`, `[` and
+        // their closers are marks the scan finds, and a line holding a `,` is read whole.
+        if text[line_start..to].contains(&b',') {
+            return None;
+        }
+        Some(
+            self.presentation_blocks(text)
+                .may_hold_in(text, line_start, to),
+        )
+    }
+
     /// [`Self::may_hold_presentation`] by reading the node's window.
     fn window_may_hold_presentation(&self, text: &[u8], bp_pos: usize) -> bool {
         let Some(start) = self.bp_to_text_pos(bp_pos) else {
@@ -2008,6 +2064,53 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The own-line read of a scalar passes a plain member value whose window takes in a marked
+    /// line above it, and reads as presentation everything a copy of the value would print: a
+    /// line comment, a tag, an anchor, a spelling the value does not keep, an empty value, and a
+    /// member of a flow mapping.
+    #[test]
+    fn a_scalar_is_read_over_its_own_line_5429() {
+        let text: &[u8] =
+            b"items:\n  - id: 0 # c\n    tags: [a, 'b']\n    v: 1.5\n    w: 2 # wc\n    \
+x: !!str 3\n    y: &a 4\n    z: ~\n    e:\n    t: True\n    f: {p: 1,\n      q: 2,\n      r: 3}\n";
+        let index = YamlIndex::build(text).unwrap();
+        let at = |needle: &[u8]| {
+            let pos = text
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap();
+            (0..index.bp().len())
+                .filter(|&bp| index.bp().is_open(bp))
+                .find(|&bp| index.bp_to_text_pos(bp) == Some(pos))
+        };
+        let holds = |needle: &[u8]| {
+            let bp = at(needle).unwrap_or_else(|| panic!("{:?}", core::str::from_utf8(needle)));
+            index.scalar_may_hold_presentation(text, bp)
+        };
+        assert!(index.may_hold_presentation(text, at(b"1.5").unwrap()));
+        assert!(!holds(b"1.5"));
+        for marked in [
+            &b"2 # wc"[..],
+            b"0 # c",
+            b"!!str 3",
+            b"&a 4",
+            b"~",
+            b"True",
+            b"2,\n",
+        ] {
+            if let Some(bp) = at(marked) {
+                assert!(index.scalar_may_hold_presentation(text, bp), "{marked:?}");
+            }
+        }
+        // `x`'s value is found at its tag or its scalar, either way read as presentation.
+        if let Some(bp) = at(b"3\n") {
+            assert!(index.scalar_may_hold_presentation(text, bp));
+        }
+        if let Some(bp) = at(b"4\n") {
+            assert!(index.scalar_may_hold_presentation(text, bp));
         }
     }
 

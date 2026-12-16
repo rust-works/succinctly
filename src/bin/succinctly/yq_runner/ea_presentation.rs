@@ -8,10 +8,14 @@
 //! are kept past the evaluation. At output each handle is followed from the copy's node to the
 //! source's own node by the steps between them and the document root (a key or an index each),
 //! and that node's presentation becomes the element's, as on the one-document route
-//! (`source_presentation`). The cost is that of the nodes that reach the output: the steps taken
-//! are remembered, so the elements of one sequence cost one listing of it. The source's index is
-//! the one its documents were read through, kept (and the copies with it) only where its text may
-//! spell presentation and the run stamped a handle.
+//! (`source_presentation`). The cost is that of the nodes that reach the output, and is kept to a
+//! few balanced-parentheses steps a handle where the handles of a sequence come in document
+//! order: the copy's parent is checked against the last one and its next sibling before it is
+//! searched for, the next element of a sequence is the next sibling of the last, a member is
+//! found by its place where the two mappings have as many members, and a scalar is read over its
+//! own line before its tree is built. The source's index is the one its documents were read
+//! through, kept (and the copies with it) only where its text may spell presentation and the run
+//! stamped a handle.
 //!
 //! A handle is used only where the source's node still holds the element's value
 //! (`source_presentation::node_tree_of`), so a step that leads elsewhere (a merge key the copy
@@ -31,6 +35,13 @@ use super::{CommentTree, GatheredSource, OwnedValue};
 use crate::cli::InputFormat;
 
 type Yaml<'a> = YamlCursor<'a, Vec<u64>>;
+
+/// A parent [`EaPresentation::copy_parent`] remembers: (document, node id, its close's position,
+/// its excess).
+type ParentSpan = (usize, usize, usize, i32);
+
+/// A cursor into a document's reindexed copy.
+type Copy<'c> = succinctly::json::light::JsonCursor<'c>;
 
 /// A source's index, kept from its reading, and the node id of each of its documents.
 type SourceIndex = (YamlIndex<Vec<u64>>, Vec<usize>);
@@ -94,6 +105,12 @@ pub(super) struct EaPresentation {
     seen: RefCell<Slots<u32>>,
     /// (document, source mapping's node id) -> what is known of its keys.
     members: RefCell<IdMap<(usize, usize), Members>>,
+    /// The copy's parent last found at each depth below a handle's node ([`Self::copy_parent`]):
+    /// (document, node id, its close's position, its excess).
+    parents: std::cell::Cell<[Option<ParentSpan>; 8]>,
+    /// The last element [`Self::element`] answered: (document, copy's sequence node id, copy's
+    /// element node id, source element node id).
+    last_element: std::cell::Cell<Option<(usize, usize, usize, usize)>>,
     /// (document, copy's sequence node id) -> each of its elements' node id -> the source
     /// element's.
     elements: RefCell<IdMap<(usize, usize), IdMap<usize, usize>>>,
@@ -212,6 +229,8 @@ pub(super) fn enter(
         nodes: RefCell::new(Box::new([None; SLOTS])),
         seen: RefCell::new(Box::new([None; SLOTS])),
         members: RefCell::default(),
+        parents: std::cell::Cell::new([None; 8]),
+        last_element: std::cell::Cell::new(None),
         elements: RefCell::default(),
         _gate: gate,
     })
@@ -256,7 +275,12 @@ impl EaPresentation {
         let node = self.source_node(at, &copy_node, &root, 0, false)?;
         // A node whose own lines spell no presentation has nothing to give, as on the one-document
         // route, which does not stamp it.
-        if !node.may_hold_presentation() {
+        let plain = if matches!(item, OwnedValue::Array(_) | OwnedValue::Object(_)) {
+            !node.may_hold_presentation()
+        } else {
+            !node.scalar_may_hold_presentation()
+        };
+        if plain {
             return None;
         }
         let tree = source_presentation::node_tree_where(&node, item, copy_holds)?;
@@ -272,10 +296,10 @@ impl EaPresentation {
     /// The source node of document `at` (whose root is `root`) that the copy's node `copy` stands
     /// for. A parent's is remembered (`remember`), so the elements of one container cost one walk
     /// up from it; an element's own is not, as no other handle asks for it again.
-    fn source_node<'a, C: DocumentCursor>(
+    fn source_node<'a>(
         &self,
         at: usize,
-        copy: &C,
+        copy: &Copy<'_>,
         root: &Yaml<'a>,
         depth: usize,
         remember: bool,
@@ -290,14 +314,18 @@ impl EaPresentation {
                 return root.at_node_id(id);
             }
         }
-        let node = match copy.document_parent() {
+        let node = match self.copy_parent(at, copy, depth) {
             None => *root,
             Some(parent) => {
                 let source_parent = self.source_node(at, &parent, root, depth + 1, true)?;
-                if parent.value().as_object().is_some() {
-                    // A member's key is the sibling before its value, in the copy as in the source.
-                    let key = copy.prev_sibling()?.value();
-                    self.member(at, &source_parent, &key.as_str()?)?
+                if let Some(fields) = parent.value().as_object() {
+                    let (key, place, count) = copy_member(&fields, copy)?;
+                    let key = key.value();
+                    let name = key.as_str()?;
+                    match positional_member(place, count, &source_parent, &name) {
+                        Some(node) => node,
+                        None => self.member(at, &source_parent, &name)?,
+                    }
                 } else {
                     self.element(at, &parent, copy, &source_parent)?
                 }
@@ -307,6 +335,41 @@ impl EaPresentation {
             self.nodes.borrow_mut()[slot] = Some((key, node.node_id()));
         }
         Some(node)
+    }
+
+    /// The parent of the copy's node `copy`, `depth` steps below the node a handle names. The
+    /// parent at each depth is remembered, and checked first together with its next sibling: the
+    /// handles of a built sequence name nodes in document order, so `.items[].v` finds each item
+    /// as the sibling after the last, where a search back from the child (`enclose`) was most of
+    /// the cost of following a handle.
+    fn copy_parent<'c>(&self, at: usize, copy: &Copy<'c>, depth: usize) -> Option<Copy<'c>> {
+        let mut parents = self.parents.get();
+        let id = copy.node_id();
+        let holds = |&(seen, parent, close, excess): &ParentSpan| {
+            seen == at && parent < id && id < close && copy.excess() == excess + 1
+        };
+        let last = parents.get(depth).copied().flatten();
+        if let Some(last) = last.filter(holds) {
+            return copy.at_node_id(last.1);
+        }
+        // The sibling after the last parent: the next item of the sequence being built.
+        let next = last
+            .filter(|&(seen, _, _, _)| seen == at)
+            .and_then(|(_, parent, _, _)| copy.at_node_id(parent)?.next_sibling())
+            .and_then(|next| Some((at, next.node_id(), next.subtree_end()?, next.excess())));
+        let found = match next.filter(holds) {
+            Some(next) => (copy.at_node_id(next.1)?, next),
+            None => {
+                let parent = copy.document_parent()?;
+                let span = (at, parent.node_id(), parent.subtree_end()?, parent.excess());
+                (parent, span)
+            }
+        };
+        if let Some(slot) = parents.get_mut(depth) {
+            *slot = Some(found.1);
+            self.parents.set(parents);
+        }
+        Some(found.0)
     }
 
     /// The value of member `name` of the source mapping `parent`, as `source_positions` finds one
@@ -368,6 +431,46 @@ impl EaPresentation {
         child: &C,
         source: &Yaml<'a>,
     ) -> Option<Yaml<'a>> {
+        // The elements of a sequence are mostly asked for in order: the one after the last
+        // answered is its source element's next sibling, with no listing.
+        let after_last = self
+            .last_element
+            .get()
+            .filter(|&(seen, parent, _, _)| seen == at && parent == copy.node_id());
+        if let Some((_, _, last_copy, last_source)) = after_last {
+            let follows = child
+                .at_node_id(last_copy)
+                .and_then(|last| last.next_sibling())
+                .is_some_and(|next| next.node_id() == child.node_id());
+            if follows {
+                if let Some(next) = source
+                    .at_node_id(last_source)
+                    .and_then(|last| last.next_sibling())
+                {
+                    self.last_element.set(Some((
+                        at,
+                        copy.node_id(),
+                        child.node_id(),
+                        next.node_id(),
+                    )));
+                    return Some(next);
+                }
+            }
+        }
+        let found = self.listed_element(at, copy, child, source)?;
+        self.last_element
+            .set(Some((at, copy.node_id(), child.node_id(), found.node_id())));
+        Some(found)
+    }
+
+    /// [`Self::element`] from the listing of the two sequences.
+    fn listed_element<'a, C: DocumentCursor>(
+        &self,
+        at: usize,
+        copy: &C,
+        child: &C,
+        source: &Yaml<'a>,
+    ) -> Option<Yaml<'a>> {
         let key = (at, copy.node_id());
         if let Some(elements) = self.elements.borrow().get(&key) {
             return source.at_node_id(*elements.get(&child.node_id())?);
@@ -389,6 +492,55 @@ impl EaPresentation {
         self.elements.borrow_mut().insert(key, elements);
         found
     }
+}
+
+/// The source member that the copy's member at `place` of a mapping of `copies` members stands
+/// for: where the source mapping `source` has as many members (no merge key expanded, no
+/// repeated key collapsed), the copy's `k`th member is the source's, whose key must then read
+/// `name`. Steps over siblings only, where a walk by key reads every key; `None` sends
+/// the lookup to [`EaPresentation::member`].
+fn positional_member<'a>(
+    place: usize,
+    copies: usize,
+    source: &Yaml<'a>,
+    name: &str,
+) -> Option<Yaml<'a>> {
+    let YamlValue::Mapping(mut rest) = source.value() else {
+        return None;
+    };
+    let mut sources = 0usize;
+    let mut found = None;
+    while let Some((field, next)) = rest.uncons() {
+        if sources == place {
+            found = Some(field);
+        }
+        sources += 1;
+        rest = next;
+    }
+    let field = found.filter(|_| sources == copies)?;
+    let YamlValue::String(key) = field.key() else {
+        return None;
+    };
+    (key.as_str().ok()? == name).then(|| field.value_cursor())
+}
+
+/// The key of the copy's member value `copy` in the mapping `fields`, the member's place and the
+/// mapping's member count ([`positional_member`]): one walk of the copy's siblings.
+fn copy_member<C: DocumentCursor>(
+    fields: &<C::Value as DocumentValue>::Fields,
+    copy: &C,
+) -> Option<(C, usize, usize)> {
+    let mut found = None;
+    let mut count = 0usize;
+    let mut rest = fields.clone();
+    while let Some((key, value, next)) = rest.uncons_cursors() {
+        if value.node_id() == copy.node_id() {
+            found = Some((key, count));
+        }
+        count += 1;
+        rest = next;
+    }
+    found.map(|(key, place)| (key, place, count))
 }
 
 /// What is known of one source mapping's keys ([`EaPresentation::member`]), once it has been
