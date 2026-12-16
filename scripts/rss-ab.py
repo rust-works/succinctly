@@ -85,7 +85,7 @@ def main():
     bins = [("base", a.base), ("head", a.head)] + ([("holdout", a.holdout)] if a.holdout else [])
     print(f"machine: {platform.node()} {platform.machine()} reps={a.reps}")
     with tempfile.TemporaryDirectory(prefix="rss-ab-") as work:
-        copies = stage_binaries([b for _, b in bins], work)
+        copies = stage_binaries([b for _, b in bins], work, [n for n, _ in bins])
         print(f"timing fresh copies, made under {work}")
         time_rows(a, [(n, copy) for (n, _), copy in zip(bins, copies)])
 

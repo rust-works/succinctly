@@ -313,6 +313,27 @@ class OtherHarnessTests(unittest.TestCase):
         self.assertIn(f"after ={after}", out, "the report names the caller's files")
         self.assert_ran_only_copies(log, {before, after}, "succinctly")
 
+    def test_a_perf_ab_failure_names_the_callers_file_and_side(self):
+        before = self.harness("old", self.dir / "ran")
+        after = self.binary("broken", "import sys; sys.exit(7)")
+        done = subprocess.run(
+            [sys.executable, "-B", str(pathlib.Path(__file__).parent / "perf-ab.py"), "--before",
+             before, "--after", after, "--tool", "wallclock", "--shapes", "10x10lines", "--force"],
+            capture_output=True, text=True, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"after ({after}) failed with exit status 7", done.stderr)
+
+    def test_a_copy_with_no_execute_bit_names_the_side_and_tmpdir(self):
+        base = self.harness("old", self.dir / "ran")
+        os.chmod(base, 0o644)
+        done = subprocess.run(
+            [sys.executable, "-B", str(pathlib.Path(__file__).parent / "rss-ab.py"), "--base",
+             base, "--head", base, "--corpus", str(self.dir)],
+            capture_output=True, text=True, check=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"cannot run base ({base})", done.stderr)
+        self.assertIn("TMPDIR", done.stderr)
+
     def test_a_perf_ab_control_run_times_two_copies(self):
         log = self.dir / "ran"
         before = self.harness("old", log)

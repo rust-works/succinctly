@@ -387,7 +387,7 @@ def main(argv=None):
     print(f"tool={args.tool} -o {args.output} extra-args={tool_extra_args(args)}")
     with tempfile.TemporaryDirectory(prefix="ab-cli-") as work:
         sources = (args.before, after_source)
-        args.before, args.after = stage_binaries(sources, work)
+        args.before, args.after = stage_binaries(sources, work, ("before", "after"))
         args.origins = {args.before: f"before ({sources[0]})", args.after: f"after ({sources[1]})"}
         print(f"timing fresh copies of both, made under {work}")
         print()

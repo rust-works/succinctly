@@ -17,26 +17,32 @@ import sys
 ALIASES = ("sjq", "syq", "sjq-locate", "syq-locate", "jq", "yq")
 
 
-def stage_binaries(sources, work):
+def stage_binaries(sources, work, sides):
     """Copy each side's binary into `work`, all at the same moment, and return the copies.
 
     The directory names are one letter each and the copies are named `succinctly`, so that
     their `argv[0]`s have one length; a side named for a multi-call alias keeps its name,
-    which the binary dispatches on. The caller owns `work` and removes it."""
+    which the binary dispatches on. A copy that cannot be run ends the run, named by its
+    side (`sides`, one name per source) and the caller's file. The caller owns `work` and
+    removes it."""
     letters = "abcdefghij"
     if len(sources) > len(letters):
         raise ValueError(f"at most {len(letters)} sides, got {len(sources)}")
     copies = []
-    for side, source in zip(letters, sources):
+    for letter, side, source in zip(letters, sides, sources):
         # A bare command name is the one on PATH, as it was when the file itself was run.
         found = source if os.path.dirname(source) else shutil.which(source)
         name = os.path.basename(source)
-        directory = os.path.join(work, side)
+        directory = os.path.join(work, letter)
         os.mkdir(directory)
         copy = os.path.join(directory, name if name in ALIASES else "succinctly")
         try:
             shutil.copy2(found or source, copy)
         except OSError as e:
             sys.exit(f"cannot copy {source} to time it: {e}")
+        # False for a file with no execute bit, and on a filesystem mounted noexec.
+        if not os.access(copy, os.X_OK):
+            sys.exit(f"cannot run {side} ({source}): its copy is not executable. If {work} "
+                     f"does not allow execution, set TMPDIR to a directory that does.")
         copies.append(copy)
     return copies

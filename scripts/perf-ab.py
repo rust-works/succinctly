@@ -289,10 +289,17 @@ def main(argv=None):
         print(status)
     print(f"tool={args.tool} shapes={args.shapes} iterations={args.iterations} reps={args.reps}")
     with tempfile.TemporaryDirectory(prefix="perf-ab-") as work:
-        args.before, args.after = stage_binaries((args.before, after_source), work)
+        sources = (args.before, after_source)
+        args.before, args.after = stage_binaries(sources, work, ("before", "after"))
+        origins = {args.before: f"before ({sources[0]})", args.after: f"after ({sources[1]})"}
         print(f"running fresh copies of both, made under {work}")
         print()
-        return gate_and_measure(args)
+        try:
+            return gate_and_measure(args)
+        except subprocess.CalledProcessError as e:
+            # The command names a copy that is about to be removed: report the caller's file.
+            side = next((name for copy, name in origins.items() if copy in e.cmd), e.cmd[0])
+            sys.exit(f"{side} failed with exit status {e.returncode}: {e.cmd}")
 
 
 def gate_and_measure(args):
