@@ -3252,7 +3252,8 @@ pub mod alias_identity {
     /// below it edits the node, and is mirrored as ever. A target that is not a chain of keys,
     /// indices and iterations (a slice) is left alone.
     pub(crate) fn detach_replaced(pre: &OwnedValue, post: &OwnedValue, targets: &[Expr]) {
-        if active() {
+        // With no anchor left to replace, the targets are not spelled out.
+        if with_table(|table| !table.groups.is_empty()) == Some(true) {
             let targets = targets
                 .iter()
                 .flat_map(|target| written_positions(pre, target))
@@ -3322,11 +3323,14 @@ pub mod alias_identity {
                 let Some(idx) = target[at].as_i64() else {
                     continue;
                 };
-                let from_end = match get_value_at_path(pre, &target[..at]) {
-                    Some(OwnedValue::Array(items)) if idx < 0 => items.len() as i64,
-                    _ => 0,
+                target[at] = match get_value_at_path(pre, &target[..at]) {
+                    // `.m[1]` on a mapping names the key that path spells `"1"`.
+                    Some(OwnedValue::Object(_)) => OwnedValue::String(idx.to_string().into()),
+                    Some(OwnedValue::Array(items)) if idx < 0 => {
+                        OwnedValue::Int(idx + items.len() as i64)
+                    }
+                    _ => OwnedValue::Int(idx),
                 };
-                target[at] = OwnedValue::Int(idx + from_end);
             }
         }
         // As keys, so that a wide write over many anchors asks each path once per step.

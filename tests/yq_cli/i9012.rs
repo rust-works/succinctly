@@ -54,3 +54,26 @@ fn an_iterating_edit_of_the_anchored_node_still_reaches_its_aliases_9012() -> Re
         ),
     ])
 }
+
+/// A numeric step into a mapping names its key, here the key `1`.
+#[test]
+fn a_numeric_step_into_a_mapping_names_its_key_9012() -> Result<()> {
+    let out = r#"{"m":{"1":{"k":{"n":5}}},"q":{"n":1}}"#;
+    for filter in [
+        r#".m[1] = {"k": {"n": 5}}"#,
+        r#"setpath(["m", 1]; {"k": {"n": 5}})"#,
+        r#".m[] = {"k": {"n": 5}}"#,
+    ] {
+        let (stdout, stderr, code) = run_yq_stdin_with_stderr(
+            filter,
+            "m: {1: {k: &p {n: 1}}}\nq: *p\n",
+            &["-o=json", "-I=0"],
+        )?;
+        assert_eq!(
+            (stdout.trim_end(), stderr.as_str(), code),
+            (out, "", 0),
+            "{filter}"
+        );
+    }
+    Ok(())
+}
