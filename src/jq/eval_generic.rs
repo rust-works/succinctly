@@ -7088,6 +7088,193 @@ pub(crate) fn concat_with_elem_sources(
     with_elem_sources(OwnedValue::Array(a), refs)
 }
 
+/// The handles of an object construction's entries so far, one for each pair of its accumulator
+/// (ADR-0030 P2, #5429): an entry whose value was copied from a node names that node. Kept only
+/// when `ON` ([`entry_stamps_wanted`]); `EntryStamps<false>` is empty and its methods compile to
+/// nothing, so jq mode, `-o=json` and a plain document run the construction code they ran before.
+///
+/// Every push and pop of the accumulator is matched by one here, so the two stay the same length
+/// (the `sole` leaf takes both).
+pub(crate) struct EntryStamps<const ON: bool> {
+    /// How many entries the accumulator holds.
+    len: usize,
+    /// Their stamps, one for one, kept only once some entry names a node: a construction none of
+    /// whose entries does allocates nothing.
+    refs: Vec<Option<SrcRef>>,
+}
+
+/// Whether a construction evaluated with semantics `S` over the document node `cursor` stands on
+/// stamps its entries: only in yq mode with the presentation gate open, over a document node, and
+/// not in a document [`stamp_construction`] finds plain. The construction is then evaluated with
+/// [`EntryStamps<true>`], and otherwise with [`EntryStamps<false>`], whose every method is a no-op
+/// the compiler removes, so a construction that stamps nothing runs the code it ran before.
+#[inline]
+fn entry_stamps_wanted<S: EvalSemantics, C: DocumentCursor>(cursor: Option<&C>) -> bool {
+    S::TAG == EvalTag::Yq
+        && crate::jq::presentation_src::is_open_for_constructions()
+        && cursor.is_some_and(stamp_construction)
+}
+
+impl<const ON: bool> EntryStamps<ON> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            len: 0,
+            refs: Vec::new(),
+        }
+    }
+
+    /// The stamp of the next entry, whose value is the node `cursor` stands on, or computed
+    /// (`None`).
+    #[inline]
+    fn push<C: DocumentCursor>(&mut self, cursor: Option<&C>) {
+        if ON {
+            self.push_cold(cursor);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_cold<C: DocumentCursor>(&mut self, cursor: Option<&C>) {
+        self.push_src(cursor.and_then(stamp_entry_cursor));
+    }
+
+    /// The stamp of a pending value item, taken before the item is converted: `None` with the
+    /// stamps off, or for a value that is no node.
+    #[inline]
+    fn stamp_of<V: DocumentValue>(item: &GenericItem<V>) -> Option<SrcRef> {
+        if !ON {
+            return None;
+        }
+        match item {
+            GenericItem::OneCursor(c) | GenericItem::OneCursorValue(c, _) => stamp_entry_cursor(c),
+            _ => None,
+        }
+    }
+
+    /// Every value `result` holds, in order, each with the stamp of the node it was copied from
+    /// ([`fold_generic_owned_values`]): an entry with several values (`{"k": (.a, .b)}`).
+    #[inline]
+    fn fold_values<V: DocumentValue, S: EvalSemantics>(
+        result: GenericResult<V>,
+        out: &mut Vec<(OwnedValue, Option<SrcRef>)>,
+    ) -> Option<Control> {
+        let on = ON;
+        fold_generic_owned_values::<_, S>(result, &mut |v, cursor| {
+            out.push((
+                v,
+                if on {
+                    cursor.and_then(stamp_entry_cursor)
+                } else {
+                    None
+                },
+            ));
+        })
+    }
+
+    /// The stamp of the next entry, as [`Self::stamp_of`] answered it.
+    #[inline]
+    fn push_src(&mut self, src: Option<SrcRef>) {
+        if ON {
+            if src.is_some() && self.refs.is_empty() {
+                self.refs.extend(core::iter::repeat(None).take(self.len));
+            }
+            if !self.refs.is_empty() || src.is_some() {
+                self.refs.push(src);
+            }
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if ON {
+            self.refs.pop();
+            self.len = self.len.saturating_sub(1);
+        }
+    }
+
+    /// `map`, built from the pairs `pairs` holds, with the handles of its entries beside it. A
+    /// key the pairs repeat names no node ([`entry_sources_cold`]), so it keeps none.
+    #[inline]
+    fn attach(
+        &self,
+        pairs: &[(SharableString, OwnedValue)],
+        map: FieldMap<OwnedValue>,
+    ) -> ObjectMapOf<OwnedValue> {
+        if ON && self.refs.iter().any(Option::is_some) {
+            debug_assert_eq!(self.refs.len(), self.len);
+            return entry_sources_cold(pairs, &self.refs, map);
+        }
+        map.into()
+    }
+
+    /// Whether [`Self::attach`] reads the pairs, so that the `sole` leaf must not take them.
+    #[inline]
+    const fn reads_pairs() -> bool {
+        ON
+    }
+}
+
+/// Whether a construction over the node `cursor` stands on stamps its entries (ADR-0030 P2,
+/// #5429). The first [`PER_NODE_PRESENTATION_MAX`] constructions a gate sees do, and each entry
+/// then reads its own node's lines; after that the whole document is asked once, as
+/// [`plain_document`] does for a long array, so a plain document with many small constructions
+/// reads its text once, and its constructions keep no stamps at all: the gate records it, so a
+/// later construction asks nothing more.
+#[cold]
+#[inline(never)]
+fn stamp_construction<C: DocumentCursor>(cursor: &C) -> bool {
+    if crate::jq::presentation_src::count_construction_stamp() <= PER_NODE_PRESENTATION_MAX
+        || cursor.document_may_hold_presentation()
+    {
+        return true;
+    }
+    crate::jq::presentation_src::mark_constructions_plain();
+    false
+}
+
+/// The handle of an entry's value, the node `cursor` stands on (ADR-0030 P2, #5429).
+#[inline]
+fn stamp_entry_cursor<C: DocumentCursor>(cursor: &C) -> Option<SrcRef> {
+    stamp_cursor(cursor)
+}
+
+/// [`EntryStamps::attach`] once some entry names a node: the per-entry table, in the map's entry
+/// order, beside the map. Out of line: only a yq read printed as YAML reaches it.
+#[cold]
+#[inline(never)]
+fn entry_sources_cold(
+    pairs: &[(SharableString, OwnedValue)],
+    refs: &[Option<SrcRef>],
+    map: FieldMap<OwnedValue>,
+) -> ObjectMapOf<OwnedValue> {
+    let table: Rc<[Option<SrcRef>]> = if pairs.len() == refs.len() && map.len() == refs.len() {
+        // No key repeats, so the map holds the pairs in their order.
+        refs.into()
+    } else if pairs.len() == refs.len() {
+        // A repeated key names no node: yq prints it with the last value's tag and comment but
+        // the first value's quoting (`{"a": .a, "a": .b}` over `a: 'single'`, `b: "double" # cb`
+        // is `a: 'double' # cb`), which no one node holds.
+        let mut table = alloc::vec![None; map.len()];
+        let mut seen = alloc::vec![false; map.len()];
+        for ((key, _), src) in pairs.iter().zip(refs) {
+            if let Some(at) = map.get_index_of(key.as_str()) {
+                table[at] = if seen[at] { None } else { *src };
+                seen[at] = true;
+            }
+        }
+        table.into()
+    } else {
+        return map.into();
+    };
+    let object: ObjectMapOf<OwnedValue> = map.into();
+    if object.has_shadows() || table.iter().all(Option::is_none) {
+        return object;
+    }
+    object.with_source(Rc::new(NodeSource::origin(0, 0).with_elems(table)))
+}
+
 /// An object construction whose values are still document nodes (#4044).
 ///
 /// `{a: .users}` holds the node `.users` names rather than a decoded copy of
@@ -32901,12 +33088,13 @@ fn process_index_key<S: EvalSemantics, V: DocumentValue>(
 /// as an error. Checking it here instead, right after the key is decoded and
 /// before any value is even evaluated, raised on every such key regardless
 /// of whether a value ever followed it.
-fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
+fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>(
     entries: &[ObjectEntry],
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
     acc: &mut Vec<(SharableString, OwnedValue)>,
+    stamps: &mut EntryStamps<ON>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let Some((entry, rest)) = entries.split_first() else {
@@ -32914,7 +33102,9 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
-        return match sink.push(GenericItem::Owned(OwnedValue::Object(object.into()))) {
+        return match sink.push(GenericItem::Owned(OwnedValue::Object(
+            stamps.attach(acc, object),
+        ))) {
             Demand::Continue => Flow::Exhausted,
             Demand::Stop => Flow::Stopped { pending: None },
         };
@@ -32924,7 +33114,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
         // `object_construction_sink_generic` hands a construction holding a bare
         // entry to `object_construction_generic`, which collects it.
         ObjectKey::Bare => unreachable!("a bare entry is collected, not streamed"), // patchcov: coverage tolerate-line reason="unreachable: object_construction_sink_generic routes any construction with a bare entry through object_construction_generic first (#2783)"
-        ObjectKey::Literal(name) => each_object_value_generic::<S, V>(
+        ObjectKey::Literal(name) => each_object_value_generic::<S, V, ON>(
             ObjectKeySlot::Literal(name.as_str()),
             &entry.value,
             rest,
@@ -32932,6 +33122,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
             optional,
             cursor,
             acc,
+            stamps,
             sink,
         ),
         ObjectKey::Expr(key_expr) => {
@@ -32946,7 +33137,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                         Ok(v) => v,
                         Err(control) => return escape.stop(control),
                     };
-                    match each_object_value_generic::<S, V>(
+                    match each_object_value_generic::<S, V, ON>(
                         ObjectKeySlot::Computed(key_owned),
                         &entry.value,
                         rest,
@@ -32954,6 +33145,7 @@ fn each_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                         optional,
                         cursor,
                         acc,
+                        stamps,
                         sink,
                     ) {
                         Flow::Exhausted => Demand::Continue,
@@ -32982,7 +33174,7 @@ enum ObjectKeySlot<'a> {
                                      // own 7-argument shape plus the sink -- every param is
                                      // threaded straight through the recursion, a struct
                                      // would just rename the same fields.
-fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
+fn each_object_value_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>(
     key: ObjectKeySlot<'_>,
     value_expr: &Expr,
     rest: &[ObjectEntry],
@@ -32990,6 +33182,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
     acc: &mut Vec<(SharableString, OwnedValue)>,
+    stamps: &mut EntryStamps<ON>,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
     let escape = StashedEscape::new();
@@ -32999,6 +33192,7 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
             // `value_expr`; it supersedes whatever the retried-past call
             // decided.
             escape.begin();
+            let src = EntryStamps::<ON>::stamp_of(&item);
             let val_owned = match generic_item_into_owned::<_, S>(item) {
                 Ok(v) => v,
                 Err(control) => return escape.stop(control),
@@ -33021,15 +33215,18 @@ fn each_object_value_generic<S: EvalSemantics, V: DocumentValue>(
                 },
             };
             acc.push((key_str, val_owned));
-            let result = each_object_entries_generic::<S, V>(
+            stamps.push_src(src);
+            let result = each_object_entries_generic::<S, V, ON>(
                 rest,
                 value.clone(),
                 optional,
                 cursor,
                 acc,
+                stamps,
                 sink,
             );
             acc.pop();
+            stamps.pop();
             match result {
                 Flow::Exhausted => Demand::Continue,
                 Flow::Stopped { .. } => Demand::Stop,
@@ -56108,12 +56305,11 @@ fn object_construction_generic<S: EvalSemantics, V: DocumentValue>(
     }
     let mut objects = Vec::new();
     let mut acc: Vec<(SharableString, OwnedValue)> = vec_with_capacity(entries.len());
-    let built = build_object_entries_generic::<S, V>(
+    let built = build_object_entries_stamped::<S, V>(
         entries,
         &value,
         optional,
         cursor,
-        true,
         &mut acc,
         &mut objects,
     );
@@ -56190,51 +56386,116 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
             return flow;
         }
     }
-    let mut acc = vec_with_capacity(entries.len());
+    let stamped = entry_stamps_wanted::<S, V::Cursor>(cursor.as_ref());
+    let each = |value: V, sink: &mut dyn Sink<V>| {
+        if stamped {
+            each_object_entries_routed::<S, V, true>(
+                track_origin,
+                entries,
+                value,
+                optional,
+                cursor,
+                &outer_origin,
+                sink,
+            )
+        } else {
+            each_object_entries_routed::<S, V, false>(
+                track_origin,
+                entries,
+                value,
+                optional,
+                cursor,
+                &outer_origin,
+                sink,
+            )
+        }
+    };
     if route == super::eval::ObjectRoute::FanoutThenUnion {
         // #4240: stream the cross product, and take the fold only when it delivered nothing.
         let mut counting = EmittedSink {
             inner: &mut *sink,
             emitted: false,
         };
-        let flow = if track_origin {
-            each_object_entries_yq_generic::<V>(
-                entries,
-                value.clone(),
-                optional,
-                cursor,
-                &mut acc,
-                &outer_origin,
-                &mut counting,
-            )
-        } else {
-            each_object_entries_generic::<S, V>(
-                entries,
-                value.clone(),
-                optional,
-                cursor,
-                &mut acc,
-                &mut counting,
-            )
-        };
+        let flow = each(value.clone(), &mut counting);
         if counting.emitted || !matches!(flow, Flow::Exhausted) {
             return flow;
         }
         let collected = collect_object_generic::<S, V>(entries, &value, optional, cursor);
         return drain_result_generic::<V>(collected, sink);
     }
+    each(value, sink)
+}
+
+/// The streamed object construction of [`object_construction_sink_generic`], through the yq twin
+/// that keeps the object's outer origin when `track_origin`, with the entries stamped or not as
+/// `ON` says ([`EntryStamps`]).
+fn each_object_entries_routed<S: EvalSemantics, V: DocumentValue, const ON: bool>(
+    track_origin: bool,
+    entries: &[ObjectEntry],
+    value: V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    outer: &node_origin::OriginSnapshot,
+    sink: &mut dyn Sink<V>,
+) -> Flow {
+    let mut acc = vec_with_capacity(entries.len());
+    let mut stamps = EntryStamps::<ON>::new();
     if track_origin {
-        each_object_entries_yq_generic::<V>(
+        each_object_entries_yq_generic::<V, ON>(
             entries,
             value,
             optional,
             cursor,
             &mut acc,
-            &outer_origin,
+            &mut stamps,
+            outer,
             sink,
         )
     } else {
-        each_object_entries_generic::<S, V>(entries, value, optional, cursor, &mut acc, sink)
+        each_object_entries_generic::<S, V, ON>(
+            entries,
+            value,
+            optional,
+            cursor,
+            &mut acc,
+            &mut stamps,
+            sink,
+        )
+    }
+}
+
+/// [`build_object_entries_generic`] for a whole construction (`sole`), its entries stamped when
+/// [`entry_stamps_wanted`] says so.
+fn build_object_entries_stamped<S: EvalSemantics, V: DocumentValue>(
+    entries: &[ObjectEntry],
+    value: &V,
+    optional: bool,
+    cursor: Option<V::Cursor>,
+    acc: &mut Vec<(SharableString, OwnedValue)>,
+    out: &mut Vec<OwnedValue>,
+) -> Result<(), ObjectEscapeGeneric> {
+    if entry_stamps_wanted::<S, V::Cursor>(cursor.as_ref()) {
+        build_object_entries_generic::<S, V, true>(
+            entries,
+            value,
+            optional,
+            cursor,
+            true,
+            acc,
+            &mut EntryStamps::new(),
+            out,
+        )
+    } else {
+        build_object_entries_generic::<S, V, false>(
+            entries,
+            value,
+            optional,
+            cursor,
+            true,
+            acc,
+            &mut EntryStamps::new(),
+            out,
+        )
     }
 }
 
@@ -56243,12 +56504,14 @@ fn object_construction_sink_generic<S: EvalSemantics, V: DocumentValue>(
 /// `{"k1": 5, "k2": fi}`) never leak detached origin into sibling entries or the built object
 /// (#7180, #6969), while leaving jq mode's [`each_object_entries_generic`] frame untouched.
 #[inline(never)]
-fn each_object_entries_yq_generic<V: DocumentValue>(
+#[allow(clippy::too_many_arguments)] // STYLE-0004: every param is threaded through the recursion.
+fn each_object_entries_yq_generic<V: DocumentValue, const ON: bool>(
     entries: &[ObjectEntry],
     value: V,
     optional: bool,
     cursor: Option<V::Cursor>,
     acc: &mut Vec<(SharableString, OwnedValue)>,
+    stamps: &mut EntryStamps<ON>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
@@ -56257,7 +56520,9 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
             Ok(object) => object,
             Err(e) => return Flow::Escaped(Control::Error(e)),
         };
-        return match sink.push(GenericItem::Owned(OwnedValue::Object(object.into()))) {
+        return match sink.push(GenericItem::Owned(OwnedValue::Object(
+            stamps.attach(acc, object),
+        ))) {
             Demand::Continue => Flow::Exhausted,
             Demand::Stop => Flow::Stopped { pending: None },
         };
@@ -56265,7 +56530,7 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
 
     match &entry.key {
         ObjectKey::Bare => unreachable!("a bare entry is collected, not streamed"), // patchcov: coverage tolerate-line reason="unreachable: object_construction_sink_generic routes any construction with a bare entry through collect_object_generic first (#2783)"
-        ObjectKey::Literal(name) => each_object_value_yq_generic::<V>(
+        ObjectKey::Literal(name) => each_object_value_yq_generic::<V, ON>(
             ObjectKeySlot::Literal(name.as_str()),
             &entry.value,
             rest,
@@ -56273,6 +56538,7 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
             optional,
             cursor,
             acc,
+            stamps,
             outer,
             sink,
         ),
@@ -56290,7 +56556,7 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
                         Err(control) => return escape.stop(control),
                     };
                     let _outer = outer.enter();
-                    match each_object_value_yq_generic::<V>(
+                    match each_object_value_yq_generic::<V, ON>(
                         ObjectKeySlot::Computed(key_owned),
                         &entry.value,
                         rest,
@@ -56298,6 +56564,7 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
                         optional,
                         cursor,
                         acc,
+                        stamps,
                         outer,
                         sink,
                     ) {
@@ -56313,7 +56580,7 @@ fn each_object_entries_yq_generic<V: DocumentValue>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn each_object_value_yq_generic<V: DocumentValue>(
+fn each_object_value_yq_generic<V: DocumentValue, const ON: bool>(
     key: ObjectKeySlot<'_>,
     value_expr: &Expr,
     rest: &[ObjectEntry],
@@ -56321,6 +56588,7 @@ fn each_object_value_yq_generic<V: DocumentValue>(
     optional: bool,
     cursor: Option<V::Cursor>,
     acc: &mut Vec<(SharableString, OwnedValue)>,
+    stamps: &mut EntryStamps<ON>,
     outer: &node_origin::OriginSnapshot,
     sink: &mut dyn Sink<V>,
 ) -> Flow {
@@ -56332,6 +56600,7 @@ fn each_object_value_yq_generic<V: DocumentValue>(
         cursor,
         &mut |item| {
             escape.begin();
+            let src = EntryStamps::<ON>::stamp_of(&item);
             let val_owned = match generic_item_into_owned::<_, YqSemantics>(item) {
                 Ok(v) => v,
                 Err(control) => return escape.stop(control),
@@ -56354,19 +56623,22 @@ fn each_object_value_yq_generic<V: DocumentValue>(
                 },
             };
             acc.push((key_str, val_owned));
+            stamps.push_src(src);
             let result = {
                 let _outer = outer.enter();
-                each_object_entries_yq_generic::<V>(
+                each_object_entries_yq_generic::<V, ON>(
                     rest,
                     value.clone(),
                     optional,
                     cursor,
                     acc,
+                    stamps,
                     outer,
                     sink,
                 )
             };
             acc.pop();
+            stamps.pop();
             match result {
                 Flow::Exhausted => Demand::Continue,
                 Flow::Stopped { .. } => Demand::Stop,
@@ -56549,12 +56821,11 @@ fn collect_object_generic<S: EvalSemantics, V: DocumentValue>(
         }
         let mut maps = Vec::new();
         let mut acc: Vec<(SharableString, OwnedValue)> = Vec::new();
-        match build_object_entries_generic::<S, V>(
+        match build_object_entries_stamped::<S, V>(
             core::slice::from_ref(entry),
             value,
             optional,
             cursor,
-            true,
             &mut acc,
             &mut maps,
         ) {
@@ -56885,23 +57156,25 @@ fn single_object_jq_sink_generic<S: EvalSemantics, V: DocumentValue>(
 /// object per combination of key and value outputs, keys varying slowest,
 /// every sub-expression evaluated with `cursor` so path-context builtins
 /// inside the construction answer as cursor properties.
-fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
+#[allow(clippy::too_many_arguments)] // STYLE-0004: every param is threaded through the recursion.
+fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue, const ON: bool>(
     entries: &[ObjectEntry],
     value: &V,
     optional: bool,
     cursor: Option<V::Cursor>,
     sole: bool,
     acc: &mut Vec<(SharableString, OwnedValue)>,
+    stamps: &mut EntryStamps<ON>,
     out: &mut Vec<OwnedValue>,
 ) -> Result<(), ObjectEscapeGeneric> {
     let Some((entry, rest)) = entries.split_first() else {
-        let object = if sole {
+        let object = if sole && !EntryStamps::<ON>::reads_pairs() {
             super::eval::object_from_pairs::<S, _>(core::mem::take(acc))
         } else {
             super::eval::object_from_pairs::<S, _>(acc.iter().cloned())
         };
         match object {
-            Ok(object) => out.push(OwnedValue::Object(object.into())),
+            Ok(object) => out.push(OwnedValue::Object(stamps.attach(acc, object))),
             Err(e) => return Err(ObjectEscapeGeneric::Control(Control::Error(e))),
         }
         return Ok(());
@@ -56915,10 +57188,12 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
         match eval_res {
             GenericResult::Owned(val) => {
                 acc.push((SharableString::from(name.as_str()), val));
-                let result = build_object_entries_generic::<S, V>(
-                    rest, value, optional, cursor, sole, acc, out,
+                stamps.push::<V::Cursor>(None);
+                let result = build_object_entries_generic::<S, V, ON>(
+                    rest, value, optional, cursor, sole, acc, stamps, out,
                 );
                 acc.pop();
+                stamps.pop();
                 return result;
             }
             GenericResult::OneCursor(c) => {
@@ -56927,10 +57202,12 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 let val = to_owned_cursor::<S, _>(&c)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
                 acc.push((SharableString::from(name.as_str()), val));
-                let result = build_object_entries_generic::<S, V>(
-                    rest, value, optional, cursor, sole, acc, out,
+                stamps.push(Some(&c));
+                let result = build_object_entries_generic::<S, V, ON>(
+                    rest, value, optional, cursor, sole, acc, stamps, out,
                 );
                 acc.pop();
+                stamps.pop();
                 return result;
             }
             GenericResult::One(v) => {
@@ -56938,10 +57215,12 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 let val = to_owned::<S, _>(&v)
                     .map_err(|e| ObjectEscapeGeneric::Control(Control::Error(e)))?;
                 acc.push((SharableString::from(name.as_str()), val));
-                let result = build_object_entries_generic::<S, V>(
-                    rest, value, optional, cursor, sole, acc, out,
+                stamps.push::<V::Cursor>(None);
+                let result = build_object_entries_generic::<S, V, ON>(
+                    rest, value, optional, cursor, sole, acc, stamps, out,
                 );
                 acc.pop();
+                stamps.pop();
                 return result;
             }
             GenericResult::None => return Ok(()),
@@ -56956,14 +57235,16 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
             }
             other => {
                 let mut vals = Vec::new();
-                let val_trailing = push_generic_owned_values::<_, S>(other, &mut vals);
+                let val_trailing = EntryStamps::<ON>::fold_values::<V, S>(other, &mut vals);
                 let sole = sole && vals.len() == 1;
-                for val in vals {
+                for (val, src) in vals {
                     acc.push((SharableString::from(name.as_str()), val));
-                    let result = build_object_entries_generic::<S, V>(
-                        rest, value, optional, cursor, sole, acc, out,
+                    stamps.push_src(src);
+                    let result = build_object_entries_generic::<S, V, ON>(
+                        rest, value, optional, cursor, sole, acc, stamps, out,
                     );
                     acc.pop();
+                    stamps.pop();
                     result?;
                 }
                 if let Some(control) = val_trailing {
@@ -56990,13 +57271,13 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
 
     for key in keys {
         let mut vals = Vec::new();
-        let val_trailing = push_generic_owned_values::<_, S>(
+        let val_trailing = EntryStamps::<ON>::fold_values::<V, S>(
             eval_single::<S, V>(&entry.value, value.clone(), optional, cursor),
             &mut vals,
         );
         let sole = sole && vals.len() == 1;
 
-        for val in vals {
+        for (val, src) in vals {
             // #2508 (yq mode): same rule as `eval::build_object_entries`'s
             // own arm -- see `eval::yq_construction_key`'s doc comment.
             let key_str = match &key {
@@ -57015,9 +57296,12 @@ fn build_object_entries_generic<S: EvalSemantics, V: DocumentValue>(
                 },
             };
             acc.push((key_str, val));
-            let result =
-                build_object_entries_generic::<S, V>(rest, value, optional, cursor, sole, acc, out);
+            stamps.push_src(src);
+            let result = build_object_entries_generic::<S, V, ON>(
+                rest, value, optional, cursor, sole, acc, stamps, out,
+            );
             acc.pop();
+            stamps.pop();
             result?;
         }
 

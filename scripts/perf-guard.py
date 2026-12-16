@@ -164,7 +164,8 @@ ESCAPES_BYTES = 300 * 1024
 # records), `records-array-2`/`records-array-16` (the records as one JSON array, `[` + records
 # joined by `,\n` + `]`, cut into 2 or 16 files inside a record), `escapes-ndjson` (NDJSON whose
 # strings hold a backslash every few bytes) and `none` (no input file: a `-n` row that reads
-# nothing).
+# nothing). #5429 adds `records-yaml` (the records as block YAML, `users:` and one item each, with an
+# `email`) and `records-yaml-header` (the same text behind one comment line), written as `.yaml`.
 SYNTHETIC_PATTERNS = (
     "records-ndjson",
     "records-doc",
@@ -172,7 +173,13 @@ SYNTHETIC_PATTERNS = (
     "records-array-16",
     "escapes-ndjson",
     "none",
+    "records-yaml",
+    "records-yaml-header",
 )
+# The extension a pattern's files are written with, where it is not `.json`: format detection reads it.
+SYNTHETIC_EXTENSIONS = {"records-yaml": ".yaml", "records-yaml-header": ".yaml"}
+# The one comment line `records-yaml-header` starts with.
+YAML_HEADER = "# Users, one record per item.\n"
 # How many times each of those rows is measured, where every other row takes the median of `--reps`
 # (3). One is enough: their counts were the same on every rep (3 reps of each of two builds on
 # x86_64, every row), and what a row adds to the job is mostly valgrind starting the binary, which
@@ -440,6 +447,15 @@ QUERIES = [
     # shape. Reuses the synthetic `records-doc` fixture (`4,500` records, ~290 KB, 1 rep) with
     # `-o json -I 0` so output formatting does not dilute the evaluator's write/reread work.
     ("doc_yq_assign_select", "records-doc", "290kb", "yq", "(.users[] | select(.active)).y = 1"),
+    # #5429: an object built in yq mode keeps its entries' presentation (comments, quoting, tags,
+    # flow style), so the build first asks whether the text around each value can hold any. The two
+    # rows are the cost of that question on block YAML with none (`yaml_obj_construct`), and with a
+    # single comment at the top (`yaml_header_obj_construct`), where only the first records' windows
+    # reach a mark and every later one must still be answered "plain" without reading it. The
+    # second shape cost +16-18% wall-clock (Apple M6) on #9003's first branch.
+    ("yaml_obj_construct", "records-yaml", "480kb", "yq", '[.users[] | {"n": .name, "e": .email}]'),
+    ("yaml_header_obj_construct", "records-yaml-header", "480kb", "yq",
+     '[.users[] | {"n": .name, "e": .email}]'),
 ]
 
 # Per-query extra CLI flags, inserted between the mode (`jq`/`yq`) and the
@@ -994,6 +1010,22 @@ def synthetic_records():
     return records
 
 
+def records_yaml():
+    """`synthetic_records` as one block YAML document, `{"users": [...]}`, each record an item of
+    plain scalars with an `email` added after `name` (#5429)."""
+    lines = ["users:"]
+    for record in synthetic_records():
+        fields = json.loads(record)
+        fields = {"id": fields["id"], "name": fields["name"],
+                  "email": f"{fields['name']}@example.org", **fields}
+        first = True
+        for key, value in fields.items():
+            text = ("true" if value else "false") if isinstance(value, bool) else value
+            lines.append(f"  {'- ' if first else '  '}{key}: {text}")
+            first = False
+    return "\n".join(lines) + "\n"
+
+
 def cut_points(text, parts):
     """Where `split_text` cuts `text` into `parts`: at `k * len / parts`, moved forward while the cut
     would fall on or right after a newline or space, so a value spans every boundary (a record of the
@@ -1058,14 +1090,17 @@ def write_synthetic_fixtures(tmp):
         "records-array-16": split_text(array, 16),
         "escapes-ndjson": [escapes_ndjson()],
         "none": [],
+        "records-yaml": [records_yaml().encode()],
+        "records-yaml-header": [(YAML_HEADER + records_yaml()).encode()],
     }
     paths = {}
     for pattern in SYNTHETIC_PATTERNS:
         parts = texts[pattern]
         paths[pattern] = []
         for i, part in enumerate(parts):
-            # `.json`, as every fixture here: the extension is what format detection reads.
-            path = os.path.join(tmp, f"{pattern}" + (f".{i:02d}" if len(parts) > 1 else "") + ".json")
+            # The extension is what format detection reads: `.json` but for `SYNTHETIC_EXTENSIONS`.
+            extension = SYNTHETIC_EXTENSIONS.get(pattern, ".json")
+            path = os.path.join(tmp, f"{pattern}" + (f".{i:02d}" if len(parts) > 1 else "") + extension)
             with open(path, "wb") as f:
                 f.write(part)
             paths[pattern].append(path)

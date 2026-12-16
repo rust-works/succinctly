@@ -1416,12 +1416,24 @@ fn key_list<F: DocumentFields>(
 pub(super) fn sequence_of_nodes<C: DocumentCursor>(
     items: Vec<LazyElem<impl DocumentValue<Cursor = C>>>,
 ) -> Result<ResultWithComments, EvalError> {
+    sequence_of_nodes_with(items, |_| None)
+}
+
+/// [`sequence_of_nodes`], with `owned_tree` giving the tree of an element the evaluator built
+/// (ADR-0030 P2, #5429: the presentation its handles resolve to), `None` for the empty tree.
+pub(super) fn sequence_of_nodes_with<C: DocumentCursor>(
+    items: Vec<LazyElem<impl DocumentValue<Cursor = C>>>,
+    owned_tree: impl Fn(&OwnedValue) -> Option<CommentTree>,
+) -> Result<ResultWithComments, EvalError> {
     let mut values = Vec::with_capacity(items.len());
     let mut trees = Vec::with_capacity(items.len());
     for item in items {
         let (value, tree) = match item {
             LazyElem::Cursor(node) => node_pair(&node)?,
-            LazyElem::Owned(value) => (value, CommentTree::empty()),
+            LazyElem::Owned(value) => {
+                let tree = owned_tree(&value).unwrap_or_else(CommentTree::empty);
+                (value, tree)
+            }
         };
         values.push(value);
         trees.push(tree);
@@ -1622,15 +1634,7 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
                     return None;
                 }
                 let (v, mut t) = entry(&e.value)?;
-                // What stood above a sequence element is printed below the entry it lands in.
-                if !t.meta().head_comment().is_empty() {
-                    let mut foot = t.meta().head_comment().to_vec();
-                    foot.extend(t.meta().foot_comment().iter().cloned());
-                    *t.meta_mut() = t.meta().with_head_foot(Vec::new(), foot);
-                }
-                if position > 0 {
-                    unflow_mappings(&v, &mut t);
-                }
+                as_mapping_entry(position, &v, &mut t);
                 values.insert(key.clone(), v);
                 trees.insert(key.clone(), t);
             }
@@ -1669,6 +1673,22 @@ fn construct<C: DocumentCursor>(expr: &Expr, root: &C, depth: usize) -> Option<R
             ))
         }
         _ => None,
+    }
+}
+
+/// The tree of a node's copy, `value`, made the value of entry `position` of a constructed
+/// mapping, as yq prints it there. What stood above a sequence element is printed below the entry
+/// it lands in, and a flow mapping that is not the first entry is printed as a block
+/// ([`unflow_mappings`]). Shared by the traced route and the handles of a built mapping (ADR-0030
+/// P2, #5429), so the two print a mapping entry alike.
+pub(super) fn as_mapping_entry(position: usize, value: &OwnedValue, tree: &mut CommentTree) {
+    if !tree.meta().head_comment().is_empty() {
+        let mut foot = tree.meta().head_comment().to_vec();
+        foot.extend(tree.meta().foot_comment().iter().cloned());
+        *tree.meta_mut() = tree.meta().with_head_foot(Vec::new(), foot);
+    }
+    if position > 0 {
+        unflow_mappings(value, tree);
     }
 }
 
