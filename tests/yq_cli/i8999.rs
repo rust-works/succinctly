@@ -593,3 +593,77 @@ fn writes_pretty_and_dom_route_match_yq_8999() -> Result<()> {
         ),
     ])
 }
+
+/// ADR-0018 rule 4(a): when a two-line held key comment lands on a block scalar, only the first
+/// comment line sits on the block header and the continuation line follows the body, matching the
+/// streaming route and reading back cleanly (yq v4.53.3 puts `# own` inside the block body,
+/// corrupting the scalar value to `"# own\nhi\n"`).
+#[test]
+fn two_line_held_key_comment_on_block_scalar_reads_back_8999() -> Result<()> {
+    let top_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: |\n  hi\n";
+    let top_want = "a: &anc\n  b: [1]\nz: | # floated\n  hi\n\n# own\n";
+    let top_write_want = "a: &anc\n  b: [1]\nz: | # floated\n  hi\n\n# own\nw: 1\n";
+    let nested_doc = "a: &anc # floated\n  b: # own\n    [1]\n  c: |\n    hi\n";
+    let nested_want = "a: &anc\n  b: [1]\n  c: | # floated\n    hi\n  # own\n";
+    let nested_write_want = "a: &anc\n  b: [1]\n  c: | # floated\n    hi\n  # own\nw: 1\n";
+
+    let cases: &[(&str, &[&str], &str, &str, &str)] = &[
+        (
+            ".",
+            &[],
+            top_doc,
+            top_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\"}\n",
+        ),
+        (
+            ".",
+            &["--arg", "k", "v"],
+            top_doc,
+            top_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\"}\n",
+        ),
+        (
+            ".w = 1",
+            &[],
+            top_doc,
+            top_write_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\",\"w\":1}\n",
+        ),
+        (
+            ".",
+            &[],
+            nested_doc,
+            nested_want,
+            "{\"a\":{\"b\":[1],\"c\":\"hi\\n\"}}\n",
+        ),
+        (
+            ".",
+            &["--arg", "k", "v"],
+            nested_doc,
+            nested_want,
+            "{\"a\":{\"b\":[1],\"c\":\"hi\\n\"}}\n",
+        ),
+        (
+            ".w = 1",
+            &[],
+            nested_doc,
+            nested_write_want,
+            "{\"a\":{\"b\":[1],\"c\":\"hi\\n\"},\"w\":1}\n",
+        ),
+    ];
+    for &(filter, args, doc, want_yaml, want_json) in cases {
+        let (rendered, code) = run_yq_stdin(filter, doc, args)?;
+        assert_eq!(
+            (rendered.as_str(), code),
+            (want_yaml, 0),
+            "{args:?} {filter} over {doc:?}"
+        );
+        let (readback, rb_code) = run_yq_stdin(".", &rendered, &["-o=json", "-I=0"])?;
+        assert_eq!(
+            (readback.as_str(), rb_code),
+            (want_json, 0),
+            "read-back of {rendered:?}"
+        );
+    }
+    Ok(())
+}

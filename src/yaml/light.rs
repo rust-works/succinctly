@@ -2997,7 +2997,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 && !value.is_alias()
                             {
                                 match value.style() {
-                                    "flow" => {}
+                                    "flow" if value.is_container() => {}
                                     "literal" | "folded" => header_key_comment = held_key.take(),
                                     _ => taken_key_comment = held_key.take(),
                                 }

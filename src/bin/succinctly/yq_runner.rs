@@ -27258,7 +27258,10 @@ fn entry_line(
 }
 
 /// `rendered` followed by a trailing comment. A block scalar's header is its first
-/// line, and that is where its comment goes (`a: | # c`); anywhere else it is the end.
+/// line, and that is where its first comment line goes (`a: | # c`); any further
+/// comment lines follow the body so they cannot become scalar content or break
+/// read-back (ADR-0018 rule 4(a), matching `light.rs`, #8999). Anywhere else the
+/// comment goes at the end.
 fn with_trailing_comment(rendered: String, comment_suffix: &str) -> String {
     if comment_suffix.is_empty() {
         return rendered;
@@ -27266,7 +27269,10 @@ fn with_trailing_comment(rendered: String, comment_suffix: &str) -> String {
     // The header can be behind a tag (`!foo |-`, `!!str |-` under `style = "tagged"`, #4066).
     if opens_block_scalar(&rendered) {
         if let Some((header, body)) = rendered.split_once('\n') {
-            return format!("{header}{comment_suffix}\n{body}");
+            return match comment_suffix.split_once('\n') {
+                Some((first, rest)) => format!("{header}{first}\n{body}\n{rest}"),
+                None => format!("{header}{comment_suffix}\n{body}"),
+            };
         }
     }
     format!("{rendered}{comment_suffix}")
