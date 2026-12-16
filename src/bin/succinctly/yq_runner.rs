@@ -4171,6 +4171,7 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
         // to back with no separator between them. Only the first result in
         // each `results` group gets a chance at `doc_streamed`'s marker;
         // every later result in the same group gets none.
+        let mut json_merge_state = JsonMergeState::for_results(&results, output_config);
         let mut first_result_in_doc = true;
         for (result, comments) in results {
             // Mirrors the DOM `else` branch's own identical truthiness
@@ -4185,7 +4186,14 @@ fn stream_yaml_sort_keys_alias_fallback<W: Write>(
                     no_doc: output_config.no_doc,
                 });
             first_result_in_doc = false;
-            output_value(writer, &result, &comments, output_config, separator)?;
+            output_value_with_json_merge(
+                writer,
+                &result,
+                &comments,
+                output_config,
+                separator,
+                json_merge_state.as_mut(),
+            )?;
         }
     }
     Ok(num_docs)
@@ -9154,7 +9162,7 @@ fn clear_anchors_recursive(tree: &mut CommentTree) {
 /// Used under `-o=json` when a node was copied (`to_entries`, `pick`, `omit`, `+`, `*`,
 /// `.x = load(...)`, or constructions) so nested `!!merge <<` stays an entry as in yq while quoted
 /// `"<<"` keys still expand via their `*alias` marks (#8740).
-pub(super) fn clear_merge_records_recursive(tree: &mut CommentTree) {
+fn clear_merge_records_recursive(tree: &mut CommentTree) {
     tree.meta_mut().clear_merge_record();
     match tree {
         CommentTree::Leaf(_) | CommentTree::Silent(_) => {}
@@ -9405,21 +9413,23 @@ fn explode_default_merges_for_json(
                         let source_count = sources.len();
                         for (src_idx, &(src_map, src_tree)) in sources.iter().enumerate() {
                             let is_last = src_idx + 1 == source_count;
-                            let expanded_pair =
-                                if src_map.contains_key("<<") && src_map.has_copied_merge() {
-                                    let mut expanded_map = src_map.clone();
-                                    let mut expanded_tree = src_tree.clone();
-                                    explode_default_merge_at_node_at_depth(
-                                        &mut expanded_map,
-                                        &mut expanded_tree,
-                                        anchors,
-                                        visited,
-                                        1,
-                                    )?;
-                                    Some((expanded_map, expanded_tree))
-                                } else {
-                                    None
-                                };
+                            let expanded_pair = if src_map.contains_key("<<")
+                                && (should_expand_double_lt_for_json_visited(src_tree, visited)
+                                    || src_map.has_copied_merge())
+                            {
+                                let mut expanded_map = src_map.clone();
+                                let mut expanded_tree = src_tree.clone();
+                                explode_default_merge_at_node_at_depth(
+                                    &mut expanded_map,
+                                    &mut expanded_tree,
+                                    anchors,
+                                    visited,
+                                    1,
+                                )?;
+                                Some((expanded_map, expanded_tree))
+                            } else {
+                                None
+                            };
                             let (src_map, src_tree) = match &expanded_pair {
                                 Some((em, et)) => (em, et),
                                 None => (src_map, src_tree),
@@ -10881,6 +10891,7 @@ fn tail_safe_for_loaded_cursor(tail: &Expr) -> bool {
                     | Builtin::Inputs
                     | Builtin::InputFilename
                     | Builtin::InputLineNumber
+                    | Builtin::EvalExpr(..)
             )
         )
     })
@@ -10913,6 +10924,7 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
     strip_style: bool,
     sort_keys: bool,
     depth: usize,
+    bindings: &[(String, OwnedValue)],
 ) -> Result<Option<Vec<ResultWithComments>>> {
     const MAX_LOAD_REDIRECT_DEPTH: usize = 8;
     if depth >= MAX_LOAD_REDIRECT_DEPTH || jq::file_ops_disabled() {
@@ -10920,13 +10932,12 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
     }
     let unwrapped = strip_parens(expr);
     if let Expr::Comma(branches) = unwrapped {
-        if !branches.iter().any(starts_with_load_or_eval) {
+        if !bindings.is_empty() || !branches.iter().any(starts_with_load_or_eval) {
             return Ok(None);
         }
-        if cursor.index().has_aliases()
-            && branches
-                .iter()
-                .any(|b| !starts_with_load_or_eval(b) && holds_write(b))
+        if branches
+            .iter()
+            .any(|b| !starts_with_load_or_eval(b) && holds_write(b))
         {
             return Ok(None);
         }
@@ -10974,6 +10985,12 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
             return Ok(None);
         };
         let substituted = jq::substitute_vars_yq(body, [(var, &bound)]);
+        let mut next_bindings: Vec<(String, OwnedValue)> = bindings
+            .iter()
+            .filter(|(k, _)| k.as_str() != var)
+            .cloned()
+            .collect();
+        next_bindings.push((var.to_string(), bound));
         let combined = if rest.is_empty() {
             substituted
         } else {
@@ -10989,6 +11006,7 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
             strip_style,
             sort_keys,
             depth + 1,
+            &next_bindings,
         );
     }
     if let Expr::Builtin(Builtin::EvalExpr(code_expr, ext)) = first {
@@ -11000,6 +11018,11 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
         };
         let Ok(parsed) = jq::parse_with_mode_and_extensions(&code, jq::ParserMode::Yq, *ext) else {
             return Ok(None);
+        };
+        let parsed = if bindings.is_empty() {
+            parsed
+        } else {
+            jq::substitute_vars_yq(&parsed, bindings.iter().map(|(k, v)| (k.as_str(), v)))
         };
         if !starts_with_load_or_eval(&parsed) {
             return Ok(None);
@@ -11019,6 +11042,7 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
             strip_style,
             sort_keys,
             depth + 1,
+            bindings,
         );
     }
     let Expr::Builtin(Builtin::Load(file_expr, jq::LoadKind::Document)) = first else {
@@ -11066,8 +11090,7 @@ fn try_eval_leading_load_for_json<W: AsRef<[u64]> + Clone>(
     if !succinctly::yaml::may_hold_merge_keys(loaded_cursor) {
         return Ok(None);
     }
-    evaluate_yaml_cursor_in_document(loaded_cursor, &tail, sink, false, strip_style, sort_keys)
-        .map(Some)
+    evaluate_yaml_cursor(loaded_cursor, &tail, sink, false, strip_style, sort_keys).map(Some)
 }
 
 /// Whether `node` or anything under it is an `*alias` reference, a mapping key included (#5469).
@@ -23109,7 +23132,7 @@ fn evaluate_yaml_cursor_in_document<W: AsRef<[u64]> + Clone>(
     // every downstream filter matches running the same filter directly on that file.
     if !need_comments && !succinctly::yaml::merge_anchor_to_spec() {
         if let Some(results) =
-            try_eval_leading_load_for_json(cursor, expr, sink, strip_style, sort_keys, 0)?
+            try_eval_leading_load_for_json(cursor, expr, sink, strip_style, sort_keys, 0, &[])?
         {
             return Ok(results);
         }
@@ -24252,7 +24275,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 Ok(vs.into_iter().map(&no_comments).collect())
             }
             GenericResult::ManyCursor(cs) => {
-                let Some(mut vs) = sink.materialize(
+                let Some(vs) = sink.materialize(
                     DiagStyle::Yq,
                     cs.iter()
                         .map(owned_with_comments)
@@ -24261,35 +24284,6 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
                 ) else {
                     return Ok(Vec::new());
                 };
-                // #9015: in default-mode JSON output over multiple cursors (e.g. `.[]` on a
-                // document with nested `<<` merges), an earlier output declaring a merge anchor
-                // (`&mid`) explodes it before a later output (`d`) merges from it, mirroring Go
-                // yq's in-place walk across emitted nodes.
-                if !need_comments && keep_merge_tree && vs.len() > 1 {
-                    let mut declared_anchors = DeclaredAnchorMeta::new();
-                    let mut visited_merge_anchors = std::collections::BTreeSet::new();
-                    for (_, tree) in &vs {
-                        collect_declared_anchors(tree, &mut declared_anchors);
-                    }
-                    for (val, tree) in &mut vs {
-                        if has_non_merge_double_lt(val, tree) {
-                            if let Err(e) = explode_default_merges_for_json(
-                                val,
-                                tree,
-                                &declared_anchors,
-                                &mut visited_merge_anchors,
-                            ) {
-                                sink.report(DiagStyle::Yq, &e, &no_location());
-                                return Ok(Vec::new());
-                            }
-                        } else {
-                            collect_visited_merge_anchors_recursive(
-                                tree,
-                                &mut visited_merge_anchors,
-                            );
-                        }
-                    }
-                }
                 Ok(vs)
             }
             // This is the DOM/slow path (`evaluate_yaml_direct_filtered`'s
@@ -25575,6 +25569,42 @@ fn write_pending_separator<W: Write>(
     Ok(())
 }
 
+/// Cross-result merge-anchor tracking for default-mode `-o=json` emission over multiple results
+/// emitted from one document (e.g. `.[]` on a document with nested `<<` merges, #9015).
+///
+/// Mirrors Go yq's in-place JSON walk across emitted outputs without mutating intermediate values
+/// returned to internal evaluation probes (`eval_alias_remainder`).
+struct JsonMergeState {
+    declared_anchors: DeclaredAnchorMeta,
+    visited_merge_anchors: std::collections::BTreeSet<String>,
+}
+
+impl JsonMergeState {
+    fn for_results(results: &[ResultWithComments], config: &OutputConfig) -> Option<Self> {
+        if config.output_format != OutputFormat::Json
+            || config.json_sourced_floats
+            || succinctly::yaml::merge_anchor_to_spec()
+            || results.len() <= 1
+        {
+            return None;
+        }
+        if !results
+            .iter()
+            .any(|(value, tree)| has_non_merge_double_lt(value, tree))
+        {
+            return None;
+        }
+        let mut declared_anchors = DeclaredAnchorMeta::new();
+        for (_, tree) in results {
+            collect_declared_anchors(tree, &mut declared_anchors);
+        }
+        Some(Self {
+            declared_anchors,
+            visited_merge_anchors: std::collections::BTreeSet::new(),
+        })
+    }
+}
+
 fn output_value<W: Write>(
     writer: &mut W,
     value: &OwnedValue,
@@ -25582,7 +25612,18 @@ fn output_value<W: Write>(
     config: &OutputConfig,
     separator: Option<DocSeparatorArgs<'_>>,
 ) -> Result<()> {
-    write_result(writer, value, comments, config, separator)?;
+    output_value_with_json_merge(writer, value, comments, config, separator, None)
+}
+
+fn output_value_with_json_merge<W: Write>(
+    writer: &mut W,
+    value: &OwnedValue,
+    comments: &CommentTree,
+    config: &OutputConfig,
+    separator: Option<DocSeparatorArgs<'_>>,
+    json_merge_state: Option<&mut JsonMergeState>,
+) -> Result<()> {
+    write_result(writer, value, comments, config, separator, json_merge_state)?;
     // #7025: yq ends each `--debug-node-info` description with an empty line.
     if node_info::enabled() {
         writeln!(writer)?;
@@ -25597,6 +25638,7 @@ fn write_result<W: Write>(
     comments: &CommentTree,
     config: &OutputConfig,
     separator: Option<DocSeparatorArgs<'_>>,
+    json_merge_state: Option<&mut JsonMergeState>,
 ) -> Result<()> {
     // Handle raw output for scalars
     if config.raw_output {
@@ -25930,21 +25972,35 @@ fn write_result<W: Write>(
         && !succinctly::yaml::merge_anchor_to_spec()
         && has_non_merge_double_lt(value, comments)
     {
-        let mut declared_anchors = DeclaredAnchorMeta::new();
-        collect_declared_anchors(comments, &mut declared_anchors);
-        let mut visited_merge_anchors = std::collections::BTreeSet::new();
         let mut cloned = value.clone();
-        if let Err(e) = explode_default_merges_for_json(
-            &mut cloned,
-            comments,
-            &declared_anchors,
-            &mut visited_merge_anchors,
-        ) {
-            anyhow::bail!("{e}");
+        if let Some(state) = json_merge_state {
+            if let Err(e) = explode_default_merges_for_json(
+                &mut cloned,
+                comments,
+                &state.declared_anchors,
+                &mut state.visited_merge_anchors,
+            ) {
+                anyhow::bail!("{e}");
+            }
+        } else {
+            let mut declared_anchors = DeclaredAnchorMeta::new();
+            collect_declared_anchors(comments, &mut declared_anchors);
+            let mut visited_merge_anchors = std::collections::BTreeSet::new();
+            if let Err(e) = explode_default_merges_for_json(
+                &mut cloned,
+                comments,
+                &declared_anchors,
+                &mut visited_merge_anchors,
+            ) {
+                anyhow::bail!("{e}");
+            }
         }
         exploded_json = cloned;
         &exploded_json
     } else {
+        if let Some(state) = json_merge_state {
+            collect_visited_merge_anchors_recursive(comments, &mut state.visited_merge_anchors);
+        }
         value
     };
     let _ = output::take_non_finite_json_write();
@@ -32683,6 +32739,8 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                 // this, `output_value`'s own successful flush of result 1
                 // would flip `any_yaml_doc_output` true in time for result
                 // 2's own (unwanted) separator check to fire on it too.
+                let mut json_merge_state =
+                    JsonMergeState::for_results(&results, &file_output_config);
                 let mut first_result_in_doc = true;
                 for (result, mut comments) in results {
                     let origin = origins.as_mut().and_then(Iterator::next);
@@ -32738,12 +32796,13 @@ fn run_yq_inner(mut args: YqCommand) -> Result<i32> {
                                 })
                         })
                     };
-                    output_value(
+                    output_value_with_json_merge(
                         &mut writer,
                         &result,
                         &comments,
                         &file_output_config,
                         separator,
+                        json_merge_state.as_mut(),
                     )?;
                     if let Some(origin) = origin {
                         printed_origins.printed(origin);
@@ -33014,6 +33073,7 @@ fn render_inplace_doc_results(
         // Tracks "has any *earlier* document in this file already had real output" (#1497).
         let mut any_doc_output_this_file = false;
         for results in doc_results {
+            let mut json_merge_state = JsonMergeState::for_results(results, render.output_config);
             let mut doc_had_output = false;
             for (result, comments) in results {
                 let wants_doc_separator = !doc_had_output
@@ -33045,12 +33105,13 @@ fn render_inplace_doc_results(
                         no_doc: render.output_config.no_doc,
                     })
                 });
-                output_value(
+                output_value_with_json_merge(
                     &mut buf_writer,
                     result,
                     comments,
                     render.output_config,
                     separator,
+                    json_merge_state.as_mut(),
                 )?;
                 if defer_to_nul_check {
                     doc_had_output = true;

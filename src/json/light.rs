@@ -2228,7 +2228,7 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
     /// merge entry (#8766, #9015).
     ///
     /// Zero-cost `false` for every non-bridge index and every jq-mode document (`copied_merges` is
-    /// empty).
+    /// empty); the offset lookup is outlined cold so hot jq paths only inline the empty check.
     #[inline]
     fn has_copied_merge(&self) -> bool {
         let Some(slot) = &self.slot else {
@@ -2237,16 +2237,23 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         if slot.index.copied_merges.is_empty() {
             return false;
         }
+        self.has_copied_merge_slow(slot.index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_copied_merge_slow(&self, index: &JsonIndex<W>) -> bool {
         self.whole_container_cursor()
             .and_then(|c| c.text_position())
-            .is_some_and(|offset| slot.index.has_copied_merge_at(offset))
+            .is_some_and(|offset| index.has_copied_merge_at(offset))
     }
 
     /// Look up `name` in a reindex-bridged object carrying a copied YAML `<<` merge entry (#9015).
     ///
     /// Follows `"<<"` mappings (and sequences of mappings in listed order) recursively with
     /// last-writer-wins precedence, matching `ObjectMap::get_following_copied_merge` and
-    /// `YamlFields::traverse_fields`.
+    /// `YamlFields::traverse_fields`. Past [`MAX_VALUE_TREE_DEPTH`], falls back to a direct key
+    /// match without recursing into `"<<"`, matching `ObjectMap::get_following_copied_merge_cold`.
     #[cold]
     #[inline(never)]
     fn find_cursor_following_copied_merge(
@@ -2258,7 +2265,21 @@ impl<'a, W: AsRef<[u64]>> JsonFields<'a, W> {
         W: Clone,
     {
         if depth >= MAX_VALUE_TREE_DEPTH {
-            return (Ok(None), 0);
+            let mut fields = *self;
+            let mut winner: Option<JsonCursor<'a, W>> = None;
+            let mut walked = 0usize;
+            while let Some((field, rest)) = fields.uncons() {
+                walked += 1;
+                if let StandardJson::String(key_str) = field.key() {
+                    if let Ok(key) = key_str.as_str() {
+                        if key == name {
+                            winner = Some(field.value_cursor());
+                        }
+                    }
+                }
+                fields = rest;
+            }
+            return (Ok(winner), walked);
         }
         let mut fields = *self;
         let mut winner: Option<JsonCursor<'a, W>> = None;

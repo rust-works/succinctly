@@ -18,6 +18,8 @@ const NMERGE: &str =
 
 const THREE: &str = "root: &root\n  w: 0\nbase: &base\n  <<: *root\n  p: 1\nmid: &mid\n  <<: *base\n  q: 2\nd:\n  <<: *mid\n  r: 3\n";
 
+const THREE_QUOTED: &str = "root: &root\n  w: 0\nbase: &base\n  \"<<\": *root\n  p: 1\nmid: &mid\n  <<: *base\n  q: 2\nd:\n  <<: *mid\n  r: 3\n";
+
 const FOUR: &str = "x0: &x0\n  k0: 0\nx1: &x1\n  <<: *x0\n  k1: 1\nx2: &x2\n  <<: *x1\n  k2: 2\nx3: &x3\n  <<: *x2\n  k3: 3\nd:\n  <<: *x3\n  z: 4\n";
 
 const OVERRIDE: &str =
@@ -325,5 +327,115 @@ fn opposite_direction_and_copying_reshapes_keep_inner_merge_key_in_json() -> Res
             "filter={filter}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn review_regressions_probes_comma_writes_shared_nodes_eval_and_quoted_merge_sources() -> Result<()>
+{
+    // Blocker 1: internal probes (`eval_alias_remainder`) must not explode nested `<<` in place.
+    assert_eq!(
+        run_yq_stdin("[.base.p = 9 | .[]]", NMERGE, JSON)?,
+        (
+            "[{\"p\":9},{\"p\":9,\"q\":2},{\"<<\":{\"p\":9},\"q\":2,\"r\":3}]\n".into(),
+            0
+        )
+    );
+    assert_eq!(
+        run_yq_stdin("[.base.p = 9 | (.mid, .d)]", NMERGE, JSON)?,
+        (
+            "[{\"p\":9,\"q\":2},{\"<<\":{\"p\":9},\"q\":2,\"r\":3}]\n".into(),
+            0
+        )
+    );
+    assert_eq!(
+        run_yq_stdin("(.[] as $x | .k = 1 | $x)", NMERGE, JSON)?,
+        (
+            "{\"p\":1}\n{\"p\":1,\"q\":2}\n{\"<<\":{\"p\":1},\"q\":2,\"r\":3}\n".into(),
+            0
+        )
+    );
+
+    // Blocker 2: non-load comma branch writes must not be dropped on non-aliased documents.
+    assert_eq!(
+        run_yq_in_dir(
+            &[
+                "-o=json",
+                "-I=0",
+                "(.f = \"nmerge.yaml\"), (load(.f) | .d.p)"
+            ],
+            Some("f: nonexistent.yaml\n"),
+        )?,
+        ("{\"f\":\"nmerge.yaml\"}\n1\n".into(), 0)
+    );
+    assert_eq!(
+        run_yq_in_dir(
+            &[
+                "-o=json",
+                "-I=0",
+                "(.x = 1), (load(\"nmerge.yaml\") | .d.p), ."
+            ],
+            Some("x: 0\n"),
+        )?,
+        ("{\"x\":1}\n1\n{\"x\":1}\n".into(), 0)
+    );
+
+    // Blocker 3: redirected `load(...)` must install `evaluate_yaml_cursor`'s shared-node scopes.
+    assert_eq!(
+        run_yq_in_dir(
+            &[
+                "-n",
+                "-o=json",
+                "-I=0",
+                "load(\"nmerge.yaml\") | map_values(.p += 1)"
+            ],
+            None,
+        )?,
+        (
+            "{\"base\":{\"p\":4},\"mid\":{\"p\":4,\"q\":2},\"d\":{\"p\":4,\"q\":2,\"r\":3}}\n"
+                .into(),
+            0
+        )
+    );
+
+    // Blocker 4: `as` wrapping `eval("load(...)")` keeps bound variables; `load(...) | eval("filename")`
+    // preserves the loaded file name.
+    assert_eq!(
+        run_yq_in_dir(
+            &[
+                "-n",
+                "-o=json",
+                "-I=0",
+                "9 as $v | eval(\"load(\\\"nmerge.yaml\\\") | .base.p = $v\")"
+            ],
+            None,
+        )?,
+        (
+            "{\"base\":{\"p\":9},\"mid\":{\"p\":9,\"q\":2},\"d\":{\"p\":9,\"q\":2,\"r\":3}}\n"
+                .into(),
+            0
+        )
+    );
+    assert_eq!(
+        run_yq_in_dir(
+            &[
+                "-o=json",
+                "-I=0",
+                "load(\"nmerge.yaml\") | eval(\"filename\")"
+            ],
+            Some("x: 1\n"),
+        )?,
+        ("\"nmerge.yaml\"\n".into(), 0)
+    );
+
+    // Blocker 5: 3-level merge where an intermediate anchor holds a quoted `"<<"` key expands in JSON.
+    assert_eq!(
+        run_yq_stdin(".root.w = 9", THREE_QUOTED, JSON)?,
+        (
+            "{\"root\":{\"w\":9},\"base\":{\"w\":9,\"p\":1},\"mid\":{\"w\":9,\"p\":1,\"q\":2},\"d\":{\"w\":9,\"p\":1,\"q\":2,\"r\":3}}\n"
+                .into(),
+            0
+        )
+    );
     Ok(())
 }

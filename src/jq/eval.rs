@@ -111686,7 +111686,7 @@ fn owned_arith_chain_step<S: EvalSemantics>(expr: &Expr, state: OwnedValue) -> O
 ///
 /// Constant-folds to `map.get(name)` in jq mode (`S::TAG == EvalTag::Yq` is a compile-time `false`).
 #[inline]
-fn lookup_owned_object_field<'a, S: EvalSemantics>(
+pub(super) fn lookup_owned_object_field<'a, S: EvalSemantics>(
     map: &'a ObjectMap,
     name: &str,
 ) -> Option<&'a OwnedValue> {
