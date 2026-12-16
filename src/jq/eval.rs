@@ -3959,10 +3959,12 @@ pub mod alias_identity {
             Expr::Builtin(
                 Builtin::Load(_, LoadKind::Document) | Builtin::EnvObject(_) | Builtin::FromYaml,
             ) => true,
-            Expr::Optional(inner) | Expr::Shared(inner) => {
-                stage_may_yield_loaded_scoped(inner, scope)
-            }
-            Expr::Pipe(stages) | Expr::Comma(stages) => stages
+            Expr::Optional(inner) => stage_may_yield_loaded_scoped(inner, scope),
+            Expr::Shared(shared) => stage_may_yield_loaded_scoped(shared.expr(), scope),
+            Expr::Pipe(stages) => stages
+                .iter()
+                .any(|s| stage_may_yield_loaded_scoped(s, scope)),
+            Expr::Comma(stages) => stages
                 .iter()
                 .any(|s| stage_may_yield_loaded_scoped(s, scope)),
             Expr::If {
@@ -4076,9 +4078,8 @@ pub mod alias_identity {
                 | Builtin::Debug
                 | Builtin::DebugMsg(_),
             ) => true,
-            Expr::Optional(inner) | Expr::Shared(inner) => {
-                stage_keeps_alias_root_scoped(inner, scope)
-            }
+            Expr::Optional(inner) => stage_keeps_alias_root_scoped(inner, scope),
+            Expr::Shared(shared) => stage_keeps_alias_root_scoped(shared.expr(), scope),
             Expr::Pipe(stages) => stages
                 .iter()
                 .all(|s| stage_keeps_alias_root_scoped(s, scope)),
@@ -4150,9 +4151,8 @@ pub mod alias_identity {
                 | Builtin::Debug
                 | Builtin::DebugMsg(_),
             ) => true,
-            Expr::Optional(inner) | Expr::Shared(inner) => {
-                stage_always_keeps_alias_root_scoped(inner, scope)
-            }
+            Expr::Optional(inner) => stage_always_keeps_alias_root_scoped(inner, scope),
+            Expr::Shared(shared) => stage_always_keeps_alias_root_scoped(shared.expr(), scope),
             Expr::Pipe(stages) => stages
                 .iter()
                 .all(|s| stage_always_keeps_alias_root_scoped(s, scope)),
@@ -4275,7 +4275,8 @@ pub mod alias_identity {
     pub(crate) fn is_static_nav_stage(stage: &Expr) -> bool {
         match unwrap_paren(stage) {
             Expr::Field(_) | Expr::Index { .. } => true,
-            Expr::Optional(inner) | Expr::Shared(inner) => is_static_nav_stage(inner),
+            Expr::Optional(inner) => is_static_nav_stage(inner),
+            Expr::Shared(shared) => is_static_nav_stage(shared.expr()),
             Expr::Pipe(stages) => !stages.is_empty() && stages.iter().all(is_static_nav_stage),
             _ => false,
         }
@@ -4289,7 +4290,8 @@ pub mod alias_identity {
                 *idx < 0 || key.is_some() || super::int_mapping_keys::has_scope()
             }
             Expr::Field(name) => yq_field_name_as_index::<YqSemantics>(name).is_some(),
-            Expr::Optional(inner) | Expr::Shared(inner) => nav_stage_needs_pre_doc(inner),
+            Expr::Optional(inner) => nav_stage_needs_pre_doc(inner),
+            Expr::Shared(shared) => nav_stage_needs_pre_doc(shared.expr()),
             Expr::Pipe(stages) => stages.iter().any(nav_stage_needs_pre_doc),
             _ => false,
         }

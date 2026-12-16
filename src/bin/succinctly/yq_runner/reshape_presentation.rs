@@ -1420,7 +1420,7 @@ fn trace_navigation_construction_at_depth<C: DocumentCursor>(
     if let Some((prefix, tail)) = split_staged_navigation_construction(expr) {
         let mut pair = trace_navigation_construction_at_depth(&prefix, root, depth + 1)?;
         for stage in tail {
-            pair = trace_at_depth(stage, &pair, depth + 1)?;
+            pair = trace_at_depth(stage, &pair, &[], depth + 1)?;
         }
         return Some(pair);
     }
@@ -2178,7 +2178,7 @@ fn trace_at_depth(
                         pair = loaded_pair;
                         // Drop any prior guard before installing the new one so drop order
                         // restores the outer state rather than clobbering the newly entered table.
-                        alias_guard = None;
+                        drop(alias_guard.take());
                         match alias_info {
                             Some(info) => {
                                 loaded_groups = Some(info.groups);
@@ -3483,7 +3483,7 @@ mod tests {
     #[test]
     fn reshape_presentation_depth_limit_falls_back() {
         let input = (OwnedValue::Null, CommentTree::empty());
-        assert!(trace_at_depth(&Expr::Identity, &input, MAX_VALUE_TREE_DEPTH).is_none());
+        assert!(trace_at_depth(&Expr::Identity, &input, &[], MAX_VALUE_TREE_DEPTH).is_none());
     }
 
     #[test]
