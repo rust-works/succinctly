@@ -2880,7 +2880,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                 if let Some(first) = key_comments.next() {
                                     key_comment_written = true;
                                     write_line_comment(out, Some(first))?;
-                                    write_extra_line_comments(out, indent, key_comments)?;
+                                    write_extra_line_comments(out, indent, key_comments, true)?;
                                     // Same anchor/tag rendering as the `else`
                                     // arm below, differing only in its leading
                                     // separator: a newline here, because the
@@ -3017,7 +3017,7 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                             sort_keys,
                                         )
                                     })?;
-                                    write_extra_line_comments(out, indent, comments)?;
+                                    write_extra_line_comments(out, indent, comments, false)?;
                                     header_written = true;
                                 }
                             }
@@ -3066,7 +3066,12 @@ impl<'a, W: AsRef<[u64]>> YamlCursor<'a, W> {
                                         let mut key_comments = comment_key.line_comments_raw();
                                         if let Some(first) = key_comments.next() {
                                             write_line_comment(out, Some(first))?;
-                                            write_extra_line_comments(out, indent, key_comments)?;
+                                            write_extra_line_comments(
+                                                out,
+                                                indent,
+                                                key_comments,
+                                                true,
+                                            )?;
                                         }
                                     }
                                 }
@@ -14245,9 +14250,10 @@ fn write_extra_line_comments<'t, Out: core::fmt::Write>(
     out: &mut Out,
     indent: &str,
     rest: impl Iterator<Item = &'t str>,
+    leading_blank_at_root: bool,
 ) -> core::fmt::Result {
     for (i, extra) in rest.enumerate() {
-        if i == 0 && indent.is_empty() {
+        if i == 0 && leading_blank_at_root && indent.is_empty() {
             out.write_char('\n')?;
         }
         out.write_char('\n')?;

@@ -27270,7 +27270,13 @@ fn with_trailing_comment(rendered: String, comment_suffix: &str) -> String {
     if opens_block_scalar(&rendered) {
         if let Some((header, body)) = rendered.split_once('\n') {
             return match comment_suffix.split_once('\n') {
-                Some((first, rest)) => format!("{header}{first}\n{body}\n{rest}"),
+                Some((first, rest)) => {
+                    // Omit any leading blank line before continuation comments right after a
+                    // block scalar body: for keep-chomping (`|+`/`>+`) a blank line before a
+                    // column-0 comment is parsed as an extra trailing newline in the scalar.
+                    let rest = rest.trim_start_matches('\n');
+                    format!("{header}{first}\n{body}\n{rest}")
+                }
                 None => format!("{header}{comment_suffix}\n{body}"),
             };
         }

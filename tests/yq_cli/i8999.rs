@@ -595,19 +595,40 @@ fn writes_pretty_and_dom_route_match_yq_8999() -> Result<()> {
 }
 
 /// ADR-0018 rule 4(a): when a two-line held key comment lands on a block scalar, only the first
-/// comment line sits on the block header and the continuation line follows the body, matching the
-/// streaming route and reading back cleanly (yq v4.53.3 puts `# own` inside the block body,
-/// corrupting the scalar value to `"# own\nhi\n"`).
+/// comment line sits on the block header and the continuation line follows the body with no
+/// leading blank line (which would become a trailing newline in keep-chomping `|+`/`>+` scalars),
+/// matching across streaming and DOM routes and reading back cleanly (yq v4.53.3 puts `# own`
+/// inside the block body, corrupting the scalar value to `"# own\nhi\n"`).
 #[test]
 fn two_line_held_key_comment_on_block_scalar_reads_back_8999() -> Result<()> {
     let top_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: |\n  hi\n";
-    let top_want = "a: &anc\n  b: [1]\nz: | # floated\n  hi\n\n# own\n";
-    let top_write_want = "a: &anc\n  b: [1]\nz: | # floated\n  hi\n\n# own\nw: 1\n";
+    let top_want = "a: &anc\n  b: [1]\nz: | # floated\n  hi\n# own\n";
+    let top_write_want = "a: &anc\n  b: [1]\nz: | # floated\n  hi\n# own\nw: 1\n";
+
     let nested_doc = "a: &anc # floated\n  b: # own\n    [1]\n  c: |\n    hi\n";
     let nested_want = "a: &anc\n  b: [1]\n  c: | # floated\n    hi\n  # own\n";
     let nested_write_want = "a: &anc\n  b: [1]\n  c: | # floated\n    hi\n  # own\nw: 1\n";
 
+    let lit_keep_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: |+\n  hi\n\n";
+    let lit_keep_want = "a: &anc\n  b: [1]\nz: |+ # floated\n  hi\n\n# own\n";
+    let lit_keep_write_want = "a: &anc\n  b: [1]\nz: |+ # floated\n  hi\n\n# own\nw: 1\n";
+
+    let folded_keep_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: >+\n  hi\n\n";
+    let folded_keep_want = "a: &anc\n  b: [1]\nz: >+ # floated\n  hi\n\n# own\n";
+    let folded_keep_write_want = "a: &anc\n  b: [1]\nz: >+ # floated\n  hi\n\n# own\nw: 1\n";
+
+    let lit_keep_sib_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: |+\n  hi\n\nw: 1\n";
+    let lit_keep_sib_want = "a: &anc\n  b: [1]\nz: |+ # floated\n  hi\n\n# own\nw: 1\n";
+    let lit_keep_sib_write_want = "a: &anc\n  b: [1]\nz: |+ # floated\n  hi\n\n# own\nw: 2\n";
+
+    let nl_only_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: |+\n  \n\n";
+    let nl_only_want = "a: &anc\n  b: [1]\nz: |+ # floated\n\n\n# own\n";
+    let nl_only_write_want = "a: &anc\n  b: [1]\nz: |+ # floated\n\n\n# own\nw: 1\n";
+
+    let scalar_doc = "a: &anc # floated\n  b: # own\n    [1]\nz: 1\n";
+
     let cases: &[(&str, &[&str], &str, &str, &str)] = &[
+        // Clipped `|` at root and nested.
         (
             ".",
             &[],
@@ -649,6 +670,109 @@ fn two_line_held_key_comment_on_block_scalar_reads_back_8999() -> Result<()> {
             nested_doc,
             nested_write_want,
             "{\"a\":{\"b\":[1],\"c\":\"hi\\n\"},\"w\":1}\n",
+        ),
+        // Keep-chomping `|+` with trailing blank line.
+        (
+            ".",
+            &[],
+            lit_keep_doc,
+            lit_keep_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\"}\n",
+        ),
+        (
+            ".",
+            &["--arg", "k", "v"],
+            lit_keep_doc,
+            lit_keep_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\"}\n",
+        ),
+        (
+            ".w = 1",
+            &[],
+            lit_keep_doc,
+            lit_keep_write_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\",\"w\":1}\n",
+        ),
+        // Keep-chomping `>+` with trailing blank line.
+        (
+            ".",
+            &[],
+            folded_keep_doc,
+            folded_keep_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\"}\n",
+        ),
+        (
+            ".",
+            &["--arg", "k", "v"],
+            folded_keep_doc,
+            folded_keep_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\"}\n",
+        ),
+        (
+            ".w = 1",
+            &[],
+            folded_keep_doc,
+            folded_keep_write_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\",\"w\":1}\n",
+        ),
+        // Keep-chomping `|+` with a following sibling.
+        (
+            ".",
+            &[],
+            lit_keep_sib_doc,
+            lit_keep_sib_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\",\"w\":1}\n",
+        ),
+        (
+            ".",
+            &["--arg", "k", "v"],
+            lit_keep_sib_doc,
+            lit_keep_sib_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\",\"w\":1}\n",
+        ),
+        (
+            ".w = 2",
+            &[],
+            lit_keep_sib_doc,
+            lit_keep_sib_write_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\",\"w\":2}\n",
+        ),
+        // Newline-only keep-chomping `|+`.
+        (
+            ".",
+            &[],
+            nl_only_doc,
+            nl_only_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"\\n\\n\"}\n",
+        ),
+        (
+            ".",
+            &["--arg", "k", "v"],
+            nl_only_doc,
+            nl_only_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"\\n\\n\"}\n",
+        ),
+        (
+            ".w = 1",
+            &[],
+            nl_only_doc,
+            nl_only_write_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"\\n\\n\",\"w\":1}\n",
+        ),
+        // DOM write producing a keep-chomping `|+` block scalar.
+        (
+            ".z = \"hi\\n\\n\"",
+            &[],
+            scalar_doc,
+            lit_keep_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\"}\n",
+        ),
+        (
+            ".z = \"hi\\n\\n\" | .w = 1",
+            &[],
+            scalar_doc,
+            lit_keep_write_want,
+            "{\"a\":{\"b\":[1]},\"z\":\"hi\\n\\n\",\"w\":1}\n",
         ),
     ];
     for &(filter, args, doc, want_yaml, want_json) in cases {
