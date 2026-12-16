@@ -897,6 +897,7 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)] // calls the SSSE3 scan once SSSE3 is detected
     fn simd_lanes_match_the_scalar_predicates_5429() {
         if crate::util::simd::note_simd_skip_unless(ssse3::available(), "ssse3") {
             // SAFETY: SSSE3 was just detected.
