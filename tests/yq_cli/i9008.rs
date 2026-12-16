@@ -117,6 +117,16 @@ fn bound_slice_keeps_metadata_after_write_9008() -> Result<()> {
             ".a[1:] as $s | .a[2] = 99 | $s[3].p | [., path, line]",
             "[1,[\"a\",1,\"p\"],5]\n",
         ),
+        (
+            RICH,
+            "[.a[1:] as $s | .a[1] = 99 | $s | .[0] | line]",
+            "[5]\n",
+        ),
+        (
+            RICH,
+            ".a[1:] as $s | .a[2:] as $s | .a[1] = 99 | $s | .[0] | [., line, line_comment]",
+            "[\"7\",8,\"tagged\"]\n",
+        ),
     ] {
         let (stdout, stderr, code) = json(filter, doc)?;
         assert_eq!(

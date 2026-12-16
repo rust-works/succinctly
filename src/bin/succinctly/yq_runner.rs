@@ -19650,6 +19650,28 @@ fn any_safe_comma_write(
     })
 }
 
+/// Whether an `as` binding needs live cursor or slice provenance preserved in `body` (#9008).
+///
+/// [`evaluate_alias_write_remainder`] substitutes `$var` via `substitute_vars_yq` (which drops
+/// `BindOrigin::Node` and `BindSliceMembers`) and re-indexes the written document into a fresh
+/// cursor, stripping original line/column/comment/anchor metadata and YAML presentation.
+fn as_needs_live_cursor_origin(source: &Expr, var: &str, body: &Expr) -> bool {
+    let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
+    if !uses_var {
+        return false;
+    }
+    let has_slice = |expr: &Expr| {
+        jq::walk::any_subexpr(expr, &mut |e| {
+            matches!(e, Expr::Slice { .. } | Expr::SliceExpr { .. })
+        })
+    };
+    has_slice(source)
+        || matches!(strip_parens(source), Expr::Array(_))
+        || has_slice(body)
+        || reads_node_context(body)
+        || jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Kind | Builtin::Type))
+}
+
 /// Whether `expr` has a shape handled by [`evaluate_alias_write_remainder`] (or
 /// [`split_trailing_static_nav`]), checked statically before evaluating an `as` source or
 /// construction (#8717).
@@ -19664,11 +19686,13 @@ fn has_alias_write_remainder_shape(
         return true;
     }
     let (defs, inner) = peel_and_expand(expr);
-    if let Expr::As { body, .. } = &*inner {
-        return has_alias_write_remainder_shape(&wrap_func_defs(&defs, (**body).clone()), groups);
-    }
-    if let Expr::YqAsWithOuter(b) = &*inner {
-        return has_alias_write_remainder_shape(&wrap_func_defs(&defs, b.body.clone()), groups);
+    if let Some((source, var, body)) = match &*inner {
+        Expr::As { expr, var, body } => Some((expr.as_ref(), var.as_str(), body.as_ref())),
+        Expr::YqAsWithOuter(b) => Some((&b.expr, b.var.as_str(), &b.body)),
+        _ => None,
+    } {
+        return !as_needs_live_cursor_origin(source, var, body)
+            && has_alias_write_remainder_shape(&wrap_func_defs(&defs, body.clone()), groups);
     }
     if let Some(raw_branches) = top_level_comma_branches(&inner) {
         return any_safe_comma_write(&raw_branches, &defs, groups);
@@ -20379,7 +20403,9 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
                         if jq::walk::any_subexpr(p, &mut |pe| matches!(pe, Expr::Var(v) if v == var))
                 )
             });
-        if !has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg {
+        if as_needs_live_cursor_origin(source, var, body)
+            || (!has_alias_write_remainder_shape(&wrapped_body, &groups) && !var_in_path_arg)
+        {
             return Ok(None);
         }
         let probed_source = if holds_write(source) {
