@@ -2801,7 +2801,7 @@ pub mod alias_identity {
             let kept = |members: &Vec<Vec<OwnedValue>>| -> Vec<Vec<OwnedValue>> {
                 members
                     .iter()
-                    .filter(|member| position_key(member).is_none_or(|key| !cut.contains(&key)))
+                    .filter(|member| !position_key(member).is_some_and(|key| cut.contains(&key)))
                     .cloned()
                     .collect()
             };
@@ -5672,7 +5672,7 @@ pub mod alias_identity {
             Expr::Paren(inner) => value_source(inner),
             Expr::As { body, .. } => value_source(body),
             Expr::Arithmetic { left, .. } | Expr::Alternative(left, _) => value_source(left),
-            Expr::Comma(parts) if parts.iter().any(|part| builds(part)) => ValueSource::Built,
+            Expr::Comma(parts) if parts.iter().any(builds) => ValueSource::Built,
             Expr::Pipe(stages) => {
                 let mut stages = stages
                     .iter()
