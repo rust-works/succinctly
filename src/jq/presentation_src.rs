@@ -29,15 +29,16 @@ use super::value::SrcRef;
 /// scalar (`|`, `>`), an anchor or alias (`&`, `*`), a tag (`!`), an explicit key or a directive
 /// (`?`, `%`), a merge key (`<`), a document marker (`--`); a spelling the value does not keep
 /// (`~`, an `N` before `u` for `Null`/`NULL`, a `T` before `r` and an `F` before `a` for
-/// `True`/`TRUE`/`False`/`FALSE`); or an empty value ([`empty_value_line_ends_at`]). Every other spelling
+/// `True`/`TRUE`/`False`/`FALSE`); or an empty value (a key or a dash with nothing after it). Every other spelling
 /// yq keeps (`0x1F`, `1e3`, `+5`, `.inf`) the value itself keeps.
 pub fn may_hold_presentation(text: &[u8]) -> bool {
     may_hold_presentation_in(text, 0, text.len())
 }
 
-/// [`may_hold_presentation`] for the lines of `text` in `from..to`, the copied node's own: a small
-/// copy out of a large plain document reads only its own lines. An empty value on the last line
-/// is judged by the line after it, wherever that is.
+/// [`may_hold_presentation`] for the lines of `text` in `from..to`, the copied node's own.
+///
+/// A small copy out of a large plain document reads only its own lines. An empty value on the
+/// last line is judged by the line after it, wherever that is.
 pub fn may_hold_presentation_in(text: &[u8], from: usize, to: usize) -> bool {
     // A fixed-size block is tested without a branch per byte, which the compiler vectorizes
     // (about 0.1 ns a byte on an Apple M-series core). Each byte is tested with the one after it:
