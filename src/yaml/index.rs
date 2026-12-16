@@ -1437,7 +1437,7 @@ impl<W: AsRef<[u64]>> YamlIndex<W> {
     #[inline]
     /// Whether `text`, this index's own, may hold presentation anywhere that a copied node carries
     /// and its value does not ([`crate::jq::presentation_src::may_hold_presentation`]): every
-    /// [`PresentationBlocks`] block is read, up to the first that may, and kept with the index, so
+    /// 4 KB block of it is read, up to the first that may, and kept with the index, so
     /// every document of a `---` stream shares one reading. A large array copied out of a plain
     /// document asks this once instead of once per element.
     pub fn document_may_hold_presentation(&self, text: &[u8]) -> bool {
