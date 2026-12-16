@@ -251,7 +251,14 @@ fn overlapping_and_dynamic_selective_assign_keeps_reread_8972() -> Result<()> {
             "{\"a\":[{\"b\":[{\"y\":1}]}]}\n",
         )],
     )?;
-    // ADR-0018 rule 4(b): yq's Pass 2 drops or misses these writes; succinctly keeps Pass 1.
+    check(
+        "items: [{active: true}, {active: true, z: 1}]\n",
+        &[(
+            "(.items[] | select(. == {\"active\": true})).y = 1",
+            "{\"items\":[{\"active\":true},{\"active\":true,\"z\":1}]}\n",
+        )],
+    )?;
+    // ADR-0018 rule 4(b): yq's Pass 2 leaves `null` at the created key; succinctly keeps Pass 1.
     check(
         "items: [{a: 1}, {sub: {x: 2}}]\n",
         &[(
@@ -277,13 +284,6 @@ fn overlapping_and_dynamic_selective_assign_keeps_reread_8972() -> Result<()> {
         &[(
             "(.items[] | select(has(\"y\") | not)).y = 1",
             "{\"items\":[{\"a\":1,\"y\":1},{\"y\":2}]}\n",
-        )],
-    )?;
-    check(
-        "items: [{active: true}, {active: true, z: 1}]\n",
-        &[(
-            "(.items[] | select(. == {\"active\": true})).y = 1",
-            "{\"items\":[{\"active\":true,\"y\":1},{\"active\":true,\"z\":1}]}\n",
         )],
     )?;
     check(
