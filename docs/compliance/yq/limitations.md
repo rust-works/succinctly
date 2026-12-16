@@ -9201,6 +9201,7 @@ A pipe of such appends (`.a += .c | .a += .b`) keeps them too, and a sequence a 
 The appended nodes are still plain in a pipe with a stage that is no such append (`.a += .c | .x = 1`) or that reads a node another stage writes (`.a += .a[0] | .a += .b`), and in a construction that copies the document it is written into (`.x = [.]`).
 A flow sequence drops the comment that yq writes inside it (`f: ['p', 'w', # bee` / `]`).
 A copy onto a sequence item takes the head comment of the item it copies (`.a[0] = .a[1]`, [#9041](https://github.com/rust-works/succinctly/issues/9041)); an item copied to a mapping value still drops it, where yq writes it below a scalar (`c: 'x'` / `# one`) or above a mapping's first key.
+Such a copy drops the item's foot comment too, which yq writes below the value (`.b = .a[0]` over `- x` / `# fx` prints `b: x` / `# fx`).
 A single-quoted or folded style is not copied onto a string with a line break, nor a literal style onto one with a carriage return or a Unicode line break, as writing them here would not read back as the same string: `'x'` with `.a += .c` over `c: "a\nb"` writes a `|-` block where yq writes a single-quoted scalar.
 An anchor on a key of a copied mapping is not copied either, as yq declares it a second time.
 Under `--eval-all` both print every sequence as a block, as that route drops the presentation of any write (#4380).

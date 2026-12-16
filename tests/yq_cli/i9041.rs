@@ -56,3 +56,123 @@ fn test_9041_a_copied_mapping_items_brings_its_head_comment() -> Result<()> {
         ],
     )
 }
+
+fn check_docs(rows: &[(&str, &str, &str)]) -> Result<()> {
+    for &(doc, filter, want) in rows {
+        let (out, code) = run_yq_stdin(filter, doc, &[])?;
+        assert_eq!(code, 0, "{filter} over {doc:?}");
+        assert_eq!(out, want, "{filter} over {doc:?}");
+    }
+    Ok(())
+}
+
+/// The foot comment goes with a copied item too, and a target keeps its own when the source has
+/// none. A mapping value's foot is its key's and stays.
+#[test]
+fn test_9041_a_copied_item_brings_its_foot_comment() -> Result<()> {
+    check_docs(&[
+        (
+            "a:\n  - x\n  # fx\n\n  - y\nb: 1\n",
+            ".a[1] = .a[0]",
+            "a:\n  - x\n  # fx\n\n  - x\n  # fx\nb: 1\n",
+        ),
+        (
+            "a:\n  - x\n  - y\n  # tf\n",
+            ".a[0] = .a[1]",
+            "a:\n  - y\n  # tf\n\n  - y\n  # tf\n",
+        ),
+        (
+            "a:\n  - x\n  # fx\n  - y\n  # fy\n",
+            ".a[1] = .a[0]",
+            "a:\n  - x\n  # fx\n  - x\n  # fy\n",
+        ),
+        (
+            "a:\n  - x\n  - y\n  # fy\n",
+            ".a[1] = .a[0]",
+            "a:\n  - x\n  - x\n  # fy\n",
+        ),
+        (
+            "a:\n  - k: x\n    # fk\n  - y\n",
+            ".a[1] = .a[0]",
+            "a:\n  - k: x\n    # fk\n  - k: x\n    # fk\n",
+        ),
+        (
+            "a:\n  - x\n  # fx\n\n  - y\n",
+            ".a[1] = (.a[0], .a[0])",
+            "a:\n  - x\n  # fx\n\n  - x\n  # fx\n",
+        ),
+        (
+            "a:\n  - x\n  - y\nb: z\n# fb\nc: 1\n",
+            ".a[1] = .b",
+            "a:\n  - x\n  - z\nb: z\n# fb\nc: 1\n",
+        ),
+    ])
+}
+
+/// The lines between a key and a value deferred below it are the value's own: a copy takes them
+/// above a scalar or flow item, inside a block item, and as a mapping value's own deferred head.
+#[test]
+fn test_9041_a_copied_mapping_value_brings_its_deferred_head() -> Result<()> {
+    check_docs(&[
+        (
+            "a:\n  # one\n  - x\n  - y\nb:\n  # hv\n  [1]\n",
+            ".a[1] = .b",
+            "a:\n  # one\n  - x\n  # hv\n  - [1]\nb: [\n  # hv\n  1]\n",
+        ),
+        (
+            "a:\n  # one\n  - x\n  - y\nb:\n  # hv\n  - 1\n",
+            ".a[1] = .b",
+            "a:\n  # one\n  - x\n  - # hv\n    - 1\nb:\n  # hv\n  - 1\n",
+        ),
+        (
+            "a:\n  - x\n  - y\nb:\n  # hv\n  q\n",
+            ".a[1] = .b",
+            "a:\n  - x\n  # hv\n  - q\nb: q\n# hv\n",
+        ),
+        (
+            "a:\n  - x\n  - y\nb:\n  # hv\n  k: 1\n",
+            ".a[1] = .b",
+            "a:\n  - x\n  - # hv\n    k: 1\nb:\n  # hv\n  k: 1\n",
+        ),
+        (
+            "a:\n  - x\n  - y\nb:\n  # hv\n  [1]\n",
+            ".a[0] = .b",
+            "a:\n  # hv\n  - [1]\n  - y\nb: [\n  # hv\n  1]\n",
+        ),
+        (
+            "a: 1\nb:\n  # hv\n  q\n",
+            ".a = .b",
+            "a: q\n# hv\nb: q\n# hv\n",
+        ),
+        (
+            "a: 1\nb:\n  # hv\n  k: 1\n",
+            ".a = .b",
+            "a:\n  # hv\n  k: 1\nb:\n  # hv\n  k: 1\n",
+        ),
+        (
+            "a: 1\nb:\n  # hv\n  - 1\n",
+            ".a = .b",
+            "a:\n  # hv\n  - 1\nb:\n  # hv\n  - 1\n",
+        ),
+        (
+            "a: 1\nb:\n  # hv\n  {k: 1}\n",
+            ".a = .b",
+            "a: {\n  # hv\n  k: 1}\nb: {\n  # hv\n  k: 1}\n",
+        ),
+        (
+            "a: 1\nb:\n  # hv\n  [1]\n",
+            ".a = .b",
+            "a: [\n  # hv\n  1]\nb: [\n  # hv\n  1]\n",
+        ),
+        (
+            "a:\n  # ha\n  [0]\nb: [1]\n",
+            ".a = .b",
+            "a: [\n  # ha\n  1]\nb: [1]\n",
+        ),
+        (
+            "a:\n  # ha\n  - 0\nb:\n  # hb\n  - 1\n",
+            ".a = .b",
+            "a:\n  # hb\n  - 1\nb:\n  # hb\n  - 1\n",
+        ),
+    ])
+}

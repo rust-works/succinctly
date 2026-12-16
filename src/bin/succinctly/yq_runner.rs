@@ -14636,9 +14636,10 @@ fn collect_copy_chain(expr: &Expr) -> Option<Vec<CopyStage<'_>>> {
 /// A scalar's quoting and an explicit tag, and a container's tag, are copied by
 /// [`copied_scalar_presentation`] and [`copied_container_tag`] (#5257).
 ///
-/// Not copied here: the node's own head and foot lines, and an anchor declaration, which the
-/// target never takes ([`propagate_assign_alias_marks`] owns every alias mark, so the copy
-/// carries none).
+/// A sequence item also takes the head and foot lines of the node it copies, and a mapping value
+/// the lines above a deferred value it copies ([`copy_source`], #9041). Never copied: an anchor
+/// declaration, which the target never takes ([`propagate_assign_alias_marks`] owns every alias
+/// mark, so the copy carries none).
 ///
 /// The copy is made only when the finished value at the target equals the value at the source:
 /// a source a later stage rewrites (`.c = .b | .b = 5`) has presentation that no longer
@@ -14817,20 +14818,34 @@ fn propagate_assign_copied_presentation(
                                 copied = Some((copied_node(meta, source, read, old), *read));
                             }
                             if let Some((mut copy, _)) = copied {
-                                // A sequence item takes the head comment of the item it copies
-                                // (#9041); a mapping value's head is its key's, which stays.
-                                let head = sources
+                                // A sequence item takes the head and foot comments of the item it
+                                // copies, each only where the copy has one (#9041); a mapping
+                                // value's are its key's, which stay.
+                                if matches!(path_steps.last(), Some(TreeStep::Index(_))) {
+                                    let last = |lines: fn(&NodeMeta) -> &[String]| {
+                                        sources
+                                            .iter()
+                                            .rev()
+                                            .map(|(source, _)| lines(source.meta()))
+                                            .find(|lines| !lines.is_empty())
+                                    };
+                                    let head = last(NodeMeta::head_comment)
+                                        .unwrap_or(copy.meta().head_comment())
+                                        .to_vec();
+                                    let foot = last(NodeMeta::foot_comment)
+                                        .unwrap_or(copy.meta().foot_comment())
+                                        .to_vec();
+                                    *copy.meta_mut() = copy.meta().with_head_foot(head, foot);
+                                } else if let Some(value_head) = sources
                                     .iter()
                                     .rev()
-                                    .map(|(source, _)| source.meta().head_comment())
-                                    .find(|head| !head.is_empty())
-                                    .unwrap_or_default();
-                                if !head.is_empty()
-                                    && matches!(path_steps.last(), Some(TreeStep::Index(_)))
+                                    .map(|(source, _)| source.meta().value_head())
+                                    .find(|lines| !lines.is_empty())
                                 {
-                                    let foot = copy.meta().foot_comment().to_vec();
+                                    // A mapping value takes the lines above a deferred scalar or
+                                    // flow value it copies (a block one's ride its first entry).
                                     *copy.meta_mut() =
-                                        copy.meta().with_head_foot(head.to_vec(), foot);
+                                        copy.meta().with_value_head(value_head.to_vec());
                                 }
                                 *target = copy;
                             }
@@ -15013,15 +15028,37 @@ fn scalar_arithmetic_node(
     }
 }
 
-/// The node a copy reads at `steps`: the head comment of a mapping value is its key's, which a copy
-/// does not take (#9041), so only a sequence item's stays.
+/// The node a copy reads at `steps` (#9041). A mapping value's head and foot comments are its
+/// key's, which a copy does not take, but the lines between the key and a value deferred below it
+/// are the value's own (#8783): they go above a scalar or flow value, where a mapping value keeps
+/// them as its own deferred head, and above the first entry of a block one.
 fn copy_source(node: &CommentTree, steps: &[TreeStep<'_>]) -> CommentTree {
     let mut node = node.clone();
-    if !matches!(steps.last(), Some(TreeStep::Index(_))) && !node.meta().head_comment().is_empty() {
-        *node.meta_mut() = node
-            .meta()
-            .with_head_foot(Vec::new(), node.meta().foot_comment().to_vec());
+    let meta = node.meta();
+    if matches!(steps.last(), Some(TreeStep::Index(_)))
+        || meta.head_comment().is_empty()
+            && meta.foot_comment().is_empty()
+            && meta.value_head().is_empty()
+    {
+        return node;
     }
+    let mut head = node.meta().value_head().to_vec();
+    if node.meta().style != "flow" {
+        let first = match &mut node {
+            CommentTree::Array(_, items) => items.first_mut(),
+            CommentTree::Object(_, fields, _) => fields.first_mut().map(|(_, field)| field),
+            CommentTree::Leaf(_) | CommentTree::Silent(_) => None,
+        };
+        if let Some(first) = first.filter(|first| first.meta().head_comment().is_empty()) {
+            let foot = first.meta().foot_comment().to_vec();
+            *first.meta_mut() = first.meta().with_head_foot(std::mem::take(&mut head), foot);
+        }
+    }
+    let value_head = head.clone();
+    *node.meta_mut() = node
+        .meta()
+        .with_head_foot(head, Vec::new())
+        .with_value_head(value_head);
     node
 }
 
