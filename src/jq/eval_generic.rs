@@ -63899,13 +63899,15 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
                             }
                         }
                         Ok(LazyElem::Owned(_)) => {}
-                        Err(e) => {
+                        Err(Control::Error(e)) => {
                             return Some(if suppresses(&e, optional) {
                                 GenericResult::None
                             } else {
                                 GenericResult::Error(e)
                             });
                         }
+                        Err(Control::Break(l)) => return Some(GenericResult::Break(l)),
+                        Err(Control::Halt(h)) => return Some(GenericResult::Halt(h)),
                     }
                 }
             }
@@ -64108,13 +64110,15 @@ fn yq_omit_of_document_sequence<S: EvalSemantics, V: DocumentValue>(
                                 }
                                 Ok(LazyElem::Owned(v)) => args
                                     .push(YqScalarNode::of_owned(&v).map(YqScalarNode::into_owned)),
-                                Err(e) => {
+                                Err(Control::Error(e)) => {
                                     return Some(if suppresses(&e, optional) {
                                         GenericResult::None
                                     } else {
                                         GenericResult::Error(e)
                                     });
                                 }
+                                Err(Control::Break(l)) => return Some(GenericResult::Break(l)),
+                                Err(Control::Halt(h)) => return Some(GenericResult::Halt(h)),
                             }
                         }
                     }
