@@ -2813,15 +2813,8 @@ pub mod alias_identity {
             table
         }
 
-        /// Whether the write being made is the filter's first, over the document as read
-        /// (#8139): no earlier stage has written, so every position the table names is still the
-        /// node it names.
-        fn first_write_over(&self, doc: &OwnedValue) -> bool {
-            self.fresh_over(!self.wrote.get(), doc)
-        }
-
-        /// [`Self::first_write_over`] with whether nothing was written sampled by the caller
-        /// (`first`), before its own write marked the table.
+        /// Whether the write being made is the filter's first (`first`, sampled before the write
+        /// marked the table), over the document as read (#9009).
         fn fresh_over(&self, first: bool, doc: &OwnedValue) -> bool {
             first && self.pristine.as_ref() == Some(doc)
         }
