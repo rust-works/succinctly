@@ -186,6 +186,8 @@ mod imp {
     struct Open {
         slot: u32,
         token: usize,
+        /// Set once a mapping construction found the whole document plain: no later one stamps.
+        plain_constructions: bool,
     }
 
     thread_local! {
@@ -220,7 +222,13 @@ mod imp {
             next.set(slot.wrapping_add(1));
             slot
         });
-        let previous = OPEN.with(|open| open.replace(Some(Open { slot, token })));
+        let previous = OPEN.with(|open| {
+            open.replace(Some(Open {
+                slot,
+                token,
+                plain_constructions: false,
+            }))
+        });
         let previous_stamped = STAMPED.with(|stamped| stamped.replace(false));
         let previous_construction_stamps = CONSTRUCTION_STAMPS.with(|count| count.replace(0));
         Guard {
@@ -246,6 +254,24 @@ mod imp {
     #[inline]
     pub fn is_open() -> bool {
         OPEN.with(|open| open.get().is_some())
+    }
+
+    /// Whether a gate is open and no mapping construction under it has found its document plain:
+    /// the one check a mapping construction makes before it stamps anything.
+    #[inline]
+    pub fn is_open_for_constructions() -> bool {
+        OPEN.with(|open| open.get().is_some_and(|open| !open.plain_constructions))
+    }
+
+    /// Records that the open gate's document is plain, so that no later mapping construction
+    /// under it stamps ([`is_open_for_constructions`]).
+    pub fn mark_constructions_plain() {
+        OPEN.with(|open| {
+            if let Some(mut gate) = open.get() {
+                gate.plain_constructions = true;
+                open.set(Some(gate));
+            }
+        });
     }
 
     /// The handle of the node at `node_id` of the document with `token`, or `None` where the gate
@@ -307,12 +333,22 @@ mod imp {
         0
     }
 
+    #[inline]
+    pub fn is_open_for_constructions() -> bool {
+        false
+    }
+
+    pub fn mark_constructions_plain() {}
+
     pub fn resolve(_src: SrcRef, _token: usize) -> Option<usize> {
         None
     }
 }
 
-pub use imp::{count_construction_stamp, enter, is_open, resolve, stamp, stamped, Guard};
+pub use imp::{
+    count_construction_stamp, enter, is_open, is_open_for_constructions, mark_constructions_plain,
+    resolve, stamp, stamped, Guard,
+};
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
