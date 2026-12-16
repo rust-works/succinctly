@@ -16066,18 +16066,16 @@ fn evaluate_input_quiet(input: &OwnedValue, expr: &jq::Expr) -> Option<Vec<Owned
 /// an `as` binding's body, a `def`, ...) and refuse the latter out loud
 /// rather than silently leaving it a no-op.
 fn count_meta_assigns(expr: &Expr) -> usize {
-    let mut count = 0;
-    jq::walk::any_subexpr(expr, &mut |e| {
-        // A key rename (#6089) is a value write the evaluator did: nothing to resolve here.
-        if matches!(
+    // A key rename (#6089) is a value write the evaluator did: nothing to resolve here.
+    // An identity-targeted style/comment/anchor/alias assignment inside `omit(keys)` (#8266)
+    // operates on temporary key nodes and is lowered by the evaluator directly; `tag =` and
+    // non-identity writes inside `omit(keys)` stay counted.
+    jq::walk::count_subexpr_outside_omit_keys(expr, &mut |e| {
+        matches!(
             e,
             Expr::MetaAssign { slot, .. } if *slot != MetaSlot::KeyName
-        ) {
-            count += 1;
-        }
-        false
-    });
-    count
+        )
+    })
 }
 
 /// The names of the `def`s [`flatten_pipe_stages`] looks through, so a stage calling one can be
@@ -17190,7 +17188,7 @@ fn writes_alias(expr: &Expr) -> bool {
 /// Whether `expr` contains a `head_comment`, `foot_comment` or `comments` metadata write
 /// anywhere (#2796).
 fn writes_head_foot_or_comments(expr: &Expr) -> bool {
-    jq::walk::any_subexpr(expr, &mut |e| {
+    jq::walk::any_subexpr_outside_omit_keys(expr, &mut |e| {
         matches!(
             e,
             Expr::MetaAssign {
@@ -19185,7 +19183,23 @@ fn pipe_of(parts: &[&Expr]) -> Expr {
 /// `None` for any other shape, and unless every write is an assignment, or the deletion of a key,
 /// at a path of fixed keys and indexes: the passes that run after a write on the whole document do
 /// not run here, so only what the evaluator's redirect gets right on its own is taken.
-fn writes_before_reads(expr: &Expr) -> Option<Vec<Vec<OwnedValue>>> {
+/// Whether `filter` in `.r |= filter` is a pure chain of `omit(...)` (and `.`) stages, which
+/// leaves an alias target node unchanged in yq (#8266).
+fn is_alias_noop_omit_filter(filter: &Expr) -> bool {
+    let mut stages = Vec::new();
+    flatten_plain_pipe(filter, &mut stages);
+    let mut saw_omit = false;
+    for stage in stages {
+        match strip_parens(stage) {
+            Expr::Identity => {}
+            Expr::Builtin(Builtin::Omit(_)) => saw_omit = true,
+            _ => return false,
+        }
+    }
+    saw_omit
+}
+
+fn writes_before_reads(expr: &Expr) -> Option<Vec<(Vec<OwnedValue>, bool)>> {
     let mut stages = Vec::new();
     flatten_plain_pipe(expr, &mut stages);
     let last = stages.iter().rposition(|stage| !only_reads(stage))?;
@@ -19194,13 +19208,13 @@ fn writes_before_reads(expr: &Expr) -> Option<Vec<Vec<OwnedValue>>> {
     }
     let mut targets = Vec::new();
     for stage in &stages[..=last] {
-        let (path, deletes) = match strip_parens(stage) {
+        let (path, deletes, is_omit_update) = match strip_parens(stage) {
             Expr::Identity => continue,
+            Expr::Update { path, filter } => (path, false, is_alias_noop_omit_filter(filter)),
             Expr::Assign { path, .. }
-            | Expr::Update { path, .. }
             | Expr::CompoundAssign { path, .. }
-            | Expr::AlternativeAssign { path, .. } => (path, false),
-            Expr::Builtin(Builtin::Del(path)) => (path, true),
+            | Expr::AlternativeAssign { path, .. } => (path, false, false),
+            Expr::Builtin(Builtin::Del(path)) => (path, true, false),
             _ => return None,
         };
         let steps = static_nav_steps(path)?;
@@ -19208,9 +19222,33 @@ fn writes_before_reads(expr: &Expr) -> Option<Vec<Vec<OwnedValue>>> {
         if deletes && !matches!(steps.last(), Some(TreeStep::Key(_))) {
             return None;
         }
-        targets.push(steps_to_owned_path(&steps));
+        targets.push((steps_to_owned_path(&steps), is_omit_update));
     }
     Some(targets)
+}
+
+/// Like [`writes_leave_aliases_in_place`], also allowing a direct `.r |= omit(...)` targeting an
+/// alias slot itself (#8266): yq's `omit` on an alias is a no-op, so it leaves the alias in place.
+fn writes_before_reads_leave_aliases_in_place(
+    targets: &[(Vec<OwnedValue>, bool)],
+    groups: &[(Vec<OwnedValue>, Vec<Vec<OwnedValue>>)],
+) -> bool {
+    targets.iter().all(|(target, is_omit_update)| {
+        if *is_omit_update
+            && groups
+                .iter()
+                .any(|(_, aliases)| aliases.iter().any(|a| path_eq(a, target)))
+            && !groups.iter().any(|(anchor, aliases)| {
+                (target.len() < anchor.len() && path_starts_with(anchor, target))
+                    || aliases
+                        .iter()
+                        .any(|a| target.len() < a.len() && path_starts_with(a, target))
+            })
+        {
+            return true;
+        }
+        writes_leave_aliases_in_place(std::slice::from_ref(target), groups)
+    })
 }
 
 /// Whether no write in `targets` moves or replaces what `groups` records, so that copying each
@@ -20370,6 +20408,11 @@ fn evaluate_alias_write_remainder<W: AsRef<[u64]> + Clone>(
     } {
         let wrapped_body = wrap_func_defs(&defs, body.clone());
         let uses_var = jq::walk::any_subexpr(body, &mut |e| matches!(e, Expr::Var(v) if v == var));
+        // #8266: `omit` keys inspect bound variables' document node / alias origins (`BindOrigin`),
+        // which eager owned-value substitution here would erase.
+        if uses_var && jq::walk::contains_builtin(body, |b| matches!(b, Builtin::Omit(_))) {
+            return Ok(None);
+        }
         let var_in_path_arg = uses_var
             && !holds_write(source)
             && jq::walk::any_subexpr(body, &mut |e| {
@@ -22418,7 +22461,7 @@ fn fold_nav_into_key_array(expr: &Expr) -> Option<Expr> {
 /// `setpath`, `delpaths` or `sort_keys(f)` (#2679, #5286). A navigation followed by a plain read
 /// is answered by the cursor with the source's own presentation and takes no part in this.
 fn holds_write(expr: &Expr) -> bool {
-    jq::walk::any_subexpr(expr, &mut |e| match e {
+    jq::walk::any_subexpr_outside_omit_keys(expr, &mut |e| match e {
         Expr::Assign { .. }
         | Expr::Update { .. }
         | Expr::CompoundAssign { .. }
@@ -23438,7 +23481,7 @@ fn evaluate_yaml_cursor_core<W: AsRef<[u64]> + Clone>(
     };
     let alias_ctx = alias_ctx.filter(|(_, groups, _, _)| {
         before_reads.as_ref().map_or(true, |targets| {
-            writes_leave_aliases_in_place(targets, groups)
+            writes_before_reads_leave_aliases_in_place(targets, groups)
         })
     });
     // The passes below compare a result with the document path by path, so they run only where the

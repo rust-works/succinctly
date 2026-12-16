@@ -225,7 +225,7 @@ pub use eval::{go_query_unescape, go_quote_bytes};
 pub use eval::yq_parse_int64;
 // #8013: which sequence index a yq `omit` key removes, shared with the CLI's comment-keeping route.
 #[doc(hidden)]
-pub use eval::yq_omit_sequence_index;
+pub use eval::{yq_lower_omit_keys_meta, yq_omit_sequence_index};
 // #8262: how yq's `omit`/`pick` match a mapping key, shared with the CLI's comment-keeping route.
 #[doc(hidden)]
 pub use eval::YqScalarNode;

@@ -16,7 +16,9 @@ use succinctly::jq::eval_generic::{
     attach_dash_comment, to_owned_with_comments, to_owned_with_comments_pruned, AnchorMark, KeyMap,
     KeyMeta, LazyElem, MetaBox, KEY_STYLE_PLAIN_MERGE, KEY_STYLE_STRING,
 };
-use succinctly::jq::{yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics};
+use succinctly::jq::{
+    yq_lower_omit_keys_meta, yq_omit_sequence_index, EvalSemantics, YqScalarNode, YqSemantics,
+};
 use succinctly::jq::{
     ArithOp, AssignOp, Builtin, EvalError, Literal, LoadKind, MergeFlags, MetaSlot, ObjectKey,
     MAX_VALUE_TREE_DEPTH,
@@ -56,8 +58,12 @@ pub(super) fn supported(expr: &Expr) -> bool {
         Expr::Builtin(Builtin::SortBy(f)) => supported(f) || sort_key_filter(f),
         Expr::Builtin(Builtin::Sort | Builtin::Flatten | Builtin::Pivot) => true,
         Expr::Builtin(Builtin::FlattenDepth(depth)) => is_closed_literal(depth),
-        // Paths given as a literal; one built from the document is for the plain route.
-        Expr::Builtin(Builtin::Pick(paths) | Builtin::Omit(paths)) => is_closed_literal(paths),
+        // Paths given as a literal for `pick`; `omit` also replays pure computed keys such as
+        // `omit([(length - 1)])`, `omit([])`, and styled key literals (#8266).
+        Expr::Builtin(Builtin::Pick(paths)) => is_closed_literal(paths),
+        Expr::Builtin(Builtin::Omit(paths)) => {
+            is_closed_literal(paths) || omit_keys_supported(paths)
+        }
         // #5439: `load("f.yaml")` of a literal name is the file's document with its own presentation,
         // read as the evaluator reads it.
         Expr::Builtin(Builtin::Load(file, LoadKind::Document)) => {
@@ -3074,6 +3080,35 @@ fn tree_key_node<'a>(tree: &CommentTree, key: &'a str) -> Option<YqScalarNode<'a
     ))
 }
 
+/// Whether `expr` is a pure `omit(keys)` argument that [`omit_pair`] can evaluate against the
+/// input value without variables, side effects, or node-context reads (#8266).
+fn omit_keys_supported(expr: &Expr) -> bool {
+    if is_closed_literal(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Identity | Expr::Builtin(Builtin::Length) => true,
+        Expr::Array(inner) => {
+            matches!(inner.as_ref(), Expr::Builtin(Builtin::Empty)) || omit_keys_supported(inner)
+        }
+        Expr::Paren(inner) | Expr::Negate(inner) => omit_keys_supported(inner),
+        Expr::Comma(parts) => parts.iter().all(omit_keys_supported),
+        Expr::Arithmetic { left, right, .. } => {
+            omit_keys_supported(left) && omit_keys_supported(right)
+        }
+        Expr::Pipe(stages) => stages.iter().all(omit_keys_supported),
+        Expr::MetaAssign {
+            target,
+            slot,
+            value,
+            ..
+        } if !matches!(slot, MetaSlot::KeyName | MetaSlot::Tag) => {
+            matches!(target.as_ref(), Expr::Identity) && omit_keys_supported(value)
+        }
+        _ => false,
+    }
+}
+
 /// `omit(KEYS)` over `input`: every member whose key is not listed, or every item of a sequence
 /// whose index is not (#6906). What stays is the document's own node, key and all, as for
 /// [`pick_pair`]: its comments, style, anchor and tag come with it, and so do the document's head
@@ -3082,8 +3117,21 @@ fn tree_key_node<'a>(tree: &CommentTree, key: &'a str) -> Option<YqScalarNode<'a
 /// authoritative result is the plain route's, which the caller checks.
 fn omit_pair(keys: &Expr, input: &ResultWithComments) -> Option<ResultWithComments> {
     let (value, tree) = input;
-    let OwnedValue::Array(keys) = evaluated(keys, &OwnedValue::Null)? else {
-        return None;
+    let lowered = yq_lower_omit_keys_meta(keys);
+    let keys_owned = evaluated(&lowered, value)?;
+    let map_keys: Vec<OwnedValue>;
+    let keys: &[OwnedValue] = match &keys_owned {
+        OwnedValue::Array(arr) => &arr[..],
+        OwnedValue::Object(map) => {
+            let mut flat = Vec::with_capacity(map.len() * 2);
+            for (k, v) in map {
+                flat.push(OwnedValue::String(k.into()));
+                flat.push(v.clone());
+            }
+            map_keys = flat;
+            &map_keys
+        }
+        _ => &[],
     };
     match value {
         OwnedValue::Object(members) => {
